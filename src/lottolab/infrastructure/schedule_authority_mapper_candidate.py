@@ -10,8 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
-from typing import Any
 from zoneinfo import ZoneInfo
 
 from lottolab.application.future_draw_identity import normalized_announcement_sha256
@@ -38,20 +38,10 @@ class ScheduleAuthorityMappingError(ValueError):
     """The Provider result cannot establish one unambiguous Native binding."""
 
 
-def _aware_utc(value: Any, label: str) -> datetime:
+def _aware_utc(value: object, label: str) -> datetime:
     if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise ScheduleAuthorityMappingError(f"{label} must be timezone-aware")
     return value.astimezone(UTC)
-
-
-def _required_attr(value: Any, name: str, label: str) -> Any:
-    try:
-        result = getattr(value, name)
-    except AttributeError as exc:
-        raise ScheduleAuthorityMappingError(f"{label} is missing {name}") from exc
-    if result is None:
-        raise ScheduleAuthorityMappingError(f"{label} is missing {name}")
-    return result
 
 
 def _binding_identity_sha256(binding: dict[str, object]) -> str:
@@ -89,15 +79,12 @@ def map_official_schedule(
     if type(result) is not OfficialScheduleFetchResult:
         raise ScheduleAuthorityMappingError("Provider did not return OfficialScheduleFetchResult")
 
-    provider_id = _required_attr(result, "provider_id", "Provider result")
-    provider_version = _required_attr(result, "provider_version", "Provider result")
-    source_url = _required_attr(result, "source_url", "Provider result")
-    payload_sha256 = _required_attr(result, "source_payload_sha256", "Provider result")
-    observed_at = _aware_utc(
-        _required_attr(result, "observed_at", "Provider result"),
-        "Provider observed_at",
-    )
-    announcements = _required_attr(result, "announcements", "Provider result")
+    provider_id = result.provider_id
+    provider_version = result.provider_version
+    source_url = result.source_url
+    payload_sha256 = result.source_payload_sha256
+    observed_at = _aware_utc(result.observed_at, "Provider observed_at")
+    announcements = result.announcements
 
     if provider_id != EXPECTED_PROVIDER_ID:
         raise ScheduleAuthorityMappingError("Provider identity does not match official authority")
@@ -113,18 +100,18 @@ def map_official_schedule(
         raise ScheduleAuthorityMappingError("Provider announcements must be a non-empty tuple")
 
     mapped: list[dict[str, object]] = []
-    seen: dict[tuple[str, str], dict[str, object]] = {}
+    seen: dict[tuple[str, str], Mapping[str, object]] = {}
     for index, announcement in enumerate(announcements):
         label = f"announcement[{index}]"
         if type(announcement) is not TargetAnnouncement:
             raise ScheduleAuthorityMappingError(f"{label} must be a TargetAnnouncement")
 
-        target = _required_attr(announcement, "target", label)
+        target = announcement.target
         if type(target) is not ObservationTarget:
             raise ScheduleAuthorityMappingError(f"{label}.target must be an ObservationTarget")
-        lottery_type = _required_attr(target, "lottery_type", f"{label}.target")
-        draw_number = _required_attr(target, "draw_number", f"{label}.target")
-        draw_date = _required_attr(target, "draw_date", f"{label}.target")
+        lottery_type = target.lottery_type
+        draw_number = target.draw_number
+        draw_date = target.draw_date
         if lottery_type is not LotteryType.BIG_LOTTO:
             raise ScheduleAuthorityMappingError(f"{label} is not an explicit BIG_LOTTO target")
         if type(draw_number) is not str or _DRAW_NUMBER.fullmatch(draw_number) is None:
@@ -132,11 +119,11 @@ def map_official_schedule(
         if type(draw_date) is not date:
             raise ScheduleAuthorityMappingError(f"{label} draw date is missing or invalid")
 
-        timezone = _required_attr(announcement, "schedule_timezone", label)
+        timezone = announcement.schedule_timezone
         if timezone != EXPECTED_TIMEZONE:
             raise ScheduleAuthorityMappingError(f"{label} timezone is not {EXPECTED_TIMEZONE}")
         scheduled_at = _aware_utc(
-            _required_attr(announcement, "scheduled_at", label),
+            announcement.scheduled_at,
             f"{label}.scheduled_at",
         )
         if scheduled_at <= decision_at:
@@ -144,16 +131,16 @@ def map_official_schedule(
         if scheduled_at.astimezone(_TAIPEI).date() != draw_date:
             raise ScheduleAuthorityMappingError(f"{label} draw date conflicts with scheduled time")
 
-        source = _required_attr(announcement, "source", label)
+        source = announcement.source
         if type(source) is not TargetSourceProvenance:
             raise ScheduleAuthorityMappingError(f"{label}.source must be TargetSourceProvenance")
         source_fields = {
-            "source_id": _required_attr(source, "source_id", f"{label}.source"),
-            "source_version": _required_attr(source, "source_version", f"{label}.source"),
-            "source_locator": _required_attr(source, "source_locator", f"{label}.source"),
-            "source_sha256": _required_attr(source, "source_sha256", f"{label}.source"),
+            "source_id": source.source_id,
+            "source_version": source.source_version,
+            "source_locator": source.source_locator,
+            "source_sha256": source.source_sha256,
             "observed_at": _aware_utc(
-                _required_attr(source, "observed_at", f"{label}.source"),
+                source.observed_at,
                 f"{label}.source.observed_at",
             ),
         }

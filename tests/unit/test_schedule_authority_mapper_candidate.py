@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import ssl
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.request import Request
 
 import pytest
 
@@ -67,7 +69,12 @@ def _provider(
     test_payload = _body() if payload is None else payload
     calls: list[str] = []
 
-    def transport(request, _context, _timeout, _max_response_bytes):
+    def transport(
+        request: Request,
+        _context: ssl.SSLContext,
+        _timeout: float,
+        _max_response_bytes: int,
+    ) -> bytes:
         calls.append(request.full_url)
         if transport_error is not None:
             raise transport_error
@@ -85,7 +92,7 @@ def _tamper_provider_result(
 ) -> None:
     fetch = provider.fetch_schedule
 
-    def tampered_fetch(*, observed_at):
+    def tampered_fetch(*, observed_at: datetime):
         result = fetch(observed_at=observed_at)
         object.__setattr__(result, field, value)
         return result

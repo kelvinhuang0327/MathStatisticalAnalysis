@@ -8,12 +8,15 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
+from collections.abc import Generator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol, cast
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from tools import b649_k235_predict as producer
@@ -68,10 +71,39 @@ SYNTHETIC_K5_IDS = (
 )
 
 
+def _json_object(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise AssertionError(f"{label} must be a JSON object")
+    return cast(dict[str, object], value)
+
+
+def _json_array(value: object, label: str) -> list[object]:
+    if not isinstance(value, list):
+        raise AssertionError(f"{label} must be a JSON array")
+    return cast(list[object], value)
+
+
+class _TypedHTTPTestClient(Protocol):
+    def get(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str] | None = None,
+    ) -> httpx.Response: ...
+
+
+def _typed_http_test_client(client: TestClient) -> _TypedHTTPTestClient:
+    if not isinstance(client, httpx.Client):
+        raise AssertionError("FastAPI TestClient must implement the HTTPX Client contract")
+    # HTTPX 0.28.1 is locked for this project; Pyright resolves TestClient.get's
+    # response through an Unknown alias, so narrow that verified public boundary.
+    return cast(_TypedHTTPTestClient, client)
+
+
 def _history_rows() -> list[tuple[str, str, str, str, str]]:
     base_date = dt.date(2025, 1, 1)
     offsets = (0, 7, 14, 21, 28, 35)
-    rows = []
+    rows: list[tuple[str, str, str, str, str]] = []
     for index in range(505):
         draw_number = str(114999593 + index)
         draw_date = (base_date + dt.timedelta(days=index)).isoformat()
@@ -87,20 +119,6 @@ def _history_rows() -> list[tuple[str, str, str, str, str]]:
             )
         )
     return rows
-
-
-def _synthetic_history_digest(rows: list[tuple[str, str, str, str, str]]) -> str:
-    draw_rows = [
-        {
-            "lottery_type": "BIG_LOTTO",
-            "draw_number": draw_number,
-            "draw_date": draw_date,
-            "main_numbers": json.loads(main_json),
-            "special_number": int(json.loads(special_json)[0]),
-        }
-        for draw_number, draw_date, main_json, special_json, _lottery_type in rows
-    ]
-    return digest(draw_rows)
 
 
 def _write_synthetic_producer_inputs(root: Path) -> tuple[Path, Path, Path, Path]:
@@ -188,7 +206,7 @@ def _write_synthetic_producer_inputs(root: Path) -> tuple[Path, Path, Path, Path
     rank_history_path = root / "SYNTHETIC_rank_history.json"
     rank_history_path.write_text(json.dumps(rank_history), encoding="utf-8")
 
-    draw_json_by_number = {
+    draw_json_by_number: dict[str, dict[str, object]] = {
         row[0]: {
             "lottery_type": "BIG_LOTTO",
             "draw_number": row[0],
@@ -198,7 +216,7 @@ def _write_synthetic_producer_inputs(root: Path) -> tuple[Path, Path, Path, Path
         }
         for row in rows
     }
-    observations = []
+    observations: list[dict[str, object]] = []
     for strategy_id in sorted(SYNTHETIC_K5_IDS):
         for draw_number in ("115000095", "115000096", "115000097"):
             end = next(index for index, row in enumerate(rows) if row[0] == draw_number) + 1
@@ -219,7 +237,7 @@ def _write_synthetic_producer_inputs(root: Path) -> tuple[Path, Path, Path, Path
                     "tickets": [[1, 2, 3, 4, 5, 6]],
                 }
             )
-    ranking_evidence = {
+    ranking_evidence: dict[str, object] = {
         "evidence_label": "SYNTHETIC",
         "history_cutoff_draw": SYNTHETIC_CUTOFF,
         "objective": OBJECTIVE,
@@ -246,58 +264,58 @@ def _write_synthetic_producer_inputs(root: Path) -> tuple[Path, Path, Path, Path
 
 
 @pytest.fixture(scope="session")
-def producer_bundle(tmp_path_factory: pytest.TempPathFactory) -> Any:
-    """Run the real CLI v6 opt-in Producer against an isolated synthetic source DB."""
+def producer_bundle(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[tuple[Path, dict[str, Any]]]:
+    """Run the public v6 Producer API against an isolated synthetic source DB."""
     root = tmp_path_factory.mktemp("native_v6_e2e") / "producer_cli_run"
     root = root.resolve()
     if root.exists():
         raise RuntimeError(f"refusing to reuse an existing task fixture: {root}")
     root.mkdir(parents=True)
-    previous_argv = list(sys.argv)
-    original_source_resolver = producer._resolve_source_execution
+    database, rank_path, schedule_path, ranking_path = _write_synthetic_producer_inputs(root)
+    output_dir = root / "SYNTHETIC_producer_output"
     base_commit = os.environ.get("NATIVE_CANDIDATE_BASE_COMMIT")
+    if base_commit is None:
+        base_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=producer.REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
     base_tree = os.environ.get("NATIVE_CANDIDATE_BASE_TREE")
-    if base_commit and base_tree:
-        source_execution = {
-            "repository": str(producer.REPO_ROOT),
-            "commit": base_commit,
-            "tree": base_tree,
-            "loaded_code_sha256": hashlib.sha256(Path(producer.__file__).read_bytes()).hexdigest(),
-            "pre_draw_proof_status": "LOCAL_ONLY",
-        }
-        producer._resolve_source_execution = lambda _override=None: source_execution
-    try:
-        database, rank_path, schedule_path, ranking_path = _write_synthetic_producer_inputs(root)
-        output_dir = root / "SYNTHETIC_producer_output"
-        sys.argv = [
-            "b649_k235_predict.py",
-            "--db-path",
-            str(database),
-            "--rank-history-path",
-            str(rank_path),
-            "--cutoff-draw",
-            SYNTHETIC_CUTOFF,
-            "--target-draw",
-            SYNTHETIC_TARGET,
-            "--output-dir",
-            str(output_dir),
-            "--emit-v6-provenance",
-            "--schedule-binding-json",
-            str(schedule_path),
-            "--ranking-evidence-json",
-            str(ranking_path),
-            "--task-id",
-            SYNTHETIC_TASK_ID,
-            "--overwrite",
-        ]
-        producer.main()
-        producer._resolve_source_execution = original_source_resolver
-        result_path = output_dir / f"v6_native_prediction_{SYNTHETIC_TARGET}.json"
-        bundle = json.loads(result_path.read_text(encoding="utf-8"))
-        yield root, bundle
-    finally:
-        sys.argv = previous_argv
-        producer._resolve_source_execution = original_source_resolver
+    if base_tree is None:
+        base_tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=producer.REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    source_execution: dict[str, str] = {
+        "repository": str(producer.REPO_ROOT),
+        "commit": base_commit,
+        "tree": base_tree,
+        "loaded_code_sha256": hashlib.sha256(Path(producer.__file__).read_bytes()).hexdigest(),
+        "pre_draw_proof_status": "LOCAL_ONLY",
+    }
+    producer.run_prediction(
+        db_path=database,
+        rank_history_path=rank_path,
+        cutoff_draw=SYNTHETIC_CUTOFF,
+        target_draw=SYNTHETIC_TARGET,
+        output_dir=output_dir,
+        overwrite=True,
+        emit_v6_provenance=True,
+        schedule_binding=json.loads(schedule_path.read_text(encoding="utf-8")),
+        ranking_evidence=json.loads(ranking_path.read_text(encoding="utf-8")),
+        source_execution_override=source_execution,
+        task_id=SYNTHETIC_TASK_ID,
+    )
+    result_path = output_dir / f"v6_native_prediction_{SYNTHETIC_TARGET}.json"
+    bundle: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
+    yield root, bundle
 
 
 def _new_service(
@@ -341,7 +359,10 @@ def _new_service(
             state["probe_calls"] += 1
             return SimpleNamespace(presence=state["outcome"])
 
-    monkeypatch.setattr(B649LiveForecastService, "_schedule", lambda _self: record)
+    def schedule_for_test(_self: B649LiveForecastService) -> SimpleNamespace:
+        return record
+
+    monkeypatch.setattr(B649LiveForecastService, "_schedule", schedule_for_test)
     monkeypatch.setattr(live, "SQLiteOfficialOutcomePresenceProbe", SyntheticOutcomeProbe)
     service = B649LiveForecastService(
         repository=repository,
@@ -379,7 +400,9 @@ def _assert_synthetic_provenance(bundle: dict[str, Any]) -> LiveForecastInput:
         b649_native_forecast,
         api_app,
     ):
-        module_path = Path(module.__file__).resolve()
+        module_file = module.__file__
+        assert module_file is not None
+        module_path = Path(module_file).resolve()
         assert module_path.is_relative_to(producer.REPO_ROOT)
     source = provenance["source_execution"]
     producer_path = Path(producer.__file__).resolve()
@@ -587,8 +610,10 @@ def test_native_producer_service_store_reader_and_http_roundtrip(
     monkeypatch.delenv("LOTTOLAB_REPLAY_BACKFILL_DB", raising=False)
     monkeypatch.setenv("LOTTOLAB_DATA_DIR", str(root / "SYNTHETIC_api_data"))
     app = api_app.create_app()
-    with TestClient(app) as client:
-        response = client.get(
+    test_client = TestClient(app)
+    with test_client:
+        client = _typed_http_test_client(test_client)
+        response: httpx.Response = client.get(
             "/api/b649/native-forecast/current",
             params={
                 "target_draw_number": SYNTHETIC_TARGET,
@@ -596,7 +621,7 @@ def test_native_producer_service_store_reader_and_http_roundtrip(
             },
         )
         assert response.status_code == 200
-        body = response.json()
+        body = _json_object(response.json(), "native forecast response")
         assert body["scope"] == {
             "lottery_type": "BIG_LOTTO",
             "target_draw_number": SYNTHETIC_TARGET,
@@ -604,7 +629,7 @@ def test_native_producer_service_store_reader_and_http_roundtrip(
             "forecast_stream_id": NATIVE_STREAM,
             "forecast_stream_version": NATIVE_STREAM_VERSION,
         }
-        request_identity = body["request_identity"]
+        request_identity = _json_object(body["request_identity"], "request identity")
         assert request_identity["request_id"] == readback.forecast.request_id
         assert request_identity["request_sha256"] == readback.forecast.request_sha256
         assert request_identity["version"] == readback.version
@@ -621,17 +646,17 @@ def test_native_producer_service_store_reader_and_http_roundtrip(
         )
         assert body["payload"] == json.loads(readback.forecast.payload_bytes)
 
-        validation_error = client.get(
+        validation_error: httpx.Response = client.get(
             "/api/b649/native-forecast/current",
             params={"target_draw_date": SYNTHETIC_TARGET_DATE},
         )
         assert validation_error.status_code == 422
-        validation_body = validation_error.json()
+        validation_body = _json_object(validation_error.json(), "validation error response")
         assert validation_body["error_code"] == "REQUEST_VALIDATION_FAILED"
         assert validation_body["message"] == "Request validation failed."
         assert validation_body["fields"]
 
-        invalid_scope = client.get(
+        invalid_scope: httpx.Response = client.get(
             "/api/b649/native-forecast/current",
             params={
                 "target_draw_number": SYNTHETIC_TARGET,
@@ -644,12 +669,24 @@ def test_native_producer_service_store_reader_and_http_roundtrip(
             "message": "The requested Native forecast scope is invalid.",
         }
 
-        openapi = client.get("/openapi.json").json()
-        schema_422 = openapi["paths"]["/api/b649/native-forecast/current"]["get"]["responses"][
-            "422"
-        ]["content"]["application/json"]["schema"]
+        openapi_response: httpx.Response = client.get("/openapi.json")
+        openapi = _json_object(openapi_response.json(), "OpenAPI response")
+        paths = _json_object(openapi["paths"], "OpenAPI paths")
+        forecast_path = _json_object(
+            paths["/api/b649/native-forecast/current"], "Native forecast path"
+        )
+        get_operation = _json_object(forecast_path["get"], "Native forecast GET operation")
+        responses = _json_object(get_operation["responses"], "Native forecast responses")
+        response_422 = _json_object(responses["422"], "Native forecast 422 response")
+        content = _json_object(response_422["content"], "Native forecast 422 content")
+        application_json = _json_object(content["application/json"], "JSON response content")
+        schema_422 = _json_object(application_json["schema"], "Native forecast 422 schema")
         assert "anyOf" in schema_422
-        response_models = {item["$ref"].rsplit("/", 1)[-1] for item in schema_422["anyOf"]}
+        response_models: set[str] = set()
+        for item in _json_array(schema_422["anyOf"], "Native forecast 422 alternatives"):
+            response_model = _json_object(item, "Native forecast 422 alternative")["$ref"]
+            assert isinstance(response_model, str)
+            response_models.add(response_model.rsplit("/", 1)[-1])
         assert response_models == {
             "B649NativeForecastApiErrorResponse",
             "ApiValidationErrorResponse",
@@ -743,11 +780,13 @@ def test_native_store_rejects_conflicts_and_incomplete_or_corrupt_inputs(
         request_sha256=conflicting_forecast.payload_sha256,
     )
     assert conflicting_forecast.request_sha256 != forecast.request_sha256
-    monkeypatch.setattr(
-        live,
-        "adapt_native_input",
-        lambda _native, _provenance: conflicting_forecast,
-    )
+    def conflicting_adapter(
+        _native: Mapping[str, object],
+        _provenance: Mapping[str, object] | None,
+    ) -> LiveForecastInput:
+        return conflicting_forecast
+
+    monkeypatch.setattr(live, "adapt_native_input", conflicting_adapter)
     with pytest.raises(ResearchConflictError, match="live request id was reused"):
         service.commit_native_input(native, provenance)
     assert _store_snapshot(repository) == baseline

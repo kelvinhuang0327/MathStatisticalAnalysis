@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tools.b649_operational_prediction_loop import load_canonical_history
@@ -31,6 +32,19 @@ _TARGET = ObservationTarget(LotteryType.BIG_LOTTO, "00000010", _DATE)
 _DB_PATH = Path("unused-in-memory.db")
 _MAIN = (1, 2, 3, 4, 5, 6)
 _SPECIAL = (7,)
+
+
+def _preserve_history_row(
+    draw_number: str,
+    draw_date: str,
+    main_numbers: tuple[int, ...],
+    special_numbers: tuple[int, ...],
+) -> tuple[str, str, tuple[int, ...], tuple[int, ...]]:
+    return draw_number, draw_date, main_numbers, special_numbers
+
+
+def _allow_fixture_database(_paths: LocalDataPaths) -> None:
+    return None
 
 
 def _hash(draw_number: str) -> str:
@@ -89,7 +103,7 @@ def trace(
     @contextmanager
     def open_history(
         paths: LocalDataPaths, *, read_only: bool = False
-    ) -> Iterator[sqlite3.Connection]:
+    ) -> Generator[sqlite3.Connection]:
         assert read_only
         opens.append(paths.database)
         yield memory_db
@@ -116,7 +130,7 @@ def _load_entry(entry: str) -> tuple[str, int, str, str | None]:
         ),
         lottery_type=_TARGET.lottery_type,
         operation_root=Path("missing-in-memory-outcome-directory"),
-        row_factory=lambda *row: row,
+        row_factory=_preserve_history_row,
         as_of=datetime(2026, 8, 14, 12, tzinfo=UTC),
     )
     assert forward_snapshot.rows == (
@@ -162,7 +176,9 @@ def test_validated_prefix_preserves_registration_authority_identity(
 ) -> None:
     del trace
     # The fixture supplies the verified connection in place of filesystem setup.
-    monkeypatch.setattr(authority_module, "_require_current_database", lambda _paths: None)
+    monkeypatch.setattr(
+        authority_module, "_require_current_database", _allow_fixture_database
+    )
     authority = SQLitePreOutcomeCausalHistoryAuthority(LocalDataPaths(_DB_PATH.parent, _DB_PATH))
     registered = authority.resolve(_TARGET)
     with authority.open_verified_snapshot(_TARGET, connection=memory_db) as (_, snapshot):
@@ -197,13 +213,14 @@ def test_verified_snapshot_rejects_cutoff_without_an_exact_final_row(
     memory_db: sqlite3.Connection,
 ) -> None:
     authority = SQLitePreOutcomeCausalHistoryAuthority(LocalDataPaths(_DB_PATH.parent, _DB_PATH))
-    with pytest.raises(CausalHistoryAuthorityError, match="does not end at the requested cutoff"):
-        with authority.open_verified_snapshot(
-            _TARGET,
-            connection=memory_db,
-            history_cutoff_draw="00000008",
-        ):
-            pytest.fail("a non-existent cutoff was accepted")
+    with pytest.raises(
+        CausalHistoryAuthorityError, match="does not end at the requested cutoff"
+    ), authority.open_verified_snapshot(
+        _TARGET,
+        connection=memory_db,
+        history_cutoff_draw="00000008",
+    ):
+        pytest.fail("a non-existent cutoff was accepted")
 
 
 def test_numeric_boundary_supports_long_same_day_draw_numbers(
@@ -337,7 +354,7 @@ def test_wal_writer_commit_during_causal_read_preserves_snapshot(
     events: list[str] = []
 
     class InterleavedReader(sqlite3.Connection):
-        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
             if "FROM draws" in sql and not events:
                 assert self.in_transaction
                 events.append("writer_started_before_history_query")
@@ -355,7 +372,7 @@ def test_wal_writer_commit_during_causal_read_preserves_snapshot(
     @contextmanager
     def open_history(
         paths: LocalDataPaths, *, read_only: bool = False
-    ) -> Iterator[sqlite3.Connection]:
+    ) -> Generator[sqlite3.Connection]:
         assert read_only
         assert paths.database == database
         connection = sqlite3.connect(
@@ -387,7 +404,7 @@ def test_wal_writer_commit_during_causal_read_preserves_snapshot(
             ),
             lottery_type=_TARGET.lottery_type,
             operation_root=tmp_path / "outcomes",
-            row_factory=lambda *row: row,
+            row_factory=_preserve_history_row,
             as_of=datetime(2026, 8, 14, 12, tzinfo=UTC),
         )
         assert tuple(row[2] for row in snapshot.rows) == (_MAIN, _MAIN)

@@ -26,12 +26,12 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import cast
+from typing import TypeGuard, cast
 from urllib.parse import urlsplit
 
 from lottolab.application.future_draw_identity import OwnerCertifiedFutureDrawIdentityInput
@@ -434,7 +434,7 @@ class SQLitePreOutcomeCausalHistoryAuthority:
         *,
         connection: sqlite3.Connection | None = None,
         history_cutoff_draw: str | None = None,
-    ) -> Iterator[tuple[sqlite3.Connection, VerifiedCausalHistory]]:
+    ) -> Generator[tuple[sqlite3.Connection, VerifiedCausalHistory]]:
         """Bind the returned numbers and history identity in one read transaction.
 
         A caller-supplied connection must be to the canonical, verified database.
@@ -464,7 +464,7 @@ class SQLitePreOutcomeCausalHistoryAuthority:
 @contextmanager
 def _causal_history_read_transaction(
     connection: sqlite3.Connection,
-) -> Iterator[None]:
+) -> Generator[None]:
     owns_transaction = not connection.in_transaction
     if owns_transaction:
         connection.execute("BEGIN")
@@ -487,16 +487,17 @@ def _read_verified_causal_history(
     numeric_target = target.draw_number.lstrip("0")
     cutoff_clause = ""
     cutoff_parameters: tuple[object, ...] = ()
-    if history_cutoff_draw is not None:
+    requested_cutoff: object = history_cutoff_draw
+    if requested_cutoff is not None:
         if (
-            not isinstance(history_cutoff_draw, str)
-            or _DRAW_NUMBER.fullmatch(history_cutoff_draw) is None
-            or int(history_cutoff_draw) >= int(target.draw_number)
+            not _is_string(requested_cutoff)
+            or _DRAW_NUMBER.fullmatch(requested_cutoff) is None
+            or int(requested_cutoff) >= int(target.draw_number)
         ):
             raise CausalHistoryAuthorityError(
                 "requested history cutoff must be a valid issue before the target"
             )
-        numeric_cutoff = history_cutoff_draw.lstrip("0") or "0"
+        numeric_cutoff = requested_cutoff.lstrip("0") or "0"
         cutoff_clause = """
           AND (
               length(ltrim(draw_number, '0')) < ?
@@ -570,13 +571,20 @@ def _read_verified_causal_history(
     return VerifiedCausalHistory(ref, ordered)
 
 
+def _is_string(value: object) -> TypeGuard[str]:
+    return isinstance(value, str)
+
+
 def _decode_causal_numbers(value: object) -> tuple[int, ...]:
     if not isinstance(value, str):
         raise ValueError("stored causal numbers are not JSON text")
     numbers: object = json.loads(value)
-    if not isinstance(numbers, list) or any(type(item) is not int for item in numbers):
+    if not isinstance(numbers, list):
         raise ValueError("stored causal numbers must be JSON integer arrays")
-    return tuple(cast(list[int], numbers))
+    number_values = cast(list[object], numbers)
+    if any(type(item) is not int for item in number_values):
+        raise ValueError("stored causal numbers must be JSON integer arrays")
+    return tuple(cast(list[int], number_values))
 
 
 def _causal_history_ref(

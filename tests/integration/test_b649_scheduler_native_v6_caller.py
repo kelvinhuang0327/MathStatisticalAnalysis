@@ -7,18 +7,22 @@ import json
 import os
 import shutil
 import sqlite3
+import ssl
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol, cast
+from urllib.request import Request
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from tools import b649_k235_predict as producer
 
 CANDIDATE_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = CANDIDATE_ROOT
-FIXTURE_ROOT = Path(os.environ["SCHEDULER_NATIVE_V6_FIXTURE_ROOT"]).resolve()
+FIXTURE_ROOT_ENV = "SCHEDULER_NATIVE_V6_FIXTURE_ROOT"
 TASK_ID = "NUMBER2_9_NATIVE_V6_TWO_PATCH_INTEGRATED_ACCEPTANCE_20261124_R1"
 TARGET = "115000098"
 CUTOFF = "115000097"
@@ -62,11 +66,11 @@ from lottolab.domain.prospective_observer import (  # noqa: E402
 from lottolab.infrastructure import b649_live_forecast as live  # noqa: E402
 from lottolab.infrastructure.b649_live_forecast import B649LiveForecastService  # noqa: E402
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash  # noqa: E402
+from lottolab.infrastructure.persistence import research_schema as schema  # noqa: E402
 from lottolab.infrastructure.persistence.draw_schema import (  # noqa: E402
     LocalDataPaths,
     initialize_schema,
 )
-from lottolab.infrastructure.persistence import research_schema as schema  # noqa: E402
 from lottolab.infrastructure.persistence.research_repository import (  # noqa: E402
     SQLiteResearchRepository,
 )
@@ -77,7 +81,7 @@ from lottolab.interfaces.api.app import create_app  # noqa: E402
 def _rows() -> list[tuple[str, str, str, str, str]]:
     start_date = dt.date(2025, 1, 1)
     offsets = (0, 7, 14, 21, 28, 35)
-    rows = []
+    rows: list[tuple[str, str, str, str, str]] = []
     for index in range(505):
         draw_number = str(114999593 + index)
         draw_date = (start_date + dt.timedelta(days=index)).isoformat()
@@ -182,7 +186,7 @@ def _write_inputs(root: Path) -> dict[str, Path]:
     rank_history_path = root / "SYNTHETIC_rank_history.json"
     rank_history_path.write_text(json.dumps(rank_history), encoding="utf-8")
 
-    draw_by_number = {
+    draw_by_number: dict[str, dict[str, object]] = {
         row[0]: {
             "lottery_type": "BIG_LOTTO",
             "draw_number": row[0],
@@ -192,7 +196,7 @@ def _write_inputs(root: Path) -> dict[str, Path]:
         }
         for row in rows
     }
-    observations = []
+    observations: list[dict[str, object]] = []
     for strategy_id in sorted(K5_IDS):
         for draw_number in ("115000095", "115000096", "115000097"):
             end = next(index for index, row in enumerate(rows) if row[0] == draw_number) + 1
@@ -246,10 +250,61 @@ def _write_inputs(root: Path) -> dict[str, Path]:
     }
 
 
+def _resolve_fixture_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    configured_root = os.environ.get(FIXTURE_ROOT_ENV)
+    root = (
+        Path(configured_root).resolve()
+        if configured_root is not None
+        else tmp_path_factory.mktemp("scheduler-native-v6")
+    )
+    schema.resolve_research_data_paths(
+        environ={schema.DATA_DIRECTORY_ENV: str(root)}
+    )
+    return root
+
+
+@pytest.fixture(scope="session")
+def scheduler_fixture_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _resolve_fixture_root(tmp_path_factory)
+
+
+def test_scheduler_fixture_root_uses_pytest_temp_when_unset(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(FIXTURE_ROOT_ENV, raising=False)
+    root = _resolve_fixture_root(tmp_path_factory)
+    assert root.is_relative_to(tmp_path_factory.getbasetemp())
+
+
+def test_scheduler_fixture_root_honors_explicit_override(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured_root = tmp_path_factory.getbasetemp() / "explicit-scheduler-fixtures"
+    monkeypatch.setenv(FIXTURE_ROOT_ENV, str(configured_root))
+    root = _resolve_fixture_root(tmp_path_factory)
+    assert root == configured_root.resolve()
+    paths, service, _state = _fixture("explicit-root-smoke", monkeypatch, root)
+    assert paths["history"].is_file()
+    assert service.repository.paths.database.is_file()
+
+
+def test_scheduler_fixture_root_rejects_git_worktree_path(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(FIXTURE_ROOT_ENV, str(CANDIDATE_ROOT / "tests" / "unsafe-fixtures"))
+    with pytest.raises(schema.ResearchDataError, match="outside Git worktrees"):
+        _resolve_fixture_root(tmp_path_factory)
+
+
 def _fixture(
-    name: str, monkeypatch: pytest.MonkeyPatch
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_root: Path,
 ) -> tuple[dict[str, Path], Any, dict[str, Any]]:
-    root = FIXTURE_ROOT / name
+    root = fixture_root / name
     if root.exists():
         shutil.rmtree(root)
     paths = _write_inputs(root / "inputs")
@@ -259,15 +314,6 @@ def _fixture(
         data_directory=store_dir,
         database=store_dir / schema.RESEARCH_DATABASE_FILENAME,
     )
-    original_guard = schema._reject_git_worktree_path
-
-    def task_fixture_guard(path: Path) -> None:
-        resolved = path.resolve()
-        if resolved == FIXTURE_ROOT or resolved.is_relative_to(FIXTURE_ROOT):
-            return
-        original_guard(path)
-
-    monkeypatch.setattr(schema, "_reject_git_worktree_path", task_fixture_guard)
     repository = SQLiteResearchRepository(store_paths)
     state: dict[str, Any] = {
         "clock": dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5),
@@ -300,7 +346,10 @@ def _fixture(
             assert as_of.tzinfo is not None
             return SimpleNamespace(presence=state["outcome"])
 
-    monkeypatch.setattr(B649LiveForecastService, "_schedule", lambda _self: schedule_record)
+    def fixture_schedule(_service: B649LiveForecastService):
+        return schedule_record
+
+    monkeypatch.setattr(B649LiveForecastService, "_schedule", fixture_schedule)
     monkeypatch.setattr(live, "SQLiteOfficialOutcomePresenceProbe", SyntheticOutcomeProbe)
     return paths, service, state
 
@@ -348,7 +397,12 @@ def _test_only_official_provider(
     ).encode("utf-8")
     requests: list[str] = []
 
-    def transport(request, _context, _timeout, _max_response_bytes):
+    def transport(
+        request: Request,
+        _context: ssl.SSLContext,
+        _timeout: float,
+        _max_response_bytes: int,
+    ) -> bytes:
         requests.append(request.full_url)
         return payload
 
@@ -496,11 +550,47 @@ def _read_pointer_rows(path: Path) -> tuple[int, int]:
     return int(versions), int(pointers)
 
 
+def _fixed_source_head(_path: Path) -> str:
+    return "fbe51fd2a422e7bcd8cb2ecb3f9bf35089963535"
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise AssertionError("expected a JSON object")
+    raw_object = cast(dict[object, object], value)
+    if not all(isinstance(key, str) for key in raw_object):
+        raise AssertionError("expected a JSON object")
+    return cast(dict[str, object], value)
+
+
+class _TypedHTTPTestClient(Protocol):
+    def get(
+        self,
+        url: str,
+        params: Mapping[str, str] | None = None,
+    ) -> httpx.Response: ...
+
+
+def _typed_http_test_client(client: TestClient) -> _TypedHTTPTestClient:
+    if not isinstance(client, httpx.Client):
+        raise AssertionError("FastAPI TestClient must use the locked HTTPX client")
+    return cast(_TypedHTTPTestClient, client)
+
+
+def _noop_commit(*_args: object) -> None:
+    return None
+
+
 def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, state = _fixture("positive", monkeypatch)
+    paths, service, state = _fixture("positive", monkeypatch, scheduler_fixture_root)
     caller = _native_caller(paths, service)
+    producer_path = PROJECT_ROOT / "tools/b649_k235_predict.py"
+    assert scheduler.NativeV6CandidateCaller.PINNED_DEPENDENCIES[
+        "tools/b649_k235_predict.py"
+    ] == hashlib.sha256(producer_path.read_bytes()).hexdigest()
     backend = _SchedulerBackend(_target())
     config = _scheduler_config(paths["root"])
     fixed_now = state["clock"]
@@ -509,7 +599,7 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
         config,
         backend,
         clock=lambda: fixed_now,
-        source_head_resolver=lambda _path: "fbe51fd2a422e7bcd8cb2ecb3f9bf35089963535",
+        source_head_resolver=_fixed_source_head,
         native_v6_caller=caller,
     )
     assert first["native_v6"]["status"] == "COMMITTED", first["native_v6"].get("reason")
@@ -529,7 +619,8 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
 
     repository = service.repository
     monkeypatch.setattr(b649_native_forecast, "_default_repository_factory", lambda: repository)
-    with TestClient(create_app()) as client:
+    with TestClient(create_app()) as test_client:
+        client = _typed_http_test_client(test_client)
         response = client.get(
             "/api/b649/native-forecast/current",
             params={
@@ -538,25 +629,27 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
             },
         )
     assert response.status_code == 200
-    body = response.json()
+    body = _json_object(response.json())
+    scope_object = _json_object(body["scope"])
     scope = (
-        body["scope"]["lottery_type"],
-        body["scope"]["target_draw_number"],
-        body["scope"]["target_draw_date"],
-        body["scope"]["forecast_stream_id"],
-        body["scope"]["forecast_stream_version"],
+        scope_object["lottery_type"],
+        scope_object["target_draw_number"],
+        scope_object["target_draw_date"],
+        scope_object["forecast_stream_id"],
+        scope_object["forecast_stream_version"],
     )
     readback = repository.read_current_native(scope)
     assert readback is not None
     assert body["payload"] == json.loads(readback.forecast.payload_bytes)
-    assert body["request_identity"]["version"] == 1
-    assert body["request_identity"]["committed_at"] == readback.committed_at
+    request_identity = _json_object(body["request_identity"])
+    assert request_identity["version"] == 1
+    assert request_identity["committed_at"] == readback.committed_at
 
     second = scheduler.run_scheduler_cycle(
         config,
         backend,
         clock=lambda: fixed_now,
-        source_head_resolver=lambda _path: "fbe51fd2a422e7bcd8cb2ecb3f9bf35089963535",
+        source_head_resolver=_fixed_source_head,
         native_v6_caller=caller,
     )
     assert second["native_v6"]["status"] == "ALREADY_COMMITTED"
@@ -565,10 +658,35 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     assert _read_pointer_rows(service.repository.paths.database) == (1, 1)
 
 
+def test_scheduler_rejects_incorrect_producer_pin_before_output_or_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
+) -> None:
+    paths, service, state = _fixture("incorrect-producer-pin", monkeypatch, scheduler_fixture_root)
+    incorrect_pins = dict(scheduler.NativeV6CandidateCaller.PINNED_DEPENDENCIES)
+    incorrect_pins["tools/b649_k235_predict.py"] = "0" * 64
+    monkeypatch.setattr(
+        scheduler.NativeV6CandidateCaller,
+        "PINNED_DEPENDENCIES",
+        incorrect_pins,
+    )
+    caller = _native_caller(paths, service)
+
+    with pytest.raises(
+        scheduler.NativeV6CandidateRejected,
+        match=r"pinned Native v6 dependency changed: tools/b649_k235_predict\.py",
+    ):
+        caller(_target(), state["clock"])
+
+    assert not paths["output"].exists()
+    assert _read_pointer_rows(service.repository.paths.database) == (0, 0)
+
+
 def test_default_path_is_unchanged_and_due_target_is_due_first(
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, _state = _fixture("default-and-due", monkeypatch)
+    paths, service, _state = _fixture("default-and-due", monkeypatch, scheduler_fixture_root)
     caller = _native_caller(paths, service)
     config = _scheduler_config(paths["root"])
     fixed_now = dt.datetime.now(dt.UTC)
@@ -577,7 +695,7 @@ def test_default_path_is_unchanged_and_due_target_is_due_first(
         config,
         default_backend,
         clock=lambda: fixed_now,
-        source_head_resolver=lambda _path: "fbe51fd2a422e7bcd8cb2ecb3f9bf35089963535",
+        source_head_resolver=_fixed_source_head,
     )
     assert "native_v6" not in default
     assert default_backend.materialize_calls == 1
@@ -594,7 +712,7 @@ def test_default_path_is_unchanged_and_due_target_is_due_first(
         due_config,
         due_backend,
         clock=lambda: fixed_now,
-        source_head_resolver=lambda _path: "fbe51fd2a422e7bcd8cb2ecb3f9bf35089963535",
+        source_head_resolver=_fixed_source_head,
         native_v6_caller=caller,
     )
     assert due["native_v6"]["status"] == "SKIPPED_DUE_FIRST"
@@ -615,8 +733,9 @@ def test_invalid_binding_stale_ranking_and_expired_clock_reject_without_commit(
     case: str,
     message: str,
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, _state = _fixture(f"negative-{case}", monkeypatch)
+    paths, service, _state = _fixture(f"negative-{case}", monkeypatch, scheduler_fixture_root)
     if case == "schedule":
         schedule = json.loads(paths["schedule"].read_text(encoding="utf-8"))
         schedule["scheduled_at"] = "2099-01-01T20:31:00+08:00"
@@ -637,8 +756,11 @@ def test_invalid_binding_stale_ranking_and_expired_clock_reject_without_commit(
 
 def test_tampered_canonical_history_rejects_before_artifact_or_store_pointer(
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, _state = _fixture("tampered-canonical-history", monkeypatch)
+    paths, service, _state = _fixture(
+        "tampered-canonical-history", monkeypatch, scheduler_fixture_root
+    )
     with sqlite3.connect(paths["history"]) as connection:
         connection.execute(
             "UPDATE draws SET main_numbers_json = ? "
@@ -657,8 +779,9 @@ def test_tampered_canonical_history_rejects_before_artifact_or_store_pointer(
 def test_missing_required_input_rejects_without_commit(
     missing: str,
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, _state = _fixture(f"missing-{missing}", monkeypatch)
+    paths, service, _state = _fixture(f"missing-{missing}", monkeypatch, scheduler_fixture_root)
     if missing == "schedule":
         paths["schedule"].unlink()
     elif missing == "ranking":
@@ -672,8 +795,9 @@ def test_missing_required_input_rejects_without_commit(
 
 def test_real_service_rejects_opened_target_without_store_write(
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, state = _fixture("opened-target", monkeypatch)
+    paths, service, state = _fixture("opened-target", monkeypatch, scheduler_fixture_root)
     state["outcome"] = OutcomePresenceAtPrediction.PRESENT
     caller = _native_caller(paths, service)
     with pytest.raises(ForecastTimingError, match="OUTCOME_PRESENT_OR_DEADLINE_REACHED"):
@@ -684,13 +808,16 @@ def test_real_service_rejects_opened_target_without_store_write(
 
 def test_non_fixture_service_database_is_rejected_before_any_read_or_write(
     monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
 ) -> None:
-    paths, _service, _state = _fixture("non-fixture-store", monkeypatch)
+    paths, _service, _state = _fixture(
+        "non-fixture-store", monkeypatch, scheduler_fixture_root
+    )
     outside_service = SimpleNamespace(
         repository=SimpleNamespace(
             paths=SimpleNamespace(database=PROJECT_ROOT / "data/databases/NO_OPEN_TEST.sqlite3")
         ),
-        commit_native_input=lambda *_args: None,
+        commit_native_input=_noop_commit,
     )
     with pytest.raises(scheduler.NativeV6CandidateRejected, match="inside the task fixture root"):
         _native_caller(paths, outside_service)

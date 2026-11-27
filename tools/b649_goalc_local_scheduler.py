@@ -519,16 +519,16 @@ class NativeV6CandidateCaller:
 
     PINNED_DEPENDENCIES: ClassVar[dict[str, str]] = {
         "tools/b649_k235_predict.py": (
-            "ec1ae4c35d87725fbbb9098728ccfe9175577abaaa6bf6322b4d6d22c0a6494f"
+            "0de9f117d27b9a26be91447592b504f497b22b0422d8ae847d7f0fbacede2665"
         ),
         "src/lottolab/infrastructure/pre_outcome_target_operational.py": (
-            "35dbe547862c6b5779afa6e3e9208d4a414857745c0ab689134a618577e54e82"
+            "595ce1d34a433b87205a9a51043447ec522c1db66359d36d0982f41f32a6248f"
         ),
         "src/lottolab/infrastructure/b649_v6_native_input_adapter_candidate.py": (
-            "14750c16c1f46c69e719a975909af4bcc8a7caee23634a3a0377d40610e86893"
+            "df5810511943908806ba12406cb591d5abea865f3a7f01fb07615f5f679d051b"
         ),
         "src/lottolab/infrastructure/b649_live_forecast.py": (
-            "b2176d99918d065729a5141cb554353f925b378cda077a1d7fd8f8f537edd1c4"
+            "c9f9920ead3d179f1261453bc335370036e35807f04a6a2f0e4b4a2ea4f96cd4"
         ),
     }
 
@@ -617,10 +617,14 @@ class NativeV6CandidateCaller:
         provenance = output.get("provenance")
         if not isinstance(native_result, dict) or not isinstance(provenance, dict):
             raise NativeV6CandidateRejected("Producer output is missing native v6 provenance")
-        target_binding = provenance.get("target")
-        strategies = native_result.get("strategies")
-        if not isinstance(target_binding, dict) or not isinstance(strategies, list):
+        native_result = cast(dict[str, object], native_result)
+        provenance = cast(dict[str, object], provenance)
+        target_binding_value = provenance.get("target")
+        strategies_value = native_result.get("strategies")
+        if not isinstance(target_binding_value, dict) or not isinstance(strategies_value, list):
             raise NativeV6CandidateRejected("Producer output has an invalid target or portfolio")
+        target_binding = cast(dict[str, object], target_binding_value)
+        strategy_values = cast(list[object], strategies_value)
         producer_scheduled_at = _parse_aware_datetime(
             str(target_binding.get("scheduled_at")), "Producer scheduled_at"
         )
@@ -637,8 +641,13 @@ class NativeV6CandidateCaller:
             native_result.get("target_rows_selected") is not False
             or native_result.get("strategy_count_generated") != 3
             or native_result.get("ticket_count_generated") != 15
-            or len(strategies) != 3
-            or sum(len(row.get("tickets", [])) for row in strategies if isinstance(row, dict)) != 15
+            or len(strategy_values) != 3
+            or sum(
+                len(cast(Sequence[object], cast(dict[str, object], row).get("tickets", [])))
+                for row in strategy_values
+                if isinstance(row, dict)
+            )
+            != 15
         ):
             raise NativeV6CandidateRejected(
                 "Producer output is not the required 3-strategy, 15-ticket K5 portfolio"
@@ -654,7 +663,7 @@ class NativeV6CandidateCaller:
             "status": "COMMITTED",
             "version": committed_version,
             "producer_invoked": True,
-            "strategy_count": len(strategies),
+            "strategy_count": len(strategy_values),
             "ticket_count": 15,
             "output_path": str(output_path),
         }
@@ -772,8 +781,11 @@ class NativeV6CandidateCaller:
             or not isinstance(observations, list)
         ):
             raise NativeV6CandidateRejected("ranking evidence has no explicit history cutoff")
+        observation_rows = cast(list[object], observations)
         observed_cutoffs = {
-            str(row.get("draw_number")) for row in observations if isinstance(row, dict)
+            str(cast(dict[str, object], row).get("draw_number"))
+            for row in observation_rows
+            if isinstance(row, dict)
         }
         if cutoff not in observed_cutoffs or int(cutoff) >= int(target.draw_number):
             raise NativeV6CandidateRejected("ranking evidence cutoff does not bind to the target")

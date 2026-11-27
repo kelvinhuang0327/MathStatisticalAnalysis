@@ -6,7 +6,7 @@ import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -45,7 +45,7 @@ from lottolab.infrastructure.persistence.research_repository import (
     SQLiteResearchRepository,
 )
 
-STRATEGIES = [
+STRATEGIES: list[dict[str, Any]] = [
     {
         "strategy_id": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
         "strategy_version": "v0.1",
@@ -88,7 +88,23 @@ STRATEGIES = [
 ]
 
 
-def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
+def _table_trigger_statements(
+    connection: sqlite3.Connection,
+    table_name: str,
+) -> list[tuple[str, str]]:
+    rows = connection.execute(
+        "SELECT name, sql FROM sqlite_master "
+        "WHERE type='trigger' AND tbl_name=? AND sql IS NOT NULL ORDER BY name",
+        (table_name,),
+    ).fetchall()
+    return [
+        (name, statement)
+        for name, statement in rows
+        if isinstance(name, str) and isinstance(statement, str)
+    ]
+
+
+def _build_synthetic_fixture() -> tuple[dict[str, Any], dict[str, Any]]:
     strategy_ids = [str(row["strategy_id"]) for row in STRATEGIES]
     adapter_paths = {
         strategy_id: f"fixture://adapters/{index}"
@@ -108,7 +124,7 @@ def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
     ]
     catalog.sort(key=lambda row: str(row["strategy_id"]))
 
-    configs: list[dict[str, object]] = []
+    configs: list[dict[str, Any]] = []
     for index, strategy in enumerate(STRATEGIES):
         strategy_id = str(strategy["strategy_id"])
         stochastic = index == 2
@@ -208,7 +224,7 @@ def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
         "draws": history,
         "sha256": history_sha,
     }
-    effective_rows = [
+    effective_rows: list[dict[str, Any]] = [
         {
             "strategy_id": str(config["strategy_id"]),
             "strategy_version": str(config["strategy_version"]),
@@ -222,9 +238,9 @@ def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
         }
         for config in configs
     ]
-    effective_material = {"strategies": effective_rows}
-    effective = {**effective_material, "sha256": digest(effective_material)}
-    rng_stages = [
+    effective_material: dict[str, Any] = {"strategies": effective_rows}
+    effective: dict[str, Any] = {**effective_material, "sha256": digest(effective_material)}
+    rng_stages: list[dict[str, Any]] = [
         {
             "strategy_id": str(config["strategy_id"]),
             "stage": "NATIVE_GENERATION",
@@ -240,7 +256,7 @@ def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
         }
         for config in configs
     ]
-    observations = [
+    observations: list[dict[str, Any]] = [
         {
             "strategy_id": str(config["strategy_id"]),
             "strategy_version": str(config["strategy_version"]),
@@ -271,7 +287,7 @@ def _build_synthetic_fixture() -> tuple[dict[str, object], dict[str, object]]:
         "stages": rng_stages,
         "reproducibility_boundary": "FIXED_SYNTHETIC_INPUTS_CODE_RUNTIME_CONFIG",
     }
-    native_strategies = []
+    native_strategies: list[dict[str, Any]] = []
     for rank, strategy in enumerate(STRATEGIES, start=1):
         native_strategies.append(
             {
@@ -365,7 +381,10 @@ def _setup_service(
         ) -> SimpleNamespace:
             return SimpleNamespace(presence=outcome_presence)
 
-    monkeypatch.setattr(live.B649LiveForecastService, "_schedule", lambda _self: record)
+    def fixture_schedule(_service: B649LiveForecastService) -> SimpleNamespace:
+        return record
+
+    monkeypatch.setattr(live.B649LiveForecastService, "_schedule", fixture_schedule)
     monkeypatch.setattr(live, "SQLiteOfficialOutcomePresenceProbe", StubOutcomeProbe)
 
     service = B649LiveForecastService(
@@ -405,7 +424,7 @@ def test_valid_commit_fixture_persists_native_version_and_advances_pointer(
     assert result.run_id.startswith("live-")
 
     # Inspect the persisted SQLite database rows directly.
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         conn.row_factory = sqlite3.Row
         versions = conn.execute("SELECT * FROM research_live_forecast_versions").fetchall()
         assert len(versions) == 1
@@ -522,7 +541,7 @@ def test_idempotent_retry_returns_existing_without_new_row_or_pointer_move(
     assert second.payload_sha256 == first.payload_sha256
 
     # Verify version count in DB is still 1.
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 1
         ptr_version = conn.execute(
@@ -556,7 +575,7 @@ def test_request_conflict_same_request_id_different_payload_is_rejected(
         service.commit_native_input(native, conflicting_context)
 
     # DB remains unchanged: 1 version, pointer at 1.
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 1
         ptr_version = conn.execute(
@@ -580,7 +599,7 @@ def test_schedule_deadline_exceeded_at_call_time_is_rejected(
     with pytest.raises(ForecastTimingError, match="OUTCOME_PRESENT_OR_DEADLINE_REACHED"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
         pointers = conn.execute(
@@ -608,7 +627,7 @@ def test_generation_finished_after_deadline_is_rejected(
     with pytest.raises(ForecastTimingError, match="OUTCOME_PRESENT_OR_DEADLINE_REACHED"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
         pointers = conn.execute(
@@ -634,7 +653,7 @@ def test_official_outcome_present_is_rejected(
     with pytest.raises(ForecastTimingError, match="OUTCOME_PRESENT_OR_DEADLINE_REACHED"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
         pointers = conn.execute(
@@ -658,7 +677,7 @@ def test_target_draw_number_mismatch_with_schedule_is_rejected(
     with pytest.raises(ForecastTimingError, match="CANONICAL_TARGET_OR_SCHEDULE_CHANGED"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
 
@@ -677,7 +696,7 @@ def test_schedule_authority_sha_mismatch_is_rejected(
     with pytest.raises(ForecastTimingError, match="CANONICAL_TARGET_OR_SCHEDULE_CHANGED"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
 
@@ -696,7 +715,7 @@ def test_invalid_input_schema_rejected_by_adapter_before_writer(
     with pytest.raises(ValueError, match="unsupported native input schema"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
 
@@ -714,7 +733,7 @@ def test_commit_clock_predating_generation_is_rejected_by_writer(
     with pytest.raises(ResearchConflictError, match="commit clock predates native execution"):
         service.commit_native_input(native, context)
 
-    with sqlite3.connect(f"file:{repo._paths.database}?mode=ro", uri=True) as conn:
+    with sqlite3.connect(f"file:{repo.paths.database}?mode=ro", uri=True) as conn:
         count = conn.execute("SELECT count(*) FROM research_live_forecast_versions").fetchone()[0]
         assert count == 0
 
@@ -745,7 +764,7 @@ def test_v5_to_v6_migration_preserves_committed_native_identity_and_pointer(
     service, repo = _setup_service(tmp_path, monkeypatch, clock_time=clock_time)
     native, context = _build_synthetic_fixture()
     committed = service.commit_native_input(native, context)
-    database = repo._paths.database
+    database = repo.paths.database
     database_inode = database.stat().st_ino
 
     def read_committed_state() -> tuple[tuple[tuple[object, ...], ...], ...]:
@@ -789,17 +808,19 @@ def test_v5_to_v6_migration_preserves_committed_native_identity_and_pointer(
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA foreign_keys = OFF")
         connection.execute("BEGIN IMMEDIATE")
-        for statement in schema.V6_MIGRATION_STATEMENTS[1:]:
-            trigger_name = schema._object_name(statement)
+        for trigger_name, _statement in _table_trigger_statements(
+            connection, "research_native_ticket_evidence"
+        ):
             connection.execute(f'DROP TRIGGER "{trigger_name}"')
         connection.execute("DROP TABLE research_native_ticket_evidence")
 
-        migration_triggers = schema._append_only_trigger_statements("research_schema_migrations")
-        for statement in migration_triggers:
-            trigger_name = schema._object_name(statement)
+        migration_triggers = _table_trigger_statements(
+            connection, "research_schema_migrations"
+        )
+        for trigger_name, _statement in migration_triggers:
             connection.execute(f'DROP TRIGGER "{trigger_name}"')
         connection.execute("DELETE FROM research_schema_migrations WHERE version = 6")
-        for statement in migration_triggers:
+        for _trigger_name, statement in migration_triggers:
             connection.execute(statement)
 
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
@@ -824,7 +845,7 @@ def test_v5_to_v6_migration_preserves_committed_native_identity_and_pointer(
     assert v6_table is None
     assert database.stat().st_ino == database_inode
 
-    schema.initialize_schema(repo._paths)
+    schema.initialize_schema(repo.paths)
 
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
         v6_migration = connection.execute(
@@ -845,4 +866,4 @@ def test_v5_to_v6_migration_preserves_committed_native_identity_and_pointer(
     assert read_committed_state() == existing_state
     assert evidence_count == 0
     assert database.stat().st_ino == database_inode
-    assert schema.verify_schema_read_only(repo._paths) is True
+    assert schema.verify_schema_read_only(repo.paths) is True

@@ -22,11 +22,11 @@ import platform
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, SupportsInt, cast
 
 # Force local worktree roots onto sys.path before any other imports
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,11 +57,11 @@ from lottolab.domain.prospective_observer import (  # noqa: E402
 from lottolab.domain.research_live_forecast import (  # noqa: E402
     canonical_json,
 )
-from lottolab.infrastructure.persistence.project_database_paths import (  # noqa: E402
-    project_database_directory,
-)
 from lottolab.infrastructure.persistence.draw_schema import (  # noqa: E402
     LocalDataPaths,
+)
+from lottolab.infrastructure.persistence.project_database_paths import (  # noqa: E402
+    project_database_directory,
 )
 from lottolab.infrastructure.pre_outcome_target_operational import (  # noqa: E402
     OPERATIONAL_CAUSAL_HISTORY_SCHEMA_VERSION,
@@ -317,6 +317,15 @@ def _history_fingerprint(history: Sequence[Draw]) -> str:
     ).hexdigest()
 
 
+def _string_keyed_json_object(value: object) -> dict[str, object] | None:
+    if not isinstance(value, dict):
+        return None
+    mapping = cast(dict[object, object], value)
+    if not all(isinstance(key, str) for key in mapping):
+        return None
+    return cast(dict[str, object], mapping)
+
+
 def _resolve_adapter_source(
     descriptor: Any,
     override_mapping: Mapping[str, Any] | None = None,
@@ -530,14 +539,17 @@ def build_v6_provenance_output(
     observations = ranking_evidence.get("observations")
     if not isinstance(observations, list):
         raise ValueError("ranking evidence observations must be a list")
-    obs_order = [
-        (str(item.get("strategy_id", "")), str(item.get("draw_number", "")))
-        for item in observations
-        if isinstance(item, dict)
-    ]
+    observation_rows = cast(list[object], observations)
+    obs_order: list[tuple[str, str]] = []
+    for item in observation_rows:
+        row = _string_keyed_json_object(item)
+        if row is not None:
+            obs_order.append(
+                (str(row.get("strategy_id", "")), str(row.get("draw_number", "")))
+            )
     if obs_order != sorted(obs_order):
         raise ValueError("ranking observations must use the v6 canonical order")
-    obs_digest = digest(observations)
+    obs_digest = digest(observation_rows)
     if ranking_evidence.get("evidence_payload_sha256") != obs_digest:
         raise ValueError("ranking evidence payload SHA mismatch")
 
@@ -564,7 +576,7 @@ def build_v6_provenance_output(
     if not history_sha:
         raise ValueError("causal history SHA is required")
 
-    history_snapshot = {
+    history_snapshot: dict[str, Any] = {
         "reference": f"research-live-history:sha256:{history_sha}",
         "draws": draws_list,
         "sha256": history_sha,
@@ -639,31 +651,40 @@ def build_v6_provenance_output(
         if not src_path or not src_sha:
             raise ValueError(f"adapter source path and SHA are required for {strategy_id}")
 
-        rng_semantics = entry.get("determinism_seed")
-        if rng_semantics is None and desc is not None:
-            rng_semantics = _resolve_seed_metadata(desc, causal_history_rows)
+        rng_semantics_value = entry.get("determinism_seed")
+        if rng_semantics_value is None and desc is not None:
+            rng_semantics_value = _resolve_seed_metadata(desc, causal_history_rows)
         if (
-            rng_semantics is None
-            or not isinstance(rng_semantics, dict)
-            or "behavior" not in rng_semantics
+            rng_semantics_value is None
+            or not isinstance(rng_semantics_value, dict)
+            or "behavior" not in rng_semantics_value
         ):
             raise ValueError(f"RNG identity is required for {strategy_id}")
+        rng_semantics = cast(dict[str, object], rng_semantics_value)
 
         raw_tickets = entry.get("tickets", [])
-        if len(raw_tickets) != native_k:
+        if len(cast(Sized, raw_tickets)) != native_k:
             raise ValueError(
                 f"expected {native_k} native tickets for {strategy_id}, got {len(raw_tickets)}"
             )
 
         formatted_tickets: list[dict[str, Any]] = []
-        for pos, t in enumerate(raw_tickets, start=1):
-            emitted = t.get("emitted_main_numbers")
+        for pos, ticket_value in enumerate(cast(Iterable[object], raw_tickets), start=1):
+            t = cast(Mapping[str, Any], ticket_value)
+            emitted_value = t.get("emitted_main_numbers")
             if (
-                not isinstance(emitted, list)
-                or len(emitted) != 6
-                or any(type(n) is not int or not 1 <= n <= 49 for n in emitted)
-                or len(set(emitted)) != 6
+                not isinstance(emitted_value, list)
+                or len(cast(Sized, emitted_value)) != 6
+                or any(
+                    type(number) is not int or not 1 <= number <= 49
+                    for number in cast(list[object], emitted_value)
+                )
             ):
+                raise ValueError(
+                    f"invalid six-number native ticket for {strategy_id} at position {pos}"
+                )
+            emitted = cast(list[int], emitted_value)
+            if len(set(emitted)) != 6:
                 raise ValueError(
                     f"invalid six-number native ticket for {strategy_id} at position {pos}"
                 )
@@ -720,12 +741,14 @@ def build_v6_provenance_output(
             seed_val = rng_semantics.get("seed")
             if seed_val is None:
                 raise ValueError(f"seed required for seeded stochastic strategy {strategy_id}")
-            seeds[strategy_id] = int(seed_val)
+            seeds[strategy_id] = int(
+                cast(SupportsInt | str | bytes | bytearray, seed_val)
+            )
 
     catalog_list.sort(key=lambda item: str(item["strategy_id"]))
     generation_configs.sort(key=lambda item: str(item["strategy_id"]))
 
-    effective_rows = []
+    effective_rows: list[dict[str, Any]] = []
     for config in generation_configs:
         strategy_id = str(config["strategy_id"])
         descriptor = descriptors_map.get(strategy_id)
@@ -749,7 +772,7 @@ def build_v6_provenance_output(
         "sha256": digest({"strategies": effective_rows}),
     }
 
-    rng_stages = [
+    rng_stages: list[dict[str, Any]] = [
         {
             "strategy_id": str(config["strategy_id"]),
             "stage": "NATIVE_GENERATION",
@@ -1478,9 +1501,9 @@ def produce_v6_native_prediction(
 
     generation_started_at = datetime.now(UTC).isoformat()
     if raw_predictions_override is not None and "k5" in raw_predictions_override:
-        k5_entries = raw_predictions_override["k5"]["entries"]
+        k5_entries: list[dict[str, Any]] = raw_predictions_override["k5"]["entries"]
     else:
-        k5_entries = []
+        k5_entries: list[dict[str, Any]] = []
         for slot in k5_slots:
             strategy_id = cast(str, slot["strategy_id"])
             desc = dmap[strategy_id]

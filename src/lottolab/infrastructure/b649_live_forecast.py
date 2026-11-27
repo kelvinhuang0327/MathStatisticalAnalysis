@@ -683,15 +683,15 @@ def _bind_native_input_to_store(forecast: LiveForecastInput) -> LiveForecastInpu
     by_k: dict[int, tuple[dict[str, object], dict[str, object]]] = {}
     for lrow, prow in zip(lineage_rows, payload_rows, strict=True):
         by_k.setdefault(cast(int, lrow["native_k"]), (lrow, prow))
-    new_lineage: list[dict[str, object]] = []
-    new_payload: list[dict[str, object]] = []
+    new_lineage: list[Mapping[str, object]] = []
+    new_payload: list[Mapping[str, object]] = []
     for k in required_ks:
         if k in by_k:
             lrow, prow = dict(by_k[k][0]), by_k[k][1]
             lrow["selector_status"] = "EXECUTED"
         else:
             status = "UNAVAILABLE_NO_CANONICAL_NATIVE_STRATEGY"
-            lrow = {
+            lrow: Mapping[str, object] = {
                 "native_k": k,
                 "status": status,
                 "tickets": [],
@@ -703,7 +703,7 @@ def _bind_native_input_to_store(forecast: LiveForecastInput) -> LiveForecastInpu
                 "evidence_payload_sha256": evidence_sha,
                 "constructor_status": "NOT_EXECUTED",
             }
-            prow = {
+            prow: Mapping[str, object] = {
                 "bucket": f"K{k}",
                 "native_k": k,
                 "status": status,

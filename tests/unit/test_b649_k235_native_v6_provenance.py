@@ -26,9 +26,9 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 from typing import Any
 
 import pytest
@@ -37,9 +37,8 @@ from tools.b649_k235_predict import (
     PREDICTION_SCHEMA_VERSION,
     REPO_ROOT,
     Draw,
-    _load_causal_draws,
-    _resolve_seed_metadata,
     build_v6_provenance_output,
+    load_causal_draws,
     main,
     produce_v6_native_prediction,
     run_prediction,
@@ -72,7 +71,7 @@ from lottolab.infrastructure.persistence.draw_schema import (
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
-ADAPTER_ADOPTED_SHA256 = "14750c16c1f46c69e719a975909af4bcc8a7caee23634a3a0377d40610e86893"
+ADAPTER_ADOPTED_SHA256 = "df5810511943908806ba12406cb591d5abea865f3a7f01fb07615f5f679d051b"
 PRODUCER_OBSERVED_SHA256 = "87929fd644d30a5c9daa4abbc0ec07207ea1bae7927fc4e774e542bc9008d730"
 
 
@@ -84,7 +83,7 @@ def _create_synthetic_prediction_env(tmp_path: Path) -> tuple[Path, Path]:
     base_date = datetime.date(2025, 1, 1)
     with sqlite3.connect(db_path) as conn:
         offsets = [0, 7, 14, 21, 28, 35]
-        rows = []
+        rows: list[tuple[str, str, list[int], list[int]]] = []
         for i in range(505):
             dnum = str(114999593 + i)
             ddate = (base_date + datetime.timedelta(days=i)).isoformat()
@@ -204,7 +203,7 @@ def _make_ranking_evidence(
     strategy_ids: list[str],
     draw_numbers: list[str],
 ) -> dict[str, Any]:
-    observations = []
+    observations: list[dict[str, Any]] = []
     for sid in sorted(strategy_ids):
         for dnum in draw_numbers:
             observations.append(
@@ -301,7 +300,7 @@ def test_ac03_native_fidelity_15_tickets_no_dedup(tmp_path: Path) -> None:
     assert len(native["strategies"]) == 3
 
     total_tickets = 0
-    all_tickets = []
+    all_tickets: list[list[int]] = []
     for s_idx, strat in enumerate(native["strategies"], start=1):
         assert strat["rank"] == s_idx
         assert strat["native_k"] == 5
@@ -348,7 +347,9 @@ def test_ac04_causal_history_snapshot(
     original_open = authority_module.open_database
 
     @contextmanager
-    def traced_open(paths: LocalDataPaths, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+    def traced_open(
+        paths: LocalDataPaths, *, read_only: bool = False
+    ) -> Generator[sqlite3.Connection]:
         with original_open(paths, read_only=read_only) as connection:
             connection.set_trace_callback(statements.append)
             yield connection
@@ -484,7 +485,7 @@ def test_native_v6_rejects_missing_canonical_schema_or_hash_without_artifact(
     @contextmanager
     def raw_read_only_open(
         _paths: LocalDataPaths, *, read_only: bool = False
-    ) -> Iterator[sqlite3.Connection]:
+    ) -> Generator[sqlite3.Connection]:
         assert read_only
         connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         connection.execute("PRAGMA query_only=ON")
@@ -727,7 +728,7 @@ def test_ac10_invalid_inputs_rejected(tmp_path: Path) -> None:
     catalog = production_catalog()
     dmap = {d.strategy_id: d for d in catalog.list(lottery_type=LotteryType.BIG_LOTTO)}
 
-    k5_entries = [
+    k5_entries: list[dict[str, Any]] = [
         {
             "rank": 1,
             "strategy_id": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
@@ -764,7 +765,7 @@ def test_ac10_invalid_inputs_rejected(tmp_path: Path) -> None:
     ]
 
     sched = _make_schedule_binding()
-    sids = [e["strategy_id"] for e in k5_entries]
+    sids = [str(e["strategy_id"]) for e in k5_entries]
     rank_ev = _make_ranking_evidence(sids, ["115000096", "115000097"])
 
     base_args: dict[str, Any] = {
@@ -835,11 +836,11 @@ def test_ac11_replay_identity_repeat_and_no_collision(tmp_path: Path) -> None:
     fixed_started = "2026-10-16T10:00:00.000000Z"
     fixed_finished = "2026-10-16T10:00:01.000000Z"
 
-    draws, causal_history = _load_causal_draws(db_path, "115000097", "115000098")
+    draws, causal_history = load_causal_draws(db_path, "115000097", "115000098")
     catalog = production_catalog()
     dmap = {d.strategy_id: d for d in catalog.list(lottery_type=LotteryType.BIG_LOTTO)}
 
-    k5_entries = []
+    k5_entries: list[dict[str, Any]] = []
     registry = ExecutableRegistry(catalog)
     for rank, sid in enumerate(k5_ids, start=1):
         adapter_cls = registry.load_adapter(sid)
@@ -852,7 +853,6 @@ def test_ac11_replay_identity_repeat_and_no_collision(tmp_path: Path) -> None:
                 "strategy_version": dmap[sid].version,
                 "native_ticket_count": 5,
                 "tickets": [{"emitted_main_numbers": list(b.emitted_main_numbers)} for b in bets],
-                "determinism_seed": _resolve_seed_metadata(dmap[sid], causal_history),
             }
         )
 

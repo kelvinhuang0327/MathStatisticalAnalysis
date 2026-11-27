@@ -52,7 +52,7 @@ def _object(value: object, label: str) -> dict[str, object]:
 def _array(value: object, label: str) -> list[object]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be an array")
-    return value
+    return cast(list[object], value)
 
 
 def _text(value: object, label: str) -> str:
@@ -197,22 +197,29 @@ def _native_rows(
             if ticket.get("position") != expected_position:
                 raise ValueError(f"native ticket position gap or reorder: {strategy_id}")
             numbers = ticket.get("emitted_main_numbers")
-            if (
-                not isinstance(numbers, list)
-                or len(numbers) != 6
-                or any(type(number) is not int or not 1 <= number <= 49 for number in numbers)
-                or len(set(numbers)) != 6
+            if not isinstance(numbers, list):
+                raise ValueError(
+                    f"invalid six-number native ticket: {strategy_id}/{expected_position}"
+                )
+            number_values = cast(list[object], numbers)
+            if len(number_values) != 6 or any(
+                type(number) is not int or not 1 <= number <= 49 for number in number_values
             ):
                 raise ValueError(
                     f"invalid six-number native ticket: {strategy_id}/{expected_position}"
                 )
-            if ticket.get("legal_main_numbers", numbers) != numbers:
+            typed_numbers = cast(list[int], number_values)
+            if len(set(typed_numbers)) != 6:
+                raise ValueError(
+                    f"invalid six-number native ticket: {strategy_id}/{expected_position}"
+                )
+            if ticket.get("legal_main_numbers", number_values) != number_values:
                 raise ValueError(
                     f"emitted/legal ticket mismatch: {strategy_id}/{expected_position}"
                 )
             if ticket.get("predicted_special_number") is not None:
                 raise ValueError("BIG_LOTTO native ticket cannot include a special number")
-            kept_numbers = cast(list[int], numbers)
+            kept_numbers = typed_numbers
             positions.append({"position": expected_position, "numbers": kept_numbers})
             tickets.append(kept_numbers)
         total_tickets += len(tickets)
@@ -335,8 +342,10 @@ def adapt_native_input(
     if observation_order != sorted(observation_order):
         raise ValueError("ranking observations must use the v6 canonical order")
     seeds = _object(context["seeds"], "seeds")
-    if any(not isinstance(key, str) or type(value) is not int for key, value in seeds.items()):
-        raise ValueError("seed inventory must map strategy IDs to exact integers")
+    for key, value in seeds.items():
+        key_value: object = key
+        if type(key_value) is not str or type(value) is not int:
+            raise ValueError("seed inventory must map strategy IDs to exact integers")
     config_rows_by_id = {
         str(_object(item, "generation config")["strategy_id"]): _object(item, "generation config")
         for item in configs
@@ -419,8 +428,8 @@ def adapt_native_input(
         {"forecast_bundle_id": identity.bundle_id, "source_execution": source_identity}
     )
 
-    buckets: list[dict[str, object]] = []
-    lineage: list[dict[str, object]] = []
+    buckets: list[Mapping[str, object]] = []
+    lineage: list[Mapping[str, object]] = []
     configs_by_id = config_rows_by_id
     for strategy, positions in zip(native_strategies, native_positions, strict=True):
         strategy_id = cast(str, strategy["strategy_id"])
@@ -470,7 +479,7 @@ def adapt_native_input(
         )
     # The v6 payload contract has an explicit unavailable K20 authority row.
     # It is structural metadata, not a generated or filled ticket.
-    k20_bucket = {
+    k20_bucket: Mapping[str, object] = {
         "bucket": "K20",
         "native_k": 20,
         "status": "UNAVAILABLE_NO_CANONICAL_NATIVE_K20_STRATEGY",

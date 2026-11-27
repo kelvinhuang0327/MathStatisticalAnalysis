@@ -119,6 +119,7 @@ def _seed_causal_history_database(data_root: Path, draws: Sequence[ReplayDraw]) 
             ),
         )
         for draw in draws:
+            assert draw.special_number is not None
             connection.execute(
                 """
                 INSERT INTO draws (

@@ -40,6 +40,26 @@ def _mutable_connection(paths: ResearchDataPaths) -> sqlite3.Connection:
     return sqlite3.connect(str(paths.database))
 
 
+def _skip_git_boundary_for_canonical_path(_path: Path) -> None:
+    return None
+
+
+def _table_trigger_statements(
+    connection: sqlite3.Connection,
+    table_name: str,
+) -> list[tuple[str, str]]:
+    rows = connection.execute(
+        "SELECT name, sql FROM sqlite_master "
+        "WHERE type='trigger' AND tbl_name=? AND sql IS NOT NULL ORDER BY name",
+        (table_name,),
+    ).fetchall()
+    return [
+        (name, statement)
+        for name, statement in rows
+        if isinstance(name, str) and isinstance(statement, str)
+    ]
+
+
 def test_canonical_locator_has_durable_default_and_fixed_sibling_filename(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -47,7 +67,11 @@ def test_canonical_locator_has_durable_default_and_fixed_sibling_filename(
     home = tmp_path.resolve() / "owner-home"
     # The candidate lives inside the canonical checkout, so isolate only the
     # host-worktree boundary guard while checking its default path behavior.
-    monkeypatch.setattr(schema, "_reject_git_worktree_path", lambda _path: None)
+    monkeypatch.setattr(
+        schema,
+        "_reject_git_worktree_path",
+        _skip_git_boundary_for_canonical_path,
+    )
 
     paths = resolve_research_data_paths(environ={}, home=home)
 
@@ -304,17 +328,19 @@ def test_v5_to_v6_migration_preserves_existing_data_and_database_file(
     with sqlite3.connect(paths.database) as connection:
         connection.execute("PRAGMA foreign_keys = OFF")
         connection.execute("BEGIN IMMEDIATE")
-        for statement in schema.V6_MIGRATION_STATEMENTS[1:]:
-            trigger_name = schema._object_name(statement)
+        for trigger_name, _statement in _table_trigger_statements(
+            connection, "research_native_ticket_evidence"
+        ):
             connection.execute(f'DROP TRIGGER "{trigger_name}"')
         connection.execute("DROP TABLE research_native_ticket_evidence")
 
-        migration_triggers = schema._append_only_trigger_statements("research_schema_migrations")
-        for statement in migration_triggers:
-            trigger_name = schema._object_name(statement)
+        migration_triggers = _table_trigger_statements(
+            connection, "research_schema_migrations"
+        )
+        for trigger_name, _statement in migration_triggers:
             connection.execute(f'DROP TRIGGER "{trigger_name}"')
         connection.execute("DELETE FROM research_schema_migrations WHERE version = 6")
-        for statement in migration_triggers:
+        for _trigger_name, statement in migration_triggers:
             connection.execute(statement)
 
     with sqlite3.connect(paths.database) as connection:

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
+from typing import Any
 
 import pytest
 
@@ -13,18 +13,9 @@ from lottolab.domain.b649_next_undrawn_forecast import (
 )
 from lottolab.domain.prospective_observer import ProducerDependency, ProducerFingerprint
 from lottolab.domain.research_live_forecast import NATIVE_STREAM_VERSION, canonical_json
+from lottolab.infrastructure.b649_v6_native_input_adapter_candidate import adapt_native_input
 
-if (
-    importlib.util.find_spec("lottolab.infrastructure.b649_v6_native_input_adapter_candidate")
-    is not None
-):
-    from lottolab.infrastructure.b649_v6_native_input_adapter_candidate import (
-        adapt_native_input,
-    )
-else:
-    from native_input_adapter_candidate import adapt_native_input
-
-STRATEGIES = [
+STRATEGIES: list[dict[str, Any]] = [
     {
         "strategy_id": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
         "strategy_version": "v0.1",
@@ -67,7 +58,7 @@ STRATEGIES = [
 ]
 
 
-def _fixture() -> tuple[dict[str, object], dict[str, object]]:
+def _fixture() -> tuple[dict[str, Any], dict[str, Any]]:
     strategy_ids = [str(row["strategy_id"]) for row in STRATEGIES]
     adapter_paths = {
         strategy_id: f"fixture://adapters/{index}"
@@ -87,7 +78,7 @@ def _fixture() -> tuple[dict[str, object], dict[str, object]]:
     ]
     catalog.sort(key=lambda row: str(row["strategy_id"]))
 
-    configs: list[dict[str, object]] = []
+    configs: list[dict[str, Any]] = []
     for index, strategy in enumerate(STRATEGIES):
         strategy_id = str(strategy["strategy_id"])
         stochastic = index == 2
@@ -186,7 +177,7 @@ def _fixture() -> tuple[dict[str, object], dict[str, object]]:
         "draws": history,
         "sha256": history_sha,
     }
-    effective_rows = [
+    effective_rows: list[dict[str, Any]] = [
         {
             "strategy_id": str(config["strategy_id"]),
             "strategy_version": str(config["strategy_version"]),
@@ -199,8 +190,8 @@ def _fixture() -> tuple[dict[str, object], dict[str, object]]:
         }
         for config in configs
     ]
-    effective_material = {"strategies": effective_rows}
-    effective = {**effective_material, "sha256": digest(effective_material)}
+    effective_material: dict[str, Any] = {"strategies": effective_rows}
+    effective: dict[str, Any] = {**effective_material, "sha256": digest(effective_material)}
     rng_stages = [
         {
             "strategy_id": str(config["strategy_id"]),
@@ -246,7 +237,7 @@ def _fixture() -> tuple[dict[str, object], dict[str, object]]:
         "stages": rng_stages,
         "reproducibility_boundary": "FIXED_SYNTHETIC_INPUTS_CODE_RUNTIME_CONFIG",
     }
-    native_strategies = []
+    native_strategies: list[dict[str, Any]] = []
     for rank, strategy in enumerate(STRATEGIES, start=1):
         native_strategies.append(
             {
@@ -314,7 +305,9 @@ def test_complete_synthetic_input_executes_adapter_and_passes_v6_validator() -> 
     assert forecast.original["generation_finished_at"] == context["generation_finished_at"]
     assert forecast.target["target_draw_number"] == "990000003"
     assert forecast.target["data_cutoff"] == "990000002"
-    source_execution = json.loads(forecast.original["source_execution_json"])
+    source_execution_json = forecast.original["source_execution_json"]
+    assert isinstance(source_execution_json, str)
+    source_execution = json.loads(source_execution_json)
     assert source_execution["commit"] == "1" * 40
     assert source_execution["tree"] == "2" * 40
     payload = json.loads(forecast.payload_bytes)
@@ -455,7 +448,9 @@ def test_identity_and_effective_payload_digest_are_stable_and_scope_bound() -> N
     other_source_context = copy.deepcopy(context)
     other_source_context["source_execution"]["tree"] = "4" * 40
     other_source = adapt_native_input(copy.deepcopy(native), other_source_context)
-    assert json.loads(other_source.original["source_execution_json"])["tree"] == "4" * 40
+    source_execution_json = other_source.original["source_execution_json"]
+    assert isinstance(source_execution_json, str)
+    assert json.loads(source_execution_json)["tree"] == "4" * 40
     assert (other_source.request_id, other_source.payload_sha256) != (
         first.request_id,
         first.payload_sha256,

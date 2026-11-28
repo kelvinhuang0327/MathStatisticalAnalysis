@@ -176,6 +176,48 @@ def make_request(
     )
 
 
+def _request_with_draw_numbers(
+    request: ForecastRequest, draw_numbers: tuple[str, ...]
+) -> ForecastRequest:
+    assert len(draw_numbers) == len(request.history)
+    history = tuple(
+        replace(draw, draw_number=draw_number)
+        for draw, draw_number in zip(request.history, draw_numbers, strict=True)
+    )
+    index_by_original_draw = {
+        draw.draw_number: index for index, draw in enumerate(request.history)
+    }
+    descriptors = {descriptor.strategy_id: descriptor for descriptor in request.catalog}
+    observations = tuple(
+        replace(
+            observation,
+            draw_number=history[index_by_original_draw[observation.draw_number]].draw_number,
+            causal_history_sha256=history_ref(
+                history[: index_by_original_draw[observation.draw_number]]
+            ).history_sha256,
+            generation_config_sha256=native_generation_config(
+                descriptors[observation.strategy_id],
+                history[: index_by_original_draw[observation.draw_number]],
+            ).sha256,
+        )
+        for observation in request.observations
+    )
+    return replace(
+        request,
+        target=replace(
+            request.target,
+            draw_number=f"{int(draw_numbers[-1]) + 1:09d}",
+        ),
+        history=history,
+        history_authority=history_ref(history),
+        required_cutoff=draw_numbers[-1],
+        generation_configs=tuple(
+            native_generation_config(descriptor, history) for descriptor in request.catalog
+        ),
+        observations=observations,
+    )
+
+
 class Generator:
     def __init__(
         self,
@@ -242,6 +284,25 @@ def test_full_official_ranking_uses_special_number_and_diagnostics_cannot_select
     assert after.bundle.identity == before.bundle.identity
     assert after.bundle.payload_sha256 != before.bundle.payload_sha256
     assert generator.calls[0][0] == "fixture_z"
+
+
+@pytest.mark.parametrize(
+    ("last_draw_number", "expected_winner"),
+    (("103000080", False), ("103000081", True)),
+)
+def test_evaluate_evidence_uses_each_historical_target_draw_rule(
+    last_draw_number: str, expected_winner: bool
+):
+    first_number = int(last_draw_number) - 5
+    request = _request_with_draw_numbers(
+        make_request(),
+        tuple(f"{first_number + index:09d}" for index in range(6)),
+    )
+
+    evidence = evaluate_evidence(request)[0]
+
+    assert evidence.observations[-1].draw_number == last_draw_number
+    assert evidence.observations[-1].official_any_prize is expected_winner
 
 
 def test_exact_equal_rates_tie_and_strategy_id_only_selects_display_output():
@@ -733,7 +794,7 @@ def test_one_incompatible_row_prevents_partial_ranking_and_denominator_shrinkage
     def forbidden(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("incompatible evidence reached prize scoring or ranking")
 
-    monkeypatch.setattr(app, "evaluate_lottery_prize", forbidden)
+    monkeypatch.setattr(app, "evaluate_historical_lottery_prize", forbidden)
     monkeypatch.setattr(app, "rank_candidates", forbidden)
     with pytest.raises(ForecastContractError, match="REPLAY_HISTORY_OR_GENERATION"):
         prepare_forecast(request, Generator())

@@ -29,7 +29,7 @@ RESEARCH_SCRIPT_SHA256 = "36070e242ffd78d1cb7dc412e0ab2360b29ea10a20cd85a171e03b
 # (RESEARCH_SCRIPT_SHA256), using the same deterministic draw fixture as its
 # causal-isolation unit test. Targets intentionally differ from cutoff + 1.
 # Indices 878, 1097, and 1316 are first/middle/last.
-_GOLDEN = {
+_GOLDEN: dict[int, dict[str | int, str | tuple[tuple[int, ...], ...]]] = {
     878: {
         "target": "100000900",
         2: ((15, 18, 20, 21, 23, 30), (11, 27, 28, 32, 42, 43)),
@@ -84,7 +84,10 @@ def _assert_legal_disjoint(tickets: tuple[tuple[int, ...], ...], count: int) -> 
 
 
 def _through_replay_caller(
-    adapter_type, history: tuple[CausalDrawRow, ...], target_id: str
+    adapter_type: type[BigLottoCausalWeightedSubsetOddsK2Adapter]
+    | type[BigLottoCausalWeightedSubsetOddsK3Adapter],
+    history: tuple[CausalDrawRow, ...],
+    target_id: str,
 ) -> tuple[tuple[int, ...], ...]:
     binding = binding_from_implementation(adapter_type())
     replay_history = tuple(
@@ -129,6 +132,7 @@ def test_strategy_identity_and_versions_are_fixed() -> None:
 def test_first_middle_last_match_pinned_research_tickets(index: int) -> None:
     history = _history(index)
     target_draw_id = _GOLDEN[index]["target"]
+    assert isinstance(target_draw_id, str)
     assert int(target_draw_id) - int(history[-1].draw) > 1
     for adapter_type, count in _ADAPTERS:
         adapter = adapter_type()

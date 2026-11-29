@@ -99,7 +99,7 @@ def weighted_subset_cohort(
     by_id = {draw.draw_number: draw for draw in draws}
     if len(by_id) != len(draws):
         raise ValueError("duplicate draw identity in source snapshot")
-    selected = []
+    selected: list[ReplayDraw] = []
     for draw_id, (draw_date, _) in ordered:
         draw = by_id.get(draw_id)
         if draw is None or draw.draw_date.isoformat() != draw_date:
@@ -953,24 +953,25 @@ def main(
             raise ValueError("max_cells must be positive")
         before_source_hash = source_database_hash(source)
         draws = load_draw_snapshot(source, lottery_type)
-        cohort_draws = (
-            weighted_subset_cohort(draws, args.weighted_subset_cohort_csv)
-            if uses_weighted
-            else None
-        )
+        cohort_draws: tuple[ReplayDraw, ...] | None = None
+        if uses_weighted:
+            assert args.weighted_subset_cohort_csv is not None
+            cohort_draws = weighted_subset_cohort(draws, args.weighted_subset_cohort_csv)
         provenance_evidence = source_history_provenance(source, lottery_type, before_source_hash)
         after_source_hash = source_database_hash(source)
         if before_source_hash != after_source_hash:
             raise ValueError("source database changed while the immutable snapshot was read")
         ordinary = tuple(b for b in selected if b.strategy.strategy_id not in WEIGHTED_SUBSET_IDS)
         weighted = tuple(b for b in selected if b.strategy.strategy_id in WEIGHTED_SUBSET_IDS)
-        groups = []
+        groups: list[
+            tuple[tuple[ReplayStrategyBinding, ...], tuple[ReplayDraw, ...], JsonObject]
+        ] = []
         if ordinary:
             groups.append((ordinary, draws, provenance_evidence))
         if weighted:
             assert cohort_draws is not None
             groups.append((weighted, cohort_draws, weighted_subset_provenance(provenance_evidence)))
-        workers = []
+        workers: list[ReplayBackfill] = []
         for group_bindings, group_draws, group_provenance in groups:
             strategy_sources = {
                 binding.strategy.strategy_id: {
@@ -993,7 +994,7 @@ def main(
             # Validate every cohort and selection before any group writes.
             worker.manifest(selection)
             workers.append(worker)
-        summaries = []
+        summaries: list[JsonObject] = []
         for worker in workers:
             remaining = (
                 None

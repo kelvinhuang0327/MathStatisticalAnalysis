@@ -4,6 +4,9 @@ import csv
 import hashlib
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
+from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,16 +16,21 @@ from lottolab.application.historical_replay_adapters import (
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.use_cases.replay_backfill import BackfillSelection, ReplayBackfill
+from lottolab.application.use_cases.replay_backfill import (
+    BackfillSelection,
+    BackfillStore,
+    JsonObject,
+    ReplayBackfill,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
 from lottolab.interfaces.cli import replay_backfill as cli
 from lottolab.strategies.adapters import biglotto_causal_weighted_subset_odds as weighted
 
 
-def synthetic_draws():
+def synthetic_draws() -> tuple[ReplayDraw, ...]:
     start = date(2018, 1, 1)
-    result = []
+    result: list[ReplayDraw] = []
     for index in range(1317):
         numbers = tuple(sorted(((index * 7 + j) % 49) + 1 for j in range(6)))
         result.append(
@@ -37,7 +45,9 @@ def synthetic_draws():
     return tuple(result)
 
 
-def test_pinned_csv_cohort_and_runner_reject_wrong_history(tmp_path, monkeypatch):
+def test_pinned_csv_cohort_and_runner_reject_wrong_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     draws = synthetic_draws()
     csv_path = tmp_path / "cohort.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as stream:
@@ -65,13 +75,13 @@ def test_pinned_csv_cohort_and_runner_reject_wrong_history(tmp_path, monkeypatch
     assert cli.weighted_subset_cohort((outsider, *draws), csv_path) == draws
     binding = binding_from_implementation(weighted.BigLottoCausalWeightedSubsetOddsK2Adapter())
 
-    def runner(source):
+    def runner(source: tuple[ReplayDraw, ...]) -> ReplayBackfill:
         return ReplayBackfill(
             adapter=BigLottoReplayAdapter((binding,)),
             strategies=(binding.strategy,),
             draws=source,
             source_identity="synthetic",
-            store=None,
+            store=cast(BackfillStore, None),
             execution_version="synthetic",
         )
 
@@ -88,7 +98,7 @@ def test_pinned_csv_cohort_and_runner_reject_wrong_history(tmp_path, monkeypatch
         cli.weighted_subset_cohort(draws, csv_path)
 
 
-def test_registered_binding_is_visible_to_inventory():
+def test_registered_binding_is_visible_to_inventory() -> None:
     bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
     selected = {b.strategy.strategy_id for b in bindings} & weighted.WEIGHTED_SUBSET_IDS
     assert selected == weighted.WEIGHTED_SUBSET_IDS
@@ -105,35 +115,39 @@ def test_registered_binding_is_visible_to_inventory():
     ("record_status", "expected"),
     [("VERIFIED", "UNKNOWN"), ("UNKNOWN", "UNKNOWN"), ("UNVERIFIED", "UNVERIFIED")],
 )
-def test_record_hash_status_does_not_claim_import_lineage(record_status, expected):
+def test_record_hash_status_does_not_claim_import_lineage(
+    record_status: str, expected: str
+) -> None:
     result = cli.weighted_subset_provenance({"status": record_status})
     assert result["record_hash_rule_status"] == record_status
     assert result["status"] == expected
 
 
 @pytest.mark.parametrize("target_index", [878, 1097, 1316])
-def test_weighted_runner_redacts_target_and_future(tmp_path, monkeypatch, target_index):
+def test_weighted_runner_redacts_target_and_future(
+    monkeypatch: pytest.MonkeyPatch, target_index: int
+) -> None:
     draws = synthetic_draws()
     digest = hashlib.sha256("".join(f"{d.draw_number}\n" for d in draws).encode()).hexdigest()
     monkeypatch.setattr(weighted, "COHORT_DRAW_IDS_SHA256", digest)
 
     class MemoryStore:
-        def __init__(self):
-            self.rows = []
+        def __init__(self) -> None:
+            self.rows: list[JsonObject] = []
 
-        def prepare(self, manifest):
+        def prepare(self, manifest: JsonObject) -> None:
             pass
 
-        def lookup_complete_by_logical_keys(self, keys):
+        def lookup_complete_by_logical_keys(self, keys: object) -> dict[object, object]:
             return {}
 
-        def lookup_many_by_unique_keys(self, keys):
+        def lookup_many_by_unique_keys(self, keys: object) -> dict[object, object]:
             return {}
 
-        def save_many(self, run_id, results):
+        def save_many(self, run_id: str, results: tuple[JsonObject, ...]) -> None:
             self.rows.extend(results)
 
-        def summary(self, run_id):
+        def summary(self, run_id: str) -> JsonObject:
             return {"failed_cells": sum(r["execution_status"] == "FAILED" for r in self.rows)}
 
     bindings = tuple(
@@ -143,7 +157,7 @@ def test_weighted_runner_redacts_target_and_future(tmp_path, monkeypatch, target
             weighted.BigLottoCausalWeightedSubsetOddsK3Adapter,
         )
     )
-    altered = []
+    altered: list[ReplayDraw] = []
     for index, draw in enumerate(draws):
         if index < target_index:
             altered.append(draw)
@@ -157,14 +171,14 @@ def test_weighted_runner_redacts_target_and_future(tmp_path, monkeypatch, target
             )
         )
 
-    def run(source):
+    def run(source: tuple[ReplayDraw, ...]) -> dict[str, JsonObject]:
         store = MemoryStore()
         runner = ReplayBackfill(
             adapter=BigLottoReplayAdapter(bindings),
             strategies=tuple(binding.strategy for binding in bindings),
             draws=source,
             source_identity="synthetic",
-            store=store,
+            store=cast(BackfillStore, store),
             execution_version="synthetic",
             source_history_provenance_status="UNKNOWN",
         )
@@ -182,9 +196,10 @@ def test_weighted_runner_redacts_target_and_future(tmp_path, monkeypatch, target
         assert first[strategy_id]["source_history_provenance_status"] == "UNKNOWN"
 
 
-def test_cli_partitions_all_strategies_by_cohort_before_writing(tmp_path, monkeypatch, capsys):
+def test_cli_partitions_all_strategies_by_cohort_before_writing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     import json
-    from pathlib import Path
 
     draws = synthetic_draws()
     outsider = replace(
@@ -200,38 +215,39 @@ def test_cli_partitions_all_strategies_by_cohort_before_writing(tmp_path, monkey
     implementations = (Ordinary(), weighted.BigLottoCausalWeightedSubsetOddsK2Adapter())
     bindings = tuple(binding_from_implementation(impl) for impl in implementations)
     accounts = {b.strategy.strategy_id: {"status": "EXECUTABLE"} for b in bindings}
-    stores = []
+    stores: list[MemoryStore] = []
 
     class MemoryStore:
-        def __init__(self, database):
-            self.rows = []
+        def __init__(self, database: Path) -> None:
+            self.rows: list[JsonObject] = []
+            self.manifest: JsonObject = {}
             stores.append(self)
 
-        def prepare(self, manifest):
+        def prepare(self, manifest: JsonObject) -> None:
             self.manifest = manifest
 
-        def lookup_complete_by_logical_keys(self, keys):
+        def lookup_complete_by_logical_keys(self, keys: object) -> dict[object, object]:
             return {}
 
-        def lookup_many_by_unique_keys(self, keys):
+        def lookup_many_by_unique_keys(self, keys: object) -> dict[object, object]:
             return {}
 
-        def save_many(self, run_id, results):
+        def save_many(self, run_id: str, results: tuple[JsonObject, ...]) -> None:
             self.rows.extend(results)
 
-        def summary(self, run_id):
+        def summary(self, run_id: str) -> JsonObject:
             return {"status": "COMPLETED", "failed_cells": 0}
 
-    monkeypatch.setattr(cli, "native_strategy_inventory", lambda lottery: (bindings, accounts))
+    monkeypatch.setattr(cli, "native_strategy_inventory", Mock(return_value=(bindings, accounts)))
     monkeypatch.setattr(
-        cli, "resolve_output_database", lambda *args, **kwargs: Path("/synthetic/stage")
+        cli, "resolve_output_database", Mock(return_value=Path("/synthetic/stage"))
     )
-    monkeypatch.setattr(cli, "_require_writable_target", lambda target: None)
-    monkeypatch.setattr(cli, "source_database_hash", lambda source: "synthetic")
-    monkeypatch.setattr(cli, "source_history_provenance", lambda *args: {"status": "VERIFIED"})
-    monkeypatch.setattr(cli, "load_draw_snapshot", lambda *args: (outsider, *draws))
-    monkeypatch.setattr(cli, "weighted_subset_cohort", lambda source, file: draws)
-    monkeypatch.setattr(cli, "execution_source_identity", lambda: "synthetic-execution")
+    monkeypatch.setattr(cli, "_require_writable_target", Mock(return_value=None))
+    monkeypatch.setattr(cli, "source_database_hash", Mock(return_value="synthetic"))
+    monkeypatch.setattr(cli, "source_history_provenance", Mock(return_value={"status": "VERIFIED"}))
+    monkeypatch.setattr(cli, "load_draw_snapshot", Mock(return_value=(outsider, *draws)))
+    monkeypatch.setattr(cli, "weighted_subset_cohort", Mock(return_value=draws))
+    monkeypatch.setattr(cli, "execution_source_identity", Mock(return_value="synthetic-execution"))
     monkeypatch.setattr(cli, "SQLiteBackfillStore", MemoryStore)
     args = [
         "--lottery-type",

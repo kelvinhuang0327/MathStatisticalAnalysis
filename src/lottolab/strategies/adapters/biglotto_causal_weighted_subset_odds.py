@@ -152,19 +152,19 @@ class _CausalWeightedSubsetOddsAdapter(TargetAwarePortfolioBetAdapter):
 class BigLottoCausalWeightedSubsetOddsK2Adapter(_CausalWeightedSubsetOddsAdapter):
     """Two disjoint 6/49 tickets from the fixed causal weighted-subset rule."""
 
-    strategy_id = "research_causal_weighted_subset_odds_k2"
+    strategy_id: ClassVar[str] = "research_causal_weighted_subset_odds_k2"
     strategy_name = "大樂透因果加權子集賠率 K2 候選"
-    strategy_version = _STRATEGY_VERSION
-    native_ticket_count = 2
+    strategy_version: ClassVar[str] = _STRATEGY_VERSION
+    native_ticket_count: ClassVar[int] = 2
 
 
 class BigLottoCausalWeightedSubsetOddsK3Adapter(_CausalWeightedSubsetOddsAdapter):
     """Three disjoint 6/49 tickets from the fixed causal weighted-subset rule."""
 
-    strategy_id = "research_causal_weighted_subset_odds_k3"
+    strategy_id: ClassVar[str] = "research_causal_weighted_subset_odds_k3"
     strategy_name = "大樂透因果加權子集賠率 K3 候選"
-    strategy_version = _STRATEGY_VERSION
-    native_ticket_count = 3
+    strategy_version: ClassVar[str] = _STRATEGY_VERSION
+    native_ticket_count: ClassVar[int] = 3
 
 
 __all__ = [

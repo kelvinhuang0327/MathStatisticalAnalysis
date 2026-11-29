@@ -142,7 +142,7 @@ def native_strategy_inventory(
             BigLottoCausalWeightedSubsetOddsK3Adapter,
         ):
             weighted_implementation = adapter_type()
-            fingerprint, source_hashes, dependencies = _native_implementation_fingerprint(
+            fingerprint, source_hashes, weighted_dependencies = _native_implementation_fingerprint(
                 weighted_implementation, algorithm="weighted_subset"
             )
             weighted_binding = binding_from_implementation(
@@ -155,7 +155,7 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native BIG_LOTTO strategy id: {weighted_id}")
             bindings[weighted_id] = weighted_binding
             fingerprint_sources_by_strategy[weighted_id] = source_hashes
-            fingerprint_dependencies_by_strategy[weighted_id] = dependencies
+            fingerprint_dependencies_by_strategy[weighted_id] = weighted_dependencies
         implementation = BigLottoQuickMlPatternBoundsAdapter()
         candidate_source = inspect.getsourcefile(type(implementation))
         successor_source = inspect.getsourcefile(BigLottoQuickMlCorrectedSuccessorAdapter)

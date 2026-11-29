@@ -34,6 +34,14 @@ _NATIVE_K235_IDENTITIES = {
     )
     for ticket_count in (2, 3, 5)
 }
+_WEIGHTED_SUBSET_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        f"research_causal_weighted_subset_odds_k{ticket_count}",
+        "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
+    )
+    for ticket_count in (2, 3)
+}
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -52,14 +60,17 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             "research_biglotto__k30_fixed_random_control_20261119_r1",
         )
     }
-    native_identity_count = len(_NATIVE_K235_IDENTITIES)
-    added_identities = seed_identity_set | era_identities | _NATIVE_K235_IDENTITIES
+    native_identities = _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES
+    native_identity_count = len(native_identities)
+    added_identities = seed_identity_set | era_identities | native_identities
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
 
     assert seed_identity_count == 1000
     assert len(era_identities) == 3
-    assert native_identity_count == 6
+    assert len(_NATIVE_K235_IDENTITIES) == 6
+    assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
+    assert native_identity_count == 8
     assert len(added_identities) == seed_identity_count + 3 + native_identity_count
     assert inventory.total_discovered_strategies == 765 + len(added_identities)
     assert inventory.total_unique_strategies == expected_unique_count
@@ -76,7 +87,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
     assert source_counts["P638_REPLAY_ADAPTER"].source_identity_count == 23
-    assert source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count == 16
+    assert (
+        source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count == 10 + native_identity_count
+    )
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 106
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 107
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
@@ -125,7 +138,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     inventory = load_replay_strategy_inventory()
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
-        ReplayDataStatus.REBUILDABLE: 224 + len(_NATIVE_K235_IDENTITIES),
+        ReplayDataStatus.REBUILDABLE: 224
+        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES),
         ReplayDataStatus.ARTIFACT_ONLY: 135,
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75 + len(_seed_identity_tuples()),

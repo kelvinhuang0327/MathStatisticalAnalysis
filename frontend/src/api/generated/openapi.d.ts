@@ -5091,7 +5091,7 @@ export interface components {
           "successes": number
           "success_rate_percent": number | null
           "unknown_provenance_draws": number
-          "baseline_kind": "UNIFORM_RANDOM_DISJOINT_K3" | "UNKNOWN"
+          "baseline_kind": "UNIFORM_RANDOM_DISJOINT_K2" | "UNIFORM_RANDOM_DISJOINT_K3" | "UNKNOWN"
           "baseline_success_rate_percent": number | null
           "difference_from_baseline_pp": number | null
         }

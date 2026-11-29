@@ -23,7 +23,11 @@ from lottolab.domain.historical_replay import (
     ReplayTicket,
 )
 from lottolab.domain.prize_evaluation import evaluate_lottery_prize
-from lottolab.strategies.adapters.base import BetAdapterExecution, CausalDrawRow
+from lottolab.strategies.adapters.base import (
+    BetAdapterExecution,
+    CausalDrawRow,
+    TargetAwarePortfolioBetAdapter,
+)
 from lottolab.strategies.adapters.daily539_portfolio_f4cold import Daily539F4ColdAdapter
 from lottolab.strategies.adapters.powerlotto_wave1 import (
     WAVE1_STRATEGIES,
@@ -339,6 +343,19 @@ class BigLottoReplayAdapter(_PrizeEvaluatingAdapter):
             return tickets
 
         causal_rows = tuple(_biglotto_row(draw) for draw in history)
+
+        if isinstance(implementation, TargetAwarePortfolioBetAdapter):
+            bets = implementation.get_bets_for_target(
+                causal_rows,
+                LotteryType.BIG_LOTTO,
+                target.draw_number,
+            )
+            if type(bets) is not tuple:
+                raise TypeError("target-aware BIG_LOTTO implementations must return a tuple")
+            return tuple(
+                ReplayTicket(ticket_position=index, main_numbers=tuple(numbers))
+                for index, numbers in enumerate(bets, start=1)
+            )
 
         get_bets_with_emission = cast(
             Callable[[tuple[CausalDrawRow, ...], LotteryType], tuple[BetAdapterExecution, ...]]

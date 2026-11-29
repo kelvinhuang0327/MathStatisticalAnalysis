@@ -34,6 +34,10 @@ from lottolab.strategies.adapters.biglotto_batch16 import _EvolutionEngine
 from lottolab.strategies.adapters.biglotto_causal_renewal_hazard import (
     ADAPTER_TYPES_BY_K as RENEWAL_HAZARD_ADAPTERS_BY_K,
 )
+from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
+    BigLottoCausalWeightedSubsetOddsK2Adapter,
+    BigLottoCausalWeightedSubsetOddsK3Adapter,
+)
 from lottolab.strategies.adapters.biglotto_conditional_te import (
     BigLottoConditionalTEK2Adapter,
     BigLottoConditionalTEK3Adapter,
@@ -72,13 +76,16 @@ _NATIVE_FINGERPRINT_COMMON_SOURCES = (
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
+    "weighted_subset": (
+        "src/lottolab/strategies/adapters/biglotto_causal_weighted_subset_odds.py",
+    ),
 }
 
 
 def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
-    algorithm: Literal["renewal_hazard", "conditional_te"],
+    algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset"],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
 
@@ -130,6 +137,25 @@ def native_strategy_inventory(
     fingerprint_sources_by_strategy: dict[str, dict[str, str]] = {}
     fingerprint_dependencies_by_strategy: dict[str, dict[str, str]] = {}
     if lottery_type is LotteryType.BIG_LOTTO:
+        for adapter_type in (
+            BigLottoCausalWeightedSubsetOddsK2Adapter,
+            BigLottoCausalWeightedSubsetOddsK3Adapter,
+        ):
+            weighted_implementation = adapter_type()
+            fingerprint, source_hashes, dependencies = _native_implementation_fingerprint(
+                weighted_implementation, algorithm="weighted_subset"
+            )
+            weighted_binding = binding_from_implementation(
+                weighted_implementation,
+                behavior=ReplayBehavior.DETERMINISTIC,
+                fingerprint=fingerprint,
+            )
+            weighted_id = weighted_binding.strategy.strategy_id
+            if weighted_id in bindings:
+                raise ValueError(f"duplicate native BIG_LOTTO strategy id: {weighted_id}")
+            bindings[weighted_id] = weighted_binding
+            fingerprint_sources_by_strategy[weighted_id] = source_hashes
+            fingerprint_dependencies_by_strategy[weighted_id] = dependencies
         implementation = BigLottoQuickMlPatternBoundsAdapter()
         candidate_source = inspect.getsourcefile(type(implementation))
         successor_source = inspect.getsourcefile(BigLottoQuickMlCorrectedSuccessorAdapter)

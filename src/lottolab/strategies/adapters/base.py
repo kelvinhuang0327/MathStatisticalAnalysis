@@ -447,6 +447,24 @@ class PortfolioBetAdapter(ABC):
         """Return the untrusted, ordered native ticket set for base-class validation."""
 
 
+class TargetAwarePortfolioBetAdapter(PortfolioBetAdapter):
+    """Portfolio adapter whose deterministic method needs the exact target ID.
+
+    The replay caller supplies the public target identity separately from the
+    strictly prior history. Target outcomes remain outside this prediction
+    contract. Legacy portfolio adapters keep using their existing methods.
+    """
+
+    @abstractmethod
+    def get_bets_for_target(
+        self,
+        history: object,
+        lottery_type: LotteryType,
+        target_draw_id: str,
+    ) -> tuple[tuple[int, ...], ...]:
+        """Emit validated native tickets for this exact target draw ID."""
+
+
 __all__ = [
     "BetAdapter",
     "BetAdapterError",
@@ -457,5 +475,6 @@ __all__ = [
     "PortfolioBetAdapter",
     "RejectPrediction",
     "SourceNativePortfolioClosure",
+    "TargetAwarePortfolioBetAdapter",
     "UnsupportedLotteryType",
 ]

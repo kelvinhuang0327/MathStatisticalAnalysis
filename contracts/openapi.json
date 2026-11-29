@@ -22732,6 +22732,7 @@
           "baseline_kind": {
             "type": "string",
             "enum": [
+              "UNIFORM_RANDOM_DISJOINT_K2",
               "UNIFORM_RANDOM_DISJOINT_K3",
               "UNKNOWN"
             ],

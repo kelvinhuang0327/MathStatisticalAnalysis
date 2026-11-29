@@ -196,6 +196,54 @@ def test_weighted_runner_redacts_target_and_future(
         assert first[strategy_id]["source_history_provenance_status"] == "UNKNOWN"
 
 
+def test_weighted_reuse_rejects_legacy_scoring_metadata_before_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    draws = tuple(
+        replace(draw, draw_number=str(111_000_000 + index))
+        for index, draw in enumerate(synthetic_draws())
+    )
+    digest = hashlib.sha256("".join(f"{d.draw_number}\n" for d in draws).encode()).hexdigest()
+    monkeypatch.setattr(weighted, "COHORT_DRAW_IDS_SHA256", digest)
+    binding = binding_from_implementation(weighted.BigLottoCausalWeightedSubsetOddsK2Adapter())
+
+    class LegacyResultStore:
+        def __init__(self) -> None:
+            self.prepared = False
+            self.previous: JsonObject = {}
+
+        def lookup_complete_by_logical_keys(
+            self, keys: tuple[tuple[str, str, str, str], ...]
+        ) -> dict[tuple[str, str, str, str], tuple[JsonObject, ...]]:
+            return {keys[0]: (self.previous,)}
+
+        def prepare(self, manifest: JsonObject) -> None:
+            self.prepared = True
+
+    store = LegacyResultStore()
+    runner = ReplayBackfill(
+        adapter=BigLottoReplayAdapter((binding,)),
+        strategies=(binding.strategy,),
+        draws=draws,
+        source_identity="synthetic-legacy",
+        store=cast(BackfillStore, store),
+        execution_version="synthetic-legacy",
+    )
+    store.previous = {
+        "execution_version": runner.execution_version,
+        "dataset_identity": runner.dataset_identity,
+        "strategy_fingerprint": binding.strategy.fingerprint,
+        "expected_native_ticket_count": 2,
+        "hit_details": [
+            {"ticket_position": 1, "is_winner": False},
+            {"ticket_position": 2, "is_winner": False},
+        ],
+    }
+    with pytest.raises(ValueError, match="historical scoring identity"):
+        runner.execute(BackfillSelection(latest=1))
+    assert store.prepared is False
+
+
 def test_cli_partitions_all_strategies_by_cohort_before_writing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

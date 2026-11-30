@@ -60,9 +60,19 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             "research_biglotto__k30_fixed_random_control_20261119_r1",
         )
     }
+    eh5_identities = {
+        (LotteryType.BIG_LOTTO, strategy_id, "v1.0.0")
+        for strategy_id in (
+            "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+            "research_biglotto_eh06_k5_event_kernel_gate_v1",
+            "research_biglotto_eh07_k5_nvar_gate_v1",
+            "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+            "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+        )
+    }
     native_identities = _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES
     native_identity_count = len(native_identities)
-    added_identities = seed_identity_set | era_identities | native_identities
+    added_identities = seed_identity_set | era_identities | native_identities | eh5_identities
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
 
@@ -71,7 +81,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_NATIVE_K235_IDENTITIES) == 6
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert native_identity_count == 8
-    assert len(added_identities) == seed_identity_count + 3 + native_identity_count
+    assert len(eh5_identities) == 5
+    assert len(added_identities) == seed_identity_count + 3 + 8 + 5
     assert inventory.total_discovered_strategies == 765 + len(added_identities)
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
@@ -94,6 +105,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 107
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == 50
+    assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
+    assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_row_count == 5
+    assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
+    assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_row_count == 5
     assert (
         source_counts["REPLAY_BACKFILL_STAGE_CANDIDATE"].source_identity_count
         == seed_identity_count + 3
@@ -103,7 +118,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     lottery_counts = Counter(item.lottery_type for item in inventory.items)
     executable_by_lottery = Counter(item.lottery_type for item in inventory.executable_items)
     assert lottery_counts == {
-        LotteryType.BIG_LOTTO: 417 + seed_identity_count + native_identity_count,
+        LotteryType.BIG_LOTTO: (
+            417 + seed_identity_count + native_identity_count + len(eh5_identities)
+        ),
         LotteryType.DAILY_539: 62,
         LotteryType.POWER_LOTTO: 34,
     }
@@ -142,7 +159,17 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES),
         ReplayDataStatus.ARTIFACT_ONLY: 135,
         ReplayDataStatus.REJECTED: 74,
-        ReplayDataStatus.NO_HISTORY: 75 + len(_seed_identity_tuples()),
+        ReplayDataStatus.NO_HISTORY: 75
+        + len(_seed_identity_tuples())
+        + len(
+            {
+                "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+                "research_biglotto_eh06_k5_event_kernel_gate_v1",
+                "research_biglotto_eh07_k5_nvar_gate_v1",
+                "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+                "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+            }
+        ),
         ReplayDataStatus.CODE_ONLY: 5,
     }
 

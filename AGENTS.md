@@ -17,13 +17,6 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 - Planner（任何平台、任何支線）只做分析與評估：唯讀讀取、寫 Packet 與派送、自己的帳本與狀態筆記。其他要做的事，包括改程式或規則檔、備或清 worktree、寫腳本、改工具設定、推送與開 PR、刪檔、寫資料庫，一律寫成 Packet 交給 Worker（Gemini 優先，Codex 次之；Owner 2026-11-23）。
 - 單一實作目標預設以「一卡到底」完成（定位 → 實作 → 聚焦驗證 → 本地 commit 或 Draft PR）；未經 Owner 指名，不自動拆出獨立的 preflight、readback 或 Judge 卡，也不派無直接產出的純盤點卡（Owner 2026-11-30）。
 
-## Worker 派工與 DeepSeek 呼叫（Owner 2026-11-25）
-
-- Planner 派工時依既有規則優先使用 Gemini；Gemini 因額度 429 或其他原因不可用時，嘗試用本機 Codex CLI 的 DeepSeek profile 派 Worker；DeepSeek 也不可用時，記錄實際原因並依任務所需能力改派 Codex。Owner 對特定任務另有指示時照該指示。
-- 按任務難度選擇 DeepSeek profile：高強度程式研究、推理與困難 RCA 優先 `deepseek-pro`（`deepseek-v4-pro`）；做法明確的低強度程式實作優先 `deepseek-flash`（`deepseek-flash`）。由 Planner 判斷並在派工時指定，這是派工規則，不代表已有自動分類器。
-- 在已配置這些 profile 的本機，從同一個 shell 載入 `DEEPSEEK_API_KEY` 後，以 `codex exec --profile deepseek-pro` 或 `codex exec --profile deepseek-flash` 執行完整 Packet；profile 使用現有環境變數認證。本機 zsh 可用 `source ~/.zshrc`、`deepseek_env` 從既有鑰匙圈項目載入；若環境變數已載入可直接使用。Agent 應檢查實際可用性，不以 `agy` 模型清單或是否存在 `deepseek` 獨立命令判斷 profile 是否可用。不可顯示、記錄或貼出金鑰。
-- 依 Packet 寫入範圍選擇權限；唯讀任務使用 `--sandbox read-only`，需要寫入的任務使用適合授權範圍的權限與隔離，並遵守本專案規則。呼叫前確認本機 CLI、profile、金鑰載入及執行環境可用；其他平台或遠端環境可能沒有本機鑰匙圈和設定，無法使用時回報實際原因並依上列順序處理。禁止把金鑰放進 Packet、命令參數、日誌或回覆。
-
 ## Python 直譯器
 
 - 所有 Python 指令（執行腳本、pytest、`python -m …`）一律使用

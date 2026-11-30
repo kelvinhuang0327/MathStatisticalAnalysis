@@ -33,6 +33,7 @@ from lottolab.application.use_cases.replay_backfill import (
     identity,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.domain.historical_replay import ReplayDraw
 from lottolab.domain.prize_evaluation import evaluate_lottery_prize
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash
 from lottolab.infrastructure.persistence.draw_schema import (
@@ -53,6 +54,12 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     load_draw_snapshot,
     validate_database_path,
 )
+from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
+    COHORT_COUNT,
+    COHORT_DRAW_IDS_SHA256,
+    COHORT_INPUT_SHA256,
+    WEIGHTED_SUBSET_IDS,
+)
 
 
 def build_adapter(
@@ -63,6 +70,54 @@ def build_adapter(
     if lottery_type is LotteryType.DAILY_539:
         return Daily539ReplayAdapter(bindings)
     return PowerLottoReplayAdapter(bindings)
+
+
+def weighted_subset_cohort(
+    draws: tuple[ReplayDraw, ...], cohort_file: Path
+) -> tuple[ReplayDraw, ...]:
+    """Validate the pinned membership and return only its ordered source draws."""
+    if hashlib.sha256(cohort_file.read_bytes()).hexdigest() != COHORT_INPUT_SHA256:
+        raise ValueError("weighted-subset cohort CSV identity mismatch")
+    groups: dict[int, dict[str, tuple[str, str]]] = {2: {}, 3: {}}
+    with cohort_file.open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            k = int(row["evaluated_K"])
+            draw_id = row["target_draw_id"]
+            if k not in groups or draw_id in groups[k]:
+                raise ValueError("weighted-subset cohort has duplicate or unexpected K")
+            groups[k][draw_id] = (row["draw_date"], row["phase"])
+    if groups[2] != groups[3] or len(groups[2]) != COHORT_COUNT:
+        raise ValueError("weighted-subset cohort groups disagree")
+    ordered = sorted(groups[2].items(), key=lambda item: (item[1][0], int(item[0])))
+    ids_hash = hashlib.sha256(
+        "".join(f"{draw_id}\n" for draw_id, _ in ordered).encode()
+    ).hexdigest()
+    if ids_hash != COHORT_DRAW_IDS_SHA256:
+        raise ValueError("weighted-subset cohort draw identity mismatch")
+    if [data[1] for _, data in ordered] != ["WARMUP"] * 878 + ["EVALUATION"] * 439:
+        raise ValueError("weighted-subset cohort phase mismatch")
+    by_id = {draw.draw_number: draw for draw in draws}
+    if len(by_id) != len(draws):
+        raise ValueError("duplicate draw identity in source snapshot")
+    selected: list[ReplayDraw] = []
+    for draw_id, (draw_date, _) in ordered:
+        draw = by_id.get(draw_id)
+        if draw is None or draw.draw_date.isoformat() != draw_date:
+            raise ValueError(f"weighted-subset cohort source mismatch for {draw_id}")
+        selected.append(draw)
+    return tuple(selected)
+
+
+def weighted_subset_provenance(record_evidence: JsonObject) -> JsonObject:
+    """Keep record consistency distinct from the cohort's unknown origin lineage."""
+    return {
+        **record_evidence,
+        "record_hash_rule_status": record_evidence["status"],
+        "status": "UNVERIFIED" if record_evidence["status"] == "UNVERIFIED" else "UNKNOWN",
+        "lineage_reason": "PINNED_RESEARCH_SOURCE_IMPORT_LINEAGE_UNKNOWN",
+        "cohort_ids_sha256": COHORT_DRAW_IDS_SHA256,
+        "cohort_input_sha256": COHORT_INPUT_SHA256,
+    }
 
 
 def execution_source_identity() -> str:
@@ -577,9 +632,8 @@ def resolve_output_database(
     if database is None:
         return _registered_backfill_database()
     selected = validate_database_path(_absolute_database_path(database))
-    if (
-        _is_project_scratch_target(selected)
-        or _is_under_test_only_root(selected, test_only_external_database_root)
+    if _is_project_scratch_target(selected) or _is_under_test_only_root(
+        selected, test_only_external_database_root
     ):
         return selected
     registered = _registered_backfill_database()
@@ -811,6 +865,7 @@ def main(
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lottery-type", choices=[lt.value for lt in LotteryType])
     parser.add_argument("--source-database", type=Path)
+    parser.add_argument("--weighted-subset-cohort-csv", type=Path)
     parser.add_argument(
         "--database",
         type=Path,
@@ -879,60 +934,102 @@ def main(
         selected = (
             bindings if args.all_strategies else tuple(by_id[sid] for sid in args.strategy_id)
         )
+        selected_ids = {binding.strategy.strategy_id for binding in selected}
+        uses_weighted = bool(selected_ids & WEIGHTED_SUBSET_IDS)
         target = resolve_output_database(
             args.database,
             test_only_external_database_root=test_only_external_database_root,
         )
         _require_writable_target(target)
+        if uses_weighted and args.weighted_subset_cohort_csv is None:
+            raise ValueError("weighted-subset replay requires its cohort CSV before any write")
+        if not uses_weighted and args.weighted_subset_cohort_csv is not None:
+            raise ValueError("weighted-subset cohort CSV is only valid for weighted-subset replay")
         source = args.source_database or resolve_local_data_paths().database
         if source.resolve() == target.resolve():
             raise ValueError("source and output database must differ")
         selection = BackfillSelection(args.start_date, args.end_date, args.latest, args.all_draws)
+        if args.max_cells is not None and args.max_cells < 1:
+            raise ValueError("max_cells must be positive")
         before_source_hash = source_database_hash(source)
         draws = load_draw_snapshot(source, lottery_type)
+        cohort_draws: tuple[ReplayDraw, ...] | None = None
+        if uses_weighted:
+            assert args.weighted_subset_cohort_csv is not None
+            cohort_draws = weighted_subset_cohort(draws, args.weighted_subset_cohort_csv)
         provenance_evidence = source_history_provenance(source, lottery_type, before_source_hash)
         after_source_hash = source_database_hash(source)
         if before_source_hash != after_source_hash:
             raise ValueError("source database changed while the immutable snapshot was read")
-        selected_sources = {
-            binding.strategy.strategy_id: accounts[binding.strategy.strategy_id]
-            for binding in selected
-        }
-        strategy_sources = {
-            strategy_id: {
-                **source,
-                "source_history_provenance": provenance_evidence,
+        ordinary = tuple(b for b in selected if b.strategy.strategy_id not in WEIGHTED_SUBSET_IDS)
+        weighted = tuple(b for b in selected if b.strategy.strategy_id in WEIGHTED_SUBSET_IDS)
+        groups: list[
+            tuple[tuple[ReplayStrategyBinding, ...], tuple[ReplayDraw, ...], JsonObject]
+        ] = []
+        if ordinary:
+            groups.append((ordinary, draws, provenance_evidence))
+        if weighted:
+            assert cohort_draws is not None
+            groups.append((weighted, cohort_draws, weighted_subset_provenance(provenance_evidence)))
+        workers: list[ReplayBackfill] = []
+        for group_bindings, group_draws, group_provenance in groups:
+            strategy_sources = {
+                binding.strategy.strategy_id: {
+                    **accounts[binding.strategy.strategy_id],
+                    "source_history_provenance": group_provenance,
+                }
+                for binding in group_bindings
             }
-            for strategy_id, source in selected_sources.items()
-        }
-        worker = ReplayBackfill(
-            adapter=build_adapter(lottery_type, selected),
-            strategies=tuple(b.strategy for b in selected),
-            draws=draws,
-            source_identity=f"{source.resolve()}#{before_source_hash}",
-            store=SQLiteBackfillStore(target),
-            execution_version=execution_source_identity(),
-            source_hash=before_source_hash,
-            strategy_sources=strategy_sources,
-            source_history_provenance_status=str(provenance_evidence["status"]),
+            worker = ReplayBackfill(
+                adapter=build_adapter(lottery_type, group_bindings),
+                strategies=tuple(binding.strategy for binding in group_bindings),
+                draws=group_draws,
+                source_identity=f"{source.resolve()}#{before_source_hash}",
+                store=SQLiteBackfillStore(target),
+                execution_version=execution_source_identity(),
+                source_hash=before_source_hash,
+                strategy_sources=strategy_sources,
+                source_history_provenance_status=str(group_provenance["status"]),
+            )
+            # Validate every cohort and selection before any group writes.
+            worker.manifest(selection)
+            workers.append(worker)
+        summaries: list[JsonObject] = []
+        for worker in workers:
+            remaining = (
+                None
+                if args.max_cells is None
+                else args.max_cells - sum(s["newly_calculated_count"] for s in summaries)
+            )
+            if remaining is not None and remaining <= 0:
+                break
+            summary = worker.execute(
+                selection,
+                batch_size=args.batch_size,
+                max_cells=remaining,
+                retry_failed=args.retry_failed,
+                progress=lambda value: print(
+                    canonical_json({k: v for k, v in value.items() if k != "manifest"}),
+                    file=sys.stderr,
+                ),
+            )
+            summaries.append(summary)
+            print(
+                "已存在跳過 "
+                f"{summary['existing_skipped_count']}、新算 {summary['newly_calculated_count']}、"
+                f"失敗 {summary['failed_count']}",
+                file=sys.stderr,
+            )
+        if len(workers) == 1:
+            print(canonical_json({k: v for k, v in summaries[0].items() if k != "manifest"}))
+        else:
+            print(canonical_json({"groups": summaries, "group_count": len(workers)}))
+        return (
+            0
+            if len(summaries) == len(workers)
+            and all(summary["status"] == "COMPLETED" for summary in summaries)
+            else 2
         )
-        summary = worker.execute(
-            selection,
-            batch_size=args.batch_size,
-            max_cells=args.max_cells,
-            retry_failed=args.retry_failed,
-            progress=lambda value: print(
-                canonical_json({k: v for k, v in value.items() if k != "manifest"}), file=sys.stderr
-            ),
-        )
-        print(
-            "已存在跳過 "
-            f"{summary['existing_skipped_count']}、新算 {summary['newly_calculated_count']}、"
-            f"失敗 {summary['failed_count']}",
-            file=sys.stderr,
-        )
-        print(canonical_json({key: value for key, value in summary.items() if key != "manifest"}))
-        return 0 if summary["status"] == "COMPLETED" else 2
     except Exception as exc:
         _print_cli_error(exc, command="replay-backfill")
         return 1

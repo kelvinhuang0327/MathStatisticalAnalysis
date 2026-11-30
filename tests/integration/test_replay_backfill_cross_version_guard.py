@@ -18,6 +18,10 @@ from lottolab.domain.historical_replay import (
     ReplayStrategy,
     ReplayTicket,
 )
+from lottolab.domain.prize_evaluation import (
+    HISTORICAL_BIG_LOTTO_RULE_O_ID,
+    HISTORICAL_BIG_LOTTO_SCORER_VERSION,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 
 
@@ -60,7 +64,14 @@ class SyntheticAdapter:
     def evaluate(
         self, strategy: ReplayStrategy, ticket: ReplayTicket, target: ReplayDraw
     ) -> ReplayEvaluation:
-        return ReplayEvaluation(0, False, False, None)
+        return ReplayEvaluation(
+            0,
+            False,
+            False,
+            None,
+            historical_rule_id=HISTORICAL_BIG_LOTTO_RULE_O_ID,
+            scorer_version=HISTORICAL_BIG_LOTTO_SCORER_VERSION,
+        )
 
 
 def _database_path(tmp_path: Path) -> Path:

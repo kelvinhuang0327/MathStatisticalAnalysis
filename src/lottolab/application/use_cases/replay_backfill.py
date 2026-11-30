@@ -13,12 +13,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from itertools import pairwise
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from lottolab.application.use_cases.historical_replay_controller import (
     HistoricalReplayAdapter,
     HistoricalReplayController,
 )
+from lottolab.domain import era_scorer
+from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     HistoricalReplayMode,
     HistoricalReplayRequest,
@@ -31,6 +33,11 @@ from lottolab.domain.historical_replay import (
     ReplayTicket,
     SourceHistoryProvenanceStatus,
     parse_source_history_provenance_status,
+)
+from lottolab.domain.prize_evaluation import (
+    HISTORICAL_BIG_LOTTO_CURRENT_RULE_ID,
+    HISTORICAL_BIG_LOTTO_RULE_O_ID,
+    HISTORICAL_BIG_LOTTO_SCORER_VERSION,
 )
 
 ENGINE_VERSION = "replay-backfill-v1"
@@ -47,6 +54,76 @@ def _json_default(value: object) -> str:
     if isinstance(value, date):
         return value.isoformat()
     raise TypeError(f"not JSON serializable: {type(value).__name__}")
+
+
+def _evaluation_payload(evaluation: ReplayEvaluation) -> JsonObject:
+    """Keep legacy payload shape unless an evaluation has explicit rule identity."""
+    payload = asdict(evaluation)
+    if evaluation.historical_rule_id is None:
+        payload.pop("historical_rule_id", None)
+    if evaluation.scorer_version is None:
+        payload.pop("scorer_version", None)
+    return payload
+
+
+def _require_compatible_historical_scoring_identity(
+    lottery_type: LotteryType,
+    target_draw_id: str,
+    previous: JsonObject,
+) -> None:
+    """Reject a COMPLETE Big Lotto result that lacks this scorer's identity."""
+    if lottery_type is not LotteryType.BIG_LOTTO:
+        return
+    expected_rule_id = (
+        HISTORICAL_BIG_LOTTO_RULE_O_ID
+        if int(target_draw_id) < era_scorer.BOUNDARY
+        else HISTORICAL_BIG_LOTTO_CURRENT_RULE_ID
+    )
+    details: object = previous.get("hit_details")
+    detail_list = cast(list[object], details) if isinstance(details, list) else None
+    compatible = (
+        detail_list is not None
+        and bool(detail_list)
+        and all(
+            _has_compatible_historical_scoring_identity(detail, expected_rule_id)
+            for detail in detail_list
+        )
+    )
+    if not compatible:
+        observed: list[tuple[object, object] | None] | None = None
+        if detail_list is not None:
+            observed = []
+            for detail in detail_list:
+                if isinstance(detail, dict):
+                    detail_values = cast(dict[str, object], detail)
+                    observed.append(
+                        (
+                            detail_values.get("historical_rule_id"),
+                            detail_values.get("scorer_version"),
+                        )
+                    )
+                else:
+                    observed.append(None)
+        raise ValueError(
+            "CONFLICT: COMPLETE BIG_LOTTO result has missing or incompatible historical "
+            f"scoring identity for target_draw_id={target_draw_id!r}; "
+            f"expected rule_id={expected_rule_id!r}, "
+            f"scorer_version={HISTORICAL_BIG_LOTTO_SCORER_VERSION!r}; "
+            f"observed={observed!r}; refusing unsafe reuse"
+        )
+
+
+def _has_compatible_historical_scoring_identity(
+    detail: object,
+    expected_rule_id: str,
+) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    detail_values = cast(dict[str, object], detail)
+    return (
+        detail_values.get("historical_rule_id") == expected_rule_id
+        and detail_values.get("scorer_version") == HISTORICAL_BIG_LOTTO_SCORER_VERSION
+    )
 
 
 def identity(value: object) -> str:
@@ -173,6 +250,23 @@ class ReplayBackfill:
         if any(s.behavior is ReplayBehavior.LEGACY_NONDETERMINISTIC for s in strategies):
             raise ValueError("unreconstructable stochastic strategies require a pinned seed")
         self.strategies = tuple(sorted(strategies, key=lambda s: s.strategy_id))
+        # These research identities are defined over one exact historical cohort.
+        # Validate at the Runner boundary, including callers other than the CLI.
+        from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
+            COHORT_COUNT,
+            COHORT_DRAW_IDS_SHA256,
+            WEIGHTED_SUBSET_IDS,
+        )
+
+        self._weighted_cohort = any(s.strategy_id in WEIGHTED_SUBSET_IDS for s in strategies)
+        if self._weighted_cohort:
+            ordered_ids = "".join(f"{d.draw_number}\n" for d in self.draws)
+            if (
+                adapter.lottery_type is not LotteryType.BIG_LOTTO
+                or len(self.draws) != COHORT_COUNT
+                or hashlib.sha256(ordered_ids.encode("utf-8")).hexdigest() != COHORT_DRAW_IDS_SHA256
+            ):
+                raise ValueError("weighted-subset replay requires its exact 1317-draw cohort")
         self.lottery_type = adapter.lottery_type
         self.source_identity = source_identity
         self.dataset_identity = identity(
@@ -192,6 +286,10 @@ class ReplayBackfill:
 
     def manifest(self, selection: BackfillSelection) -> JsonObject:
         targets = selection.select(self.draws)
+        if self._weighted_cohort:
+            evaluation_ids = {draw.draw_number for draw in self.draws[878:]}
+            if any(draw.draw_number not in evaluation_ids for draw in targets):
+                raise ValueError("weighted-subset targets must follow the 878-draw warmup")
         manifest: JsonObject = {
             "engine_version": ENGINE_VERSION,
             "execution_version": self.execution_version,
@@ -311,6 +409,9 @@ class ReplayBackfill:
                         f"expected_native_ticket_count={expected_k!r}; "
                         "refusing unsafe reuse of existing cell"
                     )
+                _require_compatible_historical_scoring_identity(
+                    self.lottery_type, target_draw_id, previous
+                )
 
         # The cross-version guard runs before prepare, because prepare writes a
         # run manifest and target inventory even when no prediction is saved.
@@ -440,11 +541,11 @@ class ReplayBackfill:
         source = self.sources.get(record.strategy.strategy_id, {})
         if record.status.value == "COMPLETE":
             hit_details = [
-                {"ticket_position": ticket.ticket_position, **asdict(evaluation)}
+                {"ticket_position": ticket.ticket_position, **_evaluation_payload(evaluation)}
                 for ticket, evaluation in zip(record.tickets, record.evaluations, strict=True)
             ]
         else:
-            hit_details = [asdict(evaluation) for evaluation in record.evaluations]
+            hit_details = [_evaluation_payload(evaluation) for evaluation in record.evaluations]
         payload: JsonObject = {
             "cell_identity": cell_identity,
             "engine_version": ENGINE_VERSION,

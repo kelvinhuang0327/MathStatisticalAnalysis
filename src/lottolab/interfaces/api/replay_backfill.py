@@ -88,6 +88,8 @@ class OfficialRankingRow(BaseModel):
     evaluated: int
     missing: int
     unknown: int
+    failed_count: int = Field(default=0, ge=0)
+    not_eligible_count: int = Field(default=0, ge=0)
     rate: float | None
     baseline: float | None
     delta: float | None
@@ -95,11 +97,29 @@ class OfficialRankingRow(BaseModel):
     rank: int | None
 
 
+class OfficialRankingRunDiagnostic(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["INVALID_MANIFEST_NO_STRATEGY_IDENTITY"]
+    run_id: str
+    matrix_reason: str
+    successes: Literal[0] = 0
+    evaluated: Literal[0] = 0
+    denominator: Literal[0] = 0
+    rate: None = None
+    baseline: None = None
+    delta: None = None
+    rank: None = None
+
+
 class OfficialRankingResponse(BaseModel):
     lottery_type: LotteryType
     window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
     baseline_policy: Literal["UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT"]
     items: list[OfficialRankingRow]
+    run_diagnostics: list[OfficialRankingRunDiagnostic] = Field(
+        default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
+    )
 
 
 class ReplayBackfillBindingSourceView(BaseModel):
@@ -399,7 +419,7 @@ class ReplayUniformEightAggregateView(BaseModel):
     successes: int
     success_rate_percent: float | None
     unknown_provenance_draws: int
-    baseline_kind: Literal["UNIFORM_RANDOM_DISJOINT_K3", "UNKNOWN"]
+    baseline_kind: Literal["UNIFORM_RANDOM_DISJOINT_K2", "UNIFORM_RANDOM_DISJOINT_K3", "UNKNOWN"]
     baseline_success_rate_percent: float | None
     difference_from_baseline_pp: float | None
 
@@ -730,12 +750,21 @@ def create_replay_backfill_router(
                 if item.lottery_type == lottery_type
             }
             with store.official_ranking_data(lottery_type.value, window) as (targets, cells):
-                items = aggregate_ranking(lottery_type.value, window, targets, cells, names)
+                run_diagnostics: list[JsonObject] = []
+                items = aggregate_ranking(
+                    lottery_type.value,
+                    window,
+                    targets,
+                    cells,
+                    names,
+                    run_diagnostics=run_diagnostics,
+                )
             return {
                 "lottery_type": lottery_type.value,
                 "window": window,
                 "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
                 "items": items,
+                "run_diagnostics": run_diagnostics,
             }
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
@@ -1418,7 +1447,7 @@ def create_replay_backfill_router(
                             "successes": 0,
                             "success_rate_percent": None,
                             "unknown_provenance_draws": 0,
-                            "_disjoint_k3": True,
+                            "_disjoint": True,
                         },
                     )
                     if payload.get("source_history_provenance_status") != "VERIFIED":
@@ -1430,8 +1459,11 @@ def create_replay_backfill_router(
                         numbers = [
                             cast(list[int], ticket["main_numbers"]) for ticket in ticket_values
                         ]
-                        if reference["ticket_count"] != 3 or len(set[int]().union(*numbers)) != 18:
-                            group["_disjoint_k3"] = False
+                        ticket_count = reference["ticket_count"]
+                        if ticket_count not in (2, 3) or len(set[int]().union(*numbers)) != (
+                            6 * ticket_count
+                        ):
+                            group["_disjoint"] = False
                     else:
                         group["unknown_draws"] += 1
                 if len(rows) <= 250:
@@ -1442,18 +1474,24 @@ def create_replay_backfill_router(
             if len(seen) != expected_total:
                 return _error(409, "REFERENCE_SCOPE_CHANGED")
             for group in groups.values():
-                disjoint_k3 = group.pop("_disjoint_k3")
+                disjoint = group.pop("_disjoint")
                 if group["scorable_draws"]:
                     group["success_rate_percent"] = (
                         100 * group["successes"] / group["scorable_draws"]
                     )
-                # Exact fair-draw probability for three disjoint six-number tickets:
-                # 330422/3579191. It is a theoretical benchmark, not a replay.
+                # Exact fair-draw probabilities for disjoint six-number tickets.
+                # This is a theoretical benchmark, not a historical replay.
+                counts = {2: 220923, 3: 330422}
+                ticket_count = group["ticket_count"]
                 baseline = (
-                    100 * 330422 / 3579191 if disjoint_k3 and group["scorable_draws"] else None
+                    100 * counts[ticket_count] / 3579191
+                    if disjoint and group["scorable_draws"] and ticket_count in counts
+                    else None
                 )
                 group["baseline_kind"] = (
-                    "UNIFORM_RANDOM_DISJOINT_K3" if baseline is not None else "UNKNOWN"
+                    f"UNIFORM_RANDOM_DISJOINT_K{ticket_count}"
+                    if baseline is not None
+                    else "UNKNOWN"
                 )
                 group["baseline_success_rate_percent"] = baseline
                 group["difference_from_baseline_pp"] = (

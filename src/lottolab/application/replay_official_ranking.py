@@ -11,7 +11,7 @@ from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
 from math import comb
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from lottolab.domain.lottery_rules import (
     BIG_LOTTO_RULE_CONTRACT,
@@ -24,6 +24,13 @@ from lottolab.domain.lottery_rules import (
 from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
 
 JsonObject = dict[str, Any]
+
+
+def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
+    if not isinstance(value, tuple):
+        return False
+    parts = cast(tuple[object, ...], value)
+    return len(parts) == 3 and all(isinstance(part, str) for part in parts)
 
 
 @lru_cache(maxsize=3)
@@ -542,12 +549,8 @@ def aggregate_ranking(
     """Aggregate run partitions after applying explicit cohort execution lineage."""
     resolution_by_cohort: dict[tuple[str, str, str], Any | None] = {}
     for resolution in lineage_resolutions or ():
-        cohort_key = getattr(resolution, "cohort_key", None)
-        if (
-            not isinstance(cohort_key, tuple)
-            or len(cohort_key) != 3
-            or any(not isinstance(part, str) for part in cohort_key)
-        ):
+        cohort_key: object = getattr(resolution, "cohort_key", None)
+        if not _is_execution_cohort_key(cohort_key):
             continue
         if cohort_key in resolution_by_cohort:
             resolution_by_cohort[cohort_key] = None
@@ -559,12 +562,13 @@ def aggregate_ranking(
             if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
                 yield cell
                 continue
-            cohort_key = (
-                lottery_type,
-                cell.get("strategy_id"),
-                cell.get("strategy_version"),
+            strategy_id: object = cell.get("strategy_id")
+            strategy_version: object = cell.get("strategy_version")
+            resolution = (
+                resolution_by_cohort.get((lottery_type, strategy_id, strategy_version))
+                if isinstance(strategy_id, str) and isinstance(strategy_version, str)
+                else None
             )
-            resolution = resolution_by_cohort.get(cohort_key)
             status = getattr(resolution, "lineage_status", None)
             effective = getattr(resolution, "effective_execution_version", None)
             if status != "RESOLVED" or not isinstance(effective, str) or not effective:

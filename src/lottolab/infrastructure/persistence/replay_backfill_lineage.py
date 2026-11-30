@@ -26,7 +26,8 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 SelectorKey = tuple[str, str, str, str]
 ExecutionCohortKey = tuple[str, str, str]
 DecisionType = Literal["ACTIVATE", "SUPERSEDE"]
-ExecutionDecisionRow = tuple[str, str, str | None, str, str, str, str | None]
+RawExecutionDecisionRow = tuple[object, ...]
+ExecutionDecisionRow = tuple[DecisionType, str, str | None, str, str, str, str]
 
 LINEAGE_SCHEMA_DDL = (
     """CREATE TABLE replay_backfill_lineage_schema (
@@ -467,7 +468,7 @@ def resolve_execution_lineage_groups(
             key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[:3]))
             observed.setdefault(key, set()).add(cast(str, row[3]))
 
-        decisions: dict[ExecutionCohortKey, list[ExecutionDecisionRow]] = {}
+        decisions: dict[ExecutionCohortKey, list[RawExecutionDecisionRow]] = {}
         for row in connection.execute(
             "SELECT decision_type,execution_version,replacement_execution_version,"
             "decision_actor,decision_basis,source_locator,source_sha256,"
@@ -475,17 +476,8 @@ def resolve_execution_lineage_groups(
             "FROM replay_backfill_execution_lineage"
         ):
             key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[7:10]))
-            decisions.setdefault(key, []).append(
-                (
-                    cast(str, row[0]),
-                    cast(str, row[1]),
-                    cast(str | None, row[2]),
-                    cast(str, row[3]),
-                    cast(str, row[4]),
-                    cast(str, row[5]),
-                    cast(str | None, row[6]),
-                )
-            )
+            raw_decision: RawExecutionDecisionRow = tuple(row[:7])
+            decisions.setdefault(key, []).append(raw_decision)
 
         resolved = tuple(
             _resolve_execution_group(key, versions, decisions.get(key, []))
@@ -503,15 +495,20 @@ def resolve_execution_lineage_groups(
 def _resolve_execution_group(
     key: ExecutionCohortKey,
     observed_versions: set[str],
-    decisions: list[ExecutionDecisionRow],
+    decisions: list[RawExecutionDecisionRow],
 ) -> ExecutionLineageResolution:
     observed = tuple(sorted(observed_versions))
     if not decisions:
         return _ambiguous_execution(key, observed, "NO_EXPLICIT_LINEAGE")
 
-    for kind, version, replacement, actor, basis, locator, source_sha256 in decisions:
+    validated_decisions: list[ExecutionDecisionRow] = []
+    for decision in decisions:
+        if len(decision) != 7:
+            return _ambiguous_execution(key, observed, "INVALID_LINEAGE_EVIDENCE")
+        kind, version, replacement, actor, basis, locator, source_sha256 = decision
         if (
-            kind not in ("ACTIVATE", "SUPERSEDE")
+            not isinstance(kind, str)
+            or kind not in ("ACTIVATE", "SUPERSEDE")
             or not isinstance(version, str)
             or not version.strip()
             or not isinstance(actor, str)
@@ -533,8 +530,21 @@ def _resolve_execution_group(
             )
         ):
             return _ambiguous_execution(key, observed, "INVALID_LINEAGE_EVIDENCE")
+        validated_decisions.append(
+            (
+                kind,
+                version,
+                cast(str | None, replacement),
+                actor,
+                basis,
+                locator,
+                source_sha256,
+            )
+        )
 
-    activations = [version for kind, version, *_ in decisions if kind == "ACTIVATE"]
+    activations = [
+        version for kind, version, *_ in validated_decisions if kind == "ACTIVATE"
+    ]
     if len(activations) != 1:
         reason = "NO_ACTIVATION_ROOT" if not activations else "MULTIPLE_ACTIVATION_ROOTS"
         return _ambiguous_execution(key, observed, reason)
@@ -543,7 +553,7 @@ def _resolve_execution_group(
     outgoing: dict[str, str] = {}
     incoming: dict[str, str] = {}
     nodes = {root}
-    for kind, prior, replacement, *_ in decisions:
+    for kind, prior, replacement, *_ in validated_decisions:
         if kind != "SUPERSEDE":
             continue
         if replacement is None or prior == replacement:

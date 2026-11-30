@@ -905,11 +905,13 @@ class SQLiteBackfillStore:
 
                     def source_history_provenance(payload_json: object) -> str:
                         try:
-                            payload = json.loads(cast(str, payload_json))
-                            if not isinstance(payload, dict):
+                            payload_value = json.loads(cast(str, payload_json))
+                            payload = _as_json_object(payload_value)
+                            if payload is None:
                                 return SourceHistoryProvenanceStatus.UNKNOWN.value
+                            payload_fields = cast(dict[str, object], payload)
                             return parse_source_history_provenance_status(
-                                payload.get(
+                                payload_fields.get(
                                     "source_history_provenance_status",
                                     SourceHistoryProvenanceStatus.UNKNOWN.value,
                                 )
@@ -926,17 +928,27 @@ class SQLiteBackfillStore:
 
                         def finish(cell: JsonObject, saved: list[tuple[object, ...]]) -> JsonObject:
                             try:
-                                payload = json.loads(cell.pop("payload_json"))
-                                if not isinstance(payload, dict):
+                                payload_value = json.loads(cell.pop("payload_json"))
+                                payload = _as_json_object(payload_value)
+                                if payload is None:
                                     raise ValueError("invalid persisted cell payload")
+                                payload_fields = cast(dict[str, object], payload)
                                 cell["source_history_provenance_status"] = (
-                                    source_history_provenance(json.dumps(payload))
+                                    source_history_provenance(json.dumps(payload_fields))
                                 )
-                                expected = payload.get("expected_native_ticket_count")
-                                cell["payload_winning_present"] = "winning_numbers" in payload
-                                cell["payload_winning_numbers"] = payload.get("winning_numbers")
+                                expected: object = payload_fields.get(
+                                    "expected_native_ticket_count"
+                                )
+                                cell["payload_winning_present"] = (
+                                    "winning_numbers" in payload_fields
+                                )
+                                cell["payload_winning_numbers"] = payload_fields.get(
+                                    "winning_numbers"
+                                )
                                 details = _saved_ticket_group_details(
-                                    payload, saved, lottery_type=lottery_type
+                                    cast(JsonObject, payload_fields),
+                                    saved,
+                                    lottery_type=lottery_type,
                                 )
                                 cell["ticket_evidence_valid"] = (
                                     details["valid"]

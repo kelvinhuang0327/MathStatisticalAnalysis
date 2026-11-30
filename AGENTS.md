@@ -17,6 +17,13 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 - Planner（任何平台、任何支線）只做分析與評估：唯讀讀取、寫 Packet 與派送、自己的帳本與狀態筆記。其他要做的事，包括改程式或規則檔、備或清 worktree、寫腳本、改工具設定、推送與開 PR、刪檔、寫資料庫，一律寫成 Packet 交給 Worker（Gemini 優先，Codex 次之；Owner 2026-11-23）。
 - 單一實作目標預設以「一卡到底」完成（定位 → 實作 → 聚焦驗證 → 本地 commit 或 Draft PR）；未經 Owner 指名，不自動拆出獨立的 preflight、readback 或 Judge 卡，也不派無直接產出的純盤點卡（Owner 2026-11-30）。
 
+## Worker 派工與 DeepSeek 呼叫（Owner 2026-11-25）
+
+- Planner 派工時依既有規則優先使用 Gemini；Gemini 因額度 429 或其他原因不可用時，嘗試用本機 Codex CLI 的 DeepSeek profile 派 Worker；DeepSeek 也不可用時，記錄實際原因並依任務所需能力改派 Codex。Owner 對特定任務另有指示時照該指示。
+- 按任務難度選擇 DeepSeek profile：高強度程式研究、推理與困難 RCA 優先 `deepseek-pro`（`deepseek-v4-pro`）；做法明確的低強度程式實作優先 `deepseek-flash`（`deepseek-flash`）。由 Planner 判斷並在派工時指定，這是派工規則，不代表已有自動分類器。
+- 在已配置這些 profile 的本機，從同一個 shell 載入 `DEEPSEEK_API_KEY` 後，以 `codex exec --profile deepseek-pro` 或 `codex exec --profile deepseek-flash` 執行完整 Packet；profile 使用現有環境變數認證。本機 zsh 可用 `source ~/.zshrc`、`deepseek_env` 從既有鑰匙圈項目載入；若環境變數已載入可直接使用。Agent 應檢查實際可用性，不以 `agy` 模型清單或是否存在 `deepseek` 獨立命令判斷 profile 是否可用。不可顯示、記錄或貼出金鑰。
+- 依 Packet 寫入範圍選擇權限；唯讀任務使用 `--sandbox read-only`，需要寫入的任務使用適合授權範圍的權限與隔離，並遵守本專案規則。呼叫前確認本機 CLI、profile、金鑰載入及執行環境可用；其他平台或遠端環境可能沒有本機鑰匙圈和設定，無法使用時回報實際原因並依上列順序處理。禁止把金鑰放進 Packet、命令參數、日誌或回覆。
+
 ## Python 直譯器
 
 - 所有 Python 指令（執行腳本、pytest、`python -m …`）一律使用
@@ -78,6 +85,12 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
   - 回測結果已全部併回的任務：資料夾可以刪除，只保留收據小檔（`packet.md`、`result.json`、`final_reply.md`）。
   - 其他任務（沒有回測結果，或還有沒併回的）：10 MB 以上的 `.json`、`.jsonl`、`.csv`、`.log` 可以用 gzip 壓縮，不刪；`MERGE_PENDING.json` 與收據不壓縮。還有沒併回的回測結果，列給支線 7 依「回測結果寫入」處理。
 - 進行中任務的 Packet 或收據還引用的檔案與資料夾，一律保留。
+- 正式回測庫 preimport 備份的低容量封存（Owner 2026-11-30）：
+  - 只有正式匯入已完成且 API 讀回 PASS、備份不是未完成批次的還原依據、沒有進行中任務引用時，才可把未壓縮備份改存為 gzip；`MERGE_PENDING` stage DB 不適用這項備份封存流程。
+  - 一次只處理一份。開始前記錄 `df` 可用空間與原始檔案大小、SHA-256；目的地使用新檔名，不覆蓋既有 `.gz` 或 `.original.sha256`。六份已封存備份已有原始 SHA 文件時，直接沿用，不重複壓縮。
+  - 壓縮後先跑 `gzip -t`，再串流計算解壓內容 SHA-256，必須等於原始 SHA；原始 SHA、gzip 檔 SHA、檔案大小、封存及刪除時間寫入 `data/databases/backups/ARCHIVE_INDEX.json` 與 sidecar。全部驗證通過後，才可移除未壓縮副本。
+  - 還原使用 `gzip -dc <archive.gz> > <新的還原路徑>`，不覆寫正式庫或既有檔；核對解壓 SHA-256 後才能使用。每份封存前後各記一次 `df`，以可用空間實測差值回報；APFS clone 的邏輯大小不得當成可回收空間估值。
+  - 壓縮不改變備份保留順序或刪除授權：正式回放庫仍依最新兩份規則保留；舊備份隔離或刪除仍需 Owner 授權句及未完成任務引用檢查。
 
 ## 回測結果寫入
 

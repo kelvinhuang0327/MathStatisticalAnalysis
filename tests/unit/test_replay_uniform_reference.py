@@ -232,3 +232,47 @@ def test_disjoint_k3_baseline_is_an_explicit_theoretical_comparison() -> None:
     assert group["baseline_kind"] == "UNIFORM_RANDOM_DISJOINT_K3"
     assert group["baseline_success_rate_percent"] == pytest.approx(baseline)
     assert group["difference_from_baseline_pp"] == pytest.approx(100 - baseline)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_k2_baseline_requires_disjoint_tickets(overlap: bool) -> None:
+    payload, identity = _example(k=2)
+    if overlap:
+        payload["predicted_tickets"][1]["main_numbers"] = [1, 20, 21, 22, 23, 24]
+        payload["hit_details"][1]["zone1_hits"] = 1
+
+    class Store:
+        def prediction_page(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "run_id": "run",
+                "total_count": 1,
+                "rows": [{"payload": payload, "identity": identity}],
+            }
+
+    app = FastAPI()
+    app.include_router(create_replay_backfill_router(Store()))  # type: ignore[arg-type]
+    response = cast(JsonTestClient, TestClient(app)).get(
+        "/api/v1/replay-backfill/uniform-eight-reference",
+        params={"strategy_id": "candidate", "run_id": "run"},
+    )
+    assert response.status_code == 200
+    group = response.json()["groups"][0]
+    if overlap:
+        assert group["baseline_kind"] == "UNKNOWN"
+        assert group["baseline_success_rate_percent"] is None
+        return
+
+    total = comb(49, 6) * 43
+    losses = sum(
+        comb(6, a)
+        * comb(6, b)
+        * comb(37, 6 - a - b)
+        * (43 - 4 * ((a == 2) + (b == 2)))
+        for a in range(3)
+        for b in range(3)
+        if 0 <= 6 - a - b <= 37
+    )
+    baseline = 100 * (total - losses) / total
+    assert group["baseline_kind"] == "UNIFORM_RANDOM_DISJOINT_K2"
+    assert group["baseline_success_rate_percent"] == pytest.approx(baseline)
+    assert group["difference_from_baseline_pp"] == pytest.approx(100 - baseline)

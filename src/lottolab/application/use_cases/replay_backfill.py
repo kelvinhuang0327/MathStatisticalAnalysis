@@ -250,6 +250,23 @@ class ReplayBackfill:
         if any(s.behavior is ReplayBehavior.LEGACY_NONDETERMINISTIC for s in strategies):
             raise ValueError("unreconstructable stochastic strategies require a pinned seed")
         self.strategies = tuple(sorted(strategies, key=lambda s: s.strategy_id))
+        # These research identities are defined over one exact historical cohort.
+        # Validate at the Runner boundary, including callers other than the CLI.
+        from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
+            COHORT_COUNT,
+            COHORT_DRAW_IDS_SHA256,
+            WEIGHTED_SUBSET_IDS,
+        )
+
+        self._weighted_cohort = any(s.strategy_id in WEIGHTED_SUBSET_IDS for s in strategies)
+        if self._weighted_cohort:
+            ordered_ids = "".join(f"{d.draw_number}\n" for d in self.draws)
+            if (
+                adapter.lottery_type is not LotteryType.BIG_LOTTO
+                or len(self.draws) != COHORT_COUNT
+                or hashlib.sha256(ordered_ids.encode("utf-8")).hexdigest() != COHORT_DRAW_IDS_SHA256
+            ):
+                raise ValueError("weighted-subset replay requires its exact 1317-draw cohort")
         self.lottery_type = adapter.lottery_type
         self.source_identity = source_identity
         self.dataset_identity = identity(
@@ -269,6 +286,10 @@ class ReplayBackfill:
 
     def manifest(self, selection: BackfillSelection) -> JsonObject:
         targets = selection.select(self.draws)
+        if self._weighted_cohort:
+            evaluation_ids = {draw.draw_number for draw in self.draws[878:]}
+            if any(draw.draw_number not in evaluation_ids for draw in targets):
+                raise ValueError("weighted-subset targets must follow the 878-draw warmup")
         manifest: JsonObject = {
             "engine_version": ENGINE_VERSION,
             "execution_version": self.execution_version,
@@ -391,6 +412,9 @@ class ReplayBackfill:
                         f"expected_native_ticket_count={expected_k!r}; "
                         "refusing unsafe reuse of existing cell"
                     )
+                _require_compatible_historical_scoring_identity(
+                    self.lottery_type, target_draw_id, previous
+                )
 
         # The cross-version guard runs before prepare, because prepare writes a
         # run manifest and target inventory even when no prediction is saved.

@@ -365,7 +365,8 @@ function isUniformEightSummary(value: unknown): value is UniformEightSummary {
       (group.success_rate_percent === null || (typeof group.success_rate_percent === 'number' &&
         Number.isFinite(group.success_rate_percent) && group.success_rate_percent >= 0 && group.success_rate_percent <= 100)) &&
       isNonNegativeSafeInteger(group.unknown_provenance_draws) &&
-      (group.baseline_kind === 'UNKNOWN' || group.baseline_kind === 'UNIFORM_RANDOM_DISJOINT_K3') &&
+      (group.baseline_kind === 'UNKNOWN' || group.baseline_kind === 'UNIFORM_RANDOM_DISJOINT_K2' ||
+        group.baseline_kind === 'UNIFORM_RANDOM_DISJOINT_K3') &&
       (group.baseline_kind === 'UNKNOWN'
         ? group.baseline_success_rate_percent === null && group.difference_from_baseline_pp === null
         : typeof group.baseline_success_rate_percent === 'number' && Number.isFinite(group.baseline_success_rate_percent) &&

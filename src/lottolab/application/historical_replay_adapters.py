@@ -22,8 +22,12 @@ from lottolab.domain.historical_replay import (
     ReplayStrategy,
     ReplayTicket,
 )
-from lottolab.domain.prize_evaluation import evaluate_lottery_prize
-from lottolab.strategies.adapters.base import BetAdapterExecution, CausalDrawRow
+from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
+from lottolab.strategies.adapters.base import (
+    BetAdapterExecution,
+    CausalDrawRow,
+    TargetAwarePortfolioBetAdapter,
+)
 from lottolab.strategies.adapters.daily539_portfolio_f4cold import Daily539F4ColdAdapter
 from lottolab.strategies.adapters.powerlotto_wave1 import (
     WAVE1_STRATEGIES,
@@ -68,8 +72,9 @@ class _PrizeEvaluatingAdapter:
         ticket: ReplayTicket,
         target: ReplayDraw,
     ) -> ReplayEvaluation:
-        outcome = evaluate_lottery_prize(
+        outcome = evaluate_historical_lottery_prize(
             lottery_type=target.lottery_type,
+            target_draw_id=target.draw_number,
             predicted_main_numbers=ticket.main_numbers,
             predicted_special_number=ticket.special_number,
             winning_main_numbers=target.main_numbers,
@@ -80,6 +85,8 @@ class _PrizeEvaluatingAdapter:
             zone2_hit=outcome.zone2_hit,
             is_winner=outcome.is_winner,
             prize_tier=outcome.prize_tier,
+            historical_rule_id=outcome.historical_rule_id,
+            scorer_version=outcome.scorer_version,
         )
 
 
@@ -339,6 +346,19 @@ class BigLottoReplayAdapter(_PrizeEvaluatingAdapter):
             return tickets
 
         causal_rows = tuple(_biglotto_row(draw) for draw in history)
+
+        if isinstance(implementation, TargetAwarePortfolioBetAdapter):
+            bets = implementation.get_bets_for_target(
+                causal_rows,
+                LotteryType.BIG_LOTTO,
+                target.draw_number,
+            )
+            if type(bets) is not tuple:
+                raise TypeError("target-aware BIG_LOTTO implementations must return a tuple")
+            return tuple(
+                ReplayTicket(ticket_position=index, main_numbers=tuple(numbers))
+                for index, numbers in enumerate(bets, start=1)
+            )
 
         get_bets_with_emission = cast(
             Callable[[tuple[CausalDrawRow, ...], LotteryType], tuple[BetAdapterExecution, ...]]

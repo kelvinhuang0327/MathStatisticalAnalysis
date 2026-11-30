@@ -47,6 +47,10 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         )
         for ticket_count in (2, 3, 5)
     }
+    native_identities.update(
+        (f"research_causal_weighted_subset_odds_k{k}", "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0")
+        for k in (2, 3)
+    )
     native_identity_count = len(native_identities)
     assert payload["total_discovered_strategies"] == 768 + multiseed_count + native_identity_count
     assert payload["total_unique_strategies"] == 513 + multiseed_count + native_identity_count

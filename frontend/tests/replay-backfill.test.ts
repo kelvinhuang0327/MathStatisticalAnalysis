@@ -316,6 +316,32 @@ describe('Replay Backfill API UI', () => {
     wrapper.unmount()
     window.history.replaceState({}, '', '/')
   })
+  it('shows the exact disjoint K2 theoretical reference', async () => {
+    installDefaultApi({
+      predictions: () => predictionPage([prediction('103000080', {
+        uniform_eight_reference: { status: 'SCORABLE', ticket_count: 2, any_prize: true },
+      })], 1, null, 'run-linked'),
+      uniformReference: () => ({
+        run_id: 'run-linked', strategy_id: 'strategy-history',
+        metric_id: 'REFERENCE_FIXED_EIGHT_TIER_ANY_PRIZE',
+        groups: [{ strategy_version: 'v1', ticket_count: 2, scorable_draws: 439,
+          unknown_draws: 0, successes: 27, success_rate_percent: 100 * 27 / 439,
+          unknown_provenance_draws: 439, baseline_kind: 'UNIFORM_RANDOM_DISJOINT_K2',
+          baseline_success_rate_percent: 100 * 220923 / 3579191,
+          difference_from_baseline_pp: 100 * 27 / 439 - 100 * 220923 / 3579191 }],
+      }),
+    })
+    window.history.replaceState({}, '', '?replay_run_id=run-linked&replay_strategy_id=strategy-history')
+    const wrapper = await openBackfillPage()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const summary = wrapper.get('[data-testid="uniform-eight-summary"]').text()
+    expect(summary).toContain('27／439')
+    expect(summary).toContain('6.17%')
+    expect(summary).toContain('來源未驗證 439')
+    wrapper.unmount()
+    window.history.replaceState({}, '', '/')
+  })
   it('queries and pages the selected run, and clears results when the run changes', async () => {
     const fetchMock = installDefaultApi({
       predictions: (url) => predictionPage(

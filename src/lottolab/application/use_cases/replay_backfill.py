@@ -383,9 +383,6 @@ class ReplayBackfill:
                         "refusing unapproved recomputation"
                     )
                 lottery_type, strategy_id, strategy_version, target_draw_id = logical_key
-                _require_compatible_historical_scoring_identity(
-                    self.lottery_type, target_draw_id, previous
-                )
                 strategy = strategies_by_id[strategy_id]
                 target_draw = targets_by_id.get(target_draw_id)
                 if target_draw is not None:

@@ -5,6 +5,66 @@ import OfficialRankingPanel from '../OfficialRankingPanel.vue'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('resets the ticket filter when lottery or window changes', async () => {
+  const row = (strategy_id: string, ticket_count: number) => ({
+    strategy_id,
+    strategy_name: strategy_id,
+    registered: true,
+    strategy_version: 'v1',
+    execution_version: 'exec-v1',
+    dataset_identity: 'dataset-v1',
+    run_id: 'run',
+    scope_status: 'MANIFEST',
+    missing_target_evidence: 0,
+    conflicting_target_evidence: 0,
+    ticket_count,
+    target_ids: ['1'],
+    start_date: '2026-01-01',
+    end_date: '2026-01-01',
+    successes: 1,
+    evaluated: 1,
+    missing: 0,
+    unknown: 0,
+    failed_count: 0,
+    not_eligible_count: 0,
+    rate: 1,
+    baseline: 0.5,
+    delta: 0.5,
+    unknown_reason: null,
+    rank: 1,
+  })
+  const fetchMock = vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => ({
+      items: url.includes('POWER_LOTTO')
+        ? [row('power-2', 2), row('power-5', 5)]
+        : [row('big-2', 2), row('big-30', 30)],
+    }),
+  } as Response))
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  const lottery = wrapper.get('[data-testid="official-lottery"]')
+  const window = wrapper.get('[data-testid="official-window"]')
+  const ticket = wrapper.get('select:not([data-testid])')
+  await flushPromises()
+
+  await ticket.setValue('30')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  await lottery.setValue('POWER_LOTTO')
+  await flushPromises()
+  expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(wrapper.get('tbody').text()).toContain('power-2')
+  expect(wrapper.get('tbody').text()).toContain('power-5')
+
+  await ticket.setValue('2')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  await window.setValue('FULL')
+  await flushPromises()
+  expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+})
+
 it('switches lottery and window and displays unknown results without a rank', async () => {
   const fetchMock = vi.fn(async (url: string) => {
     const power = url.includes('POWER_LOTTO')

@@ -128,6 +128,7 @@ def test_aggregate_requires_complete_saved_evidence_and_keeps_power_unknown():
         "execution_status": "COMPLETE",
         "expected_ticket_count": 1,
         "ticket_evidence_valid": True,
+        "source_history_provenance_status": "VERIFIED",
         "payload_json": json.dumps(payload),
         "tickets": [(1, "[1,2,3,8,9,10]", "[]")],
     }
@@ -188,6 +189,7 @@ def test_aggregate_separates_other_ticket_counts_and_execution_cohorts():
             "execution_status": "COMPLETE",
             "expected_ticket_count": count,
             "ticket_evidence_valid": True,
+            "source_history_provenance_status": "VERIFIED",
             "payload_json": json.dumps(payload),
             "tickets": [(i, "[1,2,3,8,9,10]", "[]") for i in range(1, count + 1)],
         }
@@ -243,6 +245,7 @@ def _ranking_cell(
         "execution_status": "COMPLETE",
         "ticket_count": 1,
         "ticket_evidence_valid": ticket_main is not None,
+        "source_history_provenance_status": "VERIFIED",
         "tickets": tickets,
     }
 

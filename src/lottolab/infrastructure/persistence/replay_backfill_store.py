@@ -12,7 +12,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypedDict, TypeGuard, cast
 
 from lottolab.application.replay_official_ranking import ranking_target_sort_key
 from lottolab.domain.draws import LotteryType
@@ -35,6 +35,14 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     require_project_database_write_ready,
 )
 from lottolab.strategies.catalog import production_catalog
+
+if TYPE_CHECKING:
+    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+        CellLineageDecision,
+        CellLineageResolution,
+        ExecutionLineageDecision,
+        ExecutionLineageResolution,
+    )
 
 JsonObject = dict[str, Any]
 
@@ -164,6 +172,21 @@ _TABLES = {
     "replay_backfill_training",
     "replay_backfill_sources",
 }
+_LINEAGE_TABLES = {
+    "replay_backfill_lineage_schema",
+    "replay_backfill_cell_lineage",
+}
+_EXECUTION_LINEAGE_TABLES = {
+    "replay_backfill_execution_lineage_schema",
+    "replay_backfill_execution_lineage",
+}
+_TABLES_WITH_LINEAGE = _TABLES | _LINEAGE_TABLES
+_TABLES_WITH_EXECUTION_LINEAGE = _TABLES_WITH_LINEAGE | _EXECUTION_LINEAGE_TABLES
+BASE_TABLES = frozenset(_TABLES)
+LINEAGE_TABLES = frozenset(_LINEAGE_TABLES)
+TABLES_WITH_LINEAGE = BASE_TABLES | LINEAGE_TABLES
+EXECUTION_LINEAGE_TABLES = frozenset(_EXECUTION_LINEAGE_TABLES)
+TABLES_WITH_EXECUTION_LINEAGE = TABLES_WITH_LINEAGE | EXECUTION_LINEAGE_TABLES
 _FIXED_K7_TICKET_COUNT = 7
 
 
@@ -507,7 +530,55 @@ class SQLiteBackfillStore:
     def official_ranking_data(
         self, lottery_type: str, window: str = "FULL"
     ) -> Generator[tuple[list[JsonObject], Generator[JsonObject]]]:
-        """Read target and cell evidence in one consistent, query-only snapshot."""
+        """Retain the legacy two-value ranking-data view for existing callers.
+
+        Rule 13 consumers must use ``official_ranking_snapshot`` so execution
+        lineage is present and validated rather than inferred from these rows.
+        """
+        with self._official_ranking_snapshot(
+            lottery_type, window, include_execution_lineage=False
+        ) as (targets, cells, _lineage_resolutions):
+            yield targets, cells
+
+    @contextmanager
+    def official_ranking_snapshot(
+        self, lottery_type: str, window: str = "FULL"
+    ) -> Generator[
+        tuple[
+            list[JsonObject],
+            Generator[JsonObject],
+            tuple[ExecutionLineageResolution, ...],
+        ]
+    ]:
+        """Read ranking rows and Rule 13 resolutions from one fail-closed snapshot.
+
+        The returned target list, cell iterator, and cohort execution resolutions
+        are prepared on the same read-only connection and remain inside its single
+        read transaction until the context manager exits. Missing or invalid
+        execution-lineage schema raises instead of returning a permissive result.
+        """
+        with self._official_ranking_snapshot(
+            lottery_type, window, include_execution_lineage=True
+        ) as (targets, cells, lineage_resolutions):
+            if lineage_resolutions is None:
+                raise RuntimeError("execution lineage snapshot was not resolved")
+            yield targets, cells, lineage_resolutions
+
+    @contextmanager
+    def _official_ranking_snapshot(
+        self,
+        lottery_type: str,
+        window: str,
+        *,
+        include_execution_lineage: bool,
+    ) -> Generator[
+        tuple[
+            list[JsonObject],
+            Generator[JsonObject],
+            tuple[ExecutionLineageResolution, ...] | None,
+        ]
+    ]:
+        """Share the ranking read transaction between legacy and Rule 13 views."""
         window_sizes = {"FULL": None, "RECENT_750": 750, "RECENT_300": 300, "RECENT_50": 50}
         if window not in window_sizes:
             raise ValueError("unsupported ranking window")
@@ -832,6 +903,22 @@ class SQLiteBackfillStore:
                         "execution_status",
                     )
 
+                    def source_history_provenance(payload_json: object) -> str:
+                        try:
+                            payload_value = json.loads(cast(str, payload_json))
+                            payload = _as_json_object(payload_value)
+                            if payload is None:
+                                return SourceHistoryProvenanceStatus.UNKNOWN.value
+                            payload_fields = cast(dict[str, object], payload)
+                            return parse_source_history_provenance_status(
+                                payload_fields.get(
+                                    "source_history_provenance_status",
+                                    SourceHistoryProvenanceStatus.UNKNOWN.value,
+                                )
+                            ).value
+                        except (ValueError, TypeError, AttributeError):
+                            return SourceHistoryProvenanceStatus.UNKNOWN.value
+
                     def emit_joined_cells(
                         cursor: sqlite3.Cursor, run_id: str
                     ) -> Generator[JsonObject]:
@@ -841,12 +928,27 @@ class SQLiteBackfillStore:
 
                         def finish(cell: JsonObject, saved: list[tuple[object, ...]]) -> JsonObject:
                             try:
-                                payload = json.loads(cell.pop("payload_json"))
-                                expected = payload.get("expected_native_ticket_count")
-                                cell["payload_winning_present"] = "winning_numbers" in payload
-                                cell["payload_winning_numbers"] = payload.get("winning_numbers")
+                                payload_value = json.loads(cell.pop("payload_json"))
+                                payload = _as_json_object(payload_value)
+                                if payload is None:
+                                    raise ValueError("invalid persisted cell payload")
+                                payload_fields = cast(dict[str, object], payload)
+                                cell["source_history_provenance_status"] = (
+                                    source_history_provenance(json.dumps(payload_fields))
+                                )
+                                expected: object = payload_fields.get(
+                                    "expected_native_ticket_count"
+                                )
+                                cell["payload_winning_present"] = (
+                                    "winning_numbers" in payload_fields
+                                )
+                                cell["payload_winning_numbers"] = payload_fields.get(
+                                    "winning_numbers"
+                                )
                                 details = _saved_ticket_group_details(
-                                    payload, saved, lottery_type=lottery_type
+                                    cast(JsonObject, payload_fields),
+                                    saved,
+                                    lottery_type=lottery_type,
                                 )
                                 cell["ticket_evidence_valid"] = (
                                     details["valid"]
@@ -855,6 +957,9 @@ class SQLiteBackfillStore:
                                     and expected == len(saved)
                                 )
                             except (ValueError, TypeError, AttributeError, KeyError):
+                                cell["source_history_provenance_status"] = (
+                                    SourceHistoryProvenanceStatus.UNKNOWN.value
+                                )
                                 cell["ticket_evidence_valid"] = False
                             cell["tickets"] = saved
                             cell["ranking_window_included"] = True
@@ -892,7 +997,8 @@ class SQLiteBackfillStore:
                     for row in connection.execute(
                         "SELECT c.cell_identity,NULL,c.strategy_id,c.strategy_version,"
                         "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                        "c.target_draw_date,c.execution_status FROM replay_backfill_cells c "
+                        "c.target_draw_date,c.execution_status,c.payload_json "
+                        "FROM replay_backfill_cells c "
                         "NOT INDEXED WHERE c.lottery_type=?",
                         (lottery_type,),
                     ):
@@ -902,7 +1008,7 @@ class SQLiteBackfillStore:
                             "SELECT COUNT(*) FROM replay_backfill_tickets WHERE cell_identity=?",
                             (row[0],),
                         ).fetchone()[0]
-                        item: JsonObject = dict(zip(columns, row, strict=True))
+                        item: JsonObject = dict(zip(columns, row[: len(columns)], strict=True))
                         item.update(
                             {
                                 "run_id": "UNLINKED",
@@ -911,6 +1017,9 @@ class SQLiteBackfillStore:
                                 "ticket_count": count,
                                 "ranking_window_included": True,
                             }
+                        )
+                        item["source_history_provenance_status"] = source_history_provenance(
+                            row[len(columns)]
                         )
                         yield item
                     del linked_ids
@@ -925,7 +1034,7 @@ class SQLiteBackfillStore:
                         rows = connection.execute(
                             "SELECT c.cell_identity,rc.run_id,c.strategy_id,c.strategy_version,"
                             "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                            "c.target_draw_date,c.execution_status "
+                            "c.target_draw_date,c.execution_status,c.payload_json "
                             "FROM replay_backfill_run_cells rc "
                             "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
                             "WHERE rc.run_id=? AND c.lottery_type=? ORDER BY rc.cell_identity",
@@ -950,7 +1059,7 @@ class SQLiteBackfillStore:
                                 "WHERE cell_identity=?",
                                 (cell_id,),
                             ).fetchone()[0]
-                            item = dict(zip(columns, row, strict=True))
+                            item = dict(zip(columns, row[: len(columns)], strict=True))
                             item.update(
                                 {
                                     "scope_status": scope_status,
@@ -958,6 +1067,9 @@ class SQLiteBackfillStore:
                                     "ticket_count": count,
                                     "ranking_window_included": True,
                                 }
+                            )
+                            item["source_history_provenance_status"] = (
+                                source_history_provenance(row[len(columns)])
                             )
                             yield item
                         for strategy, version, execution, dataset in sorted(expected_identities):
@@ -1014,7 +1126,14 @@ class SQLiteBackfillStore:
                             )
                             yield from emit_joined_cells(cursor, run_id)
 
-                yield targets, cells()
+                lineage_resolutions: tuple[ExecutionLineageResolution, ...] | None = None
+                if include_execution_lineage:
+                    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                        resolve_execution_lineage_groups,
+                    )
+
+                    lineage_resolutions = resolve_execution_lineage_groups(connection)
+                yield targets, cells(), lineage_resolutions
             finally:
                 connection.rollback()
 
@@ -1068,10 +1187,74 @@ class SQLiteBackfillStore:
             yield connection
 
     @staticmethod
-    def _verify(connection: sqlite3.Connection) -> None:
+    def verify_schema(connection: sqlite3.Connection) -> None:
         row = connection.execute("SELECT version,checksum FROM replay_backfill_schema").fetchall()
         if row != [(SCHEMA_VERSION, SCHEMA_CHECKSUM)]:
             raise ValueError("unsupported replay backfill schema")
+
+    @staticmethod
+    def _verify(connection: sqlite3.Connection) -> None:
+        SQLiteBackfillStore.verify_schema(connection)
+
+    def install_cell_lineage_schema(self) -> bool:
+        """Explicitly add the optional lineage extension; never called by prepare()."""
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            install_cell_lineage_schema,
+        )
+
+        with self._connect(write=True) as connection:
+            return install_cell_lineage_schema(connection)
+
+    def record_cell_lineage_decision(self, decision: CellLineageDecision) -> None:
+        """Persist an audited decision through the normal guarded Store writer."""
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            record_cell_lineage_decision,
+        )
+
+        with self._connect(write=True) as connection:
+            record_cell_lineage_decision(connection, decision)
+
+    def resolve_cell_lineage_groups(self) -> tuple[CellLineageResolution, ...]:
+        """Resolve exact selector groups; Run membership is intentionally not joined."""
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            resolve_cell_lineage_groups,
+        )
+
+        with self._connect() as connection:
+            return resolve_cell_lineage_groups(connection)
+
+    def install_execution_lineage_schema(self) -> bool:
+        """Explicitly add the optional cohort lineage extension in a write transaction."""
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            install_execution_lineage_schema,
+        )
+
+        with self._connect(write=True) as connection:
+            return install_execution_lineage_schema(connection)
+
+    def record_execution_lineage_decision(self, decision: ExecutionLineageDecision) -> None:
+        """Persist an audited cohort execution decision through the guarded Store writer."""
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            record_execution_lineage_decision,
+        )
+
+        with self._connect(write=True) as connection:
+            record_execution_lineage_decision(connection, decision)
+
+    def resolve_execution_lineage_groups(self) -> tuple[ExecutionLineageResolution, ...]:
+        """Resolve one explicit execution per (lottery, strategy, strategy-version) cohort.
+
+        Each result is RESOLVED only when one explicit, complete lineage chain covers all
+        observed executions. Otherwise it is AMBIGUOUS with no effective execution. This
+        contract does not choose target universes, Runs, datasets, provenance eligibility,
+        or ranking denominators.
+        """
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            resolve_execution_lineage_groups,
+        )
+
+        with self._connect() as connection:
+            return resolve_execution_lineage_groups(connection)
 
     def prepare(self, manifest: JsonObject) -> None:
         if self.read_only:
@@ -1101,16 +1284,48 @@ class SQLiteBackfillStore:
                     )
                 elif tables == _LEGACY_V1_TABLES:
                     _migrate_legacy_v1(connection)
-                elif tables != _TABLES:
+                elif tables not in (
+                    _TABLES,
+                    _TABLES_WITH_LINEAGE,
+                    _TABLES_WITH_EXECUTION_LINEAGE,
+                ):
                     raise ValueError("output must be a standalone replay backfill database")
+                if tables in (_TABLES_WITH_LINEAGE, _TABLES_WITH_EXECUTION_LINEAGE):
+                    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                        verify_cell_lineage_schema,
+                    )
+
+                    verify_cell_lineage_schema(connection)
+                if tables == _TABLES_WITH_EXECUTION_LINEAGE:
+                    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                        verify_execution_lineage_schema,
+                    )
+
+                    verify_execution_lineage_schema(connection)
                 self._verify(connection)
             with self._open_connection(path, write=True) as connection:
                 tables = {
                     r[0]
                     for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 }
-                if tables != _TABLES:
+                if tables not in (
+                    _TABLES,
+                    _TABLES_WITH_LINEAGE,
+                    _TABLES_WITH_EXECUTION_LINEAGE,
+                ):
                     raise ValueError("output must be a standalone replay backfill database")
+                if tables in (_TABLES_WITH_LINEAGE, _TABLES_WITH_EXECUTION_LINEAGE):
+                    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                        verify_cell_lineage_schema,
+                    )
+
+                    verify_cell_lineage_schema(connection)
+                if tables == _TABLES_WITH_EXECUTION_LINEAGE:
+                    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                        verify_execution_lineage_schema,
+                    )
+
+                    verify_execution_lineage_schema(connection)
                 encoded = canonical_json(manifest)
                 connection.execute(
                     "INSERT OR IGNORE INTO replay_backfill_runs"
@@ -1251,8 +1466,25 @@ class SQLiteBackfillStore:
             }
             if not tables:
                 return {}
-            if tables not in (_TABLES, _LEGACY_V1_TABLES):
+            if tables not in (
+                _TABLES,
+                _TABLES_WITH_LINEAGE,
+                _TABLES_WITH_EXECUTION_LINEAGE,
+                _LEGACY_V1_TABLES,
+            ):
                 raise ValueError("output must be a standalone replay backfill database")
+            if tables in (_TABLES_WITH_LINEAGE, _TABLES_WITH_EXECUTION_LINEAGE):
+                from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                    verify_cell_lineage_schema,
+                )
+
+                verify_cell_lineage_schema(connection)
+            if tables == _TABLES_WITH_EXECUTION_LINEAGE:
+                from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                    verify_execution_lineage_schema,
+                )
+
+                verify_execution_lineage_schema(connection)
             schema_rows = connection.execute(
                 "SELECT version,checksum FROM replay_backfill_schema"
             ).fetchall()

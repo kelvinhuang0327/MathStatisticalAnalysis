@@ -11,7 +11,7 @@ from fractions import Fraction
 from functools import lru_cache
 from itertools import groupby
 from math import comb
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from lottolab.domain.lottery_rules import (
     BIG_LOTTO_RULE_CONTRACT,
@@ -24,6 +24,13 @@ from lottolab.domain.lottery_rules import (
 from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
 
 JsonObject = dict[str, Any]
+
+
+def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
+    if not isinstance(value, tuple):
+        return False
+    parts = cast(tuple[object, ...], value)
+    return len(parts) == 3 and all(isinstance(part, str) for part in parts)
 
 
 @lru_cache(maxsize=3)
@@ -218,6 +225,7 @@ def _aggregate_ranking_materialized(
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
+    lineage_status: dict[tuple[Any, ...], str] = {}
     conflicting_draws: set[tuple[str, str]] = set()
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
@@ -248,6 +256,9 @@ def _aggregate_ranking_materialized(
             cell.get("scope_status", "MANIFEST"),
         )
         discovered.add(base_key)
+        lineage_reason = cell.get("lineage_withheld_reason")
+        if isinstance(lineage_reason, str) and lineage_reason:
+            lineage_status[base_key] = lineage_reason
         if cell.get("manifest_expected") is True:
             matrix_status[base_key] = (
                 cell.get("manifest_matrix_valid") is True,
@@ -298,10 +309,15 @@ def _aggregate_ranking_materialized(
         saved = cell["tickets"]
         persisted_count = cell.get("ticket_count")
         count = (persisted_count if type(persisted_count) is int else len(saved)) or None
+        provenance_status = cell.get("source_history_provenance_status", "UNKNOWN")
+        if provenance_status not in ("VERIFIED", "UNKNOWN", "UNVERIFIED"):
+            provenance_status = "UNKNOWN"
         outcome = None
         try:
             if (
-                lottery_type != "POWER_LOTTO"
+                lineage_reason is None
+                and provenance_status == "VERIFIED"
+                and lottery_type != "POWER_LOTTO"
                 and base_key[-1] != "WINDOW_UNDETERMINED"
                 and count is not None
                 and len(saved) == count
@@ -344,9 +360,19 @@ def _aggregate_ranking_materialized(
         ):
             period_status = "MISSING"
             period_reason = None
+        elif lineage_reason is not None:
+            period_status = "UNKNOWN"
+            period_reason = f"EXECUTION_LINEAGE_WITHHELD:{lineage_reason}"
+        elif provenance_status != "VERIFIED":
+            period_status = "UNKNOWN"
+            period_reason = f"SOURCE_HISTORY_PROVENANCE_{provenance_status}"
         else:
             period_status = "UNKNOWN" if outcome is None else "EVALUATED"
             period_reason = None if outcome is not None else str(execution_status or "UNKNOWN")
+        if lineage_reason is not None and period_status in ("FAILED", "NOT_ELIGIBLE"):
+            period_reason = f"{period_reason}; EXECUTION_LINEAGE_WITHHELD:{lineage_reason}"
+        if provenance_status != "VERIFIED" and period_status in ("FAILED", "NOT_ELIGIBLE"):
+            period_reason = f"{period_reason}; SOURCE_HISTORY_PROVENANCE_{provenance_status}"
         key = (*base_key, count)
         group = groups.setdefault(key, {})
         if draw_id in group:
@@ -424,12 +450,15 @@ def _aggregate_ranking_materialized(
         failed_count = summary.pop("failed_count", 0)
         not_eligible_count = summary.pop("not_eligible_count", 0)
         matrix_valid, matrix_reason = matrix_status.get(base_key, (True, None))
-        if not matrix_valid or scope != "MANIFEST":
+        lineage_reason = lineage_status.get(base_key)
+        if not matrix_valid or scope != "MANIFEST" or lineage_reason is not None:
             rate = baseline = delta = None
         name = names.get((strategy, version)) or names.get((strategy, ""))
         reasons: list[str] = []
         if not matrix_valid:
             reasons.append(f"run matrix invalid: {matrix_reason or 'unknown reason'}")
+        if lineage_reason is not None:
+            reasons.append(f"execution lineage withheld: {lineage_reason}")
         if scope != "MANIFEST":
             reasons.append("非 run manifest 預期格 (僅供診斷)")
         if failed_count:
@@ -487,6 +516,7 @@ def _aggregate_ranking_materialized(
             cohorts.setdefault(
                 (
                     row["ticket_count"],
+                    row["strategy_version"],
                     row["dataset_identity"],
                     row["execution_version"],
                     row["run_id"],
@@ -514,14 +544,52 @@ def aggregate_ranking(
     names: dict[tuple[str, str], str],
     *,
     run_diagnostics: list[JsonObject] | None = None,
+    lineage_resolutions: Iterable[Any] | None = None,
 ) -> list[JsonObject]:
-    """Aggregate contiguous run groups, releasing per-period state per run."""
+    """Aggregate run partitions after applying explicit cohort execution lineage."""
+    resolution_by_cohort: dict[tuple[str, str, str], Any | None] = {}
+    for resolution in lineage_resolutions or ():
+        cohort_key: object = getattr(resolution, "cohort_key", None)
+        if not _is_execution_cohort_key(cohort_key):
+            continue
+        if cohort_key in resolution_by_cohort:
+            resolution_by_cohort[cohort_key] = None
+        else:
+            resolution_by_cohort[cohort_key] = resolution
+
+    def lineage_filtered_cells() -> Iterable[JsonObject]:
+        for cell in cells:
+            if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
+                yield cell
+                continue
+            strategy_id: object = cell.get("strategy_id")
+            strategy_version: object = cell.get("strategy_version")
+            resolution = (
+                resolution_by_cohort.get((lottery_type, strategy_id, strategy_version))
+                if isinstance(strategy_id, str) and isinstance(strategy_version, str)
+                else None
+            )
+            status = getattr(resolution, "lineage_status", None)
+            effective = getattr(resolution, "effective_execution_version", None)
+            if status != "RESOLVED" or not isinstance(effective, str) or not effective:
+                reason = (
+                    getattr(resolution, "reason", "MISSING_EXECUTION_LINEAGE_RESOLUTION")
+                    if resolution is not None
+                    else "MISSING_EXECUTION_LINEAGE_RESOLUTION"
+                )
+                withheld = dict(cell)
+                withheld["lineage_withheld_reason"] = str(reason)
+                yield withheld
+            elif cell.get("execution_version") == effective:
+                yield cell
+
     target_groups: dict[str, list[JsonObject]] = {}
     for target in targets:
         target_groups.setdefault(target["run_id"], []).append(target)
     rows: list[JsonObject] = []
     completed: set[str] = set()
-    for run_id, group in groupby(cells, key=lambda cell: cell["run_id"]):
+    aggregation_cells = cells if lineage_resolutions is None else lineage_filtered_cells()
+    for run_id, group in groupby(aggregation_cells, key=lambda cell: cell["run_id"]):
         if run_id in completed:
             raise ValueError("ranking input must have contiguous run groups")
         completed.add(run_id)

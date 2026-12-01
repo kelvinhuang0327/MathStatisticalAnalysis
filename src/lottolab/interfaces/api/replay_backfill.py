@@ -749,7 +749,9 @@ def create_replay_backfill_router(
                 for item in load_replay_strategy_inventory().items
                 if item.lottery_type == lottery_type
             }
-            with store.official_ranking_data(lottery_type.value, window) as (targets, cells):
+            with store.official_ranking_snapshot(
+                lottery_type.value, window
+            ) as (targets, cells, lineage_resolutions):
                 run_diagnostics: list[JsonObject] = []
                 items = aggregate_ranking(
                     lottery_type.value,
@@ -758,6 +760,7 @@ def create_replay_backfill_router(
                     cells,
                     names,
                     run_diagnostics=run_diagnostics,
+                    lineage_resolutions=lineage_resolutions,
                 )
             return {
                 "lottery_type": lottery_type.value,

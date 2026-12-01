@@ -18,6 +18,12 @@ from lottolab.application.replay_official_ranking import (
     aggregate_ranking,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionLineageDecision,
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    record_execution_lineage_decision,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
     SCHEMA_SQL,
@@ -71,6 +77,7 @@ def _insert_ranking_run(
     declared_target_ids: list[str] | None = None,
     stored_expected_cells: int | None = None,
     manifest_expected_cells: int | None = None,
+    execution_version: str = "execution-v1",
 ) -> None:
     declared_ids = target_ids if declared_target_ids is None else declared_target_ids
     unique_strategy_pairs = list(dict.fromkeys(strategy_pairs))
@@ -87,7 +94,7 @@ def _insert_ranking_run(
     ]
     manifest = {
         "lottery_type": "BIG_LOTTO",
-        "execution_version": "execution-v1",
+        "execution_version": execution_version,
         "dataset_identity": "dataset-v1",
         "strategies": [
             {
@@ -142,13 +149,18 @@ def _insert_ranking_cell(
     draw_id: str,
     *,
     status: str = "COMPLETE",
+    execution_version: str = "execution-v1",
+    provenance: str | None = "VERIFIED",
 ) -> None:
     cell_id = f"{run_id}:{strategy_id}:{strategy_version}:{draw_id}"
     draw_date = (date(2026, 1, 1) + timedelta(days=int(draw_id) - 1)).isoformat()
     ticket = [1, 2, 7, 8, 9, 10]
     payload: dict[str, Any] = {}
+    if provenance is not None:
+        payload["source_history_provenance_status"] = provenance
     if status == "COMPLETE":
         payload = {
+            **payload,
             "expected_native_ticket_count": 1,
             "predicted_tickets": [
                 {"ticket_position": 1, "main_numbers": ticket, "special_number": None}
@@ -164,7 +176,7 @@ def _insert_ranking_cell(
             "BIG_LOTTO",
             strategy_id,
             strategy_version,
-            "execution-v1",
+            execution_version,
             "dataset-v1",
             draw_id,
             draw_date,
@@ -182,7 +194,56 @@ def _insert_ranking_cell(
         )
 
 
-def _ranking_client(database: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def _install_synthetic_execution_lineage(
+    database: Path,
+    decisions: list[ExecutionLineageDecision] | None = None,
+) -> None:
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("BEGIN IMMEDIATE")
+        install_cell_lineage_schema(connection)
+        install_execution_lineage_schema(connection)
+        if decisions is None:
+            cohorts: dict[tuple[str, str, str], set[str]] = {}
+            for lottery, strategy, version, execution in connection.execute(
+                "SELECT DISTINCT lottery_type,strategy_id,strategy_version,execution_version "
+                "FROM replay_backfill_cells"
+            ):
+                cohorts.setdefault((lottery, strategy, version), set()).add(execution)
+            decisions = [
+                ExecutionLineageDecision(
+                    decision_id=f"synthetic-activate-{index}",
+                    decision_type="ACTIVATE",
+                    lottery_type=lottery,
+                    strategy_id=strategy,
+                    strategy_version=version,
+                    execution_version=execution,
+                    replacement_execution_version=None,
+                    decision_actor="synthetic-test-fixture",
+                    decision_basis="explicit isolated API fixture lineage",
+                    source_locator="synthetic://official-ranking-api-test",
+                    source_sha256="a" * 64,
+                )
+                for index, ((lottery, strategy, version), executions) in enumerate(
+                    sorted(cohorts.items())
+                )
+                if len(executions) == 1
+                for execution in sorted(executions)
+            ]
+        for decision in decisions:
+            record_execution_lineage_decision(connection, decision)
+        connection.commit()
+
+
+def _ranking_client(
+    database: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    install_lineage: bool = True,
+    execution_decisions: list[ExecutionLineageDecision] | None = None,
+) -> TestClient:
+    if install_lineage:
+        _install_synthetic_execution_lineage(database, execution_decisions)
     monkeypatch.setattr(store_module, "validate_database_path", lambda path: path)
     monkeypatch.setattr(
         api_module,
@@ -262,6 +323,7 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
                 ),
             )
             payload = {
+                "source_history_provenance_status": "VERIFIED",
                 "expected_native_ticket_count": 1,
                 "predicted_tickets": [
                     {
@@ -296,6 +358,7 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
                 "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
                 (run, 1, json.dumps(ticket), "[]"),
             )
+    _install_synthetic_execution_lineage(database)
     monkeypatch.setattr(store_module, "validate_database_path", lambda p: p)
     monkeypatch.setattr(
         api_module,
@@ -522,6 +585,7 @@ def test_recent_window_reads_only_selected_tickets_and_keeps_older_cohort(
                     "result",
                     json.dumps(
                         {
+                            "source_history_provenance_status": "VERIFIED",
                             "expected_native_ticket_count": 1,
                             "predicted_tickets": [
                                 {
@@ -658,6 +722,7 @@ def test_manifest_scope_excludes_history_and_keeps_missing_targets_unknown(
         ):
             draw_date = (date(2025, 1, 1) + timedelta(days=int(draw))).isoformat()
             payload = {
+                "source_history_provenance_status": "VERIFIED",
                 "expected_native_ticket_count": 1,
                 "predicted_tickets": [
                     {"ticket_position": 1, "main_numbers": [1, 2, 6, 7, 8], "special_number": None}
@@ -796,6 +861,7 @@ def test_manifest_scope_excludes_history_and_keeps_missing_targets_unknown(
             (
                 json.dumps(
                     {
+                        "source_history_provenance_status": "VERIFIED",
                         "expected_native_ticket_count": 1,
                         "predicted_tickets": [
                             {
@@ -906,6 +972,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 )
                 ident = lottery + draw_id
                 payload = {
+                    "source_history_provenance_status": "VERIFIED",
                     "expected_native_ticket_count": 1,
                     "predicted_tickets": [
                         {"ticket_position": 1, "main_numbers": ticket, "special_number": None}
@@ -949,6 +1016,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
                     (ident, 1, json.dumps(ticket), "[]"),
                 )
+    _install_synthetic_execution_lineage(database)
     monkeypatch.setattr(store_module, "validate_database_path", lambda p: p)
     monkeypatch.setattr(
         api_module,
@@ -1262,3 +1330,308 @@ def test_invalid_run_matrices_fail_closed_and_historical_versions_stay_separate(
     assert {row["strategy_version"] for row in version_rows} == {"v1", "v2"}
     assert all(row["rate"] is not None for row in version_rows if row["strategy_version"] == "v1")
     assert next(row for row in version_rows if row["strategy_version"] == "v2")["failed_count"] == 1
+
+
+def test_official_ranking_keeps_strategy_versions_in_separate_rank_cohorts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "version-rank-cohorts.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(
+            connection,
+            "same-run",
+            [("versioned", "v1"), ("versioned", "v2")],
+            ["1"],
+        )
+        _insert_ranking_cell(connection, "same-run", "versioned", "v1", "1")
+        _insert_ranking_cell(connection, "same-run", "versioned", "v2", "1")
+
+    client = _ranking_client(database, monkeypatch)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    rows = response.json()["items"]
+    assert {row["strategy_version"] for row in rows} == {"v1", "v2"}
+    assert {row["strategy_version"]: row["rank"] for row in rows} == {"v1": 1, "v2": 1}
+
+
+def test_official_ranking_api_uses_one_lineage_snapshot_and_never_legacy_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "single-snapshot.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(connection, "run", [("strategy", "v1")], ["1"])
+        _insert_ranking_cell(connection, "run", "strategy", "v1", "1")
+
+    client = _ranking_client(database, monkeypatch)
+    snapshot_calls = 0
+    original_snapshot = SQLiteBackfillStore.official_ranking_snapshot
+
+    def counted_snapshot(
+        store: SQLiteBackfillStore, lottery_type: str, window: str = "FULL"
+    ) -> Any:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot(store, lottery_type, window)
+
+    def forbidden_legacy_selector(*_: Any, **__: Any) -> Any:
+        pytest.fail("official ranking must not call the legacy selector")
+
+    monkeypatch.setattr(SQLiteBackfillStore, "official_ranking_snapshot", counted_snapshot)
+    monkeypatch.setattr(SQLiteBackfillStore, "official_ranking_data", forbidden_legacy_selector)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert snapshot_calls == 1
+    assert response.json()["items"][0]["run_id"] == "run"
+
+
+@pytest.mark.parametrize("lineage_schema", ["missing", "malformed"])
+def test_official_ranking_api_fails_closed_without_legacy_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lineage_schema: str,
+) -> None:
+    database = tmp_path / f"{lineage_schema}-lineage.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(connection, "run", [("strategy", "v1")], ["1"])
+        _insert_ranking_cell(connection, "run", "strategy", "v1", "1")
+
+    client = _ranking_client(
+        database,
+        monkeypatch,
+        install_lineage=lineage_schema == "malformed",
+    )
+    if lineage_schema == "malformed":
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "UPDATE replay_backfill_execution_lineage_schema SET checksum='invalid'"
+            )
+
+    def forbidden_legacy_selector(*_: Any, **__: Any) -> Any:
+        pytest.fail("official ranking must not call the legacy selector")
+
+    monkeypatch.setattr(SQLiteBackfillStore, "official_ranking_data", forbidden_legacy_selector)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "REPLAY_BACKFILL_UNAVAILABLE"
+
+
+def test_official_ranking_suppresses_superseded_executions_across_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "superseded-execution.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        for run_id, strategy_version, execution_version in (
+            ("old-run", "v1", "exec-old"),
+            ("new-run", "v1", "exec-new"),
+            ("independent-version-run", "v2", "exec-v2"),
+        ):
+            _insert_ranking_run(
+                connection,
+                run_id,
+                [("strategy", strategy_version)],
+                ["1", "2"],
+                execution_version=execution_version,
+            )
+            for draw_id in ("1", "2"):
+                _insert_ranking_cell(
+                    connection,
+                    run_id,
+                    "strategy",
+                    strategy_version,
+                    draw_id,
+                    execution_version=execution_version,
+                )
+
+    decisions = [
+        ExecutionLineageDecision(
+            decision_id="activate-old-v1",
+            decision_type="ACTIVATE",
+            lottery_type="BIG_LOTTO",
+            strategy_id="strategy",
+            strategy_version="v1",
+            execution_version="exec-old",
+            replacement_execution_version=None,
+            decision_actor="synthetic-test-fixture",
+            decision_basis="explicit test lineage root",
+            source_locator="synthetic://ranking-lineage-test",
+            source_sha256="b" * 64,
+        ),
+        ExecutionLineageDecision(
+            decision_id="supersede-v1",
+            decision_type="SUPERSEDE",
+            lottery_type="BIG_LOTTO",
+            strategy_id="strategy",
+            strategy_version="v1",
+            execution_version="exec-old",
+            replacement_execution_version="exec-new",
+            decision_actor="synthetic-test-fixture",
+            decision_basis="explicit test supersession",
+            source_locator="synthetic://ranking-lineage-test",
+            source_sha256="b" * 64,
+        ),
+        ExecutionLineageDecision(
+            decision_id="activate-v2",
+            decision_type="ACTIVATE",
+            lottery_type="BIG_LOTTO",
+            strategy_id="strategy",
+            strategy_version="v2",
+            execution_version="exec-v2",
+            replacement_execution_version=None,
+            decision_actor="synthetic-test-fixture",
+            decision_basis="independent strategy version",
+            source_locator="synthetic://ranking-lineage-test",
+            source_sha256="b" * 64,
+        ),
+    ]
+    client = _ranking_client(database, monkeypatch, execution_decisions=decisions)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    rows = response.json()["items"]
+    assert {row["run_id"] for row in rows} == {"new-run", "independent-version-run"}
+    active_v1 = next(row for row in rows if row["run_id"] == "new-run")
+    independent_v2 = next(row for row in rows if row["run_id"] == "independent-version-run")
+    assert (active_v1["strategy_version"], active_v1["execution_version"]) == ("v1", "exec-new")
+    assert (active_v1["evaluated"], active_v1["target_ids"]) == (2, ["1", "2"])
+    assert (independent_v2["strategy_version"], independent_v2["execution_version"]) == (
+        "v2",
+        "exec-v2",
+    )
+    assert independent_v2["evaluated"] == 2
+
+
+def test_ambiguous_execution_lineage_withholds_all_ranking_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "ambiguous-execution.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        for run_id, execution_version in (("left-run", "exec-left"), ("right-run", "exec-right")):
+            _insert_ranking_run(
+                connection,
+                run_id,
+                [("strategy", "v1")],
+                ["1", "2"],
+                execution_version=execution_version,
+            )
+            for draw_id in ("1", "2"):
+                _insert_ranking_cell(
+                    connection,
+                    run_id,
+                    "strategy",
+                    "v1",
+                    draw_id,
+                    execution_version=execution_version,
+                )
+
+    client = _ranking_client(database, monkeypatch, execution_decisions=[])
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    rows = response.json()["items"]
+    assert {row["run_id"] for row in rows} == {"left-run", "right-run"}
+    assert all(row["evaluated"] == 0 and row["unknown"] == 2 for row in rows)
+    assert all(
+        (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
+        for row in rows
+    )
+    assert all("execution lineage withheld" in row["unknown_reason"] for row in rows)
+
+
+def test_only_verified_saved_provenance_can_contribute_to_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "provenance.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        strategies = [
+            ("verified", "v1"),
+            ("unknown", "v1"),
+            ("unverified", "v1"),
+            ("malformed", "v1"),
+            ("absent", "v1"),
+            ("failed", "v1"),
+            ("not-eligible", "v1"),
+        ]
+        _insert_ranking_run(connection, "run", strategies, ["1"])
+        _insert_ranking_cell(connection, "run", "verified", "v1", "1")
+        _insert_ranking_cell(connection, "run", "unknown", "v1", "1", provenance="UNKNOWN")
+        _insert_ranking_cell(connection, "run", "unverified", "v1", "1", provenance="UNVERIFIED")
+        _insert_ranking_cell(connection, "run", "malformed", "v1", "1", provenance="bogus")
+        _insert_ranking_cell(connection, "run", "absent", "v1", "1", provenance=None)
+        _insert_ranking_cell(
+            connection,
+            "run",
+            "failed",
+            "v1",
+            "1",
+            status="FAILED",
+            provenance="UNVERIFIED",
+        )
+        _insert_ranking_cell(
+            connection,
+            "run",
+            "not-eligible",
+            "v1",
+            "1",
+            status="NOT_ELIGIBLE",
+            provenance="UNKNOWN",
+        )
+
+    client = _ranking_client(database, monkeypatch)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    rows = {row["strategy_id"]: row for row in response.json()["items"]}
+    verified = rows["verified"]
+    assert (verified["evaluated"], verified["unknown"], verified["rank"]) == (1, 0, 1)
+    for strategy in ("unknown", "unverified", "malformed", "absent"):
+        row = rows[strategy]
+        assert (row["evaluated"], row["unknown"]) == (0, 1)
+        assert (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
+        assert "SOURCE_HISTORY_PROVENANCE_" in row["unknown_reason"]
+    assert (rows["failed"]["failed_count"], rows["failed"]["rank"]) == (1, None)
+    assert (rows["not-eligible"]["not_eligible_count"], rows["not-eligible"]["rank"]) == (1, None)

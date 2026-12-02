@@ -42,6 +42,19 @@ _WEIGHTED_SUBSET_IDENTITIES = {
     )
     for ticket_count in (2, 3)
 }
+_DISJOINT_REPAIR_IDENTITIES = {
+    (LotteryType.BIG_LOTTO, f"{strategy_id}__disjoint_repair_v1", "v1")
+    for strategy_id in (
+        "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e",
+        "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d",
+        "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2",
+        "legacy_biglotto__test_pce__9c0cf22b4217",
+        "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669",
+        "legacy_biglotto__social_wisdom_predictor__a00829b5d875",
+        "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
+    )
+}
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -70,7 +83,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
         )
     }
-    native_identities = _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES
+    native_identities = (
+        _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES
+    )
     native_identity_count = len(native_identities)
     added_identities = seed_identity_set | era_identities | native_identities | eh5_identities
     preserved_main_identities = actual_identity_set - added_identities
@@ -80,9 +95,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(era_identities) == 3
     assert len(_NATIVE_K235_IDENTITIES) == 6
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
-    assert native_identity_count == 8
+    assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
+    assert native_identity_count == 16
     assert len(eh5_identities) == 5
-    assert len(added_identities) == seed_identity_count + 3 + 8 + 5
+    assert len(added_identities) == seed_identity_count + 3 + 16 + 5
     assert inventory.total_discovered_strategies == 765 + len(added_identities)
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
@@ -156,7 +172,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
         ReplayDataStatus.REBUILDABLE: 224
-        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES),
+        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES),
         ReplayDataStatus.ARTIFACT_ONLY: 135,
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75

@@ -50,14 +50,27 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "research_causal_weighted_subset_odds_k3",
             "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
         ),
+        *(
+            (LotteryType.BIG_LOTTO, f"{strategy_id}__disjoint_repair_v1", "v1")
+            for strategy_id in (
+                "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e",
+                "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d",
+                "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4",
+                "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2",
+                "legacy_biglotto__test_pce__9c0cf22b4217",
+                "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669",
+                "legacy_biglotto__social_wisdom_predictor__a00829b5d875",
+                "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
+            )
+        ),
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
-    assert len(expected_new_identities) == 8
+    assert len(expected_new_identities) == 16
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 8
-    assert len(expected_new_identities & set(engine)) == 8
+    assert len(expected_new_identities & exposed) == 16
+    assert len(expected_new_identities & set(engine)) == 16
     assert len(exposed) == 211 + len(expected_new_identities)
     assert len(exposed - expected_new_identities) == 211
     for identity, binding in engine.items():

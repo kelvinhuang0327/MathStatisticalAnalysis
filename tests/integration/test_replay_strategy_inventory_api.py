@@ -51,6 +51,19 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         (f"research_causal_weighted_subset_odds_k{k}", "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0")
         for k in (2, 3)
     )
+    native_identities.update(
+        (f"{strategy_id}__disjoint_repair_v1", "v1")
+        for strategy_id in (
+            "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e",
+            "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d",
+            "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4",
+            "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2",
+            "legacy_biglotto__test_pce__9c0cf22b4217",
+            "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669",
+            "legacy_biglotto__social_wisdom_predictor__a00829b5d875",
+            "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
+        )
+    )
     native_identity_count = len(native_identities)
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
@@ -59,7 +72,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 8
+    assert len(native_identities) == 16
     assert len(eh5_ids) == 5
     assert payload["total_discovered_strategies"] == (
         768 + multiseed_count + native_identity_count + len(eh5_ids)

@@ -43,6 +43,7 @@ from lottolab.strategies.adapters.biglotto_conditional_te import (
     BigLottoConditionalTEK3Adapter,
     BigLottoConditionalTEK5Adapter,
 )
+from lottolab.strategies.adapters.biglotto_disjoint_repair import DISJOINT_REPAIR_ADAPTER_TYPES
 from lottolab.strategies.adapters.biglotto_evolution_bounded import BigLottoBoundedEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_causal import BigLottoCausalEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_strict import BigLottoStrictEvolutionAdapter
@@ -79,13 +80,23 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "weighted_subset": (
         "src/lottolab/strategies/adapters/biglotto_causal_weighted_subset_odds.py",
     ),
+    "disjoint_repair": (
+        "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
+        "src/lottolab/strategies/adapters/biglotto_apriori.py",
+        "src/lottolab/strategies/adapters/biglotto_wave1.py",
+        "src/lottolab/strategies/adapters/biglotto_wave2.py",
+        "src/lottolab/strategies/adapters/biglotto_wave5.py",
+        "src/lottolab/strategies/adapters/biglotto_wave7.py",
+        "src/lottolab/strategies/adapters/biglotto_wave12.py",
+        "src/lottolab/strategies/adapters/biglotto_wave14.py",
+    ),
 }
 
 
 def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
-    algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset"],
+    algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
 
@@ -219,6 +230,23 @@ def native_strategy_inventory(
             fingerprint_dependencies_by_strategy[te_binding.strategy.strategy_id] = (
                 runtime_dependencies
             )
+        for repair_adapter_type in DISJOINT_REPAIR_ADAPTER_TYPES:
+            repair_implementation = repair_adapter_type()
+            fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
+                repair_implementation,
+                algorithm="disjoint_repair",
+            )
+            repair_binding = binding_from_implementation(
+                repair_implementation,
+                behavior=ReplayBehavior.DETERMINISTIC,
+                fingerprint=fingerprint,
+            )
+            repair_id = repair_binding.strategy.strategy_id
+            if repair_id in bindings:
+                raise ValueError(f"duplicate native BIG_LOTTO strategy id: {repair_id}")
+            bindings[repair_id] = repair_binding
+            fingerprint_sources_by_strategy[repair_id] = source_hashes
+            fingerprint_dependencies_by_strategy[repair_id] = runtime_dependencies
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding

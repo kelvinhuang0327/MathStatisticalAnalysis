@@ -17,6 +17,7 @@ const error = ref('')
 const loading = ref(false)
 let generation = 0
 watch([lottery, windowSize], async () => {
+  ticketFilter.value = 'ALL'
   const current = ++generation
   loading.value = true
   error.value = ''

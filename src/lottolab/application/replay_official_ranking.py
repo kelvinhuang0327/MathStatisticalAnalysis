@@ -226,7 +226,10 @@ def _aggregate_ranking_materialized(
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
     lineage_status: dict[tuple[Any, ...], str] = {}
+    qualification_status: dict[tuple[Any, ...], set[str]] = {}
+    qualification_required: set[tuple[Any, ...]] = set()
     conflicting_draws: set[tuple[str, str]] = set()
+    selected_target_ids = {target["target_draw_id"] for target in targets}
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
             if run_diagnostics is not None:
@@ -255,7 +258,29 @@ def _aggregate_ranking_materialized(
             run,
             cell.get("scope_status", "MANIFEST"),
         )
+        scope = base_key[-1]
+        if window != "FULL" and scope == "OUTSIDE_MANIFEST" and draw_id not in selected_target_ids:
+            continue
         discovered.add(base_key)
+        qualification_reasons = qualification_status.setdefault(base_key, set())
+        metadata_keys = (
+            "manifest_rule",
+            "manifest_rule_boundary_exclusive",
+            "manifest_scorer_identity",
+            "manifest_prize_rule_version",
+        )
+        if any(key in cell for key in metadata_keys):
+            qualification_required.add(base_key)
+            scorer_identity = cell.get("manifest_scorer_identity")
+            if not isinstance(scorer_identity, str) or not scorer_identity.strip():
+                qualification_reasons.add("RANK_QUALIFICATION_SCORER_IDENTITY_MISSING")
+            rule = cell.get("manifest_rule")
+            boundary = cell.get("manifest_rule_boundary_exclusive")
+            if not isinstance(rule, str) or not rule.strip() or boundary is None:
+                qualification_reasons.add("RANK_QUALIFICATION_HISTORICAL_RULE_METADATA_MISSING")
+            prize_rule_version = cell.get("manifest_prize_rule_version")
+            if not isinstance(prize_rule_version, str) or not prize_rule_version.strip():
+                qualification_reasons.add("RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING")
         lineage_reason = cell.get("lineage_withheld_reason")
         if isinstance(lineage_reason, str) and lineage_reason:
             lineage_status[base_key] = lineage_reason
@@ -312,6 +337,10 @@ def _aggregate_ranking_materialized(
         provenance_status = cell.get("source_history_provenance_status", "UNKNOWN")
         if provenance_status not in ("VERIFIED", "UNKNOWN", "UNVERIFIED"):
             provenance_status = "UNKNOWN"
+        if provenance_status != "VERIFIED":
+            qualification_reasons.add(
+                f"RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_{provenance_status}"
+            )
         outcome = None
         try:
             if (
@@ -449,9 +478,25 @@ def _aggregate_ranking_materialized(
         status_reasons = summary.pop("status_reasons", [])
         failed_count = summary.pop("failed_count", 0)
         not_eligible_count = summary.pop("not_eligible_count", 0)
+        incomplete_window = (
+            not summary["target_ids"]
+            or summary["evaluated"] != len(summary["target_ids"])
+            or summary["missing"] > 0
+            or summary["unknown"] > 0
+            or failed_count > 0
+            or not_eligible_count > 0
+        )
+        qualification_reasons = qualification_status.get(base_key, set())
+        if scope == "MANIFEST" and incomplete_window and base_key in qualification_required:
+            qualification_reasons.add("RANK_QUALIFICATION_INCOMPLETE_WINDOW")
         matrix_valid, matrix_reason = matrix_status.get(base_key, (True, None))
         lineage_reason = lineage_status.get(base_key)
-        if not matrix_valid or scope != "MANIFEST" or lineage_reason is not None:
+        if (
+            not matrix_valid
+            or scope != "MANIFEST"
+            or lineage_reason is not None
+            or qualification_reasons
+        ):
             rate = baseline = delta = None
         name = names.get((strategy, version)) or names.get((strategy, ""))
         reasons: list[str] = []
@@ -459,6 +504,7 @@ def _aggregate_ranking_materialized(
             reasons.append(f"run matrix invalid: {matrix_reason or 'unknown reason'}")
         if lineage_reason is not None:
             reasons.append(f"execution lineage withheld: {lineage_reason}")
+        reasons.extend(sorted(qualification_reasons))
         if scope != "MANIFEST":
             reasons.append("非 run manifest 預期格 (僅供診斷)")
         if failed_count:

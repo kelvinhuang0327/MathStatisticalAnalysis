@@ -594,6 +594,7 @@ class SQLiteBackfillStore:
                 manifest_targets: dict[tuple[str, str], JsonObject] = {}
                 manifest_expected_identities: dict[str, set[tuple[str, str, str, str]]] = {}
                 manifest_matrix_errors: dict[str, list[str]] = {}
+                manifest_scoring_metadata: dict[str, JsonObject] = {}
                 run_expected_cells: dict[str, int] = {}
                 inventory_identities: dict[str, set[tuple[str, str]]] = {}
                 for run_id, strategy_id, strategy_version in connection.execute(
@@ -618,6 +619,14 @@ class SQLiteBackfillStore:
                         if manifest.get("lottery_type") != lottery_type:
                             continue
                         run_expected_cells[run_id] = stored_expected_cells
+                        manifest_scoring_metadata[run_id] = {
+                            "manifest_rule": manifest.get("rule"),
+                            "manifest_rule_boundary_exclusive": manifest.get(
+                                "rule_boundary_exclusive"
+                            ),
+                            "manifest_scorer_identity": manifest.get("scorer_sha256"),
+                            "manifest_prize_rule_version": manifest.get("prize_rule_version"),
+                        }
                         raw_ids: Any = manifest.get("target_draw_ids")
                         raw_targets: Any = manifest.get("targets")
                         target_values: list[Any] = (
@@ -873,9 +882,10 @@ class SQLiteBackfillStore:
                     )
                     size = window_sizes[window]
                     if run_id in unresolved_runs:
-                        for target in rows:
+                        selected = rows if size is None else rows[-size:]
+                        for target in selected:
                             target["window_unresolved"] = True
-                        targets.extend(rows)
+                        targets.extend(selected)
                     else:
                         targets.extend(rows if size is None else rows[-size:])
                 target_ids_by_run_lists: dict[str, list[str]] = {}
@@ -963,6 +973,7 @@ class SQLiteBackfillStore:
                                 cell["ticket_evidence_valid"] = False
                             cell["tickets"] = saved
                             cell["ranking_window_included"] = True
+                            cell.update(manifest_scoring_metadata.get(run_id, {}))
                             return cell
 
                         while batch := cursor.fetchmany(1000):
@@ -1068,8 +1079,9 @@ class SQLiteBackfillStore:
                                     "ranking_window_included": True,
                                 }
                             )
-                            item["source_history_provenance_status"] = (
-                                source_history_provenance(row[len(columns)])
+                            item.update(manifest_scoring_metadata.get(run_id, {}))
+                            item["source_history_provenance_status"] = source_history_provenance(
+                                row[len(columns)]
                             )
                             yield item
                         for strategy, version, execution, dataset in sorted(expected_identities):
@@ -1097,6 +1109,7 @@ class SQLiteBackfillStore:
                                 "manifest_matrix_valid": matrix_valid,
                                 "manifest_matrix_reason": matrix_reason,
                                 "manifest_expected_cells": run_expected_cells.get(run_id),
+                                **manifest_scoring_metadata.get(run_id, {}),
                             }
                         if not expected_identities and matrix_errors:
                             yield {

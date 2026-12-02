@@ -17,6 +17,19 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 - Planner（任何平台、任何支線）只做分析與評估：唯讀讀取、寫 Packet 與派送、自己的帳本與狀態筆記。其他要做的事，包括改程式或規則檔、備或清 worktree、寫腳本、改工具設定、推送與開 PR、刪檔、寫資料庫，一律寫成 Packet 交給 Worker（Gemini 優先，Codex 次之；Owner 2026-11-23）。
 - 單一實作目標預設以「一卡到底」完成（定位 → 實作 → 聚焦驗證 → 本地 commit 或 Draft PR）；未經 Owner 指名，不自動拆出獨立的 preflight、readback 或 Judge 卡，也不派無直接產出的純盤點卡（Owner 2026-11-30）。
 
+## BLOCKED 收據與有上限的續行（Owner 2026-12-02）
+
+- 判 BLOCKED 之前先自問：實作與驗收都已完成，只差證據格式或不影響正確性的環境觀察嗎？是的話依 `RECORD_ONLY` 規則（見「工具快取與暫存」與「共用資源的租約與變更紀錄」）記錄，任務判 COMPLETED，不判 BLOCKED。Packet 明列的停止條件照 Packet。
+- BLOCKED 收據的 `result.json` 必填三欄，缺任何一欄，Planner 不接受這份收據：`blocked_category`（選最主要的一個：`AUTH` 等 Owner 授權或決定、`INPUT` 輸入缺或被改、`ENV` 平台或沙箱做不到、`TECH` 測試或程式錯、`DATA` 資料品質、`DISK` 磁碟）、`current_blocker`（具體卡在哪）、`unblock_condition`（一句話寫出要什麼才能繼續）。租約被占用不算 BLOCKED，照原規則回報 `WAITING_ON_LEASE`。
+- Planner 收到 BLOCKED 後按類別處理：
+  - `INPUT`：卡在還沒跑完的上游任務時，`current_blocker` 寫上游 TASK_ID，上游完成後 Planner 續行；統計 BLOCKED 比例時，這類另列為「等上游」。
+  - `ENV`：卡上內容與授權範圍不變，只改派到做得到的平台（例如 Gemini 的沙箱不能 `git push`、不能寫 `~/.gemini`，就改派 Codex）；不得為了繞過授權或安全限制改派。
+  - `TECH`：Planner 不必另問 Owner，可直接派同一 TASK_ID 的續行，寫入範圍、授權與模型都和原卡相同，續行 Packet 寫明這次改了什麼；最多 2 輪，仍失敗才回報 Owner。這一條對 `TECH` 類優先於 Planner 技能裡「不再派發同一 TASK_ID」的限制。原卡要寫正式庫、`push`、刪檔或改登記表的不適用，這些照舊要 Owner 授權句。
+  - `AUTH`：不自動處理，項目照下一條登記成待授權。`DISK`：交支線 6 盤點可清理的項目，不新增容量門檻（低容量仍照「任務資料大小與保存」只提醒）。`DATA`：照現行規則。
+- 等 Owner 授權的項目：各支線 Planner 把項目與精確授權句草稿（格式照 `fable_artifact_controls.py authorization-check`）寫進自己的狀態筆記或 Packet 的授權段落，標 `DRAFT_PENDING_OWNER_AUTHORIZATION`；Packet 定稿後不再改，授權句綁定的 SHA-256 才不會失效。每項仍是一行精確授權句，不用一句話涵蓋多張卡。
+- 自動續行不產生新授權、不轉述授權；Owner 在續行時說的話只當該卡內的指示；`/goal` 自動續跑不算 Owner 指示。
+- 派卡前核對卡上釘住的輸入路徑與雜湊現在還在、目標平台做得到卡上需要的動作（`gh`、`push`、寫 `~/.gemini`、`launchctl`），沒過不派；能放進啟動腳本的核對就放進啟動腳本。
+
 ## Python 直譯器
 
 - 所有 Python 指令（執行腳本、pytest、`python -m …`）一律使用

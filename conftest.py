@@ -13,6 +13,7 @@ _UNIT_TEST_MINIMUM_FREE_BYTES = 3 * _GIB
 _LARGE_TEST_MINIMUM_FREE_BYTES = 30 * _GIB
 _PYTEST_OUTPUT_HEADROOM_BYTES = 3 * _GIB
 _REAL_DRAW_AUTHORITY_MARKER = "real_draw_authority_db"
+_READONLY_DRAW_AUTHORITY_MARKER = "readonly_draw_authority_db"
 _SYNTHETIC_MARKER = "synthetic"
 _LIGHTWEIGHT_RUN_ATTRIBUTE = "_msa_lightweight_pytest"
 
@@ -51,14 +52,26 @@ def _is_lightweight_unit_collection(session: pytest.Session) -> bool:
     items = getattr(session, "items", ())
     if not items:
         return True
+    has_authority_item = False
     for item in items:
         item_path = Path(item.path).resolve(strict=False)
         is_unit_test = item_path == unit_root or item_path.is_relative_to(unit_root)
         is_synthetic_test = item.get_closest_marker(_SYNTHETIC_MARKER) is not None
         if not (is_unit_test or is_synthetic_test):
             return False
-        if item.get_closest_marker(_REAL_DRAW_AUTHORITY_MARKER) is not None:
-            return False
+        has_authority_marker = item.get_closest_marker(_REAL_DRAW_AUTHORITY_MARKER) is not None
+        has_readonly_marker = item.get_closest_marker(_READONLY_DRAW_AUTHORITY_MARKER) is not None
+        if has_authority_marker:
+            has_authority_item = True
+            if not is_unit_test or not has_readonly_marker:
+                return False
+    if has_authority_item:
+        return all(
+            (item_path := Path(item.path).resolve(strict=False)).is_relative_to(unit_root)
+            and item.get_closest_marker(_REAL_DRAW_AUTHORITY_MARKER) is not None
+            and item.get_closest_marker(_READONLY_DRAW_AUTHORITY_MARKER) is not None
+            for item in items
+        )
     return True
 
 
@@ -101,6 +114,11 @@ def pytest_configure(config: pytest.Config) -> None:
     """Check disk before collection, with a smaller floor for lightweight runs."""
     config.addinivalue_line(
         "markers", "synthetic: synthetic tests that do not access production data"
+    )
+    config.addinivalue_line(
+        "markers",
+        "readonly_draw_authority_db: explicitly read-only tests using "
+        "the real draw authority database",
     )
     lightweight = _selects_only_unit_tests(config) or _selects_synthetic_tests(config)
     setattr(config, _LIGHTWEIGHT_RUN_ATTRIBUTE, lightweight)

@@ -64,7 +64,7 @@ from lottolab.domain.b649_next_undrawn_forecast import (
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.exact_native_replay import Draw
 from lottolab.domain.pre_outcome_target import TargetAnnouncement
-from lottolab.domain.prize_evaluation import evaluate_lottery_prize
+from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
 from lottolab.domain.prospective_observer import (
     CausalHistoryRef,
     FrozenCohortRef,
@@ -565,8 +565,9 @@ def evaluate_evidence(request: ForecastRequest) -> tuple[CandidateEvidence, ...]
                 raise ForecastContractError("NONCANONICAL_WARMUP_EXCLUSION")
             elif observation.status is ObservationStatus.EVALUATED:
                 won = any(
-                    evaluate_lottery_prize(
+                    evaluate_historical_lottery_prize(
                         lottery_type=LotteryType.BIG_LOTTO,
+                        target_draw_id=draw.draw_number,
                         predicted_main_numbers=ticket,
                         predicted_special_number=None,
                         winning_main_numbers=draw.main_numbers,

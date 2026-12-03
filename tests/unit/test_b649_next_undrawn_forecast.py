@@ -42,6 +42,7 @@ from lottolab.domain.b649_next_undrawn_forecast import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.exact_native_replay import Draw
+from lottolab.domain.prize_evaluation import evaluate_lottery_prize
 from lottolab.domain.prospective_observer import (
     ObservationTarget,
     ProducerDependency,
@@ -176,6 +177,48 @@ def make_request(
     )
 
 
+def _request_with_draw_numbers(
+    request: ForecastRequest, draw_numbers: tuple[str, ...]
+) -> ForecastRequest:
+    assert len(draw_numbers) == len(request.history)
+    history = tuple(
+        replace(draw, draw_number=draw_number)
+        for draw, draw_number in zip(request.history, draw_numbers, strict=True)
+    )
+    index_by_original_draw = {
+        draw.draw_number: index for index, draw in enumerate(request.history)
+    }
+    descriptors = {descriptor.strategy_id: descriptor for descriptor in request.catalog}
+    observations = tuple(
+        replace(
+            observation,
+            draw_number=history[index_by_original_draw[observation.draw_number]].draw_number,
+            causal_history_sha256=history_ref(
+                history[: index_by_original_draw[observation.draw_number]]
+            ).history_sha256,
+            generation_config_sha256=native_generation_config(
+                descriptors[observation.strategy_id],
+                history[: index_by_original_draw[observation.draw_number]],
+            ).sha256,
+        )
+        for observation in request.observations
+    )
+    return replace(
+        request,
+        target=replace(
+            request.target,
+            draw_number=f"{int(draw_numbers[-1]) + 1:09d}",
+        ),
+        history=history,
+        history_authority=history_ref(history),
+        required_cutoff=draw_numbers[-1],
+        generation_configs=tuple(
+            native_generation_config(descriptor, history) for descriptor in request.catalog
+        ),
+        observations=observations,
+    )
+
+
 class Generator:
     def __init__(
         self,
@@ -242,6 +285,84 @@ def test_full_official_ranking_uses_special_number_and_diagnostics_cannot_select
     assert after.bundle.identity == before.bundle.identity
     assert after.bundle.payload_sha256 != before.bundle.payload_sha256
     assert generator.calls[0][0] == "fixture_z"
+
+
+@pytest.mark.parametrize(
+    ("last_draw_number", "expected_winner"),
+    (("103000080", False), ("103000081", True)),
+)
+def test_evaluate_evidence_uses_each_historical_target_draw_rule(
+    last_draw_number: str, expected_winner: bool
+):
+    first_number = int(last_draw_number) - 5
+    request = _request_with_draw_numbers(
+        make_request(),
+        tuple(f"{first_number + index:09d}" for index in range(6)),
+    )
+
+    evidence = evaluate_evidence(request)[0]
+
+    assert evidence.observations[-1].draw_number == last_draw_number
+    assert evidence.observations[-1].official_any_prize is expected_winner
+
+
+def test_historical_evidence_ranking_corrects_2_of_2_to_1_of_2_at_rule_boundary() -> None:
+    """Synthetic K2 cohort uses the scorer version belonging to each target draw."""
+    ticket_one = (1, 2, 7, 8, 9, 10)
+    ticket_two = (11, 12, 13, 14, 15, 16)
+    request = _request_with_draw_numbers(
+        make_request((descriptor("fixture_boundary", 2, min_history=4),)),
+        ("103000076", "103000077", "103000078", "103000079", "103000080", "103000081"),
+    )
+    request = replace(
+        request,
+        observations=tuple(
+            replace(observation, tickets=(ticket_one, ticket_two))
+            for observation in request.observations
+        ),
+    )
+
+    candidate = evaluate_evidence(request)[0]
+    evaluated = tuple(
+        observation
+        for observation in candidate.observations
+        if observation.status is ObservationStatus.EVALUATED
+    )
+    draws_by_id = {draw.draw_number: draw for draw in request.history}
+    observations_by_id = {
+        observation.draw_number: observation for observation in request.observations
+    }
+    current_rule_portfolio_results = tuple(
+        any(
+            evaluate_lottery_prize(
+                lottery_type=LotteryType.BIG_LOTTO,
+                predicted_main_numbers=ticket,
+                predicted_special_number=None,
+                winning_main_numbers=draws_by_id[observation.draw_number].main_numbers,
+                winning_special_number=draws_by_id[observation.draw_number].special_number,
+            ).is_winner
+            for ticket in observations_by_id[observation.draw_number].tickets
+        )
+        for observation in evaluated
+    )
+
+    assert candidate.descriptor.native_ticket_count == 2
+    assert all(observation.native_k == 2 for observation in request.observations)
+    assert all(len(observation.tickets) == 2 for observation in request.observations)
+    assert tuple(observation.draw_number for observation in evaluated) == (
+        "103000080",
+        "103000081",
+    )
+    assert tuple(draws_by_id[observation.draw_number].draw_date for observation in evaluated) == (
+        date(2099, 1, 5),
+        date(2099, 1, 6),
+    )
+    assert tuple(observation.official_any_prize for observation in evaluated) == (False, True)
+    assert candidate.complete and candidate.rankable
+    assert candidate.metric.numerator == 1
+    assert candidate.metric.denominator == 2
+    assert candidate.metric.rate == Fraction(1, 2)
+    assert current_rule_portfolio_results == (True, True)
 
 
 def test_exact_equal_rates_tie_and_strategy_id_only_selects_display_output():
@@ -733,7 +854,7 @@ def test_one_incompatible_row_prevents_partial_ranking_and_denominator_shrinkage
     def forbidden(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("incompatible evidence reached prize scoring or ranking")
 
-    monkeypatch.setattr(app, "evaluate_lottery_prize", forbidden)
+    monkeypatch.setattr(app, "evaluate_historical_lottery_prize", forbidden)
     monkeypatch.setattr(app, "rank_candidates", forbidden)
     with pytest.raises(ForecastContractError, match="REPLAY_HISTORY_OR_GENERATION"):
         prepare_forecast(request, Generator())

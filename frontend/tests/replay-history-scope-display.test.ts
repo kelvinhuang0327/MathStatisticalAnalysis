@@ -616,6 +616,10 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     // Only the selected row gets the exact overlay control; other rows stay untouched
     expect(wrapper.findAll('[data-testid="strategy-history-overlay"]')).toHaveLength(1)
     expect(wrapper.findAll('[data-testid="strategy-history-overlay-query"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('尚未查詢（筆數未知）')
+    expect(wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('次要資訊')
+    expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('歷史資料 0 筆')
     expect(rowCells(1)[5]).toBe('已保存預測 4 筆')
     wrapper.unmount()
   })
@@ -680,21 +684,24 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       await wrapper.get(`[data-testid="strategy-run-discovery-apply-${runId}-${version}"]`).trigger('click')
       await flushPromises()
     }
-    const historyCell = (version: string) => wrapper.findAll('table')
+    const strategyRow = (version: string) => wrapper.findAll('table')
       .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
       .findAll('tbody tr')
       .find((row) => row.text().includes('strategy-switch') && row.text().includes(version))!
-      .find('[data-testid="strategy-history-overlay"]')
+    const historyCell = (version: string) => strategyRow(version).find('[data-testid="strategy-history-overlay"]')
 
     await searchRun('v1')
     await applyRun('run-a', 'v1')
     await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
     expect(historyCell('v1').text()).toContain('查詢中…')
-    resolveFirstRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v1', 'run-a', 'UNKNOWN')], 5, null, 'run-a')))
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('載入中（筆數未知）')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    resolveFirstRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v1', 'run-a', 'UNKNOWN')], 2037, null, 'run-a')))
     await flushPromises()
-    expect(historyCell('v1').text()).toContain('API total: 5')
-    expect(historyCell('v1').text()).toContain('來源標記：UNKNOWN')
-    expect(historyCell('v1').text()).not.toContain('VERIFIED')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：2,037')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNKNOWN')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('歷史資料 0 筆')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('次要資訊')
     expect(historyCell('v2').exists()).toBe(false)
 
     // Switch to (run-b, v2): clears v1 count immediately and does not leak to v2
@@ -702,15 +709,17 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     await applyRun('run-b', 'v2')
     expect(historyCell('v1').exists()).toBe(false)
     expect(historyCell('v2').text()).toContain('尚未查詢 exact predictions 摘要')
-    expect(historyCell('v2').text()).not.toContain('API total: 5')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('尚未查詢（筆數未知）')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('2,037')
 
     await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
     expect(historyCell('v2').text()).toContain('查詢中…')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('載入中（筆數未知）')
     resolveSecondRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v2', 'run-b', 'UNVERIFIED')], 9, null, 'run-b')))
     await flushPromises()
-    expect(historyCell('v2').text()).toContain('API total: 9')
-    expect(historyCell('v2').text()).toContain('來源標記：UNVERIFIED')
-    expect(historyCell('v2').text()).not.toContain('來源標記：VERIFIED')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：9')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNVERIFIED')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toBe('來源標記（API 回傳樣本）：UNVERIFIED')
 
     // Start a request for run-late, then switch Run before it completes; late response must be ignored
     await searchRun('v1')
@@ -801,8 +810,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       .find('tbody tr')
     expect(row1.text()).toContain('本 Run 無歷史資料')
     expect(row1.text()).toContain('已保存預測 0 筆')
-    expect(row1.text()).toContain('API total: 412')
-    expect(row1.text()).toContain('來源標記：UNKNOWN')
+    expect(row1.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：412')
+    expect(row1.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNKNOWN')
     expect(row1.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
     noHistoryConflict.unmount()
 
@@ -820,7 +829,7 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
       .find('tbody tr')
     expect(row2.text()).toContain('已保存預測 7 筆')
-    expect(row2.text()).toContain('API total: 0')
+    expect(row2.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：0')
     expect(row2.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
     reverseConflict.unmount()
 
@@ -838,8 +847,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
       .find('tbody tr')
     expect(row3.text()).toContain('已保存預測 5 筆')
-    expect(row3.text()).toContain('API total: 5')
-    expect(row3.text()).toContain('來源標記：UNVERIFIED')
+    expect(row3.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：5')
+    expect(row3.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNVERIFIED')
     expect(row3.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
     consistent.unmount()
   })
@@ -871,11 +880,27 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     // 1. Valid empty response
     const emptyWrapper = await queryOverlay(() => predictionPage([], 0, null, 'run-expected'))
     const emptyCell = emptyWrapper.get('[data-testid="strategy-history-overlay"]')
+    const emptyRow = emptyWrapper.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .findAll('tbody tr')[0]!
     expect(emptyCell.text()).toContain('查詢成功，這個 Run×版本沒有歷史列')
-    expect(emptyCell.text()).toContain('API total: 0')
-    expect(emptyCell.text()).toContain('API未提供（空結果）')
+    expect(emptyRow.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：0')
+    expect(emptyRow.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('API未提供（空結果）')
     expect(emptyCell.text()).not.toContain('查詢失敗')
     emptyWrapper.unmount()
+
+    // A missing total is an error, never a successful empty result.
+    const missingTotalWrapper = await queryOverlay(() => ({
+      run_id: 'run-expected',
+      items: [],
+      next_cursor: null,
+    }))
+    const missingTotalCell = missingTotalWrapper.get('[data-testid="strategy-history-overlay"]')
+    const missingTotalCount = missingTotalWrapper.get('[data-testid="selected-exact-run-primary-count"]')
+    expect(missingTotalCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(missingTotalCount.text()).toContain('未知（查詢失敗）')
+    expect(missingTotalCount.text()).not.toContain('0')
+    missingTotalWrapper.unmount()
 
     // 2. HTTP 422 INVALID_QUERY
     const error422Wrapper = await queryOverlay(() => ({ error_code: 'INVALID_QUERY', message: 'Invalid query' }), 422)
@@ -885,6 +910,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(error422Cell.text()).not.toContain('API total: 0')
     expect(error422Cell.text()).not.toContain('0 筆')
     expect(error422Cell.text()).not.toContain('NO_HISTORY')
+    expect(error422Wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
+    expect(error422Wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
     error422Wrapper.unmount()
 
     // 3. Response run_id null when run-expected was requested
@@ -893,7 +920,20 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(nullRunCell.text()).toContain('查詢失敗；歷史狀態未知')
     expect(nullRunCell.text()).toContain('Predictions API did not confirm the selected Run')
     expect(nullRunCell.text()).not.toContain('API total: 0')
+    expect(nullRunWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
+    expect(nullRunWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
     nullRunWrapper.unmount()
+
+    // A row for another version cannot supply the selected version's count.
+    const wrongVersionWrapper = await queryOverlay(() => predictionPage([
+      syntheticReadbackPrediction('strategy-err', 'v2', 'run-expected', 'VERIFIED'),
+    ], 1, null, 'run-expected'))
+    const wrongVersionCell = wrongVersionWrapper.get('[data-testid="strategy-history-overlay"]')
+    const wrongVersionCount = wrongVersionWrapper.get('[data-testid="selected-exact-run-primary-count"]')
+    expect(wrongVersionCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(wrongVersionCount.text()).toContain('未知（查詢失敗）')
+    expect(wrongVersionCount.text()).not.toContain('1')
+    wrongVersionWrapper.unmount()
 
     // 4. Inconsistent response (total_count > 0 with empty items)
     const inconsistentWrapper = await queryOverlay(() => predictionPage([], 10, null, 'run-expected'))
@@ -901,6 +941,7 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(inconsistentCell.text()).toContain('查詢失敗；歷史狀態未知')
     expect(inconsistentCell.text()).toContain('inconsistent exact Run×version summary')
     expect(inconsistentCell.text()).not.toContain('API total: 0')
+    expect(inconsistentWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
     inconsistentWrapper.unmount()
   })
 
@@ -977,8 +1018,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(targetRow.text()).toContain('目前沒有可用 Replay 執行器')
     const overlayCell = targetRow.get('[data-testid="strategy-history-overlay"]')
     expect(overlayCell.text()).toContain('已取得這個 Run×版本的歷史')
-    expect(overlayCell.text()).toContain('API total: 1,234')
-    expect(overlayCell.text()).toContain('來源標記：VERIFIED')
+    expect(targetRow.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：1,234')
+    expect(targetRow.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：VERIFIED')
     expect(overlayCell.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
     wrapper.unmount()
   })

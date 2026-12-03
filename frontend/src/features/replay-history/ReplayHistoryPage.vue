@@ -700,6 +700,24 @@ function exactRunHistoryItemsFor(strategy: ReplayStrategyCatalogRow): ExactRunHi
   return overlay ? [overlay] : []
 }
 
+function selectedExactRunPrimaryCountLabel(strategy: ReplayStrategyCatalogRow): string {
+  const overlay = exactRunHistoryFor(strategy)
+  if (!overlay) return '尚未查詢（筆數未知）'
+  if (overlay.state === 'loading') return '載入中（筆數未知）'
+  if (overlay.state === 'error') return '未知（查詢失敗）'
+  if (overlay.totalCount === null) return 'API未提供（筆數未知）'
+  return overlay.totalCount.toLocaleString('zh-TW')
+}
+
+function selectedExactRunPrimaryProvenanceLabel(strategy: ReplayStrategyCatalogRow): string {
+  const overlay = exactRunHistoryFor(strategy)
+  if (!overlay || overlay.state === 'idle') return '尚未查詢'
+  if (overlay.state === 'loading') return '尚未取得（載入中）'
+  if (overlay.state === 'error') return '未知（查詢失敗）'
+  return overlay.sourceHistoryProvenanceStatus ??
+    (overlay.state === 'empty' ? 'API未提供（空結果）' : 'API未提供')
+}
+
 const hasVisibleSelectedExactRunRow = computed(() =>
   Boolean(selectedExactRunIdentity.value && visibleStrategyRows.value.some((row) => isSelectedExactRunRow(row))),
 )
@@ -813,6 +831,9 @@ async function loadSelectedRunHistory(identity: ExactRunHistoryIdentity): Promis
       limit: 1,
     }, controller.signal)
     if (controller.signal.aborted || generation !== selectedRunHistoryGeneration) return
+    if (!Number.isSafeInteger(page.total_count) || page.total_count < 0) {
+      throw new Error('Predictions API did not return a valid exact total_count.')
+    }
     if (page.run_id !== identity.runId) {
       throw new Error('Predictions API did not confirm the selected Run.')
     }
@@ -2620,7 +2641,24 @@ function predictedNumbers(value: number[] | null | undefined): string {
                 </td>
                 <td>{{ (strategy.replay_history || !needsRunHistory(strategy)) && strategy.available_target_count !== null ? strategy.available_target_count : 'API未提供' }}</td>
                 <td>
-                  <template v-if="strategy.replay_history">
+                  <template v-if="isSelectedExactRunRow(strategy)">
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-primary-count">
+                      所選 exact Run×版本 API total：{{ selectedExactRunPrimaryCountLabel(strategy) }}
+                    </p>
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-primary-provenance">
+                      來源標記（API 回傳樣本）：{{ selectedExactRunPrimaryProvenanceLabel(strategy) }}
+                    </p>
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-legacy-count">
+                      舊 Inventory／Catalog 次要資訊（非所選 exact Run×版本）：
+                      歷史資料 {{ strategy.historical_data_count === null ? 'API未提供' : strategy.historical_data_count }} 筆 /
+                      歷史執行 {{ strategy.historical_execution_count === null ? 'API未提供' : strategy.historical_execution_count }} 筆
+                      <template v-if="strategy.replay_history">
+                        · 策略清單 API 已保存預測 {{ strategy.replay_history.savedPredictionCount === null
+                          ? 'API未提供' : strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW') }} 筆
+                      </template>
+                    </p>
+                  </template>
+                  <template v-else-if="strategy.replay_history">
                     {{ strategy.replay_history.savedPredictionCount === null
                       ? 'API未提供' : `已保存預測 ${strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW')} 筆` }}
                   </template>
@@ -2652,11 +2690,6 @@ function predictedNumbers(value: number[] | null | undefined): string {
                         exact Run <code>{{ overlay.identity.runId }}</code> · Version <code>{{ overlay.identity.strategyVersion }}</code>（predictions API · period=ALL）
                       </p>
                       <template v-if="overlay.state === 'ready' || overlay.state === 'empty'">
-                        <p>API total: {{ overlay.totalCount !== null ? overlay.totalCount.toLocaleString('zh-TW') : 'API未提供' }}</p>
-                        <p>
-                          來源標記：{{ overlay.sourceHistoryProvenanceStatus ??
-                            (overlay.state === 'empty' ? 'API未提供（空結果）' : 'API未提供') }}
-                        </p>
                         <p
                           v-if="exactRunHistoryContradiction(strategy, overlay)"
                           class="state-panel state-panel--warning"

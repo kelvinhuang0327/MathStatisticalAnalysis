@@ -97,6 +97,101 @@ function predictionPage(
   }
 }
 
+function strategyRun(runId: string, strategyId: string, strategyVersion: string) {
+  return {
+    run_id: runId,
+    lottery_type: 'BIG_LOTTO',
+    strategy_id: strategyId,
+    strategy_version: strategyVersion,
+    run_created_at: '2026-11-30T00:00:00Z',
+    inventory_present: true,
+    associated_cell_count: 5,
+    unique_target_draw_count: 5,
+    execution_identity_count: 1,
+    execution_status_counts: { COMPLETE: 5 },
+    earliest_target_draw_date: '2026-01-01',
+    latest_target_draw_date: '2026-02-01',
+  }
+}
+
+function strategyRunsPage(items: unknown[]) {
+  return {
+    total_run_version_matches: items.length,
+    items,
+    has_more: false,
+    limit: 50,
+    offset: 0,
+  }
+}
+
+function syntheticReadbackPrediction(
+  strategyId: string,
+  strategyVersion: string,
+  runId: string,
+  provenance: 'VERIFIED' | 'UNKNOWN' | 'UNVERIFIED',
+) {
+  return {
+    actual_main_numbers: [1, 2, 3, 4, 5, 6],
+    actual_special_numbers: [7],
+    best_main_hits: 2,
+    data_status: 'HAS_HISTORY',
+    dataset_identity: 'ds-synthetic-1',
+    engine_version: 'engine-synthetic-1',
+    evaluation_status: 'SCORED',
+    execution_version: 'exec-synthetic-1',
+    history_fingerprint: 'hf-synthetic-1',
+    identity_status: 'MATCH',
+    lifecycle_status: 'ONLINE',
+    lottery_type: 'BIG_LOTTO',
+    portfolio_any_prize: false,
+    predicted_tickets: [],
+    prediction_cutoff: {
+      draw_date: '2025-01-01',
+      draw_number: '114000001',
+      history_draw_count: 100,
+      reason_code: null,
+      source_hash: 'sh-cutoff-1',
+      source_identity: 'si-cutoff-1',
+      source_locator: 'fixture:cutoff',
+      status: 'VERIFIED',
+    },
+    prediction_status: 'COMPLETE',
+    research_main_three: {
+      metric_id: 'MAIN_HITS_GE_3_ANY_OF_THREE',
+      scorer_version: null,
+      status: 'UNKNOWN',
+      success: null,
+    },
+    research_portfolio_qualification: {
+      status: 'PASS',
+      import_qualification: 'UNKNOWN',
+      reason_code: null,
+      duplicate_groups: [],
+    },
+    run_id: runId,
+    source_hash: 'sh-1',
+    source_history_provenance_status: provenance,
+    source_identity: 'si-1',
+    source_kind: 'TEST_FIXTURE',
+    strategy_fingerprint: 'sf-1',
+    strategy_id: strategyId,
+    strategy_version: strategyVersion,
+    target_draw_date: '2025-01-03',
+    target_draw_number: '114000002',
+    training: {
+      training_status: 'NOT_TRAINABLE',
+      model_version: null,
+      training_cutoff: null,
+      training_artifact_id: null,
+    },
+    uniform_eight_reference: {
+      status: 'UNKNOWN',
+      ticket_count: null,
+      any_prize: null,
+    },
+  }
+}
+
 function installDefaultApi(overrides: {
   strategies?: (url: URL) => unknown
   strategyStatus?: number
@@ -104,6 +199,8 @@ function installDefaultApi(overrides: {
   inventoryStatus?: number
   coverage?: (url: URL) => unknown
   coverageStatus?: number
+  strategyRuns?: (url: URL) => unknown
+  strategyRunsStatus?: number
   predictions?: (url: URL) => unknown
   predictionStatus?: number
 } = {}) {
@@ -128,6 +225,12 @@ function installDefaultApi(overrides: {
       return Promise.resolve(apiResponse(
         overrides.coverage?.(url) ?? coverage(),
         overrides.coverageStatus ?? 200,
+      ))
+    }
+    if (url.pathname === '/api/v1/replay-backfill/strategy-runs') {
+      return Promise.resolve(apiResponse(
+        overrides.strategyRuns?.(url) ?? strategyRunsPage([]),
+        overrides.strategyRunsStatus ?? 200,
       ))
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
@@ -161,6 +264,7 @@ async function openBackfillPage() {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  window.history.replaceState(null, '', '/')
 })
 
 describe('Replay history scope display and empty results (AC1 - AC7)', () => {
@@ -449,6 +553,474 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     // Response A must NOT have attached to RUN-B
     expect(wrapper.get('[data-testid="backfill-confirmed-prediction-run"]').text()).not.toContain('RUN-A')
     expect(wrapper.findAll('[data-testid="backfill-prediction-count"]')).toHaveLength(0) // not queried for B yet
+    wrapper.unmount()
+  })
+
+  it('keeps rows identical to main with no exact overlay until an exact Run×version is selected and explicitly queried', async () => {
+    const fetchMock = installDefaultApi({
+      inventory: () => inventoryPage([
+        strategy('strategy-unselected-a', 'NO_HISTORY'),
+        strategy('strategy-unselected-b', 'HAS_HISTORY'),
+      ]),
+      strategies: (url) => {
+        const runId = url.searchParams.get('run_id') || 'latest-run'
+        return {
+          ...strategyPage([
+            strategy('strategy-unselected-a', 'NO_HISTORY', {
+              history_run_id: runId,
+              history_status: 'NO_HISTORY',
+              history_counts: { saved_prediction_cell_count: 0 },
+              available_target_count: 0,
+            }),
+            strategy('strategy-unselected-b', 'HAS_HISTORY', {
+              history_run_id: runId,
+              history_status: 'HAS_HISTORY',
+              history_counts: { saved_prediction_cell_count: 4 },
+            }),
+          ]),
+          history_scope: { runs: { BIG_LOTTO: { run_id: runId } } },
+        }
+      },
+      strategyRuns: () => strategyRunsPage([strategyRun('run-select-only', 'strategy-unselected-a', 'v1')]),
+    })
+
+    const wrapper = await openBackfillPage()
+    expect(wrapper.findAll('[data-testid="strategy-history-overlay"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-testid="strategy-history-overlay-query"]')).toHaveLength(0)
+
+    const rowCells = (rowIndex: number) =>
+      wrapper.findAll('table')
+        .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+        .findAll('tbody tr')[rowIndex]!
+        .findAll('td')
+        .map((td) => td.text().trim())
+
+    expect(rowCells(0)[3]).toContain('無歷史資料')
+    expect(rowCells(0)[5]).toBe('已保存預測 0 筆')
+    expect(rowCells(1)[3]).toContain('有歷史資料')
+    expect(rowCells(1)[5]).toBe('已保存預測 4 筆')
+
+    await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-unselected-a')
+    await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
+    await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="strategy-run-discovery-apply-run-select-only-v1"]').trigger('click')
+    await flushPromises()
+
+    // Applying Run×version does NOT automatically trigger /predictions
+    const predictionCalls = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/v1/replay-backfill/predictions')
+    expect(predictionCalls).toHaveLength(0)
+
+    // Only the selected row gets the exact overlay control; other rows stay untouched
+    expect(wrapper.findAll('[data-testid="strategy-history-overlay"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="strategy-history-overlay-query"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('尚未查詢（筆數未知）')
+    expect(wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('次要資訊')
+    expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('歷史資料 0 筆')
+    expect(rowCells(1)[5]).toBe('已保存預測 4 筆')
+    wrapper.unmount()
+  })
+
+  it('queries exact Run×version summary on explicit button click, shows loading, and clears/discards stale responses on Run or version switch', async () => {
+    let resolveFirstRun!: (value: Response) => void
+    let resolveSecondRun!: (value: Response) => void
+    let resolveLateRun!: (value: Response) => void
+    const firstPending = new Promise<Response>((resolve) => { resolveFirstRun = resolve })
+    const secondPending = new Promise<Response>((resolve) => { resolveSecondRun = resolve })
+    const latePending = new Promise<Response>((resolve) => { resolveLateRun = resolve })
+
+    const fetchMock = installDefaultApi({
+      inventory: () => inventoryPage([
+        strategy('strategy-switch', 'HAS_HISTORY'),
+        strategy('strategy-switch', 'HAS_HISTORY', { strategy_version: 'v2' }),
+      ]),
+      strategies: (url) => {
+        const runId = url.searchParams.get('run_id') || 'latest-run'
+        return {
+          ...strategyPage([
+            strategy('strategy-switch', 'HAS_HISTORY', {
+              history_run_id: runId,
+              history_status: 'HAS_HISTORY',
+              history_counts: { saved_prediction_cell_count: 5 },
+            }),
+            strategy('strategy-switch', 'HAS_HISTORY', {
+              strategy_version: 'v2',
+              history_run_id: runId,
+              history_status: 'HAS_HISTORY',
+              history_counts: { saved_prediction_cell_count: 9 },
+            }),
+          ]),
+          history_scope: { runs: { BIG_LOTTO: { run_id: runId } } },
+        }
+      },
+      coverage: (url) => coverage(url.searchParams.get('run_id')),
+      strategyRuns: (url) => {
+        const version = url.searchParams.get('strategy_version') || 'v1'
+        if (version === 'v2') return strategyRunsPage([strategyRun('run-b', 'strategy-switch', 'v2')])
+        return strategyRunsPage([
+          strategyRun('run-a', 'strategy-switch', 'v1'),
+          strategyRun('run-late', 'strategy-switch', 'v1'),
+        ])
+      },
+      predictions: (url) => {
+        const runId = url.searchParams.get('run_id')
+        if (runId === 'run-a') return firstPending
+        if (runId === 'run-b') return secondPending
+        return latePending
+      },
+    })
+
+    const wrapper = await openBackfillPage()
+    const searchRun = async (version: string) => {
+      await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-switch')
+      await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue(version)
+      await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+      await flushPromises()
+    }
+    const applyRun = async (runId: string, version: string) => {
+      await wrapper.get(`[data-testid="strategy-run-discovery-apply-${runId}-${version}"]`).trigger('click')
+      await flushPromises()
+    }
+    const strategyRow = (version: string) => wrapper.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .findAll('tbody tr')
+      .find((row) => row.text().includes('strategy-switch') && row.text().includes(version))!
+    const historyCell = (version: string) => strategyRow(version).find('[data-testid="strategy-history-overlay"]')
+
+    await searchRun('v1')
+    await applyRun('run-a', 'v1')
+    await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+    expect(historyCell('v1').text()).toContain('查詢中…')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('載入中（筆數未知）')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    resolveFirstRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v1', 'run-a', 'UNKNOWN')], 2037, null, 'run-a')))
+    await flushPromises()
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：2,037')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNKNOWN')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('歷史資料 0 筆')
+    expect(strategyRow('v1').get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('次要資訊')
+    expect(historyCell('v2').exists()).toBe(false)
+
+    // Switch to (run-b, v2): clears v1 count immediately and does not leak to v2
+    await searchRun('v2')
+    await applyRun('run-b', 'v2')
+    expect(historyCell('v1').exists()).toBe(false)
+    expect(historyCell('v2').text()).toContain('尚未查詢 exact predictions 摘要')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('尚未查詢（筆數未知）')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('2,037')
+
+    await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+    expect(historyCell('v2').text()).toContain('查詢中…')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('載入中（筆數未知）')
+    resolveSecondRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v2', 'run-b', 'UNVERIFIED')], 9, null, 'run-b')))
+    await flushPromises()
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：9')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNVERIFIED')
+    expect(strategyRow('v2').get('[data-testid="selected-exact-run-primary-provenance"]').text()).toBe('來源標記（API 回傳樣本）：UNVERIFIED')
+
+    // Start a request for run-late, then switch Run before it completes; late response must be ignored
+    await searchRun('v1')
+    await applyRun('run-late', 'v1')
+    await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+    expect(historyCell('v1').text()).toContain('查詢中…')
+    await wrapper.get('input[name="replay_run_id"]').setValue('run-other')
+    await flushPromises()
+    resolveLateRun(apiResponse(predictionPage([syntheticReadbackPrediction('strategy-switch', 'v1', 'run-late', 'VERIFIED')], 77, null, 'run-late')))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('API total: 77')
+
+    const predictionUrls = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/v1/replay-backfill/predictions')
+    expect(predictionUrls).toHaveLength(3)
+    expect(Object.fromEntries(predictionUrls[0]!.searchParams)).toEqual({
+      lottery_type: 'BIG_LOTTO',
+      period: 'ALL',
+      limit: '1',
+      run_id: 'run-a',
+      strategy_id: 'strategy-switch',
+      strategy_version: 'v1',
+    })
+    wrapper.unmount()
+  })
+
+  it('displays contradictions side-by-side without hiding either side when exact predictions disagree with inventory/catalog status', async () => {
+    const runOverlayScenario = async (options: {
+      inventoryStatus: string
+      catalogStatus: string
+      historyStatus?: string
+      savedCount?: number
+      availableTargetCount: number
+      predictionsTotal: number
+      provenance: 'VERIFIED' | 'UNKNOWN' | 'UNVERIFIED'
+    }) => {
+      installDefaultApi({
+        inventory: () => inventoryPage([strategy('strategy-conflict', options.inventoryStatus)]),
+        strategies: (url) => {
+          const runId = url.searchParams.get('run_id') || 'latest-run'
+          return {
+            ...strategyPage([strategy('strategy-conflict', options.catalogStatus, {
+              available_target_count: options.availableTargetCount,
+              ...(options.historyStatus ? {
+                history_run_id: runId,
+                history_status: options.historyStatus,
+                history_counts: { saved_prediction_cell_count: options.savedCount ?? 0 },
+              } : {}),
+            })]),
+            history_scope: { runs: { BIG_LOTTO: { run_id: runId } } },
+          }
+        },
+        strategyRuns: () => strategyRunsPage([strategyRun('run-conflict', 'strategy-conflict', 'v1')]),
+        predictions: () => predictionPage(
+          options.predictionsTotal > 0
+            ? [syntheticReadbackPrediction('strategy-conflict', 'v1', 'run-conflict', options.provenance)]
+            : [],
+          options.predictionsTotal,
+          options.predictionsTotal > 1 ? 'cursor-1' : null,
+          'run-conflict',
+        ),
+      })
+      const wrapper = await openBackfillPage()
+      await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-conflict')
+      await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
+      await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="strategy-run-discovery-apply-run-conflict-v1"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+      await flushPromises()
+      return wrapper
+    }
+
+    // Case 1: Existing says NO_HISTORY / 0 saved predictions, exact API has 412 (UNKNOWN)
+    const noHistoryConflict = await runOverlayScenario({
+      inventoryStatus: 'NO_HISTORY',
+      catalogStatus: 'NO_HISTORY',
+      historyStatus: 'NO_HISTORY',
+      savedCount: 0,
+      availableTargetCount: 0,
+      predictionsTotal: 412,
+      provenance: 'UNKNOWN',
+    })
+    const row1 = noHistoryConflict.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .find('tbody tr')
+    expect(row1.text()).toContain('本 Run 無歷史資料')
+    expect(row1.text()).toContain('已保存預測 0 筆')
+    expect(row1.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：412')
+    expect(row1.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNKNOWN')
+    expect(row1.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+    noHistoryConflict.unmount()
+
+    // Case 2: Existing says HAS_HISTORY / 7 saved predictions, exact API returns 0
+    const reverseConflict = await runOverlayScenario({
+      inventoryStatus: 'HAS_HISTORY',
+      catalogStatus: 'HAS_HISTORY',
+      historyStatus: 'HAS_HISTORY',
+      savedCount: 7,
+      availableTargetCount: 7,
+      predictionsTotal: 0,
+      provenance: 'VERIFIED',
+    })
+    const row2 = reverseConflict.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .find('tbody tr')
+    expect(row2.text()).toContain('已保存預測 7 筆')
+    expect(row2.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：0')
+    expect(row2.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+    reverseConflict.unmount()
+
+    // Case 3: Consistent HAS_HISTORY / 5 saved predictions and exact API total 5 -> no contradiction
+    const consistent = await runOverlayScenario({
+      inventoryStatus: 'HAS_HISTORY',
+      catalogStatus: 'HAS_HISTORY',
+      historyStatus: 'HAS_HISTORY',
+      savedCount: 5,
+      availableTargetCount: 5,
+      predictionsTotal: 5,
+      provenance: 'UNVERIFIED',
+    })
+    const row3 = consistent.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .find('tbody tr')
+    expect(row3.text()).toContain('已保存預測 5 筆')
+    expect(row3.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：5')
+    expect(row3.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNVERIFIED')
+    expect(row3.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
+    consistent.unmount()
+  })
+
+  it('distinguishes empty success from HTTP errors, run mismatches, and inconsistent responses without showing NO_HISTORY or 0', async () => {
+    const queryOverlay = async (predictions: (url: URL) => unknown, predictionStatus = 200) => {
+      installDefaultApi({
+        inventory: () => inventoryPage([strategy('strategy-err', 'NO_HISTORY')]),
+        strategies: (url) => ({
+          ...strategyPage([strategy('strategy-err', 'NO_HISTORY')]),
+          history_scope: { runs: { BIG_LOTTO: { run_id: url.searchParams.get('run_id') || 'latest-run' } } },
+        }),
+        strategyRuns: () => strategyRunsPage([strategyRun('run-expected', 'strategy-err', 'v1')]),
+        predictions,
+        predictionStatus,
+      })
+      const wrapper = await openBackfillPage()
+      await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-err')
+      await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
+      await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="strategy-run-discovery-apply-run-expected-v1"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+      await flushPromises()
+      return wrapper
+    }
+
+    // 1. Valid empty response
+    const emptyWrapper = await queryOverlay(() => predictionPage([], 0, null, 'run-expected'))
+    const emptyCell = emptyWrapper.get('[data-testid="strategy-history-overlay"]')
+    const emptyRow = emptyWrapper.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .findAll('tbody tr')[0]!
+    expect(emptyCell.text()).toContain('查詢成功，這個 Run×版本沒有歷史列')
+    expect(emptyRow.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：0')
+    expect(emptyRow.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('API未提供（空結果）')
+    expect(emptyCell.text()).not.toContain('查詢失敗')
+    emptyWrapper.unmount()
+
+    // A missing total is an error, never a successful empty result.
+    const missingTotalWrapper = await queryOverlay(() => ({
+      run_id: 'run-expected',
+      items: [],
+      next_cursor: null,
+    }))
+    const missingTotalCell = missingTotalWrapper.get('[data-testid="strategy-history-overlay"]')
+    const missingTotalCount = missingTotalWrapper.get('[data-testid="selected-exact-run-primary-count"]')
+    expect(missingTotalCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(missingTotalCount.text()).toContain('未知（查詢失敗）')
+    expect(missingTotalCount.text()).not.toContain('0')
+    missingTotalWrapper.unmount()
+
+    // 2. HTTP 422 INVALID_QUERY
+    const error422Wrapper = await queryOverlay(() => ({ error_code: 'INVALID_QUERY', message: 'Invalid query' }), 422)
+    const error422Cell = error422Wrapper.get('[data-testid="strategy-history-overlay"]')
+    expect(error422Cell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(error422Cell.text()).toContain('HTTP 422 · INVALID_QUERY')
+    expect(error422Cell.text()).not.toContain('API total: 0')
+    expect(error422Cell.text()).not.toContain('0 筆')
+    expect(error422Cell.text()).not.toContain('NO_HISTORY')
+    expect(error422Wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
+    expect(error422Wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    error422Wrapper.unmount()
+
+    // 3. Response run_id null when run-expected was requested
+    const nullRunWrapper = await queryOverlay(() => predictionPage([], 0, null, null))
+    const nullRunCell = nullRunWrapper.get('[data-testid="strategy-history-overlay"]')
+    expect(nullRunCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(nullRunCell.text()).toContain('Predictions API did not confirm the selected Run')
+    expect(nullRunCell.text()).not.toContain('API total: 0')
+    expect(nullRunWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
+    expect(nullRunWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
+    nullRunWrapper.unmount()
+
+    // A row for another version cannot supply the selected version's count.
+    const wrongVersionWrapper = await queryOverlay(() => predictionPage([
+      syntheticReadbackPrediction('strategy-err', 'v2', 'run-expected', 'VERIFIED'),
+    ], 1, null, 'run-expected'))
+    const wrongVersionCell = wrongVersionWrapper.get('[data-testid="strategy-history-overlay"]')
+    const wrongVersionCount = wrongVersionWrapper.get('[data-testid="selected-exact-run-primary-count"]')
+    expect(wrongVersionCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(wrongVersionCount.text()).toContain('未知（查詢失敗）')
+    expect(wrongVersionCount.text()).not.toContain('1')
+    wrongVersionWrapper.unmount()
+
+    // 4. Inconsistent response (total_count > 0 with empty items)
+    const inconsistentWrapper = await queryOverlay(() => predictionPage([], 10, null, 'run-expected'))
+    const inconsistentCell = inconsistentWrapper.get('[data-testid="strategy-history-overlay"]')
+    expect(inconsistentCell.text()).toContain('查詢失敗；歷史狀態未知')
+    expect(inconsistentCell.text()).toContain('inconsistent exact Run×version summary')
+    expect(inconsistentCell.text()).not.toContain('API total: 0')
+    expect(inconsistentWrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('未知（查詢失敗）')
+    inconsistentWrapper.unmount()
+  })
+
+  it('keeps execution_capability=UNAVAILABLE separate from exact Run×version history with real response shape and handles off-page fallback', async () => {
+    const decoyRows = Array.from({ length: 100 }, (_, idx) =>
+      strategy(`synthetic-decoy-${String(idx).padStart(3, '0')}`, 'NO_HISTORY'),
+    )
+    const targetInventoryItem = {
+      lottery_type: 'BIG_LOTTO',
+      strategy_id: 'strategy-unavailable-exec',
+      display_name: 'Unavailable Exec Synthetic',
+      strategy_version: 'v1',
+      source_kind: 'TEST_FIXTURE',
+      source_locator: 'fixture:strategy-unavailable-exec',
+      lifecycle_status: 'ONLINE',
+      replay_data_status: 'NO_HISTORY',
+      execution_capability: 'UNAVAILABLE',
+      reconstructable: null,
+      wrapper_callable: false,
+      backfill_native_binding: false,
+      backfill_runnable: false,
+      execution_block_reason: 'No runtime executor',
+      reconstruction_reason: '',
+      from_inventory: true,
+      historical_data_count: 0,
+      historical_execution_count: 0,
+    }
+
+    installDefaultApi({
+      inventory: () => ({
+        lottery_type: 'BIG_LOTTO',
+        strategy_count: 101,
+        strategies: [
+          ...inventoryPage(decoyRows).strategies,
+          targetInventoryItem,
+        ],
+      }),
+      strategies: () => strategyPage([], 0),
+      strategyRuns: () => strategyRunsPage([strategyRun('run-real-shape', 'strategy-unavailable-exec', 'v1')]),
+      predictions: () => predictionPage(
+        [syntheticReadbackPrediction('strategy-unavailable-exec', 'v1', 'run-real-shape', 'VERIFIED')],
+        1234,
+        'cursor-real-shape-1',
+        'run-real-shape',
+      ),
+    })
+
+    const wrapper = await openBackfillPage()
+    await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-unavailable-exec')
+    await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
+    await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="strategy-run-discovery-apply-run-real-shape-v1"]').trigger('click')
+    await flushPromises()
+
+    // Target row is #101 (beyond first 100 visible rows), so fallback panel allows querying
+    const fallback = wrapper.get('[data-testid="selected-run-history-overlay-fallback"]')
+    await fallback.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+    await flushPromises()
+    expect(fallback.text()).toContain('API total: 1,234')
+    expect(fallback.text()).toContain('來源標記：VERIFIED')
+    expect(fallback.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+
+    // Load more strategies to bring row #101 into table; overlay moves into row cell without duplicating button
+    await wrapper.findAll('button').find((b) => b.text().trim() === 'Load more strategies')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="selected-run-history-overlay-fallback"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="strategy-history-overlay-query"]')).toHaveLength(1)
+
+    const targetRow = wrapper.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .findAll('tbody tr')
+      .find((row) => row.text().includes('strategy-unavailable-exec'))!
+    expect(targetRow.text()).toContain('目前沒有可用 Replay 執行器')
+    const overlayCell = targetRow.get('[data-testid="strategy-history-overlay"]')
+    expect(overlayCell.text()).toContain('已取得這個 Run×版本的歷史')
+    expect(targetRow.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：1,234')
+    expect(targetRow.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：VERIFIED')
+    expect(overlayCell.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
     wrapper.unmount()
   })
 })

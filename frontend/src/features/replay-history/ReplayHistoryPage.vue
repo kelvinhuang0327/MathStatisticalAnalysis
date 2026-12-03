@@ -249,6 +249,25 @@ let backfillPredictionsGeneration = 0
 let strategyRunDiscoveryGeneration = 0
 let uniformReferenceGeneration = 0
 let mainThreeGeneration = 0
+let selectedRunHistoryGeneration = 0
+let selectedRunHistoryController: AbortController | undefined
+
+interface ExactRunHistoryIdentity {
+  lotteryType: ReplayBackfillLotteryType
+  runId: string
+  strategyId: string
+  strategyVersion: string
+}
+
+interface ExactRunHistoryOverlay {
+  identity: ExactRunHistoryIdentity
+  state: LoadState
+  totalCount: number | null
+  sourceHistoryProvenanceStatus: string | null
+  error: string
+}
+
+const selectedRunHistoryOverlay = ref<ExactRunHistoryOverlay | null>(null)
 
 interface ReplayStrategyCatalogRow {
   strategy_id: string
@@ -634,6 +653,230 @@ watch(
   () => {
     clearPredictionResults()
     if (!applyingStrategyRun) selectedStrategyRunIdentity.value = null
+  },
+  { flush: 'sync' },
+)
+
+const selectedExactRunIdentity = computed<ExactRunHistoryIdentity | null>(() => {
+  const selected = selectedStrategyRunIdentity.value
+  const version = backfillStrategyVersion.value
+  if (!selected || !version) return null
+  return {
+    lotteryType: selected.lotteryType,
+    runId: selected.runId,
+    strategyId: selected.strategyId,
+    strategyVersion: version,
+  }
+})
+
+function isSelectedExactRunRow(strategy: ReplayStrategyCatalogRow): boolean {
+  const selected = selectedExactRunIdentity.value
+  if (!selected) return false
+  return (
+    strategy.lottery_type === selected.lotteryType &&
+    strategy.strategy_id === selected.strategyId &&
+    strategy.strategy_version === selected.strategyVersion
+  )
+}
+
+function exactRunHistoryFor(strategy: ReplayStrategyCatalogRow): ExactRunHistoryOverlay | null {
+  if (!isSelectedExactRunRow(strategy)) return null
+  const selected = selectedExactRunIdentity.value
+  const overlay = selectedRunHistoryOverlay.value
+  if (!selected || !overlay) return null
+  const id = overlay.identity
+  return (
+    id.lotteryType === selected.lotteryType &&
+    id.runId === selected.runId &&
+    id.strategyId === selected.strategyId &&
+    id.strategyVersion === selected.strategyVersion
+  )
+    ? overlay
+    : null
+}
+
+function exactRunHistoryItemsFor(strategy: ReplayStrategyCatalogRow): ExactRunHistoryOverlay[] {
+  const overlay = exactRunHistoryFor(strategy)
+  return overlay ? [overlay] : []
+}
+
+function selectedExactRunPrimaryCountLabel(strategy: ReplayStrategyCatalogRow): string {
+  const overlay = exactRunHistoryFor(strategy)
+  if (!overlay) return '尚未查詢（筆數未知）'
+  if (overlay.state === 'loading') return '載入中（筆數未知）'
+  if (overlay.state === 'error') return '未知（查詢失敗）'
+  if (overlay.totalCount === null) return 'API未提供（筆數未知）'
+  return overlay.totalCount.toLocaleString('zh-TW')
+}
+
+function selectedExactRunPrimaryProvenanceLabel(strategy: ReplayStrategyCatalogRow): string {
+  const overlay = exactRunHistoryFor(strategy)
+  if (!overlay || overlay.state === 'idle') return '尚未查詢'
+  if (overlay.state === 'loading') return '尚未取得（載入中）'
+  if (overlay.state === 'error') return '未知（查詢失敗）'
+  return overlay.sourceHistoryProvenanceStatus ??
+    (overlay.state === 'empty' ? 'API未提供（空結果）' : 'API未提供')
+}
+
+const hasVisibleSelectedExactRunRow = computed(() =>
+  Boolean(selectedExactRunIdentity.value && visibleStrategyRows.value.some((row) => isSelectedExactRunRow(row))),
+)
+
+const selectedExactRunOverlay = computed<ExactRunHistoryOverlay | null>(() => {
+  const selected = selectedExactRunIdentity.value
+  const overlay = selectedRunHistoryOverlay.value
+  if (!selected || !overlay) return null
+  const id = overlay.identity
+  return (
+    id.lotteryType === selected.lotteryType &&
+    id.runId === selected.runId &&
+    id.strategyId === selected.strategyId &&
+    id.strategyVersion === selected.strategyVersion
+  )
+    ? overlay
+    : null
+})
+
+const selectedExactRunCatalogRow = computed<ReplayStrategyCatalogRow | null>(() =>
+  strategyRows.value.find((row) => isSelectedExactRunRow(row)) ?? null,
+)
+
+function clearSelectedRunHistoryOverlay(): void {
+  selectedRunHistoryController?.abort()
+  selectedRunHistoryGeneration += 1
+  selectedRunHistoryOverlay.value = null
+}
+
+function exactRunHistoryErrorMessage(error: unknown): string {
+  if (error instanceof ReplayBackfillRequestError) {
+    return error.errorCode
+      ? `HTTP ${error.status} · ${error.errorCode}`
+      : `HTTP ${error.status} · ${error.message}`
+  }
+  return error instanceof Error ? error.message : '查詢錯誤未提供訊息'
+}
+
+function exactRunHistoryStatusLabel(state: LoadState): string {
+  switch (state) {
+    case 'loading': return '查詢中…'
+    case 'ready': return '已取得這個 Run×版本的歷史'
+    case 'empty': return '查詢成功，這個 Run×版本沒有歷史列'
+    case 'error': return '查詢失敗；歷史狀態未知'
+    default: return '尚未查詢'
+  }
+}
+
+function exactRunHistoryContradiction(
+  strategy: ReplayStrategyCatalogRow,
+  overlay: ExactRunHistoryOverlay,
+): string | null {
+  if ((overlay.state !== 'ready' && overlay.state !== 'empty') || overlay.totalCount === null) {
+    return null
+  }
+  const exactTotal = overlay.totalCount
+  const scoped = strategy.replay_history
+  const conflicts: string[] = []
+
+  if (exactTotal > 0) {
+    if (scoped && ['NO_HISTORY', 'NOT_SELECTED_IN_RUN', 'MISSING', 'FAILED', 'ARTIFACT_ONLY'].includes(scoped.status)) {
+      conflicts.push(`Replay API 狀態「${replayHistoryLabel(scoped.status)}」`)
+    }
+    if (scoped && scoped.savedPredictionCount !== null && scoped.savedPredictionCount !== exactTotal) {
+      conflicts.push(`既有已保存預測 ${scoped.savedPredictionCount.toLocaleString('zh-TW')} 筆`)
+    }
+    if (['NO_HISTORY', 'CODE_ONLY', 'ARTIFACT_ONLY', 'REJECTED'].includes(strategy.data_status)) {
+      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」`)
+    } else if (strategy.data_status === 'HISTORY_UNCONFIRMED' && strategy.historical_data_count === 0) {
+      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」（歷史筆數 ${strategy.historical_data_count}）`)
+    }
+    if (strategy.available_target_count === 0) {
+      conflicts.push('Available periods = 0')
+    }
+  } else {
+    if (scoped?.status === 'HAS_HISTORY') {
+      conflicts.push(`Replay API 狀態「${replayHistoryLabel(scoped.status)}」`)
+    }
+    if (scoped && scoped.savedPredictionCount !== null && scoped.savedPredictionCount > 0) {
+      conflicts.push(`既有已保存預測 ${scoped.savedPredictionCount.toLocaleString('zh-TW')} 筆`)
+    }
+    if (strategy.data_status === 'HAS_HISTORY' && (!scoped || scoped.status === 'HAS_HISTORY')) {
+      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」`)
+    }
+  }
+
+  if (!conflicts.length) return null
+  return `狀態矛盾：既有標示（${conflicts.join('；')}）與 exact Run×版本 predictions API（${exactTotal.toLocaleString('zh-TW')} 筆）不一致，兩者並列保留。`
+}
+
+async function loadSelectedRunHistory(identity: ExactRunHistoryIdentity): Promise<void> {
+  selectedRunHistoryController?.abort()
+  const controller = new AbortController()
+  selectedRunHistoryController = controller
+  const generation = ++selectedRunHistoryGeneration
+  selectedRunHistoryOverlay.value = {
+    identity,
+    state: 'loading',
+    totalCount: null,
+    sourceHistoryProvenanceStatus: null,
+    error: '',
+  }
+
+  try {
+    const page = await listReplayBackfillPredictions({
+      lotteryType: identity.lotteryType,
+      runId: identity.runId,
+      strategyId: identity.strategyId,
+      strategyVersion: identity.strategyVersion,
+      period: 'ALL',
+      limit: 1,
+    }, controller.signal)
+    if (controller.signal.aborted || generation !== selectedRunHistoryGeneration) return
+    if (!Number.isSafeInteger(page.total_count) || page.total_count < 0) {
+      throw new Error('Predictions API did not return a valid exact total_count.')
+    }
+    if (page.run_id !== identity.runId) {
+      throw new Error('Predictions API did not confirm the selected Run.')
+    }
+    if (page.items.length > 1 || (page.total_count > 0 && page.items.length === 0) ||
+        (page.total_count === 0 && page.items.length > 0)) {
+      throw new Error('Predictions API returned an inconsistent exact Run×version summary.')
+    }
+    if (page.items.some((item) =>
+      item.lottery_type !== identity.lotteryType ||
+      item.strategy_id !== identity.strategyId ||
+      item.strategy_version !== identity.strategyVersion ||
+      (item.run_id != null && item.run_id !== identity.runId))) {
+      throw new Error('Predictions API rows do not match the selected exact Run×version identity.')
+    }
+    selectedRunHistoryOverlay.value = {
+      identity,
+      state: page.total_count > 0 ? 'ready' : 'empty',
+      totalCount: page.total_count,
+      sourceHistoryProvenanceStatus: page.items[0]?.source_history_provenance_status ?? null,
+      error: '',
+    }
+  } catch (error) {
+    if (controller.signal.aborted || generation !== selectedRunHistoryGeneration) return
+    selectedRunHistoryOverlay.value = {
+      identity,
+      state: 'error',
+      totalCount: null,
+      sourceHistoryProvenanceStatus: null,
+      error: exactRunHistoryErrorMessage(error),
+    }
+  }
+}
+
+function querySelectedRunHistory(): void {
+  const identity = selectedExactRunIdentity.value
+  if (!identity) return
+  void loadSelectedRunHistory(identity)
+}
+
+watch(
+  [backfillLotteryType, backfillRunId, backfillStrategyId, backfillStrategyVersion],
+  () => {
+    clearSelectedRunHistoryOverlay()
   },
   { flush: 'sync' },
 )
@@ -1518,6 +1761,7 @@ onBeforeUnmount(() => {
   strategyRunDiscoveryController?.abort()
   uniformReferenceController?.abort()
   mainThreeController?.abort()
+  selectedRunHistoryController?.abort()
 })
 function nullableText(value: string | null | undefined): string {
   return value ?? '—'
@@ -2273,6 +2517,52 @@ function predictedNumbers(value: number[] | null | undefined): string {
             {{ backfillVersionSelectionLabel }}
           </p>
         </form>
+        <div
+          v-if="selectedExactRunIdentity && !hasVisibleSelectedExactRunRow"
+          class="replay-history-overlay replay-history-overlay--fallback"
+          data-testid="selected-run-history-overlay-fallback"
+        >
+          <button
+            class="button button--quiet replay-history-overlay__button"
+            type="button"
+            data-testid="strategy-history-overlay-query"
+            :disabled="selectedExactRunOverlay?.state === 'loading'"
+            @click="querySelectedRunHistory"
+          >
+            {{ selectedExactRunOverlay ? '重新查詢 exact Run×版本歷史' : '查詢 exact Run×版本歷史' }}
+          </button>
+          <p v-if="!selectedExactRunOverlay" class="replay-backfill-reason">
+            已選定 exact Run <code>{{ selectedExactRunIdentity.runId }}</code> · Version <code>{{ selectedExactRunIdentity.strategyVersion }}</code>（策略列目前未顯示於目前分頁，可直接查詢 exact predictions 摘要）
+          </p>
+          <template v-else>
+            <strong>{{ exactRunHistoryStatusLabel(selectedExactRunOverlay.state) }}</strong>
+            <p class="replay-backfill-reason">
+              exact Run <code>{{ selectedExactRunOverlay.identity.runId }}</code> · Version <code>{{ selectedExactRunOverlay.identity.strategyVersion }}</code>（predictions API · period=ALL）
+            </p>
+            <template v-if="selectedExactRunOverlay.state === 'ready' || selectedExactRunOverlay.state === 'empty'">
+              <p>API total: {{ selectedExactRunOverlay.totalCount !== null ? selectedExactRunOverlay.totalCount.toLocaleString('zh-TW') : 'API未提供' }}</p>
+              <p>
+                來源標記：{{ selectedExactRunOverlay.sourceHistoryProvenanceStatus ??
+                  (selectedExactRunOverlay.state === 'empty' ? 'API未提供（空結果）' : 'API未提供') }}
+              </p>
+              <p
+                v-if="selectedExactRunCatalogRow && exactRunHistoryContradiction(selectedExactRunCatalogRow, selectedExactRunOverlay)"
+                class="state-panel state-panel--warning"
+                role="status"
+                data-testid="strategy-history-contradiction"
+              >
+                {{ exactRunHistoryContradiction(selectedExactRunCatalogRow, selectedExactRunOverlay) }}
+              </p>
+            </template>
+            <p
+              v-else-if="selectedExactRunOverlay.state === 'error'"
+              class="state-panel state-panel--error"
+              role="alert"
+            >
+              錯誤：{{ selectedExactRunOverlay.error }}
+            </p>
+          </template>
+        </div>
 
         <p v-if="strategyInventoryState === 'error' && strategyCatalog.length" class="state-panel" data-testid="backfill-inventory-fallback">
           正式策略 inventory 暫時無法取得；目前保留顯示 Replay 策略 API 已回傳的身份。
@@ -2350,14 +2640,74 @@ function predictedNumbers(value: number[] | null | undefined): string {
                   <p class="replay-backfill-reason">{{ dataStatusReason(strategy.data_status) }}</p>
                 </td>
                 <td>{{ (strategy.replay_history || !needsRunHistory(strategy)) && strategy.available_target_count !== null ? strategy.available_target_count : 'API未提供' }}</td>
-                <td v-if="strategy.replay_history">
-                  {{ strategy.replay_history.savedPredictionCount === null
-                    ? 'API未提供' : `已保存預測 ${strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW')} 筆` }}
-                </td>
-                <td v-else-if="needsRunHistory(strategy)">API未提供</td>
-                <td v-else>
-                  {{ strategy.historical_data_count === null ? 'API未提供' : strategy.historical_data_count }} /
-                  {{ strategy.historical_execution_count === null ? 'API未提供' : strategy.historical_execution_count }}
+                <td>
+                  <template v-if="isSelectedExactRunRow(strategy)">
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-primary-count">
+                      所選 exact Run×版本 API total：{{ selectedExactRunPrimaryCountLabel(strategy) }}
+                    </p>
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-primary-provenance">
+                      來源標記（API 回傳樣本）：{{ selectedExactRunPrimaryProvenanceLabel(strategy) }}
+                    </p>
+                    <p class="replay-backfill-reason" data-testid="selected-exact-run-legacy-count">
+                      舊 Inventory／Catalog 次要資訊（非所選 exact Run×版本）：
+                      歷史資料 {{ strategy.historical_data_count === null ? 'API未提供' : strategy.historical_data_count }} 筆 /
+                      歷史執行 {{ strategy.historical_execution_count === null ? 'API未提供' : strategy.historical_execution_count }} 筆
+                      <template v-if="strategy.replay_history">
+                        · 策略清單 API 已保存預測 {{ strategy.replay_history.savedPredictionCount === null
+                          ? 'API未提供' : strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW') }} 筆
+                      </template>
+                    </p>
+                  </template>
+                  <template v-else-if="strategy.replay_history">
+                    {{ strategy.replay_history.savedPredictionCount === null
+                      ? 'API未提供' : `已保存預測 ${strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW')} 筆` }}
+                  </template>
+                  <template v-else-if="needsRunHistory(strategy)">API未提供</template>
+                  <template v-else>
+                    {{ strategy.historical_data_count === null ? 'API未提供' : strategy.historical_data_count }} /
+                    {{ strategy.historical_execution_count === null ? 'API未提供' : strategy.historical_execution_count }}
+                  </template>
+                  <div
+                    v-if="isSelectedExactRunRow(strategy)"
+                    class="replay-history-overlay"
+                    data-testid="strategy-history-overlay"
+                  >
+                    <button
+                      class="button button--quiet replay-history-overlay__button"
+                      type="button"
+                      data-testid="strategy-history-overlay-query"
+                      :disabled="exactRunHistoryFor(strategy)?.state === 'loading'"
+                      @click="querySelectedRunHistory"
+                    >
+                      {{ exactRunHistoryFor(strategy) ? '重新查詢 exact Run×版本歷史' : '查詢 exact Run×版本歷史' }}
+                    </button>
+                    <p v-if="!exactRunHistoryFor(strategy)" class="replay-backfill-reason">
+                      已選定 exact Run <code>{{ selectedExactRunIdentity?.runId }}</code> · Version <code>{{ selectedExactRunIdentity?.strategyVersion }}</code>（尚未查詢 exact predictions 摘要）
+                    </p>
+                    <template v-for="overlay in exactRunHistoryItemsFor(strategy)" :key="`${overlay.identity.runId}-${overlay.identity.strategyVersion}`">
+                      <strong>{{ exactRunHistoryStatusLabel(overlay.state) }}</strong>
+                      <p class="replay-backfill-reason">
+                        exact Run <code>{{ overlay.identity.runId }}</code> · Version <code>{{ overlay.identity.strategyVersion }}</code>（predictions API · period=ALL）
+                      </p>
+                      <template v-if="overlay.state === 'ready' || overlay.state === 'empty'">
+                        <p
+                          v-if="exactRunHistoryContradiction(strategy, overlay)"
+                          class="state-panel state-panel--warning"
+                          role="status"
+                          data-testid="strategy-history-contradiction"
+                        >
+                          {{ exactRunHistoryContradiction(strategy, overlay) }}
+                        </p>
+                      </template>
+                      <p
+                        v-else-if="overlay.state === 'error'"
+                        class="state-panel state-panel--error"
+                        role="alert"
+                      >
+                        錯誤：{{ overlay.error }}
+                      </p>
+                    </template>
+                  </div>
                 </td>
                 <td>{{ executionCapabilityLabel(strategy.execution_capability) }}</td>
                 <td>{{ wrapperCallableLabel(strategy.wrapper_callable) }}</td>
@@ -2662,5 +3012,21 @@ function predictedNumbers(value: number[] | null | undefined): string {
 
 .replay-backfill-section details table {
   margin-top: 8px;
+}
+
+.replay-history-overlay {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.replay-history-overlay--fallback {
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+}
+
+.replay-history-overlay__button {
+  margin-bottom: 6px;
 }
 </style>

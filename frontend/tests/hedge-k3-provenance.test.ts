@@ -232,6 +232,7 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('包含前 2 期暖機')
+    expect(wrapper.text()).toContain('排除前 2 期暖機')
 
     // All periods: 2 warmup + 2 eval = 4 total, verified 3 true out of 4 = 3/4
     const allVerified = wrapper.get('[data-testid="k3-all-reference_any_prize-verified"]')
@@ -282,6 +283,44 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
 
     expect(rows).toHaveLength(1)
     expect(rows[0].target_draw_id).toBe('1')
+  })
+
+  it('requests the selected run and follows result pagination through total_count', async () => {
+    const totalCount = 401
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
+      const requestUrl = new URL(String(input), 'http://localhost')
+      const limit = Number(requestUrl.searchParams.get('limit'))
+      const offset = Number(requestUrl.searchParams.get('offset'))
+      const items = Array.from(
+        { length: Math.min(limit, totalCount - offset) },
+        (_, index) => hedgeRow(String(offset + index), { run_id: 'run-paginated' }),
+      )
+      return Promise.resolve(apiResponse(resultsPage(items, totalCount, limit, offset)))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(HedgeK3Summary, {
+      props: { runId: 'run-paginated', strategyVersion: 'v1' },
+    })
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls.map(([input]) => {
+      const requestUrl = new URL(String(input), 'http://localhost')
+      return {
+        path: requestUrl.pathname,
+        runId: requestUrl.searchParams.get('run_id'),
+        limit: requestUrl.searchParams.get('limit'),
+        offset: requestUrl.searchParams.get('offset'),
+      }
+    })).toEqual([
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '0' },
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '200' },
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '400' },
+    ])
+    expect(wrapper.get('[data-testid="k3-all-reference_any_prize-raw"]').text()).toBe('401/401')
+
+    wrapper.unmount()
   })
 
   it('AC6: rejects duplicate target_draw_id and incomplete execution_status', async () => {
@@ -378,10 +417,68 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
     // Check table headers / metric labels
     expect(wrapper.text()).toContain('統一八獎級（研究參考）')
     expect(wrapper.text()).toContain('沿用來源策略的成功旗標')
+    expect(wrapper.get('[data-testid="k3-reference-use-note"]').text()).toBe('研究參考用途，不加入共用成功率排名')
 
     // Disclaimer present
     expect(wrapper.text()).toContain('來源驗證說明')
     expect(wrapper.text()).toContain('研究參考指標不代表正式中獎認證')
+
+    wrapper.unmount()
+  })
+
+  it('shows an explicit empty state after the exact Run query returns no matching rows', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse(resultsPage([], 0)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(HedgeK3Summary, {
+      props: { runId: 'run-empty', strategyVersion: 'v1' },
+    })
+    await flushPromises()
+
+    const requestUrl = new URL(String(fetchMock.mock.calls[0][0]), 'http://localhost')
+    expect(requestUrl.pathname).toBe('/api/v1/replay-backfill/results')
+    expect(requestUrl.searchParams.get('run_id')).toBe('run-empty')
+    expect(requestUrl.searchParams.get('limit')).toBe('200')
+    expect(requestUrl.searchParams.get('offset')).toBe('0')
+    expect(wrapper.get('[data-testid="k3-summary-empty"]').text()).toContain('此 Run 與版本沒有可顯示的 K3 Hedge 歷史資料。')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/\b0\/0\b|\b0%\b/)
+    expect(wrapper.text()).not.toContain('正在讀取這個 Run 的 K3 Hedge 成功旗標')
+
+    wrapper.unmount()
+  })
+
+  it('shows HTTP status and error detail after an HTTP failure, and clears loading', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse({ message: 'Replay read unavailable' }, 503))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(HedgeK3Summary, {
+      props: { runId: 'run-http-error', strategyVersion: 'v1' },
+    })
+    await flushPromises()
+
+    const error = wrapper.get('[data-testid="k3-summary-error"]')
+    expect(error.text()).toContain('Replay read unavailable')
+    expect(error.text()).toContain('HTTP 503')
+    expect(error.find('button').text()).toBe('重試')
+    expect(wrapper.text()).not.toContain('正在讀取這個 Run 的 K3 Hedge 成功旗標')
+    expect(wrapper.text()).not.toMatch(/\b0\/0\b|\b0%\b/)
+
+    wrapper.unmount()
+  })
+
+  it('shows a rejected-promise error and clears loading', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('Network connection lost'))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(HedgeK3Summary, {
+      props: { runId: 'run-rejected', strategyVersion: 'v1' },
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="k3-summary-error"]').text()).toContain('Network connection lost')
+    expect(wrapper.text()).not.toContain('正在讀取這個 Run 的 K3 Hedge 成功旗標')
+    expect(wrapper.text()).not.toMatch(/\b0\/0\b|\b0%\b/)
 
     wrapper.unmount()
   })

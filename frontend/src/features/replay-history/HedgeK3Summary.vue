@@ -10,7 +10,9 @@ const props = defineProps<{ runId: string; strategyVersion: string }>()
 const rows = ref<HedgeK3StoredResult[]>([])
 const loading = ref(false)
 const error = ref('')
+const empty = ref(false)
 const retry = ref(0)
+const emptyResultsMessage = 'Replay API 未提供這個 Run 與版本的 K3 Hedge 紀錄。'
 
 const metrics = [
   { field: 'reference_any_prize', label: '統一八獎級（研究參考）' },
@@ -22,9 +24,13 @@ const missingPhase = computed(() => rows.value.some(
 ))
 const evaluation = computed(() => rows.value.filter((row) => row.hedge_phase === 'evaluation'))
 const formatCount = new Intl.NumberFormat('zh-TW')
+const warmupCount = computed(() => rows.value.length - evaluation.value.length)
 const warmupLabel = computed(() => missingPhase.value
   ? '暖機範圍未確認（API 缺少有效的 hedge_phase）'
-  : `包含前 ${formatCount.format(rows.value.length - evaluation.value.length)} 期暖機`)
+  : `包含前 ${formatCount.format(warmupCount.value)} 期暖機`)
+const evaluationWarmupLabel = computed(() => missingPhase.value
+  ? '排除暖機期數未確認'
+  : `排除前 ${formatCount.format(warmupCount.value)} 期暖機`)
 
 function metricSummary(
   scope: readonly HedgeK3StoredResult[],
@@ -39,12 +45,28 @@ watch([() => props.runId, () => props.strategyVersion, retry],
     onCleanup(() => controller.abort())
     rows.value = []
     error.value = ''
+    empty.value = false
     loading.value = true
     try {
       const result = await getHedgeK3StoredResults(runId, strategyVersion, controller.signal)
       if (!controller.signal.aborted) rows.value = result
     } catch (reason) {
-      if (!controller.signal.aborted) error.value = reason instanceof Error ? reason.message : '無法讀取 K3 Hedge 成功旗標。'
+      if (!controller.signal.aborted) {
+        const message = reason instanceof Error
+          ? reason.message
+          : typeof reason === 'string' && reason.trim()
+            ? reason
+            : '無法讀取 K3 Hedge 成功旗標。'
+        const status = reason && typeof reason === 'object' && 'status' in reason && typeof reason.status === 'number'
+          ? reason.status
+          : undefined
+        if (message === emptyResultsMessage && status === undefined) {
+          empty.value = true
+        } else {
+          const statusSuffix = status !== undefined && !message.includes(`HTTP ${status}`) ? `（HTTP ${status}）` : ''
+          error.value = `${message}${statusSuffix}`
+        }
+      }
     } finally {
       if (!controller.signal.aborted) loading.value = false
     }
@@ -55,8 +77,11 @@ watch([() => props.runId, () => props.strategyVersion, retry],
   <section aria-label="K3 Hedge 成功旗標" data-testid="hedge-k3-summary">
     <h4>K3 Hedge 成功旗標</h4>
     <p v-if="loading" role="status">正在讀取這個 Run 的 K3 Hedge 成功旗標…</p>
-    <p v-else-if="error" role="alert">
+    <p v-else-if="error" role="alert" data-testid="k3-summary-error">
       {{ error }} <button class="button button--quiet" type="button" @click="retry++">重試</button>
+    </p>
+    <p v-else-if="empty" role="status" data-testid="k3-summary-empty">
+      此 Run 與版本沒有可顯示的 K3 Hedge 歷史資料。
     </p>
     <template v-else-if="rows.length">
       <p>下表涵蓋所選 Run 與版本的全部期別，兩種成功定義分開顯示。</p>
@@ -69,12 +94,17 @@ watch([() => props.runId, () => props.strategyVersion, retry],
             <tr>
               <th scope="col">成功定義</th>
               <th scope="col">全期（{{ warmupLabel }}）</th>
-              <th scope="col">排除暖機後</th>
+              <th scope="col">{{ evaluationWarmupLabel }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="metric in metrics" :key="metric.field">
-              <th scope="row">{{ metric.label }}</th>
+              <th scope="row">
+                {{ metric.label }}
+                <small v-if="metric.field === 'reference_any_prize'" class="k3-reference-use-note" data-testid="k3-reference-use-note">
+                  研究參考用途，不加入共用成功率排名
+                </small>
+              </th>
               <td :data-testid="`k3-all-${metric.field}`">
                 <div class="k3-provenance-cell">
                   <div class="k3-provenance-verified">
@@ -165,6 +195,13 @@ watch([() => props.runId, () => props.strategyVersion, retry],
 .k3-provenance-warning {
   font-size: 12px;
   color: var(--color-warning, #d97706);
+}
+
+.k3-reference-use-note {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-tertiary, #777);
 }
 
 .k3-provenance-missing-phase,

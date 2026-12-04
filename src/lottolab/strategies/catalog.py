@@ -3673,6 +3673,25 @@ _PRODUCTION_DESCRIPTORS = (
             "predictive_advantage_claimed:NO",
         ),
     ),
+    StrategyDescriptor(
+        strategy_id="research_biglotto__zone_momentum_complete_v1",
+        strategy_name="Zone Momentum Complete",
+        version="v1",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_batch15:"
+            "BigLottoZoneMomentumCompleteAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "prior_task:NUMBER2_A_ZONE_MOMENTUM_CAUSAL_SUCCESSOR_20261109_R1",
+            "fallback:largest_prior_omission_gap_then_lowest_number",
+            "historical_scope:B02_TARGET_SET_SHA256_b7f4cff7783d9fb95d1122e8a93a4e882420f689e66c50bb8414e7d57bfa8399",
+            "predictive_advantage_claimed:NO",
+        ),
+    ),
 )
 
 

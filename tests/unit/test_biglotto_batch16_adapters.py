@@ -19,6 +19,7 @@ used to reproduce the donor's ``scipy.fft``-based bet 1 without numpy.
 
 import pytest
 
+import lottolab.strategies.adapters.biglotto_batch16 as biglotto_batch16
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetInput,
     GeneratePortfolioStatus,
@@ -274,6 +275,59 @@ def test_generate_portfolio_returns_complete_native_ticket_set() -> None:
 
 def test_evolution_engine_declares_variable_native_bounds() -> None:
     assert BigLottoEvolutionEngineAdapter.native_ticket_count_bounds() == (1, 10)
+
+
+def test_evolution_engine_reuses_metrics_for_unchanged_strategy_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    draws = [list(row.numbers) for row in _batch16_history(501)]
+    engine = biglotto_batch16._EvolutionEngine(draws, seed=42)
+    engine.population = [
+        biglotto_batch16._FrequencyStrategy(window=30),
+        biglotto_batch16._GapPressureStrategy(threshold=1.0),
+    ]
+    original_evaluate = biglotto_batch16._evo_evaluate_m3_edge
+    call_count = 0
+
+    def counted_evaluate(
+        strategy: biglotto_batch16._EvoStrategy,
+        source_draws: list[list[int]],
+        n_test: int = 1500,
+    ) -> biglotto_batch16._EvoMetrics:
+        nonlocal call_count
+        call_count += 1
+        return original_evaluate(strategy, source_draws, n_test)
+
+    monkeypatch.setattr(biglotto_batch16, "_evo_evaluate_m3_edge", counted_evaluate)
+
+    engine.evaluate_population(n_test=1500)
+    first_snapshot = tuple(
+        (
+            result.name,
+            result.relative_random_edge,
+            result.hit_ge3,
+            result.leakage_flag,
+            tuple(result.hits_array),
+        )
+        for result in engine.results
+    )
+    engine.evaluate_population(n_test=1500)
+    second_snapshot = tuple(
+        (
+            result.name,
+            result.relative_random_edge,
+            result.hit_ge3,
+            result.leakage_flag,
+            tuple(result.hits_array),
+        )
+        for result in engine.results
+    )
+
+    assert call_count == 2
+    assert second_snapshot == first_snapshot
+
+    engine.evaluate_population(n_test=1501)
+    assert call_count == 4
 
 
 def test_evolution_engine_accepts_legal_short_portfolio(

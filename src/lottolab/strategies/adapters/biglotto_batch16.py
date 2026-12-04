@@ -1743,17 +1743,25 @@ class _EvolutionEngine:
         self.graveyard: list[str] = []
         self.generation = 0
         self.hof_hits: dict[str, list[int]] = {}
+        self._evaluation_cache: dict[tuple[_EvoStrategy, int], _EvoMetrics] = {}
 
     def initialize(self, pop_size: int = _EVOLUTION_POP_SIZE) -> None:
+        self._evaluation_cache.clear()
         self.population = _evo_generate_seed_population(self.rng, pop_size)
 
     def evaluate_population(self, n_test: int = _EVOLUTION_N_TEST) -> None:
         self.results = []
         for strat in self.population:
-            try:
-                metrics = _evo_evaluate_m3_edge(strat, self.draws, n_test)
-            except Exception:
-                continue
+            cache_key = (strat, n_test)
+            metrics = self._evaluation_cache.get(cache_key)
+            if metrics is None:
+                try:
+                    metrics = _evo_evaluate_m3_edge(strat, self.draws, n_test)
+                except Exception:
+                    continue
+                # Strategies are deterministic and mutations return copies, so
+                # unchanged survivors keep the same metrics across generations.
+                self._evaluation_cache[cache_key] = metrics
             result = _EvoResult(
                 name=strat.name,
                 strategy_ref=strat,

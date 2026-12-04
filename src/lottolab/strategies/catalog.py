@@ -3673,6 +3673,72 @@ _PRODUCTION_DESCRIPTORS = (
             "predictive_advantage_claimed:NO",
         ),
     ),
+    StrategyDescriptor(
+        strategy_id="biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        strategy_name="大樂透 Cluster-Cover 共現分群三注（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoClusterCoverSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__test_cluster_cover__5b43959e7c55@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_18_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        strategy_name="大樂透三注智能組合預測器（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoThreeBetOptimizerSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+        strategy_name="大樂透 ECP 菁英共識池預測器（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoTestEcpSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__test_ecp__c9d5ac6decdd@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_5_MARKOV_5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
 )
 
 

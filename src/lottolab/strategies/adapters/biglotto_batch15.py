@@ -499,6 +499,61 @@ class BigLottoZoneMomentumPredictAdapter(BetAdapter):
         return _zone_momentum_predict(history)
 
 
+def _zone_momentum_complete_predict(history: tuple[CausalDrawRow, ...]) -> tuple[int, ...]:
+    """Preserve the Zone Momentum picks and pad an underfilled ticket by causal gaps."""
+
+    history_desc = tuple(reversed(history))
+    zones = _zone_ranges()
+    momentum = _zone_momentum(history_desc)
+    gaps = _gaps_desc(history_desc)
+    sorted_zones = sorted(momentum.items(), key=lambda item: item[1])
+
+    predicted: list[int] = []
+    for zone_id, mom in sorted_zones:
+        if len(predicted) >= _PICK:
+            break
+        zone_gaps = sorted(
+            ((number, gaps.get(number, 0)) for number in zones[zone_id]),
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        count = 2 if mom < -0.05 else 1
+        for number, _gap in zone_gaps:
+            if number not in predicted:
+                predicted.append(number)
+                if len(predicted) >= _PICK:
+                    break
+                count -= 1
+                if count <= 0:
+                    break
+
+    if len(predicted) < 5 or len(set(predicted)) != len(predicted):
+        raise ValueError("Zone Momentum produced fewer than five unique candidates")
+    for number in sorted(range(_MIN_NUM, _MAX_NUM + 1), key=lambda item: (-gaps[item], item)):
+        if len(predicted) >= _PICK:
+            break
+        if number not in predicted:
+            predicted.append(number)
+    return _ticket(predicted[:_PICK])
+
+
+class BigLottoZoneMomentumCompleteAdapter(BetAdapter):
+    """Zone Momentum Complete v1: frozen picks plus largest causal omission gaps."""
+
+    strategy_id = "research_biglotto__zone_momentum_complete_v1"
+    strategy_name = "Zone Momentum Complete"
+    strategy_version = "v1"
+    min_history = 1
+    supported_lottery_types = (LotteryType.BIG_LOTTO,)
+
+    def _predict(
+        self,
+        history: tuple[CausalDrawRow, ...],
+        lottery_type: LotteryType,
+    ) -> tuple[int, ...]:
+        return _zone_momentum_complete_predict(history)
+
+
 # ─── legacy_biglotto__pure_cold_predict__9e89f2b41add ───────────────────────
 
 

@@ -53,6 +53,9 @@ from lottolab.strategies.adapters.biglotto_quick_ml_pattern_bounds import (
 from lottolab.strategies.adapters.biglotto_quickml_corrected_successor import (
     BigLottoQuickMlCorrectedSuccessorAdapter,
 )
+from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import (
+    BigLottoQuickMlCorrectedSuccessorV2Adapter,
+)
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
@@ -185,6 +188,32 @@ def native_strategy_inventory(
         )
         binding = binding_from_implementation(implementation, fingerprint=fingerprint)
         bindings[binding.strategy.strategy_id] = binding
+
+        successor_v2 = BigLottoQuickMlCorrectedSuccessorV2Adapter()
+        successor_v2_source = inspect.getsourcefile(type(successor_v2))
+        if successor_source is None or successor_v2_source is None or hybrid_source is None:
+            raise ValueError("Quick ML v2 successor dependency source is unavailable")
+        successor_v2_fingerprint = identity(
+            {
+                "successor_v2_sha256": hashlib.sha256(
+                    Path(successor_v2_source).read_bytes()
+                ).hexdigest(),
+                "successor_advanced_source_sha256": hashlib.sha256(
+                    Path(successor_source).read_bytes()
+                ).hexdigest(),
+                "wave12_helper_source_sha256": hashlib.sha256(
+                    Path(hybrid_source).read_bytes()
+                ).hexdigest(),
+            }
+        )
+        successor_v2_binding = binding_from_implementation(
+            successor_v2,
+            fingerprint=successor_v2_fingerprint,
+        )
+        successor_v2_id = successor_v2_binding.strategy.strategy_id
+        if successor_v2_id in bindings:
+            raise ValueError(f"duplicate native BIG_LOTTO strategy id: {successor_v2_id}")
+        bindings[successor_v2_id] = successor_v2_binding
         for ticket_count, adapter_type in sorted(RENEWAL_HAZARD_ADAPTERS_BY_K.items()):
             renewal_implementation = adapter_type()
             if renewal_implementation.native_ticket_count != ticket_count:

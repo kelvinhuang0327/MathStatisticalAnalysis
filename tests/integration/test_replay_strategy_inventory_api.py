@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -13,6 +14,8 @@ from lottolab.interfaces.api.replay_backfill import create_replay_backfill_route
 from lottolab.interfaces.api.replay_strategy_inventory import (
     create_replay_strategy_inventory_router,
 )
+
+pytestmark = pytest.mark.synthetic
 
 
 class JsonTestClient(Protocol):
@@ -38,6 +41,25 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
 
     assert response.status_code == 200
     payload = response.json()
+    successor_versions = {
+        "research_biglotto__zone_momentum_complete_v1": "v1",
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": "v1.0",
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor": "v1.0",
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor": "v1.0",
+    }
+    successor_rows = [
+        row for row in payload["strategies"] if row["strategy_id"] in successor_versions
+    ]
+    assert len(successor_rows) == len(successor_versions) == 4
+    assert {row["strategy_id"]: row["strategy_version"] for row in successor_rows} == (
+        successor_versions
+    )
+    assert all(
+        row["lottery_type"] == "BIG_LOTTO"
+        and row["lifecycle_status"] == "ONLINE"
+        and row["execution_capability"] == "EXECUTABLE"
+        for row in successor_rows
+    )
     multiseed_count = len(_multiseed_fixture()["seed_identities"])
     native_identities = {
         (f"{prefix}_k{ticket_count}", version)
@@ -75,24 +97,26 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     assert len(native_identities) == 16
     assert len(eh5_ids) == 5
     assert payload["total_discovered_strategies"] == (
-        768 + multiseed_count + native_identity_count + len(eh5_ids)
+        768 + multiseed_count + native_identity_count + len(eh5_ids) + 8
     )
     assert payload["total_unique_strategies"] == (
-        513 + multiseed_count + native_identity_count + len(eh5_ids)
+        513 + multiseed_count + native_identity_count + len(eh5_ids) + 3
     )
-    assert payload["total_executable"] == 224 + native_identity_count
-    assert payload["total_reconstructable"] == 224 + native_identity_count
+    assert payload["total_executable"] == 224 + native_identity_count + 4
+    assert payload["total_reconstructable"] == 224 + native_identity_count + 4
     assert payload["total_has_history"] == 0
     assert payload["total_artifact_only"] == 135
     assert payload["total_rejected"] == 74
-    assert payload["lifecycle_status_counts"]["ONLINE"] == 138
+    assert payload["lifecycle_status_counts"]["ONLINE"] == 142
     assert payload["lifecycle_status_counts"]["OBSERVATION"] == 0
     assert payload["lifecycle_status_counts"]["OFFLINE"] == 0
     assert payload["lifecycle_status_counts"]["CODE_ONLY"] == 9
     assert payload["source_status_counts"]["OBSERVATION"] == 2
     assert payload["replay_data_status_counts"]["CODE_ONLY"] == 5
-    assert payload["execution_capability_counts"]["EXECUTABLE"] == (224 + native_identity_count)
-    assert payload["execution_capability_counts"]["UNAVAILABLE"] == (294 + multiseed_count)
+    assert payload["execution_capability_counts"]["EXECUTABLE"] == (
+        224 + native_identity_count + 4
+    )
+    assert payload["execution_capability_counts"]["UNAVAILABLE"] == (293 + multiseed_count)
     assert payload["strategy_count"] == payload["total_unique_strategies"]
     assert len(payload["executable_strategy_ids"]) == payload["total_executable"]
     assert native_identities <= {
@@ -190,8 +214,30 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     assert rejected["reconstruction_reason"].startswith("CLOSED_UNEXECUTABLE:")
 
     online_rows = [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
-    assert len(online_rows) == 138
+    assert len(online_rows) == 142
     assert all(row["historical_data_count"] == 0 for row in online_rows)
+
+
+def test_replay_strategy_inventory_api_lists_each_registered_successor_once() -> None:
+    expected_versions = {
+        "research_biglotto__zone_momentum_complete_v1": "v1",
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": "v1.0",
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor": "v1.0",
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor": "v1.0",
+    }
+    response = _client().get("/api/v1/replay-strategy-inventory")
+
+    assert response.status_code == 200
+    payload = response.json()
+    rows = [row for row in payload["strategies"] if row["strategy_id"] in expected_versions]
+    assert len(rows) == len(expected_versions) == 4
+    assert {row["strategy_id"]: row["strategy_version"] for row in rows} == expected_versions
+    assert all(
+        row["lottery_type"] == "BIG_LOTTO"
+        and row["lifecycle_status"] == "ONLINE"
+        and row["execution_capability"] == "EXECUTABLE"
+        for row in rows
+    )
 
 
 def test_power_lotto_fixed_random_controls_are_listed_without_claiming_history() -> None:

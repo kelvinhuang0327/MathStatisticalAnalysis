@@ -55,6 +55,27 @@ _DISJOINT_REPAIR_IDENTITIES = {
         "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
     )
 }
+_UNIFIED_SUCCESSOR_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+        "v1.0",
+    ),
+}
+_REGISTERED_SUCCESSOR_IDS = {
+    "research_biglotto__zone_momentum_complete_v1",
+    *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
+}
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -87,7 +108,13 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES
     )
     native_identity_count = len(native_identities)
-    added_identities = seed_identity_set | era_identities | native_identities | eh5_identities
+    added_identities = (
+        seed_identity_set
+        | era_identities
+        | native_identities
+        | eh5_identities
+        | _UNIFIED_SUCCESSOR_IDENTITIES
+    )
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
 
@@ -96,10 +123,14 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_NATIVE_K235_IDENTITIES) == 6
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
+    assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
     assert native_identity_count == 16
     assert len(eh5_identities) == 5
-    assert len(added_identities) == seed_identity_count + 3 + 16 + 5
-    assert inventory.total_discovered_strategies == 765 + len(added_identities)
+    assert len(added_identities) == seed_identity_count + 3 + 16 + 5 + 3
+    # Four registered successors each add a production-catalog and adapter-code
+    # source row; Zone Momentum already exists in the baseline, so only three
+    # identities are new and five observations exceed the unique-identity delta.
+    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 5
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
     assert actual_identity_set == preserved_main_identities | added_identities
@@ -107,9 +138,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert _identity_set_sha256(preserved_main_identities) == (
         "d57aff547491e137fa31bdd509177ad64abdaa18311a07914cf9c46780653809"
     )
-    assert len(inventory.executable_items) == 224 + native_identity_count
+    assert len(inventory.executable_items) == 224 + native_identity_count + 4
     assert inventory.unresolved_source_count == 9
-    assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 138
+    assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
     assert source_counts["B649_RESEARCH_CATALOG"].source_identity_count == 221
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
@@ -117,8 +148,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count == 10 + native_identity_count
     )
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 106
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 107
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 110
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 111
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == 50
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
@@ -135,13 +166,17 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     executable_by_lottery = Counter(item.lottery_type for item in inventory.executable_items)
     assert lottery_counts == {
         LotteryType.BIG_LOTTO: (
-            417 + seed_identity_count + native_identity_count + len(eh5_identities)
+            417
+            + seed_identity_count
+            + native_identity_count
+            + len(eh5_identities)
+            + len(_UNIFIED_SUCCESSOR_IDENTITIES)
         ),
         LotteryType.DAILY_539: 62,
         LotteryType.POWER_LOTTO: 34,
     }
     assert executable_by_lottery == {
-        LotteryType.BIG_LOTTO: 139 + native_identity_count,
+        LotteryType.BIG_LOTTO: 139 + native_identity_count + 4,
         LotteryType.DAILY_539: 62,
         LotteryType.POWER_LOTTO: 23,
     }
@@ -172,7 +207,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
         ReplayDataStatus.REBUILDABLE: 224
-        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES),
+        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES)
+        + 4,
         ReplayDataStatus.ARTIFACT_ONLY: 135,
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75
@@ -185,7 +221,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
                 "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
                 "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
             }
-        ),
+            )
+            - 1,
         ReplayDataStatus.CODE_ONLY: 5,
     }
 
@@ -255,7 +292,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     online = [
         item for item in inventory.items if item.lifecycle_status is ReplayLifecycleStatus.ONLINE
     ]
-    assert len(online) == 138
+    assert len(online) == 142
     assert all(item.historical_data_count == 0 for item in online)
     assert all(item.replay_data_status is not ReplayDataStatus.HAS_HISTORY for item in online)
 
@@ -298,6 +335,22 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         for item in inventory.items
     )
     assert inventory.source_integrity_issues == ()
+
+
+def test_zone_and_unified_successors_each_have_one_executable_inventory_identity() -> None:
+    inventory = load_replay_strategy_inventory()
+    rows = [item for item in inventory.items if item.strategy_id in _REGISTERED_SUCCESSOR_IDS]
+
+    assert Counter(item.strategy_id for item in rows) == Counter(
+        {strategy_id: 1 for strategy_id in _REGISTERED_SUCCESSOR_IDS}
+    )
+    assert {
+        (item.lottery_type, item.strategy_id, item.strategy_version) for item in rows
+    } == {
+        (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
+        *_UNIFIED_SUCCESSOR_IDENTITIES,
+    }
+    assert all(item.execution_capability is ReplayExecutionCapability.EXECUTABLE for item in rows)
 
 
 @pytest.mark.parametrize(

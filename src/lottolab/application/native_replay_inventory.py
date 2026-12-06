@@ -191,7 +191,7 @@ def native_strategy_inventory(
 
         successor_v2 = BigLottoQuickMlCorrectedSuccessorV2Adapter()
         successor_v2_source = inspect.getsourcefile(type(successor_v2))
-        if successor_source is None or successor_v2_source is None or hybrid_source is None:
+        if successor_v2_source is None:
             raise ValueError("Quick ML v2 successor dependency source is unavailable")
         successor_v2_fingerprint = identity(
             {

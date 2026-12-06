@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -101,7 +102,7 @@ def test_v2_has_one_exact_native_binding_and_inventory_identity() -> None:
     assert accounts[strategy_id]["status"] == "EXECUTABLE"
 
 
-def test_v2_is_prefix_invariant_when_future_outcomes_change(tmp_path) -> None:
+def test_v2_is_prefix_invariant_when_future_outcomes_change(tmp_path: Path) -> None:
     implementation = BigLottoQuickMlCorrectedSuccessorV2Adapter()
     binding = binding_from_implementation(implementation)
     target = _synthetic_draws((1, 2, 3, 4, 5, 6))[30]

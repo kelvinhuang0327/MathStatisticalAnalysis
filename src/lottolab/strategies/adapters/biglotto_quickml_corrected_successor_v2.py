@@ -6,6 +6,8 @@ lookup, and the hybrid ticket de-duplicates selected hot/warm/cold numbers
 before filling remaining positions in ascending order.
 """
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 from collections import Counter

@@ -1273,6 +1273,219 @@ def _replay_table_counts(database: Path) -> dict[str, int]:
         }
 
 
+def _create_two_run_stage(test_only_root: Path) -> Path:
+    source = test_only_root / "multi-run-stage.sqlite3"
+    store = SQLiteBackfillStore(source)
+    for run_index, target_count in ((1, 2), (2, 3)):
+        draws = tuple(
+            ReplayDraw(
+                LotteryType.BIG_LOTTO,
+                str(run_index * 100000000 + 100000001 + n),
+                date(2020, 1, 1) + timedelta(days=n),
+                (1, 2, 3, 4, 5, 6),
+                7,
+            )
+            for n in range(12)
+        )
+        engine, _, _ = worker(test_only_root, draws=draws, store=store)
+        engine.source_identity = f"synthetic-source-{run_index}"
+        engine.source_hash = hashlib.sha256(f"source-{run_index}".encode()).hexdigest()
+        engine.dataset_identity = hashlib.sha256(f"dataset-{run_index}".encode()).hexdigest()
+        engine.execution_version = f"synthetic-execution-{run_index}"
+        engine.execute(BackfillSelection(latest=target_count))
+    return source
+
+
+def _export_test_stage_manifest(
+    source: Path,
+    test_only_root: Path,
+    *,
+    capsys: pytest.CaptureFixture[str],
+) -> Path:
+    manifest = source.parent / "MERGE_PENDING.json"
+    result = main(
+        [
+            "export-stage-manifest",
+            "--source",
+            str(source),
+            "--task-id",
+            "SYNTHETIC_STAGE_MANIFEST_TEST",
+            "--store-commit",
+            "a" * 40,
+            "--created-at",
+            "2026-12-05T00:00:00Z",
+        ],
+        test_only_external_database_root=test_only_root,
+    )
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    json.loads(captured.out)
+    return manifest
+
+
+@pytest.mark.synthetic
+def test_export_and_import_stage_manifest_binds_each_run_and_reads_back(
+    test_only_external_database_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _create_two_run_stage(test_only_external_database_root)
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest_path = _export_test_stage_manifest(
+        source, test_only_external_database_root, capsys=capsys
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["manifest_version"] == 2
+    assert manifest["db_sha256"] == source_hash
+    assert len(manifest["runs"]) == 2
+    runs = {record["execution_version"]: record for record in manifest["runs"]}
+    first = runs["synthetic-execution-1"]
+    second = runs["synthetic-execution-2"]
+    assert first["run_id"] != second["run_id"]
+    assert first["target_draw_range"]["target_count"] == 2
+    assert second["target_draw_range"]["target_count"] == 3
+    assert first["source_identity"] != second["source_identity"]
+    assert first["source_hash"] != second["source_hash"]
+    assert first["dataset_identity"] != second["dataset_identity"]
+    assert first["expected_counts"] == {"cells": 2, "strategies": 1, "targets": 2}
+    assert first["observed_counts"]["cells"] == 2
+    assert second["observed_counts"]["cells"] == 3
+
+    target = test_only_external_database_root / "multi-run-target.sqlite3"
+    _create_empty_backfill_database(target)
+    result = main(
+        [
+            "import-stage",
+            "--source",
+            str(source),
+            "--database",
+            str(target),
+            "--manifest",
+            str(manifest_path),
+        ],
+        test_only_external_database_root=test_only_external_database_root,
+    )
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    imported = json.loads(captured.out)
+    assert imported["validated_stage_manifest_version"] == 2
+    assert imported["added_rows"]["replay_backfill_runs"] == 2
+    assert imported["added_rows"]["replay_backfill_cells"] == 5
+    assert _replay_table_counts(target)["replay_backfill_runs"] == 2
+    assert _replay_table_counts(target)["replay_backfill_cells"] == 5
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
+
+
+@pytest.mark.synthetic
+def test_import_stage_rejects_multi_run_stage_without_manifest_before_write(
+    test_only_external_database_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _create_two_run_stage(test_only_external_database_root)
+    target = test_only_external_database_root / "unmapped-multi-run-target.sqlite3"
+    _create_empty_backfill_database(target)
+    before = _replay_table_counts(target)
+
+    result = main(
+        [
+            "import-stage",
+            "--source",
+            str(source),
+            "--database",
+            str(target),
+        ],
+        test_only_external_database_root=test_only_external_database_root,
+    )
+    assert result == 1
+    assert "requires a versioned per-run MERGE_PENDING manifest" in capsys.readouterr().err
+    assert _replay_table_counts(target) == before
+
+
+@pytest.mark.synthetic
+@pytest.mark.parametrize(
+    "mutation", ["missing_run", "duplicate_run", "source_hash", "observed_count"]
+)
+def test_import_stage_rejects_incomplete_or_inconsistent_per_run_mapping_before_write(
+    test_only_external_database_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    source = _create_two_run_stage(test_only_external_database_root)
+    manifest_path = _export_test_stage_manifest(
+        source, test_only_external_database_root, capsys=capsys
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if mutation == "missing_run":
+        manifest["runs"].pop()
+    elif mutation == "duplicate_run":
+        manifest["runs"][1] = manifest["runs"][0]
+    elif mutation == "source_hash":
+        manifest["runs"][1]["source_hash"] = "f" * 64
+    else:
+        manifest["runs"][1]["observed_counts"]["cells"] += 1
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    target = test_only_external_database_root / f"invalid-{mutation}-target.sqlite3"
+    _create_empty_backfill_database(target)
+    before = _replay_table_counts(target)
+
+    result = main(
+        [
+            "import-stage",
+            "--source",
+            str(source),
+            "--database",
+            str(target),
+            "--manifest",
+            str(manifest_path),
+        ],
+        test_only_external_database_root=test_only_external_database_root,
+    )
+    assert result == 1
+    assert "stage manifest" in capsys.readouterr().err
+    assert _replay_table_counts(target) == before
+
+
+@pytest.mark.synthetic
+def test_import_stage_accepts_legacy_single_run_manifest(
+    test_only_external_database_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = test_only_external_database_root / "legacy-stage.sqlite3"
+    engine, _, _ = worker(
+        test_only_external_database_root,
+        store=SQLiteBackfillStore(source),
+    )
+    engine.execute(BackfillSelection(latest=2))
+    manifest_path = _export_test_stage_manifest(
+        source, test_only_external_database_root, capsys=capsys
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("manifest_version")
+    manifest.pop("runs")
+    manifest.pop("schema_checksum")
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    target = test_only_external_database_root / "legacy-target.sqlite3"
+    _create_empty_backfill_database(target)
+
+    result = main(
+        [
+            "import-stage",
+            "--source",
+            str(source),
+            "--database",
+            str(target),
+            "--manifest",
+            str(manifest_path),
+        ],
+        test_only_external_database_root=test_only_external_database_root,
+    )
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    imported = json.loads(captured.out)
+    assert imported["validated_stage_manifest_version"] is None
+    assert imported["added_rows"]["replay_backfill_runs"] == 1
+    assert imported["added_rows"]["replay_backfill_cells"] == 2
+
+
 def test_import_stage_merges_read_only_and_duplicate_import_is_idempotent(
     test_only_external_database_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1377,6 +1590,7 @@ def _give_stage_a_new_test_run_id(database: Path) -> None:
         new_run_id = f"TEST_ONLY_SECOND_RUN:{old_run_id}"
         manifest = json.loads(str(run_row[1]))
         manifest["synthetic_run"] = "TEST_ONLY_SECOND_RUN"
+        manifest["run_id"] = new_run_id
         connection.execute(
             "UPDATE replay_backfill_runs SET run_id=?,manifest_json=? WHERE run_id=?",
             (
@@ -1516,6 +1730,7 @@ def test_import_stage_reuses_matching_result_with_remapped_cell_identity_and_is_
 
 
 @pytest.mark.parametrize("field", ["result_identity", "payload_json", "execution_status"])
+@pytest.mark.synthetic
 def test_import_stage_rejects_cell_result_conflicts_and_rolls_back_new_run(
     test_only_external_database_root: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1524,9 +1739,20 @@ def test_import_stage_rejects_cell_result_conflicts_and_rolls_back_new_run(
     source, target = _make_test_only_stage_and_target(test_only_external_database_root)
     _give_stage_a_new_test_run_id(source)
     _mutate_stage_cell_for_test_conflict(source, field)
+    manifest_path = _export_test_stage_manifest(
+        source, test_only_external_database_root, capsys=capsys
+    )
     before = _import_stage_snapshot(target)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    args = ["import-stage", "--source", str(source), "--database", str(target)]
+    args = [
+        "import-stage",
+        "--source",
+        str(source),
+        "--database",
+        str(target),
+        "--manifest",
+        str(manifest_path),
+    ]
 
     assert (
         main(
@@ -1554,6 +1780,7 @@ def test_import_stage_rejects_cell_result_conflicts_and_rolls_back_new_run(
 
 
 @pytest.mark.parametrize("table", ["replay_backfill_tickets", "replay_backfill_training"])
+@pytest.mark.synthetic
 def test_import_stage_rejects_conflicting_child_rows_and_rolls_back(
     test_only_external_database_root: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1564,6 +1791,9 @@ def test_import_stage_rejects_conflicting_child_rows_and_rolls_back(
     if table == "replay_backfill_training":
         _ensure_test_only_training_row(source)
         _ensure_test_only_training_row(target)
+    manifest_path = _export_test_stage_manifest(
+        source, test_only_external_database_root, capsys=capsys
+    )
     with sqlite3.connect(target) as connection:
         if table == "replay_backfill_tickets":
             connection.execute(
@@ -1578,7 +1808,15 @@ def test_import_stage_rejects_conflicting_child_rows_and_rolls_back(
             )
     before = _import_stage_snapshot(target)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    args = ["import-stage", "--source", str(source), "--database", str(target)]
+    args = [
+        "import-stage",
+        "--source",
+        str(source),
+        "--database",
+        str(target),
+        "--manifest",
+        str(manifest_path),
+    ]
 
     assert (
         main(

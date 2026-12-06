@@ -46,7 +46,7 @@ from lottolab.infrastructure.persistence.research_repository import (
 )
 from lottolab.infrastructure.persistence.research_schema import (
     CURRENT_SCHEMA_VERSION,
-    V5_MIGRATION_CHECKSUM,
+    V6_MIGRATION_CHECKSUM,
     ResearchDataError,
     ResearchDataPaths,
     ResearchSchemaError,
@@ -339,7 +339,7 @@ def _database_report(path: Path) -> tuple[dict[str, object] | None, list[str]]:
         report = SQLiteResearchRepository(paths, initialize=False).verify_store()
         if report.schema_version != CURRENT_SCHEMA_VERSION:
             return report.as_dict(), ["RESEARCH_SCHEMA_VERSION_MISMATCH"]
-        if report.migration_checksum != V5_MIGRATION_CHECKSUM:
+        if report.migration_checksum != V6_MIGRATION_CHECKSUM:
             return report.as_dict(), ["RESEARCH_SCHEMA_CHECKSUM_MISMATCH"]
         if not report.healthy:
             return report.as_dict(), ["RESEARCH_STORE_UNHEALTHY"]

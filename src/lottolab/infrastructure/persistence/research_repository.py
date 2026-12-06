@@ -65,7 +65,7 @@ from lottolab.infrastructure.persistence.research_schema import (
     BUSY_TIMEOUT_MS,
     IMMUTABLE_TABLE_NAMES,
     TABLE_NAMES,
-    V5_MIGRATION_CHECKSUM,
+    V6_MIGRATION_CHECKSUM,
     ResearchDataPaths,
     initialize_schema,
     open_database,
@@ -2285,7 +2285,7 @@ class SQLiteResearchRepository:
             resolved_path=str(self._paths.database),
             schema_version=int(migration_row[0]),
             migration_checksum=str(migration_row[1]),
-            migration_checksum_match=str(migration_row[1]) == V5_MIGRATION_CHECKSUM,
+            migration_checksum_match=str(migration_row[1]) == V6_MIGRATION_CHECKSUM,
             table_inventory=inventory,
             row_counts=counts,
             append_only_triggers=tuple(

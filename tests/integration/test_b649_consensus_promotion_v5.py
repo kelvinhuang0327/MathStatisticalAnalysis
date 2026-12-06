@@ -70,6 +70,7 @@ from lottolab.infrastructure.persistence.research_repository import (
 from lottolab.infrastructure.persistence.research_schema import (
     CURRENT_SCHEMA_VERSION,
     V5_MIGRATION_CHECKSUM,
+    V6_MIGRATION_CHECKSUM,
     ResearchDataPaths,
 )
 from lottolab.infrastructure.persistence.research_schema import (
@@ -583,9 +584,9 @@ def test_v5_requirement_d_frozen_087_invariants(tmp_path: Path) -> None:
             "SELECT version, checksum FROM research_schema_migrations ORDER BY version ASC"
         ).fetchall()
         assert len(rows) == CURRENT_SCHEMA_VERSION - 1
-        v5_row = rows[-1]
-        assert v5_row[0] == 5
-        assert v5_row[1] == V5_MIGRATION_CHECKSUM
+        rows_by_version = dict(rows)
+        assert rows_by_version[5] == V5_MIGRATION_CHECKSUM
+        assert rows_by_version[6] == V6_MIGRATION_CHECKSUM
 
 
 # ==============================================================================
@@ -990,7 +991,7 @@ def test_v5_requirement_j_verify_store(tmp_path: Path) -> None:
 
     repo = SQLiteResearchRepository(res_paths)
     report = repo.verify_store()
-    assert report.migration_checksum == V5_MIGRATION_CHECKSUM
+    assert report.migration_checksum == V6_MIGRATION_CHECKSUM
     assert report.healthy is True
     assert report.migration_checksum_match is True
 

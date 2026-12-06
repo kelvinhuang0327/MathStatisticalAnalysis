@@ -130,18 +130,23 @@ def test_zone_successor_is_identified_without_fabricated_history_or_binding() ->
     assert len(rows) == 1
     item = rows[0]
     assert item.strategy_version == "v1"
-    assert item.source_kind == "REPLAY_BACKFILL_IMPORTED_RESULT"
-    assert item.source_locator == SOURCE_RUN_ID
-    assert item.lifecycle_status is ReplayLifecycleStatus.UNREGISTERED_IDENTIFIED
-    assert item.replay_data_status is ReplayDataStatus.NO_HISTORY
+    assert item.source_kind == "PRODUCTION_CATALOG"
+    assert item.source_locator == (
+        "src/lottolab/strategies/catalog.py#strategy_id=" + ZONE_STRATEGY_ID
+    )
+    assert item.lifecycle_status is ReplayLifecycleStatus.ONLINE
+    assert item.replay_data_status is ReplayDataStatus.REBUILDABLE
     assert item.historical_data_count == 0
-    assert item.execution_capability is ReplayExecutionCapability.UNAVAILABLE
-    assert item.adapter_mapping is None
-    assert item.backfill_native_binding is False
-    assert item.backfill_runnable is False
-    assert "Replay Backfill DB overlay" in item.reconstruction_reason
+    assert item.historical_execution_count == 0
+    assert item.execution_capability is ReplayExecutionCapability.EXECUTABLE
+    assert item.adapter_mapping is not None
+    assert item.adapter_mapping.strategy_id == ZONE_STRATEGY_ID
+    assert item.adapter_mapping.strategy_version == "v1"
+    assert item.backfill_native_binding is True
+    assert item.backfill_runnable is True
+    assert "no retained per-draw prediction rows" in item.reconstruction_reason
     assert any(
-        source.source_kind == item.source_kind
+        source.source_kind == "REPLAY_BACKFILL_IMPORTED_RESULT"
         and source.source_locator == SOURCE_RUN_ID
         and source.strategy_version == "v1"
         for source in item.alias_or_identity_mapping
@@ -210,9 +215,12 @@ def test_replay_backfill_api_overlays_only_the_exact_zone_lottery_id_and_version
     assert item["strategy_id"] == ZONE_STRATEGY_ID
     assert item["strategy_version"] == "v1"
     assert item["data_status"] == "HAS_HISTORY"
-    assert item["inventory_data_status"] == "NO_HISTORY"
+    assert item["inventory_data_status"] == "REBUILDABLE"
+    assert item["inventory_source_kind"] == "PRODUCTION_CATALOG"
+    assert item["inventory_source_locator"] == (
+        "src/lottolab/strategies/catalog.py#strategy_id=" + ZONE_STRATEGY_ID
+    )
     assert item["source_kind"] == "REPLAY_BACKFILL_IMPORTED_RESULT"
-    assert item["inventory_source_locator"] == SOURCE_RUN_ID
     assert item["available_target_count"] == 3
     assert item["history_status"] == "HAS_HISTORY"
     assert item["history_source_identity_status"] == "UNKNOWN"
@@ -234,8 +242,8 @@ def test_replay_backfill_api_overlays_only_the_exact_zone_lottery_id_and_version
         },
     }
     assert item["executable"] is False
-    assert item["backfill_native_binding"] is False
-    assert item["backfill_runnable"] is False
+    assert item["backfill_native_binding"] is True
+    assert item["backfill_runnable"] is True
 
 
 def test_replay_backfill_history_counts_use_the_selected_run_inventory() -> None:
@@ -562,13 +570,19 @@ def test_api_does_not_invent_history_when_the_exact_zone_row_is_missing() -> Non
     payload = response.json()
     assert payload["total_count"] == 1
     item = payload["items"][0]
-    assert item["data_status"] == "NO_HISTORY"
-    assert item["inventory_data_status"] == "NO_HISTORY"
+    assert item["data_status"] == "REBUILDABLE"
+    assert item["inventory_data_status"] == "REBUILDABLE"
     assert item["available_target_count"] == 0
     assert item["history_status"] == "NO_HISTORY"
-    assert item["executable"] is False
-    assert item["backfill_native_binding"] is False
-    assert item["backfill_runnable"] is False
+    assert item["history_run_id"] is None
+    assert item["history_counts"]["expected_cell_count"] == 0
+    assert item["history_counts"]["persisted_cell_count"] == 0
+    assert item["history_counts"]["saved_prediction_cell_count"] == 0
+    assert item["history_counts"]["saved_ticket_count"] == 0
+    assert item["history_counts"]["pending_cell_count"] == 0
+    assert item["executable"] is True
+    assert item["backfill_native_binding"] is True
+    assert item["backfill_runnable"] is True
 
 
 def test_combined_zone_and_k30_inventory_uses_exact_overlay_and_paginates() -> None:
@@ -693,13 +707,23 @@ def test_combined_zone_and_k30_inventory_uses_exact_overlay_and_paginates() -> N
     ]
     assert len(overlay_items) == 3
     assert all(item["data_status"] == "HAS_HISTORY" for item in overlay_items)
-    assert all(item["inventory_data_status"] == "NO_HISTORY" for item in overlay_items)
+    assert {(item["strategy_id"], item["inventory_data_status"]) for item in overlay_items} == {
+        (ZONE_STRATEGY_ID, "REBUILDABLE"),
+        (geometry_id, "NO_HISTORY"),
+        (random_id, "NO_HISTORY"),
+    }
     assert all(item["history_status"] == "HAS_HISTORY" for item in overlay_items)
     assert all(item["history_source_identity_status"] == "UNKNOWN" for item in overlay_items)
     assert all(item["available_target_count"] == 3 for item in overlay_items)
     assert all(item["executable"] is False for item in overlay_items)
-    assert all(item["backfill_native_binding"] is False for item in overlay_items)
-    assert all(item["backfill_runnable"] is False for item in overlay_items)
+    assert {
+        (item["strategy_id"], item["backfill_native_binding"], item["backfill_runnable"])
+        for item in overlay_items
+    } == {
+        (ZONE_STRATEGY_ID, True, True),
+        (geometry_id, False, False),
+        (random_id, False, False),
+    }
     other_items = [item for item in page_items if item not in overlay_items]
     by_id = {item["strategy_id"]: item for item in other_items}
     assert by_id["tasklocal_evolution_h1_duplicate_completion_20261105"]["data_status"] == (

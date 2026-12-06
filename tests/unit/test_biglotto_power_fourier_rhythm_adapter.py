@@ -110,8 +110,15 @@ def test_authoritative_identity_is_unique_cataloged_fixed_portfolio() -> None:
     catalog = production_catalog()
     descriptor = catalog.get(STRATEGY_ID)
     strategy_ids = tuple(item.strategy_id for item in catalog)
-    assert strategy_ids[-1] == "research_biglotto__radical_recorded_causal_successor_v1"
-    strategy_ids = strategy_ids[:-1]
+    assert strategy_ids[-1] == "biglotto__test_ecp__c9d5ac6decdd__rank_successor"
+    assert strategy_ids[-4:] == (
+        "research_biglotto__zone_momentum_complete_v1",
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+    )
+    assert strategy_ids[-5] == "research_biglotto__radical_recorded_causal_successor_v1"
+    strategy_ids = strategy_ids[:-5]
     assert strategy_ids[-28:-16] == (
         "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
         STRATEGY_ID,

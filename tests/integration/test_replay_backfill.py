@@ -1912,11 +1912,19 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         assert item["strategy_id"] == strategy_id
         assert item["strategy_version"] == strategy_version
         assert item["display_name"] == display_name
-        assert item["data_status"] == "NO_HISTORY"
-        assert item["inventory_data_status"] == "NO_HISTORY"
-        assert item["executable"] is False
-        assert item["backfill_native_binding"] is False
-        assert item["backfill_runnable"] is False
+        is_zone_successor = strategy_id == "research_biglotto__zone_momentum_complete_v1"
+        expected_status = "REBUILDABLE" if is_zone_successor else "NO_HISTORY"
+        assert item["data_status"] == expected_status
+        assert item["inventory_data_status"] == expected_status
+        assert item["history_status"] in {"NO_HISTORY", "NOT_SELECTED_IN_RUN"}
+        assert item["history_counts"]["expected_cell_count"] == 0
+        assert item["history_counts"]["persisted_cell_count"] == 0
+        assert item["history_counts"]["saved_prediction_cell_count"] == 0
+        assert item["history_counts"]["saved_ticket_count"] == 0
+        assert item["history_counts"]["pending_cell_count"] == 0
+        assert item["executable"] is is_zone_successor
+        assert item["backfill_native_binding"] is is_zone_successor
+        assert item["backfill_runnable"] is is_zone_successor
 
     # Synthetic SQLite overlay for Zone + Geometry only (Matched Random only has mismatched v0.2)
     # and POWER_LOTTO rows; provenance remains UNKNOWN.

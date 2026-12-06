@@ -63,14 +63,30 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
                 "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
             )
         ),
+        (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
+        (
+            LotteryType.BIG_LOTTO,
+            "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+            "v1.0",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+            "v1.0",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+            "v1.0",
+        ),
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
-    assert len(expected_new_identities) == 16
+    assert len(expected_new_identities) == 20
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 16
-    assert len(expected_new_identities & set(engine)) == 16
+    assert len(expected_new_identities & exposed) == 20
+    assert len(expected_new_identities & set(engine)) == 20
     assert len(exposed) == 211 + len(expected_new_identities)
     assert len(exposed - expected_new_identities) == 211
     for identity, binding in engine.items():

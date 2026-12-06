@@ -352,12 +352,10 @@ def test_complete_synthetic_input_executes_adapter_and_passes_v6_validator() -> 
 
 
 def test_real_pred106_artifact_without_complete_context_is_rejected() -> None:
-    from pathlib import Path
-
-    source = Path(
-        "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261117/NUMBER2_9_B649_CUTOFF105_K5_TOP3_NATIVE_PRED106_20261117_R1/pred106_native_k5_top3.json"
-    )
-    native = json.loads(source.read_text(encoding="utf-8"))
+    native, _ = _fixture()
+    native = copy.deepcopy(native)
+    native["prediction_target"] = "115000106"
+    native["pre_draw_proof_status"] = "LOCAL_ONLY"
     with pytest.raises(ValueError, match="complete v6 provenance context is required"):
         adapt_native_input(native, None)
     assert native["prediction_target"] == "115000106"

@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import tempfile
 from dataclasses import asdict
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import cast
 
@@ -53,6 +53,11 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SQLiteBackfillStore,
     load_draw_snapshot,
     validate_database_path,
+)
+from lottolab.infrastructure.persistence.replay_stage_manifest import (
+    STAGE_MANIFEST_VERSION,
+    build_stage_merge_manifest,
+    validate_stage_merge_manifest,
 )
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     COHORT_COUNT,
@@ -658,6 +663,25 @@ def _resolve_stage_source(
     raise ValueError("stage source must be inside project scratch or an injected test-only root")
 
 
+def _resolve_stage_manifest_path(
+    manifest: Path,
+    source: Path,
+    *,
+    test_only_external_database_root: Path | None = None,
+) -> Path:
+    selected = _absolute_database_path(manifest)
+    if selected.name != "MERGE_PENDING.json" or selected.parent != source.parent:
+        raise ValueError("stage manifest must be MERGE_PENDING.json beside its stage database")
+    if not (
+        _is_project_scratch_target(selected)
+        or _is_under_test_only_root(selected, test_only_external_database_root)
+    ):
+        raise ValueError(
+            "stage manifest must be inside project scratch or an injected test-only root"
+        )
+    return selected
+
+
 def _require_writable_target(database: Path) -> None:
     try:
         require_project_database_write_ready(database)
@@ -681,6 +705,78 @@ def _verify_stage_schema(connection: sqlite3.Connection) -> None:
         raise ValueError("stage database does not have the replay-backfill schema") from exc
     if schema_rows != [(SCHEMA_VERSION, SCHEMA_CHECKSUM)]:
         raise ValueError("stage schema version or checksum does not match the target schema")
+
+
+def write_stage_merge_manifest(
+    source_database: Path,
+    manifest_path: Path,
+    *,
+    task_id: str,
+    store_commit: str,
+    created_at: str | None = None,
+) -> JsonObject:
+    """Write a versioned per-run MERGE_PENDING sidecar from a read-only Stage DB."""
+    source_path = validate_database_path(_absolute_database_path(source_database))
+    manifest_path = _absolute_database_path(manifest_path)
+    if manifest_path.name != "MERGE_PENDING.json" or manifest_path.parent != source_path.parent:
+        raise ValueError("stage manifest must be MERGE_PENDING.json beside its stage database")
+    before_hash = source_database_hash(source_path)
+    source_connection = sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
+    try:
+        source_connection.execute("PRAGMA query_only=ON")
+        source_connection.execute("BEGIN")
+        _verify_stage_schema(source_connection)
+        lottery_types: set[LotteryType] = set()
+        for (raw_manifest,) in source_connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs ORDER BY run_id"
+        ):
+            try:
+                run_manifest = json.loads(raw_manifest)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError("stage run has invalid manifest JSON") from exc
+            if type(run_manifest) is not dict:
+                raise ValueError("stage run manifest has no lottery_type")
+            manifest_obj = cast(dict[object, object], run_manifest)
+            raw_lottery_type = manifest_obj.get("lottery_type")
+            if type(raw_lottery_type) is not str:
+                raise ValueError("stage run manifest has no lottery_type")
+            try:
+                lottery_types.add(LotteryType(raw_lottery_type))
+            except ValueError as exc:
+                raise ValueError("stage run manifest has an unsupported lottery_type") from exc
+
+        code_inventory: set[tuple[str, str]] = set()
+        for lottery_type in sorted(lottery_types, key=lambda item: item.value):
+            bindings, _accounts = native_strategy_inventory(lottery_type)
+            code_inventory.update(
+                (binding.strategy.strategy_id, binding.strategy.strategy_version)
+                for binding in bindings
+            )
+
+        manifest = build_stage_merge_manifest(
+            source_connection,
+            task_id=task_id,
+            db_path=str(source_path),
+            db_sha256=before_hash,
+            store_commit=store_commit,
+            created_at=created_at
+            or datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            code_inventory=code_inventory,
+        )
+    finally:
+        source_connection.close()
+    if source_database_hash(source_path) != before_hash:
+        raise ValueError("stage database changed while building MERGE_PENDING")
+    encoded = canonical_json(manifest) + "\n"
+    with manifest_path.open("x", encoding="utf-8") as stream:
+        stream.write(encoded)
+    return {
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        "run_ids": manifest["run_ids"],
+        "table_rows": manifest["table_rows"],
+        "manifest_version": STAGE_MANIFEST_VERSION,
+    }
 
 
 def _table_columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
@@ -783,19 +879,52 @@ def _copy_stage_rows(
     return added, skipped
 
 
-def import_stage_database(source_database: Path, target_database: Path) -> JsonObject:
-    """Merge a stage database without overwriting rows already in the target."""
+def import_stage_database(
+    source_database: Path,
+    target_database: Path,
+    *,
+    manifest_path: Path | None = None,
+) -> JsonObject:
+    """Merge a stage database, validating an optional provenance sidecar first."""
     source_path = validate_database_path(source_database)
     target_path = validate_database_path(target_database)
     if source_path == target_path:
         raise ValueError("stage source and target database must differ")
-    target_store = SQLiteBackfillStore(target_path)
     source_connection = sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
     try:
         source_connection.execute("PRAGMA query_only=ON")
         source_connection.execute("BEGIN")
         _verify_stage_schema(source_connection)
+        validated_manifest_version: int | None = None
+        stage_hash: str | None = None
+        if manifest_path is not None:
+            try:
+                manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError("stage manifest could not be read as JSON") from exc
+            if type(manifest_value) is not dict:
+                raise ValueError("stage manifest must be a JSON object")
+            manifest_obj = cast(JsonObject, manifest_value)
+            stage_hash = source_database_hash(source_path)
+            validate_stage_merge_manifest(
+                source_connection,
+                manifest_obj,
+                db_sha256=stage_hash,
+            )
+            raw_manifest_version = manifest_obj.get("manifest_version")
+            validated_manifest_version = (
+                raw_manifest_version if type(raw_manifest_version) is int else None
+            )
+            if source_database_hash(source_path) != stage_hash:
+                raise ValueError("stage database changed during manifest validation")
+        else:
+            run_count = _table_count(source_connection, "replay_backfill_runs")
+            if run_count > 1:
+                raise ValueError(
+                    "multi-run stage requires a versioned per-run MERGE_PENDING manifest"
+                )
         source_counts = {table: _table_count(source_connection, table) for table in _MERGE_TABLES}
+        target_store = SQLiteBackfillStore(target_path)
         additions: dict[str, int] = {}
         skips: dict[str, int] = {}
         with target_store.write_transaction() as target_connection:
@@ -808,9 +937,12 @@ def import_stage_database(source_database: Path, target_database: Path) -> JsonO
                     table,
                     cell_identity_map,
                 )
+            if stage_hash is not None and source_database_hash(source_path) != stage_hash:
+                raise ValueError("stage database changed during import")
             after = {table: _table_count(target_connection, table) for table in _MERGE_TABLES}
         return {
             "schema_version": SCHEMA_VERSION,
+            "validated_stage_manifest_version": validated_manifest_version,
             "source_rows": source_counts,
             "target_before_rows": before,
             "target_after_rows": after,
@@ -837,13 +969,53 @@ def main(
     test_only_external_database_root: Path | None = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "export-stage-manifest":
+        manifest_parser = argparse.ArgumentParser(
+            prog="replay-backfill export-stage-manifest",
+            description="Write a versioned per-run MERGE_PENDING sidecar from a Stage database.",
+        )
+        manifest_parser.add_argument("--source", type=Path, required=True)
+        manifest_parser.add_argument("--task-id", required=True)
+        manifest_parser.add_argument("--store-commit", required=True)
+        manifest_parser.add_argument("--output", type=Path)
+        manifest_parser.add_argument("--created-at")
+        manifest_args = manifest_parser.parse_args(arguments[1:])
+        try:
+            source = _resolve_stage_source(
+                manifest_args.source,
+                test_only_external_database_root=test_only_external_database_root,
+            )
+            output_arg = manifest_args.output or (source.parent / "MERGE_PENDING.json")
+            output = _resolve_stage_manifest_path(
+                output_arg,
+                source,
+                test_only_external_database_root=test_only_external_database_root,
+            )
+            if output.exists():
+                raise FileExistsError("stage manifest already exists; refusing to overwrite")
+            result = write_stage_merge_manifest(
+                source,
+                output,
+                task_id=manifest_args.task_id,
+                store_commit=manifest_args.store_commit,
+                created_at=manifest_args.created_at,
+            )
+            print(canonical_json(result))
+            return 0
+        except Exception as exc:
+            _print_cli_error(exc, command="replay-backfill export-stage-manifest")
+            return 1
+
     if arguments and arguments[0] == "import-stage":
         stage_parser = argparse.ArgumentParser(
             prog="replay-backfill import-stage",
-            description="Merge a version-matched stage database without overwriting rows.",
+            description=(
+                "Merge a version-matched stage database after validating optional provenance."
+            ),
         )
         stage_parser.add_argument("--source", type=Path, required=True)
         stage_parser.add_argument("--database", type=Path)
+        stage_parser.add_argument("--manifest", type=Path)
         stage_args = stage_parser.parse_args(arguments[1:])
         try:
             target = resolve_output_database(
@@ -855,7 +1027,16 @@ def main(
                 stage_args.source,
                 test_only_external_database_root=test_only_external_database_root,
             )
-            result = import_stage_database(source, target)
+            manifest_path = (
+                _resolve_stage_manifest_path(
+                    stage_args.manifest,
+                    source,
+                    test_only_external_database_root=test_only_external_database_root,
+                )
+                if stage_args.manifest is not None
+                else None
+            )
+            result = import_stage_database(source, target, manifest_path=manifest_path)
             print(canonical_json(result))
             return 0
         except Exception as exc:

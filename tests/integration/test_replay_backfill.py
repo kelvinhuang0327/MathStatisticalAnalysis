@@ -2088,13 +2088,15 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         item = resp.json()["items"][0]
         assert item["strategy_version"] == ver
         assert item["data_status"] == "HAS_HISTORY"
-        assert item["inventory_data_status"] == "NO_HISTORY"
+        is_zone_successor = sid == "research_biglotto__zone_momentum_complete_v1"
+        expected_inventory_status = "REBUILDABLE" if is_zone_successor else "NO_HISTORY"
+        assert item["inventory_data_status"] == expected_inventory_status
         assert item["history_status"] == "HAS_HISTORY"
         assert item["history_source_identity_status"] == "UNKNOWN"
         assert item["available_target_count"] == 1
         assert item["executable"] is False
-        assert item["backfill_native_binding"] is False
-        assert item["backfill_runnable"] is False
+        assert item["backfill_native_binding"] is is_zone_successor
+        assert item["backfill_runnable"] is is_zone_successor
 
     mismatch_resp = overlay_client.get(
         "/api/v1/replay-backfill/strategies",

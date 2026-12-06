@@ -734,10 +734,14 @@ def write_stage_merge_manifest(
                 run_manifest = json.loads(raw_manifest)
             except (json.JSONDecodeError, TypeError) as exc:
                 raise ValueError("stage run has invalid manifest JSON") from exc
-            if type(run_manifest) is not dict or type(run_manifest.get("lottery_type")) is not str:
+            if type(run_manifest) is not dict:
+                raise ValueError("stage run manifest has no lottery_type")
+            manifest_obj = cast(dict[object, object], run_manifest)
+            raw_lottery_type = manifest_obj.get("lottery_type")
+            if type(raw_lottery_type) is not str:
                 raise ValueError("stage run manifest has no lottery_type")
             try:
-                lottery_types.add(LotteryType(run_manifest["lottery_type"]))
+                lottery_types.add(LotteryType(raw_lottery_type))
             except ValueError as exc:
                 raise ValueError("stage run manifest has an unsupported lottery_type") from exc
 
@@ -892,6 +896,7 @@ def import_stage_database(
         source_connection.execute("BEGIN")
         _verify_stage_schema(source_connection)
         validated_manifest_version: int | None = None
+        stage_hash: str | None = None
         if manifest_path is not None:
             try:
                 manifest_value = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -899,13 +904,17 @@ def import_stage_database(
                 raise ValueError("stage manifest could not be read as JSON") from exc
             if type(manifest_value) is not dict:
                 raise ValueError("stage manifest must be a JSON object")
+            manifest_obj = cast(JsonObject, manifest_value)
             stage_hash = source_database_hash(source_path)
             validate_stage_merge_manifest(
                 source_connection,
-                cast(JsonObject, manifest_value),
+                manifest_obj,
                 db_sha256=stage_hash,
             )
-            validated_manifest_version = manifest_value.get("manifest_version")
+            raw_manifest_version = manifest_obj.get("manifest_version")
+            validated_manifest_version = (
+                raw_manifest_version if type(raw_manifest_version) is int else None
+            )
             if source_database_hash(source_path) != stage_hash:
                 raise ValueError("stage database changed during manifest validation")
         else:
@@ -928,7 +937,7 @@ def import_stage_database(
                     table,
                     cell_identity_map,
                 )
-            if manifest_path is not None and source_database_hash(source_path) != stage_hash:
+            if stage_hash is not None and source_database_hash(source_path) != stage_hash:
                 raise ValueError("stage database changed during import")
             after = {table: _table_count(target_connection, table) for table in _MERGE_TABLES}
         return {

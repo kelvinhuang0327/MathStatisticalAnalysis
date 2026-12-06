@@ -8,7 +8,7 @@ import re
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
@@ -52,9 +52,12 @@ def _require_integer(value: object, label: str) -> int:
 
 
 def _json_object(value: object, label: str) -> dict[str, Any]:
-    if type(value) is not dict or any(type(key) is not str for key in value):
+    if type(value) is not dict:
         raise ValueError(f"stage run has invalid {label}")
-    return value
+    raw_dict = cast(dict[object, object], value)
+    if any(type(key) is not str for key in raw_dict):
+        raise ValueError(f"stage run has invalid {label}")
+    return cast(dict[str, Any], raw_dict)
 
 
 def _table_rows(connection: sqlite3.Connection) -> dict[str, int]:
@@ -140,7 +143,9 @@ def _stage_facts(
         raw_target_ids = run_manifest.get("target_draw_ids")
         if type(raw_target_ids) is not list or not raw_target_ids:
             raise ValueError(f"stage run {run_id} has no expected target IDs")
-        target_ids = [_require_text(item, "target_draw_id") for item in raw_target_ids]
+        target_ids = [
+            _require_text(item, "target_draw_id") for item in cast(list[object], raw_target_ids)
+        ]
         if len(target_ids) != len(set(target_ids)):
             raise ValueError(f"stage run {run_id} has duplicate expected target IDs")
 
@@ -148,7 +153,7 @@ def _stage_facts(
         if type(raw_strategies) is not list or not raw_strategies:
             raise ValueError(f"stage run {run_id} has no expected strategies")
         expected_strategies: dict[tuple[str, str], str] = {}
-        for raw_strategy in raw_strategies:
+        for raw_strategy in cast(list[object], raw_strategies):
             strategy = _json_object(raw_strategy, "strategy identity")
             strategy_id = _require_text(strategy.get("strategy_id"), "strategy_id")
             strategy_version = _require_text(strategy.get("strategy_version"), "strategy_version")
@@ -184,7 +189,7 @@ def _stage_facts(
         raw_targets = run_manifest.get("targets")
         target_manifest_data: dict[str, tuple[str, str]] = {}
         if type(raw_targets) is list:
-            for raw_target in raw_targets:
+            for raw_target in cast(list[object], raw_targets):
                 target = _json_object(raw_target, "target metadata")
                 draw_id = _require_text(target.get("draw_number"), "target draw_number")
                 draw_date = _require_text(target.get("draw_date"), "target draw_date")
@@ -485,9 +490,13 @@ def validate_stage_merge_manifest(
     actual_runs, actual_strategies, table_rows = _stage_facts(connection)
     actual_run_ids = [record["run_id"] for record in actual_runs]
     raw_run_ids = manifest.get("run_ids")
-    if type(raw_run_ids) is not list or any(type(value) is not str for value in raw_run_ids):
+    if type(raw_run_ids) is not list:
         raise ValueError("stage manifest run_ids is invalid")
-    if len(raw_run_ids) != len(set(raw_run_ids)) or raw_run_ids != actual_run_ids:
+    run_id_items = cast(list[object], raw_run_ids)
+    if any(type(value) is not str for value in run_id_items):
+        raise ValueError("stage manifest run_ids is invalid")
+    run_ids = cast(list[str], run_id_items)
+    if len(run_ids) != len(set(run_ids)) or run_ids != actual_run_ids:
         raise ValueError("stage manifest run_ids do not exactly match stage runs")
 
     raw_lottery_types = manifest.get("lottery_types")
@@ -502,10 +511,13 @@ def validate_stage_merge_manifest(
         if manifest.get("schema_checksum") != SCHEMA_CHECKSUM:
             raise ValueError("versioned stage manifest requires the matching schema checksum")
         raw_runs = manifest.get("runs")
-        if type(raw_runs) is not list or len(raw_runs) != len(actual_runs):
+        if type(raw_runs) is not list:
+            raise ValueError("stage manifest must contain exactly one record per run")
+        run_records = cast(list[object], raw_runs)
+        if len(run_records) != len(actual_runs):
             raise ValueError("stage manifest must contain exactly one record per run")
         run_map: dict[str, dict[str, Any]] = {}
-        for raw_record in raw_runs:
+        for raw_record in run_records:
             record = _json_object(raw_record, "per-run record")
             run_id = _require_text(record.get("run_id"), "per-run run_id")
             if run_id in run_map:
@@ -519,10 +531,13 @@ def validate_stage_merge_manifest(
                     f"stage manifest provenance/counts do not match stage run {expected['run_id']}"
                 )
         raw_strategies = manifest.get("strategies")
-        if type(raw_strategies) is not list or len(raw_strategies) != len(actual_strategies):
+        if type(raw_strategies) is not list:
+            raise ValueError("stage manifest strategy records do not match stage runs")
+        strategy_records = cast(list[object], raw_strategies)
+        if len(strategy_records) != len(actual_strategies):
             raise ValueError("stage manifest strategy records do not match stage runs")
         normalized_strategies: list[dict[str, Any]] = []
-        for raw_strategy in raw_strategies:
+        for raw_strategy in strategy_records:
             strategy = _json_object(raw_strategy, "strategy record")
             if type(strategy.get("in_code_inventory")) is not bool:
                 raise ValueError("stage manifest strategy in_code_inventory must be boolean")
@@ -548,7 +563,7 @@ def validate_stage_merge_manifest(
         (item["strategy_id"], item["strategy_version"]): item for item in actual_strategies
     }
     seen: set[tuple[str, str]] = set()
-    for raw_strategy in raw_strategies:
+    for raw_strategy in cast(list[object], raw_strategies):
         strategy = _json_object(raw_strategy, "legacy strategy record")
         strategy_id = _require_text(strategy.get("strategy_id"), "strategy_id")
         strategy_version = _require_text(strategy.get("strategy_version"), "strategy_version")

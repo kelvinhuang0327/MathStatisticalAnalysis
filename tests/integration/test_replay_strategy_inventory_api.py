@@ -64,6 +64,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
             "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
         )
     )
+    native_identities.add(("research_biglotto__quick_ml_corrected_successor_v2", "v2"))
     native_identity_count = len(native_identities)
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
@@ -72,10 +73,10 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 16
+    assert len(native_identities) == 17
     assert len(eh5_ids) == 5
     assert payload["total_discovered_strategies"] == (
-        768 + multiseed_count + native_identity_count + len(eh5_ids)
+        768 + multiseed_count + native_identity_count + len(eh5_ids) + 1
     )
     assert payload["total_unique_strategies"] == (
         513 + multiseed_count + native_identity_count + len(eh5_ids)

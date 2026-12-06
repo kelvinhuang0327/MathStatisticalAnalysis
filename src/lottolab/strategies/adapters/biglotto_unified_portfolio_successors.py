@@ -7,6 +7,8 @@ full deviation and Markov rankings, their original per-strategy weights, and
 the original P1 kill-number filter for added candidates.
 """
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import math

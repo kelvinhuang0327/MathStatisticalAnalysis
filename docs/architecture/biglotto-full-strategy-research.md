@@ -5,6 +5,8 @@
 `StrategyCatalog`、legacy lifecycle、ONLINE、REJECTED、RETIRED、DRY_RUN
 或 replay row 是否存在，都不能縮小這個母體。
 
+> **版本提示：**以下「目前」是本文較早記錄的封存清冊快照；Wave 65 最終封存清冊記為 135 `BACKTESTED`、74 `CLOSED_UNEXECUTABLE`、12 `DUPLICATE_ALIAS`、0 `OWNER_DECISION_REQUIRED`（見本文「Wave 65」段）。這只描述該版本的策略處置，不證明正式回測庫、API 或 UI 已完成，也不代表任何預測增益。
+
 目前 packaged catalog 的狀態是：
 
 - 總策略數 221。

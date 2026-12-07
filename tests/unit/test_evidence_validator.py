@@ -2896,7 +2896,7 @@ def test_definition_path_model_fields_match_and_execute_registered_routes(
         *,
         repo_root: Path,
         evidence_status: EvidenceStatus,
-        route_coverage: validator._DefinitionPathRouteCoverage | None = None,
+        route_coverage: validator._DefinitionPathRouteCoverage | None = None,  # pyright: ignore[reportPrivateUsage]
     ) -> tuple[list[validator.Finding], list[validator.HashCheck], bool]:
         dataset_routes.append(dataset_arg.source_provenance.kind)
         return original_verify_dataset(
@@ -2914,8 +2914,13 @@ def test_definition_path_model_fields_match_and_execute_registered_routes(
         dataset=dataset_model,
     )
 
-    registered_routes = set(validator._DEFINITION_PATH_ROUTE_HANDLERS)
-    assert validator._model_definition_path_fields() == frozenset(registered_routes)
+    registered_routes = set(
+        validator._DEFINITION_PATH_ROUTE_HANDLERS  # pyright: ignore[reportPrivateUsage]
+    )
+    assert (
+        validator._model_definition_path_fields()  # pyright: ignore[reportPrivateUsage]
+        == frozenset(registered_routes)
+    )
     assert resolved_pointers == [
         "/feature_definition_sha256",
         "/metric_results/0/metric_definition_sha256",
@@ -2941,9 +2946,9 @@ def test_registered_definition_path_model_field_without_handler_fails_closed(
         StrategyEvaluationEvidence.model_fields["feature_definition_path"],
     )
     monkeypatch.setitem(
-        validator._DEFINITION_PATH_ROUTE_HANDLERS,
+        validator._DEFINITION_PATH_ROUTE_HANDLERS,  # pyright: ignore[reportPrivateUsage]
         future_route,
-        validator._HASHED_DEFINITION_PATH_HANDLER,
+        validator._HASHED_DEFINITION_PATH_HANDLER,  # pyright: ignore[reportPrivateUsage]
     )
 
     with pytest.raises(
@@ -2970,9 +2975,9 @@ def test_standalone_dataset_provenance_fails_closed_on_unhandled_registered_path
         DatasetProvenance.model_fields["source_definition_path"],
     )
     monkeypatch.setitem(
-        validator._DEFINITION_PATH_ROUTE_HANDLERS,
+        validator._DEFINITION_PATH_ROUTE_HANDLERS,  # pyright: ignore[reportPrivateUsage]
         future_route,
-        validator._DATASET_PROVENANCE_HANDLER,
+        validator._DATASET_PROVENANCE_HANDLER,  # pyright: ignore[reportPrivateUsage]
     )
 
     with pytest.raises(

@@ -21,10 +21,11 @@ import os
 import stat
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -129,11 +130,21 @@ def _definition_path_routes_in_model_graph(*roots: BaseModel | None) -> set[tupl
             return
 
         if isinstance(value, (dict, tuple, list, set, frozenset)):
-            object_id = id(value)
+            container = cast(
+                dict[object, object]
+                | tuple[object, ...]
+                | list[object]
+                | set[object]
+                | frozenset[object],
+                value,
+            )
+            object_id = id(container)
             if object_id in visited_objects:
                 return
             visited_objects.add(object_id)
-            values = value.values() if isinstance(value, dict) else value
+            values: Iterable[object] = (
+                container.values() if isinstance(container, dict) else container
+            )
             for field_value in values:
                 visit(field_value)
 

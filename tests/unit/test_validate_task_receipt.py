@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -35,11 +36,12 @@ def output_record(result: subprocess.CompletedProcess[str]) -> dict[str, object]
     assert result.stderr == ""
     parsed = json.loads(lines[0])
     assert isinstance(parsed, dict)
-    assert set(parsed) == {"valid", "status", "violations"}
-    assert isinstance(parsed["valid"], bool)
-    assert parsed["status"] is None or isinstance(parsed["status"], str)
-    assert isinstance(parsed["violations"], list)
-    return parsed
+    record = cast(dict[str, object], parsed)
+    assert set(record) == {"valid", "status", "violations"}
+    assert isinstance(record["valid"], bool)
+    assert record["status"] is None or isinstance(record["status"], str)
+    assert isinstance(record["violations"], list)
+    return record
 
 
 @pytest.mark.parametrize(
@@ -254,7 +256,7 @@ def test_rejects_invalid_cli_arguments(arguments: tuple[str, ...]) -> None:
 
 def test_validator_imports_only_python_standard_library() -> None:
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
-    imported_modules = set()
+    imported_modules: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported_modules.update(alias.name.split(".", maxsplit=1)[0] for alias in node.names)
@@ -292,10 +294,13 @@ def test_validator_opens_only_the_supplied_path_and_has_no_scan_or_write_calls()
     called_attributes = {node.func.attr for node in calls if isinstance(node.func, ast.Attribute)}
 
     assert len(open_calls) == 1
-    assert isinstance(open_calls[0].func.value, ast.Call)
-    assert isinstance(open_calls[0].func.value.func, ast.Name)
-    assert open_calls[0].func.value.func.id == "Path"
-    assert len(open_calls[0].func.value.args) == 1
+    open_call = open_calls[0]
+    assert isinstance(open_call.func, ast.Attribute)
+    path_call = open_call.func.value
+    assert isinstance(path_call, ast.Call)
+    assert isinstance(path_call.func, ast.Name)
+    assert path_call.func.id == "Path"
+    assert len(path_call.args) == 1
     assert not (called_attributes & forbidden)
 
 

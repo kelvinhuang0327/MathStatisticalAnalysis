@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 VALID_STATES = frozenset({"COMPLETED", "IN_PROGRESS", "WAITING_ON_LEASE", "BLOCKED"})
 BLOCKED_CATEGORIES = frozenset({"AUTH", "INPUT", "ENV", "TECH", "DATA", "DISK"})
@@ -28,6 +29,7 @@ def _validate_receipt(path: str) -> dict[str, object]:
 
     if not isinstance(receipt, dict):
         return _result(False, None, ["RECEIPT_NOT_OBJECT"])
+    receipt = cast(dict[str, object], receipt)
 
     state = receipt.get("task_lifecycle_state")
     status = state if isinstance(state, str) else None
@@ -37,7 +39,7 @@ def _validate_receipt(path: str) -> dict[str, object]:
     if status != "BLOCKED":
         return _result(True, status, [])
 
-    violations = []
+    violations: list[str] = []
     category = receipt.get("blocked_category")
     if not isinstance(category, str) or category not in BLOCKED_CATEGORIES:
         violations.append("INVALID_BLOCKED_CATEGORY")

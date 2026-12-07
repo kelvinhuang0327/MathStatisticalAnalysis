@@ -8,8 +8,8 @@ for negative-selection) in a throwaway scratch script -- never imported at
 runtime by product code, per the layer boundary
 ``tests/architecture/test_dependency_rules.py`` enforces (see
 ``biglotto_wave12.py``'s module docstring). 20 samples (social-wisdom) + 20
-samples (negative-selection: 8 golden tickets + 12 documented
-``InvalidOutput`` closures) + 4 golden ticket samples (quick-ml) + 20
+samples (negative-selection: 8 golden tickets + 12 bounded native-output
+samples) + 4 golden ticket samples (quick-ml) + 20
 closure-boundary samples (quick-ml, history >= 5) = 64 deterministic
 samples across all three strategies; zero mismatches against the oracle.
 """
@@ -380,7 +380,7 @@ NEGATIVE_SELECTION_GOLDENS: dict[int, tuple[tuple[int, ...], ...]] = {
 # fixture drives the donor's own dedup down to 7 native tickets -- a
 # genuine, donor-faithful, data-dependent closure (see module docstring),
 # surfaced by the base adapter's own strict native_ticket_count check.
-NEGATIVE_SELECTION_INVALID_OUTPUT_NS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 25)
+NEGATIVE_SELECTION_VARIABLE_OUTPUT_NS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 25)
 
 QUICK_ML_GOLDENS: dict[int, tuple[tuple[int, ...], ...]] = {
     1: ((1, 9, 17, 25, 33, 41), (1, 2, 3, 4, 9, 17)),
@@ -409,11 +409,24 @@ def test_negative_selection_matches_golden(n: int) -> None:
     assert adapter.get_bets(history, LotteryType.BIG_LOTTO) == NEGATIVE_SELECTION_GOLDENS[n]
 
 
-@pytest.mark.parametrize("n", NEGATIVE_SELECTION_INVALID_OUTPUT_NS)
-def test_negative_selection_closes_on_short_native_ticket_count(n: int) -> None:
+@pytest.mark.parametrize("n", NEGATIVE_SELECTION_VARIABLE_OUTPUT_NS)
+def test_negative_selection_accepts_source_native_variable_ticket_count(n: int) -> None:
     history = _wave12_history(n)
-    with pytest.raises(InvalidOutput):
-        BigLottoNegativeSelectionBiglottoAdapter().get_bets(history, LotteryType.BIG_LOTTO)
+    adapter = BigLottoNegativeSelectionBiglottoAdapter()
+    bets = adapter.get_bets(history, LotteryType.BIG_LOTTO)
+    assert adapter.native_ticket_count_bounds() == (6, 8)
+    assert 6 <= len(bets) <= 8
+
+
+@pytest.mark.parametrize("ticket_count", (6, 8))
+def test_negative_selection_accepts_both_native_ticket_count_boundaries(
+    ticket_count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = BigLottoNegativeSelectionBiglottoAdapter()
+    predictions = tuple((1, 2, 3, 4, 5, 6) for _ in range(ticket_count))
+    monkeypatch.setattr(adapter, "_predict_all", lambda _history, _lottery: predictions)
+
+    assert adapter.get_bets(_wave12_history(1), LotteryType.BIG_LOTTO) == predictions
 
 
 @pytest.mark.parametrize("n", sorted(QUICK_ML_GOLDENS))
@@ -435,7 +448,7 @@ def test_wave12_golden_fixture_covers_at_least_sixty_samples() -> None:
     total = (
         len(SOCIAL_WISDOM_GOLDENS)
         + len(NEGATIVE_SELECTION_GOLDENS)
-        + len(NEGATIVE_SELECTION_INVALID_OUTPUT_NS)
+        + len(NEGATIVE_SELECTION_VARIABLE_OUTPUT_NS)
         + len(QUICK_ML_GOLDENS)
         + len(QUICK_ML_CLOSURE_NS)
     )
@@ -691,7 +704,6 @@ def test_production_catalog_wave12_descriptors_declare_expected_shapes() -> None
         assert descriptor.native_ticket_count == native_ticket_count
         assert descriptor.executable is True
         assert descriptor.min_history == 1
-
 
 
 def test_wave12_social_wisdom_is_not_an_alias_of_the_pre_existing_strategy() -> None:

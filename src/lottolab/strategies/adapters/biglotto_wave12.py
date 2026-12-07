@@ -25,11 +25,8 @@ the same frozen snapshot as waves 1-11). No algorithm was changed, tuned, or
   from a second, smaller (200-candidate) pass -- followed by up to 2 more
   deterministic co-occurrence-cluster tickets appended only if not already
   present. Native ticket count is data-dependent (the donor's own
-  deduplication can drop the enhanced tail); ``native_ticket_count`` below
-  is pinned at the donor's nominal maximum of 8, so a rarer under-count run
-  closes via the base adapter's own strict count check (``InvalidOutput``)
-  rather than an invented pad -- the same treatment wave 9's cluster-cover
-  short bets receive from ``_ticket``.
+  deduplication can drop the enhanced tail); the adapter preserves that
+  native 6-8 ticket output range and resolves each execution's actual count.
 * ``legacy_biglotto__quick_ml_predict__8b7ba0b52e2d`` -- donor
   ``tools/quick_ml_predict.py``, ``QuickMLPredictor.predict_advanced_ensemble``
   plus ``predict_smart_hybrid``. Two tickets, recent-first history. The
@@ -89,6 +86,7 @@ from collections import Counter, defaultdict
 from itertools import combinations
 
 from lottolab.domain.draws import LotteryType
+from lottolab.domain.historical_replay import ReplayDraw, ReplayStrategy
 from lottolab.strategies.adapters.base import CausalDrawRow, PortfolioBetAdapter
 
 _MIN_NUMBER = 1
@@ -805,9 +803,8 @@ class BigLottoSocialWisdomPredictorAdapter(PortfolioBetAdapter):
 
 class BigLottoNegativeSelectionBiglottoAdapter(PortfolioBetAdapter):
     """History-native negative-selection + co-occurrence-cluster generator;
-    nominal 8 tickets (4 base + up to 4 enhanced), data-dependent short runs
-    close via the base adapter's own strict ticket-count check (see module
-    docstring)."""
+    nominal 8 tickets (4 base + up to 4 enhanced), with its native 6-8 ticket
+    cardinality resolved from each causal execution (see module docstring)."""
 
     strategy_id = "legacy_biglotto__negative_selection_biglotto__98f860c52cc2"
     strategy_name = "大樂透負向篩選（增強版）"  # noqa: RUF001
@@ -815,6 +812,27 @@ class BigLottoNegativeSelectionBiglottoAdapter(PortfolioBetAdapter):
     min_history = 1
     supported_lottery_types = (LotteryType.BIG_LOTTO,)
     native_ticket_count = 8
+    minimum_native_ticket_count = 6
+    maximum_native_ticket_count = 8
+
+    def expected_native_ticket_count(
+        self,
+        strategy: ReplayStrategy,
+        history: tuple[ReplayDraw, ...],
+        target: ReplayDraw,
+    ) -> int:
+        """Resolve this target's donor-native count from its causal history."""
+
+        del strategy, target
+        causal_history = tuple(
+            CausalDrawRow(
+                draw=draw.draw_number,
+                date=draw.draw_date.isoformat(),
+                numbers=draw.main_numbers,
+            )
+            for draw in history
+        )
+        return len(self.get_bets(causal_history, LotteryType.BIG_LOTTO))
 
     def _predict_all(
         self,

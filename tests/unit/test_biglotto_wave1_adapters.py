@@ -834,6 +834,9 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "legacy_biglotto__orthogonal_2bet_optimizer__aa51b0e5e4a4",
         "legacy_biglotto__biglotto_2bet_hedging__07a3aa455074",
         "power_graph_synergy_seed42_2bet",
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
     }
 
 

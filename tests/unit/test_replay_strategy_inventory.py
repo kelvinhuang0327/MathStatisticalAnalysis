@@ -76,6 +76,9 @@ _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
 }
+_QUICK_ML_V2_IDENTITIES = {
+    (LotteryType.BIG_LOTTO, "research_biglotto__quick_ml_corrected_successor_v2", "v2")
+}
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -105,7 +108,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         )
     }
     native_identities = (
-        _NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES
+        _NATIVE_K235_IDENTITIES
+        | _WEIGHTED_SUBSET_IDENTITIES
+        | _DISJOINT_REPAIR_IDENTITIES
+        | _QUICK_ML_V2_IDENTITIES
     )
     native_identity_count = len(native_identities)
     added_identities = (
@@ -124,13 +130,18 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert native_identity_count == 16
+    assert native_identity_count == 17
     assert len(eh5_identities) == 5
-    assert len(added_identities) == seed_identity_count + 3 + 16 + 5 + 3
-    # Four registered successors each add a production-catalog and adapter-code
-    # source row; Zone Momentum already exists in the baseline, so only three
-    # identities are new and five observations exceed the unique-identity delta.
-    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 5
+    assert len(added_identities) == (
+        seed_identity_count
+        + len(era_identities)
+        + native_identity_count
+        + len(eh5_identities)
+        + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+    )
+    # Quick ML v2 adds a duplicate source row; the four registered successors
+    # add eight source rows for three new identities (Zone Momentum was known).
+    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
     assert actual_identity_set == preserved_main_identities | added_identities
@@ -139,7 +150,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         "d57aff547491e137fa31bdd509177ad64abdaa18311a07914cf9c46780653809"
     )
     assert len(inventory.executable_items) == 224 + native_identity_count + 4
-    assert inventory.unresolved_source_count == 9
+    assert inventory.unresolved_source_count == 10
     assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
     assert source_counts["B649_RESEARCH_CATALOG"].source_identity_count == 221
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
@@ -148,8 +159,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count == 10 + native_identity_count
     )
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 110
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 111
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == 50
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
@@ -207,7 +218,12 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
         ReplayDataStatus.REBUILDABLE: 224
-        + len(_NATIVE_K235_IDENTITIES | _WEIGHTED_SUBSET_IDENTITIES | _DISJOINT_REPAIR_IDENTITIES)
+        + len(
+            _NATIVE_K235_IDENTITIES
+            | _WEIGHTED_SUBSET_IDENTITIES
+            | _DISJOINT_REPAIR_IDENTITIES
+            | _QUICK_ML_V2_IDENTITIES
+        )
         + 4,
         ReplayDataStatus.ARTIFACT_ONLY: 135,
         ReplayDataStatus.REJECTED: 74,

@@ -11,6 +11,8 @@ from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
 
+pytestmark = pytest.mark.synthetic
+
 
 def test_inventory_capabilities_match_real_worker_bindings() -> None:
     inventory = load_replay_strategy_inventory()
@@ -50,6 +52,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "research_causal_weighted_subset_odds_k3",
             "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_biglotto__quick_ml_corrected_successor_v2",
+            "v2",
+        ),
         *(
             (LotteryType.BIG_LOTTO, f"{strategy_id}__disjoint_repair_v1", "v1")
             for strategy_id in (
@@ -82,11 +89,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
-    assert len(expected_new_identities) == 20
+    assert len(expected_new_identities) == 21
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 20
-    assert len(expected_new_identities & set(engine)) == 20
+    assert len(expected_new_identities & exposed) == 21
+    assert len(expected_new_identities & set(engine)) == 21
     assert len(exposed) == 211 + len(expected_new_identities)
     assert len(exposed - expected_new_identities) == 211
     for identity, binding in engine.items():

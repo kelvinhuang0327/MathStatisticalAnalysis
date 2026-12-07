@@ -36,7 +36,7 @@ from lottolab.interfaces.cli.biglotto_multi_ticket_backtest import (
     REPORT_JSON_FILENAME,
     TOP10_CSV_FILENAME,
     UNIVERSE_CSV_FILENAME,
-    _report_files,
+    _report_files,  # pyright: ignore[reportPrivateUsage]
 )
 from lottolab.interfaces.cli.main import app
 

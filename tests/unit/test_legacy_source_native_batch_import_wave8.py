@@ -27,7 +27,7 @@ from lottolab.infrastructure.legacy_source_native_batch_import_wave8 import (
 from lottolab.interfaces.cli.biglotto_multi_ticket_backtest import (
     EXECUTION_AUDIT_CSV_FILENAME,
     REPORT_JSON_FILENAME,
-    _report_files,
+    _report_files,  # pyright: ignore[reportPrivateUsage]
 )
 from lottolab.interfaces.cli.main import app
 

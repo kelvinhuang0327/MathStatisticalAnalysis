@@ -373,26 +373,30 @@ def _report_files(report: dict[str, object]) -> dict[str, bytes]:
         "portfolio_derivation",
     )
     audit_rows = report.get("execution_audit")
-    execution_audit_rows = audit_rows
+    execution_audit_rows: object | None = audit_rows
     if isinstance(audit_rows, list) and any(
-        isinstance(row, dict) and "candidate_combination_count" in row for row in audit_rows
+        isinstance(row, dict) and "candidate_combination_count" in cast(dict[str, object], row)
+        for row in cast(list[object], audit_rows)
     ):
         execution_audit_fields = (
             *execution_audit_fields[:8],
             "candidate_combination_count",
             *execution_audit_fields[8:],
         )
-        execution_audit_rows = [
-            {
-                **row,
-                "candidate_combination_count": "null",
-            }
-            if isinstance(row, dict)
-            and "candidate_combination_count" in row
-            and row["candidate_combination_count"] is None
-            else row
-            for row in audit_rows
-        ]
+        execution_audit_rows = cast(
+            list[object],
+            [
+                {
+                    **cast(dict[str, object], row),
+                    "candidate_combination_count": "null",
+                }
+                if isinstance(row, dict)
+                and "candidate_combination_count" in cast(dict[str, object], row)
+                and cast(dict[str, object], row)["candidate_combination_count"] is None
+                else row
+                for row in cast(list[object], audit_rows)
+            ],
+        )
     return {
         REPORT_JSON_FILENAME: _canonical_json_bytes(report),
         UNIVERSE_CSV_FILENAME: _csv_bytes(

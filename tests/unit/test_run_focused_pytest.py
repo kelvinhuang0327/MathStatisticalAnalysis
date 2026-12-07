@@ -1,0 +1,650 @@
+"""Focused behavior tests for the repository pytest helper."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HELPER = REPO_ROOT / "tools" / "run_focused_pytest.sh"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+REQUIRED_PYTHON = Path(
+    os.environ.get(
+        "MSA_PYTHON_EXECUTABLE",
+        "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python",
+    )
+)
+
+
+def _run_helper(
+    *arguments: str,
+    tmpdir: Path | None,
+    extra_environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    environment = {**os.environ, **(extra_environment or {})}
+    if tmpdir is None:
+        environment.pop("TMPDIR", None)
+    else:
+        environment["TMPDIR"] = str(tmpdir)
+    if "PYTEST_ADDOPTS" not in (extra_environment or {}):
+        environment.pop("PYTEST_ADDOPTS", None)
+    return subprocess.run(
+        [str(HELPER), *arguments],
+        cwd=REPO_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _reported_basetemp(stdout: str) -> Path:
+    prefix = "MSA_PYTEST_BASETEMP="
+    matches = [line.removeprefix(prefix) for line in stdout.splitlines() if line.startswith(prefix)]
+    assert len(matches) == 1, stdout
+    return Path(matches[0])
+
+
+def _require_tmp_path_outside_system_temp_roots(tmp_path: Path) -> None:
+    resolved = tmp_path.resolve()
+    for root in (Path("/tmp").resolve(), Path("/var/tmp").resolve()):
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        pytest.skip(
+            "這個測試需要位於 /tmp 與 /var/tmp 之外的 pytest tmp_path（預設 macOS 暫存區）"  # noqa: RUF001
+        )
+
+
+def test_rejects_pytest_addopts_before_test_execution_or_temp_creation(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_addopts_probe.py"
+    probe.write_text(
+        "def test_first_fails():\n    assert False\n\ndef test_second_passes():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper(
+        str(probe),
+        tmpdir=scratch,
+        extra_environment={"PYTEST_ADDOPTS": "-x"},
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 64
+    assert "PYTEST_ADDOPTS is not accepted" in output
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert list(scratch.iterdir()) == []
+    assert "2 items" not in output
+
+
+def test_rejects_non_system_tmpdir_symlink_before_mktemp(tmp_path: Path) -> None:
+    _require_tmp_path_outside_system_temp_roots(tmp_path)
+    fake_system_root = tmp_path / "synthetic-system-temp"
+    fake_system_root.mkdir()
+    non_system_data = tmp_path / "synthetic-external-data"
+    non_system_data.mkdir()
+    sentinel = non_system_data / "keep.txt"
+    sentinel.write_text("preserve\n", encoding="utf-8")
+    unsafe_tmpdir = tmp_path / "custom-tmpdir-link"
+    unsafe_tmpdir.symlink_to(non_system_data, target_is_directory=True)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_mktemp_log = tmp_path / "fake-mktemp-args.txt"
+
+    fake_uname = fake_bin / "uname"
+    fake_uname.write_text("#!/bin/sh\nprintf 'Darwin\\n'\n", encoding="utf-8")
+    fake_uname.chmod(0o755)
+    fake_getconf = fake_bin / "getconf"
+    fake_getconf.write_text(
+        "#!/bin/sh\n"
+        'test "$1" = DARWIN_USER_TEMP_DIR || exit 2\n'
+        "printf '%s\\n' \"$FAKE_SYSTEM_TEMP_ROOT\"\n",
+        encoding="utf-8",
+    )
+    fake_getconf.chmod(0o755)
+    fake_mktemp = fake_bin / "mktemp"
+    fake_mktemp.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$FAKE_MKTEMP_LOG"\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_mktemp.chmod(0o755)
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=unsafe_tmpdir,
+        extra_environment={
+            "FAKE_SYSTEM_TEMP_ROOT": str(fake_system_root),
+            "FAKE_MKTEMP_LOG": str(fake_mktemp_log),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+
+    assert result.returncode == 73
+    assert "TMPDIR must resolve beneath an operating-system temp root" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert not fake_mktemp_log.exists()
+    assert sentinel.read_text(encoding="utf-8") == "preserve\n"
+    assert list(non_system_data.iterdir()) == [sentinel]
+
+
+def _fake_linux_temp_commands(tmp_path: Path) -> tuple[Path, Path]:
+    fake_bin = tmp_path / "fake-linux-bin"
+    fake_bin.mkdir()
+    fake_uname = fake_bin / "uname"
+    fake_uname.write_text("#!/bin/sh\nprintf 'Linux\\n'\n", encoding="utf-8")
+    fake_uname.chmod(0o755)
+    fake_mktemp_log = tmp_path / "fake-linux-mktemp-args.txt"
+    fake_mktemp = fake_bin / "mktemp"
+    fake_mktemp.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$FAKE_MKTEMP_LOG"\nexit 1\n',
+        encoding="utf-8",
+    )
+    fake_mktemp.chmod(0o755)
+    return fake_bin, fake_mktemp_log
+
+
+def test_linux_system_tmp_root_reaches_mktemp_without_writing_root(tmp_path: Path) -> None:
+    fake_bin, fake_mktemp_log = _fake_linux_temp_commands(tmp_path)
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=Path("/tmp"),
+        extra_environment={
+            "FAKE_MKTEMP_LOG": str(fake_mktemp_log),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+
+    assert result.returncode == 70
+    assert fake_mktemp_log.is_file()
+    assert f"{Path('/tmp').resolve()}/msa-pytest.XXXXXX" in fake_mktemp_log.read_text(
+        encoding="utf-8"
+    )
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+
+
+def test_linux_rejects_external_tmpdir_and_preserves_sentinel(tmp_path: Path) -> None:
+    _require_tmp_path_outside_system_temp_roots(tmp_path)
+    fake_bin, fake_mktemp_log = _fake_linux_temp_commands(tmp_path)
+    external_data = tmp_path / "linux-external-data"
+    external_data.mkdir()
+    sentinel = external_data / "keep.txt"
+    sentinel.write_text("preserve\n", encoding="utf-8")
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=external_data,
+        extra_environment={
+            "FAKE_MKTEMP_LOG": str(fake_mktemp_log),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+
+    assert result.returncode == 73
+    assert "TMPDIR must resolve beneath an operating-system temp root" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert not fake_mktemp_log.exists()
+    assert sentinel.read_text(encoding="utf-8") == "preserve\n"
+    assert list(external_data.iterdir()) == [sentinel]
+
+
+def _shared_main_checkout_root() -> Path:
+    result = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    common_dir = Path(result.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = REPO_ROOT / common_dir
+    return common_dir.resolve().parent
+
+
+def test_requires_at_least_one_focused_target(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    result = _run_helper(tmpdir=scratch)
+
+    assert result.returncode == 64
+    assert "Usage:" in result.stderr
+    assert list(scratch.iterdir()) == []
+
+
+def test_unset_tmpdir_uses_the_default_system_temp_root(tmp_path: Path) -> None:
+    probe = tmp_path / "test_default_tmpdir_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper(str(probe), tmpdir=None)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    basetemp = _reported_basetemp(result.stdout).resolve()
+    assert basetemp.is_dir()
+    assert basetemp.is_relative_to(Path("/tmp").resolve())
+
+
+@pytest.mark.parametrize(
+    ("arguments", "rejected_argument"),
+    [
+        (("--basetemp={caller_data}",), "--basetemp={caller_data}"),
+        (("--basetemp", "{caller_data}"), "--basetemp"),
+        (("-p", "no:cacheprovider"), "-p"),
+        (("-pno:cacheprovider",), "-pno:cacheprovider"),
+        (("-o", "addopts="), "-o"),
+        (("-c", "/dev/null"), "-c"),
+        (("--rootdir=/",), "--rootdir=/"),
+        (("--confcutdir=/",), "--confcutdir=/"),
+        (("--cache-clear",), "--cache-clear"),
+        (("-xq",), "-xq"),
+        (("-kfoo",), "-kfoo"),
+        (("--",), "--"),
+    ],
+)
+def test_rejects_options_before_they_can_override_safety_settings(
+    tmp_path: Path,
+    arguments: tuple[str, ...],
+    rejected_argument: str,
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    caller_data = tmp_path / "caller-data"
+    caller_data.mkdir()
+    sentinel = caller_data / "keep.txt"
+    sentinel.write_text("caller-owned\n", encoding="utf-8")
+    probe = tmp_path / "test_option_rejection_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+    resolved_arguments = tuple(argument.format(caller_data=caller_data) for argument in arguments)
+    resolved_rejected_argument = rejected_argument.format(caller_data=caller_data)
+
+    result = _run_helper(
+        *resolved_arguments,
+        str(probe),
+        tmpdir=scratch,
+    )
+
+    assert result.returncode == 64
+    assert "pytest options are not accepted" in result.stderr
+    assert resolved_rejected_argument in result.stderr
+    assert sentinel.read_text(encoding="utf-8") == "caller-owned\n"
+    assert list(scratch.iterdir()) == []
+    assert list(caller_data.iterdir()) == [sentinel]
+
+
+@pytest.mark.parametrize("arguments", [("-q",), ("-k", "foo")])
+def test_rejects_options_without_a_focused_target(
+    tmp_path: Path, arguments: tuple[str, ...]
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    result = _run_helper(*arguments, tmpdir=scratch)
+
+    assert result.returncode == 64
+    assert "Usage:" in result.stderr
+    assert "-k <condition>" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("option", ["-k", "-m"])
+def test_rejects_filter_option_without_a_condition(tmp_path: Path, option: str) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    result = _run_helper(option, tmpdir=scratch)
+
+    assert result.returncode == 64
+    assert f"pytest option {option} requires a condition value" in result.stderr
+    assert "Usage:" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert list(scratch.iterdir()) == []
+
+
+def test_allows_safe_short_options_with_a_probe_target(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_safe_options_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper("-q", "-x", "-v", str(probe), tmpdir=scratch)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MSA_PYTEST_BASETEMP=" in result.stdout
+
+
+def test_k_condition_selects_only_the_named_probe_test(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_k_filter_probe.py"
+    probe.write_text(
+        "def test_selected_by_k_condition():\n    assert True\n\n"
+        "def test_excluded_by_k_condition():\n    assert False\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper("-k", "selected_by_k_condition", str(probe), tmpdir=scratch)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+    assert "1 deselected" in result.stdout
+
+
+def test_m_condition_selects_only_the_matching_probe_test(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_m_filter_probe.py"
+    probe.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.slow\n"
+        "def test_excluded_by_marker():\n    assert False\n\n"
+        "def test_unmarked_selected():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper("-m", "not slow", str(probe), tmpdir=scratch)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+    assert "1 deselected" in result.stdout
+
+
+def test_k_condition_starting_with_dash_is_passed_through(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_dash_k_condition_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper("-k", "-not-a-valid-test-name", str(probe), tmpdir=scratch)
+
+    assert result.returncode != 64
+    assert "MSA_PYTEST_BASETEMP=" in result.stdout
+
+
+def test_requires_an_absolute_interpreter_override(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTHON_EXECUTABLE": "python"},
+    )
+
+    assert result.returncode == 64
+    assert "must be an absolute interpreter path" in result.stderr
+    assert list(scratch.iterdir()) == []
+
+
+def test_rejects_missing_interpreter_override(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    missing = tmp_path / "missing-python"
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTHON_EXECUTABLE": str(missing)},
+    )
+
+    assert result.returncode == 70
+    assert str(missing) in result.stderr
+    assert list(scratch.iterdir()) == []
+
+
+def test_rejects_interpreter_that_fails_python_313_check(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    incompatible = tmp_path / "incompatible-python"
+    incompatible.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    incompatible.chmod(0o755)
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTHON_EXECUTABLE": str(incompatible)},
+    )
+
+    assert result.returncode == 70
+    assert "required Python 3.13 interpreter is unavailable" in result.stderr
+    assert list(scratch.iterdir()) == []
+
+
+def test_rejects_tmpdir_inside_repository_without_creating_basetemp() -> None:
+    repository_data = REPO_ROOT / ".task-data"
+    unsafe_tmpdir = repository_data if repository_data.is_dir() else REPO_ROOT
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=unsafe_tmpdir,
+    )
+
+    assert result.returncode == 73
+    assert "TMPDIR must resolve outside the repository" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+
+
+def test_rejects_tmpdir_at_shared_main_checkout(tmp_path: Path) -> None:
+    main_checkout = _shared_main_checkout_root()
+    assert main_checkout.is_dir()
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=main_checkout,
+    )
+
+    assert result.returncode == 73
+    if main_checkout == REPO_ROOT.resolve():
+        assert "TMPDIR must resolve outside the repository" in result.stderr
+    else:
+        assert "TMPDIR must resolve outside every registered worktree" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+
+
+def test_resolves_tmpdir_symlink_before_worktree_boundary_check(tmp_path: Path) -> None:
+    main_checkout = _shared_main_checkout_root()
+    symlink_tmpdir = tmp_path / "linked-main-checkout"
+    symlink_tmpdir.symlink_to(main_checkout, target_is_directory=True)
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=symlink_tmpdir,
+    )
+
+    assert result.returncode == 73
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+
+
+def test_checks_final_nul_terminated_worktree_record_inside_pipeline(tmp_path: Path) -> None:
+    registered_worktree = tmp_path / "registered-worktree"
+    registered_worktree.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\nprintf 'worktree %s\\000HEAD abc\\000branch refs/heads/test\\000' "
+        '"$FAKE_WORKTREE_PATH"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=registered_worktree,
+        extra_environment={
+            "FAKE_WORKTREE_PATH": str(registered_worktree),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+
+    assert result.returncode == 73
+    assert "TMPDIR must resolve outside every registered worktree" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert list(registered_worktree.iterdir()) == []
+
+
+def test_ci_job_interpreter_reaches_independent_contract_and_suite_steps(
+    tmp_path: Path,
+) -> None:
+    workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+    backend_match = re.search(
+        r"(?ms)^  backend:\n(?P<job>.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)",
+        workflow,
+    )
+    assert backend_match is not None
+    backend_job = backend_match.group("job")
+    env_match = re.search(
+        r"(?ms)^    env:\n(?P<env>(?:^      [^\n]*\n)+)",
+        backend_job,
+    )
+    assert env_match is not None
+    assert "UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv" in env_match.group("env")
+    assert "MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python" in env_match.group(
+        "env"
+    )
+
+    sync_index = backend_job.index("- run: uv sync --frozen --extra research --python 3.13.8")
+    contract_index = backend_job.index("- name: Test focused pytest launcher contract")
+    suite_index = backend_job.index('uv run pytest "${remaining_args[@]}"')
+    assert sync_index < contract_index < suite_index
+
+    probe = tmp_path / "test_actions_step_environment.py"
+    probe.write_text(
+        "import os\n"
+        "import sys\n"
+        "\n"
+        "def test_job_python_pin():\n"
+        "    assert os.path.isabs(os.environ['MSA_PYTHON_EXECUTABLE'])\n"
+        "    assert os.path.samefile(sys.executable, os.environ['MSA_PYTHON_EXECUTABLE'])\n"
+        "    assert sys.version_info[:2] == (3, 13)\n",
+        encoding="utf-8",
+    )
+
+    inherited_environment = dict(os.environ)
+    inherited_environment.pop("MSA_PYTHON_EXECUTABLE", None)
+    local_uv_equivalent = str(REQUIRED_PYTHON)
+    for step_name in ("contract", "remaining suite"):
+        step_tmp = tmp_path / f"{step_name.replace(' ', '-')}-tmp"
+        step_tmp.mkdir()
+        # GitHub Actions starts a fresh shell per run step; construct each env anew.
+        step_environment = {
+            **inherited_environment,
+            "MSA_PYTHON_EXECUTABLE": local_uv_equivalent,
+            "TMPDIR": str(step_tmp),
+        }
+        result = subprocess.run(
+            [str(HELPER), str(probe)],
+            cwd=REPO_ROOT,
+            env=step_environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"{step_name}: {result.stdout}{result.stderr}"
+
+
+def test_rejects_task_data_path_without_modifying_existing_contents(tmp_path: Path) -> None:
+    task_data = tmp_path / ".task-data"
+    task_data.mkdir()
+    sentinel = task_data / "existing-receipt.txt"
+    sentinel.write_text("keep this receipt\n", encoding="utf-8")
+
+    result = _run_helper(
+        "tests/unit/test_run_focused_pytest.py",
+        tmpdir=task_data,
+    )
+
+    assert result.returncode == 73
+    assert "TMPDIR must not resolve into a .task-data path" in result.stderr
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert sentinel.read_text(encoding="utf-8") == "keep this receipt\n"
+    assert list(task_data.iterdir()) == [sentinel]
+
+
+def test_runs_multiple_targets_with_required_environment_and_receipt_path(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    sentinel = scratch / "caller-owned.txt"
+    sentinel.write_text("preserve me\n", encoding="utf-8")
+    observation = tmp_path / "observation.json"
+    probe = tmp_path / "test_helper_probe.py"
+    probe.write_text(
+        """
+import json
+import os
+import sys
+from pathlib import Path
+
+import lottolab
+
+
+def test_environment(pytestconfig):
+    observation = {
+        "basetemp": str(pytestconfig.option.basetemp),
+        "cacheprovider_loaded": pytestconfig.pluginmanager.hasplugin("cacheprovider"),
+        "executable": sys.executable,
+        "python_version": list(sys.version_info[:2]),
+        "lottolab_file": lottolab.__file__,
+        "pythonpath": os.environ.get("PYTHONPATH"),
+        "dont_write_bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),
+        "cwd": str(Path.cwd()),
+    }
+    Path(os.environ["FOCUSED_PYTEST_OBSERVATION"]).write_text(json.dumps(observation))
+
+
+def test_second_target():
+    assert True
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    result = _run_helper(
+        f"{probe}::test_environment",
+        f"{probe}::test_second_target",
+        tmpdir=scratch,
+        extra_environment={
+            "FOCUSED_PYTEST_OBSERVATION": str(observation),
+            "MSA_PYTHON_EXECUTABLE": str(REQUIRED_PYTHON),
+        },
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    reported_basetemp = _reported_basetemp(result.stdout)
+    observed = cast(dict[str, Any], json.loads(observation.read_text(encoding="utf-8")))
+    assert reported_basetemp.parent == scratch
+    assert reported_basetemp.name.startswith("msa-pytest.")
+    assert reported_basetemp.is_dir()
+    assert observed["basetemp"] == str(reported_basetemp)
+    assert observed["cacheprovider_loaded"] is False
+    assert Path(observed["executable"]).samefile(REQUIRED_PYTHON)
+    assert observed["python_version"] == [3, 13]
+    assert observed["pythonpath"] == str(REPO_ROOT / "src")
+    assert observed["dont_write_bytecode"] == "1"
+    assert Path(observed["lottolab_file"]).is_relative_to(REPO_ROOT / "src")
+    assert Path(observed["cwd"]) == REPO_ROOT
+    assert sentinel.read_text(encoding="utf-8") == "preserve me\n"
+
+
+def test_preserves_pytest_failure_status(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_failing_probe.py"
+    probe.write_text("def test_failure():\n    assert False\n", encoding="utf-8")
+
+    result = _run_helper(str(probe), tmpdir=scratch)
+
+    assert result.returncode == 1
+    basetemp = _reported_basetemp(result.stdout)
+    assert basetemp.is_dir()

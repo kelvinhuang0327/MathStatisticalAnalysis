@@ -112,3 +112,56 @@ def test_exact_coverage_rejects_negative_ticket_count() -> None:
 def test_exact_coverage_rejects_ticket_count_exceeding_total() -> None:
     with pytest.raises(ValueError, match="cannot exceed"):
         exact_random_portfolio_coverage(9, 3, 0, 1000)
+
+
+def _fixed_portfolio_coverage(
+    pool_size: int,
+    draw_size: int,
+    minimum_matches: int,
+    portfolio: tuple[tuple[int, ...], ...],
+) -> Fraction:
+    draws = itertools.combinations(range(1, pool_size + 1), draw_size)
+    hits = 0
+    for draw in draws:
+        winning = set(draw)
+        if any(len(set(ticket) & winning) >= minimum_matches for ticket in portfolio):
+            hits += 1
+    return Fraction(hits, math.comb(pool_size, draw_size))
+
+
+def test_fixed_portfolios_with_equal_ticket_count_can_have_different_coverage() -> None:
+    overlapping = ((1, 2, 3), (1, 2, 4))
+    disjoint = ((1, 2, 3), (4, 5, 6))
+
+    overlap_coverage = _fixed_portfolio_coverage(7, 3, 2, overlapping)
+    disjoint_coverage = _fixed_portfolio_coverage(7, 3, 2, disjoint)
+
+    assert len(overlapping) == len(disjoint) == 2
+    assert overlap_coverage == Fraction(19, 35)
+    assert disjoint_coverage == Fraction(26, 35)
+    assert overlap_coverage != disjoint_coverage
+
+
+def test_random_portfolio_baseline_is_average_over_fixed_portfolios() -> None:
+    tickets = tuple(itertools.combinations(range(1, 8), 3))
+    portfolios = tuple(itertools.combinations(tickets, 2))
+    fixed_coverages = tuple(
+        _fixed_portfolio_coverage(7, 3, 2, portfolio) for portfolio in portfolios
+    )
+
+    mean_fixed_coverage = sum(fixed_coverages, start=Fraction(0)) / len(fixed_coverages)
+
+    assert len(portfolios) == math.comb(len(tickets), 2) == 595
+    assert mean_fixed_coverage == Fraction(52, 85)
+    assert exact_random_portfolio_coverage(7, 3, 2, 2) == mean_fixed_coverage
+
+
+def test_fixed_portfolio_coverage_is_invariant_to_bijective_relabeling() -> None:
+    portfolio = ((1, 2, 3), (1, 2, 4))
+    relabel = {number: 8 - number for number in range(1, 8)}
+    relabeled_portfolio = tuple(
+        tuple(sorted(relabel[number] for number in ticket)) for ticket in portfolio
+    )
+
+    assert _fixed_portfolio_coverage(7, 3, 2, portfolio) == Fraction(19, 35)
+    assert _fixed_portfolio_coverage(7, 3, 2, relabeled_portfolio) == Fraction(19, 35)

@@ -28,6 +28,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
+import lottolab.evidence.models as evidence_models
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.lottery_rules import (
     LOTTERY_RULE_CONTRACTS,
@@ -69,6 +70,109 @@ PROTECTED_RELATIVE_PATHS: tuple[str, ...] = ("docs/ownerinit.md", ".local")
 #: reference SYNTHETIC_ADDITIONAL_ROOTS.
 CANONICAL_DRAFT_ALLOWED_ROOTS: tuple[str, ...] = ("contracts/evidence",)
 SYNTHETIC_ADDITIONAL_ROOTS: tuple[str, ...] = ("tests/fixtures/evidence",)
+
+# Every model field ending in ``_definition_path`` must have an explicit
+# semantic-validator route. The route is checked against the model schema at
+# validation time and is marked when its handler actually runs.
+_FEATURE_DEFINITION_PATH_ROUTE = ("StrategyEvaluationEvidence", "feature_definition_path")
+_METRIC_DEFINITION_PATH_ROUTE = ("MetricResult", "metric_definition_path")
+_DATASET_DEFINITION_PATH_ROUTE = ("DatasetProvenance", "source_definition_path")
+_HASHED_DEFINITION_PATH_HANDLER = "resolve_and_hash"
+_DATASET_PROVENANCE_HANDLER = "verify_dataset_provenance"
+_DEFINITION_PATH_ROUTE_HANDLERS: dict[tuple[str, str], str] = {
+    _FEATURE_DEFINITION_PATH_ROUTE: _HASHED_DEFINITION_PATH_HANDLER,
+    _METRIC_DEFINITION_PATH_ROUTE: _HASHED_DEFINITION_PATH_HANDLER,
+    _DATASET_DEFINITION_PATH_ROUTE: _DATASET_PROVENANCE_HANDLER,
+}
+
+
+def _model_definition_path_fields() -> frozenset[tuple[str, str]]:
+    """Return all definition-path fields declared by evidence models."""
+
+    fields: set[tuple[str, str]] = set()
+    for model in vars(evidence_models).values():
+        if (
+            not isinstance(model, type)
+            or model.__module__ != evidence_models.__name__
+            or not issubclass(model, BaseModel)
+        ):
+            continue
+        fields.update(
+            (model.__name__, field_name)
+            for field_name in model.model_fields
+            if field_name.endswith("_definition_path")
+        )
+    return frozenset(fields)
+
+
+def _definition_path_routes_in_model_graph(*roots: BaseModel | None) -> set[tuple[str, str]]:
+    """Return definition-path routes present in the supplied model instances."""
+
+    routes: set[tuple[str, str]] = set()
+    visited_objects: set[int] = set()
+
+    def visit(value: object) -> None:
+        if isinstance(value, BaseModel):
+            object_id = id(value)
+            if object_id in visited_objects:
+                return
+            visited_objects.add(object_id)
+            model = type(value)
+            for field_name in model.model_fields:
+                if field_name.endswith("_definition_path"):
+                    routes.add((model.__name__, field_name))
+                try:
+                    field_value = getattr(value, field_name)
+                except AttributeError:
+                    continue
+                visit(field_value)
+            return
+
+        if isinstance(value, (dict, tuple, list, set, frozenset)):
+            object_id = id(value)
+            if object_id in visited_objects:
+                return
+            visited_objects.add(object_id)
+            values = value.values() if isinstance(value, dict) else value
+            for field_value in values:
+                visit(field_value)
+
+    for root in roots:
+        if root is not None:
+            visit(root)
+    return routes
+
+
+def _assert_definition_path_routes_match_models() -> None:
+    declared = _model_definition_path_fields()
+    registered = frozenset(_DEFINITION_PATH_ROUTE_HANDLERS)
+    if declared != registered:
+        missing = sorted(declared - registered)
+        stale = sorted(registered - declared)
+        raise RuntimeError(
+            "definition-path routes do not match evidence model fields "
+            f"(unregistered={missing!r}, stale={stale!r})"
+        )
+
+
+class _DefinitionPathRouteCoverage:
+    def __init__(self) -> None:
+        self.visited: set[tuple[str, str]] = set()
+
+    def visit(self, route: tuple[str, str], handler: str) -> None:
+        registered_handler = _DEFINITION_PATH_ROUTE_HANDLERS.get(route)
+        if registered_handler != handler:
+            raise RuntimeError(
+                "definition-path route is not registered for the executing handler "
+                f"({route[0]}.{route[1]})"
+            )
+        self.visited.add(route)
+
+    def assert_complete(self, expected: set[tuple[str, str]]) -> None:
+        missing = sorted(expected - self.visited)
+        if missing:
+            raise RuntimeError(f"registered definition-path handlers did not run: {missing!r}")
+
 
 #: The provenance boundary admits only these read-only local Git operations.
 #: ``_run_read_only_git`` also disables lazy object fetching and optional locks.
@@ -424,15 +528,11 @@ def _file_metadata(path_status: os.stat_result) -> _FileMetadata:
     )
 
 
-def _status_matches_directory(
-    path_status: os.stat_result, expected: _DirectoryIdentity
-) -> bool:
+def _status_matches_directory(path_status: os.stat_result, expected: _DirectoryIdentity) -> bool:
     return stat.S_ISDIR(path_status.st_mode) and _directory_identity(path_status) == expected
 
 
-def _stat_no_follow(
-    path: str | Path, *, parent_descriptor: int | None = None
-) -> os.stat_result:
+def _stat_no_follow(path: str | Path, *, parent_descriptor: int | None = None) -> os.stat_result:
     if parent_descriptor is None:
         return os.stat(path, follow_symlinks=False)
     return os.stat(path, dir_fd=parent_descriptor, follow_symlinks=False)
@@ -445,13 +545,7 @@ def _open_anchored_directory(
         path_status = _stat_no_follow(path, parent_descriptor=parent_descriptor)
         if not stat.S_ISDIR(path_status.st_mode):
             return None
-        flags = (
-            os.O_RDONLY
-            | os.O_DIRECTORY
-            | os.O_NOFOLLOW
-            | os.O_CLOEXEC
-            | os.O_NONBLOCK
-        )
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
         if parent_descriptor is None:
             descriptor = os.open(path, flags)
         else:
@@ -463,9 +557,8 @@ def _open_anchored_directory(
     try:
         opened_status = os.fstat(descriptor)
         opened_identity = _directory_identity(opened_status)
-        if (
-            not stat.S_ISDIR(opened_status.st_mode)
-            or opened_identity != _directory_identity(path_status)
+        if not stat.S_ISDIR(opened_status.st_mode) or opened_identity != _directory_identity(
+            path_status
         ):
             return None
         keep_descriptor = True
@@ -518,9 +611,7 @@ def _open_git_object_directory_chain(repo_root: Path) -> _GitObjectDirectoryChai
         return None
     common_descriptor, common_identity = common_opened
 
-    objects_opened = _open_anchored_directory(
-        "objects", parent_descriptor=common_descriptor
-    )
+    objects_opened = _open_anchored_directory("objects", parent_descriptor=common_descriptor)
     if objects_opened is None:
         with suppress(OSError):
             os.close(common_descriptor)
@@ -561,9 +652,7 @@ def _git_object_directory_chain_is_stable(chain: _GitObjectDirectoryChain) -> bo
     try:
         common_path_status = _stat_no_follow(chain.common_path)
         common_descriptor_status = os.fstat(chain.common_descriptor)
-        objects_path_status = _stat_no_follow(
-            "objects", parent_descriptor=chain.common_descriptor
-        )
+        objects_path_status = _stat_no_follow("objects", parent_descriptor=chain.common_descriptor)
         objects_descriptor_status = os.fstat(chain.objects_descriptor)
         info_path_status = _stat_no_follow("info", parent_descriptor=chain.objects_descriptor)
         info_descriptor_status = os.fstat(chain.info_descriptor)
@@ -582,9 +671,7 @@ def _git_object_directory_chain_is_stable(chain: _GitObjectDirectoryChain) -> bo
     )
 
 
-def _alternate_configuration_file_is_unsafe(
-    info_descriptor: int, filename: str
-) -> bool:
+def _alternate_configuration_file_is_unsafe(info_descriptor: int, filename: str) -> bool:
     if filename not in _ALTERNATE_METADATA_FILENAMES:
         return True
     try:
@@ -953,6 +1040,7 @@ def verify_dataset_provenance(
     *,
     repo_root: Path,
     evidence_status: EvidenceStatus,
+    route_coverage: _DefinitionPathRouteCoverage | None = None,
 ) -> tuple[list[Finding], list[HashCheck], bool]:
     """Verify dataset provenance and return findings, hash checks, and unverified state.
 
@@ -960,6 +1048,13 @@ def verify_dataset_provenance(
     reachable commit has the declared raw-byte SHA-256. It deliberately does
     not claim that those bytes were normalized into the snapshot correctly.
     """
+
+    _assert_definition_path_routes_match_models()
+    standalone_verification = route_coverage is None
+    coverage = route_coverage if route_coverage is not None else _DefinitionPathRouteCoverage()
+    coverage.visit(_DATASET_DEFINITION_PATH_ROUTE, _DATASET_PROVENANCE_HANDLER)
+    if standalone_verification:
+        coverage.assert_complete(_definition_path_routes_in_model_graph(dataset))
 
     provenance = dataset.source_provenance
     if provenance.kind is DatasetProvenanceKind.SYNTHETIC:
@@ -1031,8 +1126,7 @@ def verify_dataset_provenance(
                     "DATASET_SOURCE_GIT_REPOSITORY_UNAVAILABLE",
                     pointer=_DATASET_SOURCE_OID_POINTER,
                     message=(
-                        "the supplied repository is unavailable for local provenance "
-                        "verification"
+                        "the supplied repository is unavailable for local provenance verification"
                     ),
                 )
             try:
@@ -1047,8 +1141,7 @@ def verify_dataset_provenance(
                     "DATASET_SOURCE_GIT_REPOSITORY_UNAVAILABLE",
                     pointer=_DATASET_SOURCE_OID_POINTER,
                     message=(
-                        "the supplied repository is unavailable for local provenance "
-                        "verification"
+                        "the supplied repository is unavailable for local provenance verification"
                     ),
                 )
 
@@ -1567,6 +1660,7 @@ def _check_metric_results(
     hash_checks: list[HashCheck],
     *,
     repo_root: Path,
+    route_coverage: _DefinitionPathRouteCoverage,
 ) -> bool:
     unverified_any = False
     sample_size_by_unit = {
@@ -1575,6 +1669,7 @@ def _check_metric_results(
     }
 
     for m_index, result in enumerate(evidence.metric_results):
+        route_coverage.visit(_METRIC_DEFINITION_PATH_ROUTE, _HASHED_DEFINITION_PATH_HANDLER)
         pointer_prefix = f"/metric_results/{m_index}"
         raw_bytes, unverified = _check_definition_path_and_hash(
             result.metric_definition_path,
@@ -1884,6 +1979,8 @@ def validate_evidence_artifact(
     dataset: DatasetSnapshot | None,
     canonical_registry: frozenset[str] = frozenset(),
 ) -> ValidationReport:
+    _assert_definition_path_routes_match_models()
+    route_coverage = _DefinitionPathRouteCoverage()
     findings: list[Finding] = []
     hash_checks: list[HashCheck] = []
 
@@ -1934,6 +2031,7 @@ def validate_evidence_artifact(
     records_unverified = _check_records(evidence, findings, hash_checks)
     _check_causality(evidence, findings)
 
+    route_coverage.visit(_FEATURE_DEFINITION_PATH_ROUTE, _HASHED_DEFINITION_PATH_HANDLER)
     feature_bytes, feature_unverified = _check_definition_path_and_hash(
         evidence.feature_definition_path,
         evidence.feature_definition_sha256,
@@ -1945,7 +2043,13 @@ def validate_evidence_artifact(
     )
     del feature_bytes  # foundation task does not interpret feature-definition content
 
-    metric_unverified = _check_metric_results(evidence, findings, hash_checks, repo_root=repo_root)
+    metric_unverified = _check_metric_results(
+        evidence,
+        findings,
+        hash_checks,
+        repo_root=repo_root,
+        route_coverage=route_coverage,
+    )
 
     dataset_unverified = dataset is None
     if dataset is not None:
@@ -1956,16 +2060,18 @@ def validate_evidence_artifact(
             for check in dataset_hash_checks
         )
 
-        provenance_findings, provenance_hash_checks, dataset_unverified = (
-            verify_dataset_provenance(
-                dataset,
-                repo_root=repo_root,
-                evidence_status=evidence.evidence_status,
-            )
+        provenance_findings, provenance_hash_checks, dataset_unverified = verify_dataset_provenance(
+            dataset,
+            repo_root=repo_root,
+            evidence_status=evidence.evidence_status,
+            route_coverage=route_coverage,
         )
         findings.extend(provenance_findings)
         hash_checks.extend(provenance_hash_checks)
         _check_dataset_cross_reference(evidence, dataset, findings)
+
+    expected_definition_path_routes = _definition_path_routes_in_model_graph(evidence, dataset)
+    route_coverage.assert_complete(expected_definition_path_routes)
 
     unverified_provenance = (
         rule_unverified
@@ -2047,8 +2153,7 @@ def validate_evidence_file(
         return ValidationReport(
             schema_valid=report.schema_valid
             and not any(
-                finding.category is FindingCategory.SCHEMA_FAILURE
-                for finding in load_findings
+                finding.category is FindingCategory.SCHEMA_FAILURE for finding in load_findings
             ),
             findings=tuple(load_findings) + report.findings,
             hash_checks=report.hash_checks,

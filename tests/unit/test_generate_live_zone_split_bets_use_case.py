@@ -515,4 +515,8 @@ def test_production_catalog_has_exact_online_strategies_in_append_order() -> Non
         "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6",
         "power_graph_synergy_seed42_2bet",
         "research_biglotto__radical_recorded_causal_successor_v1",
+        "research_biglotto__zone_momentum_complete_v1",
+        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
     ]

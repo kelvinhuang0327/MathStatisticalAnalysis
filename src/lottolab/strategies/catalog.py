@@ -3673,6 +3673,94 @@ _PRODUCTION_DESCRIPTORS = (
             "predictive_advantage_claimed:NO",
         ),
     ),
+    StrategyDescriptor(
+        strategy_id="research_biglotto__zone_momentum_complete_v1",
+        strategy_name="Zone Momentum Complete",
+        version="v1",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_batch15:"
+            "BigLottoZoneMomentumCompleteAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "prior_task:NUMBER2_A_ZONE_MOMENTUM_CAUSAL_SUCCESSOR_20261109_R1",
+            "fallback:largest_prior_omission_gap_then_lowest_number",
+            "historical_scope:B02_TARGET_SET_SHA256_b7f4cff7783d9fb95d1122e8a93a4e882420f689e66c50bb8414e7d57bfa8399",
+            "predictive_advantage_claimed:NO",
+        ),
+    ),
+    StrategyDescriptor(
+        strategy_id="biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+        strategy_name="大樂透 Cluster-Cover 共現分群三注（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoClusterCoverSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__test_cluster_cover__5b43959e7c55@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_18_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+            "predictive_advantage_claimed:NO",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+        strategy_name="大樂透三注智能組合預測器（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoThreeBetOptimizerSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+            "predictive_advantage_claimed:NO",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+        strategy_name="大樂透 ECP 菁英共識池預測器（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:"
+            "BigLottoTestEcpSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__test_ecp__c9d5ac6decdd@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_5_MARKOV_5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+            "predictive_advantage_claimed:NO",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
 )
 
 

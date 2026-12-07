@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       LOTTOLAB_B649_PAIR_RULE_FORWARD_SHADOW_READINESS_ROOT: ${{ github.workspace }}/tests/fixtures/b649_pair_rule_forward_shadow_readiness
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,6 +75,21 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv python install 3.13.8
       - run: uv sync --frozen --extra research --python 3.13.8
+      - name: Test focused pytest launcher contract
+        run: |
+          set -euo pipefail
+          uv run --python 3.13.8 --no-sync python -B -c '
+          import os
+          import sys
+
+          configured = os.environ["MSA_PYTHON_EXECUTABLE"]
+          if not os.path.isabs(configured) or not os.path.samefile(sys.executable, configured):
+              raise SystemExit("MSA_PYTHON_EXECUTABLE does not match the uv project interpreter")
+          if sys.version_info[:2] != (3, 13):
+              raise SystemExit("uv project interpreter is not Python 3.13")
+          '
+          uv run --python 3.13.8 --no-sync \
+            ./tools/run_focused_pytest.sh tests/unit/test_run_focused_pytest.py
       - name: Verify GNU timeout wrapper in uv Python environment
         run: |
           uv run python - <<'PYEOF'

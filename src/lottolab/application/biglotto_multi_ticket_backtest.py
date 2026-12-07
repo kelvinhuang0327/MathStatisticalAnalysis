@@ -107,6 +107,8 @@ class _Execution:
     ordered_portfolio: tuple[Ticket, ...]
     portfolio_derivation: str | None
     candidate_k: int | None
+    candidate_combination_count: int | None
+    candidate_combination_count_present: bool
     combination_count: int | None
 
 
@@ -150,6 +152,21 @@ def _optional_positive_int(
     if type(value) is not int or value <= 0:
         raise MultiTicketBacktestInputError(
             f"{context}: {key} must be absent or a positive integer"
+        )
+    return value
+
+
+def _optional_nonnegative_int(
+    mapping: dict[str, Any],
+    key: str,
+    context: str,
+) -> int | None:
+    value = mapping.get(key)
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise MultiTicketBacktestInputError(
+            f"{context}: {key} must be absent, null, or a non-negative integer"
         )
     return value
 
@@ -443,6 +460,12 @@ def _parse_executions(
                 context,
             )
             candidate_k = _optional_positive_int(row, "candidate_k", context)
+            candidate_combination_count_present = "candidate_combination_count" in row
+            candidate_combination_count = _optional_nonnegative_int(
+                row,
+                "candidate_combination_count",
+                context,
+            )
             combination_count = _optional_positive_int(
                 row,
                 "combination_count",
@@ -461,6 +484,7 @@ def _parse_executions(
                 "portfolio_ticket_count",
                 "portfolio_derivation",
                 "candidate_k",
+                "candidate_combination_count",
                 "combination_count",
             )
             if any(key in row for key in forbidden):
@@ -495,6 +519,8 @@ def _parse_executions(
             ordered_portfolio = ()
             portfolio_derivation = None
             candidate_k = None
+            candidate_combination_count = None
+            candidate_combination_count_present = False
             combination_count = None
 
         executions.append(
@@ -511,6 +537,8 @@ def _parse_executions(
                 ordered_portfolio=ordered_portfolio,
                 portfolio_derivation=portfolio_derivation,
                 candidate_k=candidate_k,
+                candidate_combination_count=candidate_combination_count,
+                candidate_combination_count_present=candidate_combination_count_present,
                 combination_count=combination_count,
             )
         )
@@ -707,6 +735,8 @@ def evaluate_biglotto_multi_ticket_backtest(
                     "portfolio_ticket_count": len(execution.ordered_portfolio),
                 }
             )
+            if execution.candidate_combination_count_present:
+                audit_row["candidate_combination_count"] = execution.candidate_combination_count
         execution_audit.append(audit_row)
 
     metrics: list[dict[str, object]] = []

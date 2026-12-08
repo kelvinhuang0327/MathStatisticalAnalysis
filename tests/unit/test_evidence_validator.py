@@ -23,6 +23,7 @@ import pytest
 from lottolab.domain.lottery_rules import score_big_lotto_ticket
 from lottolab.evidence import canonical_json, validator
 from lottolab.evidence.models import (
+    DatasetProvenance,
     DatasetSnapshot,
     EvidenceStatus,
     EvidenceTrustClass,
@@ -379,13 +380,9 @@ def _observe_git_repository(repo_root: Path) -> tuple[object, ...]:
     config_path = _git_path(repo_root, "--git-path", "config")
     graft_path = _git_path(repo_root, "--git-path", "info/grafts")
     tracked_paths = tuple(
-        path
-        for path in _git(repo_root, "ls-files", "-z").decode("utf-8").split("\0")
-        if path
+        path for path in _git(repo_root, "ls-files", "-z").decode("utf-8").split("\0") if path
     )
-    tracked_files = tuple(
-        (path, _path_state(repo_root / path)) for path in sorted(tracked_paths)
-    )
+    tracked_files = tuple((path, _path_state(repo_root / path)) for path in sorted(tracked_paths))
     lock_inventory = tuple(
         sorted(path.relative_to(common_dir).as_posix() for path in common_dir.rglob("*.lock"))
     )
@@ -493,9 +490,7 @@ def _assert_unsafe_alternate_object_database(
     assert report.canonical_gate_passed is False
 
 
-def _changed_stat_result(
-    path_status: os.stat_result, changed_field: str
-) -> SimpleNamespace:
+def _changed_stat_result(path_status: os.stat_result, changed_field: str) -> SimpleNamespace:
     values: dict[str, int | float] = {
         "st_mode": path_status.st_mode,
         "st_dev": path_status.st_dev,
@@ -560,9 +555,7 @@ def _codes(report: validator.ValidationReport) -> set[str]:
     ],
     ids=("malformed-json", "invalid-utf8"),
 )
-def test_load_evidence_returns_one_sanitized_schema_finding(
-    tmp_path: Path, payload: bytes
-):
+def test_load_evidence_returns_one_sanitized_schema_finding(tmp_path: Path, payload: bytes):
     evidence_path = tmp_path / "malformed-evidence.json"
     evidence_path.write_bytes(payload)
 
@@ -679,10 +672,7 @@ def test_evidence_validation_recomputes_supplied_dataset_intrinsic_hashes(tmp_pa
     report = _validate(evidence, dataset, repo_root)
 
     checks = {check.pointer: check.state for check in report.hash_checks}
-    assert (
-        checks["/dataset_snapshot/dataset_sha256"]
-        is HashVerificationState.VERIFIED_MATCH
-    )
+    assert checks["/dataset_snapshot/dataset_sha256"] is HashVerificationState.VERIFIED_MATCH
     assert (
         checks["/dataset_snapshot/rule_binding/rule_parameters_sha256"]
         is HashVerificationState.VERIFIED_MATCH
@@ -701,10 +691,7 @@ def test_matching_fake_dataset_declarations_cannot_bypass_intrinsic_recomputatio
     assert "DATASET_HASH_MISMATCH" in _codes(report)
     assert "DATASET_REFERENCE_HASH_MISMATCH" not in _codes(report)
     checks = {check.pointer: check.state for check in report.hash_checks}
-    assert (
-        checks["/dataset_snapshot/dataset_sha256"]
-        is HashVerificationState.VERIFIED_MISMATCH
-    )
+    assert checks["/dataset_snapshot/dataset_sha256"] is HashVerificationState.VERIFIED_MISMATCH
     assert report.structurally_valid is False
     assert report.canonical_gate_passed is False
 
@@ -718,14 +705,10 @@ def test_evidence_validation_recomputes_dataset_rule_binding_hash(tmp_path: Path
     report = _validate(evidence, dataset, repo_root)
 
     rule_findings = [
-        finding
-        for finding in report.findings
-        if finding.code == "RULE_PARAMETERS_HASH_MISMATCH"
+        finding for finding in report.findings if finding.code == "RULE_PARAMETERS_HASH_MISMATCH"
     ]
     assert rule_findings
-    assert rule_findings[0].pointer == (
-        "/dataset_snapshot/rule_binding/rule_parameters_sha256"
-    )
+    assert rule_findings[0].pointer == ("/dataset_snapshot/rule_binding/rule_parameters_sha256")
     checks = {check.pointer: check.state for check in report.hash_checks}
     assert (
         checks["/dataset_snapshot/rule_binding/rule_parameters_sha256"]
@@ -949,9 +932,7 @@ def test_local_committed_file_exact_reachable_blob_hash_can_pass_provenance_gate
 
 
 def test_local_source_git_oid_must_name_a_commit_object(tmp_path: Path):
-    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(tmp_path)
     blob_oid = _git(repo_root, "hash-object", source_path).decode("ascii")
     dataset, evidence = _with_local_provenance(
         dataset,
@@ -972,9 +953,7 @@ def test_local_source_git_oid_must_name_a_commit_object(tmp_path: Path):
 
 
 def test_local_source_git_oid_must_be_an_ancestor_of_head(tmp_path: Path):
-    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(tmp_path)
     tree_oid = _git(repo_root, "write-tree").decode("ascii")
     unrelated_commit = _git(
         repo_root, "commit-tree", tree_oid, "-m", "unrelated task-owned commit"
@@ -1045,9 +1024,7 @@ def test_local_source_missing_historical_path_remains_unverified(tmp_path: Path)
 
 
 def test_local_source_declared_sha_mismatch_is_verified_mismatch(tmp_path: Path):
-    dataset, evidence, repo_root, source_path, _source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, _source_bytes = _build_local_committed_pair(tmp_path)
     source_git_oid = _git(repo_root, "rev-parse", "HEAD").decode("ascii")
     dataset, evidence = _with_local_provenance(
         dataset,
@@ -1075,9 +1052,7 @@ def test_local_source_declared_sha_mismatch_is_verified_mismatch(tmp_path: Path)
 
 
 def test_local_source_uses_historical_blob_not_modified_worktree_bytes(tmp_path: Path):
-    dataset, evidence, repo_root, source_path, _source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, _source_bytes = _build_local_committed_pair(tmp_path)
     (repo_root / source_path).write_bytes(b'{"fixture":"modified-working-tree"}\n')
     status_before = _git(repo_root, "status", "--porcelain=v1", "--untracked-files=all")
 
@@ -1335,9 +1310,7 @@ def test_future_git_trace_variable_is_scrubbed_without_creating_destination(
     real_run = subprocess.run
     validator_git_calls = 0
 
-    def recording_run(
-        args: list[str], **kwargs: Any
-    ) -> subprocess.CompletedProcess[bytes]:
+    def recording_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         nonlocal validator_git_calls
         if args[:2] == ["git", "-C"]:
             validator_git_calls += 1
@@ -1401,9 +1374,7 @@ def test_inherited_alternate_object_directory_is_removed_for_positive_and_hostil
     real_run = subprocess.run
     sanitized_calls = 0
 
-    def recording_run(
-        args: list[str], **kwargs: Any
-    ) -> subprocess.CompletedProcess[bytes]:
+    def recording_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         nonlocal sanitized_calls
         if args[:2] == ["git", "-C"]:
             sanitized_calls += 1
@@ -1436,9 +1407,7 @@ def test_inherited_alternate_object_directory_is_removed_for_positive_and_hostil
 
 
 def test_local_git_provenance_ignores_repository_graft_that_forges_ancestry(tmp_path: Path):
-    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(tmp_path)
     head_oid = _git(repo_root, "rev-parse", "HEAD").decode("ascii")
     tree_oid = _git(repo_root, "write-tree").decode("ascii")
     unrelated_oid = _git(
@@ -1586,9 +1555,7 @@ def test_local_git_provenance_accepts_empty_alternates_file(tmp_path: Path):
 def test_local_git_provenance_supports_linked_worktree_common_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, source_path, source_bytes = _build_local_committed_pair(tmp_path)
     linked_worktree = tmp_path / "linked-worktree"
     _git(repo_root, "worktree", "add", "--detach", str(linked_worktree), "HEAD")
     common_dir = _git(linked_worktree, "rev-parse", "--git-common-dir").decode("utf-8")
@@ -1720,8 +1687,8 @@ def test_local_git_provenance_fails_closed_on_unsafe_alternates_configuration(
 def test_common_git_directory_relative_output_is_anchored_to_supplied_repository(
     tmp_path: Path,
 ):
-    _dataset, _evidence, repo_root, _source_path, _source_bytes = (
-        _build_local_committed_pair(tmp_path)
+    _dataset, _evidence, repo_root, _source_path, _source_bytes = _build_local_committed_pair(
+        tmp_path
     )
     resolver = cast(
         Callable[[Path], Path | None],
@@ -1768,9 +1735,7 @@ def test_common_git_directory_malformed_output_fails_before_object_proof(
     ) -> subprocess.CompletedProcess[bytes] | None:
         calls.append(args)
         if args == ("rev-parse", "--git-common-dir"):
-            return subprocess.CompletedProcess(
-                ["git"], 0, stdout=common_dir_output, stderr=b""
-            )
+            return subprocess.CompletedProcess(["git"], 0, stdout=common_dir_output, stderr=b"")
         return runner(supplied_root, *args)
 
     monkeypatch.setattr(validator, "_run_read_only_git", controlled_runner)
@@ -2166,9 +2131,7 @@ def test_object_directory_chain_replacement_is_detected_around_git_proof(
     )
     common_dir = _git_path(repo_root, "--git-common-dir")
     component_path = common_dir / component
-    saved_component = tmp_path / (
-        f"replaced-{component.replace('/', '-')}-{replacement_time}"
-    )
+    saved_component = tmp_path / (f"replaced-{component.replace('/', '-')}-{replacement_time}")
     metadata_before = _observe_common_git_metadata(common_dir)
     runner = cast(
         Callable[..., subprocess.CompletedProcess[bytes] | None],
@@ -2302,9 +2265,7 @@ def test_all_alternate_inspection_descriptors_close_on_success_and_failure(
             closed.add(descriptor)
         real_close(descriptor)
 
-    def controlled_stat(
-        path: os.PathLike[str] | str, *args: object, **kwargs: object
-    ) -> Any:
+    def controlled_stat(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> Any:
         nonlocal final_file_stats
         if (
             str(path) == filename
@@ -2389,9 +2350,7 @@ def test_hindsight_target_sequence_lie_is_rejected_against_snapshot(tmp_path: Pa
     record = evidence["records"][0]
     record["target"] = {**_draw_ref("D1"), "draw_sequence": 2}
     record["cutoff"] = _draw_ref("D1")
-    record["tickets"] = [
-        _make_ticket("T0", (1, 2, 3, 4, 5, 6), (7,), "D1")
-    ]
+    record["tickets"] = [_make_ticket("T0", (1, 2, 3, 4, 5, 6), (7,), "D1")]
     _sequence, _date, actual_main, actual_special = DRAWS_BY_ID["D1"]
     record["actual_main_numbers"] = list(actual_main)
     record["actual_special_numbers"] = list(actual_special)
@@ -2715,9 +2674,7 @@ def _add_metric_result(
 
 def _with_three_candidate_tickets(evidence: dict[str, Any]) -> dict[str, Any]:
     expanded = copy.deepcopy(evidence)
-    expanded["records"][0]["tickets"].append(
-        _make_ticket("T0-B", (1, 2, 3, 4, 5, 7), (8,), "D2")
-    )
+    expanded["records"][0]["tickets"].append(_make_ticket("T0-B", (1, 2, 3, 4, 5, 7), (8,), "D2"))
     return _rehash_evidence(expanded)
 
 
@@ -2904,6 +2861,164 @@ def test_no_metric_value_is_synthesized(tmp_path: Path):
 # --------------------------------------------------------------------------
 
 
+def test_definition_path_model_fields_match_and_execute_registered_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dataset, evidence, repo_root = _build_valid_pair(tmp_path)
+    evidence = _add_metric_result(evidence, repo_root)
+    evidence_model = StrategyEvaluationEvidence.model_validate(evidence)
+    dataset_model = DatasetSnapshot.model_validate(dataset)
+
+    resolved_pointers: list[str] = []
+    original_resolve = validator.resolve_definition_path
+
+    def record_resolve(
+        raw_path: str,
+        *,
+        repo_root: Path,
+        evidence_status: EvidenceStatus,
+        pointer: str,
+    ) -> Path:
+        resolved_pointers.append(pointer)
+        return original_resolve(
+            raw_path,
+            repo_root=repo_root,
+            evidence_status=evidence_status,
+            pointer=pointer,
+        )
+
+    dataset_routes: list[object] = []
+    original_verify_dataset = validator.verify_dataset_provenance
+
+    def record_dataset_route(
+        dataset_arg: DatasetSnapshot,
+        *,
+        repo_root: Path,
+        evidence_status: EvidenceStatus,
+        route_coverage: validator._DefinitionPathRouteCoverage | None = None,  # pyright: ignore[reportPrivateUsage]
+    ) -> tuple[list[validator.Finding], list[validator.HashCheck], bool]:
+        dataset_routes.append(dataset_arg.source_provenance.kind)
+        return original_verify_dataset(
+            dataset_arg,
+            repo_root=repo_root,
+            evidence_status=evidence_status,
+            route_coverage=route_coverage,
+        )
+
+    monkeypatch.setattr(validator, "resolve_definition_path", record_resolve)
+    monkeypatch.setattr(validator, "verify_dataset_provenance", record_dataset_route)
+    report = validator.validate_evidence_artifact(
+        evidence_model,
+        repo_root=repo_root,
+        dataset=dataset_model,
+    )
+
+    registered_routes = set(
+        validator._DEFINITION_PATH_ROUTE_HANDLERS  # pyright: ignore[reportPrivateUsage]
+    )
+    assert (
+        validator._model_definition_path_fields()  # pyright: ignore[reportPrivateUsage]
+        == frozenset(registered_routes)
+    )
+    assert resolved_pointers == [
+        "/feature_definition_sha256",
+        "/metric_results/0/metric_definition_sha256",
+    ]
+    assert dataset_routes == [dataset_model.source_provenance.kind]
+    assert report.findings == ()
+    assert report.trust_classification is not None
+    assert report.trust_classification.value == "SYNTHETIC"
+    assert report.canonical_gate_passed is False
+
+
+def test_registered_definition_path_model_field_without_handler_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dataset, evidence, repo_root = _build_valid_pair(tmp_path)
+    evidence_model = StrategyEvaluationEvidence.model_validate(evidence)
+    dataset_model = DatasetSnapshot.model_validate(dataset)
+    future_route = ("StrategyEvaluationEvidence", "future_definition_path")
+    monkeypatch.setitem(
+        StrategyEvaluationEvidence.model_fields,
+        future_route[1],
+        StrategyEvaluationEvidence.model_fields["feature_definition_path"],
+    )
+    monkeypatch.setitem(
+        validator._DEFINITION_PATH_ROUTE_HANDLERS,  # pyright: ignore[reportPrivateUsage]
+        future_route,
+        validator._HASHED_DEFINITION_PATH_HANDLER,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="registered definition-path handlers did not run",
+    ):
+        validator.validate_evidence_artifact(
+            evidence_model,
+            repo_root=repo_root,
+            dataset=dataset_model,
+        )
+
+
+def test_standalone_dataset_provenance_fails_closed_on_unhandled_registered_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dataset, _evidence, repo_root = _build_valid_pair(tmp_path)
+    dataset_model = DatasetSnapshot.model_validate(dataset)
+    future_route = ("DatasetProvenance", "future_definition_path")
+    monkeypatch.setitem(
+        DatasetProvenance.model_fields,
+        future_route[1],
+        DatasetProvenance.model_fields["source_definition_path"],
+    )
+    monkeypatch.setitem(
+        validator._DEFINITION_PATH_ROUTE_HANDLERS,  # pyright: ignore[reportPrivateUsage]
+        future_route,
+        validator._DATASET_PROVENANCE_HANDLER,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="registered definition-path handlers did not run",
+    ):
+        validator.verify_dataset_provenance(
+            dataset_model,
+            repo_root=repo_root,
+            evidence_status=EvidenceStatus.SYNTHETIC_TEST_ONLY,
+        )
+
+
+def test_unregistered_definition_path_model_field_fails_before_path_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dataset, evidence, repo_root = _build_valid_pair(tmp_path)
+    evidence_model = StrategyEvaluationEvidence.model_validate(evidence)
+    dataset_model = DatasetSnapshot.model_validate(dataset)
+    monkeypatch.setitem(
+        StrategyEvaluationEvidence.model_fields,
+        "future_definition_path",
+        StrategyEvaluationEvidence.model_fields["feature_definition_path"],
+    )
+
+    def forbidden_path_resolution(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("schema mismatch must fail before target path access")
+
+    monkeypatch.setattr(validator, "resolve_definition_path", forbidden_path_resolution)
+    with pytest.raises(
+        RuntimeError,
+        match="definition-path routes do not match evidence model fields",
+    ):
+        validator.validate_evidence_artifact(
+            evidence_model,
+            repo_root=repo_root,
+            dataset=dataset_model,
+        )
+
+
 def test_absolute_and_traversal_paths_rejected_without_filesystem_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -3011,9 +3126,7 @@ def test_local_provenance_symlink_loop_is_sanitized_and_registry_cannot_override
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    dataset, evidence, repo_root, _source_path, source_bytes = _build_local_committed_pair(
-        tmp_path
-    )
+    dataset, evidence, repo_root, _source_path, source_bytes = _build_local_committed_pair(tmp_path)
     loop_a = repo_root / "contracts/evidence/loop-a"
     loop_b = repo_root / "contracts/evidence/loop-b"
     loop_a.symlink_to("loop-b")
@@ -3239,9 +3352,7 @@ def _as_zero_ticket_shape(evidence: dict[str, Any]) -> dict[str, Any]:
                     "special_hit": scored.special_hit,
                 }
             )
-        records.append(
-            _with_self_hash({**record, "tickets": tickets}, "record_sha256")
-        )
+        records.append(_with_self_hash({**record, "tickets": tickets}, "record_sha256"))
     rewritten["records"] = records
     return _rehash_evidence(rewritten)
 
@@ -3294,9 +3405,7 @@ def test_legacy_evidence_without_a_declared_ticket_shape_keeps_overlap_semantics
     dataset, evidence, repo_root = _build_valid_pair(tmp_path)
     assert "ticket_special_number_count" not in evidence["rule_parameters"]
     assert all(
-        ticket["special_numbers"]
-        for record in evidence["records"]
-        for ticket in record["tickets"]
+        ticket["special_numbers"] for record in evidence["records"] for ticket in record["tickets"]
     )
     report = _validate(evidence, dataset, repo_root)
     assert report.findings == (), report.findings

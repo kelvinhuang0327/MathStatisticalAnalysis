@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from datetime import date, timedelta
@@ -35,6 +36,7 @@ from lottolab.interfaces.cli.biglotto_multi_ticket_backtest import (
     REPORT_JSON_FILENAME,
     TOP10_CSV_FILENAME,
     UNIVERSE_CSV_FILENAME,
+    _report_files,  # pyright: ignore[reportPrivateUsage]
 )
 from lottolab.interfaces.cli.main import app
 
@@ -306,6 +308,179 @@ def test_prefixes_come_from_one_ordered_20_and_preserve_duplicate_audit(
         separators=(",", ":"),
     ).encode("utf-8")
     assert audit[0]["ordered_portfolio_sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+def test_candidate_combination_count_stays_distinct_in_report_and_csv() -> None:
+    document_without_candidate_count = _input_document()
+    without_executions = cast(
+        list[dict[str, object]], document_without_candidate_count["executions"]
+    )
+    without_executions[0]["candidate_k"] = 20
+    without_executions[0]["combination_count"] = 4
+
+    document_with_candidate_count = _input_document()
+    with_executions = cast(list[dict[str, object]], document_with_candidate_count["executions"])
+    with_executions[0]["candidate_k"] = 20
+    with_executions[0]["candidate_combination_count"] = 38760
+    with_executions[0]["combination_count"] = 4
+
+    without_report = evaluate_biglotto_multi_ticket_backtest(
+        _input_bytes(document_without_candidate_count)
+    )
+    report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document_with_candidate_count))
+    without_audit = cast(list[dict[str, Any]], without_report["execution_audit"])
+    audit = cast(list[dict[str, Any]], report["execution_audit"])
+
+    assert audit[0]["candidate_k"] == 20
+    assert audit[0]["candidate_combination_count"] == 38760
+    assert audit[0]["combination_count"] == 4
+    expected_first_audit = dict(without_audit[0])
+    expected_first_audit["candidate_combination_count"] = 38760
+    assert audit[0] == expected_first_audit
+    assert "candidate_combination_count" not in audit[1]
+    assert audit[1] == without_audit[1]
+    input_identity_keys = {
+        "input_raw_sha256",
+        "input_canonical_sha256",
+        "report_sha256",
+    }
+    assert report["input_raw_sha256"] != without_report["input_raw_sha256"]
+    assert report["input_canonical_sha256"] != without_report["input_canonical_sha256"]
+    assert report["report_sha256"] != without_report["report_sha256"]
+    assert {
+        key: value
+        for key, value in report.items()
+        if key not in input_identity_keys | {"execution_audit"}
+    } == {
+        key: value
+        for key, value in without_report.items()
+        if key not in input_identity_keys | {"execution_audit"}
+    }
+
+    files = _report_files(report)
+    json_audit = cast(
+        list[dict[str, Any]],
+        json.loads(files[REPORT_JSON_FILENAME])["execution_audit"],
+    )
+    csv_rows = list(
+        csv.DictReader(files[EXECUTION_AUDIT_CSV_FILENAME].decode("utf-8").splitlines())
+    )
+    assert json_audit[0]["candidate_combination_count"] == 38760
+    assert json_audit[0]["combination_count"] == 4
+    assert csv_rows[0]["candidate_combination_count"] == "38760"
+    assert csv_rows[0]["combination_count"] == "4"
+
+
+def test_candidate_combination_count_distinguishes_omitted_null_and_zero() -> None:
+    document, _, _ = _multi_target_document(4)
+    executions = cast(list[dict[str, object]], document["executions"])
+    executions[0]["candidate_k"] = 20
+    executions[0]["candidate_combination_count"] = 38760
+    executions[0]["combination_count"] = 4
+    executions[1]["candidate_k"] = 5
+    executions[1]["candidate_combination_count"] = None
+    executions[1]["combination_count"] = 4
+    executions[2]["candidate_k"] = 5
+    executions[2]["candidate_combination_count"] = 0
+    executions[2]["combination_count"] = 4
+    report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+    audit = cast(list[dict[str, Any]], report["execution_audit"])
+
+    assert audit[0]["candidate_combination_count"] == 38760
+    assert audit[1]["candidate_combination_count"] is None
+    assert audit[2]["candidate_combination_count"] == 0
+    assert "candidate_combination_count" not in audit[3]
+    csv_rows = list(
+        csv.DictReader(
+            _report_files(report)[EXECUTION_AUDIT_CSV_FILENAME].decode("utf-8").splitlines()
+        )
+    )
+    assert csv_rows[0]["candidate_combination_count"] == "38760"
+    assert csv_rows[1]["candidate_combination_count"] == "null"
+    assert csv_rows[2]["candidate_combination_count"] == "0"
+    assert csv_rows[3]["candidate_combination_count"] == ""
+
+
+@pytest.mark.parametrize("invalid_value", [True, -1, 1.5, "38760"])
+def test_candidate_combination_count_rejects_non_integer_or_negative_values(
+    invalid_value: object,
+) -> None:
+    document = _input_document()
+    executions = cast(list[dict[str, object]], document["executions"])
+    executions[0]["candidate_combination_count"] = invalid_value
+
+    with pytest.raises(
+        MultiTicketBacktestInputError,
+        match="candidate_combination_count must be absent, null, or a non-negative integer",
+    ):
+        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+
+
+def test_closed_execution_rejects_candidate_combination_count() -> None:
+    document = _input_document()
+    strategy_id, strategy_version = _strategy_identity()
+    document["executions"] = [
+        {
+            "candidate_combination_count": None,
+            "reason_code": "AVAILABLE_HISTORY_BELOW_MINIMUM",
+            "status": "CLOSED_INSUFFICIENT_HISTORY",
+            "strategy_id": strategy_id,
+            "strategy_version": strategy_version,
+            "target_draw_number": "100",
+        }
+    ]
+
+    with pytest.raises(
+        MultiTicketBacktestInputError,
+        match="closed execution cannot carry ticket semantics",
+    ):
+        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+
+
+def test_candidate_combination_count_omission_preserves_existing_output_bytes(
+    report: dict[str, object],
+) -> None:
+    files = _report_files(report)
+    actual_hashes = {
+        filename: hashlib.sha256(content).hexdigest() for filename, content in sorted(files.items())
+    }
+    expected_hashes = {
+        "biglotto_execution_audit.csv": (
+            "b1aa3613d4790608c82f5ecc6ae0e1ed1b4cb53313c4a8cb399c4ac3071d0f6e"
+        ),
+        "biglotto_full_rankings.csv": (
+            "4a4983cc6c6de719b09eb5dce19eaeab84037d9e14a4dc2a5ce5498953701a27"
+        ),
+        "biglotto_multi_ticket_backtest_report.json": (
+            "c574add5bcbe531eb38e6e523f70b77365ba000d49f3c8dec6af6ff8b44319f1"
+        ),
+        "biglotto_official_prize_distributions.csv": (
+            "0b53fd49139b2ee90b1ec78b3daa52a37e34365ebfe5bef6c21a991f0647b96d"
+        ),
+        "biglotto_strategy_universe.csv": (
+            "87d25d280baf1f31ced2ae3f95864d46f57d8ef8a640e9cdf0b8095ac71b92a6"
+        ),
+        "biglotto_success_metrics.csv": (
+            "de70e5429a11b8b920d4476e58bd23a5e596b7915ac207bf41ba11ee15ba1302"
+        ),
+        "biglotto_top10.csv": ("e681aa7a09f08e62d377435d43ad0b30484400d234c25580850e665e1476ea03"),
+        "official_cross_period_stability.csv": (
+            "074a07daa3f57158533ce83c0ae5520be393850ca36eab0eab6402a7774be026"
+        ),
+        "official_full_ranking.csv": (
+            "c98337fbb8e96734c570f6e2ab70398aea9fe3755afee1e0c9f75bcba47bf42a"
+        ),
+        "official_prize_distribution.csv": (
+            "0b53fd49139b2ee90b1ec78b3daa52a37e34365ebfe5bef6c21a991f0647b96d"
+        ),
+        "official_ranking_review.md": (
+            "dd24853a264cbfc10ca67121d0f77b138c30925219646746e7c46c92483acdfe"
+        ),
+        "official_top20_by_ticket_window.csv": (
+            "7be3771f1e93ed41a38daa088f1adb9f6f8615e690598a94933c7b32fbe3107c"
+        ),
+    }
+    assert actual_hashes == expected_hashes
 
 
 def test_exact_baseline_prizes_coverage_and_progress_are_reported(

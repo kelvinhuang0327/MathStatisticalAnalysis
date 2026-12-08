@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import sqlite3
@@ -22,6 +23,11 @@ from lottolab.application.legacy_source_native_portfolios_wave8 import (
 )
 from lottolab.infrastructure.legacy_source_native_batch_import_wave8 import (
     materialize_legacy_source_native_wave8_batch,
+)
+from lottolab.interfaces.cli.biglotto_multi_ticket_backtest import (
+    EXECUTION_AUDIT_CSV_FILENAME,
+    REPORT_JSON_FILENAME,
+    _report_files,  # pyright: ignore[reportPrivateUsage]
 )
 from lottolab.interfaces.cli.main import app
 
@@ -57,23 +63,14 @@ def _fixture_database(path: Path) -> str:
     first_date = date(2020, 1, 1)
     rows: list[tuple[object, ...]] = []
     for index in range(205):
-        numbers = sorted(
-            ((index * 7 + offset * 5) % 49) + 1
-            for offset in range(6)
-        )
+        numbers = sorted(((index * 7 + offset * 5) % 49) + 1 for offset in range(6))
         rows.append(
             (
                 str(index + 1),
-                (
-                    first_date + timedelta(days=index)
-                ).strftime("%Y/%m/%d"),
+                (first_date + timedelta(days=index)).strftime("%Y/%m/%d"),
                 "BIG_LOTTO",
                 json.dumps(numbers),
-                next(
-                    number
-                    for number in range(1, 50)
-                    if number not in numbers
-                ),
+                next(number for number in range(1, 50) if number not in numbers),
             )
         )
     connection.executemany("INSERT INTO draws VALUES (?,?,?,?,?)", rows)
@@ -125,8 +122,7 @@ def _fixture_database(path: Path) -> str:
             )
         )
     connection.executemany(
-        "INSERT INTO strategy_prediction_replays "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO strategy_prediction_replays VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         replay_rows,
     )
     connection.commit()
@@ -155,17 +151,11 @@ def test_wave8_batch_preserves_candidate_configuration_and_closed_semantics(
 
     executions = cast(list[dict[str, Any]], document["executions"])
     assert len(executions) == 820
-    successful = [
-        row for row in executions if row["status"] == "OK"
-    ]
-    closed = [
-        row for row in executions if row["status"] != "OK"
-    ]
+    successful = [row for row in executions if row["status"] == "OK"]
+    closed = [row for row in executions if row["status"] != "OK"]
     assert successful
     assert closed
-    assert all(
-        len(row["ordered_portfolio"]) == 20 for row in successful
-    )
+    assert all(len(row["ordered_portfolio"]) == 20 for row in successful)
     assert all("ordered_portfolio" not in row for row in closed)
     by_method: dict[str, dict[str, Any]] = {}
     for row in successful:
@@ -176,16 +166,9 @@ def test_wave8_batch_preserves_candidate_configuration_and_closed_semantics(
         by_method.setdefault(method_id, row)
     assert by_method[GEMINI_PHASE2_METHOD_ID]["combination_count"] == 7
     assert by_method[GEMINI_PHASE2_METHOD_ID]["native_ticket_count"] == 7
-    assert (
-        by_method[DYNAMIC_FREQUENCY_METHOD_ID]["combination_count"]
-        == 5
-    )
-    assert by_method[DYNAMIC_FREQUENCY_METHOD_ID][
-        "native_ticket_count"
-    ] == 1
-    assert by_method[CLUSTER_ENHANCEMENTS_METHOD_ID][
-        "combination_count"
-    ] == 8
+    assert by_method[DYNAMIC_FREQUENCY_METHOD_ID]["combination_count"] == 5
+    assert by_method[DYNAMIC_FREQUENCY_METHOD_ID]["native_ticket_count"] == 1
+    assert by_method[CLUSTER_ENHANCEMENTS_METHOD_ID]["combination_count"] == 8
     optimized = by_method[OPTIMIZE_THIRD_BET_METHOD_ID]
     assert optimized["combination_count"] == 1
     assert optimized["native_ticket_count"] == 1
@@ -205,10 +188,59 @@ def test_wave8_batch_passes_complete_universe_evaluator(
         database=database,
         expected_database_sha256=database_sha256,
     )
-
-    report = evaluate_biglotto_multi_ticket_backtest(
-        _canonical_bytes(document)
+    source_executions = cast(list[dict[str, Any]], document["executions"])
+    optimized_source = next(
+        row
+        for row in source_executions
+        if row["status"] == "OK"
+        and cast(dict[str, Any], row["native_generation"])["legacy_method_id"]
+        == OPTIMIZE_THIRD_BET_METHOD_ID
     )
+    identity_fields = (
+        "strategy_id",
+        "strategy_version",
+        "target_draw_number",
+    )
+    source_identity = tuple(optimized_source[field] for field in identity_fields)
+    source_candidate_count = cast(int, optimized_source["candidate_combination_count"])
+    source_combination_count = cast(int, optimized_source["combination_count"])
+    assert source_candidate_count > source_combination_count
+
+    report = evaluate_biglotto_multi_ticket_backtest(_canonical_bytes(document))
+    report_audit = cast(list[dict[str, Any]], report["execution_audit"])
+    report_matches = [
+        row
+        for row in report_audit
+        if tuple(row[field] for field in identity_fields) == source_identity
+    ]
+    assert len(report_matches) == 1
+    assert report_matches[0]["candidate_combination_count"] == source_candidate_count
+    assert report_matches[0]["combination_count"] == source_combination_count
+
+    output_files = _report_files(report)
+    json_report = cast(dict[str, Any], json.loads(output_files[REPORT_JSON_FILENAME]))
+    json_audit = cast(list[dict[str, Any]], json_report["execution_audit"])
+    json_matches = [
+        row
+        for row in json_audit
+        if tuple(row[field] for field in identity_fields) == source_identity
+    ]
+    assert len(json_matches) == 1
+    assert json_matches[0]["candidate_combination_count"] == source_candidate_count
+    assert json_matches[0]["combination_count"] == source_combination_count
+
+    csv_rows = list(
+        csv.DictReader(output_files[EXECUTION_AUDIT_CSV_FILENAME].decode("utf-8").splitlines())
+    )
+    csv_matches = [
+        row
+        for row in csv_rows
+        if tuple(row[field] for field in identity_fields)
+        == tuple(str(value) for value in source_identity)
+    ]
+    assert len(csv_matches) == 1
+    assert csv_matches[0]["candidate_combination_count"] == str(source_candidate_count)
+    assert csv_matches[0]["combination_count"] == str(source_combination_count)
 
     assert report["target_draw_count"] == 205
     assert cast(dict[str, int], report["progress"]) == {
@@ -245,8 +277,6 @@ def test_wave8_cli_is_registered_and_refuses_overwrite(
     summary = json.loads(first.stdout)
     assert summary["execution_count"] == 820
     assert summary["target_draw_count"] == 205
-    assert summary["input_sha256"] == hashlib.sha256(
-        output.read_bytes()
-    ).hexdigest()
+    assert summary["input_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
     assert second.exit_code == 1
     assert "refusing to overwrite" in second.stderr

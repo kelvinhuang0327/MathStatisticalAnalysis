@@ -19,7 +19,7 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 
 ## BLOCKED 收據與有上限的續行（Owner 2026-12-02）
 
-- 判 BLOCKED 之前先自問：實作與驗收都已完成，只差證據格式或不影響正確性的環境觀察嗎？是的話依 `RECORD_ONLY` 規則（見「工具快取與暫存」與「共用資源的租約與變更紀錄」）記錄，任務判 COMPLETED，不判 BLOCKED。Packet 明列的停止條件照 Packet。
+- 判 BLOCKED 之前先自問：實作與驗收都已完成，只差證據格式或不影響正確性的環境觀察嗎？是的話依 `RECORD_ONLY` 規則（見「驗證指令」與 `docs/rules/shared_resources_and_locks.md`）記錄，任務判 COMPLETED，不判 BLOCKED。Packet 明列的停止條件照 Packet。
 - BLOCKED 收據的 `result.json` 必填三欄，缺任何一欄，Planner 不接受這份收據：`blocked_category`（選最主要的一個：`AUTH` 等 Owner 授權或決定、`INPUT` 輸入缺或被改、`ENV` 平台或沙箱做不到、`TECH` 測試或程式錯、`DATA` 資料品質、`DISK` 磁碟）、`current_blocker`（具體卡在哪）、`unblock_condition`（一句話寫出要什麼才能繼續）。租約被占用不算 BLOCKED，照原規則回報 `WAITING_ON_LEASE`。
 - Planner 收到 BLOCKED 後按類別處理：
   - `INPUT`：卡在還沒跑完的上游任務時，`current_blocker` 寫上游 TASK_ID，上游完成後 Planner 續行；統計 BLOCKED 比例時，這類另列為「等上游」。
@@ -29,27 +29,12 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 - 等 Owner 授權的項目：各支線 Planner 把項目與精確授權句草稿（格式照 `fable_artifact_controls.py authorization-check`）寫進自己的狀態筆記或 Packet 的授權段落，標 `DRAFT_PENDING_OWNER_AUTHORIZATION`；Packet 定稿後不再改，授權句綁定的 SHA-256 才不會失效。每項仍是一行精確授權句，不用一句話涵蓋多張卡。
 - 自動續行不產生新授權、不轉述授權；Owner 在續行時說的話只當該卡內的指示；`/goal` 自動續跑不算 Owner 指示。
 - 派卡前核對卡上釘住的輸入路徑與雜湊現在還在、目標平台做得到卡上需要的動作（`gh`、`push`、寫 `~/.gemini`、`launchctl`），沒過不派；能放進啟動腳本的核對就放進啟動腳本。
-## Python 直譯器
+## 驗證指令
 
-- 所有 Python 指令（執行腳本、pytest、`python -m …`）一律使用
-  `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python`（Python 3.13）。
-  例如：`/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -m pytest tests/<path>`
-- 不要使用系統的 `python3` 或 `python`：它是 Python 3.9，低於本專案要求的 3.13，
-  會出現 `datetime.UTC`、`int.bit_count` 之類的錯誤。
-- 在 git worktree 中執行時，這個 `.venv` 預設載入的是主 checkout 的 `src/`；
-  請加上 `PYTHONPATH=<worktree>/src`，並確認 `lottolab.__file__` 位於該 worktree 內。
-
-## 工具快取與暫存
-
-- ruff 一律加 `--no-cache`，不要在 repo 留下 `.ruff_cache`：
-  `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/ruff check --no-cache <paths>`
-  （`ruff format` 也一樣加 `--no-cache`）。
-- pytest 一律關掉快取；`--basetemp` 一律用 `mktemp -d "${TMPDIR%/}/msa-pytest.XXXXXX"` 建立的目錄，並把路徑記在 result.json：
-  `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -m pytest -p no:cacheprovider --basetemp=<mktemp 建立的目錄> tests/<path>`
-- 這是暫時例外（Owner 2026-11-04 同意）：有 3 個測試假設暫存目錄在所有 Git 倉庫之外，放進專案內會失敗。
-  這 3 個測試修好之前，pytest 暫存留在系統暫存區；這個目錄只放 pytest 暫存，不算任務資料夾外的寫入。
-- `--basetemp` 必須是專用的子目錄：pytest 每次執行前都會刪掉它。
-  不要指向任務資料夾，也不要指向任何放了收據或資料的目錄。
+- 聚焦 pytest 一律用 `tools/run_focused_pytest.sh <test-path-or-node-id> [...]`；它固定 Python 3.13、repo-local import、無 pytest cache 與專用系統暫存目錄，並輸出 `MSA_PYTEST_BASETEMP=...`，把該路徑記入 `result.json`。整個套件就傳 `tests`。只放行 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k <條件>`、`-m <條件>`；其他以 `-` 開頭的選項一律被拒絕（結束碼 64），包括會蓋掉安全設定的 `--basetemp`、`-p`、`-o`、`-c`、`--rootdir`、`--confcutdir`。
+- 暫時例外（Owner 2026-11-04 同意）：有 3 個測試假設暫存目錄在所有 Git 倉庫之外，所以 pytest 暫存留在系統暫存區，不放進專案內；這個目錄只放 pytest 暫存，不算任務資料夾外的寫入。這 3 個測試修好之前照此辦理。
+- 其他 Python 指令使用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python`（Python 3.13）；不要用系統的 `python3` 或 `python`：它是 Python 3.9，會出現 `datetime.UTC`、`int.bit_count` 之類的錯誤。在 worktree 設 `PYTHONPATH=<worktree>/src` 並核實 `lottolab.__file__` 指向該 worktree。
+- Ruff 使用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/ruff check --no-cache <paths>`；`ruff format` 同樣加 `--no-cache`。
 - 同一任務因重跑測試在系統暫存區建立多個 `msa-pytest.*` 目錄、Python 產生 `__pycache__/*.pyc`，或不影響程式與資料正確性的非關鍵環境觀察差異，一律列為 `RECORD_ONLY`（收據記錄即可），不得據此將實作與測試已通過的任務判為 `BLOCKED`（Owner 2026-11-30）。
 - 不寫正式資料庫的單元測試與合成測試，不得套用 30 GiB 大型回測磁碟門檻，低容量時照常執行（Owner 2026-11-30）。
 

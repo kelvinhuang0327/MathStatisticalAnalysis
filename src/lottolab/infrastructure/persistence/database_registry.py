@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -63,7 +64,7 @@ class OperationResult:
     operation: str
     before_sha256: str
     after_sha256: str
-    task_id: str
+    task_id: str | None
     entries_written: int = 1
 
 
@@ -148,66 +149,127 @@ def add_writable(
     project_root: Path,
     database_filename: str,
     *,
-    task_id: str,
-    authorization_file: Path,
+    task_id: str | None = None,
     repository_root: Path | None = None,
 ) -> OperationResult:
-    """Add one database basename to writable_databases under an exclusive lease."""
-    authorization_path = _check_authorization(task_id, authorization_file)
-    with _write_lease(project_root, task_id, authorization_path):
-        registry = registry_path(project_root)
-        original = _read_registry(registry)
-        before_hash = hashlib.sha256(original).hexdigest()
-        _require_verified(project_root)
-        _validate_database_filename(database_filename)
-        payload = _updated_registry(original, database_filename, add=True)
-        _atomic_replace_registry(registry, payload, before_hash)
-        after_hash = hashlib.sha256(payload).hexdigest()
-        row = _change_row(
-            operation="add",
-            task_id=task_id,
-            before_hash=before_hash,
-            after_hash=after_hash,
-            authorization_path=authorization_path,
-            repository_root=repository_root or project_root,
-            evidence=[],
-            note=f"Added {database_filename} to writable_databases.",
-        )
-        _append_changelog(changelog_path(project_root), (row,))
-        return OperationResult("add", before_hash, after_hash, task_id)
+    """Add a database after an interactive terminal confirmation."""
+    return _change_writable(
+        project_root,
+        database_filename,
+        operation="add",
+        task_id=task_id,
+        repository_root=repository_root,
+    )
 
 
 def remove_writable(
     project_root: Path,
     database_filename: str,
     *,
-    task_id: str,
-    authorization_file: Path,
+    task_id: str | None = None,
     repository_root: Path | None = None,
 ) -> OperationResult:
-    """Remove one database basename from writable_databases under a lease."""
-    authorization_path = _check_authorization(task_id, authorization_file)
-    with _write_lease(project_root, task_id, authorization_path):
-        registry = registry_path(project_root)
-        original = _read_registry(registry)
-        before_hash = hashlib.sha256(original).hexdigest()
+    """Remove a database after an interactive terminal confirmation."""
+    return _change_writable(
+        project_root,
+        database_filename,
+        operation="remove",
+        task_id=task_id,
+        repository_root=repository_root,
+    )
+
+
+def _change_writable(
+    project_root: Path,
+    database_filename: str,
+    *,
+    operation: str,
+    task_id: str | None,
+    repository_root: Path | None,
+) -> OperationResult:
+    """Preview, confirm, and audit one writable registry change."""
+    if task_id is not None and (not task_id.strip() or task_id.strip() != task_id):
+        raise RegistryError("task-id note must be nonempty and trimmed when supplied")
+    _validate_database_filename(database_filename)
+    registry = registry_path(project_root)
+    original = _read_registry(registry)
+    before_hash = hashlib.sha256(original).hexdigest()
+    add = operation == "add"
+    preview = _updated_registry(original, database_filename, add=add)
+    before_values = _writable_database_names(original)
+    after_values = _writable_database_names(preview)
+
+    print(f"Registry file: {registry}")
+    print(f"Database to {operation}: {database_filename}")
+    print(f"writable_databases before: {json.dumps(before_values, ensure_ascii=False)}")
+    print(f"writable_databases after: {json.dumps(after_values, ensure_ascii=False)}")
+    if not _stdin_is_interactive():
+        raise RegistryError(
+            "interactive terminal required: stdin is not a TTY; no changes were made",
+            status="INTERACTIVE_TERMINAL_REQUIRED",
+        )
+    try:
+        answer = _read_terminal_confirmation("Type y to confirm: ")
+    except (EOFError, OSError) as exc:
+        raise RegistryError(
+            "terminal confirmation could not be read; no changes were made"
+        ) from exc
+    if answer != "y":
+        raise RegistryError("confirmation was not exactly 'y'; no changes were made")
+
+    confirmed_at = _utc_now()
+    with _write_lease(project_root, task_id, None):
+        current = _read_registry(registry)
+        current_hash = hashlib.sha256(current).hexdigest()
+        if current_hash != before_hash:
+            raise RegistryError(
+                "registry changed after the preview; no changes were made",
+                status="REGISTRY_CHANGED_DURING_CONFIRMATION",
+            )
         _require_verified(project_root)
-        _validate_database_filename(database_filename)
-        payload = _updated_registry(original, database_filename, add=False)
+        payload = _updated_registry(current, database_filename, add=add)
         _atomic_replace_registry(registry, payload, before_hash)
         after_hash = hashlib.sha256(payload).hexdigest()
+        verb = "Added" if add else "Removed"
         row = _change_row(
-            operation="remove",
+            operation=operation,
             task_id=task_id,
             before_hash=before_hash,
             after_hash=after_hash,
-            authorization_path=authorization_path,
+            authorization_path=None,
             repository_root=repository_root or project_root,
             evidence=[],
-            note=f"Removed {database_filename} from writable_databases.",
+            note=f"{verb} {database_filename} after terminal confirmation.",
+            time_utc=confirmed_at,
+            confirmation={"time_utc": confirmed_at, "method": "interactive_terminal_y"},
         )
         _append_changelog(changelog_path(project_root), (row,))
-        return OperationResult("remove", before_hash, after_hash, task_id)
+        return OperationResult(operation, before_hash, after_hash, task_id)
+
+
+def _writable_database_names(raw: bytes) -> list[str]:
+    try:
+        parsed: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RegistryError("registry is not valid UTF-8 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise RegistryError("registry must be a JSON object")
+    document = cast(dict[str, object], parsed)
+    writable = document.get("writable_databases")
+    if not isinstance(writable, list):
+        raise RegistryError("writable_databases must be a list of filenames")
+    values = cast(list[object], writable)
+    if any(not isinstance(value, str) for value in values):
+        raise RegistryError("writable_databases must be a list of filenames")
+    return cast(list[str], values)
+
+
+def _stdin_is_interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+def _read_terminal_confirmation(prompt: str) -> str:
+    return input(prompt)
 
 
 def backfill_changelog(
@@ -311,9 +373,15 @@ def _parse_changelog(raw: bytes) -> _ParsedChangelog:
             return _ParsedChangelog(
                 tuple(rows), "BROKEN_CHAIN", f"line {line_number} has invalid SHA-256 fields"
             )
-        if _string_field(row, "task_id") is None:
+        if "confirmation" in row and not _valid_terminal_confirmation(row):
             return _ParsedChangelog(
-                tuple(rows), "BROKEN_CHAIN", f"line {line_number} has no task_id"
+                tuple(rows), "BROKEN_CHAIN", f"line {line_number} has invalid confirmation metadata"
+            )
+        if _string_field(row, "task_id") is None and not _valid_terminal_confirmation(row):
+            return _ParsedChangelog(
+                tuple(rows),
+                "BROKEN_CHAIN",
+                f"line {line_number} has neither task_id nor terminal confirmation metadata",
             )
         if previous_after is not None and before_hash != previous_after:
             return _ParsedChangelog(
@@ -324,6 +392,22 @@ def _parse_changelog(raw: bytes) -> _ParsedChangelog:
     if not rows:
         return _ParsedChangelog((), "BROKEN_CHAIN", "changelog contains no JSON records")
     return _ParsedChangelog(tuple(rows), "OK")
+
+
+def _valid_terminal_confirmation(row: dict[str, object]) -> bool:
+    confirmation = row.get("confirmation")
+    if not isinstance(confirmation, dict):
+        return False
+    metadata = cast(dict[str, object], confirmation)
+    method = metadata.get("method")
+    time_value = metadata.get("time_utc")
+    if method != "interactive_terminal_y" or not isinstance(time_value, str):
+        return False
+    try:
+        datetime.fromisoformat(time_value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _validate_backfill_entries(value: object, current_hash: str) -> list[dict[str, object]]:
@@ -462,7 +546,11 @@ def _check_authorization(task_id: str, authorization_file: Path) -> Path:
 
 
 @contextmanager
-def _write_lease(project_root: Path, task_id: str, authorization_path: Path) -> Generator[None]:
+def _write_lease(
+    project_root: Path,
+    task_id: str | None,
+    authorization_path: Path | None,
+) -> Generator[None]:
     data_directory = project_root / "data"
     directory = database_directory(project_root)
     _reject_symlink(project_root, "project root")
@@ -491,7 +579,9 @@ def _write_lease(project_root: Path, task_id: str, authorization_path: Path) -> 
                 "expected_end_at": (datetime.now(UTC) + timedelta(minutes=30))
                 .isoformat()
                 .replace("+00:00", "Z"),
-                "authorization_path": str(authorization_path),
+                "authorization_path": (
+                    str(authorization_path) if authorization_path is not None else None
+                ),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -649,29 +739,35 @@ def _file_sha256(path: Path) -> str:
 def _change_row(
     *,
     operation: str,
-    task_id: str,
+    task_id: str | None,
     before_hash: str,
     after_hash: str,
-    authorization_path: Path,
+    authorization_path: Path | None,
     repository_root: Path,
     evidence: list[str],
     note: str,
     time_utc: str | None = None,
     status: str = "RECORDED",
+    confirmation: dict[str, str] | None = None,
 ) -> dict[str, object]:
-    return {
+    row: dict[str, object] = {
         "time_utc": time_utc or _utc_now(),
         "task_id": task_id,
         "file": REGISTRY_FILENAME,
         "operation": operation,
         "before_sha256": before_hash,
         "after_sha256": after_hash,
-        "authorization_path": str(authorization_path),
+        "authorization_path": (
+            str(authorization_path) if authorization_path is not None else None
+        ),
         "tool": _tool_info(repository_root),
         "status": status,
         "evidence": evidence,
         "note": note,
     }
+    if confirmation is not None:
+        row["confirmation"] = confirmation
+    return row
 
 
 def _tool_info(repository_root: Path) -> dict[str, str] | None:

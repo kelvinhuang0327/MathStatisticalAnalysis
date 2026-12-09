@@ -32,6 +32,7 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 ## 驗證指令
 
 - 聚焦 pytest 一律用 `tools/run_focused_pytest.sh <test-path-or-node-id> [...]`；它固定 Python 3.13、repo-local import、無 pytest cache 與專用系統暫存目錄，並輸出 `MSA_PYTEST_BASETEMP=...`，把該路徑記入 `result.json`。整個套件就傳 `tests`。只放行 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k <條件>`、`-m <條件>`；其他以 `-` 開頭的選項一律被拒絕（結束碼 64），包括會蓋掉安全設定的 `--basetemp`、`-p`、`-o`、`-c`、`--rootdir`、`--confcutdir`。
+- 目前所在的 checkout 沒有 `tools/run_focused_pytest.sh` 時（例如主 checkout 停在較舊分支），改用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -m pytest -p no:cacheprovider --basetemp=<目錄> <test-path>`；`<目錄>` 用 `mktemp -d "${TMPDIR%/}/msa-pytest.XXXXXX"` 建立，路徑同樣記入 `result.json`。
 - 暫時例外（Owner 2026-11-04 同意）：有 3 個測試假設暫存目錄在所有 Git 倉庫之外，所以 pytest 暫存留在系統暫存區，不放進專案內；這個目錄只放 pytest 暫存，不算任務資料夾外的寫入。這 3 個測試修好之前照此辦理。
 - 其他 Python 指令使用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python`（Python 3.13）；不要用系統的 `python3` 或 `python`：它是 Python 3.9，會出現 `datetime.UTC`、`int.bit_count` 之類的錯誤。在 worktree 設 `PYTHONPATH=<worktree>/src` 並核實 `lottolab.__file__` 指向該 worktree。
 - Ruff 使用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/ruff check --no-cache <paths>`；`ruff format` 同樣加 `--no-cache`。
@@ -57,7 +58,7 @@ Owner 2026-11-17：所有研究策略都要用歷史資料回測出的成功率�
 |---|---|---|
 | [docs/rules/replay_writeback_and_merge.md](docs/rules/replay_writeback_and_merge.md) | 回測結果寫入（暫存庫、`MERGE_PENDING.json`、支線 7 合併、合併授權改綁 Stage 身份） | 產生回測結果、暫存庫、`MERGE_PENDING.json`，或辦理支線 7 合併（含合併授權句） |
 | [docs/rules/shared_resources_and_locks.md](docs/rules/shared_resources_and_locks.md) | 共用資源的租約與變更紀錄、資料庫備份與還原 | 讀寫正式 DB、`database-locations.json`、租約鎖、`msa-gdrive:` 雲端備份或還原 |
-| [docs/rules/disk_and_artifacts.md](docs/rules/disk_and_artifacts.md) | 任務資料大小與保存、硬碟空間的定期清理 | 處理任務產物大小、`optional-backup`，或支線 6 空間清理 |
+| [docs/rules/disk_and_artifacts.md](docs/rules/disk_and_artifacts.md) | 任務資料大小與保存、硬碟空間的定期清理、刪除類任務卡 | 處理任務產物大小、`optional-backup`、支線 6 空間清理，或撰寫、派送、執行刪除類任務卡 |
 | [docs/rules/codex_and_shell_conventions.md](docs/rules/codex_and_shell_conventions.md) | Codex `/goal`、JSON 輸出、多段回報、長時間指令、Shell | 執行 Codex `/goal`、多輪覆寫 `final_reply.md`、包裝 Shell 指令或做 JSON 比對 |
 
 ### 使用方式

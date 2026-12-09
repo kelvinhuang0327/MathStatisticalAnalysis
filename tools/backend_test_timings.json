@@ -10,7 +10,8 @@
     "tests/unit/test_biglotto_failed2_contract_fix_stage_parity.py": 0.44,
     "tests/unit/test_biglotto_wave12_adapters.py": 1.21,
     "tests/unit/test_msa_delete.py": 17.14,
-    "tests/unit/test_replay_backfill_writer_lock.py": 16.88
+    "tests/unit/test_replay_backfill_writer_lock.py": 16.88,
+    "tests/unit/test_strategy_descriptor_contract.py": 0.77
   },
   "timings_seconds": {
     "tests/architecture/test_anti_consensus_dependency_rules.py": 0.011,
@@ -735,6 +736,7 @@
     "tests/unit/test_strategy_matrix_phase4_cross_lottery_synthesis.py": 0.069,
     "tests/unit/test_strategy_matrix_phase5_non_sidon_low_overlap_cross_lottery_synthesis.py": 0.078,
     "tests/unit/test_strategy_matrix_phase7_next_generation_constructor_cross_structure_synthesis.py": 0.178,
+    "tests/unit/test_strategy_descriptor_contract.py": 0.77,
     "tests/unit/test_strategy_matrix_phase7_reference_designation.py": 0.21,
     "tests/unit/test_strategy_matrix_structural_installed_package_smoke.py": 5.089,
     "tests/unit/test_strategy_matrix_structural_projection_builder.py": 0.257,

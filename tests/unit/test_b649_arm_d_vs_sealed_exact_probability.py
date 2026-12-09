@@ -227,6 +227,9 @@ def test_verify_sealed_input_file_fails_on_tampered(tmp_path: Path) -> None:
 
 def test_verify_evaluator_content_sha256_success() -> None:
     verify_evaluator_content_sha256()
+    assert research_module.evaluate_portfolio.__module__ == (
+        "lottolab.research.b649_official_any_prize_exact_frozen"
+    )
 
 
 def test_verify_evaluator_content_sha256_fails_on_mismatch(tmp_path: Path) -> None:

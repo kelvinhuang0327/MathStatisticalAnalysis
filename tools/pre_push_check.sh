@@ -12,9 +12,75 @@ if ! git -C "$repo_root" rev-parse --verify --quiet 'origin/main^{commit}' >/dev
     exit 2
 fi
 
-ruff=/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/ruff
-pyright=/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/pyright
-python=/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python
+git_common_dir=$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir) || {
+    printf 'ERROR: cannot locate the Git common directory for %s\n' "$repo_root" >&2
+    exit 2
+}
+project_root=${git_common_dir%/*}
+project_venv_bin="$project_root/.venv/bin"
+msa_venv_bin=${MSA_VENV_BIN:-}
+
+resolve_tool() {
+    local tool=$1
+    local path_tool
+
+    if [[ -n "$msa_venv_bin" && -x "$msa_venv_bin/$tool" ]]; then
+        printf '%s\n' "$msa_venv_bin/$tool"
+        return 0
+    fi
+    if [[ -x "$project_venv_bin/$tool" ]]; then
+        printf '%s\n' "$project_venv_bin/$tool"
+        return 0
+    fi
+
+    path_tool=$(command -v "$tool" 2>/dev/null) || path_tool=
+    if [[ -n "$path_tool" && -x "$path_tool" ]]; then
+        printf '%s\n' "$path_tool"
+        return 0
+    fi
+    return 1
+}
+
+ruff=$(resolve_tool ruff) || ruff=
+pyright=$(resolve_tool pyright) || pyright=
+python=$(resolve_tool python) || python=
+
+missing_tools=()
+[[ -n "$ruff" ]] || missing_tools+=(ruff)
+[[ -n "$pyright" ]] || missing_tools+=(pyright)
+[[ -n "$python" ]] || missing_tools+=(python)
+
+if (( ${#missing_tools[@]} > 0 )); then
+    describe_missing_in_dir() {
+        local label=$1
+        local directory=$2
+        local missing=()
+        local tool
+
+        for tool in ruff pyright python; do
+            [[ -x "$directory/$tool" ]] || missing+=("$tool")
+        done
+        printf '  %s (%s): missing executable(s): %s\n' \
+            "$label" "$directory" "${missing[*]:-none}"
+    }
+
+    path_missing=()
+    for tool in ruff pyright python; do
+        path_tool=$(command -v "$tool" 2>/dev/null) || path_tool=
+        [[ -n "$path_tool" && -x "$path_tool" ]] || path_missing+=("$tool")
+    done
+
+    printf 'ERROR: could not find required pre-push tool(s): %s. Tried these locations:\n' \
+        "${missing_tools[*]}" >&2
+    if [[ -n "$msa_venv_bin" ]]; then
+        describe_missing_in_dir 'MSA_VENV_BIN' "$msa_venv_bin" >&2
+    else
+        printf '  MSA_VENV_BIN (not set): missing executable(s): ruff pyright python\n' >&2
+    fi
+    describe_missing_in_dir 'Git common directory parent .venv/bin' "$project_venv_bin" >&2
+    printf '  PATH (command -v): missing executable(s): %s\n' "${path_missing[*]:-none}" >&2
+    exit 2
+fi
 
 set +e
 git -C "$repo_root" diff --quiet --no-renames --diff-filter=ACM 'origin/main...HEAD' -- '*.py'

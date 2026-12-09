@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -21,19 +23,149 @@ def _git(repository: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
-def _run_script(repository: Path, relative_script: str) -> subprocess.CompletedProcess[str]:
+def _run_script(
+    repository: Path,
+    relative_script: str,
+    *,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    child_env = os.environ.copy() if env is None else env.copy()
+    if env is None:
+        child_env["MSA_VENV_BIN"] = str(Path(sys.executable).parent)
     return subprocess.run(
         [str(repository / relative_script)],
         cwd=repository,
         capture_output=True,
         text=True,
         check=False,
+        env=child_env,
     )
 
 
 def _commit(repository: Path, message: str) -> None:
     _git(repository, "add", "-A")
     _git(repository, "commit", "-m", message)
+
+
+def _prepare_tool_resolution_repo(root: Path) -> Path:
+    repository = root / "tool-resolution-repo"
+    repository.mkdir()
+    _git(repository, "init")
+    _git(repository, "checkout", "-b", "main")
+    _git(repository, "config", "user.name", "Pre-push test")
+    _git(repository, "config", "user.email", "pre-push@example.invalid")
+    _git(repository, "config", "core.excludesFile", "/dev/null")
+
+    tools = repository / "tools"
+    tools.mkdir()
+    shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
+    source_dir = repository / "src"
+    source_dir.mkdir()
+    source = source_dir / "module.py"
+    source.write_text("def value() -> int:\n    return 0\n", encoding="utf-8")
+    _commit(repository, "baseline")
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repository, "checkout", "-b", "feature/tool-resolution")
+    source.write_text("def value() -> int:\n    return 1\n", encoding="utf-8")
+    _commit(repository, "change Python source")
+    return repository
+
+
+def _write_fake_tools(directory: Path, label: str) -> None:
+    directory.mkdir(parents=True)
+    scripts = {
+        "ruff": f"#!/bin/sh\nprintf 'RUFF_FROM_{label}\\n'\n",
+        "pyright": (
+            "#!/bin/sh\n"
+            f"printf 'PYRIGHT_FROM_{label} %s\\n' \"$*\"\n"
+        ),
+        "python": "#!/bin/sh\nexit 0\n",
+    }
+    for name, content in scripts.items():
+        tool_path = directory / name
+        tool_path.write_text(content, encoding="utf-8")
+        tool_path.chmod(0o755)
+
+
+def _environment_without_msa_venv(path: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("MSA_VENV_BIN", None)
+    env["PATH"] = path
+    return env
+
+
+def test_pre_push_check_uses_msa_venv_bin_before_other_locations(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    env_bin = tmp_path / "msa-venv-bin"
+    decoy_bin = tmp_path / "path-bin"
+    _write_fake_tools(env_bin, "msa_venv")
+    _write_fake_tools(decoy_bin, "path")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+    env["PATH"] = f"{decoy_bin}{os.pathsep}{env['PATH']}"
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "RUFF_FROM_msa_venv" in output
+    assert "PYRIGHT_FROM_msa_venv --pythonpath" in output
+    assert f"{env_bin / 'python'} src/module.py" in output
+    assert "RUFF_FROM_path" not in output
+
+
+def test_pre_push_check_uses_git_common_dir_venv_before_path(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    project_bin = repository / ".venv" / "bin"
+    path_bin = tmp_path / "path-bin"
+    _write_fake_tools(project_bin, "project_venv")
+    _write_fake_tools(path_bin, "path")
+    env = _environment_without_msa_venv(f"{path_bin}{os.pathsep}{os.environ['PATH']}")
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "RUFF_FROM_project_venv" in output
+    assert "PYRIGHT_FROM_project_venv --pythonpath" in output
+    assert f"{project_bin / 'python'} src/module.py" in output
+    assert "RUFF_FROM_path" not in output
+
+
+def test_pre_push_check_uses_path_when_venv_locations_are_missing(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    path_bin = tmp_path / "path-bin"
+    _write_fake_tools(path_bin, "path")
+    env = _environment_without_msa_venv(f"{path_bin}{os.pathsep}{os.environ['PATH']}")
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "RUFF_FROM_path" in output
+    assert "PYRIGHT_FROM_path --pythonpath" in output
+    assert f"{path_bin / 'python'} src/module.py" in output
+
+
+def test_pre_push_check_reports_all_missing_tool_locations(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    minimal_path = tmp_path / "minimal-path"
+    minimal_path.mkdir()
+    for command in ("bash", "git", "dirname"):
+        executable = shutil.which(command)
+        assert executable is not None
+        (minimal_path / command).symlink_to(executable)
+    env = _environment_without_msa_venv(str(minimal_path))
+    missing_venv = tmp_path / "missing-msa-venv"
+    env["MSA_VENV_BIN"] = str(missing_venv)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "ERROR: could not find required pre-push tool(s): ruff pyright python" in output
+    assert (
+        f"MSA_VENV_BIN ({missing_venv}): missing executable(s): ruff pyright python"
+        in output
+    )
+    assert "Git common directory parent .venv/bin" in output
+    assert "PATH (command -v): missing executable(s): ruff pyright python" in output
 
 
 def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deletions(

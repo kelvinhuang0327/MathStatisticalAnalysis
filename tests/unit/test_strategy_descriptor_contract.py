@@ -19,6 +19,7 @@ from lottolab.application.use_cases.replay_backfill import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.strategies.adapters.base import PortfolioBetAdapter
 
 pytestmark = pytest.mark.synthetic
 
@@ -123,6 +124,7 @@ def test_variant_uses_existing_family_entry_without_a_registry_edit(
     assert binding.strategy.strategy_name == variant.display_name
     assert binding.strategy.strategy_version == variant.version
     assert binding.strategy.native_ticket_count == variant.ticket_count
+    assert isinstance(binding.implementation, PortfolioBetAdapter)
     assert binding.implementation.strategy_id == variant.strategy_id
 
 

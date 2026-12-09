@@ -156,7 +156,7 @@ def test_native_inventory_returns_six_exact_fingerprinted_bindings() -> None:
             if strategy_id.startswith("research_causal_renewal_hazard_")
             else "src/lottolab/strategies/adapters/biglotto_conditional_te.py"
         )
-        descriptor_sources = (
+        descriptor_sources: set[str] = (
             {
                 "src/lottolab/application/strategy_descriptors/__init__.py",
                 (

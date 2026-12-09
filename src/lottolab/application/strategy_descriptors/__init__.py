@@ -16,6 +16,7 @@ from typing import Literal
 from lottolab.application.historical_replay_adapters import NativeReplayStrategyImplementation
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior
+from lottolab.strategies.adapters.base import PortfolioBetAdapter
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +26,7 @@ class StrategyDescriptor:
     display_name: str
     version: str
     ticket_count: int
-    replay_entry: type[NativeReplayStrategyImplementation]
+    replay_entry: type[PortfolioBetAdapter]
     fingerprint_algorithm: Literal[
         "renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"
     ]
@@ -79,7 +80,10 @@ def strategy_descriptors() -> tuple[StrategyDescriptor, ...]:
                 raise ValueError(f"duplicate strategy descriptor: {identity}")
             identities.add(identity)
             project_root = Path(__file__).resolve().parents[4]
-            source_file = str(Path(descriptor_module.__file__).resolve().relative_to(project_root))
+            module_file = descriptor_module.__file__
+            if module_file is None:
+                raise ValueError(f"descriptor module has no source file: {module.name}")
+            source_file = str(Path(module_file).resolve().relative_to(project_root))
             found.append(
                 replace(
                     descriptor, source_file=source_file, source_module=descriptor_module.__name__

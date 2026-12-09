@@ -42,6 +42,7 @@
   - 它印出的 `MSA_PYTEST_BASETEMP` 要寫進 PR 說明。
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。
 - Ruff 用 `.venv/bin/ruff check --no-cache`。
+- push 之前，對改動過的 `.py` 檔跑 Pyright。CI 用 strict 模式，涵蓋 `src`、`tests`、`tools`；worktree 裡沒有 `.venv`，所以要加 `--pythonpath`：`/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/pyright --pythonpath /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python <改動的檔案>`。結果必須是 0 errors 才能 push。
 
 ## 資料位置
 

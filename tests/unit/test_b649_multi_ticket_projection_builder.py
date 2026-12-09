@@ -255,9 +255,13 @@ def test_k10_materialization_twice_preserves_every_source_byte_and_published_fie
     manifest = Path(str(K10_AUTHORITY["manifest_locator"]))
     ranking = Path(str(K10_AUTHORITY["source_ranking_locator"]))
     evidence = manifest.parent / "target_evidence.jsonl"
-    if not manifest.exists():
-        pytest.skip("offline materialization requires the explicitly pinned producer authority")
     paths = (manifest, evidence, ranking)
+    if not manifest.exists() or (
+        sys.platform == "darwin" and not all(path.is_file() for path in paths)
+    ):
+        pytest.skip(
+            "offline materialization requires all explicitly pinned producer authority inputs"
+        )
     before = tuple(p.read_bytes() for p in paths)
     calls: list[str] = []
 
@@ -306,8 +310,12 @@ def test_k10_materialization_rejects_each_bad_source_hash(
         manifest.parent / "target_evidence.jsonl",
         Path(str(K10_AUTHORITY["source_ranking_locator"])),
     )
-    if not manifest.exists():
-        pytest.skip("offline materialization requires the explicitly pinned producer authority")
+    if not manifest.exists() or (
+        sys.platform == "darwin" and not all(path.is_file() for path in paths)
+    ):
+        pytest.skip(
+            "offline materialization requires all explicitly pinned producer authority inputs"
+        )
     read = Path.read_bytes
     def corrupted_read(path: Path) -> bytes:
         return b"corrupted" if path == paths[source_index] else read(path)

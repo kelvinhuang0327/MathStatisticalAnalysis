@@ -45,52 +45,48 @@ def verify_command() -> None:
 @app.command("add-writable")
 def add_writable_command(
     database_filename: str,
-    task_id: Annotated[str, typer.Option("--task-id", help="Task identifier authorized to write.")],
-    authorization_file: Annotated[
-        Path,
-        typer.Option("--authorization-file", help="Absolute path to the authorization sentence."),
-    ],
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Optional explanatory note recorded with the change."),
+    ] = None,
 ) -> None:
-    """Add a DB filename to writable_databases."""
+    """Add a DB filename after interactive terminal confirmation."""
     try:
         result = add_writable(
             canonical_project_root(),
             database_filename,
             task_id=task_id,
-            authorization_file=authorization_file,
             repository_root=_repository_root(),
         )
     except RegistryError as exc:
         _fail(exc)
     typer.echo(
         f"status=RECORDED operation=add before_sha256={result.before_sha256} "
-        f"after_sha256={result.after_sha256} task_id={result.task_id}"
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
     )
 
 
 @app.command("remove-writable")
 def remove_writable_command(
     database_filename: str,
-    task_id: Annotated[str, typer.Option("--task-id", help="Task identifier authorized to write.")],
-    authorization_file: Annotated[
-        Path,
-        typer.Option("--authorization-file", help="Absolute path to the authorization sentence."),
-    ],
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Optional explanatory note recorded with the change."),
+    ] = None,
 ) -> None:
-    """Remove a DB filename from writable_databases."""
+    """Remove a DB filename after interactive terminal confirmation."""
     try:
         result = remove_writable(
             canonical_project_root(),
             database_filename,
             task_id=task_id,
-            authorization_file=authorization_file,
             repository_root=_repository_root(),
         )
     except RegistryError as exc:
         _fail(exc)
     typer.echo(
         f"status=RECORDED operation=remove before_sha256={result.before_sha256} "
-        f"after_sha256={result.after_sha256} task_id={result.task_id}"
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
     )
 
 

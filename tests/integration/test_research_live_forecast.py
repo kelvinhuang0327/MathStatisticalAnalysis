@@ -25,6 +25,12 @@ from lottolab.infrastructure.persistence.research_repository import (
     SQLiteResearchRepository,
 )
 
+_CANONICAL_COPY_MARK = (
+    pytest.mark.large_disk
+    if os.environ.get("LOTTOLAB_TEST_CANONICAL_RESEARCH_DB")
+    else pytest.mark.skip(reason="canonical research DB was not explicitly supplied")
+)
+
 
 def paths_at(root: Path) -> schema.ResearchDataPaths:
     directory = root / "research"
@@ -255,7 +261,7 @@ def test_legacy_cannot_claim_native_or_fill_original_commit(
         replace(legacy_input, provenance_class="NATIVE_GENERATED").validate()
 
 
-@pytest.mark.large_disk
+@_CANONICAL_COPY_MARK
 def test_authorized_canonical_copy_preserves_every_v2_value(tmp_path: Path) -> None:
     locator = os.environ.get("LOTTOLAB_TEST_CANONICAL_RESEARCH_DB")
     if locator is None:

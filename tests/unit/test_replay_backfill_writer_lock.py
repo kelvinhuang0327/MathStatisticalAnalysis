@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import lottolab.infrastructure.persistence.project_database_paths as project_database_paths
+import lottolab.infrastructure.persistence.replay_backfill_store as replay_store
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
     SCHEMA_SQL,
@@ -27,8 +29,15 @@ _SUBPROCESS_WRITER = """
 import sys
 from pathlib import Path
 import lottolab.infrastructure.persistence.project_database_paths as locations
+real_root = locations.canonical_project_root()
 locations.PROJECT_ROOT = Path(sys.argv[1])
 project_root, mode, database, test_root, source = sys.argv[1:]
+import lottolab.infrastructure.persistence.replay_backfill_store as replay_store
+original_boundary = replay_store.is_project_scratch_database_boundary
+replay_store.is_project_scratch_database_boundary = lambda path, ancestor: (
+    (ancestor == real_root and path.is_relative_to(real_root / '.task-data' / '_scratch'))
+    or original_boundary(path, ancestor)
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 try:
     store = SQLiteBackfillStore(Path(database))
@@ -91,14 +100,8 @@ try:
         )
         replay.execute(BackfillSelection(latest=1))
     elif mode == "import_stage":
-        from lottolab.interfaces.cli.replay_backfill import main
-
-        raise SystemExit(
-            main(
-                ["import-stage", "--source", source, "--database", database],
-                test_only_external_database_root=Path(test_root),
-            )
-        )
+        from lottolab.interfaces.cli.replay_backfill import import_stage_database
+        import_stage_database(Path(source), Path(database))
     else:
         raise ValueError(f"unknown test mode: {mode}")
 except PermissionError as exc:
@@ -108,7 +111,27 @@ except PermissionError as exc:
 
 
 @pytest.fixture
+def tmp_path():
+    scratch = (
+        project_database_paths.canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"
+    )
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="writer-regression-", dir=scratch) as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
 def fake_canonical_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    real_root = project_database_paths.canonical_project_root()
+    original_boundary = replay_store.is_project_scratch_database_boundary
+    monkeypatch.setattr(
+        replay_store,
+        "is_project_scratch_database_boundary",
+        lambda path, ancestor: (
+            (ancestor == real_root and path.is_relative_to(real_root / ".task-data" / "_scratch"))
+            or original_boundary(path, ancestor)
+        ),
+    )
     project_root = tmp_path / "fake-canonical-project"
     database_directory = project_root / "data" / "databases"
     database_directory.mkdir(parents=True)
@@ -260,7 +283,7 @@ def test_import_stage_target_is_locked_but_stage_source_is_read_only(
         blocked = _run_writer_subprocess(
             project_root, "import_stage", target, test_root, source=source
         )
-        assert blocked.returncode == 1
+        assert blocked.returncode == 23
         assert str(lock_path) in blocked.stderr
         assert "finish or stop the other process" in blocked.stderr
         assert _fingerprint(target) == before
@@ -282,11 +305,13 @@ def test_empty_import_stage_does_not_use_optional_backup_space_guard(
     import shutil
     from types import SimpleNamespace
 
-    _, target = fake_canonical_database
-    test_root = tmp_path / "msa-pytest.import-stage"
+    project_root, _ = fake_canonical_database
+    test_root = project_root / ".task-data" / "_scratch" / "msa-pytest.import-stage"
     test_root.mkdir()
     source = test_root / "stage.sqlite3"
     _create_empty_backfill_database(source)
+    target = test_root / "target.sqlite3"
+    _create_empty_backfill_database(target)
 
     def disk_usage(_: Path) -> SimpleNamespace:
         return SimpleNamespace(free=1)

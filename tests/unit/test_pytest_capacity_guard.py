@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -9,18 +8,13 @@ from typing import cast
 import pytest
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-_CONFTEST_PATH = _REPOSITORY_ROOT / "conftest.py"
 _CONFTEST_SPEC = importlib.util.spec_from_file_location(
-    "msa_pytest_capacity_conftest", _CONFTEST_PATH
+    "msa_pytest_capacity_conftest", _REPOSITORY_ROOT / "conftest.py"
 )
 assert _CONFTEST_SPEC is not None and _CONFTEST_SPEC.loader is not None
 _CAPACITY_PLUGIN = importlib.util.module_from_spec(_CONFTEST_SPEC)
 _CONFTEST_SPEC.loader.exec_module(_CAPACITY_PLUGIN)
-
 _GIB = 1024**3
-_REAL_DRAW_AUTHORITY_MARKER = "real_draw_authority_db"
-_READONLY_DRAW_AUTHORITY_MARKER = "readonly_draw_authority_db"
-_SYNTHETIC_MARKER = "synthetic"
 
 
 @dataclass(frozen=True)
@@ -31,19 +25,16 @@ class _FakeDiskUsage:
 
 
 class _FakeItem:
-    def __init__(self, path: Path, *, marker_names: set[str] | None = None) -> None:
-        self.path = path
-        self._marker_names = marker_names or set()
+    def __init__(self, *markers: str) -> None:
+        self.markers = set(markers)
 
     def get_closest_marker(self, name: str) -> object | None:
-        return name if name in self._marker_names else None
+        return name if name in self.markers else None
 
 
 @dataclass(frozen=True)
 class _FakeOption:
-    file_or_dir: list[str]
-    basetemp: Path | None
-    markexpr: str
+    basetemp: Path | None = None
 
 
 @dataclass
@@ -69,162 +60,85 @@ def _set_free_space(monkeypatch: pytest.MonkeyPatch, free_bytes: int) -> None:
     monkeypatch.setattr(_CAPACITY_PLUGIN.shutil, "disk_usage", fake_disk_usage)
 
 
-def _fake_config(
-    root: Path,
-    selected_paths: Sequence[str] = (),
-    *,
-    markexpr: str = "",
-) -> _FakeConfig:
-    return _FakeConfig(
-        rootpath=root,
-        option=_FakeOption(
-            file_or_dir=list(selected_paths),
-            basetemp=None,
-            markexpr=markexpr,
-        ),
-    )
-
-
-def _apply_collection(config: _FakeConfig, items: list[_FakeItem]) -> None:
+def _configure(root: Path) -> _FakeConfig:
+    config = _FakeConfig(rootpath=root, option=_FakeOption())
     _CAPACITY_PLUGIN.pytest_configure(cast(pytest.Config, config))
+    return config
+
+
+def _collect(config: _FakeConfig, items: list[_FakeItem]) -> None:
     session = _FakeSession(config=config, items=items)
     _CAPACITY_PLUGIN.pytest_collection_finish(cast(pytest.Session, session))
 
 
-def _authority_item(path: Path, *, readonly: bool) -> _FakeItem:
-    markers = {_REAL_DRAW_AUTHORITY_MARKER}
-    if readonly:
-        markers.add(_READONLY_DRAW_AUTHORITY_MARKER)
-    return _FakeItem(path, marker_names=markers)
-
-
-@pytest.mark.parametrize(("free_gib", "refused"), [(2, True), (3, False), (20, False)])
-def test_unit_pytest_uses_three_gib_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    free_gib: int,
-    refused: bool,
-) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    config = _fake_config(tmp_path, ["tests/unit/test_example.py"])
-    item = _FakeItem(tmp_path / "tests/unit/test_example.py")
-
-    if refused:
-        with pytest.raises(pytest.UsageError, match="unit/synthetic"):
-            _apply_collection(config, [item])
-    else:
-        _apply_collection(config, [item])
-
-
-@pytest.mark.parametrize(("free_gib", "refused"), [(2, True), (3, False), (20, False)])
-def test_synthetic_collection_uses_three_gib_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    free_gib: int,
-    refused: bool,
-) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    config = _fake_config(tmp_path, markexpr=_SYNTHETIC_MARKER)
-    item = _FakeItem(
-        tmp_path / "tests/integration/test_synthetic.py",
-        marker_names={_SYNTHETIC_MARKER},
-    )
-
-    if refused:
-        with pytest.raises(pytest.UsageError, match="unit/synthetic"):
-            _apply_collection(config, [item])
-    else:
-        _apply_collection(config, [item])
-
-
-@pytest.mark.parametrize(("free_gib", "refused"), [(2, True), (3, False), (20, False)])
-def test_readonly_authority_unit_collection_uses_three_gib_minimum(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    free_gib: int,
-    refused: bool,
-) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    first_path = tmp_path / "tests/unit/test_exact_native_replay.py"
-    config = _fake_config(
-        tmp_path,
-        [
-            "tests/unit/test_exact_native_replay.py::test_replay_cell_is_deterministic_across_repeated_calls",
-            "tests/unit/test_exact_native_replay.py::test_evolution_engine_monkeypatch_targets_unreachable_over_fixture",
-        ],
-    )
-    items = [
-        _authority_item(first_path, readonly=True),
-        _authority_item(first_path, readonly=True),
-    ]
-
-    if refused:
-        with pytest.raises(pytest.UsageError, match="unit/synthetic"):
-            _apply_collection(config, items)
-    else:
-        _apply_collection(config, items)
-
-
-@pytest.mark.parametrize(("free_gib", "refused"), [(32, True), (33, False)])
-def test_unannotated_authority_unit_collection_keeps_large_floor(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    free_gib: int,
-    refused: bool,
-) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    config = _fake_config(tmp_path, ["tests/unit/test_authority.py"])
-    item = _authority_item(tmp_path / "tests/unit/test_authority.py", readonly=False)
-
-    if refused:
-        with pytest.raises(pytest.UsageError, match="large/formal"):
-            _apply_collection(config, [item])
-    else:
-        _apply_collection(config, [item])
-
-
-@pytest.mark.parametrize(("free_gib", "refused"), [(32, True), (33, False)])
-def test_readonly_authority_mixed_with_unmarked_unit_keeps_large_floor(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    free_gib: int,
-    refused: bool,
-) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    selected = "tests/unit/test_exact_native_replay.py"
-    config = _fake_config(tmp_path, [selected])
-    items = [
-        _authority_item(tmp_path / selected, readonly=True),
-        _FakeItem(tmp_path / "tests/unit/test_other.py"),
-    ]
-
-    if refused:
-        with pytest.raises(pytest.UsageError, match="large/formal"):
-            _apply_collection(config, items)
-    else:
-        _apply_collection(config, items)
-
-
 @pytest.mark.parametrize(
-    "selected_paths",
-    [[], ["tests/integration/test_example.py"], ["tests/large/test_example.py"]],
+    "items",
+    [
+        [],
+        [_FakeItem()],
+        [_FakeItem("synthetic")],
+        [_FakeItem(), _FakeItem("real_draw_authority_db")],
+        [_FakeItem("large_disk")],
+    ],
 )
-@pytest.mark.parametrize(("free_gib", "refused"), [(32, True), (33, False)])
-def test_default_integration_and_large_collections_keep_33_gib_floor(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    selected_paths: list[str],
-    free_gib: int,
-    refused: bool,
+def test_all_runs_refused_before_collection_below_three_gib(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, items: list[_FakeItem]
 ) -> None:
-    _set_free_space(monkeypatch, free_gib * _GIB)
-    config = _fake_config(tmp_path, selected_paths)
+    _set_free_space(monkeypatch, 3 * _GIB - 1)
+    with pytest.raises(pytest.UsageError, match="all tests need 3 GiB"):
+        config = _configure(tmp_path)
+        _collect(config, items)
 
-    if refused:
-        with pytest.raises(pytest.UsageError, match="large/formal"):
-            _apply_collection(config, [])
-    else:
-        _apply_collection(config, [])
+
+@pytest.mark.parametrize("free_bytes", [3 * _GIB, 20 * _GIB, 30 * _GIB - 1])
+@pytest.mark.parametrize(
+    "items",
+    [
+        [],
+        [_FakeItem()],
+        [_FakeItem("synthetic")],
+        [_FakeItem(), _FakeItem("real_draw_authority_db")],
+    ],
+)
+def test_unmarked_collections_use_three_gib_floor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, free_bytes: int, items: list[_FakeItem]
+) -> None:
+    _set_free_space(monkeypatch, free_bytes)
+    _collect(_configure(tmp_path), items)
+
+
+@pytest.mark.parametrize("free_bytes", [3 * _GIB, 20 * _GIB, 30 * _GIB - 1])
+def test_selected_large_disk_test_is_refused_below_thirty_gib(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, free_bytes: int
+) -> None:
+    _set_free_space(monkeypatch, free_bytes)
+    config = _configure(tmp_path)
+    with pytest.raises(pytest.UsageError, match="selected large_disk test needs 30 GiB"):
+        _collect(config, [_FakeItem(), _FakeItem("large_disk")])
+
+
+def test_selected_large_disk_test_accepts_exactly_thirty_gib(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_free_space(monkeypatch, 30 * _GIB)
+    _collect(_configure(tmp_path), [_FakeItem("large_disk")])
+
+
+def test_capacity_checks_every_output_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+
+    def destinations(_config: pytest.Config) -> list[Path]:
+        return [first, second]
+
+    def disk_usage(path: Path) -> _FakeDiskUsage:
+        return _FakeDiskUsage(64 * _GIB, 0, (2 if path == second else 40) * _GIB)
+
+    monkeypatch.setattr(_CAPACITY_PLUGIN, "_pytest_destinations", destinations)
+    monkeypatch.setattr(_CAPACITY_PLUGIN.shutil, "disk_usage", disk_usage)
+    with pytest.raises(pytest.UsageError, match="all tests need 3 GiB"):
+        _configure(tmp_path)
 
 
 def test_production_runner_capacity_guard_remains_active(

@@ -36,7 +36,7 @@ def _commit(repository: Path, message: str) -> None:
     _git(repository, "commit", "-m", message)
 
 
-def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_non_python_changes(
+def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deletions(
     tmp_path: Path,
 ) -> None:
     repository = tmp_path / "pre-push-repo"
@@ -54,19 +54,24 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_non_python_cha
     shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
     shutil.copy2(PRE_PUSH_HOOK, hooks / "pre-push")
 
+    source_dir = repository / "src"
+    source_dir.mkdir()
+    modified_source = source_dir / "modified.py"
+    modified_source.write_text("def baseline() -> int:\n    return 0\n", encoding="utf-8")
     (repository / "README.md").write_text("baseline\n", encoding="utf-8")
     _commit(repository, "baseline")
     _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repository, "checkout", "-b", "feature/type-error")
 
-    source = repository / "src" / "type_error.py"
-    source.parent.mkdir()
+    modified_source.write_text("def baseline() -> int:\n    return 1\n", encoding="utf-8")
+    source = source_dir / "type_error.py"
     source.write_text('def total() -> int:\n    return "not an integer"\n', encoding="utf-8")
     _commit(repository, "add type error")
 
     failed = _run_script(repository, ".githooks/pre-push")
     diagnostics = failed.stdout + failed.stderr
     assert failed.returncode != 0
+    assert "src/modified.py" in failed.stdout
     assert "src/type_error.py:2:" in diagnostics
     assert "error:" in diagnostics
     assert "push was blocked" in diagnostics
@@ -75,10 +80,13 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_non_python_cha
     _commit(repository, "fix type error")
     fixed = _run_script(repository, "tools/pre_push_check.sh")
     assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+    assert "src/modified.py" in fixed.stdout
+    assert "src/type_error.py" in fixed.stdout
     assert "Pre-push checks passed" in fixed.stdout
     assert "0 errors" in fixed.stdout
 
     _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    modified_source.unlink()
     (repository / "README.md").write_text("documentation only\n", encoding="utf-8")
     _commit(repository, "change documentation")
     no_python_changes = _run_script(repository, "tools/pre_push_check.sh")

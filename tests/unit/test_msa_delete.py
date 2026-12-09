@@ -213,6 +213,36 @@ def _age_recency_inputs(worktree: Path, now_ns: int) -> tuple[Path, Path]:
     return head_path, logs_head_path
 
 
+def _write_codex_session(
+    context: Context,
+    *,
+    cwd: Path,
+    now_ns: int,
+    mtime_ns: int | None = None,
+    mentioned_path: Path | None = None,
+) -> Path:
+    session = context.home / ".codex/sessions/nested/rollout-test.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    records = [json.dumps({"payload": {"cwd": str(cwd)}})]
+    if mentioned_path is not None:
+        records.append(json.dumps({"message": f"Path {mentioned_path}"}))
+    session.write_text("\n".join(records) + "\n", encoding="utf-8")
+    _set_mtime(session, mtime_ns or now_ns - 60 * 60 * 1_000_000_000)
+    return session
+
+
+def _write_claude_session(
+    context: Context, *, records: list[dict[str, str]], now_ns: int
+) -> Path:
+    session = context.home / ".claude/projects/project/session.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    _set_mtime(session, now_ns - 60 * 60 * 1_000_000_000)
+    return session
+
+
 def _log_records(context: Context) -> list[dict[str, object]]:
     log_path = context.log_root / msa_delete.LOG_FILE_NAME
     return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -811,11 +841,9 @@ def test_recent_use_assessment_covers_each_signal(
         recent_file.write_text("recent\n", encoding="utf-8")
         _set_mtime(recent_file, recent_ns)
     else:
-        sessions = context.home / ".codex/sessions"
-        sessions.mkdir(parents=True)
-        conversation = sessions / "recent-session.jsonl"
-        conversation.write_text(f'{{"cwd":"{worktree}"}}\n', encoding="utf-8")
-        _set_mtime(conversation, recent_ns)
+        _write_codex_session(
+            context, cwd=worktree, now_ns=now_ns, mtime_ns=recent_ns
+        )
 
     assessment = msa_delete.assess_recent_use(
         context.manager(), str(worktree), now_ns=now_ns
@@ -832,6 +860,127 @@ def test_recent_use_assessment_covers_each_signal(
         "conversation": "(d)",
     }[signal]
     assert expected_signal in assessment.reason
+
+
+def test_recent_conversation_content_path_does_not_mark_target_recent(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "mentioned-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=context.home,
+        now_ns=now_ns,
+        mentioned_path=worktree,
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert not assessment.recent
+    assert assessment.error is None
+
+
+@pytest.mark.parametrize("use_child_directory", [False, True])
+def test_recent_conversation_working_directory_matches_target_or_descendant(
+    tmp_path: Path, use_child_directory: bool
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "cwd-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    cwd = worktree / "nested" if use_child_directory else worktree
+    cwd.mkdir(exist_ok=True)
+    _write_codex_session(context, cwd=cwd, now_ns=now_ns)
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert assessment.recent
+    assert "(d)" in assessment.reason
+    assert assessment.error is None
+
+
+def test_recent_claude_session_reads_each_cwd_field(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "claude-cwd-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_claude_session(
+        context,
+        now_ns=now_ns,
+        records=[
+            {"cwd": str(context.home), "text": str(worktree)},
+            {"cwd": str(worktree / "nested"), "text": "unrelated"},
+        ],
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.recent
+    assert "(d)" in assessment.reason
+    assert assessment.error is None
+
+
+def test_conversation_file_older_than_48_hours_does_not_mark_target_recent(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "old-session-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=worktree,
+        now_ns=now_ns,
+        mtime_ns=now_ns - 49 * 60 * 60 * 1_000_000_000,
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert not assessment.recent
+    assert assessment.error is None
+
+
+def test_cleanup_conversation_does_not_mark_other_paths_recent(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    cleanup_worktree = _new_pushed_worktree(
+        context, tmp_path / "cleanup-worktree", branch="cleanup"
+    )
+    other_worktree = _new_pushed_worktree(
+        context, tmp_path / "other-worktree", branch="other"
+    )
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(cleanup_worktree, now_ns)
+    _age_recency_inputs(other_worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=cleanup_worktree,
+        now_ns=now_ns,
+        mentioned_path=other_worktree,
+    )
+
+    cleanup_assessment = msa_delete.assess_recent_use(
+        context.manager(), str(cleanup_worktree), now_ns=now_ns
+    )
+    other_assessment = msa_delete.assess_recent_use(
+        context.manager(), str(other_worktree), now_ns=now_ns
+    )
+
+    assert cleanup_assessment.recent
+    assert "(d)" in cleanup_assessment.reason
+    assert not other_assessment.recent
+    assert other_assessment.error is None
 
 
 def test_recent_use_assessment_ignores_recent_index_mtime(tmp_path: Path) -> None:

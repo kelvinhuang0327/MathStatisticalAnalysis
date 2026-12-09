@@ -1110,47 +1110,106 @@ def _recent_conversation_path_matches(
     manager: DeleteManager, targets: set[str], *, now_ns: int
 ) -> tuple[set[str], str | None]:
     cutoff_ns = now_ns - _RECENT_CONVERSATION_WINDOW_NS
-    recent_files: list[str] = []
+    target_paths = {
+        _lexical_absolute(Path(target).expanduser()): target for target in targets
+    }
+    recent_codex_files: list[Path] = []
+    recent_claude_files: list[Path] = []
     walk_errors: list[str] = []
 
     def on_walk_error(exc: OSError) -> None:
         walk_errors.append(str(exc))
 
-    for root in (
-        manager.runtime.home / ".codex/sessions",
-        manager.runtime.home / ".claude/projects",
-    ):
-        if not root.exists():
-            continue
-        for current, directories, filenames in os.walk(root, onerror=on_walk_error):
+    codex_root = manager.runtime.home / ".codex/sessions"
+    if codex_root.is_dir():
+        for current, directories, filenames in os.walk(
+            codex_root, onerror=on_walk_error
+        ):
             directories.sort()
-            for filename in filenames:
-                path = Path(current) / filename
-                try:
-                    info = path.stat(follow_symlinks=False)
-                except OSError as exc:
-                    walk_errors.append(f"{path}: {exc}")
-                    continue
-                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns:
-                    recent_files.append(str(path))
+            recent_codex_files.extend(
+                Path(current) / filename
+                for filename in filenames
+                if filename.startswith("rollout-") and filename.endswith(".jsonl")
+            )
+
+    claude_root = manager.runtime.home / ".claude/projects"
+    if claude_root.is_dir():
+        try:
+            project_directories = sorted(
+                path for path in claude_root.iterdir() if path.is_dir()
+            )
+        except OSError as exc:
+            walk_errors.append(f"{claude_root}: {exc}")
+            project_directories = []
+        for project_directory in project_directories:
+            try:
+                recent_claude_files.extend(
+                    path
+                    for path in project_directory.iterdir()
+                    if path.name.endswith(".jsonl")
+                )
+            except OSError as exc:
+                walk_errors.append(f"{project_directory}: {exc}")
 
     matches: set[str] = set()
-    if recent_files and targets:
-        argv = [
-            "rg",
-            "--only-matching",
-            "--no-filename",
-            "--fixed-strings",
-            "--no-messages",
-        ]
-        for target in sorted(targets):
-            argv.extend(["-e", target])
-        argv.extend(["--", *sorted(recent_files)])
-        result = manager.run_command(argv)
-        if result.returncode not in (0, 1):
-            walk_errors.append(f"無法比對近期對話中的路徑字串：{_command_error(result)}")
-        else:
-            matches = set(result.stdout.splitlines()) & targets
+
+    def record_cwd(value: object) -> None:
+        if not isinstance(value, str) or not value:
+            return
+        cwd = Path(value).expanduser()
+        if not cwd.is_absolute():
+            return
+        candidate = _lexical_absolute(cwd)
+        while True:
+            target = target_paths.get(candidate)
+            if target is not None:
+                matches.add(target)
+            parent = candidate.parent
+            if parent == candidate:
+                break
+            candidate = parent
+
+    def recent_file(path: Path) -> bool:
+        try:
+            info = path.stat(follow_symlinks=False)
+        except OSError as exc:
+            walk_errors.append(f"{path}: {exc}")
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns
+
+    for path in recent_codex_files:
+        if not recent_file(path):
+            continue
+        try:
+            with path.open(encoding="utf-8") as handle:
+                first_line = handle.readline()
+        except OSError as exc:
+            walk_errors.append(f"{path}: {exc}")
+            continue
+        try:
+            record = json.loads(first_line)
+        except json.JSONDecodeError:
+            continue
+        if not _is_string_keyed_dict(record):
+            continue
+        payload = record.get("payload")
+        if _is_string_keyed_dict(payload):
+            record_cwd(payload.get("cwd"))
+
+    for path in recent_claude_files:
+        if not recent_file(path):
+            continue
+        try:
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if _is_string_keyed_dict(record):
+                        record_cwd(record.get("cwd"))
+        except OSError as exc:
+            walk_errors.append(f"{path}: {exc}")
 
     if walk_errors:
         return matches, "；".join(walk_errors)
@@ -1272,19 +1331,17 @@ def assess_recent_use(
     elif walk_errors:
         errors.append("無法完整檢查工作目錄檔案時間：" + "；".join(walk_errors))
 
-    conversation_targets = {str(path)}
-    conversation_targets.update(str(git_root) for git_root in git_roots)
     manager.prepare_recent_conversation_paths(
-        conversation_targets,
+        {str(path)},
         now_ns=observed_ns,
         refresh=refresh_conversations,
     )
-    matched_paths = conversation_targets & manager.recent_conversation_paths
-    if matched_paths:
-        signals.append("(d) 48 小時內對話檔含此路徑字串")
+    if str(path) in manager.recent_conversation_paths:
+        signals.append("(d) 48 小時內對話工作目錄位於此路徑或其子目錄")
     if manager.recent_conversation_error:
         errors.append(
-            "近期對話檔路徑比對失敗：" + manager.recent_conversation_error
+            "近期對話工作目錄中繼資料讀取失敗："
+            + manager.recent_conversation_error
         )
 
     return RecentUseAssessment(

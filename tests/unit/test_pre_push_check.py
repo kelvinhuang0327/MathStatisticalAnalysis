@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHECK_SCRIPT = REPOSITORY_ROOT / "tools" / "pre_push_check.sh"
 PRE_PUSH_HOOK = REPOSITORY_ROOT / ".githooks" / "pre-push"
@@ -47,7 +49,7 @@ def _commit(repository: Path, message: str) -> None:
     _git(repository, "commit", "-m", message)
 
 
-def _prepare_tool_resolution_repo(root: Path) -> Path:
+def _prepare_tool_resolution_repo(root: Path, changed_path: str = "tools/helper.py") -> Path:
     repository = root / "tool-resolution-repo"
     repository.mkdir()
     _git(repository, "init")
@@ -66,7 +68,15 @@ def _prepare_tool_resolution_repo(root: Path) -> Path:
     _commit(repository, "baseline")
     _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
     _git(repository, "checkout", "-b", "feature/tool-resolution")
-    source.write_text("def value() -> int:\n    return 1\n", encoding="utf-8")
+    changed_file = repository / changed_path
+    changed_file.parent.mkdir(parents=True, exist_ok=True)
+    if changed_file.suffix == ".py":
+        changed_contents = "def changed() -> int:\n    return 1\n"
+    elif changed_file.name == "pyproject.toml":
+        changed_contents = "[tool.pyright]\n"
+    else:
+        changed_contents = "{}\n"
+    changed_file.write_text(changed_contents, encoding="utf-8")
     _commit(repository, "change Python source")
     return repository
 
@@ -74,7 +84,10 @@ def _prepare_tool_resolution_repo(root: Path) -> Path:
 def _write_fake_tools(directory: Path, label: str) -> None:
     directory.mkdir(parents=True)
     scripts = {
-        "ruff": f"#!/bin/sh\nprintf 'RUFF_FROM_{label}\\n'\n",
+        "ruff": (
+            "#!/bin/sh\n"
+            f"printf 'RUFF_FROM_{label} %s\\n' \"$*\"\n"
+        ),
         "pyright": (
             "#!/bin/sh\n"
             f"printf 'PYRIGHT_FROM_{label} %s\\n' \"$*\"\n"
@@ -108,8 +121,10 @@ def test_pre_push_check_uses_msa_venv_bin_before_other_locations(tmp_path: Path)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert "RUFF_FROM_msa_venv" in output
+    assert "RUFF_FROM_msa_venv check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_msa_venv --pythonpath" in output
-    assert f"{env_bin / 'python'} src/module.py" in output
+    assert f"{env_bin / 'python'} tools/helper.py" in output
+    assert "Pyright mode: changed files only." in output
     assert "RUFF_FROM_path" not in output
 
 
@@ -125,8 +140,10 @@ def test_pre_push_check_uses_git_common_dir_venv_before_path(tmp_path: Path) -> 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert "RUFF_FROM_project_venv" in output
+    assert "RUFF_FROM_project_venv check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_project_venv --pythonpath" in output
-    assert f"{project_bin / 'python'} src/module.py" in output
+    assert f"{project_bin / 'python'} tools/helper.py" in output
+    assert "Pyright mode: changed files only." in output
     assert "RUFF_FROM_path" not in output
 
 
@@ -140,8 +157,76 @@ def test_pre_push_check_uses_path_when_venv_locations_are_missing(tmp_path: Path
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert "RUFF_FROM_path" in output
+    assert "RUFF_FROM_path check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_path --pythonpath" in output
-    assert f"{path_bin / 'python'} src/module.py" in output
+    assert f"{path_bin / 'python'} tools/helper.py" in output
+    assert "Pyright mode: changed files only." in output
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "src/module.py",
+        "tests/test_module.py",
+        "pyproject.toml",
+        "pyrightconfig.json",
+    ],
+)
+def test_pre_push_check_runs_full_project_pyright_for_source_or_config_changes(
+    tmp_path: Path, changed_path: str
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path=changed_path)
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "full_project")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "Pyright mode: full project." in output
+    assert "PYRIGHT_FROM_full_project --pythonpath" in output
+    pyright_invocation = next(
+        line for line in output.splitlines() if line.startswith("PYRIGHT_FROM_full_project ")
+    )
+    assert changed_path not in pyright_invocation
+    timing_line = next(
+        line for line in output.splitlines() if line.startswith("Pyright completed in ")
+    )
+    assert timing_line.endswith(" seconds.")
+
+
+def test_pre_push_check_blocks_push_when_full_project_pyright_fails(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="tests/test_module.py")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "full_project_failure")
+    pyright = env_bin / "pyright"
+    pyright.write_text(
+        "#!/bin/sh\n"
+        "printf 'PYRIGHT_FROM_full_project_failure %s\\n' \"$*\"\n"
+        "printf 'simulated full-project type error\\n' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    pyright.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "Pyright mode: full project." in output
+    pyright_invocation = next(
+        line
+        for line in output.splitlines()
+        if line.startswith("PYRIGHT_FROM_full_project_failure ")
+    )
+    assert "tests/test_module.py" not in pyright_invocation
+    assert "simulated full-project type error" in output
+    assert "Pyright failed with exit code 1." in output
+    assert "push was blocked" in output
 
 
 def test_pre_push_check_reports_all_missing_tool_locations(tmp_path: Path) -> None:

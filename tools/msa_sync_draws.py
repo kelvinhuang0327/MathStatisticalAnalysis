@@ -39,6 +39,9 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+SCHEDULER_SOURCE_NAME = "official_scheduler_database"
+OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
+OFFICIAL_STAGE_FILENAME = "taiwan_lottery_official_api"
 SOURCE_COLUMNS = {
     "lottery_type",
     "draw_number",
@@ -53,6 +56,14 @@ class Draw:
     date: str
     main: tuple[int, ...]
     special: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class RelabelCandidate:
+    game: str
+    number: str
+    draw: Draw
+    previous_row: tuple[object, ...]
 
 
 def _decode(draw_date: str, main: str, special: str) -> Draw | None:
@@ -161,6 +172,45 @@ def _validate_source(source_path: Path, target: Path) -> None:
             )
 
 
+def _validate_official_source(source_path: Path, target: Path) -> None:
+    _validate_source(source_path, target)
+    with sqlite3.connect(source_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "ingestion_runs" not in tables:
+            raise ValueError(
+                "writing from --source requires a staged database produced by "
+                "tools/msa_fetch_official_draws.py"
+            )
+        run_rows = conn.execute(
+            "SELECT lottery_type FROM ingestion_runs WHERE source_filename = ? "
+            "AND operation_type = 'IMPORT' AND status = 'COMPLETED'",
+            (OFFICIAL_STAGE_FILENAME,),
+        ).fetchall()
+        staged_games = {str(row[0]) for row in run_rows}
+        if staged_games != set(GAMES):
+            raise ValueError(
+                "writing from --source requires a complete official API stage "
+                "from tools/msa_fetch_official_draws.py"
+            )
+        source_names = {
+            row[0] for row in conn.execute("SELECT DISTINCT source_name FROM draws")
+        }
+        if source_names != {OFFICIAL_API_SOURCE_NAME}:
+            raise ValueError(
+                "writing from --source requires every staged draw to be labeled "
+                f"{OFFICIAL_API_SOURCE_NAME}"
+            )
+
+
+def _source_sha256(source_path: Path) -> str:
+    return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
 def report(source_path: Path, directory: Path) -> tuple[dict[tuple[str, str], Draw], list[str]]:
     source = _load_official(source_path)
     config = json.loads((directory / "database-locations.json").read_text())
@@ -222,8 +272,15 @@ def report(source_path: Path, directory: Path) -> tuple[dict[tuple[str, str], Dr
 
 
 def build_import_result(
-    source: dict[tuple[str, str], Draw], game: str, missing: list[tuple[tuple[str, str], Draw]]
+    source: dict[tuple[str, str], Draw],
+    game: str,
+    missing: list[tuple[tuple[str, str], Draw]],
+    *,
+    source_name: str = SCHEDULER_SOURCE_NAME,
+    source_sha256: str | None = None,
 ) -> DrawCsvParseResult:
+    if source_name == OFFICIAL_API_SOURCE_NAME and not source_sha256:
+        raise ValueError("official API source writes require the source database SHA-256")
     lottery = LotteryType(game)
     rows: list[NormalizedDrawInput] = []
     for index, ((_, number), draw) in enumerate(missing, start=1):
@@ -236,7 +293,12 @@ def build_import_result(
                 draw_date=draw_date,
                 main_numbers=draw.main,
                 special_numbers=draw.special,
-                source=f"sqlite:official-scheduler/draws/{game}/{number}",
+                source=(
+                    f"sqlite:official-scheduler/draws/{game}/{number}"
+                    if source_name == SCHEDULER_SOURCE_NAME
+                    else f"sqlite:{source_name}/sha256:{(source_sha256 or '')[:16]}"
+                    f"/draws/{game}/{number}"
+                ),
                 normalized_record_hash=normalized_draw_record_hash(
                     lottery_type=lottery,
                     draw_number=number,
@@ -245,7 +307,7 @@ def build_import_result(
                     special_numbers=draw.special,
                 ),
                 rule_status=LotteryRuleStatus.PROVEN,
-                source_name="official_scheduler_database",
+                source_name=source_name,
             )
         )
     canonical_rows = [
@@ -256,9 +318,13 @@ def build_import_result(
         json.dumps(canonical_rows, separators=(",", ":"), sort_keys=True).encode()
     ).hexdigest()
     return DrawCsvParseResult(
-        source_filename="official_scheduler_database",
-        content_sha256=content_hash,
-        parser_version="OFFICIAL_SCHEDULER_SYNC_V1",
+        source_filename=source_name.lower(),
+        content_sha256=source_sha256 or content_hash,
+        parser_version=(
+            "OFFICIAL_SCHEDULER_SYNC_V1"
+            if source_name == SCHEDULER_SOURCE_NAME
+            else "OFFICIAL_API_STAGE_SYNC_V1"
+        ),
         total_rows=len(rows),
         blank_rows=0,
         duplicate_input_rows=0,
@@ -336,7 +402,7 @@ def _restore_database(target: Path, backup: Path) -> None:
 
 
 def confirm_interactively(prompt: str) -> bool:
-    return input(prompt).strip() == "y"
+    return input(prompt) == "y"
 
 
 def execute_sync(
@@ -347,6 +413,8 @@ def execute_sync(
     confirm: Callable[[str], bool],
     verify: Callable[[Path, dict[tuple[str, str], Draw]], None] = _verify_readback,
     source_path: Path | None = None,
+    source_name: str = SCHEDULER_SOURCE_NAME,
+    source_sha256: str | None = None,
 ) -> tuple[int, Path | None]:
     paths = LocalDataPaths(target.parent, target)
     if not verify_schema_read_only(paths):
@@ -379,7 +447,7 @@ def execute_sync(
         f"{backup_hint.parent}. Type y to continue: "
     )
     if source_path is not None:
-        digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        digest = source_sha256 or _source_sha256(source_path)
         details = [f"Source: {source_path.resolve()}", f"Source SHA-256: {digest}"]
         for game in GAMES:
             numbers = sorted(key[1] for key, _ in missing if key[0] == game)
@@ -398,7 +466,13 @@ def execute_sync(
             }
             for game, rows in by_game.items():
                 if rows:
-                    result = build_import_result(source, game, rows)
+                    result = build_import_result(
+                        source,
+                        game,
+                        rows,
+                        source_name=source_name,
+                        source_sha256=source_sha256,
+                    )
                     repository = SQLiteDrawDataRepository(paths)
                     repository.apply_valid_import(result)
             expected = {key: draw for key, draw in missing}
@@ -414,10 +488,213 @@ def execute_sync(
             raise
 
 
+def _target_draw_snapshot(
+    target_path: Path,
+) -> tuple[tuple[str, ...], dict[tuple[str, str], tuple[object, ...]]]:
+    with sqlite3.connect(target_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True) as conn:
+        columns = tuple(str(row[1]) for row in conn.execute("PRAGMA table_info(draws)"))
+        required = {
+            "lottery_type",
+            "draw_number",
+            "draw_date",
+            "main_numbers_json",
+            "special_numbers_json",
+            "source_name",
+            "source_reference",
+            "updated_at",
+        }
+        missing = required - set(columns)
+        if missing:
+            raise ValueError(
+                f"target draws table missing columns: {', '.join(sorted(missing))}"
+            )
+        rows = {
+            (str(row[columns.index("lottery_type")]), str(row[columns.index("draw_number")])): row
+            for row in conn.execute("SELECT * FROM draws")
+        }
+    return columns, rows
+
+
+def _plan_source_relabel(
+    source_path: Path,
+    target_path: Path,
+    scheduler_path: Path,
+) -> tuple[str, tuple[str, ...], dict[tuple[str, str], tuple[object, ...]], list[RelabelCandidate]]:
+    _validate_official_source(source_path, target_path)
+    if scheduler_path.resolve() == target_path.resolve():
+        raise ValueError("scheduler source database and target database must be different files")
+    source = _load_official(source_path)
+    scheduler, _ = _read(
+        scheduler_path,
+        "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+        "FROM draws",
+    )
+    columns, target_rows = _target_draw_snapshot(target_path)
+    indices = {column: columns.index(column) for column in columns}
+    candidates: list[RelabelCandidate] = []
+    for (game, number), row in sorted(target_rows.items()):
+        if row[indices["source_name"]] != SCHEDULER_SOURCE_NAME:
+            continue
+        if game not in GAMES:
+            continue
+        current_draw = _decode(
+            str(row[indices["draw_date"]]),
+            str(row[indices["main_numbers_json"]]),
+            str(row[indices["special_numbers_json"]]),
+        )
+        source_draw = source.get((game, number))
+        if current_draw is None or source_draw != current_draw:
+            continue
+        scheduler_draw = scheduler.get((game, number))
+        if scheduler_draw is None:
+            if (game, number) in scheduler:
+                continue
+        elif (
+            scheduler_draw.main == current_draw.main
+            and scheduler_draw.special == current_draw.special
+        ):
+            continue
+        candidates.append(RelabelCandidate(game, number, current_draw, row))
+    return _source_sha256(source_path), columns, target_rows, candidates
+
+
+def relabel_source(
+    source_path: Path,
+    target_path: Path,
+    scheduler_path: Path,
+    scratch_root: Path,
+    *,
+    confirm: Callable[[str], bool] | None = None,
+) -> tuple[int, Path | None]:
+    source_sha256, columns, target_rows, candidates = _plan_source_relabel(
+        source_path, target_path, scheduler_path
+    )
+    print(f"SOURCE official API stage: {source_path.resolve()}")
+    print(f"SOURCE SHA-256: {source_sha256}")
+    print(f"TARGET database: {target_path.resolve()}")
+    for game in GAMES:
+        game_candidates = [candidate for candidate in candidates if candidate.game == game]
+        print(f"{game}: {len(game_candidates)} eligible")
+        for candidate in game_candidates:
+            print(
+                f"  {candidate.number} {candidate.draw.date} "
+                f"main={list(candidate.draw.main)} special={list(candidate.draw.special)}"
+            )
+    if confirm is None or not candidates:
+        return len(candidates), None
+
+    with sqlite3.connect(target_path.as_uri() + "?mode=ro", uri=True) as connection:
+        journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    if journal_mode.casefold() != "delete":
+        raise ValueError(f"database must use rollback journal mode, found {journal_mode}")
+    if target_path.resolve() == project_database_directory().resolve() / "lottolab.db":
+        registry = verify_registry(project_database_directory().parent.parent)
+        if registry.status != "OK":
+            raise ValueError(f"database registry verification failed: {registry.status}")
+        require_project_database_write_ready(target_path)
+    prompt = (
+        f"Relabel {len(candidates)} draws in {target_path}? Only source_name, "
+        f"source_reference and updated_at will change. Backup will be written under "
+        f"{scratch_root / 'draw-sync-backups'}. Type y to continue: "
+    )
+    if not confirm(prompt):
+        print("Cancelled; no database was written")
+        return 0, None
+
+    target_before = _source_sha256(target_path)
+    updated_at = datetime.now(UTC).isoformat()
+    candidate_keys = {(candidate.game, candidate.number) for candidate in candidates}
+    index = {column: columns.index(column) for column in columns}
+    backup: Path | None = None
+    with _write_guard(target_path):
+        backup = _backup_database(target_path, scratch_root)
+        try:
+            with sqlite3.connect(target_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for candidate in candidates:
+                    previous = candidate.previous_row
+                    source_reference = (
+                        f"sqlite:{OFFICIAL_API_SOURCE_NAME}/sha256:{source_sha256[:16]}"
+                        f"/draws/{candidate.game}/{candidate.number}"
+                    )
+                    cursor = conn.execute(
+                        "UPDATE draws SET source_name = ?, source_reference = ?, updated_at = ? "
+                        "WHERE lottery_type = ? AND draw_number = ? AND source_name = ? "
+                        "AND source_reference IS ? AND draw_date = ? AND main_numbers_json = ? "
+                        "AND special_numbers_json = ? AND updated_at = ?",
+                        (
+                            OFFICIAL_API_SOURCE_NAME,
+                            source_reference,
+                            updated_at,
+                            candidate.game,
+                            candidate.number,
+                            SCHEDULER_SOURCE_NAME,
+                            previous[index["source_reference"]],
+                            previous[index["draw_date"]],
+                            previous[index["main_numbers_json"]],
+                            previous[index["special_numbers_json"]],
+                            previous[index["updated_at"]],
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError(
+                            "target row changed while relabeling: "
+                            f"{candidate.game} {candidate.number}"
+                        )
+                conn.commit()
+            after_columns, after_rows = _target_draw_snapshot(target_path)
+            if after_columns != columns or set(after_rows) != set(target_rows):
+                raise RuntimeError("target draw rows changed while relabeling")
+            allowed_columns = {"source_name", "source_reference", "updated_at"}
+            for key, before_row in target_rows.items():
+                after_row = after_rows[key]
+                for column, before_value, after_value in zip(
+                    columns, before_row, after_row, strict=True
+                ):
+                    if (
+                        (key not in candidate_keys or column not in allowed_columns)
+                        and after_value != before_value
+                    ):
+                        raise RuntimeError(
+                            f"unexpected target field change while relabeling: {key} {column}"
+                        )
+                if key in candidate_keys:
+                    if after_row[index["source_name"]] != OFFICIAL_API_SOURCE_NAME:
+                        raise RuntimeError(f"source label verification failed for {key}")
+                    expected_reference = (
+                        f"sqlite:{OFFICIAL_API_SOURCE_NAME}/sha256:{source_sha256[:16]}"
+                        f"/draws/{key[0]}/{key[1]}"
+                    )
+                    if after_row[index["source_reference"]] != expected_reference:
+                        raise RuntimeError(f"source reference verification failed for {key}")
+                    if after_row[index["updated_at"]] != updated_at:
+                        raise RuntimeError(f"updated_at verification failed for {key}")
+            print(f"Relabeled {len(candidates)} draws; backup: {backup}")
+            return len(candidates), backup
+        except Exception as exc:
+            _restore_database(target_path, backup)
+            restored_hash = _source_sha256(target_path)
+            if restored_hash != target_before:
+                raise RuntimeError(
+                    "relabel failed and byte-for-byte database restoration failed"
+                ) from exc
+            raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", help="append after terminal confirmation")
-    parser.add_argument("--source", type=Path, help="source SQLite database (default: scheduler)")
+    parser.add_argument(
+        "--execute", action="store_true", help="write after terminal confirmation"
+    )
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument(
+        "--source", type=Path, help="source SQLite database (default: scheduler)"
+    )
+    source_group.add_argument(
+        "--relabel-source",
+        type=Path,
+        help="preview or relabel scheduler-labeled rows from an official API stage",
+    )
     args = parser.parse_args()
     if args.execute and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         print("ERROR: --execute requires an interactive terminal", file=sys.stderr)
@@ -425,27 +702,53 @@ def main() -> int:
     try:
         project = _project_root()
         directory = project / "data" / "databases"
+        target = directory / "lottolab.db"
+        if args.relabel_source is not None:
+            _validate_source(args.relabel_source, target)
+            _validate_official_source(args.relabel_source, target)
+            canonical_target = project_database_directory().resolve() / "lottolab.db"
+            if (
+                directory.is_symlink()
+                or target.is_symlink()
+                or target.resolve() != canonical_target
+            ):
+                raise ValueError("write target must be the canonical lottolab.db file")
+            scheduler_path = Path.home() / "Library/Application Support/LottoLab/lottolab.db"
+            count, backup = relabel_source(
+                args.relabel_source,
+                target,
+                scheduler_path,
+                project / ".task-data" / "_scratch" / "draw-sync",
+                confirm=confirm_interactively if args.execute else None,
+            )
+            return 0
         source_path = (
             args.source or Path.home() / "Library/Application Support/LottoLab/lottolab.db"
         )
         if args.source is not None:
             _validate_source(source_path, directory / "lottolab.db")
             print(f"SOURCE database: {source_path.resolve()}")
+            if args.execute:
+                _validate_official_source(source_path, target)
         source, conflicts = report(source_path, directory)
         if conflicts:
             return 1
         if not args.execute:
             return 0
-        target = directory / "lottolab.db"
         canonical_target = project_database_directory().resolve() / "lottolab.db"
         if directory.is_symlink() or target.is_symlink() or target.resolve() != canonical_target:
             raise ValueError("write target must be the canonical lottolab.db file")
+        source_sha256 = _source_sha256(source_path) if args.source is not None else None
         count, backup = execute_sync(
             source,
             target,
             project / ".task-data" / "_scratch" / "draw-sync",
             confirm=confirm_interactively,
             source_path=source_path,
+            source_name=(
+                OFFICIAL_API_SOURCE_NAME if args.source is not None else SCHEDULER_SOURCE_NAME
+            ),
+            source_sha256=source_sha256,
         )
         if backup is not None:
             print(f"Appended {count} draws; backup: {backup}")

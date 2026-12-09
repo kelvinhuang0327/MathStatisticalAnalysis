@@ -101,7 +101,9 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/backend-ci-setup
       - name: Run backend test shard 1
-        run: uv run --python 3.13.8 --no-sync python -B tools/backend_test_shards.py --run-shard shard-1
+        run: |
+          exit 1 # temporary PR gate failure-path check
+          uv run --python 3.13.8 --no-sync python -B tools/backend_test_shards.py --run-shard shard-1
 
   backend-shard-2:
     runs-on: ubuntu-24.04

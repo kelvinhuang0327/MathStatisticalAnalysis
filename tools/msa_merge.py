@@ -463,12 +463,14 @@ def _print_lineage_preflight(preflight: _LineagePreflight) -> None:
     print(f"Free space: {preflight.free_space} bytes")
     print(f"Required free space (2x target size): {preflight.required_space} bytes")
     print(f"Lineage status: {preflight.status}")
-    print("不會改動任何資料列; 只會新增必要的 lineage schema marker rows")
     if preflight.layers_to_install:
+        print("不會改動任何資料列; 只會新增必要的 lineage schema marker rows")
         print(f"Install layers: {', '.join(preflight.layers_to_install)}")
         print(f"Install objects: {', '.join(preflight.objects_to_install)}")
         indexes = sorted(_expected_implicit_lineage_indexes(preflight.layers_to_install))
         print(f"SQLite-generated primary-key indexes: {', '.join(indexes)}")
+    else:
+        print("不會改動任何資料列")
 
 
 def _expected_implicit_lineage_indexes(layers: tuple[LineageLayer, ...]) -> set[str]:

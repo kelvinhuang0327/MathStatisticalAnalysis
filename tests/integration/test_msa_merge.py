@@ -273,6 +273,7 @@ def test_lineage_check_is_read_only_for_all_schema_states(
         assert "Install layers: execution" in output
     if state == "complete":
         assert "已安裝" in output
+        assert "只會新增必要的 lineage schema marker rows" not in output
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
     assert not (

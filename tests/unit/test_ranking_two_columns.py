@@ -14,6 +14,21 @@ from lottolab.research.b649_official_ranked_prize_exact import evaluate_portfoli
 ORACLE = Path(__file__).parents[1] / "fixtures/ranking_two_columns/oracle.json"
 
 
+def test_daily_539_matches_prechange_aggregate() -> None:
+    fixture = json.loads((ORACLE.parent / "daily_539_baseline.json").read_text())
+    rows = ranking.aggregate_ranking("DAILY_539", "FULL", fixture["targets"], fixture["cells"], {})
+    assert len(rows) == len(fixture["rows"]) == 1
+    for row in rows:
+        assert tuple(
+            row.pop(k) for k in ("exact_expectation", "structural_gain", "predictive_gain")
+        ) == (
+            None,
+            None,
+            None,
+        )
+    assert rows == fixture["rows"]
+
+
 def test_oracle_through_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
     oracle = json.loads(ORACLE.read_text())
     assert len(oracle["cells"]) == 100

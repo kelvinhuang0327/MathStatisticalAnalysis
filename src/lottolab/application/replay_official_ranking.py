@@ -5,12 +5,14 @@ persisted ticket set and draw are complete before scoring a period.
 """
 
 import json
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import groupby
 from math import comb
+from threading import Lock
 from typing import Any, TypeGuard, cast
 
 from lottolab.domain.lottery_rules import (
@@ -22,8 +24,59 @@ from lottolab.domain.lottery_rules import (
     score_big_lotto_ticket,
 )
 from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
+from lottolab.research.b649_official_any_prize_exact import DrawMasks
+from lottolab.research.b649_official_ranked_prize_exact import (
+    all_main_draw_masks,
+    evaluate_portfolio,
+)
 
 JsonObject = dict[str, Any]
+_draws_lock = Lock()
+
+
+def portfolio_geometry_key(tickets: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, int], ...]:
+    """Count number membership patterns; invariant under renumbering the pool."""
+    membership = [0] * 49
+    for index, ticket in enumerate(tickets):
+        if (
+            len(ticket) != 6
+            or len(set(ticket)) != 6
+            or any(type(number) is not int or not 1 <= number <= 49 for number in ticket)
+        ):
+            raise ValueError("invalid Big Lotto ticket")
+        for number in ticket:
+            membership[number - 1] |= 1 << index
+    if not tickets:
+        raise ValueError("empty portfolio")
+    return tuple(sorted(Counter(membership).items()))
+
+
+@cache
+def _build_ranking_draws() -> DrawMasks:
+    return all_main_draw_masks(49, 6)
+
+
+def ranking_draws() -> DrawMasks:
+    """Construct the shared draw space once, including concurrent requests."""
+    with _draws_lock:
+        return _build_ranking_draws()
+
+
+@cache
+def _geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -> Fraction:
+    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
+    number = 1
+    for membership, count in key:
+        for _ in range(count):
+            for index, ticket in enumerate(tickets):
+                if membership & (1 << index):
+                    ticket.append(number)
+            number += 1
+    return evaluate_portfolio(tickets, draws=ranking_draws()).official_ranked_prize
+
+
+def exact_portfolio_probability(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+    return _geometry_probability(portfolio_geometry_key(tickets), len(tickets))
 
 
 def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
@@ -147,6 +200,7 @@ class RankingPeriod:
     success: bool | None = None
     ticket_count: int | None = None
     status_reason: str | None = None
+    exact_expectation: Fraction | None = None
 
 
 def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: str) -> JsonObject:
@@ -191,6 +245,15 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
             probabilities.append(probability)
         baseline = sum(probabilities, Fraction()) / len(evaluated)
     rate = Fraction(successes, len(selected)) if window_complete else None
+    exact_expectation: Fraction | None = None
+    if (
+        lottery_type == "BIG_LOTTO"
+        and window_complete
+        and all(p.exact_expectation is not None for p in evaluated)
+    ):
+        exact_expectation = sum(
+            (p.exact_expectation for p in evaluated if p.exact_expectation is not None), Fraction()
+        ) / len(evaluated)
     return {
         "target_ids": [p.target_draw_id for p in selected],
         "start_date": selected[0].target_draw_date if selected else None,
@@ -207,6 +270,13 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
         "rate": rate,
         "baseline": baseline,
         "delta": None if rate is None or baseline is None else rate - baseline,
+        "exact_expectation": exact_expectation,
+        "structural_gain": (
+            None if exact_expectation is None or baseline is None else exact_expectation - baseline
+        ),
+        "predictive_gain": (
+            None if exact_expectation is None or rate is None else rate - exact_expectation
+        ),
     }
 
 
@@ -342,6 +412,7 @@ def _aggregate_ranking_materialized(
                 f"RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_{provenance_status}"
             )
         outcome = None
+        exact_expectation = None
         try:
             if (
                 lineage_reason is None
@@ -373,6 +444,10 @@ def _aggregate_ranking_materialized(
                         winning_main,
                         winning_special[0] if winning_special else None,
                     )
+                    if lottery_type == "BIG_LOTTO" and outcome is not None:
+                        exact_expectation = exact_portfolio_probability(
+                            tuple(t[1] for t in saved_tickets)
+                        )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
         execution_status = cell.get("execution_status")
@@ -420,6 +495,7 @@ def _aggregate_ranking_materialized(
                 outcome if period_status == "EVALUATED" else None,
                 count,
                 period_reason,
+                exact_expectation if period_status == "EVALUATED" else None,
             )
     # A disagreement in any linked cell invalidates that draw across all
     # strategies, regardless of iteration order.
@@ -475,6 +551,10 @@ def _aggregate_ranking_materialized(
             else 0
         )
         rate, baseline, delta = (summary.pop(k) for k in ("rate", "baseline", "delta"))
+        exact, structural, predictive = (
+            summary.pop(k, None)
+            for k in ("exact_expectation", "structural_gain", "predictive_gain")
+        )
         status_reasons = summary.pop("status_reasons", [])
         failed_count = summary.pop("failed_count", 0)
         not_eligible_count = summary.pop("not_eligible_count", 0)
@@ -498,6 +578,7 @@ def _aggregate_ranking_materialized(
             or qualification_reasons
         ):
             rate = baseline = delta = None
+            exact = structural = predictive = None
         name = names.get((strategy, version)) or names.get((strategy, ""))
         reasons: list[str] = []
         if not matrix_valid:
@@ -546,6 +627,9 @@ def _aggregate_ranking_materialized(
                 "rate": None if rate is None else float(rate),
                 "baseline": None if baseline is None else float(baseline),
                 "delta": None if delta is None else float(delta),
+                "exact_expectation": None if exact is None else float(exact),
+                "structural_gain": None if structural is None else float(structural),
+                "predictive_gain": None if predictive is None else float(predictive),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
             }

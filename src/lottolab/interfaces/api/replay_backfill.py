@@ -93,6 +93,9 @@ class OfficialRankingRow(BaseModel):
     rate: float | None
     baseline: float | None
     delta: float | None
+    exact_expectation: float | None
+    structural_gain: float | None
+    predictive_gain: float | None
     unknown_reason: str | None
     rank: int | None
 

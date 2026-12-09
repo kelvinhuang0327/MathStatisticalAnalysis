@@ -19,6 +19,29 @@ TASK_ID = "REGISTRY_TEST_TASK"
 OTHER_TASK_ID = "OLD_REGISTRY_TASK"
 
 
+@pytest.fixture(autouse=True)
+def interactive_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give write tests a terminal unless they explicitly test its absence."""
+    monkeypatch.setattr(registry, "_stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _confirm_y)
+
+
+def _confirm_y(_prompt: str) -> str:
+    return "y"
+
+
+def _confirm_n(_prompt: str) -> str:
+    return "n"
+
+
+def _confirm_from_stdin(prompt: str) -> str:
+    return input(prompt)
+
+
+def _reject_confirmation(_prompt: str) -> str:
+    pytest.fail("confirmation must not be read from noninteractive stdin")
+
+
 @pytest.fixture
 def fake_project(tmp_path: Path) -> Path:
     root = tmp_path / "fake-canonical"
@@ -90,7 +113,9 @@ def _valid_backfill_entry(current_hash: str) -> dict[str, object]:
     }
 
 
-def test_verify_no_changelog_is_read_only_and_creates_no_files(fake_project: Path) -> None:
+def test_verify_no_changelog_is_read_only_and_creates_no_files(
+    fake_project: Path, interactive_confirmation: None
+) -> None:
     directory = registry.database_directory(fake_project)
     before = sorted(path.relative_to(fake_project).as_posix() for path in fake_project.rglob("*"))
 
@@ -107,10 +132,12 @@ def test_verify_no_changelog_is_read_only_and_creates_no_files(fake_project: Pat
 
 def test_verify_ok_reports_registry_and_last_changelog_hash(fake_project: Path) -> None:
     current_hash = _registry_hash(fake_project)
-    _write_log(fake_project, [_row("0" * 64, current_hash)])
+    legacy_row = _row("0" * 64, current_hash)
+    _write_log(fake_project, [legacy_row])
 
     result = registry.verify_registry(fake_project)
 
+    assert "confirmation" not in legacy_row
     assert result.status == "OK"
     assert result.registry_sha256 == current_hash
     assert result.changelog_after_sha256 == current_hash
@@ -156,41 +183,12 @@ def test_verify_empty_changelog_is_no_changelog(fake_project: Path) -> None:
     assert result.status == "NO_CHANGELOG"
 
 
-@pytest.mark.parametrize("case", ["missing", "relative", "wrong-task"])
-def test_write_authorization_is_checked_before_lease(
-    case: str, fake_project: Path, tmp_path: Path
-) -> None:
-    current_hash = _registry_hash(fake_project)
-    _write_log(fake_project, [_row("0" * 64, current_hash)])
-    auth = _authorization(tmp_path)
-    if case == "missing":
-        auth = tmp_path / "missing-authorization.txt"
-    elif case == "relative":
-        auth = Path("relative-authorization.txt")
-    elif case == "wrong-task":
-        auth = _authorization(tmp_path, "DIFFERENT_TASK")
-
-    with pytest.raises(registry.RegistryError, match=r"authorization-file|authorization"):
-        registry.add_writable(
-            fake_project,
-            "new.sqlite3",
-            task_id=TASK_ID,
-            authorization_file=auth,
-        )
-
-    assert not (registry.database_directory(fake_project) / "locks").exists()
-    assert registry.verify_registry(fake_project).status == "OK"
-
-
-def test_add_refuses_unverified_registry_and_releases_lease(
-    fake_project: Path, tmp_path: Path
-) -> None:
+def test_add_refuses_unverified_registry_and_releases_lease(fake_project: Path) -> None:
     with pytest.raises(registry.RegistryError, match="run backfill"):
         registry.add_writable(
             fake_project,
             "new.sqlite3",
             task_id=TASK_ID,
-            authorization_file=_authorization(tmp_path),
         )
 
     lease = registry.database_directory(fake_project) / "locks" / registry.LEASE_FILENAME
@@ -199,11 +197,10 @@ def test_add_refuses_unverified_registry_and_releases_lease(
 
 
 def test_lease_content_and_release(
-    fake_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, before)])
-    auth = _authorization(tmp_path)
     verify = registry.verify_registry
     observed: dict[str, object] = {}
 
@@ -214,11 +211,11 @@ def test_lease_content_and_release(
         return verify(project_root)
 
     monkeypatch.setattr(registry, "verify_registry", observe_lease)
-    registry.add_writable(fake_project, "new.sqlite3", task_id=TASK_ID, authorization_file=auth)
+    registry.add_writable(fake_project, "new.sqlite3", task_id=TASK_ID)
 
     assert observed["task_id"] == TASK_ID
     assert observed["mode"] == "WRITE"
-    assert observed["authorization_path"] == str(auth)
+    assert observed["authorization_path"] is None
     assert isinstance(observed["started_at"], str)
     assert isinstance(observed["expected_end_at"], str)
     assert not (
@@ -227,7 +224,7 @@ def test_lease_content_and_release(
 
 
 def test_lease_conflict_reports_other_process_content_without_removing_lease(
-    fake_project: Path, tmp_path: Path
+    fake_project: Path
 ) -> None:
     current_hash = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, current_hash)])
@@ -263,7 +260,6 @@ def test_lease_conflict_reports_other_process_content_without_removing_lease(
                 fake_project,
                 "new.sqlite3",
                 task_id=TASK_ID,
-                authorization_file=_authorization(tmp_path),
             )
 
         assert error.value.status == "WAITING_ON_LEASE"
@@ -292,24 +288,19 @@ def test_write_rejects_symlinked_locks_directory(fake_project: Path, tmp_path: P
             fake_project,
             "new.sqlite3",
             task_id=TASK_ID,
-            authorization_file=_authorization(tmp_path),
         )
 
     assert list(outside.iterdir()) == []
 
 
 def test_add_remove_preserve_other_fields_and_record_changelog(
-    fake_project: Path, tmp_path: Path
+    fake_project: Path
 ) -> None:
     registry_file = registry.registry_path(fake_project)
     _write_registry(registry_file, writable=["existing.sqlite3"])
     initial_hash = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, initial_hash)])
-    auth = _authorization(tmp_path)
-
-    added = registry.add_writable(
-        fake_project, "new.sqlite3", task_id=TASK_ID, authorization_file=auth
-    )
+    added = registry.add_writable(fake_project, "new.sqlite3", task_id=TASK_ID)
     after_add = registry_file.read_text(encoding="utf-8")
     parsed_after_add = json.loads(after_add)
     assert parsed_after_add["version"] == 1
@@ -319,19 +310,17 @@ def test_add_remove_preserve_other_fields_and_record_changelog(
     assert added.before_sha256 == initial_hash
     assert registry.verify_registry(fake_project).status == "OK"
 
-    removed = registry.remove_writable(
-        fake_project, "existing.sqlite3", task_id=TASK_ID, authorization_file=auth
-    )
+    removed = registry.remove_writable(fake_project, "existing.sqlite3", task_id=TASK_ID)
     parsed_after_remove = json.loads(registry_file.read_text(encoding="utf-8"))
     assert parsed_after_remove["writable_databases"] == ["new.sqlite3"]
     assert removed.before_sha256 == added.after_sha256
     assert registry.verify_registry(fake_project).status == "OK"
 
     with pytest.raises(registry.RegistryError, match="already writable"):
-        registry.add_writable(fake_project, "new.sqlite3", task_id=TASK_ID, authorization_file=auth)
+        registry.add_writable(fake_project, "new.sqlite3", task_id=TASK_ID)
     with pytest.raises(registry.RegistryError, match="not writable"):
         registry.remove_writable(
-            fake_project, "missing.sqlite3", task_id=TASK_ID, authorization_file=auth
+            fake_project, "missing.sqlite3", task_id=TASK_ID
         )
 
     rows = [
@@ -358,13 +347,145 @@ def test_add_remove_preserve_other_fields_and_record_changelog(
     assert add_row["operation"] == "add"
     assert remove_row["operation"] == "remove"
     assert add_row["status"] == remove_row["status"] == "RECORDED"
-    assert add_row["authorization_path"] == str(auth)
+    assert add_row["authorization_path"] is None
+    assert add_row["confirmation"] == {
+        "time_utc": add_row["time_utc"],
+        "method": "interactive_terminal_y",
+    }
+    assert remove_row["confirmation"] == {
+        "time_utc": remove_row["time_utc"],
+        "method": "interactive_terminal_y",
+    }
     assert add_row["evidence"] == []
     assert isinstance(add_row["time_utc"], str)
 
 
+@pytest.mark.parametrize(
+    ("operation", "initial_writable", "database_filename"),
+    [
+        ("add", [], "new.sqlite3"),
+        ("remove", ["existing.sqlite3"], "existing.sqlite3"),
+    ],
+)
+def test_terminal_y_confirms_add_and_remove_and_keeps_registry_verified(
+    operation: str,
+    initial_writable: list[str],
+    database_filename: str,
+    fake_project: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry_file = registry.registry_path(fake_project)
+    _write_registry(registry_file, writable=initial_writable)
+    before_hash = _registry_hash(fake_project)
+    _write_log(fake_project, [_row("0" * 64, before_hash)])
+
+    result = getattr(registry, f"{operation}_writable")(
+        fake_project, database_filename, task_id="draw writer note"
+    )
+
+    expected = [database_filename] if operation == "add" else []
+    parsed = json.loads(registry_file.read_text(encoding="utf-8"))
+    assert parsed["writable_databases"] == expected
+    assert result.operation == operation
+    assert registry.verify_registry(fake_project).status == "OK"
+    row = cast(
+        dict[str, object],
+        json.loads(registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]),
+    )
+    assert row["task_id"] == "draw writer note"
+    assert row["confirmation"] == {
+        "time_utc": row["time_utc"],
+        "method": "interactive_terminal_y",
+    }
+    output = capsys.readouterr().out
+    assert f"Registry file: {registry_file}" in output
+    assert f"Database to {operation}: {database_filename}" in output
+    assert "writable_databases before:" in output
+    assert "writable_databases after:" in output
+
+
+@pytest.mark.parametrize(
+    ("operation", "initial_writable", "database_filename"),
+    [
+        ("add", [], "new.sqlite3"),
+        ("remove", ["existing.sqlite3"], "existing.sqlite3"),
+    ],
+)
+def test_non_y_confirmation_leaves_registry_and_changelog_bytes_unchanged(
+    operation: str,
+    initial_writable: list[str],
+    database_filename: str,
+    fake_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_file = registry.registry_path(fake_project)
+    _write_registry(registry_file, writable=initial_writable)
+    _write_log(fake_project, [_row("0" * 64, _registry_hash(fake_project))])
+    before_registry = registry_file.read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _confirm_n)
+
+    with pytest.raises(registry.RegistryError, match="not exactly 'y'"):
+        getattr(registry, f"{operation}_writable")(fake_project, database_filename)
+
+    assert registry_file.read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+    lease = registry.database_directory(fake_project) / "locks" / registry.LEASE_FILENAME
+    assert not lease.exists()
+
+
+@pytest.mark.parametrize(
+    ("operation", "initial_writable", "database_filename"),
+    [
+        ("add", [], "new.sqlite3"),
+        ("remove", ["existing.sqlite3"], "existing.sqlite3"),
+    ],
+)
+def test_noninteractive_stdin_rejects_add_and_remove_without_writes(
+    operation: str,
+    initial_writable: list[str],
+    database_filename: str,
+    fake_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_file = registry.registry_path(fake_project)
+    _write_registry(registry_file, writable=initial_writable)
+    _write_log(fake_project, [_row("0" * 64, _registry_hash(fake_project))])
+    before_registry = registry_file.read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+    monkeypatch.setattr(registry, "_stdin_is_interactive", lambda: False)
+    monkeypatch.setattr(
+        registry,
+        "_read_terminal_confirmation",
+        _reject_confirmation,
+    )
+
+    with pytest.raises(registry.RegistryError, match="stdin is not a TTY") as error:
+        getattr(registry, f"{operation}_writable")(fake_project, database_filename)
+
+    assert error.value.status == "INTERACTIVE_TERMINAL_REQUIRED"
+    assert registry_file.read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+    lease = registry.database_directory(fake_project) / "locks" / registry.LEASE_FILENAME
+    assert not lease.exists()
+
+
+def test_add_without_task_id_still_verifies_from_terminal_confirmation(fake_project: Path) -> None:
+    before_hash = _registry_hash(fake_project)
+    _write_log(fake_project, [_row("0" * 64, before_hash)])
+
+    registry.add_writable(fake_project, "new.sqlite3")
+
+    row = cast(
+        dict[str, object],
+        json.loads(registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]),
+    )
+    assert row["task_id"] is None
+    assert registry.verify_registry(fake_project).status == "OK"
+
+
 def test_registry_hash_race_is_detected_before_replace(
-    fake_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry_file = registry.registry_path(fake_project)
     before = _registry_hash(fake_project)
@@ -391,12 +512,11 @@ def test_registry_hash_race_is_detected_before_replace(
         return rendered
 
     monkeypatch.setattr(registry.json, "dumps", race_render)
-    with pytest.raises(registry.RegistryError, match="REGISTRY_CHANGED_DURING_EDIT"):
+    with pytest.raises(registry.RegistryError, match="registry changed after the preview"):
         registry.add_writable(
             fake_project,
             "new.sqlite3",
             task_id=TASK_ID,
-            authorization_file=_authorization(tmp_path),
         )
 
     assert registry.registry_path(fake_project).read_bytes().endswith(b" ")
@@ -404,7 +524,7 @@ def test_registry_hash_race_is_detected_before_replace(
 
 
 def test_crash_after_registry_replace_is_detected_by_verify(
-    fake_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, before)])
@@ -422,7 +542,6 @@ def test_crash_after_registry_replace_is_detected_by_verify(
             fake_project,
             "new.sqlite3",
             task_id=TASK_ID,
-            authorization_file=_authorization(tmp_path),
         )
 
     assert registry.verify_registry(fake_project).status == "UNRECORDED_CHANGE"
@@ -432,7 +551,7 @@ def test_crash_after_registry_replace_is_detected_by_verify(
 
 
 def test_partial_atomic_write_leaves_registry_unchanged(
-    fake_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     registry_file = registry.registry_path(fake_project)
     original = registry_file.read_bytes()
@@ -454,7 +573,6 @@ def test_partial_atomic_write_leaves_registry_unchanged(
             fake_project,
             "new.sqlite3",
             task_id=TASK_ID,
-            authorization_file=_authorization(tmp_path),
         )
 
     assert registry_file.read_bytes() == original
@@ -544,20 +662,20 @@ def test_cli_add_remove_and_backfill_commands_exit_zero(
     monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
     runner = CliRunner()
 
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _confirm_from_stdin)
+
     added = runner.invoke(
         main_app,
         [
             "db-registry",
             "add-writable",
             "cli.sqlite3",
-            "--task-id",
-            TASK_ID,
-            "--authorization-file",
-            str(auth),
         ],
+        input="y\n",
     )
     assert added.exit_code == 0
     assert "operation=add" in added.stdout
+    assert "task_id=null" in added.stdout
 
     removed = runner.invoke(
         main_app,
@@ -567,9 +685,8 @@ def test_cli_add_remove_and_backfill_commands_exit_zero(
             "cli.sqlite3",
             "--task-id",
             TASK_ID,
-            "--authorization-file",
-            str(auth),
         ],
+        input="y\n",
     )
     assert removed.exit_code == 0
     assert "operation=remove" in removed.stdout
@@ -610,7 +727,7 @@ def test_cli_add_remove_and_backfill_commands_exit_zero(
 
 
 def test_cli_write_lease_conflict_uses_dedicated_exit_code(
-    fake_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fake_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current_hash = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, current_hash)])
@@ -618,7 +735,6 @@ def test_cli_write_lease_conflict_uses_dedicated_exit_code(
     locks.mkdir()
     lease = locks / registry.LEASE_FILENAME
     lease.write_text('{"task_id":"OTHER","mode":"WRITE"}\\n', encoding="utf-8")
-    authorization = _authorization(tmp_path)
     monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
 
     result = CliRunner().invoke(
@@ -629,8 +745,6 @@ def test_cli_write_lease_conflict_uses_dedicated_exit_code(
             "new.sqlite3",
             "--task-id",
             TASK_ID,
-            "--authorization-file",
-            str(authorization),
         ],
     )
 

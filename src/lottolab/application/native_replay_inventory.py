@@ -65,16 +65,6 @@ CONDITIONAL_TE_ADAPTERS_BY_K = {
     3: BigLottoConditionalTEK3Adapter,
     5: BigLottoConditionalTEK5Adapter,
 }
-_NATIVE_FINGERPRINT_COMMON_SOURCES = (
-    "src/lottolab/application/native_replay_inventory.py",
-    "src/lottolab/application/historical_replay_adapters.py",
-    "src/lottolab/application/replay_strategy_inventory.py",
-    "src/lottolab/domain/draws.py",
-    "src/lottolab/domain/historical_replay.py",
-    "src/lottolab/domain/lottery_rules.py",
-    "src/lottolab/domain/prize_evaluation.py",
-    "src/lottolab/strategies/adapters/base.py",
-)
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
@@ -94,11 +84,98 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
 }
 
 
+# These aliases preserve fingerprints already stored in replay cells.  A key is
+# the new behavior-only digest (algorithm source plus strategy identity/parameters
+# and runtime dependencies), never a descriptor or registration source.  If any
+# behavior source or parameter changes, the digest misses and the new digest is used.
+_NATIVE_LEGACY_FINGERPRINT_ALIASES: dict[tuple[str, str, str], str] = {
+    (
+        "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e__disjoint_repair_v1",
+        "v1",
+        "6cdd0507c63c3dee48988de194c9bc560255cf1e36ec68f6a31189c75b088b89",
+    ): "9f6cfdb468ca6de19de8ba71e181fb214d4d2e73ceae84e0454044ef9c9f0b0a",
+    (
+        "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d__disjoint_repair_v1",
+        "v1",
+        "0ce8e8f088b4ace9f7cd6010a501aa517ed9aa4483d4e3c4c92c2c77e9e8f967",
+    ): "b3f56013d37823fc65eb8ae5e910a57776f27745c6e01cd79019b1af6a2f69c8",
+    (
+        "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669__disjoint_repair_v1",
+        "v1",
+        "8b2c99cf4cf5685d84c582b90adef9bc813ef587e177840a5253715573a8c107",
+    ): "66fcd076064ea16dcc662d61939ec674d7595a83c827105ffd02d72e6b2d7471",
+    (
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1",
+        "v1",
+        "81823f0ca512db62f6c617c7a8984a4bd0d1be8aef430f2ec86091071535d06e",
+    ): "0ddb51c982ad58818251f67515acb2506db33716af6be87903596ce553c7f8a4",
+    (
+        "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4__disjoint_repair_v1",
+        "v1",
+        "5ff26eaefb42faf6b57869d401dc8f6a4df7537c518c6ab996a524592d108ecd",
+    ): "c4d2def95c7b9607803913117f55e3728bf34018cdceae88cc6c7884c846abbf",
+    (
+        "legacy_biglotto__predict_biglotto_elite7__eb46a9856446__disjoint_repair_v1",
+        "v1",
+        "03da5e55b09ff9f73f56efbfb9a9972cf54eefcf6f053dedb3fe9c2141596cbf",
+    ): "cbf7f94887d0695f3383b0889f794494a9f9c5b93ecb7019b59fb37ae729d2b3",
+    (
+        "legacy_biglotto__social_wisdom_predictor__a00829b5d875__disjoint_repair_v1",
+        "v1",
+        "c9db7cb0a88a723a32c9e048d4a34249ac555ca0857dd3d1a7947dc12a17b2ed",
+    ): "3f80bc3ee8f900e8fefad1106a57122d9f4f0dcc262ebd7f04ed3053ce4f87c8",
+    (
+        "legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1",
+        "v1",
+        "23aabfed449d0e75244cb793853001ee2a49e71a99cfcf7b5b4e7075365aec73",
+    ): "64d7e0ea39c9866c71e4abe7308fc3ae7f7e1d36791d3d5a97972340a08b3e89",
+    (
+        "research_causal_renewal_hazard_k2",
+        "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+        "80f509f9d5862c300380bcb117ef1a3422e3c84866a19dd2a7dd9fa73c420b48",
+    ): "a9544919f0bfcca908f1f0973b5545aabf934e1e213a8a84f8644d1a56729b2c",
+    (
+        "research_causal_renewal_hazard_k3",
+        "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+        "c0ca782aafc28e8dad57e4fedc4736cc1858c80a675d0e58acb52196ab160291",
+    ): "b6fcbd7a9937328f815b55932ab4dda1341f05f62fcdf90b9358aa87e6d4dc7f",
+    (
+        "research_causal_renewal_hazard_k5",
+        "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+        "1705bb2f617146f0cd608ee1120fd1475d442e5a7bb7f73f7a7c998635d35806",
+    ): "c12ccb6d5731fdfb2bb9a689bf727b95a600e803403a62cccea3116d1c51faa3",
+    (
+        "research_causal_weighted_subset_odds_k2",
+        "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
+        "215aff152f5eb0321997a6d01cd37be742636fea6b4d1c9f5f43f81c0565cd0d",
+    ): "c35dbb0d56f7db7576e0e465e34951701262ea034fdd22c4583f7f167535057c",
+    (
+        "research_causal_weighted_subset_odds_k3",
+        "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
+        "eff826bf49f6e2a4f92b8b6cd833aef34f381d1a67d4a37995930fd4d1d1ddfe",
+    ): "7dc7748e439c38fd765c8b65308a5f2ecaed59374de6a36e83e4ae96b13a513d",
+    (
+        "research_conditional_transfer_entropy_k2",
+        "EH02_V1",
+        "e6c09c119a4a72bc038a501bea9b037dbc5d8ab203c2d7391b3843ccf7e082c1",
+    ): "8e9424d1ed371bcb3c1ca978a6c95bfadceb4704a37040d674d2640a6d4d03a7",
+    (
+        "research_conditional_transfer_entropy_k3",
+        "EH02_V1",
+        "8c34011348aacd736cfbb8477c31a235479b06194cb5a6520cf025ff8614b86e",
+    ): "a6b55d1dbda54e2fcf57e734f99c8fefcdafbc19051ef28613f88c5368492dcc",
+    (
+        "research_conditional_transfer_entropy_k5",
+        "EH02_V1",
+        "6ff1e13a23618a9ad1c5ad67090f6bd914a477bc9f7212550d1cd0d3e60102d8",
+    ): "f76d0b86b837e93f0b495937750726fa63461810bd88764da0fee9ae3afc95b3",
+}
+
+
 def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
     algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"],
-    extra_sources: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
 
@@ -109,7 +186,7 @@ def _native_implementation_fingerprint(
 
     project_root = Path(__file__).resolve().parents[3]
     source_hashes: dict[str, str] = {}
-    for relative_path in (*_NATIVE_FINGERPRINT_COMMON_SOURCES, *algorithm_sources, *extra_sources):
+    for relative_path in algorithm_sources:
         source_path = project_root / relative_path
         if not source_path.is_file():
             raise ValueError(
@@ -121,7 +198,7 @@ def _native_implementation_fingerprint(
         {"numpy": distribution_version("numpy")} if algorithm == "conditional_te" else {}
     )
     strategy = {
-        "contract": "NATIVE_REPLAY_IMPLEMENTATION_FINGERPRINT_V1",
+        "contract": "NATIVE_STRATEGY_BEHAVIOR_FINGERPRINT_V1",
         "algorithm": algorithm,
         "strategy_id": implementation.strategy_id,
         "strategy_version": implementation.strategy_version,
@@ -131,7 +208,12 @@ def _native_implementation_fingerprint(
         "source_sha256": source_hashes,
         "runtime_dependencies": runtime_dependencies,
     }
-    return identity(strategy), source_hashes, runtime_dependencies
+    behavior_fingerprint = identity(strategy)
+    fingerprint = _NATIVE_LEGACY_FINGERPRINT_ALIASES.get(
+        (implementation.strategy_id, implementation.strategy_version, behavior_fingerprint),
+        behavior_fingerprint,
+    )
+    return fingerprint, source_hashes, runtime_dependencies
 
 
 def native_strategy_inventory(
@@ -266,10 +348,6 @@ def native_strategy_inventory(
         fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
             implementation,
             algorithm=descriptor.fingerprint_algorithm,
-            extra_sources=(
-                "src/lottolab/application/strategy_descriptors/__init__.py",
-                descriptor.source_file,
-            ),
         )
         binding = binding_from_implementation(
             implementation, behavior=descriptor.behavior, fingerprint=fingerprint

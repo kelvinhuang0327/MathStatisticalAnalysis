@@ -6,6 +6,9 @@ import copy
 import hashlib
 import json
 import random
+import shutil
+import subprocess
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from itertools import combinations
@@ -20,6 +23,28 @@ from lottolab.research.b649_official_any_prize_exact import (
     all_main_draw_masks,
     evaluate_portfolio,
 )
+
+
+def _macos_lacks_gnu_timeout() -> bool:
+    if sys.platform != "darwin":
+        return False
+    timeout_path = shutil.which("timeout")
+    if timeout_path is None:
+        return True
+    try:
+        version = subprocess.run(
+            [timeout_path, "--version"], capture_output=True, text=True, check=False, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return version.returncode != 0 or "GNU coreutils" not in version.stdout
+
+
+_GNU_TIMEOUT_SKIP = pytest.mark.skipif(
+    _macos_lacks_gnu_timeout(),
+    reason="requires GNU coreutils timeout; macOS timeout fails the --version probe",
+)
+
 
 RESULT = x.r28.repo_root() / x.RESULT_DIRECTORY / x.RESULT_FILENAME
 Initial = tuple[x.Chase, str, x.OldWork]
@@ -600,6 +625,7 @@ def exhausted(
     ]
 
 
+@_GNU_TIMEOUT_SKIP
 def test_resume_budget_end_is_success_c() -> None:
     segment1 = segment1_view(json.loads(RESULT.read_text()))
     result = x.resume_result(segment1, exhausted)
@@ -624,6 +650,7 @@ def test_resume_budget_end_is_success_c() -> None:
     assert x.r28.family_state(chase)[0] == x.CHECKPOINT_NEXT_COMPETITOR
 
 
+@_GNU_TIMEOUT_SKIP
 def test_small_route4_tightening_that_keeps_the_owner_is_not_success_b(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -646,6 +673,7 @@ def feasible(
     return [proof(profiles, cap, "FEASIBLE") for profiles, cap in solves]
 
 
+@_GNU_TIMEOUT_SKIP
 def test_stall_at_a_new_owner_after_the_switch_is_success_b(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -666,6 +694,7 @@ def test_stall_at_a_new_owner_after_the_switch_is_success_b(
     assert set(map(str, blockers)) <= set(map(str, x.rows(result["FINAL_BOUND_OWNER_IDS"])))
 
 
+@_GNU_TIMEOUT_SKIP
 def test_resume_without_route4_drop_stops(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(x, "motif_s4_floor", no_motif)
     segment1 = segment1_view(json.loads(RESULT.read_text()))

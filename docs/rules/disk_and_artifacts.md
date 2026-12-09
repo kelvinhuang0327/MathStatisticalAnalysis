@@ -22,9 +22,19 @@
   - 回測結果已全部併回的任務：資料夾可以刪除，只保留收據小檔（`packet.md`、`result.json`、`final_reply.md`）。
   - 其他任務（沒有回測結果，或還有沒併回的）：10 MB 以上的 `.json`、`.jsonl`、`.csv`、`.log` 可以用 gzip 壓縮，不刪；`MERGE_PENDING.json` 與收據不壓縮。還有沒併回的回測結果，列給支線 7 依「回測結果寫入」處理。
 - 進行中任務的 Packet 或收據還引用的檔案與資料夾，一律保留。
+- 產品程式用固定路徑讀的任務資料夾，整個保留：清理、壓縮或刪除前，對每個任務資料夾名稱（`_scratch` 底下用 `_scratch/<名稱>`）執行 `git -C /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis grep -l -F '<名稱>' origin/main -- src/lottolab`，並執行 `grep -rlF '<名稱>' /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/src/lottolab`；任一有輸出就排除該資料夾。
 - 正式回測庫 preimport 備份的低容量封存（Owner 2026-11-30）：
   - 只有正式匯入已完成且 API 讀回 PASS、備份不是未完成批次的還原依據、沒有進行中任務引用時，才可把未壓縮備份改存為 gzip；`MERGE_PENDING` stage DB 不適用這項備份封存流程。
   - 一次只處理一份。開始前記錄 `df` 可用空間與原始檔案大小、SHA-256；目的地使用新檔名，不覆蓋既有 `.gz` 或 `.original.sha256`。六份已封存備份已有原始 SHA 文件時，直接沿用，不重複壓縮。
   - 壓縮後先跑 `gzip -t`，再串流計算解壓內容 SHA-256，必須等於原始 SHA；原始 SHA、gzip 檔 SHA、檔案大小、封存及刪除時間寫入 `data/databases/backups/ARCHIVE_INDEX.json` 與 sidecar。全部驗證通過後，才可移除未壓縮副本。
   - 還原使用 `gzip -dc <archive.gz> > <新的還原路徑>`，不覆寫正式庫或既有檔；核對解壓 SHA-256 後才能使用。每份封存前後各記一次 `df`，以可用空間實測差值回報；APFS clone 的邏輯大小不得當成可回收空間估值。
   - 壓縮不改變備份保留順序或刪除授權：正式回放庫仍依最新兩份規則保留；舊備份隔離或刪除仍需 Owner 授權句及未完成任務引用檢查。
+
+## 刪除類任務卡（支線 4，2026-12-09）
+
+適用於會刪除或移除檔案、資料夾、worktree、分支或資料庫的任務卡。依據：2026-12-08 一張移除 worktree 的卡被送進三個 agent，共用同一個任務資料夾、互相覆寫收據，其中一個回 BLOCKED 後又被平台自動續行並執行移除（帳本 2026-12-08 13:36）。
+
+- 每張卡只給一種啟動方式（貼 prompt 或一條指令，擇一），不用 `/goal`。
+- Packet 要求 Worker 開工第一步以獨占方式建立 `<任務資料夾>/RUN_LOCK`，例如 `(set -C; echo "<平台> <session id> <時間>" > RUN_LOCK)`。建立失敗（鎖已存在）就停止，不覆寫任何收據。
+- 停了就不續行，包括平台的自動續行；要重做由 Planner 出新卡。
+- 查「誰在跑」時，程序清單看不到桌面 app 的對話；Codex 要一併查 `~/.codex/sessions/<YYYY>/<MM>/<DD>/` 有沒有含該 TASK_ID 的紀錄。

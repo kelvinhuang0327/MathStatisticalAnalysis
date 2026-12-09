@@ -21,6 +21,7 @@ from lottolab.application.historical_replay_adapters import (
     t539_replay_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
+from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -31,9 +32,6 @@ from lottolab.domain.historical_replay import ReplayBehavior, ReplayStrategy
 from lottolab.domain.strategies import ResponseShape
 from lottolab.strategies.adapters.base import CausalDrawRow
 from lottolab.strategies.adapters.biglotto_batch16 import _EvolutionEngine
-from lottolab.strategies.adapters.biglotto_causal_renewal_hazard import (
-    ADAPTER_TYPES_BY_K as RENEWAL_HAZARD_ADAPTERS_BY_K,
-)
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     BigLottoCausalWeightedSubsetOddsK2Adapter,
     BigLottoCausalWeightedSubsetOddsK3Adapter,
@@ -100,6 +98,7 @@ def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
     algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"],
+    extra_sources: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
 
@@ -110,7 +109,7 @@ def _native_implementation_fingerprint(
 
     project_root = Path(__file__).resolve().parents[3]
     source_hashes: dict[str, str] = {}
-    for relative_path in (*_NATIVE_FINGERPRINT_COMMON_SOURCES, *algorithm_sources):
+    for relative_path in (*_NATIVE_FINGERPRINT_COMMON_SOURCES, *algorithm_sources, *extra_sources):
         source_path = project_root / relative_path
         if not source_path.is_file():
             raise ValueError(
@@ -214,29 +213,6 @@ def native_strategy_inventory(
         if successor_v2_id in bindings:
             raise ValueError(f"duplicate native BIG_LOTTO strategy id: {successor_v2_id}")
         bindings[successor_v2_id] = successor_v2_binding
-        for ticket_count, adapter_type in sorted(RENEWAL_HAZARD_ADAPTERS_BY_K.items()):
-            renewal_implementation = adapter_type()
-            if renewal_implementation.native_ticket_count != ticket_count:
-                raise ValueError("Renewal Hazard adapter K does not match its inventory key")
-            fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
-                renewal_implementation,
-                algorithm="renewal_hazard",
-            )
-            renewal_binding = binding_from_implementation(
-                renewal_implementation,
-                behavior=ReplayBehavior.DETERMINISTIC,
-                fingerprint=fingerprint,
-            )
-            if renewal_binding.strategy.strategy_id in bindings:
-                raise ValueError(
-                    f"duplicate native BIG_LOTTO strategy id: "
-                    f"{renewal_binding.strategy.strategy_id}"
-                )
-            bindings[renewal_binding.strategy.strategy_id] = renewal_binding
-            fingerprint_sources_by_strategy[renewal_binding.strategy.strategy_id] = source_hashes
-            fingerprint_dependencies_by_strategy[renewal_binding.strategy.strategy_id] = (
-                runtime_dependencies
-            )
         for ticket_count, adapter_type in sorted(CONDITIONAL_TE_ADAPTERS_BY_K.items()):
             te_implementation = adapter_type()
             if te_implementation.native_ticket_count != ticket_count:
@@ -283,6 +259,27 @@ def native_strategy_inventory(
         for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
+    for descriptor in strategy_descriptors():
+        if descriptor.lottery_type is not lottery_type:
+            continue
+        implementation = descriptor.implementation()
+        fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
+            implementation,
+            algorithm=descriptor.fingerprint_algorithm,
+            extra_sources=(
+                "src/lottolab/application/strategy_descriptors/__init__.py",
+                descriptor.source_file,
+            ),
+        )
+        binding = binding_from_implementation(
+            implementation, behavior=descriptor.behavior, fingerprint=fingerprint
+        )
+        strategy_id = binding.strategy.strategy_id
+        if strategy_id in bindings:
+            raise ValueError(f"duplicate native strategy id: {strategy_id}")
+        bindings[strategy_id] = binding
+        fingerprint_sources_by_strategy[strategy_id] = source_hashes
+        fingerprint_dependencies_by_strategy[strategy_id] = runtime_dependencies
     for key, binding in bindings.items():
         implementation = binding.implementation
         source_file = inspect.getsourcefile(type(implementation))

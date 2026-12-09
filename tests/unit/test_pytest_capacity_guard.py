@@ -117,6 +117,30 @@ def test_unit_pytest_uses_three_gib_minimum(
 
 
 @pytest.mark.parametrize(("free_gib", "refused"), [(2, True), (3, False), (20, False)])
+def test_architecture_collection_uses_lightweight_floor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, free_gib: int, refused: bool
+) -> None:
+    _set_free_space(monkeypatch, free_gib * _GIB)
+    selected = "tests/architecture/test_example.py"
+    config = _fake_config(tmp_path, [selected])
+    if refused:
+        with pytest.raises(pytest.UsageError, match="unit/synthetic"):
+            _apply_collection(config, [_FakeItem(tmp_path / selected)])
+    else:
+        _apply_collection(config, [_FakeItem(tmp_path / selected)])
+
+
+def test_architecture_authority_marker_keeps_large_floor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_free_space(monkeypatch, 20 * _GIB)
+    selected = "tests/architecture/test_authority.py"
+    config = _fake_config(tmp_path, [selected])
+    with pytest.raises(pytest.UsageError, match="large/formal"):
+        _apply_collection(config, [_authority_item(tmp_path / selected, readonly=True)])
+
+
+@pytest.mark.parametrize(("free_gib", "refused"), [(2, True), (3, False), (20, False)])
 def test_synthetic_collection_uses_three_gib_minimum(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -156,7 +156,21 @@ def test_native_inventory_returns_six_exact_fingerprinted_bindings() -> None:
             if strategy_id.startswith("research_causal_renewal_hazard_")
             else "src/lottolab/strategies/adapters/biglotto_conditional_te.py"
         )
-        assert set(source_hashes) == COMMON_FINGERPRINT_SOURCES | {algorithm_source}
+        descriptor_sources = (
+            {
+                "src/lottolab/application/strategy_descriptors/__init__.py",
+                (
+                    "src/lottolab/application/strategy_descriptors/renewal_hazard_k5.py"
+                    if strategy_id.endswith("_k5")
+                    else "src/lottolab/application/strategy_descriptors/renewal_hazard.py"
+                ),
+            }
+            if strategy_id.startswith("research_causal_renewal_hazard_")
+            else set()
+        )
+        assert set(source_hashes) == (
+            COMMON_FINGERPRINT_SOURCES | {algorithm_source} | descriptor_sources
+        )
         assert all(
             hashlib.sha256((project_root / relative_path).read_bytes()).hexdigest() == source_hash
             for relative_path, source_hash in source_hashes.items()

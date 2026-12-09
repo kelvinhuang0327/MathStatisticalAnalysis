@@ -35,10 +35,13 @@ def _resolved_test_paths(config: pytest.Config) -> list[Path]:
 
 def _selects_only_unit_tests(config: pytest.Config) -> bool:
     root = Path(config.rootpath).resolve(strict=True)
-    unit_root = (root / "tests" / "unit").resolve(strict=False)
+    lightweight_roots = tuple(
+        (root / "tests" / name).resolve(strict=False) for name in ("unit", "architecture")
+    )
     paths = _resolved_test_paths(config)
     return bool(paths) and all(
-        path == unit_root or path.is_relative_to(unit_root) for path in paths
+        any(path == base or path.is_relative_to(base) for base in lightweight_roots)
+        for path in paths
     )
 
 
@@ -49,6 +52,7 @@ def _selects_synthetic_tests(config: pytest.Config) -> bool:
 def _is_lightweight_unit_collection(session: pytest.Session) -> bool:
     root = Path(session.config.rootpath).resolve(strict=True)
     unit_root = (root / "tests" / "unit").resolve(strict=False)
+    architecture_root = (root / "tests" / "architecture").resolve(strict=False)
     items = getattr(session, "items", ())
     if not items:
         return True
@@ -56,8 +60,9 @@ def _is_lightweight_unit_collection(session: pytest.Session) -> bool:
     for item in items:
         item_path = Path(item.path).resolve(strict=False)
         is_unit_test = item_path == unit_root or item_path.is_relative_to(unit_root)
+        is_architecture_test = item_path.is_relative_to(architecture_root)
         is_synthetic_test = item.get_closest_marker(_SYNTHETIC_MARKER) is not None
-        if not (is_unit_test or is_synthetic_test):
+        if not (is_unit_test or is_architecture_test or is_synthetic_test):
             return False
         has_authority_marker = item.get_closest_marker(_REAL_DRAW_AUTHORITY_MARKER) is not None
         has_readonly_marker = item.get_closest_marker(_READONLY_DRAW_AUTHORITY_MARKER) is not None

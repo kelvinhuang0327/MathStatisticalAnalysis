@@ -397,6 +397,9 @@ def main() -> int:
         if not args.execute:
             return 0
         target = directory / "lottolab.db"
+        canonical_target = project_database_directory().resolve() / "lottolab.db"
+        if directory.is_symlink() or target.is_symlink() or target.resolve() != canonical_target:
+            raise ValueError("write target must be the canonical lottolab.db file")
         count, backup = execute_sync(
             source,
             target,

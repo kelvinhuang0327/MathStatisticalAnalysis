@@ -59,6 +59,7 @@ class Runtime:
 class ProtectedPath:
     path: Path
     source: str
+    container: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,8 +235,8 @@ class DeleteManager:
                 False, target, None, "none", None, "目標必須是單一非空路徑或 launchd label。"
             )
 
-        snapshot = self._collect_protections()
         if _LABEL_RE.fullmatch(target) and not Path(target).is_absolute():
+            snapshot = self._collect_protections()
             if target in snapshot.labels:
                 return Decision(
                     False, target, None, "none", None, f"launchd label 受保護：{target}"
@@ -256,13 +257,19 @@ class DeleteManager:
         if not os.path.lexists(path):
             return Decision(False, target, path, "none", None, "目標不存在。")
 
-        size_bytes, size_error = _measure_size(path)
-        if size_error:
+        size_bytes: int | None = None
+        target_aliases = _path_aliases(path)
+        main_checkout = _resolved(self.runtime.main_checkout or CANONICAL_REPO)
+        if _is_ancestor_or_same(path, main_checkout):
             return Decision(
-                False, target, path, "none", size_bytes, f"無法安全計算目標大小：{size_error}"
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
             )
 
-        target_aliases = _path_aliases(path)
         trash_aliases = _path_aliases(self.runtime.trash)
         if any(
             _paths_overlap(candidate, protected)
@@ -288,17 +295,8 @@ class DeleteManager:
 
         if any(part == ".git" for part in path.parts):
             return Decision(False, target, path, "none", size_bytes, "Git 管理資料受保護。")
-        main_checkout = _resolved(self.runtime.main_checkout or CANONICAL_REPO)
-        if _is_ancestor_or_same(path, main_checkout):
-            return Decision(
-                False,
-                target,
-                path,
-                "none",
-                size_bytes,
-                "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
-            )
 
+        snapshot = self._collect_protections(path)
         if snapshot.errors:
             return Decision(
                 False,
@@ -316,11 +314,19 @@ class DeleteManager:
             )
 
         for protected in snapshot.paths:
-            if any(
-                _paths_overlap(candidate, item)
-                for candidate in target_aliases
-                for item in _path_aliases(protected.path)
-            ):
+            if protected.container:
+                overlaps = any(
+                    _is_ancestor_or_same(candidate, item)
+                    for candidate in target_aliases
+                    for item in _path_aliases(protected.path)
+                )
+            else:
+                overlaps = any(
+                    _paths_overlap(candidate, item)
+                    for candidate in target_aliases
+                    for item in _path_aliases(protected.path)
+                )
+            if overlaps:
                 return Decision(
                     False,
                     target,
@@ -367,6 +373,16 @@ class DeleteManager:
                     "none",
                     size_bytes,
                     f"分支 {matching_worktree.branch} 有開啟中的 PR。",
+                )
+            size_bytes, size_error = _measure_size(path)
+            if size_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法安全計算目標大小：{size_error}",
                 )
             return Decision(
                 True,
@@ -415,6 +431,11 @@ class DeleteManager:
                 )
 
         action = "trash_directory" if path.is_dir() and not path.is_symlink() else "trash_file"
+        size_bytes, size_error = _measure_size(path)
+        if size_error:
+            return Decision(
+                False, target, path, "none", size_bytes, f"無法安全計算目標大小：{size_error}"
+            )
         return Decision(
             True,
             target,
@@ -427,7 +448,7 @@ class DeleteManager:
             ),
         )
 
-    def _collect_protections(self) -> ProtectionSnapshot:
+    def _collect_protections(self, target: Path | None = None) -> ProtectionSnapshot:
         snapshot = ProtectionSnapshot()
         try:
             for raw_line in self.runtime.protected_file.read_text(encoding="utf-8").splitlines():
@@ -462,30 +483,42 @@ class DeleteManager:
         except RuntimeError as exc:
             snapshot.errors.append(f"crontab 掃描失敗：{exc}")
 
-        try:
-            snapshot.worktrees = self._worktree_states()
-        except RuntimeError as exc:
-            snapshot.errors.append(f"worktree 狀態掃描失敗：{exc}")
-
-        result = self._run(
-            ["gh", "pr", "list", "--state", "open", "--json", "headRefName", "--limit", "1000"]
-        )
-        if result.returncode != 0:
-            snapshot.gh_error = _command_error(result)
-        else:
+        if target is not None:
             try:
-                rows: object = json.loads(result.stdout)
-                if not _is_object_list(rows):
-                    raise ValueError("回傳不是 JSON 陣列")
-                branches: set[str] = set()
-                for row in rows:
-                    if _is_string_keyed_dict(row):
-                        branch = row.get("headRefName")
-                        if isinstance(branch, str):
-                            branches.add(branch)
-                snapshot.open_pr_branches = branches
-            except (json.JSONDecodeError, ValueError) as exc:
-                snapshot.gh_error = f"回傳格式無效：{exc}"
+                snapshot.worktrees = self._worktree_states(target)
+            except RuntimeError as exc:
+                snapshot.errors.append(f"worktree 狀態掃描失敗：{exc}")
+
+            if snapshot.worktrees:
+                result = self._run(
+                    [
+                        "gh",
+                        "pr",
+                        "list",
+                        "--state",
+                        "open",
+                        "--json",
+                        "headRefName",
+                        "--limit",
+                        "1000",
+                    ]
+                )
+                if result.returncode != 0:
+                    snapshot.gh_error = _command_error(result)
+                else:
+                    try:
+                        rows: object = json.loads(result.stdout)
+                        if not _is_object_list(rows):
+                            raise ValueError("回傳不是 JSON 陣列")
+                        branches: set[str] = set()
+                        for row in rows:
+                            if _is_string_keyed_dict(row):
+                                branch = row.get("headRefName")
+                                if isinstance(branch, str):
+                                    branches.add(branch)
+                        snapshot.open_pr_branches = branches
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        snapshot.gh_error = f"回傳格式無效：{exc}"
         return snapshot
 
     def _product_references(self, ref: str | None) -> list[ProtectedPath]:
@@ -502,11 +535,13 @@ class DeleteManager:
 
         source_name = f"src/lottolab or tools ({ref or '目前工作樹'})"
         paths: list[ProtectedPath] = []
+        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
         for output_line in result.stdout.splitlines():
             pieces = output_line.split(":", 2)
             content = pieces[2] if len(pieces) == 3 else output_line
             for value in _paths_in_text(content, self.runtime.home):
-                paths.append(ProtectedPath(value, source_name))
+                is_container = _is_container_reference(value, main_checkout_aliases)
+                paths.append(ProtectedPath(value, source_name, container=is_container))
         return paths
 
     def _launchd_references(self) -> tuple[list[ProtectedPath], set[str]]:
@@ -571,7 +606,9 @@ class DeleteManager:
                 paths.append(ProtectedPath(referenced, f"crontab line {line_number}"))
         return paths
 
-    def _worktree_states(self) -> list[Worktree]:
+    def _worktree_states(self, target: Path) -> list[Worktree]:
+        target_aliases = _path_aliases(target)
+        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
         result = self._run(["git", "-C", str(self.runtime.repo), "worktree", "list", "--porcelain"])
         if result.returncode != 0:
             raise RuntimeError(_command_error(result))
@@ -594,6 +631,21 @@ class DeleteManager:
             if not raw_path:
                 continue
             path = Path(raw_path)
+            worktree_aliases = _path_aliases(path)
+            is_main_checkout = bool(worktree_aliases & main_checkout_aliases)
+            target_is_inside_main_checkout = any(
+                _is_ancestor_or_same(checkout_alias, target_alias)
+                for checkout_alias in main_checkout_aliases
+                for target_alias in target_aliases
+            )
+            if is_main_checkout and target_is_inside_main_checkout:
+                continue
+            if not any(
+                _paths_overlap(target_alias, worktree_alias)
+                for target_alias in target_aliases
+                for worktree_alias in worktree_aliases
+            ):
+                continue
             if not path.exists():
                 worktrees.append(
                     Worktree(
@@ -856,6 +908,16 @@ def _is_ancestor_or_same(parent: Path, child: Path) -> bool:
 
 def _paths_overlap(left: Path, right: Path) -> bool:
     return _is_ancestor_or_same(left, right) or _is_ancestor_or_same(right, left)
+
+
+def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> bool:
+    if path.name in {".task-data", ".worktrees"}:
+        return True
+    return any(
+        _is_ancestor_or_same(path_alias, checkout_alias)
+        for path_alias in _path_aliases(path)
+        for checkout_alias in main_checkout_aliases
+    )
 
 
 def _measure_size(path: Path) -> tuple[int | None, str | None]:

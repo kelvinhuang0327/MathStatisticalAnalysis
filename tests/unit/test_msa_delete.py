@@ -54,6 +54,7 @@ class Context:
     log_root: Path
     protected_file: Path
     external: FakeExternalCommands
+    main_checkout: Path | None = None
 
     def runtime(self) -> msa_delete.Runtime:
         return msa_delete.Runtime(
@@ -62,7 +63,7 @@ class Context:
             home=self.home,
             trash=self.trash,
             log_root=self.log_root,
-            main_checkout=self.repo,
+            main_checkout=self.main_checkout or self.repo,
             command_runner=self.external.run,
         )
 
@@ -91,7 +92,12 @@ def _git(cwd: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _context(tmp_path: Path, *, product_source: str = "# synthetic product\n") -> Context:
+def _context(
+    tmp_path: Path,
+    *,
+    product_source: str = "# synthetic product\n",
+    main_checkout: Path | None = None,
+) -> Context:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
@@ -122,6 +128,7 @@ def _context(tmp_path: Path, *, product_source: str = "# synthetic product\n") -
         log_root=tmp_path / "log",
         protected_file=protected_file,
         external=FakeExternalCommands(),
+        main_checkout=main_checkout,
     )
 
 
@@ -162,6 +169,19 @@ def test_default_preview_reports_size_and_reason_without_changing_target(tmp_pat
     assert records[0]["target"] == str(target)
     assert records[0]["result"] == "PREVIEW_ONLY"
     assert "timestamp" in records[0]
+
+
+def test_ordinary_file_inside_main_checkout_ignores_unrelated_dirty_status(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = context.repo / "ordinary-inside-checkout.txt"
+    target.write_text("safe", encoding="utf-8")
+
+    decision = context.manager().evaluate(str(target))
+
+    assert decision.allowed
+    assert decision.action == "trash_file"
 
 
 def test_execute_is_rejected_without_interactive_stdin(tmp_path: Path) -> None:
@@ -261,6 +281,85 @@ def test_origin_main_product_reference_is_blocked(tmp_path: Path) -> None:
 
     assert not decision.allowed
     assert "origin/main" in decision.reason
+
+
+def test_dynamic_container_references_allow_unprotected_children(tmp_path: Path) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    task_data = main_checkout / ".task-data"
+    worktrees = main_checkout / ".worktrees"
+    context = _context(
+        tmp_path,
+        product_source=(
+            f'CONTAINERS = ["{tmp_path}", "{main_checkout}", "{task_data}", "{worktrees}"]\n'
+        ),
+        main_checkout=main_checkout,
+    )
+
+    task_data.mkdir(parents=True)
+    worktrees.mkdir(parents=True)
+    scratch_target = task_data / "_scratch" / "candidate.txt"
+    scratch_target.parent.mkdir(parents=True)
+    scratch_target.write_text("preview", encoding="utf-8")
+    worktree_child = worktrees / "candidate.txt"
+    worktree_child.write_text("preview", encoding="utf-8")
+
+    scratch_decision = context.manager().evaluate(str(scratch_target))
+    worktree_child_decision = context.manager().evaluate(str(worktree_child))
+    task_data_decision = context.manager().evaluate(str(task_data))
+    worktrees_decision = context.manager().evaluate(str(worktrees))
+    main_checkout_decision = context.manager().evaluate(str(main_checkout))
+
+    assert scratch_decision.allowed
+    assert worktree_child_decision.allowed
+    assert not task_data_decision.allowed
+    assert not worktrees_decision.allowed
+    assert not main_checkout_decision.allowed
+    assert "目標與保護項重疊" in task_data_decision.reason
+    assert "目標與保護項重疊" in worktrees_decision.reason
+    assert str(task_data) in task_data_decision.reason
+    assert "主 checkout" in main_checkout_decision.reason
+
+
+def test_concrete_dynamic_references_still_block_descendants_and_ancestors(
+    tmp_path: Path,
+) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    concrete_reference = main_checkout / ".task-data" / "20261102" / "packet.md"
+    context = _context(
+        tmp_path,
+        product_source=f'CONCRETE = "{concrete_reference}"\n',
+        main_checkout=main_checkout,
+    )
+    concrete_reference.parent.mkdir(parents=True)
+    concrete_reference.write_text("protected", encoding="utf-8")
+
+    exact = context.manager().evaluate(str(concrete_reference))
+    ancestor = context.manager().evaluate(str(concrete_reference.parent))
+
+    assert not exact.allowed
+    assert not ancestor.allowed
+    assert "origin/main" in exact.reason
+    assert "origin/main" in ancestor.reason
+
+
+def test_blocked_target_is_rejected_before_size_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "protected-before-size.txt"
+    target.write_text("keep", encoding="utf-8")
+    _write_fixed_path(context, target)
+
+    def fail_if_measured(_: Path) -> tuple[int | None, str | None]:
+        raise AssertionError("a blocked target must not be measured")
+
+    monkeypatch.setattr(msa_delete, "_measure_size", fail_if_measured)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "tools/protected_paths.txt" in decision.reason
+    assert decision.size_bytes is None
 
 
 def test_current_worktree_product_reference_is_blocked_including_untracked_file(

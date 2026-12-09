@@ -39,6 +39,13 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+SOURCE_COLUMNS = {
+    "lottery_type",
+    "draw_number",
+    "draw_date",
+    "main_numbers_json",
+    "special_numbers_json",
+}
 
 
 @dataclass(frozen=True)
@@ -126,13 +133,32 @@ def _load_official(source_path: Path) -> dict[tuple[str, str], Draw]:
         "main_numbers_json,special_numbers_json FROM draws",
     )
     if unknown:
-        raise ValueError(f"official scheduler database has {unknown} draws without numbers")
+        raise ValueError(f"source database has {unknown} draws without numbers")
     if not source:
-        raise ValueError("official scheduler database contains no complete draws")
+        raise ValueError("source database contains no complete draws")
     complete = {key: draw for key, draw in source.items() if draw is not None}
     if len(complete) != len(source):
-        raise ValueError("official scheduler database has an incomplete draw identity")
+        raise ValueError("source database has an incomplete draw identity")
     return complete
+
+
+def _validate_source(source_path: Path, target: Path) -> None:
+    if not source_path.is_file():
+        raise ValueError(f"source database is not an existing regular file: {source_path}")
+    if target.exists() and source_path.samefile(target):
+        raise ValueError("source database and target database are the same file")
+    with sqlite3.connect(source_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True) as conn:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='draws'"
+        ).fetchone()
+        if table is None:
+            raise ValueError("source database is missing draws table")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(draws)")}
+        missing = SOURCE_COLUMNS - columns
+        if missing:
+            raise ValueError(
+                f"source database draws table missing columns: {', '.join(sorted(missing))}"
+            )
 
 
 def report(source_path: Path, directory: Path) -> tuple[dict[tuple[str, str], Draw], list[str]]:
@@ -320,6 +346,7 @@ def execute_sync(
     *,
     confirm: Callable[[str], bool],
     verify: Callable[[Path, dict[tuple[str, str], Draw]], None] = _verify_readback,
+    source_path: Path | None = None,
 ) -> tuple[int, Path | None]:
     paths = LocalDataPaths(target.parent, target)
     if not verify_schema_read_only(paths):
@@ -351,6 +378,14 @@ def execute_sync(
         f"Append {len(missing)} draws to {target}? Backup will be written under "
         f"{backup_hint.parent}. Type y to continue: "
     )
+    if source_path is not None:
+        digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        details = [f"Source: {source_path.resolve()}", f"Source SHA-256: {digest}"]
+        for game in GAMES:
+            numbers = sorted(key[1] for key, _ in missing if key[0] == game)
+            span = f"{numbers[0]}-{numbers[-1]}" if numbers else "none"
+            details.append(f"{game}: {len(numbers)} new draws; range: {span}")
+        prompt = "\n".join(details) + "\n" + prompt
     if not confirm(prompt):
         print("Cancelled; no database was written")
         return 0, None
@@ -382,6 +417,7 @@ def execute_sync(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="append after terminal confirmation")
+    parser.add_argument("--source", type=Path, help="source SQLite database (default: scheduler)")
     args = parser.parse_args()
     if args.execute and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         print("ERROR: --execute requires an interactive terminal", file=sys.stderr)
@@ -389,9 +425,13 @@ def main() -> int:
     try:
         project = _project_root()
         directory = project / "data" / "databases"
-        source, conflicts = report(
-            Path.home() / "Library/Application Support/LottoLab/lottolab.db", directory
+        source_path = (
+            args.source or Path.home() / "Library/Application Support/LottoLab/lottolab.db"
         )
+        if args.source is not None:
+            _validate_source(source_path, directory / "lottolab.db")
+            print(f"SOURCE database: {source_path.resolve()}")
+        source, conflicts = report(source_path, directory)
         if conflicts:
             return 1
         if not args.execute:
@@ -405,6 +445,7 @@ def main() -> int:
             target,
             project / ".task-data" / "_scratch" / "draw-sync",
             confirm=confirm_interactively,
+            source_path=source_path,
         )
         if backup is not None:
             print(f"Appended {count} draws; backup: {backup}")

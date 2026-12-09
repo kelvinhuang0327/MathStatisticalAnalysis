@@ -22,8 +22,8 @@
 
 ## 不可逆的動作（四道護欄）
 
-1. **寫正式庫**：只能用 `G1 合併指令（尚未上線）`，由 Owner 在終端機確認後執行。這個指令合併之前，照 `docs/rules/replay_writeback_and_merge.md` 和 `docs/rules/shared_resources_and_locks.md` 辦理。
-2. **刪檔、移除 worktree**：只能用 `G2 刪除指令（尚未上線）`，它會自動檢查 `tools/protected_paths.txt`（G2 上線後提供）。這個指令合併之前，照 `docs/rules/disk_and_artifacts.md` 辦理。
+1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
    - 以下路徑一律不動：正式排程 launchd `com.lottolab.b649-goalc-r1` 和它的 worktree `B649_PRODUCTION_56c9715c…`、`~/Library/Application Support/LottoLab/`、`/Users/kelvin/VibeCoding-WorkSpace/.task-data/*_OPERATIONAL_PREDICTION_LOOP_R1/`、產品程式有引用的專案外路徑、`data/` 和所有備份。
    - 主 checkout 不准執行 `git clean -x` 或 `git clean -X`。
 3. **實驗與正式分開**：實驗結果和正式結果分開存放、分開顯示。同一個策略重跑時，用同一個識別碼覆寫。這道護欄生效之前，實驗結果只寫進 `_scratch`。
@@ -43,6 +43,7 @@
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。
 - Ruff 用 `.venv/bin/ruff check --no-cache`。
 - push 之前，對改動過的 `.py` 檔跑 Pyright。CI 用 strict 模式，涵蓋 `src`、`tests`、`tools`；worktree 裡沒有 `.venv`，所以要加 `--pythonpath`：`/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/pyright --pythonpath /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python <改動的檔案>`。結果必須是 0 errors 才能 push。
+- 用 `tools/install_git_hooks.sh` 安裝一次後，push 時會自動跑 ruff＋pyright。
 
 ## 資料位置
 

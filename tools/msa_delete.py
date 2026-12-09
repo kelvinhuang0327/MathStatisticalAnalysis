@@ -29,8 +29,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +45,8 @@ _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _ABSOLUTE_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_:/])/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{}]+""")
 _HOME_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_])~/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{}]+""")
 _QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[^"'\r\n]+)["']""")
+_RECENT_USE_WINDOW_NS = 24 * 60 * 60 * 1_000_000_000
+_RECENT_CONVERSATION_WINDOW_NS = 48 * 60 * 60 * 1_000_000_000
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -126,6 +129,21 @@ class TargetListSnapshot:
     sha256: str
 
 
+@dataclass(frozen=True)
+class RecentUseAssessment:
+    applicable: bool
+    signals: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def recent(self) -> bool:
+        return bool(self.signals)
+
+    @property
+    def reason(self) -> str:
+        return "; ".join(self.signals)
+
+
 def _default_command_runner(
     argv: list[str], *, cwd: Path | None = None, timeout: int = 30
 ) -> subprocess.CompletedProcess[str]:
@@ -162,6 +180,40 @@ class DeleteManager:
     def __init__(self, runtime: Runtime):
         self.runtime = runtime
         self.command_runner = runtime.command_runner or _default_command_runner
+        self.recent_conversation_paths: set[str] = set()
+        self._recent_conversation_targets: set[str] = set()
+        self.recent_conversation_error: str | None = None
+        self.recent_use_assessments: dict[str, RecentUseAssessment] = {}
+
+    def cache_recent_use_assessment(
+        self, target: str, assessment: RecentUseAssessment
+    ) -> None:
+        key = str(_lexical_absolute(Path(target).expanduser()))
+        self.recent_use_assessments[key] = assessment
+
+    def prepare_recent_conversation_paths(
+        self,
+        targets: Iterable[str],
+        *,
+        now_ns: int | None = None,
+        refresh: bool = False,
+    ) -> None:
+        normalized = {
+            str(_lexical_absolute(Path(target).expanduser())) for target in targets
+        }
+        if refresh:
+            self.recent_conversation_paths.clear()
+            self._recent_conversation_targets.clear()
+            self.recent_conversation_error = None
+        missing = normalized - self._recent_conversation_targets
+        if not missing or self.recent_conversation_error:
+            return
+        matches, error = _recent_conversation_path_matches(
+            self, missing, now_ns=now_ns or time.time_ns()
+        )
+        self.recent_conversation_paths.update(matches)
+        self._recent_conversation_targets.update(missing)
+        self.recent_conversation_error = error
 
     def run_command(
         self, argv: list[str], *, cwd: Path | None = None
@@ -329,6 +381,10 @@ class DeleteManager:
         if any(part == ".git" for part in path.parts):
             return Decision(False, target, path, "none", size_bytes, "Git 管理資料受保護。")
 
+        cached_recent_reason = _recent_use_block(self, str(path), cached_only=True)
+        if cached_recent_reason:
+            return Decision(False, target, path, "none", size_bytes, cached_recent_reason)
+
         snapshot = self._collect_protections(path)
         if snapshot.errors:
             return Decision(
@@ -407,6 +463,9 @@ class DeleteManager:
                     size_bytes,
                     f"分支 {matching_worktree.branch} 有開啟中的 PR。",
                 )
+            recent_reason = _recent_use_block(self, str(path))
+            if recent_reason:
+                return Decision(False, target, path, "none", size_bytes, recent_reason)
             size_bytes, size_error = _measure_size(path)
             if size_error:
                 return Decision(
@@ -462,6 +521,10 @@ class DeleteManager:
                     size_bytes,
                     f"目標位於開啟中的 PR 分支 worktree：{worktree.branch}。",
                 )
+
+        recent_reason = _recent_use_block(self, str(path))
+        if recent_reason:
+            return Decision(False, target, path, "none", size_bytes, recent_reason)
 
         action = "trash_directory" if path.is_dir() and not path.is_symlink() else "trash_file"
         size_bytes, size_error = _measure_size(path)
@@ -1043,63 +1106,217 @@ def _read_target_list(path: Path) -> tuple[list[str], TargetListSnapshot]:
     return targets, snapshot
 
 
-def _registered_worktree_root(manager: DeleteManager, target: str) -> Path | None:
-    result = manager.run_command(["git", "worktree", "list", "--porcelain"])
-    if result.returncode != 0:
-        raise RuntimeError(f"無法確認 worktree 登記狀態：{_command_error(result)}")
+def _recent_conversation_path_matches(
+    manager: DeleteManager, targets: set[str], *, now_ns: int
+) -> tuple[set[str], str | None]:
+    cutoff_ns = now_ns - _RECENT_CONVERSATION_WINDOW_NS
+    recent_files: list[str] = []
+    walk_errors: list[str] = []
 
-    requested = _lexical_absolute(Path(target))
-    entries: list[str] = []
-    for line in [*result.stdout.splitlines(), ""]:
-        if not line:
+    def on_walk_error(exc: OSError) -> None:
+        walk_errors.append(str(exc))
+
+    for root in (
+        manager.runtime.home / ".codex/sessions",
+        manager.runtime.home / ".claude/projects",
+    ):
+        if not root.exists():
             continue
-        key, separator, value = line.partition(" ")
-        if separator and key == "worktree":
-            entries.append(value)
-    return next(
-        (
-            Path(value)
-            for value in entries
-            if _same_path(requested, Path(value))
-        ),
-        None,
-    )
+        for current, directories, filenames in os.walk(root, onerror=on_walk_error):
+            directories.sort()
+            for filename in filenames:
+                path = Path(current) / filename
+                try:
+                    info = path.stat(follow_symlinks=False)
+                except OSError as exc:
+                    walk_errors.append(f"{path}: {exc}")
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns:
+                    recent_files.append(str(path))
+
+    matches: set[str] = set()
+    if recent_files and targets:
+        argv = [
+            "rg",
+            "--only-matching",
+            "--no-filename",
+            "--fixed-strings",
+            "--no-messages",
+        ]
+        for target in sorted(targets):
+            argv.extend(["-e", target])
+        argv.extend(["--", *sorted(recent_files)])
+        result = manager.run_command(argv)
+        if result.returncode not in (0, 1):
+            walk_errors.append(f"無法比對近期對話中的路徑字串：{_command_error(result)}")
+        else:
+            matches = set(result.stdout.splitlines()) & targets
+
+    if walk_errors:
+        return matches, "；".join(walk_errors)
+    return matches, None
 
 
-def _batch_freshness_block(
-    manager: DeleteManager, target: str, list_mtime_ns: int
-) -> str | None:
-    try:
-        worktree = _registered_worktree_root(manager, target)
-    except (OSError, RuntimeError) as exc:
-        return f"無法確認 worktree 登記狀態或 index/HEAD 是否變動：{exc}；跳過。"
-    if worktree is None:
-        return None
+def assess_recent_use(
+    manager: DeleteManager,
+    target: str,
+    *,
+    now_ns: int | None = None,
+    refresh_conversations: bool = False,
+) -> RecentUseAssessment:
+    path = _lexical_absolute(Path(target).expanduser())
+    if not path.is_dir():
+        return RecentUseAssessment(applicable=False)
 
-    for name in ("index", "HEAD"):
-        result = manager.run_command(
+    observed_ns = now_ns or time.time_ns()
+    cutoff_ns = observed_ns - _RECENT_USE_WINDOW_NS
+    errors: list[str] = []
+    signals: list[str] = []
+    git_roots: list[Path] = []
+    recent_file: Path | None = None
+    walk_errors: list[str] = []
+
+    def on_file_walk_error(exc: OSError) -> None:
+        walk_errors.append(str(exc))
+
+    for current, directories, filenames in os.walk(path, onerror=on_file_walk_error):
+        if ".git" in directories or ".git" in filenames:
+            git_roots.append(Path(current))
+        directories[:] = sorted(name for name in directories if name != ".git")
+        if recent_file is None:
+            for filename in sorted(filenames):
+                if filename == ".git":
+                    continue
+                file_path = Path(current) / filename
+                try:
+                    info = file_path.stat(follow_symlinks=False)
+                except OSError as exc:
+                    walk_errors.append(f"{file_path}: {exc}")
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns:
+                    recent_file = file_path
+                    break
+
+    for git_root in git_roots:
+        gitdir_result = manager.run_command(
             [
                 "git",
                 "-C",
-                str(worktree),
+                str(git_root),
                 "rev-parse",
                 "--path-format=absolute",
-                "--git-path",
-                name,
+                "--git-dir",
             ],
-            cwd=worktree,
+            cwd=git_root,
         )
-        if result.returncode != 0:
-            return f"無法確認 worktree {name} 是否在清單建立後變動；跳過。"
-        metadata_path = Path(result.stdout.strip())
-        if not metadata_path.is_absolute():
-            return f"無法解析 worktree {name} 路徑；跳過。"
+        if gitdir_result.returncode != 0:
+            errors.append(
+                f"無法解析 {git_root} 的 gitdir：{_command_error(gitdir_result)}"
+            )
+            continue
+        gitdir = Path(gitdir_result.stdout.strip())
+        if not gitdir.is_absolute():
+            errors.append(f"{git_root} 的 gitdir 不是絕對路徑。")
+            continue
+
+        root_label = "." if git_root == path else str(git_root.relative_to(path))
+        recent_head_paths: list[str] = []
+        for relative in ("HEAD", "logs/HEAD"):
+            metadata_path = gitdir / relative
+            try:
+                modified_ns = metadata_path.stat().st_mtime_ns
+            except FileNotFoundError:
+                if relative == "HEAD":
+                    errors.append(f"{git_root} 的 gitdir/HEAD 不存在。")
+                continue
+            except OSError as exc:
+                errors.append(f"無法讀取 {metadata_path} 時間：{exc}")
+                continue
+            if modified_ns >= cutoff_ns:
+                modified_at = datetime.fromtimestamp(
+                    modified_ns / 1_000_000_000, UTC
+                ).isoformat(timespec="seconds")
+                recent_head_paths.append(f"{relative} ({modified_at})")
+        if recent_head_paths:
+            signals.append(
+                f"(a) {root_label} gitdir " + ", ".join(recent_head_paths)
+            )
+
+        commit_result = manager.run_command(
+            ["git", "-C", str(git_root), "log", "-1", "--format=%ct"],
+            cwd=git_root,
+        )
+        if commit_result.returncode != 0:
+            errors.append(
+                f"無法讀取 {git_root} 最後一次 commit 時間："
+                + _command_error(commit_result)
+            )
+        else:
+            try:
+                commit_ns = int(commit_result.stdout.strip()) * 1_000_000_000
+            except ValueError:
+                errors.append(f"{git_root} 最後一次 commit 時間格式無效。")
+            else:
+                if commit_ns >= cutoff_ns:
+                    commit_at = datetime.fromtimestamp(
+                        commit_ns / 1_000_000_000, UTC
+                    ).isoformat(timespec="seconds")
+                    signals.append(f"(b) {root_label} 最後一次 commit {commit_at}")
+
+    if recent_file is not None:
         try:
-            modified_ns = metadata_path.stat().st_mtime_ns
-        except OSError as exc:
-            return f"無法讀取 worktree {name} 時間：{exc}；跳過。"
-        if modified_ns >= list_mtime_ns:
-            return f"worktree {name} 在清單建立後有變動；跳過。"
+            relative_file = recent_file.relative_to(path)
+        except ValueError:
+            relative_file = recent_file
+        signals.append(f"(c) 工作目錄檔案 {relative_file}")
+    elif walk_errors:
+        errors.append("無法完整檢查工作目錄檔案時間：" + "；".join(walk_errors))
+
+    conversation_targets = {str(path)}
+    conversation_targets.update(str(git_root) for git_root in git_roots)
+    manager.prepare_recent_conversation_paths(
+        conversation_targets,
+        now_ns=observed_ns,
+        refresh=refresh_conversations,
+    )
+    matched_paths = conversation_targets & manager.recent_conversation_paths
+    if matched_paths:
+        signals.append("(d) 48 小時內對話檔含此路徑字串")
+    if manager.recent_conversation_error:
+        errors.append(
+            "近期對話檔路徑比對失敗：" + manager.recent_conversation_error
+        )
+
+    return RecentUseAssessment(
+        applicable=True,
+        signals=tuple(signals),
+        error="；".join(errors) if errors else None,
+    )
+
+
+def _recent_use_block(
+    manager: DeleteManager,
+    target: str,
+    *,
+    refresh_conversations: bool = False,
+    cached_only: bool = False,
+) -> str | None:
+    key = str(_lexical_absolute(Path(target).expanduser()))
+    assessment = manager.recent_use_assessments.get(key)
+    if refresh_conversations:
+        assessment = None
+    if assessment is None:
+        if cached_only:
+            return None
+        assessment = assess_recent_use(
+            manager, target, refresh_conversations=refresh_conversations
+        )
+    if not assessment.applicable:
+        return None
+    if assessment.recent:
+        return "worktree 近期使用，保留：" + assessment.reason + "。"
+    if assessment.error:
+        return "無法完整確認 worktree 近期使用狀態：" + assessment.error + "；跳過。"
     return None
 
 
@@ -1229,8 +1446,8 @@ def _execute_batch(
     for index, (target, original_decision) in enumerate(allowed_targets):
         action_started = False
         try:
-            stale_reason = _batch_freshness_block(
-                manager, target, list_snapshot.mtime_ns
+            stale_reason = _recent_use_block(
+                manager, target, refresh_conversations=True
             )
             if stale_reason:
                 if not _record_batch_block(
@@ -1245,8 +1462,8 @@ def _execute_batch(
                 continue
 
             current = manager.evaluate(target)
-            stale_reason = _batch_freshness_block(
-                manager, target, list_snapshot.mtime_ns
+            stale_reason = _recent_use_block(
+                manager, target, refresh_conversations=True
             )
             if stale_reason:
                 if not _record_batch_block(
@@ -1333,6 +1550,13 @@ def _run_batch(
 ) -> int:
     targets, list_snapshot = _read_target_list(list_path)
     manager = DeleteManager(runtime)
+    manager.prepare_recent_conversation_paths(targets)
+    recency_observed_ns = time.time_ns()
+    for target in targets:
+        manager.cache_recent_use_assessment(
+            target,
+            assess_recent_use(manager, target, now_ns=recency_observed_ns),
+        )
     decisions: list[Decision] = []
     preview_error: str | None = None
 

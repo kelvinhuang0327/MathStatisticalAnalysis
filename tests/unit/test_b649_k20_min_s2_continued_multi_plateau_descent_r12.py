@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict
 from itertools import combinations
@@ -119,6 +122,28 @@ def test_resume_cursor_guard_rejects_a_previously_resolved_profile() -> None:
     assert_no_prior_profile_rerun(prior_profiles, (START_PROFILE,))
 
 
+def _macos_lacks_gnu_timeout() -> bool:
+    if sys.platform != "darwin":
+        return False
+    timeout_path = shutil.which("timeout")
+    if timeout_path is None:
+        return True
+    try:
+        version = subprocess.run(
+            [timeout_path, "--version"], capture_output=True, text=True, check=False, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return version.returncode != 0 or "GNU coreutils" not in version.stdout
+
+
+_GNU_TIMEOUT_SKIP = pytest.mark.skipif(
+    _macos_lacks_gnu_timeout(),
+    reason="requires GNU coreutils timeout; macOS timeout fails the --version probe",
+)
+
+
+@_GNU_TIMEOUT_SKIP
 def test_solver_runtime_preflight_matches_the_locked_research_runtime() -> None:
     result = solver_runtime_preflight()
 

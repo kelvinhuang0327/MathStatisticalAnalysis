@@ -75,4 +75,7 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-markers = ["real_draw_authority_db: reads the canonical draw database read-only when available"]
+markers = [
+    "real_draw_authority_db: reads the canonical draw database read-only when available",
+    "large_disk: requires at least 30 GiB free for large on-disk test artifacts",
+]

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import plistlib
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -559,3 +561,239 @@ def test_protected_paths_file_contains_g2_fixed_items() -> None:
     )
     assert ".worktrees/MathStatisticalAnalysis/" in contents
     assert "/data/" in contents
+
+
+def test_batch_preview_reports_allowed_and_blocked_targets(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    allowed = tmp_path / "allowed.txt"
+    blocked = tmp_path / "blocked.txt"
+    allowed.write_text("allowed", encoding="utf-8")
+    blocked.write_text("protected", encoding="utf-8")
+    _write_fixed_path(context, blocked)
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{allowed}\n{blocked}\n", encoding="utf-8")
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert "總數 2，允許 1，擋下 1" in output.getvalue()
+    assert "可釋放總大小 7 B" in output.getvalue()
+    assert allowed.read_text(encoding="utf-8") == "allowed"
+    assert blocked.read_text(encoding="utf-8") == "protected"
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "BLOCKED",
+    ]
+
+
+def test_batch_rechecks_target_that_becomes_protected_after_preview(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "becomes-protected.txt"
+    target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{target}\n", encoding="utf-8")
+    output = io.StringIO()
+
+    class ProtectingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            _write_fixed_path(context, target)
+            return "y\n"
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=ProtectingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "BLOCKED_ON_RECHECK" in {record["result"] for record in _log_records(context)}
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "BLOCKED_ON_RECHECK",
+    ]
+
+
+def test_batch_skips_worktree_changed_after_list_creation(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "candidate-worktree")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{worktree}\n", encoding="utf-8")
+    list_mtime_ns = target_list.stat().st_mtime_ns
+    index_path = Path(_git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    output = io.StringIO()
+
+    class StalingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            changed_ns = max(list_mtime_ns + 2_000_000_000, time.time_ns() + 1_000_000_000)
+            os.utime(index_path, ns=(changed_ns, changed_ns))
+            return "y\n"
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=StalingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert worktree.is_dir()
+    assert "worktree index 在清單建立後有變動" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "BLOCKED_ON_RECHECK",
+    ]
+
+
+def test_batch_uses_one_confirmation_for_all_allowed_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / "first.txt", tmp_path / "second.txt"]
+    for target in targets:
+        target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    output = io.StringIO()
+    executed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    class CountingInput(FakeInput):
+        calls = 0
+
+        def readline(self, size: int = -1) -> str:
+            self.calls += 1
+            return "y\n"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    input_stream = CountingInput("y\n", interactive=True)
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=input_stream,
+        stdout=output,
+    )
+
+    assert status == 0
+    assert input_stream.calls == 1
+    assert executed == [str(target) for target in targets]
+    assert all(target.read_text(encoding="utf-8") == "keep" for target in targets)
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "PREVIEW_ONLY",
+        "MOVED_TO_TRASH",
+        "MOVED_TO_TRASH",
+    ]
+
+
+def test_batch_stops_after_unexpected_error_and_lists_uncompleted_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / "first.txt", tmp_path / "second.txt"]
+    for target in targets:
+        target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    output = io.StringIO()
+
+    def fail_execute(
+        _manager: msa_delete.DeleteManager, _decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fail_execute)
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 2
+    assert all(target.read_text(encoding="utf-8") == "keep" for target in targets)
+    assert "已完成項目（0）" in output.getvalue()
+    assert "未完成項目（2）" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "PREVIEW_ONLY",
+        "EXECUTION_FAILED",
+    ]
+
+
+def test_batch_execute_rejects_noninteractive_stdin(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "must-remain.txt"
+    target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{target}\n", encoding="utf-8")
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=False),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert "stdin 不是互動終端" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "BLOCKED",
+    ]
+
+
+def test_batch_skips_comments_blank_lines_and_duplicate_paths(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "one-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(
+        f"\n  # ignored comment\n{target}\n{target}\n",
+        encoding="utf-8",
+    )
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert "批次預覽：1 個唯一項目" in output.getvalue()
+    assert "總數 1，允許 1，擋下 0" in output.getvalue()
+    assert len(_log_records(context)) == 1
+
+
+def test_batch_rejects_relative_target_paths(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("relative-target.txt\n", encoding="utf-8")
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdout=output,
+    )
+
+    assert status == 2
+    assert "不是絕對路徑" in output.getvalue()
+    assert not context.log_root.exists()

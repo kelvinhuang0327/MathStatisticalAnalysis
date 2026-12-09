@@ -33,6 +33,12 @@ from datetime import date
 from pathlib import Path
 from typing import Protocol, cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.legacy_source_native_portfolios_wave26 import (
     DEFAULT_SOURCE_NATIVE_WAVE26_USER_SEED,
     SOURCE_NATIVE_WAVE26_PROTOCOL,
@@ -156,8 +162,10 @@ def _parse_numbers(raw: object, *, field_name: str) -> tuple[int, ...]:
 
 def load_authoritative_draws(
     draw_authority_db: Path,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[tuple[Draw, ...], dict[str, object]]:
-    """Read-only load of every BIG_LOTTO draw from an explicit, caller-verified DB path.
+    """Read-only load of mode-visible BIG_LOTTO draws from a verified DB path.
 
     Takes the path as an explicit input rather than resolving it through
     ``StorageAuthorityRegistry``: that class is unpublished relative to
@@ -168,17 +176,32 @@ def load_authoritative_draws(
     apparatus around it.
     """
 
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise ValueError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(LotteryType.BIG_LOTTO.value, resolved_mode)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        LotteryType.BIG_LOTTO.value, resolved_mode
+    )
     if not draw_authority_db.is_file():
         raise ExactNativeReplayRuntimeError(f"DRAW_AUTHORITY_DB_NOT_FOUND: {draw_authority_db}")
     before_sha = sha256_file(draw_authority_db)
     try:
         with sqlite3.connect(f"file:{draw_authority_db}?mode=ro", uri=True) as connection:
             connection.execute("PRAGMA query_only=ON")
+            bound_clause = (
+                "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+            )
+            parameters: tuple[object, ...] = (LotteryType.BIG_LOTTO.value,)
+            if upper_bound is not None:
+                parameters = (*parameters, upper_bound)
+            parameters = (*parameters, *exclusion_parameters)
             rows = connection.execute(
                 "SELECT draw_number, draw_date, main_numbers_json, "
-                "special_numbers_json FROM draws WHERE lottery_type = ? "
+                f"special_numbers_json FROM draws WHERE lottery_type = ?{bound_clause}"
+                f"{exclusion_clause} "
                 "ORDER BY draw_date, CAST(draw_number AS INTEGER), draw_number",
-                (LotteryType.BIG_LOTTO.value,),
+                parameters,
             ).fetchall()
     except (OSError, sqlite3.DatabaseError) as exc:
         raise ExactNativeReplayRuntimeError(
@@ -187,6 +210,12 @@ def load_authoritative_draws(
     after_sha = sha256_file(draw_authority_db)
     if before_sha != after_sha:
         raise ExactNativeReplayRuntimeError("DRAW_AUTHORITY_BLOCKED: authority changed during read")
+
+    visible_history(
+        LotteryType.BIG_LOTTO.value,
+        [cast(str, row[0]) for row in rows],
+        resolved_mode,
+    )
 
     draws: list[Draw] = []
     for row in rows:
@@ -252,6 +281,23 @@ def load_authoritative_draws(
         "draw_payload_sha256": sha256_bytes(canonical_json_bytes(draw_payload)),
     }
     return tuple(draws), metadata
+
+
+def resolve_max_visible_draw(
+    requested: str | None,
+    loaded_draws: Sequence[Draw],
+    mode: DrawReadMode,
+) -> str:
+    """Resolve the target end without widening the selected draw-read mode."""
+
+    if requested is not None:
+        return requested
+    upper_bound = draw_upper_bound(LotteryType.BIG_LOTTO.value, DrawReadMode(mode))
+    if upper_bound is not None:
+        return str(upper_bound)
+    if not loaded_draws:
+        raise ExactNativeReplayRuntimeError("DRAW_AUTHORITY_EMPTY")
+    return loaded_draws[-1].draw_number
 
 
 def catalog_freeze(
@@ -738,10 +784,11 @@ class ReplayTargetRangeRequest:
     output_path: Path
     start_index: int
     end_index: int
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT
     native_ticket_counts: tuple[int, ...] = DEFAULT_NATIVE_TICKET_COUNTS
-    max_visible_draw: str = DEFAULT_MAX_VISIBLE_DRAW
-    expected_main_numbers: tuple[int, ...] | None = DEFAULT_EXPECTED_MAIN_NUMBERS
-    expected_special_number: int | None = DEFAULT_EXPECTED_SPECIAL_NUMBER
+    max_visible_draw: str | None = None
+    expected_main_numbers: tuple[int, ...] | None = None
+    expected_special_number: int | None = None
     window_order: tuple[str, ...] = DEFAULT_WINDOW_ORDER
     window_sizes: Mapping[str, int | None] = field(
         default_factory=lambda: dict(DEFAULT_WINDOW_SIZES)
@@ -780,15 +827,23 @@ def replay_exact_native_target_range(
     descriptors, catalog_universe = catalog_freeze(
         native_ticket_counts=request.native_ticket_counts
     )
-    loaded_draws, draw_authority = load_authoritative_draws(request.draw_authority_db)
+    loaded_draws, draw_authority = load_authoritative_draws(
+        request.draw_authority_db,
+        mode=request.read_mode,
+    )
+    max_visible_draw = resolve_max_visible_draw(
+        request.max_visible_draw,
+        loaded_draws,
+        request.read_mode,
+    )
     all_draws = freeze_visible_draws(
         loaded_draws,
-        max_visible_draw=request.max_visible_draw,
+        max_visible_draw=max_visible_draw,
         expected_main_numbers=request.expected_main_numbers,
         expected_special_number=request.expected_special_number,
     )
     later_present = any(
-        int(draw.draw_number) > int(request.max_visible_draw) for draw in loaded_draws
+        int(draw.draw_number) > int(max_visible_draw) for draw in loaded_draws
     )
     windows = compute_target_windows(
         all_draws, window_order=request.window_order, window_sizes=request.window_sizes

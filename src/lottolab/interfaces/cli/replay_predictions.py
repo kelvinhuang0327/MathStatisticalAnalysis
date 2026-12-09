@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import typer
 
 from lottolab.application.draw_data import DrawDataApplicationError
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.build_causal_history import BuildCausalHistory
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetStatus,
@@ -40,6 +41,7 @@ def build_replay_predictions_cli_artifact(
     strategy_ids: tuple[str, ...],
     maximum_history_draws: int | None = None,
     minimum_history_draws: int | None = None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> bytes:
     """Compose existing Replay contracts and return their canonical artifact bytes."""
 
@@ -51,6 +53,9 @@ def build_replay_predictions_cli_artifact(
         maximum_history_draws=maximum_history_draws,
         minimum_history_draws=minimum_history_draws,
     )
+    resolved_read_mode = DrawReadMode(read_mode)
+    if resolved_read_mode is DrawReadMode.PROMOTION:
+        raise ReplayPredictionsCliError("promotion mode is reserved for the promotion command")
     catalog = production_catalog()
     _validate_strategies(catalog, strategy_ids)
 
@@ -61,7 +66,7 @@ def build_replay_predictions_cli_artifact(
     if not paths.database.is_file():
         raise ReplayPredictionsCliError("local draw database is unavailable")
 
-    repository = SQLiteDrawDataRepository(paths)
+    repository = SQLiteDrawDataRepository(paths, mode=resolved_read_mode)
     targets: list[ReplayTarget] = []
     try:
         for draw_number in target_draws:
@@ -76,7 +81,9 @@ def build_replay_predictions_cli_artifact(
 
     target_tuple = tuple(targets)
     replay = ReplayHistoricalPredictions(
-        BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+        BuildCausalHistory(
+            lambda: SQLiteDrawHistoryReader(paths, mode=resolved_read_mode)
+        ),
         build_production_generate_one_bet(),
         catalog,
     )
@@ -121,6 +128,10 @@ def replay_predictions_command(
         int | None,
         typer.Option("--minimum-history-draws", min=1),
     ] = None,
+    read_mode: Annotated[
+        Literal["experiment", "standard"],
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = "experiment",
 ) -> None:
     """Create a canonical Replay artifact from the existing local BIG_LOTTO database."""
 
@@ -132,6 +143,7 @@ def replay_predictions_command(
             strategy_ids=tuple(strategy_id),
             maximum_history_draws=maximum_history_draws,
             minimum_history_draws=minimum_history_draws,
+            read_mode=DrawReadMode(read_mode),
         )
     except ReplayPredictionsCliError as exc:
         _fail(str(exc))

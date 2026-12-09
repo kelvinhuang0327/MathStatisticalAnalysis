@@ -15,14 +15,13 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.replay_exact_native_targets import (
-    DEFAULT_EXPECTED_MAIN_NUMBERS,
-    DEFAULT_EXPECTED_SPECIAL_NUMBER,
-    DEFAULT_MAX_VISIBLE_DRAW,
     ExactNativeReplayRuntimeError,
     ReplayTargetRangeRequest,
     load_authoritative_draws,
     replay_exact_native_target_range,
+    resolve_max_visible_draw,
 )
 from lottolab.application.use_cases.shard_exact_native_replay import (
     ShardExactNativeReplayRequest,
@@ -97,20 +96,24 @@ def replay_biglotto_exact_native_command(
             "--native-ticket-count", help="Repeatable; current canonical universe is 5, 10, 20."
         ),
     ] = None,
+    read_mode: Annotated[
+        DrawReadMode,
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = DrawReadMode.EXPERIMENT,
     max_visible_draw: Annotated[
-        str,
+        str | None,
         typer.Option("--max-visible-draw", help="Causal cutoff: draws after this are invisible."),
-    ] = DEFAULT_MAX_VISIBLE_DRAW,
+    ] = None,
     expected_main_numbers: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--expected-main-numbers",
             help="Comma-separated known-answer guard on the max-visible draw; empty to skip.",
         ),
-    ] = ",".join(str(n) for n in DEFAULT_EXPECTED_MAIN_NUMBERS),
+    ] = None,
     expected_special_number: Annotated[
-        int, typer.Option("--expected-special-number", help="Known-answer guard; -1 to skip.")
-    ] = DEFAULT_EXPECTED_SPECIAL_NUMBER,
+        int | None, typer.Option("--expected-special-number", help="Optional known-answer guard.")
+    ] = None,
     window: Annotated[
         list[str] | None,
         typer.Option(
@@ -128,10 +131,16 @@ def replay_biglotto_exact_native_command(
     """Replay every current exact-native binding over the full visible target range."""
 
     try:
+        if read_mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
         native_ticket_counts = _resolve_native_ticket_counts(native_ticket_count)
         window_order, window_sizes = _parse_windows(_resolve_window_specs(window))
         expected_mains = _parse_expected_main_numbers(expected_main_numbers)
-        expected_special = None if expected_special_number < 0 else expected_special_number
+        expected_special = (
+            None
+            if expected_special_number is None or expected_special_number < 0
+            else expected_special_number
+        )
 
         if shard_count == 1:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -142,8 +151,13 @@ def replay_biglotto_exact_native_command(
                 output_path=output_dir / EVIDENCE_FILENAME,
                 start_index=0,
                 end_index=_total_visible_targets(
-                    draw_authority_db, max_visible_draw, expected_mains, expected_special
+                    draw_authority_db,
+                    max_visible_draw,
+                    expected_mains,
+                    expected_special,
+                    mode=read_mode,
                 ),
+                read_mode=read_mode,
                 native_ticket_counts=native_ticket_counts,
                 max_visible_draw=max_visible_draw,
                 expected_main_numbers=expected_mains,
@@ -164,6 +178,7 @@ def replay_biglotto_exact_native_command(
             repository_root=_repository_root(),
             output_root=output_dir,
             shard_count=shard_count,
+            read_mode=read_mode,
             native_ticket_counts=native_ticket_counts,
             max_visible_draw=max_visible_draw,
             expected_main_numbers=expected_mains,
@@ -204,14 +219,16 @@ def replay_biglotto_exact_native_shard_command(
     ],
     start_index: Annotated[int, typer.Option("--start-index", min=0)],
     end_index: Annotated[int, typer.Option("--end-index", min=0)],
+    read_mode: Annotated[
+        DrawReadMode,
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = DrawReadMode.EXPERIMENT,
     native_ticket_count: Annotated[list[int] | None, typer.Option("--native-ticket-count")] = None,
-    max_visible_draw: Annotated[str, typer.Option("--max-visible-draw")] = DEFAULT_MAX_VISIBLE_DRAW,
-    expected_main_numbers: Annotated[str, typer.Option("--expected-main-numbers")] = ",".join(
-        str(n) for n in DEFAULT_EXPECTED_MAIN_NUMBERS
-    ),
-    expected_special_number: Annotated[int, typer.Option("--expected-special-number")] = (
-        DEFAULT_EXPECTED_SPECIAL_NUMBER
-    ),
+    max_visible_draw: Annotated[str | None, typer.Option("--max-visible-draw")] = None,
+    expected_main_numbers: Annotated[str | None, typer.Option("--expected-main-numbers")] = None,
+    expected_special_number: Annotated[
+        int | None, typer.Option("--expected-special-number")
+    ] = None,
     window: Annotated[list[str] | None, typer.Option("--window")] = None,
 ) -> None:
     """Replay every current exact-native binding over one explicit ``[start, end)`` range.
@@ -221,9 +238,15 @@ def replay_biglotto_exact_native_shard_command(
     """
 
     try:
+        if read_mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
         window_order, window_sizes = _parse_windows(_resolve_window_specs(window))
         expected_mains = _parse_expected_main_numbers(expected_main_numbers)
-        expected_special = None if expected_special_number < 0 else expected_special_number
+        expected_special = (
+            None
+            if expected_special_number is None or expected_special_number < 0
+            else expected_special_number
+        )
 
         output_dir.mkdir(parents=True, exist_ok=True)
         request = ReplayTargetRangeRequest(
@@ -233,6 +256,7 @@ def replay_biglotto_exact_native_shard_command(
             output_path=output_dir / EVIDENCE_FILENAME,
             start_index=start_index,
             end_index=end_index,
+            read_mode=read_mode,
             native_ticket_counts=_resolve_native_ticket_counts(native_ticket_count),
             max_visible_draw=max_visible_draw,
             expected_main_numbers=expected_mains,
@@ -269,14 +293,17 @@ def replay_biglotto_exact_native_shard_command(
 
 def _total_visible_targets(
     draw_authority_db: Path,
-    max_visible_draw: str,
+    max_visible_draw: str | None,
     expected_main_numbers: tuple[int, ...] | None,
     expected_special_number: int | None,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> int:
-    loaded_draws, _authority = load_authoritative_draws(draw_authority_db)
+    loaded_draws, _authority = load_authoritative_draws(draw_authority_db, mode=mode)
+    resolved_max = resolve_max_visible_draw(max_visible_draw, loaded_draws, mode)
     visible = freeze_visible_draws(
         loaded_draws,
-        max_visible_draw=max_visible_draw,
+        max_visible_draw=resolved_max,
         expected_main_numbers=expected_main_numbers,
         expected_special_number=expected_special_number,
     )

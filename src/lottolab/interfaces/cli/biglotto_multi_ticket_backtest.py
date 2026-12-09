@@ -8,7 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
-from typing import Annotated, Any, NoReturn, cast
+from typing import Annotated, Any, Literal, NoReturn, cast
 
 import typer
 
@@ -16,6 +16,7 @@ from lottolab.application.biglotto_multi_ticket_backtest import (
     MultiTicketBacktestInputError,
     evaluate_biglotto_multi_ticket_backtest,
 )
+from lottolab.application.holdout.promotion import DrawReadMode
 
 REPORT_JSON_FILENAME = "biglotto_multi_ticket_backtest_report.json"
 UNIVERSE_CSV_FILENAME = "biglotto_strategy_universe.csv"
@@ -514,6 +515,7 @@ def build_multi_ticket_backtest_report(
     *,
     input_file: Path,
     output_directory: Path,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> str:
     """Evaluate one input artifact and atomically export all report views."""
 
@@ -522,7 +524,7 @@ def build_multi_ticket_backtest_report(
     except OSError as exc:
         raise MultiTicketBacktestCliError("input file is unavailable") from exc
     try:
-        report = evaluate_biglotto_multi_ticket_backtest(raw_input)
+        report = evaluate_biglotto_multi_ticket_backtest(raw_input, read_mode=read_mode)
     except MultiTicketBacktestInputError as exc:
         raise MultiTicketBacktestCliError(str(exc)) from exc
 
@@ -583,6 +585,10 @@ def multi_ticket_backtest_command(
         typer.Option("--input-file", exists=True, dir_okay=False),
     ],
     output_directory: Annotated[Path, typer.Option("--output-directory")],
+    read_mode: Annotated[
+        Literal["experiment", "standard"],
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = "experiment",
 ) -> None:
     """Run causal ordered-20 portfolio backtests for 5/10/15/20 prefixes."""
 
@@ -591,6 +597,7 @@ def multi_ticket_backtest_command(
             build_multi_ticket_backtest_report(
                 input_file=input_file,
                 output_directory=output_directory,
+                read_mode=DrawReadMode(read_mode),
             )
         )
     except MultiTicketBacktestCliError as exc:

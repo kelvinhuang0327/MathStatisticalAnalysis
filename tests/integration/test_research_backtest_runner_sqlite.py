@@ -10,6 +10,7 @@ from threading import Event
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.research_backtest_runner import (
     BIG_LOTTO_RESEARCH_BACKTEST_RUN_MANIFEST_V1,
     BigLottoResearchBacktestManifest,
@@ -416,7 +417,7 @@ def _manifest(
     maximum: int = 4,
 ) -> BigLottoResearchBacktestManifest:
     snapshot = SQLiteOrderedCandidateMaterializationReader(
-        draw_paths
+        draw_paths, mode=DrawReadMode.STANDARD
     ).read_source_snapshot(LotteryType.BIG_LOTTO)
     return BigLottoResearchBacktestManifest(
         schema_version=BIG_LOTTO_RESEARCH_BACKTEST_RUN_MANIFEST_V1,
@@ -443,7 +444,9 @@ def _runner(
     catalog = production_catalog()
     return RunBigLottoResearchBacktest(
         repository_factory=repository_factory,
-        source_reader=SQLiteOrderedCandidateMaterializationReader(draw_paths),
+        source_reader=SQLiteOrderedCandidateMaterializationReader(
+            draw_paths, mode=DrawReadMode.STANDARD
+        ),
         catalog=catalog,
         executable_registry=ExecutableRegistry(catalog),
         generate_ordered_candidate_emission=(

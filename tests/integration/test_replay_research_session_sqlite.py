@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.build_causal_history import BuildCausalHistory
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetInput,
@@ -144,7 +145,7 @@ def _directly_composed_snapshots(
     """The pre-existing composition path, wired with no cache -- the parity baseline."""
 
     replay = ReplayHistoricalPredictions(
-        BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+        BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)),
         build_production_generate_one_bet(),
         production_catalog(),
     )
@@ -179,7 +180,7 @@ def _directly_composed_portfolio_snapshots(
     This is the parity baseline for every portfolio test below."""
 
     replay = ReplayHistoricalPortfolioPredictions(
-        BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+        BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)),
         build_production_generate_portfolio(),
         production_catalog(),
     )
@@ -216,7 +217,7 @@ def test_replay_portfolio_targets_matches_the_directly_composed_portfolio_use_ca
     expected = _directly_composed_portfolio_snapshots(paths)
 
     before = _table_snapshot(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
     result = session.replay_portfolio_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
@@ -252,7 +253,7 @@ def test_replay_portfolio_targets_matches_the_directly_composed_portfolio_use_ca
 def test_replay_portfolio_targets_preserves_strategy_and_cutoff_identity(tmp_path: Path) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     result = session.replay_portfolio_targets(
         dataset_id=_DATASET_ID,
@@ -280,7 +281,7 @@ def test_replay_portfolio_targets_preserves_strategy_and_cutoff_identity(tmp_pat
     # the target, fingerprint matches the real reader's own causal history.
     assert snapshot.causal_history_count == 104
     assert snapshot.cutoff_draw_number == "1000103"
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
     expected_history = reader.read_causal_history(LotteryType.BIG_LOTTO, "1000104")
     assert snapshot.causal_history_sha256 == causal_history_sha256(expected_history)
     # Native ticket order exactly as GeneratePortfolio emitted it.
@@ -300,7 +301,7 @@ def test_replay_portfolio_targets_unknown_strategy_id_is_a_closed_result_not_an_
 ) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     result = session.replay_portfolio_targets(
         dataset_id=_DATASET_ID,
@@ -326,7 +327,7 @@ def test_replay_portfolio_targets_rejects_a_single_ticket_strategy_id_as_wrong_r
 
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     result = session.replay_portfolio_targets(
         dataset_id=_DATASET_ID,
@@ -347,7 +348,7 @@ def test_replay_portfolio_targets_missing_target_draw_raises_research_replay_err
 ) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     with pytest.raises(ResearchReplayError, match="absent-draw"):
         session.replay_portfolio_targets(
@@ -366,7 +367,7 @@ def test_single_ticket_and_portfolio_replay_coexist_on_one_session(tmp_path: Pat
 
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     single = session.replay_targets(
         dataset_id=_DATASET_ID,
@@ -411,7 +412,11 @@ def test_replay_portfolio_targets_supports_daily_539_native_five_number_causal_h
             ("3", "2026-02-03", (11, 12, 13, 14, 15), None),
         ],
     )
-    session = ReplayResearchSession(lottery_type=LotteryType.DAILY_539, paths=paths)
+    session = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD,
+        lottery_type=LotteryType.DAILY_539,
+        paths=paths,
+    )
 
     result = session.replay_portfolio_targets(
         dataset_id="SYNTHETIC_DAILY_539_RESEARCH_SESSION_R1",
@@ -450,7 +455,11 @@ def test_replay_portfolio_targets_supports_power_lotto_native_zone_split_causal_
             ("3", "2026-02-03", (13, 14, 15, 16, 17, 18), 1),
         ],
     )
-    session = ReplayResearchSession(lottery_type=LotteryType.POWER_LOTTO, paths=paths)
+    session = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD,
+        lottery_type=LotteryType.POWER_LOTTO,
+        paths=paths,
+    )
 
     result = session.replay_portfolio_targets(
         dataset_id="SYNTHETIC_POWER_LOTTO_RESEARCH_SESSION_R1",
@@ -465,7 +474,7 @@ def test_replay_portfolio_targets_supports_power_lotto_native_zone_split_causal_
     assert snapshot.history_status == "OK"
     assert snapshot.causal_history_count == 2
     assert snapshot.cutoff_draw_number == "2"
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
     expected_history = reader.read_causal_history(LotteryType.POWER_LOTTO, "3")
     # Native zone semantics are preserved on the causal history the portfolio
     # path consumes -- zone1 (6 main numbers, 1..38) stays distinct from
@@ -487,7 +496,7 @@ def test_replay_targets_matches_the_directly_composed_replay_use_case(tmp_path: 
     expected = _directly_composed_snapshots(paths)
 
     before = _table_snapshot(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
     result = session.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
@@ -509,7 +518,7 @@ def test_replay_targets_reuses_cache_across_repeated_calls_and_stays_determinist
 ) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     first = session.replay_targets(
         dataset_id=_DATASET_ID,
@@ -541,7 +550,7 @@ def test_replay_targets_applies_history_cutoff_bounds_identically_to_direct_comp
         paths, maximum_history_draws=20, minimum_history_draws=5
     )
 
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
     result = session.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
@@ -561,7 +570,7 @@ def test_replay_targets_unknown_strategy_id_is_a_closed_result_not_an_exception(
 ) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     result = session.replay_targets(
         dataset_id=_DATASET_ID,
@@ -582,7 +591,7 @@ def test_replay_targets_missing_target_draw_raises_research_replay_error(
 ) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     with pytest.raises(ResearchReplayError, match="absent-draw"):
         session.replay_targets(
@@ -596,7 +605,7 @@ def test_replay_targets_missing_target_draw_raises_research_replay_error(
 def test_most_recent_target_draw_numbers_returns_oldest_first(tmp_path: Path) -> None:
     paths = _task_paths(tmp_path)
     _seed_canonical_draws(paths)
-    session = ReplayResearchSession(paths=paths)
+    session = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
 
     assert session.most_recent_target_draw_numbers(3) == ("1000107", "1000108", "1000109")
 
@@ -606,14 +615,14 @@ def test_sessions_do_not_share_a_cache_unless_one_is_explicitly_passed(tmp_path:
     _seed_canonical_draws(paths)
     pair_count = len(_TARGET_DRAW_NUMBERS) * len(_STRATEGY_IDS)
 
-    independent_a = ReplayResearchSession(paths=paths)
+    independent_a = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
     independent_a.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
         target_draw_numbers=_TARGET_DRAW_NUMBERS,
         strategy_ids=_STRATEGY_IDS,
     )
-    independent_b = ReplayResearchSession(paths=paths)
+    independent_b = ReplayResearchSession(read_mode=DrawReadMode.STANDARD, paths=paths)
     independent_b.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
@@ -623,14 +632,20 @@ def test_sessions_do_not_share_a_cache_unless_one_is_explicitly_passed(tmp_path:
     assert independent_b.cache_stats.hits == 0  # no shared cache -> both sessions start cold
 
     shared_cache = ReplayResearchCache()
-    shared_first = ReplayResearchSession(paths=paths, cache=shared_cache)
+    shared_first = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD, paths=paths, cache=shared_cache
+    )
     shared_first.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
         target_draw_numbers=_TARGET_DRAW_NUMBERS,
         strategy_ids=_STRATEGY_IDS,
     )
-    shared_second = ReplayResearchSession(paths=paths, cache=shared_cache)
+    shared_second = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD,
+        paths=paths,
+        cache=shared_cache,
+    )
     shared_second.replay_targets(
         dataset_id=_DATASET_ID,
         dataset_version=_DATASET_VERSION,
@@ -684,7 +699,11 @@ def test_replay_targets_supports_daily_539_native_five_number_causal_history(
             ("3", "2026-02-03", (11, 12, 13, 14, 15), None),
         ],
     )
-    session = ReplayResearchSession(lottery_type=LotteryType.DAILY_539, paths=paths)
+    session = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD,
+        lottery_type=LotteryType.DAILY_539,
+        paths=paths,
+    )
 
     result = session.replay_targets(
         dataset_id="SYNTHETIC_DAILY_539_RESEARCH_SESSION_R1",
@@ -706,7 +725,7 @@ def test_replay_targets_supports_daily_539_native_five_number_causal_history(
     assert snapshot.causal_history_count == 2
     assert snapshot.cutoff_draw_number == "2"
     assert snapshot.cutoff_draw_date == date(2026, 2, 2)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
     expected_history = reader.read_causal_history(LotteryType.DAILY_539, "3")
     assert len(expected_history) == 2
     assert all(row.lottery_type is LotteryType.DAILY_539 for row in expected_history)
@@ -733,7 +752,11 @@ def test_replay_targets_supports_power_lotto_native_zone_split_causal_history(
             ("3", "2026-02-03", (13, 14, 15, 16, 17, 18), 1),
         ],
     )
-    session = ReplayResearchSession(lottery_type=LotteryType.POWER_LOTTO, paths=paths)
+    session = ReplayResearchSession(
+        read_mode=DrawReadMode.STANDARD,
+        lottery_type=LotteryType.POWER_LOTTO,
+        paths=paths,
+    )
 
     result = session.replay_targets(
         dataset_id="SYNTHETIC_POWER_LOTTO_RESEARCH_SESSION_R1",
@@ -754,7 +777,7 @@ def test_replay_targets_supports_power_lotto_native_zone_split_causal_history(
     assert snapshot.causal_history_count == 2
     assert snapshot.cutoff_draw_number == "2"
     assert snapshot.cutoff_draw_date == date(2026, 2, 2)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
     expected_history = reader.read_causal_history(LotteryType.POWER_LOTTO, "3")
     assert len(expected_history) == 2
     # Native zone semantics are preserved, not flattened into a fake

@@ -14,6 +14,12 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, TypeGuard, cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.replay_official_ranking import ranking_target_sort_key
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
@@ -473,19 +479,42 @@ def _acquire_writer_lock(database: Path) -> Generator[None]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def load_draw_snapshot(database: Path, lottery_type: LotteryType) -> tuple[ReplayDraw, ...]:
+def load_draw_snapshot(
+    database: Path,
+    lottery_type: LotteryType,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> tuple[ReplayDraw, ...]:
     """One consistent read transaction, with canonical draw-schema verification."""
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise ValueError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(lottery_type.value, resolved_mode)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        lottery_type.value, resolved_mode
+    )
     validate_database_path(database)
     paths = LocalDataPaths(database.parent, database)
     if not verify_schema_read_only(paths):
         raise ValueError("draw database is missing or has an invalid schema")
     with open_database(paths, read_only=True) as connection:
         connection.execute("BEGIN")
+        bound_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+        parameters: tuple[object, ...] = (lottery_type.value,)
+        if upper_bound is not None:
+            parameters = (*parameters, upper_bound)
+        parameters = (*parameters, *exclusion_parameters)
         rows = connection.execute(
             "SELECT draw_number,draw_date,main_numbers_json,special_numbers_json FROM draws "
-            "WHERE lottery_type=? ORDER BY draw_date,CAST(draw_number AS INTEGER)",
-            (lottery_type.value,),
+            f"WHERE lottery_type=?{bound_clause}{exclusion_clause} "
+            "ORDER BY draw_date,CAST(draw_number AS INTEGER)",
+            parameters,
         ).fetchall()
+    visible_history(
+        lottery_type.value,
+        [cast(str, row[0]) for row in rows],
+        resolved_mode,
+    )
     draws: list[ReplayDraw] = []
     for number, draw_date, main_json, special_json in rows:
         main: object = json.loads(main_json)

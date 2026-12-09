@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.score_replay_artifact import ScoreReplayArtifact
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.lottery_rules import BigLottoPrizeTierId, NoPrizeResult
@@ -136,7 +137,9 @@ def test_real_sqlite_scoring_is_exact_read_only_and_canonical(tmp_path: Path) ->
     source_hash_before = source.payload_sha256
     tables_before = _table_snapshot(paths)
 
-    result = ScoreReplayArtifact(SQLiteReplayTargetOutcomeReader(paths)).execute(source)
+    result = ScoreReplayArtifact(
+        SQLiteReplayTargetOutcomeReader(paths, mode=DrawReadMode.STANDARD)
+    ).execute(source)
 
     tables_after = _table_snapshot(paths)
     assert tables_after == tables_before
@@ -194,16 +197,18 @@ def test_future_and_unrelated_draws_cannot_change_exact_target_scores(tmp_path: 
     source = _source_artifact()
 
     without_result = ScoreReplayArtifact(
-        SQLiteReplayTargetOutcomeReader(without_bait)
+        SQLiteReplayTargetOutcomeReader(without_bait, mode=DrawReadMode.STANDARD)
     ).execute(source)
-    with_result = ScoreReplayArtifact(SQLiteReplayTargetOutcomeReader(with_bait)).execute(source)
+    with_result = ScoreReplayArtifact(
+        SQLiteReplayTargetOutcomeReader(with_bait, mode=DrawReadMode.STANDARD)
+    ).execute(source)
 
     assert with_result == without_result
 
 
 def test_missing_database_and_target_return_typed_closed_results(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
-    reader = SQLiteReplayTargetOutcomeReader(paths)
+    reader = SQLiteReplayTargetOutcomeReader(paths, mode=DrawReadMode.STANDARD)
 
     missing_database = reader.load_target_outcome(LotteryType.BIG_LOTTO, "300")
     assert missing_database.status is ReplayTargetOutcomeReadStatus.NOT_FOUND

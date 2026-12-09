@@ -10,6 +10,7 @@ from typing import Annotated, Any, NoReturn
 import typer
 
 from lottolab.application.draw_data import RepositoryBusyError, RepositoryUnavailableError
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.batch_draw_imports import (
     BATCH_PARSER_VERSION,
     CommitBatchDrawImport,
@@ -65,7 +66,7 @@ def legacy_draw_import_command(
             typer.echo(render_legacy_draw_import_preview(preview))
             raise typer.Exit(code=1)
         paths = LocalDataPaths(data_directory=database.parent, database=database)
-        repository = SQLiteDrawDataRepository(paths)
+        repository = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD)
         commit = CommitBatchDrawImport(
             preview_import_batch,
             lambda: repository,

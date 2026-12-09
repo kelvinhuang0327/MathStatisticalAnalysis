@@ -17,6 +17,7 @@ from typing import cast
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.replay_exact_native_targets import (
     catalog_freeze,
     causal_row,
@@ -49,10 +50,10 @@ FIXTURE_PATH = (
     / "replay"
     / "biglotto_exact_native_115000083_parity_slice.jsonl"
 )
-RUN_ID = "B649_K5_K10_K20_EXACT_NATIVE_REFRESH_115000083_R1"
-MAX_VISIBLE_DRAW = "115000083"
-EXPECTED_MAIN_NUMBERS = (9, 20, 23, 26, 36, 44)
-EXPECTED_SPECIAL_NUMBER = 4
+RUN_ID = "B649_K5_K10_K20_EXACT_NATIVE_EXPERIMENT_115000011_R1"
+MAX_VISIBLE_DRAW = "115000011"
+EXPECTED_MAIN_NUMBERS = (4, 12, 24, 25, 39, 48)
+EXPECTED_SPECIAL_NUMBER = 9
 
 
 def _draw_data_path() -> Path:
@@ -66,7 +67,9 @@ draw_authority_present = pytest.mark.skipif(
 
 
 def _current_universe() -> tuple[Draw, ...]:
-    loaded_draws, _authority = load_authoritative_draws(_draw_data_path())
+    loaded_draws, _authority = load_authoritative_draws(
+        _draw_data_path(), mode=DrawReadMode.EXPERIMENT
+    )
     return freeze_visible_draws(
         loaded_draws,
         max_visible_draw=MAX_VISIBLE_DRAW,

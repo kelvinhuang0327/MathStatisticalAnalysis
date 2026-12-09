@@ -31,6 +31,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.infrastructure.persistence.project_database_paths import default_legacy_database_path
 
 DEFAULT_T539_SQLITE_PATH = default_legacy_database_path(
@@ -142,9 +148,22 @@ def _assemble(
     )
 
 
-def load_t539_history(sqlite_path: Path | str = DEFAULT_T539_SQLITE_PATH) -> CleanSeriesHistory:
+def load_t539_history(
+    sqlite_path: Path | str = DEFAULT_T539_SQLITE_PATH,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> CleanSeriesHistory:
     """Read `source_draws` (DAILY_539 only) read-only; fails closed on any invariant breach."""
 
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise DatasetAuthorityError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(T539_LOTTERY_TYPE, resolved_mode)
+    cutoff_clause = "" if upper_bound is None else " AND CAST(draw_id AS INTEGER) <= ?"
+    cutoff_parameters: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        T539_LOTTERY_TYPE, resolved_mode, column="draw_id"
+    )
     path = Path(sqlite_path)
     if not path.is_file():
         raise DatasetAuthorityError(f"STOP_DATASET_AUTHORITY_UNPINNED: not a file: {path}")
@@ -158,13 +177,20 @@ def load_t539_history(sqlite_path: Path | str = DEFAULT_T539_SQLITE_PATH) -> Cle
             SELECT draw_id, draw_date, main_numbers_json
             FROM source_draws
             WHERE lottery_type = ?
-            ORDER BY draw_date ASC, CAST(draw_id AS INTEGER) ASC
-            """,
-            (T539_LOTTERY_TYPE,),
+            """
+            + cutoff_clause
+            + exclusion_clause
+            + " ORDER BY draw_date ASC, CAST(draw_id AS INTEGER) ASC",
+            (T539_LOTTERY_TYPE, *cutoff_parameters, *exclusion_parameters),
         ).fetchall()
     finally:
         connection.close()
 
+    visible_history(
+        T539_LOTTERY_TYPE,
+        [f"{int(row[0]):09d}" for row in rows],
+        resolved_mode,
+    )
     return _assemble(
         rows, path=path, main_count=T539_MAIN_COUNT, main_max=T539_MAIN_MAX
     )
@@ -172,6 +198,8 @@ def load_t539_history(sqlite_path: Path | str = DEFAULT_T539_SQLITE_PATH) -> Cle
 
 def load_p638_zone1_history(
     sqlite_path: Path | str = DEFAULT_P638_ZONE1_SQLITE_PATH,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> CleanSeriesHistory:
     """Read `draws` (Zone-1 main numbers only) read-only; fails closed on any invariant breach.
 
@@ -179,6 +207,17 @@ def load_p638_zone1_history(
     resolution artifact's explicit `OUT_OF_SCOPE` boundary (Sec. 3).
     """
 
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise DatasetAuthorityError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound("POWER_LOTTO", resolved_mode)
+    cutoff_clause = (
+        " WHERE 1=1" if upper_bound is None else " WHERE CAST(draw_number AS INTEGER) <= ?"
+    )
+    cutoff_parameters: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        "POWER_LOTTO", resolved_mode
+    )
     path = Path(sqlite_path)
     if not path.is_file():
         raise DatasetAuthorityError(f"STOP_DATASET_AUTHORITY_UNPINNED: not a file: {path}")
@@ -191,12 +230,20 @@ def load_p638_zone1_history(
             """
             SELECT draw_number, draw_date, main_numbers_json
             FROM draws
-            ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC
             """
+            + cutoff_clause
+            + exclusion_clause
+            + " ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC",
+            (*cutoff_parameters, *exclusion_parameters),
         ).fetchall()
     finally:
         connection.close()
 
+    visible_history(
+        "POWER_LOTTO",
+        [f"{int(row[0]):09d}" for row in rows],
+        resolved_mode,
+    )
     return _assemble(
         rows, path=path, main_count=P638_ZONE1_MAIN_COUNT, main_max=P638_ZONE1_MAIN_MAX
     )

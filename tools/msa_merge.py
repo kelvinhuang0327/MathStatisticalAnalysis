@@ -18,7 +18,7 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from fastapi.routing import APIRoute
 
@@ -29,7 +29,20 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     require_project_database_write_ready,
 )
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    _EXECUTION_LINEAGE_OBJECT_NAMES,
+    _LINEAGE_OBJECT_NAMES,
+    EXECUTION_LINEAGE_SCHEMA_DDL,
+    LINEAGE_SCHEMA_DDL,
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    verify_cell_lineage_schema,
+    verify_execution_lineage_schema,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import (
+    BASE_TABLES,
+    TABLES_WITH_EXECUTION_LINEAGE,
+    TABLES_WITH_LINEAGE,
     SQLiteBackfillStore,
     _acquire_writer_lock,
     validate_database_path,
@@ -263,13 +276,380 @@ def _append_log(path: Path, record: dict[str, Any]) -> None:
         os.close(descriptor)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, required=True, help="Stage DB in project scratch")
-    args = parser.parse_args(argv)
+LineageLayer = Literal["cell", "execution"]
+_CELL_LINEAGE_TABLES = set(TABLES_WITH_LINEAGE - BASE_TABLES)
+_EXECUTION_LINEAGE_TABLES = set(TABLES_WITH_EXECUTION_LINEAGE - TABLES_WITH_LINEAGE)
+_ALL_LINEAGE_TABLES = _CELL_LINEAGE_TABLES | _EXECUTION_LINEAGE_TABLES
+_ALL_LINEAGE_OBJECT_NAMES = _LINEAGE_OBJECT_NAMES | _EXECUTION_LINEAGE_OBJECT_NAMES
+_LINEAGE_PREFIXES = (
+    "replay_backfill_lineage",
+    "replay_backfill_cell_lineage",
+    "replay_backfill_execution_lineage",
+)
+
+
+class _LineagePreflight:
+    def __init__(
+        self,
+        *,
+        target: Path,
+        status: Literal["none", "cell", "complete"],
+        target_size: int,
+        free_space: int,
+        required_space: int,
+        basic_rows: dict[str, int],
+        master_objects: tuple[tuple[str, str, str, str], ...],
+        objects_to_install: tuple[str, ...],
+        layers_to_install: tuple[LineageLayer, ...],
+    ) -> None:
+        self.target = target
+        self.status = status
+        self.target_size = target_size
+        self.free_space = free_space
+        self.required_space = required_space
+        self.basic_rows = basic_rows
+        self.master_objects = master_objects
+        self.objects_to_install = objects_to_install
+        self.layers_to_install = layers_to_install
+
+
+def _master_snapshot(connection: sqlite3.Connection) -> tuple[tuple[str, str, str, str], ...]:
+    rows = connection.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master "
+        "WHERE type IN ('table','index','trigger','view') ORDER BY type,name"
+    )
+    return tuple(
+        (
+            cast(str, object_type),
+            cast(str, name),
+            cast(str, table_name),
+            hashlib.sha256((sql or "").encode("utf-8")).hexdigest(),
+        )
+        for object_type, name, table_name, sql in rows
+    )
+
+
+def _basic_table_rows(connection: sqlite3.Connection) -> dict[str, int]:
+    return {
+        table: cast(int, connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+        for table in sorted(BASE_TABLES)
+    }
+
+
+def _has_lineage_identity(name: str, table_name: str) -> bool:
+    return (
+        name in _ALL_LINEAGE_OBJECT_NAMES
+        or table_name in _ALL_LINEAGE_TABLES
+        or name.startswith(_LINEAGE_PREFIXES)
+    )
+
+
+def _lineage_state(connection: sqlite3.Connection) -> Literal["none", "cell", "complete"]:
+    table_names = {
+        cast(str, row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    objects = tuple(
+        (cast(str, row[0]), cast(str, row[1]), cast(str, row[2]))
+        for row in connection.execute(
+            "SELECT type,name,tbl_name FROM sqlite_master "
+            "WHERE type IN ('table','index','trigger','view')"
+        )
+    )
+    lineage_names = {
+        name
+        for _, name, table_name in objects
+        if not name.startswith("sqlite_") and _has_lineage_identity(name, table_name)
+    }
+
+    if table_names == set(BASE_TABLES):
+        SQLiteBackfillStore.verify_schema(connection)
+        if lineage_names:
+            raise ValueError(
+                "partial lineage schema objects exist without complete lineage tables: "
+                + ", ".join(sorted(lineage_names))
+            )
+        return "none"
+
+    if table_names == set(TABLES_WITH_LINEAGE):
+        verify_cell_lineage_schema(connection)
+        if lineage_names != _LINEAGE_OBJECT_NAMES:
+            raise ValueError(
+                "cell lineage schema objects are incomplete or unexpected: "
+                + ", ".join(sorted(lineage_names ^ _LINEAGE_OBJECT_NAMES))
+            )
+        return "cell"
+
+    if table_names == set(TABLES_WITH_EXECUTION_LINEAGE):
+        verify_execution_lineage_schema(connection)
+        expected_names = _LINEAGE_OBJECT_NAMES | _EXECUTION_LINEAGE_OBJECT_NAMES
+        if lineage_names != expected_names:
+            raise ValueError(
+                "execution lineage schema objects are incomplete or unexpected: "
+                + ", ".join(sorted(lineage_names ^ expected_names))
+            )
+        return "complete"
+
+    raise ValueError(
+        "target has an unsupported or incomplete replay lineage schema "
+        f"(tables: {', '.join(sorted(table_names))}; lineage objects: "
+        f"{', '.join(sorted(lineage_names)) or 'none'})"
+    )
+
+
+def _lineage_object_types(layers: tuple[LineageLayer, ...]) -> dict[str, str]:
+    types: dict[str, str] = {}
+    for layer in layers:
+        statements = LINEAGE_SCHEMA_DDL if layer == "cell" else EXECUTION_LINEAGE_SCHEMA_DDL
+        for statement in statements:
+            words = statement.strip().split()
+            if len(words) < 3 or words[0].upper() != "CREATE":
+                raise ValueError(f"unsupported lineage schema statement: {statement}")
+            if words[1].upper() == "UNIQUE":
+                object_type, name = "index", words[3]
+            else:
+                object_type, name = words[1].lower(), words[2]
+            types[name] = object_type
+    return types
+
+
+def _preflight_lineage_target(
+    target: Path, *, include_basic_rows: bool = False
+) -> _LineagePreflight:
+    require_project_database_write_ready(target)
+    if not target.is_file():
+        raise FileNotFoundError(f"target database is missing: {target}")
+    if not os.access(target, os.W_OK):
+        raise PermissionError(f"target database is not writable: {target}")
+    if not os.access(target.parent, os.W_OK):
+        raise PermissionError(f"target database directory is not writable: {target.parent}")
+    if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+
+    with closing(_readonly(target)) as connection:
+        if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            raise ValueError("target must use DELETE journal mode for byte-exact restore")
+        status = _lineage_state(connection)
+        basic_rows = _basic_table_rows(connection) if include_basic_rows else {}
+        master_objects = _master_snapshot(connection)
+
+    layers: tuple[LineageLayer, ...]
+    if status == "none":
+        layers = ("cell", "execution")
+    elif status == "cell":
+        layers = ("execution",)
+    else:
+        layers = ()
+    objects = tuple(sorted(_lineage_object_types(layers)))
+    target_size = target.stat().st_size
+    return _LineagePreflight(
+        target=target,
+        status=status,
+        target_size=target_size,
+        free_space=shutil.disk_usage(target.parent).free,
+        required_space=2 * target_size,
+        basic_rows=basic_rows,
+        master_objects=master_objects,
+        objects_to_install=objects,
+        layers_to_install=layers,
+    )
+
+
+def _print_lineage_preflight(preflight: _LineagePreflight) -> None:
+    print(f"Target: {preflight.target}")
+    print(f"Target size: {preflight.target_size} bytes")
+    print(f"Free space: {preflight.free_space} bytes")
+    print(f"Required free space (2x target size): {preflight.required_space} bytes")
+    print(f"Lineage status: {preflight.status}")
+    print("不會改動任何資料列; 只會新增必要的 lineage schema marker rows")
+    if preflight.layers_to_install:
+        print(f"Install layers: {', '.join(preflight.layers_to_install)}")
+        print(f"Install objects: {', '.join(preflight.objects_to_install)}")
+        indexes = sorted(_expected_implicit_lineage_indexes(preflight.layers_to_install))
+        print(f"SQLite-generated primary-key indexes: {', '.join(indexes)}")
+
+
+def _expected_implicit_lineage_indexes(layers: tuple[LineageLayer, ...]) -> set[str]:
+    tables: set[str] = set()
+    if "cell" in layers:
+        tables.add("replay_backfill_cell_lineage")
+    if "execution" in layers:
+        tables.add("replay_backfill_execution_lineage")
+    return {f"sqlite_autoindex_{table}_1" for table in tables}
+
+
+def _readback_lineage_install(
+    target: Path,
+    before: _LineagePreflight,
+    installed_layers: tuple[LineageLayer, ...],
+) -> tuple[dict[str, int], tuple[tuple[str, str, str, str], ...]]:
+    with closing(_readonly(target)) as connection:
+        verify_execution_lineage_schema(connection)
+        after_rows = _basic_table_rows(connection)
+        after_objects = _master_snapshot(connection)
+
+    if before.basic_rows != after_rows:
+        raise ValueError("basic table row counts changed during lineage installation")
+
+    before_non_lineage = {
+        (name, sql_sha256)
+        for _, name, table_name, sql_sha256 in before.master_objects
+        if not _has_lineage_identity(name, table_name)
+    }
+    after_non_lineage = {
+        (name, sql_sha256)
+        for _, name, table_name, sql_sha256 in after_objects
+        if not _has_lineage_identity(name, table_name)
+    }
+    if before_non_lineage != after_non_lineage:
+        raise ValueError("non-lineage sqlite_master objects changed during installation")
+
+    added = set(after_objects) - set(before.master_objects)
+    added_names = {name for _, name, _, _ in added}
+    expected_named = set(_lineage_object_types(installed_layers))
+    expected_names = expected_named | _expected_implicit_lineage_indexes(installed_layers)
+    if added_names != expected_names:
+        raise ValueError(
+            "new sqlite_master objects differ from the requested lineage layers: "
+            f"expected {sorted(expected_names)}, observed {sorted(added_names)}"
+        )
+    expected_types = _lineage_object_types(installed_layers)
+    for object_type, name, table_name, _ in added:
+        if name in expected_types and object_type != expected_types[name]:
+            raise ValueError(f"unexpected sqlite_master type for lineage object {name}")
+        if name.startswith("sqlite_autoindex_") and (
+            object_type != "index" or table_name not in _ALL_LINEAGE_TABLES
+        ):
+            raise ValueError(f"unexpected SQLite-generated lineage object {name}")
+    return after_rows, after_objects
+
+
+def _install_lineage_schema(*, check_only: bool) -> int:
+    root = canonical_project_root()
+    registry = verify_registry(root)
+    if registry.status != "OK":
+        raise ValueError(f"registry verification is {registry.status}")
+    target = _registered_backfill_database()
+    preflight = _preflight_lineage_target(target)
+    _print_lineage_preflight(preflight)
+
+    if preflight.status == "complete":
+        print("已安裝")
+        return 0
+    if check_only:
+        if preflight.free_space < preflight.required_space:
+            print("insufficient space for both backup copies", file=sys.stderr)
+            return 1
+        print("Preflight: ready")
+        return 0
+
+    backup = (
+        root
+        / "data"
+        / "databases"
+        / "backups"
+        / (f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3")
+    )
+    print(f"SQLite backup: {backup}")
+    print(f"Byte restore copy: {backup}.raw")
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
+    if input("Install lineage schema? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+
+    lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    with _lease(lease, "install-lineage-schema"), _acquire_writer_lock(target):
+        verified = verify_registry(root)
+        if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
+            raise ValueError("registry changed after confirmation")
+        require_project_database_write_ready(target)
+        locked_preflight = _preflight_lineage_target(target, include_basic_rows=True)
+        if (
+            locked_preflight.status != preflight.status
+            or locked_preflight.master_objects != preflight.master_objects
+        ):
+            raise ValueError("target lineage schema changed after confirmation")
+        if locked_preflight.free_space < 2 * target.stat().st_size:
+            raise ValueError("insufficient space for both backup copies")
+
+        original_hash = _backup(target, backup)
+        store = SQLiteBackfillStore(target)
+        try:
+            with store._open_connection(target, write=True) as connection:
+                if "cell" in locked_preflight.layers_to_install:
+                    install_cell_lineage_schema(connection)
+                if "execution" in locked_preflight.layers_to_install:
+                    install_execution_lineage_schema(connection)
+
+            with closing(_readonly(target)) as connection:
+                verify_execution_lineage_schema(connection)
+            after_rows, after_objects = _readback_lineage_install(
+                target,
+                locked_preflight,
+                locked_preflight.layers_to_install,
+            )
+            after_hash = _sha256(target)
+            record = {
+                "time_utc": datetime.now(UTC).isoformat(),
+                "task_id": "install-lineage-schema",
+                "operation": "install_lineage_schema",
+                "target": str(target),
+                "before_sha256": original_hash,
+                "after_sha256": after_hash,
+                "backup": str(backup),
+                "byte_restore_copy": str(backup) + ".raw",
+                "installed_layers": list(locked_preflight.layers_to_install),
+                "basic_table_rows_before": locked_preflight.basic_rows,
+                "basic_table_rows_after": after_rows,
+                "basic_table_rows_unchanged": True,
+                "non_lineage_objects_unchanged": True,
+                "sqlite_master_objects_after": len(after_objects),
+                "authorization": "interactive terminal confirmation",
+            }
+            _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
+        except BaseException:
+            _restore(Path(str(backup) + ".raw"), target, original_hash)
+            raise
+
+        print(
+            "Lineage schema installed; "
+            f"layers: {', '.join(locked_preflight.layers_to_install)}; "
+            f"backup: {backup}"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
+    mode.add_argument(
+        "--install-lineage-schema",
+        action="store_true",
+        help="Install only the replay cell and execution lineage schema",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Run a read-only lineage installation preflight",
+    )
+    args = parser.parse_args(argv)
+    if args.check and not args.install_lineage_schema:
+        parser.error("--check may only be used with --install-lineage-schema")
+    if args.install_lineage_schema:
+        try:
+            return _install_lineage_schema(check_only=args.check)
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
+    if not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    assert args.source is not None
     try:
         root = canonical_project_root()
         registry = verify_registry(root)

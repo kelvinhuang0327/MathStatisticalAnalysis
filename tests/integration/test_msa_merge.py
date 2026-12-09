@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,12 @@ import pytest
 
 from lottolab.application.use_cases.replay_backfill import BackfillSelection
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    verify_cell_lineage_schema,
+    verify_execution_lineage_schema,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.cli import replay_backfill as replay_cli
 from lottolab.interfaces.cli.replay_backfill import write_stage_merge_manifest
@@ -95,6 +104,41 @@ def run_interactive(monkeypatch: pytest.MonkeyPatch, case: MergeCase, answer: st
         os.close(master)
 
 
+def run_lineage_install_interactive(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+) -> int:
+    master, slave = os.openpty()
+    try:
+        os.write(master, (answer + "\n").encode())
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            patch.setattr(sys, "stdin", terminal)
+            return merge.main(["--install-lineage-schema"])
+    finally:
+        os.close(master)
+
+
+def install_lineage_direct(target: Path, *, cell: bool, execution: bool) -> None:
+    with sqlite3.connect(target) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("BEGIN IMMEDIATE")
+        if cell:
+            install_cell_lineage_schema(connection)
+        if execution:
+            install_execution_lineage_schema(connection)
+
+
+def master_snapshot(target: Path) -> tuple[tuple[str, str, str, str], ...]:
+    with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        return merge._master_snapshot(connection)
+
+
+def basic_rows(target: Path) -> dict[str, int]:
+    with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        return merge._basic_table_rows(connection)
+
+
 def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     before = case.target.read_bytes()
     completed = subprocess.run(
@@ -116,6 +160,236 @@ def test_no_confirmation_no_backup(monkeypatch: pytest.MonkeyPatch, case: MergeC
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()
+
+
+def test_install_lineage_schema_installs_both_layers_and_preserves_base_data(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    before_bytes = case.target.read_bytes()
+    before_hash = hashlib.sha256(before_bytes).hexdigest()
+    before_rows = basic_rows(case.target)
+    before_objects = master_snapshot(case.target)
+
+    assert run_lineage_install_interactive(monkeypatch, "y") == 0
+
+    after_hash = hashlib.sha256(case.target.read_bytes()).hexdigest()
+    after_objects = master_snapshot(case.target)
+    assert after_hash != before_hash
+    assert basic_rows(case.target) == before_rows
+    with sqlite3.connect(case.target.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        verify_cell_lineage_schema(connection)
+        verify_execution_lineage_schema(connection)
+
+    added = set(after_objects) - set(before_objects)
+    named_added = {row for row in added if not row[1].startswith("sqlite_")}
+    assert {row[0] for row in named_added} == {"table", "index", "trigger"}
+    assert sum(row[0] == "table" for row in named_added) == 4
+    assert sum(row[0] == "index" for row in named_added) == 8
+    assert sum(row[0] == "trigger" for row in named_added) == 9
+    assert sum(row[1].startswith("sqlite_autoindex_") for row in added) == 2
+
+    before_non_lineage = {
+        (name, digest)
+        for _, name, table_name, digest in before_objects
+        if not merge._has_lineage_identity(name, table_name)
+    }
+    after_non_lineage = {
+        (name, digest)
+        for _, name, table_name, digest in after_objects
+        if not merge._has_lineage_identity(name, table_name)
+    }
+    assert after_non_lineage == before_non_lineage
+
+    backups = list((case.database_dir / "backups").iterdir())
+    assert len(backups) == 2
+    assert next(path for path in backups if path.suffix == ".raw").read_bytes() == before_bytes
+    record = json.loads((case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()[0])
+    assert record["operation"] == "install_lineage_schema"
+    assert record["before_sha256"] == before_hash
+    assert record["after_sha256"] == after_hash
+    assert record["installed_layers"] == ["cell", "execution"]
+    assert record["basic_table_rows_unchanged"] is True
+    assert record["non_lineage_objects_unchanged"] is True
+
+
+def test_install_lineage_schema_only_fills_missing_execution_layer(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    install_lineage_direct(case.target, cell=True, execution=False)
+    with sqlite3.connect(case.target.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        verify_cell_lineage_schema(connection)
+    before_objects = master_snapshot(case.target)
+
+    assert run_lineage_install_interactive(monkeypatch, "y") == 0
+
+    after_objects = master_snapshot(case.target)
+    added_names = {row[1] for row in set(after_objects) - set(before_objects)}
+    assert added_names == {
+        "replay_backfill_execution_lineage_schema",
+        "replay_backfill_execution_lineage",
+        "replay_backfill_execution_lineage_one_activation",
+        "replay_backfill_execution_lineage_one_successor",
+        "replay_backfill_execution_lineage_one_predecessor",
+        "replay_backfill_execution_lineage_by_replacement",
+        "replay_backfill_execution_lineage_activation_root_before_insert",
+        "replay_backfill_execution_lineage_no_activated_replacement_before_insert",
+        "replay_backfill_execution_lineage_immutable_update",
+        "replay_backfill_execution_lineage_immutable_delete",
+        "sqlite_autoindex_replay_backfill_execution_lineage_1",
+    }
+    with sqlite3.connect(case.target.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        verify_execution_lineage_schema(connection)
+    record = json.loads((case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()[0])
+    assert record["installed_layers"] == ["execution"]
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_status"),
+    [("none", "none"), ("cell", "cell"), ("complete", "complete")],
+)
+def test_lineage_check_is_read_only_for_all_schema_states(
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    expected_status: str,
+) -> None:
+    if state == "cell":
+        install_lineage_direct(case.target, cell=True, execution=False)
+    elif state == "complete":
+        install_lineage_direct(case.target, cell=True, execution=True)
+    before = case.target.read_bytes()
+
+    assert merge.main(["--install-lineage-schema", "--check"]) == 0
+
+    output = capsys.readouterr().out
+    assert f"Lineage status: {expected_status}" in output
+    assert "Target size:" in output and "Free space:" in output
+    assert "Required free space (2x target size):" in output
+    assert "不會改動任何資料列" in output
+    if state == "cell":
+        assert "Install layers: execution" in output
+    if state == "complete":
+        assert "已安裝" in output
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
+
+
+def test_partial_lineage_schema_is_rejected_without_writing(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with sqlite3.connect(case.target) as connection:
+        connection.execute(
+            "CREATE TABLE replay_backfill_lineage_schema(version INTEGER PRIMARY KEY)"
+        )
+    before = case.target.read_bytes()
+
+    assert merge.main(["--install-lineage-schema", "--check"]) == 1
+
+    assert "unsupported or incomplete replay lineage schema" in capsys.readouterr().err
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
+
+
+def test_lineage_install_rejects_non_interactive_stdin_without_writing(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = case.target.read_bytes()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+
+    assert merge.main(["--install-lineage-schema"]) == 1
+
+    assert "interactive terminal confirmation is required" in capsys.readouterr().err
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
+
+
+def test_lineage_install_cancelled_without_exact_y_has_no_writes(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = case.target.read_bytes()
+
+    assert run_lineage_install_interactive(monkeypatch, "yes") == 1
+
+    assert "Cancelled" in capsys.readouterr().out
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
+
+
+def test_low_space_refuses_lineage_install_before_backup(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = case.target.read_bytes()
+    def no_space(_path: str | os.PathLike[str]) -> SimpleNamespace:
+        return SimpleNamespace(total=1, used=1, free=0)
+
+    monkeypatch.setattr(merge.shutil, "disk_usage", no_space)
+
+    assert run_lineage_install_interactive(monkeypatch, "y") == 1
+
+    assert "insufficient space for both backup copies" in capsys.readouterr().err
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
+
+
+def test_execution_install_failure_restores_exact_original_bytes(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = case.target.read_bytes()
+    before_hash = hashlib.sha256(before).hexdigest()
+    original_install = merge.install_execution_lineage_schema
+
+    def install_then_fail(connection: sqlite3.Connection) -> bool:
+        original_install(connection)
+        raise RuntimeError("injected execution layer failure")
+
+    monkeypatch.setattr(merge, "install_execution_lineage_schema", install_then_fail)
+
+    assert run_lineage_install_interactive(monkeypatch, "y") == 1
+
+    assert "injected execution layer failure" in capsys.readouterr().err
+    restored = case.target.read_bytes()
+    assert hashlib.sha256(restored).hexdigest() == before_hash
+    assert restored == before
+    backups = list((case.database_dir / "backups").iterdir())
+    assert len(backups) == 2
+    assert next(path for path in backups if path.suffix == ".raw").read_bytes() == before
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
+def test_official_ranking_snapshot_no_longer_fails_after_lineage_install(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    store = SQLiteBackfillStore(case.target, read_only=True)
+    with (
+        pytest.raises(ValueError, match="cell lineage schema is not fully installed"),
+        store.official_ranking_snapshot("BIG_LOTTO"),
+    ):
+        pass
+
+    assert run_lineage_install_interactive(monkeypatch, "y") == 0
+
+    with store.official_ranking_snapshot("BIG_LOTTO") as (targets, cells, resolutions):
+        assert targets == []
+        assert list(cells) == []
+        assert resolutions == ()
 
 
 def test_merge_backup_readback_cleanup_and_log(
@@ -191,6 +465,22 @@ def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
     )
     assert completed.returncode != 0
     assert "unrecognized arguments" in completed.stderr
+
+
+def test_cli_requires_exactly_one_mode_and_scopes_check_to_install(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as both_modes:
+        merge.main(
+            ["--source", str(case.source), "--install-lineage-schema"]
+        )
+    assert both_modes.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as source_check:
+        merge.main(["--source", str(case.source), "--check"])
+    assert source_check.value.code == 2
+    assert "--check may only be used with --install-lineage-schema" in capsys.readouterr().err
 
 
 def test_writer_lock_is_held_during_backup_and_api_readback(

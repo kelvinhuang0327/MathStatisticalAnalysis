@@ -1,5 +1,14 @@
 name: Backend Python test setup
 description: Prepare a provenance-checked Python 3.13 backend test checkout.
+inputs:
+  run-test-contracts:
+    description: Run the focused pytest launcher and timeout wrapper contract checks.
+    required: false
+    default: "true"
+  run-provenance:
+    description: Validate approved PR provenance and materialize historical provenance.
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -71,6 +80,7 @@ runs:
       shell: bash
       run: uv sync --frozen --extra research --python 3.13.8
     - name: Test focused pytest launcher contract
+      if: ${{ inputs.run-test-contracts == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -87,6 +97,7 @@ runs:
         uv run --python 3.13.8 --no-sync \
           ./tools/run_focused_pytest.sh tests/unit/test_run_focused_pytest.py
     - name: Verify GNU timeout wrapper in uv Python environment
+      if: ${{ inputs.run-test-contracts == 'true' }}
       shell: bash
       run: |
         uv run python - <<'PYEOF'
@@ -125,12 +136,11 @@ runs:
         print(f"VERIFIED: GNU coreutils timeout is active at {timeout_path} ({version_line})")
         PYEOF
     - name: Verify approved PR #364 provenance sources
-      if: >-
-        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-        github.event_name == 'pull_request'
+      if: ${{ inputs.run-provenance == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request') }}
       shell: bash
       run: uv run python tools/verify_b649_pr364_provenance.py
     - name: Materialize historical Git provenance in test checkout
+      if: ${{ inputs.run-provenance == 'true' }}
       shell: bash
       run: |
         set -euo pipefail

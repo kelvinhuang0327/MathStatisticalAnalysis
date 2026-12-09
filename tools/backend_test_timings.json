@@ -1,5 +1,5 @@
 {
-  "measurement": "Main green workflow log progress timestamps per file, with exact pytest summary durations for certificates; changed or new files with focused Python 3.13.8 launcher timings override those estimates.",
+  "measurement": "Main green workflow log progress timestamps per file, with exact pytest summary durations for certificates; focused Python 3.13.8 launcher timings override those estimates. New unmeasured files use the median of current measured non-certificate files until refreshed.",
   "source_head": "dcc14c13d258887f4b9bce5a6349949b286fdf76",
   "source_run_id": 48257851942,
   "source_step": "Run solver-free certificates and remaining tests in separate processes",
@@ -13,6 +13,7 @@
     "tests/unit/test_replay_backfill_writer_lock.py": 16.88,
     "tests/unit/test_strategy_descriptor_contract.py": 0.77
   },
+  "defaulted_seconds": {},
   "timings_seconds": {
     "tests/architecture/test_anti_consensus_dependency_rules.py": 0.011,
     "tests/architecture/test_b649_canonical_forecast_dependency_rules.py": 0.034,

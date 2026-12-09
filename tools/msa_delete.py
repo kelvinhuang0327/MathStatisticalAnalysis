@@ -1,0 +1,987 @@
+"""Preview and safely execute one file-to-Trash or Git worktree removal.
+
+Usage:
+    python tools/msa_delete.py /absolute/path/to/target
+    python tools/msa_delete.py --execute /absolute/path/to/target
+
+The default is a preview. Execution requires an interactive stdin and an exact
+``y`` confirmation. There is intentionally no confirmation bypass.
+"""
+
+# Traditional Chinese CLI copy intentionally uses full-width punctuation.
+# ruff: noqa: RUF001
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TextIO, TypeGuard, cast
+
+CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
+LOG_ROOT = CANONICAL_REPO / ".task-data/_scratch/msa_delete_log"
+LOG_FILE_NAME = "msa_delete.jsonl"
+DEFAULT_ORIGIN_REF = "origin/main"
+_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_ABSOLUTE_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_:/])/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{}]+""")
+_HOME_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_])~/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{}]+""")
+_QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[^"'\r\n]+)["']""")
+
+
+CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@dataclass(frozen=True)
+class Runtime:
+    repo: Path
+    protected_file: Path
+    home: Path
+    trash: Path
+    log_root: Path
+    main_checkout: Path | None = None
+    origin_ref: str = DEFAULT_ORIGIN_REF
+    command_runner: CommandRunner | None = None
+
+
+@dataclass(frozen=True)
+class ProtectedPath:
+    path: Path
+    source: str
+    container: bool = False
+
+
+@dataclass(frozen=True)
+class Worktree:
+    path: Path
+    head: str
+    branch: str | None
+    dirty: bool
+    unpushed: bool
+    state_error: str | None = None
+
+
+def _new_protected_paths() -> list[ProtectedPath]:
+    return []
+
+
+def _new_labels() -> set[str]:
+    return set()
+
+
+def _new_worktrees() -> list[Worktree]:
+    return []
+
+
+def _new_open_pr_branches() -> set[str]:
+    return set()
+
+
+def _new_errors() -> list[str]:
+    return []
+
+
+@dataclass
+class ProtectionSnapshot:
+    paths: list[ProtectedPath] = field(default_factory=_new_protected_paths)
+    labels: set[str] = field(default_factory=_new_labels)
+    worktrees: list[Worktree] = field(default_factory=_new_worktrees)
+    open_pr_branches: set[str] = field(default_factory=_new_open_pr_branches)
+    gh_error: str | None = None
+    errors: list[str] = field(default_factory=_new_errors)
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    target: str
+    path: Path | None
+    action: str
+    size_bytes: int | None
+    reason: str
+
+
+def _default_command_runner(
+    argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+
+
+def default_runtime() -> Runtime:
+    repo = Path(__file__).resolve().parents[1]
+    return Runtime(
+        repo=repo,
+        protected_file=repo / "tools/protected_paths.txt",
+        home=Path.home(),
+        trash=Path.home() / ".Trash",
+        log_root=LOG_ROOT,
+        main_checkout=CANONICAL_REPO,
+    )
+
+
+class DeleteManager:
+    """Safety checks and actions, with runtime paths injectable for tests."""
+
+    def __init__(self, runtime: Runtime):
+        self.runtime = runtime
+        self.command_runner = runtime.command_runner or _default_command_runner
+
+    def _run(self, argv: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        command = list(argv)
+        if command and command[0] == "git" and "-c" not in command:
+            # Prevent global fsmonitor settings from launching one daemon per worktree.
+            command[1:1] = ["-c", "core.fsmonitor=false"]
+        return self.command_runner(command, cwd=cwd or self.runtime.repo, timeout=30)
+
+    def run(
+        self,
+        target: str,
+        *,
+        execute: bool = False,
+        stdin: TextIO | None = None,
+        stdout: TextIO | None = None,
+    ) -> int:
+        input_stream = stdin or sys.stdin
+        output_stream = stdout or sys.stdout
+        decision = self.evaluate(target)
+
+        if execute and not _is_interactive(input_stream):
+            decision = Decision(
+                allowed=False,
+                target=target,
+                path=decision.path,
+                action=decision.action,
+                size_bytes=decision.size_bytes,
+                reason="--execute 拒絕：stdin 不是互動終端，無法確認。",
+            )
+
+        self._print_decision(decision, output_stream)
+        if not execute:
+            return self._record(decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED")
+        if not decision.allowed:
+            return self._record(decision, "BLOCKED")
+
+        output_stream.write("請輸入 y 確認執行：")
+        output_stream.flush()
+        if input_stream.readline().strip() != "y":
+            declined = Decision(
+                allowed=False,
+                target=decision.target,
+                path=decision.path,
+                action=decision.action,
+                size_bytes=decision.size_bytes,
+                reason="未輸入小寫 y；沒有變更目標。",
+            )
+            self._print_result(declined, output_stream)
+            return self._record(declined, "CONFIRMATION_DECLINED")
+
+        # Rebuild every protection source after confirmation, immediately before action.
+        current = self.evaluate(target)
+        if not current.allowed or current.action != decision.action:
+            self._print_result(current, output_stream)
+            return self._record(current, "BLOCKED_ON_RECHECK")
+
+        try:
+            outcome, detail = self._execute(current)
+        except (OSError, shutil.Error) as exc:
+            failed = Decision(
+                allowed=False,
+                target=current.target,
+                path=current.path,
+                action=current.action,
+                size_bytes=current.size_bytes,
+                reason=f"執行回報失敗，請確認目標目前狀態：{exc}",
+            )
+            self._print_result(failed, output_stream)
+            return self._record(failed, "EXECUTION_FAILED")
+
+        completed = Decision(
+            allowed=True,
+            target=current.target,
+            path=current.path,
+            action=current.action,
+            size_bytes=current.size_bytes,
+            reason=detail,
+        )
+        self._print_result(completed, output_stream)
+        return self._record(completed, outcome, extra={"detail": detail})
+
+    def evaluate(self, target: str) -> Decision:
+        if not target or "\n" in target or "\r" in target:
+            return Decision(
+                False, target, None, "none", None, "目標必須是單一非空路徑或 launchd label。"
+            )
+
+        if _LABEL_RE.fullmatch(target) and not Path(target).is_absolute():
+            snapshot = self._collect_protections()
+            if target in snapshot.labels:
+                return Decision(
+                    False, target, None, "none", None, f"launchd label 受保護：{target}"
+                )
+            return Decision(
+                False,
+                target,
+                None,
+                "none",
+                None,
+                "目標不是檔案系統路徑；此指令不移除 launchd label。",
+            )
+
+        requested = Path(target).expanduser()
+        if not requested.is_absolute():
+            requested = self.runtime.repo / requested
+        path = _lexical_absolute(requested)
+        if not os.path.lexists(path):
+            return Decision(False, target, path, "none", None, "目標不存在。")
+
+        size_bytes: int | None = None
+        target_aliases = _path_aliases(path)
+        main_checkout = _resolved(self.runtime.main_checkout or CANONICAL_REPO)
+        if _is_ancestor_or_same(path, main_checkout):
+            return Decision(
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
+            )
+
+        trash_aliases = _path_aliases(self.runtime.trash)
+        if any(
+            _paths_overlap(candidate, protected)
+            for candidate in target_aliases
+            for protected in trash_aliases
+        ):
+            return Decision(
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                "目標是 Trash 或包含 Trash；拒絕移動 Trash 本身或其上層。",
+            )
+
+        log_aliases = _path_aliases(self.runtime.log_root)
+        if any(
+            _paths_overlap(candidate, protected)
+            for candidate in target_aliases
+            for protected in log_aliases
+        ):
+            return Decision(False, target, path, "none", size_bytes, "目標會影響刪除紀錄目錄。")
+
+        if any(part == ".git" for part in path.parts):
+            return Decision(False, target, path, "none", size_bytes, "Git 管理資料受保護。")
+
+        snapshot = self._collect_protections(path)
+        if snapshot.errors:
+            return Decision(
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                "保護來源無法完整檢查：" + "; ".join(snapshot.errors),
+            )
+
+        label_match = next((label for label in snapshot.labels if target == label), None)
+        if label_match:
+            return Decision(
+                False, target, path, "none", size_bytes, f"launchd label 受保護：{label_match}"
+            )
+
+        for protected in snapshot.paths:
+            if protected.container:
+                overlaps = any(
+                    _is_ancestor_or_same(candidate, item)
+                    for candidate in target_aliases
+                    for item in _path_aliases(protected.path)
+                )
+            else:
+                overlaps = any(
+                    _paths_overlap(candidate, item)
+                    for candidate in target_aliases
+                    for item in _path_aliases(protected.path)
+                )
+            if overlaps:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"目標與保護項重疊：{protected.path}（來源：{protected.source}）。",
+                )
+
+        matching_worktree = next(
+            (worktree for worktree in snapshot.worktrees if _same_path(path, worktree.path)),
+            None,
+        )
+        if matching_worktree:
+            if snapshot.gh_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法移除 worktree：gh pr list 失敗：{snapshot.gh_error}",
+                )
+            if matching_worktree.state_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法確認 worktree 狀態：{matching_worktree.state_error}",
+                )
+            if matching_worktree.dirty:
+                return Decision(False, target, path, "none", size_bytes, "worktree 有未提交改動。")
+            if matching_worktree.unpushed:
+                return Decision(
+                    False, target, path, "none", size_bytes, "worktree 有未推送 commit。"
+                )
+            if matching_worktree.branch in snapshot.open_pr_branches:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"分支 {matching_worktree.branch} 有開啟中的 PR。",
+                )
+            size_bytes, size_error = _measure_size(path)
+            if size_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法安全計算目標大小：{size_error}",
+                )
+            return Decision(
+                True,
+                target,
+                path,
+                "worktree_remove",
+                size_bytes,
+                (
+                    "worktree 乾淨、沒有未推送 commit、沒有開啟中的 PR；"
+                    "將用一般 git worktree remove 移除。"
+                ),
+            )
+
+        for worktree in snapshot.worktrees:
+            if _paths_overlap(path, worktree.path) and (
+                worktree.dirty or worktree.unpushed or worktree.state_error
+            ):
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    (
+                        f"目標與受保護 worktree 重疊：{worktree.path}"
+                        "（有未提交改動、未推送 commit，或狀態未知）。"
+                    ),
+                )
+            if _paths_overlap(path, worktree.path) and snapshot.gh_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法確認 worktree 是否有開啟中的 PR：{snapshot.gh_error}",
+                )
+            if _paths_overlap(path, worktree.path) and worktree.branch in snapshot.open_pr_branches:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"目標位於開啟中的 PR 分支 worktree：{worktree.branch}。",
+                )
+
+        action = "trash_directory" if path.is_dir() and not path.is_symlink() else "trash_file"
+        size_bytes, size_error = _measure_size(path)
+        if size_error:
+            return Decision(
+                False, target, path, "none", size_bytes, f"無法安全計算目標大小：{size_error}"
+            )
+        return Decision(
+            True,
+            target,
+            path,
+            action,
+            size_bytes,
+            (
+                "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
+                "均已檢查，沒有重疊；將移到 Trash。"
+            ),
+        )
+
+    def _collect_protections(self, target: Path | None = None) -> ProtectionSnapshot:
+        snapshot = ProtectionSnapshot()
+        try:
+            for raw_line in self.runtime.protected_file.read_text(encoding="utf-8").splitlines():
+                value = raw_line.strip()
+                if not value or value.startswith("#"):
+                    continue
+                if Path(value).is_absolute():
+                    snapshot.paths.append(ProtectedPath(Path(value), "tools/protected_paths.txt"))
+                elif _LABEL_RE.fullmatch(value):
+                    snapshot.labels.add(value)
+                else:
+                    snapshot.errors.append(f"保護清單格式無效：{value}")
+        except (OSError, UnicodeError) as exc:
+            snapshot.errors.append(f"無法讀取 tools/protected_paths.txt：{exc}")
+
+        for ref in (self.runtime.origin_ref, None):
+            try:
+                snapshot.paths.extend(self._product_references(ref))
+            except RuntimeError as exc:
+                source = self.runtime.origin_ref if ref else "目前工作樹"
+                snapshot.errors.append(f"產品路徑掃描失敗（{source}）：{exc}")
+
+        try:
+            plist_paths, launchd_labels = self._launchd_references()
+            snapshot.paths.extend(plist_paths)
+            snapshot.labels.update(launchd_labels)
+        except RuntimeError as exc:
+            snapshot.errors.append(f"LaunchAgents 掃描失敗：{exc}")
+
+        try:
+            snapshot.paths.extend(self._crontab_references())
+        except RuntimeError as exc:
+            snapshot.errors.append(f"crontab 掃描失敗：{exc}")
+
+        if target is not None:
+            try:
+                snapshot.worktrees = self._worktree_states(target)
+            except RuntimeError as exc:
+                snapshot.errors.append(f"worktree 狀態掃描失敗：{exc}")
+
+            if snapshot.worktrees:
+                result = self._run(
+                    [
+                        "gh",
+                        "pr",
+                        "list",
+                        "--state",
+                        "open",
+                        "--json",
+                        "headRefName",
+                        "--limit",
+                        "1000",
+                    ]
+                )
+                if result.returncode != 0:
+                    snapshot.gh_error = _command_error(result)
+                else:
+                    try:
+                        rows: object = json.loads(result.stdout)
+                        if not _is_object_list(rows):
+                            raise ValueError("回傳不是 JSON 陣列")
+                        branches: set[str] = set()
+                        for row in rows:
+                            if _is_string_keyed_dict(row):
+                                branch = row.get("headRefName")
+                                if isinstance(branch, str):
+                                    branches.add(branch)
+                        snapshot.open_pr_branches = branches
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        snapshot.gh_error = f"回傳格式無效：{exc}"
+        return snapshot
+
+    def _product_references(self, ref: str | None) -> list[ProtectedPath]:
+        argv = ["git", "-C", str(self.runtime.repo), "grep"]
+        if ref is None:
+            argv.append("--no-index")
+        argv.extend(["-I", "-F", "-n", "-e", "/"])
+        if ref is not None:
+            argv.append(ref)
+        argv.extend(["--", "src/lottolab", "tools"])
+        result = self._run(argv, cwd=self.runtime.repo)
+        if result.returncode not in (0, 1):
+            raise RuntimeError(_command_error(result))
+
+        source_name = f"src/lottolab or tools ({ref or '目前工作樹'})"
+        paths: list[ProtectedPath] = []
+        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        for output_line in result.stdout.splitlines():
+            pieces = output_line.split(":", 2)
+            content = pieces[2] if len(pieces) == 3 else output_line
+            for value in _paths_in_text(content, self.runtime.home):
+                is_container = _is_container_reference(value, main_checkout_aliases)
+                paths.append(ProtectedPath(value, source_name, container=is_container))
+        return paths
+
+    def _launchd_references(self) -> tuple[list[ProtectedPath], set[str]]:
+        root = self.runtime.home / "Library/LaunchAgents"
+        try:
+            root_info = root.lstat()
+        except FileNotFoundError:
+            return [], set()
+        except OSError as exc:
+            raise RuntimeError(f"無法檢查 {root}: {exc}") from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise RuntimeError(f"不是目錄：{root}")
+        paths: list[ProtectedPath] = []
+        labels: set[str] = set()
+        try:
+            files = sorted(root.glob("*.plist"))
+        except OSError as exc:
+            raise RuntimeError(str(exc)) from exc
+        for plist_path in files:
+            try:
+                with plist_path.open("rb") as handle:
+                    payload: object = plistlib.load(handle)
+            except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+                raise RuntimeError(f"無法讀取 {plist_path}: {exc}") from exc
+            paths.append(ProtectedPath(plist_path, f"LaunchAgent plist {plist_path}"))
+            label = payload.get("Label") if _is_string_keyed_dict(payload) else None
+            if isinstance(label, str):
+                labels.add(label)
+            for text_value in _string_values(payload):
+                stripped_value = text_value.strip()
+                if stripped_value.startswith(("/", "~/")):
+                    paths.append(
+                        ProtectedPath(
+                            _path_from_reference(stripped_value, self.runtime.home),
+                            f"LaunchAgent plist {plist_path}",
+                        )
+                    )
+                for referenced in _paths_in_text(text_value, self.runtime.home):
+                    paths.append(ProtectedPath(referenced, f"LaunchAgent plist {plist_path}"))
+        return paths, labels
+
+    def _crontab_references(self) -> list[ProtectedPath]:
+        result = self._run(["crontab", "-l"])
+        if result.returncode != 0:
+            if result.returncode == 1 and "no crontab" in result.stderr.lower():
+                return []
+            raise RuntimeError(_command_error(result))
+        paths: list[ProtectedPath] = []
+        for line_number, line in enumerate(result.stdout.splitlines(), start=1):
+            try:
+                tokens = shlex.split(line, comments=True)
+            except ValueError as exc:
+                raise RuntimeError(f"crontab 第 {line_number} 行無法解析：{exc}") from exc
+            referenced_paths = _paths_in_text(line, self.runtime.home)
+            for token in tokens:
+                if token.startswith(("/", "~/")):
+                    referenced_paths.append(_path_from_reference(token, self.runtime.home))
+                for part in token.split("=")[1:]:
+                    if part.startswith(("/", "~/")):
+                        referenced_paths.append(_path_from_reference(part, self.runtime.home))
+            for referenced in referenced_paths:
+                paths.append(ProtectedPath(referenced, f"crontab line {line_number}"))
+        return paths
+
+    def _worktree_states(self, target: Path) -> list[Worktree]:
+        target_aliases = _path_aliases(target)
+        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        result = self._run(["git", "-C", str(self.runtime.repo), "worktree", "list", "--porcelain"])
+        if result.returncode != 0:
+            raise RuntimeError(_command_error(result))
+        entries: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        for line in [*result.stdout.splitlines(), ""]:
+            if not line:
+                if current:
+                    entries.append(current)
+                    current = {}
+                continue
+            key, separator, value = line.partition(" ")
+            if separator:
+                current[key] = value
+
+        worktrees: list[Worktree] = []
+        for entry in entries:
+            raw_path = entry.get("worktree")
+            head = entry.get("HEAD", "")
+            if not raw_path:
+                continue
+            path = Path(raw_path)
+            worktree_aliases = _path_aliases(path)
+            is_main_checkout = bool(worktree_aliases & main_checkout_aliases)
+            target_is_inside_main_checkout = any(
+                _is_ancestor_or_same(checkout_alias, target_alias)
+                for checkout_alias in main_checkout_aliases
+                for target_alias in target_aliases
+            )
+            if is_main_checkout and target_is_inside_main_checkout:
+                continue
+            if not any(
+                _paths_overlap(target_alias, worktree_alias)
+                for target_alias in target_aliases
+                for worktree_alias in worktree_aliases
+            ):
+                continue
+            if not path.exists():
+                worktrees.append(
+                    Worktree(
+                        path,
+                        head,
+                        _branch_name(entry.get("branch")),
+                        True,
+                        True,
+                        "worktree 路徑不存在",
+                    )
+                )
+                continue
+            status = self._run(
+                [
+                    "git",
+                    "-C",
+                    str(path),
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                ],
+                cwd=path,
+            )
+            if status.returncode != 0:
+                worktrees.append(
+                    Worktree(
+                        path,
+                        head,
+                        _branch_name(entry.get("branch")),
+                        True,
+                        True,
+                        _command_error(status),
+                    )
+                )
+                continue
+            dirty = bool(status.stdout.strip())
+            unpushed, push_error = self._has_unpushed_commits(path)
+            worktrees.append(
+                Worktree(
+                    path=path,
+                    head=head,
+                    branch=_branch_name(entry.get("branch")),
+                    dirty=dirty,
+                    unpushed=unpushed,
+                    state_error=push_error,
+                )
+            )
+        return worktrees
+
+    def _has_unpushed_commits(self, worktree: Path) -> tuple[bool, str | None]:
+        upstream = self._run(
+            [
+                "git",
+                "-C",
+                str(worktree),
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+            cwd=worktree,
+        )
+        if upstream.returncode == 0 and upstream.stdout.strip():
+            count = self._run(
+                [
+                    "git",
+                    "-C",
+                    str(worktree),
+                    "rev-list",
+                    "--count",
+                    f"{upstream.stdout.strip()}..HEAD",
+                ],
+                cwd=worktree,
+            )
+            if count.returncode != 0:
+                return True, _command_error(count)
+            try:
+                return int(count.stdout.strip()) > 0, None
+            except ValueError:
+                return True, "無法解析 upstream ahead commit 數量"
+
+        remote_branches = self._run(
+            ["git", "-C", str(worktree), "branch", "--remotes", "--contains", "HEAD"],
+            cwd=worktree,
+        )
+        if remote_branches.returncode != 0:
+            return True, _command_error(remote_branches)
+        return not bool(remote_branches.stdout.strip()), None
+
+    def _execute(self, decision: Decision) -> tuple[str, str]:
+        if decision.path is None:
+            raise OSError("missing target path")
+        if decision.action == "worktree_remove":
+            result = self._run(
+                [
+                    "git",
+                    "-C",
+                    str(self.runtime.repo),
+                    "-c",
+                    "core.fsmonitor=false",
+                    "worktree",
+                    "remove",
+                    str(decision.path),
+                ],
+                cwd=self.runtime.repo,
+            )
+            if result.returncode != 0:
+                raise OSError(_command_error(result))
+            if os.path.lexists(decision.path):
+                raise OSError("git worktree remove 回報成功，但 worktree 路徑仍存在")
+            return "WORKTREE_REMOVED", f"worktree 已用 git worktree remove 移除：{decision.path}"
+
+        self.runtime.trash.mkdir(parents=True, exist_ok=True)
+        self.runtime.trash.lstat()
+        if not self.runtime.trash.is_dir() or self.runtime.trash.is_symlink():
+            raise OSError(f"Trash 不是安全的目錄：{self.runtime.trash}")
+        destination = self.runtime.trash / f"{decision.path.name}.msa-delete-{uuid.uuid4().hex}"
+        shutil.move(str(decision.path), str(destination))
+        if os.path.lexists(decision.path) or not os.path.lexists(destination):
+            raise OSError("移動結果未通過來源不存在、Trash 目的存在的讀回檢查")
+        return "MOVED_TO_TRASH", f"目標已移到 Trash：{destination}"
+
+    def _record(
+        self, decision: Decision, result: str, *, extra: dict[str, str] | None = None
+    ) -> int:
+        record: dict[str, object] = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "target": decision.target,
+            "result": result,
+            "action": decision.action,
+            "reason": decision.reason,
+            "size_bytes": decision.size_bytes,
+        }
+        if extra:
+            record.update(extra)
+        try:
+            self.runtime.log_root.mkdir(parents=True, exist_ok=True)
+            if self.runtime.log_root.is_symlink() or not self.runtime.log_root.is_dir():
+                raise OSError("紀錄目錄不是一般目錄")
+            log_path = self.runtime.log_root / LOG_FILE_NAME
+            no_follow = getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(
+                log_path,
+                os.O_CREAT | os.O_APPEND | os.O_WRONLY | no_follow,
+                0o600,
+            )
+            with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError as exc:
+            print(f"紀錄失敗：{exc}", file=sys.stderr)
+            return 2
+        return 0 if result in {"PREVIEW_ONLY", "MOVED_TO_TRASH", "WORKTREE_REMOVED"} else 1
+
+    def _print_decision(self, decision: Decision, output: TextIO) -> None:
+        output.write(f"目標：{decision.target}\n")
+        output.write(f"大小：{_format_size(decision.size_bytes)}\n")
+        output.write(f"動作：{_action_text(decision.action)}\n")
+        output.write(f"安全判斷：{'允許' if decision.allowed else '擋下'}；{decision.reason}\n")
+        output.write(
+            "結果：預覽，尚未改動目標\n" if decision.allowed else "結果：擋下，未改動目標\n"
+        )
+        output.write(f"紀錄位置：{self.runtime.log_root / LOG_FILE_NAME}\n")
+
+    @staticmethod
+    def _print_result(decision: Decision, output: TextIO) -> None:
+        output.write(f"結果：{'允許' if decision.allowed else '擋下'}；{decision.reason}\n")
+
+
+def _is_interactive(stream: TextIO) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    return bool(callable(isatty) and isatty())
+
+
+def _command_error(result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout or "").strip()
+    return detail or f"exit code {result.returncode}"
+
+
+def _branch_name(value: str | None) -> str | None:
+    if not value:
+        return None
+    return value.removeprefix("refs/heads/")
+
+
+def _paths_in_text(text: str, home: Path) -> list[Path]:
+    found: list[Path] = []
+    for match in _QUOTED_PATH_RE.finditer(text):
+        value = match.group(1).replace(r"\ ", " ")
+        found.append(_path_from_reference(value, home))
+    for pattern in (_ABSOLUTE_PATH_RE, _HOME_PATH_RE):
+        for match in pattern.finditer(text):
+            value = match.group(0).rstrip(".,;:)]}")
+            if value in {"", "/", "~/"}:
+                continue
+            found.append(_path_from_reference(value.replace(r"\ ", " "), home))
+    return found
+
+
+def _path_from_reference(value: str, home: Path) -> Path:
+    if value.startswith("~/"):
+        return _lexical_absolute(home / value[2:])
+    return _lexical_absolute(Path(value))
+
+
+def _string_values(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if _is_string_keyed_dict(value):
+        output: list[str] = []
+        for key, nested in value.items():
+            output.append(key)
+            output.extend(_string_values(nested))
+        return output
+    if _is_object_sequence(value):
+        output = []
+        for nested in value:
+            output.extend(_string_values(nested))
+        return output
+    return []
+
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_object_sequence(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_string_keyed_dict(value: object) -> TypeGuard[dict[str, object]]:
+    if not isinstance(value, dict):
+        return False
+    entries = cast(dict[object, object], value)
+    return all(isinstance(key, str) for key in entries)
+
+
+def _lexical_absolute(path: Path) -> Path:
+    return Path(os.path.abspath(os.path.normpath(str(path))))
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return _lexical_absolute(path)
+
+
+def _path_aliases(path: Path) -> set[Path]:
+    return {_lexical_absolute(path), _resolved(path)}
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return bool(_path_aliases(left) & _path_aliases(right))
+
+
+def _is_ancestor_or_same(parent: Path, child: Path) -> bool:
+    return parent == child or parent in child.parents
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return _is_ancestor_or_same(left, right) or _is_ancestor_or_same(right, left)
+
+
+def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> bool:
+    if path.name in {".task-data", ".worktrees"}:
+        return True
+    return any(
+        _is_ancestor_or_same(path_alias, checkout_alias)
+        for path_alias in _path_aliases(path)
+        for checkout_alias in main_checkout_aliases
+    )
+
+
+def _measure_size(path: Path) -> tuple[int | None, str | None]:
+    try:
+        info = path.lstat()
+        if not path.is_dir() or path.is_symlink():
+            return info.st_size, None
+        total = 0
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    entry_info = entry.stat(follow_symlinks=False)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    else:
+                        total += entry_info.st_size
+        return total, None
+    except OSError as exc:
+        return None, str(exc)
+
+
+def _format_size(size: int | None) -> str:
+    if size is None:
+        return "未知"
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    value = float(size)
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{size} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _action_text(action: str) -> str:
+    return {
+        "none": "不執行",
+        "trash_file": "移到 Trash",
+        "trash_directory": "整個資料夾移到 Trash",
+        "worktree_remove": "git worktree remove（不使用 --force）",
+    }.get(action, action)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    runtime: Runtime | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
+    parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
+    parser.add_argument("target", help="一個絕對路徑或 launchd label")
+    args = parser.parse_args(argv)
+    return DeleteManager(runtime or default_runtime()).run(
+        args.target,
+        execute=args.execute,
+        stdin=stdin,
+        stdout=stdout,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import io
+import json
+import plistlib
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from tools import msa_delete
+
+# Traditional Chinese output assertions intentionally use full-width punctuation.
+# ruff: noqa: RUF001
+
+
+def _new_call_log() -> list[list[str]]:
+    return []
+
+
+@dataclass
+class FakeExternalCommands:
+    gh_rows: list[dict[str, str]] | None = None
+    gh_error: str | None = None
+    crontab_text: str = ""
+    crontab_error: str | None = None
+    calls: list[list[str]] = field(default_factory=_new_call_log)
+
+    def run(self, argv: list[str], *, cwd: Path | None = None, timeout: int = 30):
+        self.calls.append(argv)
+        if argv[0] == "gh":
+            if self.gh_error:
+                return subprocess.CompletedProcess(argv, 1, "", self.gh_error)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.gh_rows or []), "")
+        if argv[0] == "crontab":
+            if self.crontab_error:
+                return subprocess.CompletedProcess(argv, 1, "", self.crontab_error)
+            return subprocess.CompletedProcess(argv, 0, self.crontab_text, "")
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+
+
+@dataclass
+class Context:
+    repo: Path
+    home: Path
+    trash: Path
+    log_root: Path
+    protected_file: Path
+    external: FakeExternalCommands
+    main_checkout: Path | None = None
+
+    def runtime(self) -> msa_delete.Runtime:
+        return msa_delete.Runtime(
+            repo=self.repo,
+            protected_file=self.protected_file,
+            home=self.home,
+            trash=self.trash,
+            log_root=self.log_root,
+            main_checkout=self.main_checkout or self.repo,
+            command_runner=self.external.run,
+        )
+
+    def manager(self) -> msa_delete.DeleteManager:
+        return msa_delete.DeleteManager(self.runtime())
+
+
+class FakeInput(io.StringIO):
+    def __init__(self, text: str, *, interactive: bool):
+        super().__init__(text)
+        self.interactive = interactive
+
+    def isatty(self) -> bool:
+        return self.interactive
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _context(
+    tmp_path: Path,
+    *,
+    product_source: str = "# synthetic product\n",
+    main_checkout: Path | None = None,
+) -> Context:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "--initial-branch=main")
+    _git(repo, "config", "user.name", "MSA G2 test")
+    _git(repo, "config", "user.email", "msa-g2-test@example.invalid")
+    (repo / "src/lottolab").mkdir(parents=True)
+    (repo / "tools").mkdir()
+    (repo / "src/lottolab/product.py").write_text(product_source, encoding="utf-8")
+    (repo / "tools/fake_tool.py").write_text("# synthetic tool\n", encoding="utf-8")
+    protected_file = repo / "tools/protected_paths.txt"
+    protected_file.write_text("# synthetic fixed paths\n", encoding="utf-8")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+
+    remote = tmp_path / "origin.git"
+    remote.mkdir()
+    _git(remote, "init", "--bare", "--initial-branch=main")
+    _git(repo, "add", "-f", ".")
+    _git(repo, "commit", "-m", "synthetic base")
+    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "push", "--set-upstream", "origin", "main")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    return Context(
+        repo=repo,
+        home=home,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "log",
+        protected_file=protected_file,
+        external=FakeExternalCommands(),
+        main_checkout=main_checkout,
+    )
+
+
+def _write_fixed_path(context: Context, path: Path) -> None:
+    context.protected_file.write_text(f"# test source\n{path}\n", encoding="utf-8")
+
+
+def _new_pushed_worktree(context: Context, path: Path, branch: str = "pushed-clean") -> Path:
+    _git(context.repo, "worktree", "add", "-b", branch, str(path), "main")
+    (path / "pushed.txt").write_text("pushed\n", encoding="utf-8")
+    _git(path, "add", "pushed.txt")
+    _git(path, "commit", "-m", "pushed branch commit")
+    _git(path, "push", "--set-upstream", "origin", branch)
+    return path
+
+
+def _log_records(context: Context) -> list[dict[str, object]]:
+    log_path = context.log_root / msa_delete.LOG_FILE_NAME
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_default_preview_reports_size_and_reason_without_changing_target(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "ordinary.txt"
+    target.write_bytes(b"safe")
+    output = io.StringIO()
+
+    status = context.manager().run(str(target), stdout=output)
+
+    assert status == 0
+    assert target.read_bytes() == b"safe"
+    assert not context.trash.exists()
+    assert "大小：4 B" in output.getvalue()
+    assert "安全判斷：允許" in output.getvalue()
+    assert "預覽，尚未改動目標" in output.getvalue()
+    records = _log_records(context)
+    assert len(records) == 1
+    assert records[0]["target"] == str(target)
+    assert records[0]["result"] == "PREVIEW_ONLY"
+    assert "timestamp" in records[0]
+
+
+def test_ordinary_file_inside_main_checkout_ignores_unrelated_dirty_status(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = context.repo / "ordinary-inside-checkout.txt"
+    target.write_text("safe", encoding="utf-8")
+
+    decision = context.manager().evaluate(str(target))
+
+    assert decision.allowed
+    assert decision.action == "trash_file"
+
+
+def test_execute_is_rejected_without_interactive_stdin(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "keep.txt"
+    target.write_text("keep", encoding="utf-8")
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--execute", str(target)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=False),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert "stdin 不是互動終端" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED"
+
+
+def test_fixed_protection_blocks_exact_target_and_ancestor(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    protected_dir = tmp_path / "protected"
+    protected_dir.mkdir()
+    protected_file = protected_dir / "keep.db"
+    protected_file.write_text("keep", encoding="utf-8")
+    _write_fixed_path(context, protected_file)
+
+    exact = context.manager().evaluate(str(protected_file))
+    ancestor = context.manager().evaluate(str(protected_dir))
+
+    assert not exact.allowed
+    assert not ancestor.allowed
+    assert "tools/protected_paths.txt" in exact.reason
+    assert "tools/protected_paths.txt" in ancestor.reason
+
+    protected_tree = tmp_path / "protected-tree"
+    child = protected_tree / "nested" / "child.bin"
+    child.parent.mkdir(parents=True)
+    child.write_bytes(b"child")
+    context.protected_file.write_text(f"{protected_file}\n{protected_tree}\n", encoding="utf-8")
+    descendant = context.manager().evaluate(str(child))
+    assert not descendant.allowed
+    assert "tools/protected_paths.txt" in descendant.reason
+
+
+def test_protected_launchagent_path_and_plist_are_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "Application Support" / "scheduled-input.db"
+    target.parent.mkdir()
+    target.write_text("live", encoding="utf-8")
+    launch_agents = context.home / "Library/LaunchAgents"
+    launch_agents.mkdir(parents=True)
+    plist_path = launch_agents / "synthetic.plist"
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "com.example.synthetic",
+                "ProgramArguments": ["/usr/bin/python", str(target)],
+            }
+        )
+    )
+
+    referenced = context.manager().evaluate(str(target))
+    plist = context.manager().evaluate(str(plist_path))
+    label = context.manager().evaluate("com.example.synthetic")
+
+    assert not referenced.allowed
+    assert "LaunchAgent plist" in referenced.reason
+    assert not plist.allowed
+    assert "LaunchAgent plist" in plist.reason
+    assert not label.allowed
+    assert "launchd label 受保護" in label.reason
+
+
+def test_crontab_path_reference_is_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "cron support" / "nightly-input.csv"
+    target.parent.mkdir()
+    target.write_text("live", encoding="utf-8")
+    context.external.crontab_text = f'*/5 * * * * /usr/bin/python "{target}"\n'
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "crontab line 1" in decision.reason
+
+
+def test_origin_main_product_reference_is_blocked(tmp_path: Path) -> None:
+    target = tmp_path / "origin-product-input.txt"
+    target.write_text("live", encoding="utf-8")
+    context = _context(tmp_path, product_source=f'PRODUCT_INPUT = "{target}"\n')
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "origin/main" in decision.reason
+
+
+def test_dynamic_container_references_allow_unprotected_children(tmp_path: Path) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    task_data = main_checkout / ".task-data"
+    worktrees = main_checkout / ".worktrees"
+    context = _context(
+        tmp_path,
+        product_source=(
+            f'CONTAINERS = ["{tmp_path}", "{main_checkout}", "{task_data}", "{worktrees}"]\n'
+        ),
+        main_checkout=main_checkout,
+    )
+
+    task_data.mkdir(parents=True)
+    worktrees.mkdir(parents=True)
+    scratch_target = task_data / "_scratch" / "candidate.txt"
+    scratch_target.parent.mkdir(parents=True)
+    scratch_target.write_text("preview", encoding="utf-8")
+    worktree_child = worktrees / "candidate.txt"
+    worktree_child.write_text("preview", encoding="utf-8")
+
+    scratch_decision = context.manager().evaluate(str(scratch_target))
+    worktree_child_decision = context.manager().evaluate(str(worktree_child))
+    task_data_decision = context.manager().evaluate(str(task_data))
+    worktrees_decision = context.manager().evaluate(str(worktrees))
+    main_checkout_decision = context.manager().evaluate(str(main_checkout))
+
+    assert scratch_decision.allowed
+    assert worktree_child_decision.allowed
+    assert not task_data_decision.allowed
+    assert not worktrees_decision.allowed
+    assert not main_checkout_decision.allowed
+    assert "目標與保護項重疊" in task_data_decision.reason
+    assert "目標與保護項重疊" in worktrees_decision.reason
+    assert str(task_data) in task_data_decision.reason
+    assert "主 checkout" in main_checkout_decision.reason
+
+
+def test_concrete_dynamic_references_still_block_descendants_and_ancestors(
+    tmp_path: Path,
+) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    concrete_reference = main_checkout / ".task-data" / "20261102" / "packet.md"
+    context = _context(
+        tmp_path,
+        product_source=f'CONCRETE = "{concrete_reference}"\n',
+        main_checkout=main_checkout,
+    )
+    concrete_reference.parent.mkdir(parents=True)
+    concrete_reference.write_text("protected", encoding="utf-8")
+
+    exact = context.manager().evaluate(str(concrete_reference))
+    ancestor = context.manager().evaluate(str(concrete_reference.parent))
+
+    assert not exact.allowed
+    assert not ancestor.allowed
+    assert "origin/main" in exact.reason
+    assert "origin/main" in ancestor.reason
+
+
+def test_blocked_target_is_rejected_before_size_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "protected-before-size.txt"
+    target.write_text("keep", encoding="utf-8")
+    _write_fixed_path(context, target)
+
+    def fail_if_measured(_: Path) -> tuple[int | None, str | None]:
+        raise AssertionError("a blocked target must not be measured")
+
+    monkeypatch.setattr(msa_delete, "_measure_size", fail_if_measured)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "tools/protected_paths.txt" in decision.reason
+    assert decision.size_bytes is None
+
+
+def test_current_worktree_product_reference_is_blocked_including_untracked_file(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "working-tree-input.txt"
+    target.write_text("live", encoding="utf-8")
+    current_program = context.repo / "src/lottolab/untracked_reference.py"
+    current_program.write_text(f'PRODUCT_INPUT = "{target}"\n', encoding="utf-8")
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "目前工作樹" in decision.reason
+
+
+def test_quoted_product_reference_preserves_paths_with_spaces(tmp_path: Path) -> None:
+    target = tmp_path / "Application Support" / "scheduled.db"
+    target.parent.mkdir()
+    target.write_text("live", encoding="utf-8")
+    context = _context(tmp_path, product_source=f'PRODUCT_INPUT = "{target}"\n')
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "origin/main" in decision.reason
+
+
+def test_dirty_worktree_is_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = context.repo.parent / "dirty-worktree"
+    _git(context.repo, "worktree", "add", "-b", "dirty-branch", str(worktree), "main")
+    (worktree / "README.md").write_text("modified\n", encoding="utf-8")
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    )
+    assert status == "M README.md"
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "未提交改動" in decision.reason
+
+
+def test_unpushed_commit_worktree_is_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = context.repo.parent / "unpushed-worktree"
+    _git(context.repo, "worktree", "add", "-b", "unpushed-branch", str(worktree), "main")
+    (worktree / "local-only.txt").write_text("local\n", encoding="utf-8")
+    _git(worktree, "add", "local-only.txt")
+    _git(worktree, "commit", "-m", "unpublished commit")
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "未推送 commit" in decision.reason
+
+
+def test_open_pr_branch_blocks_worktree_removal(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, context.repo.parent / "pr-worktree", "open-pr-branch")
+    context.external.gh_rows = [{"headRefName": "open-pr-branch"}]
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "開啟中的 PR" in decision.reason
+    child_decision = context.manager().evaluate(str(worktree / "README.md"))
+    assert not child_decision.allowed
+    assert "開啟中的 PR 分支 worktree" in child_decision.reason
+
+
+def test_gh_failure_blocks_worktree_removal(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, context.repo.parent / "gh-failure-worktree")
+    context.external.gh_error = "network unavailable"
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "gh pr list 失敗" in decision.reason
+    assert worktree.is_dir()
+
+
+def test_clean_pushed_worktree_can_be_removed_without_force(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, context.repo.parent / "clean-pushed-worktree")
+    output = io.StringIO()
+
+    status = context.manager().run(
+        str(worktree), execute=True, stdin=FakeInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status == 0
+    assert not worktree.exists()
+    assert "worktree 已用 git worktree remove 移除" in output.getvalue()
+    remove_calls = [
+        call for call in context.external.calls if "worktree" in call and "remove" in call
+    ]
+    assert len(remove_calls) == 1
+    assert "--force" not in remove_calls[0]
+    status_calls = [call for call in context.external.calls if "status" in call]
+    assert status_calls
+    assert all("core.fsmonitor=false" in call for call in status_calls)
+    assert not any("clean" in call for call in context.external.calls)
+    assert _log_records(context)[0]["result"] == "WORKTREE_REMOVED"
+
+
+def test_file_moves_to_trash_after_confirmation_and_is_logged(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "remove-me.txt"
+    target.write_text("move", encoding="utf-8")
+    output = io.StringIO()
+
+    status = context.manager().run(
+        str(target), execute=True, stdin=FakeInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status == 0
+    assert not target.exists()
+    trashed = list(context.trash.iterdir())
+    assert len(trashed) == 1
+    assert trashed[0].read_text(encoding="utf-8") == "move"
+    records = _log_records(context)
+    assert len(records) == 1
+    assert records[0]["result"] == "MOVED_TO_TRASH"
+    assert records[0]["target"] == str(target)
+
+
+def test_data_directory_and_main_checkout_are_always_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    data = context.repo / "data"
+    data.mkdir()
+    (data / "formal.db").write_text("formal", encoding="utf-8")
+    _write_fixed_path(context, data)
+
+    data_decision = context.manager().evaluate(str(data))
+    repo_decision = context.manager().evaluate(str(context.repo))
+
+    assert not data_decision.allowed
+    assert "protected_paths.txt" in data_decision.reason
+    assert not repo_decision.allowed
+    assert "主 checkout" in repo_decision.reason
+
+
+def test_confirmation_requires_exact_lowercase_y(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "keep-after-no.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    status = context.manager().run(
+        str(target), execute=True, stdin=FakeInput("Y\n", interactive=True), stdout=io.StringIO()
+    )
+
+    assert status == 1
+    assert target.exists()
+    assert not context.trash.exists()
+    assert _log_records(context)[0]["result"] == "CONFIRMATION_DECLINED"
+
+
+def test_cli_has_no_confirmation_bypass_flag(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "must-remain.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        msa_delete.main(
+            ["--execute", "--yes", str(target)],
+            runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True),
+            stdout=io.StringIO(),
+        )
+
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+
+
+def test_protected_paths_file_contains_g2_fixed_items() -> None:
+    contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
+        encoding="utf-8"
+    )
+
+    assert "com.lottolab.b649-goalc-r1" in contents
+    assert "B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f" in contents
+    assert "B649_OPERATIONAL_PREDICTION_LOOP_R1" in contents
+    assert "T539_OPERATIONAL_PREDICTION_LOOP_R1" in contents
+    assert "P638_OPERATIONAL_PREDICTION_LOOP_R1" in contents
+    assert ".task-data/20261102/" in contents
+    assert ".task-data/20261103/" in contents
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/"
+        in contents
+    )
+    assert ".worktrees/MathStatisticalAnalysis/" in contents
+    assert "/data/" in contents

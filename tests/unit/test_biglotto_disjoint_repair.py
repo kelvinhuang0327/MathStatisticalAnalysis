@@ -30,6 +30,7 @@ from lottolab.strategies.adapters.base import (
 )
 from lottolab.strategies.adapters.biglotto_disjoint_repair import (
     DISJOINT_REPAIR_ADAPTER_TYPES,
+    BigLottoAprioriDisjointRepairAdapter,
     BigLottoSocialWisdomDisjointRepairAdapter,
     _BigLottoDisjointRepairAdapter,
     repair_tickets_disjoint,
@@ -253,6 +254,17 @@ def test_invalid_inputs_fail_closed_without_fabricating_tickets() -> None:
     rows = (CausalDrawRow(draw="96000001", date="2007-01-02", numbers=(1, 2, 3, 4, 5, 6)),)
     with pytest.raises(InvalidOutput, match="expected 3 native tickets"):
         short_repair.get_bets(rows, LotteryType.BIG_LOTTO)
+
+
+def test_apriori_disjoint_repair_inherits_parent_bounds_and_rejects_zero_output() -> None:
+    adapter = BigLottoAprioriDisjointRepairAdapter()
+    assert adapter.native_ticket_count_bounds() == (2, 7)
+
+    no_rule_history = (
+        CausalDrawRow(draw="96000001", date="2007-01-02", numbers=(1, 2, 3, 4, 5, 6)),
+    )
+    with pytest.raises(InvalidOutput, match="expected between 2 and 7 native tickets, got 0"):
+        adapter.get_bets(no_rule_history, LotteryType.BIG_LOTTO)
 
 
 def test_eight_disjoint_repair_strategies_registered_and_match_manual_repair() -> None:

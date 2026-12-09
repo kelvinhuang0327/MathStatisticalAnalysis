@@ -1146,6 +1146,8 @@ _PRODUCTION_DESCRIPTORS = (
         ),
         response_shape=ResponseShape.PORTFOLIO,
         native_ticket_count=8,
+        minimum_native_ticket_count=6,
+        maximum_native_ticket_count=8,
     ),
     StrategyDescriptor(
         strategy_id="legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",

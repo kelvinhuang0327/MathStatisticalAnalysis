@@ -1,0 +1,20 @@
+# MSA v2 process spec, 2026-12-09, section 2 G2: scheduled production job.
+com.lottolab.b649-goalc-r1
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f/
+
+# MSA v2 process spec, 2026-12-09, section 2 G2: launchd-owned database and notices.
+/Users/kelvin/Library/Application Support/LottoLab/
+
+# MSA v2 process spec, 2026-12-09, section 2 G2: operational prediction folders.
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/T539_OPERATIONAL_PREDICTION_LOOP_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/P638_OPERATIONAL_PREDICTION_LOOP_R1/
+
+# MSA v2 process spec, 2026-12-09, section 2 G2: product-referenced external task data.
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261102/
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261103/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.worktrees/MathStatisticalAnalysis/
+
+# MSA v2 process spec, 2026-12-09, section 2 G2: formal database and every backup.
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/data/

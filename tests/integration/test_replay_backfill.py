@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import tempfile
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -71,8 +72,13 @@ class Producer:
 
 
 @pytest.fixture(autouse=True)
-def isolate_project_database_registry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def isolate_project_database_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: Any
+) -> None:
     """Keep CLI registry resolution inside a disposable fake canonical project."""
+    if request.node.name.startswith(("test_import_stage_", "test_export_and_import_stage_")):
+        # Stage regression tests use only explicitly selected scratch databases.
+        return
     project_root = tmp_path / "canonical-project"
     database_directory = project_root / "data" / "databases"
     database_directory.mkdir(parents=True)
@@ -101,11 +107,17 @@ def isolate_project_database_registry(monkeypatch: pytest.MonkeyPatch, tmp_path:
 
 
 @pytest.fixture
-def test_only_external_database_root(tmp_path: Path) -> Path:
+def test_only_external_database_root(tmp_path: Path, request: Any):
     """Give CLI test injection a named root without depending on pytest's temp name."""
+    if request.node.name.startswith(("test_import_stage_", "test_export_and_import_stage_")):
+        scratch = canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="stage-regression-", dir=scratch) as directory:
+            yield Path(directory)
+        return
     root = tmp_path / "canonical-project" / ".task-data" / "_scratch" / "msa-pytest.replay-backfill"
     root.mkdir()
-    return root
+    yield root
 
 
 def worker(
@@ -1486,6 +1498,7 @@ def test_import_stage_accepts_legacy_single_run_manifest(
     assert imported["added_rows"]["replay_backfill_cells"] == 2
 
 
+@pytest.mark.synthetic
 def test_import_stage_merges_read_only_and_duplicate_import_is_idempotent(
     test_only_external_database_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1515,6 +1528,7 @@ def test_import_stage_merges_read_only_and_duplicate_import_is_idempotent(
     assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
 
 
+@pytest.mark.synthetic
 def test_import_stage_rejects_schema_version_mismatch_before_writing(
     test_only_external_database_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1657,6 +1671,7 @@ def _ensure_test_only_training_row(database: Path) -> None:
         )
 
 
+@pytest.mark.synthetic
 def test_import_stage_reuses_matching_result_with_remapped_cell_identity_and_is_idempotent(
     test_only_external_database_root: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1843,6 +1858,7 @@ def test_import_stage_rejects_conflicting_child_rows_and_rolls_back(
         )
 
 
+@pytest.mark.synthetic
 def test_import_stage_rejects_conflicting_manifest_and_rolls_back(
     test_only_external_database_root: Path,
     capsys: pytest.CaptureFixture[str],

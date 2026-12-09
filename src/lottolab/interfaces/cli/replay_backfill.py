@@ -12,6 +12,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -884,6 +886,7 @@ def import_stage_database(
     target_database: Path,
     *,
     manifest_path: Path | None = None,
+    _locked_transaction: Callable[[], AbstractContextManager[sqlite3.Connection]] | None = None,
 ) -> JsonObject:
     """Merge a stage database, validating an optional provenance sidecar first."""
     source_path = validate_database_path(source_database)
@@ -927,7 +930,8 @@ def import_stage_database(
         target_store = SQLiteBackfillStore(target_path)
         additions: dict[str, int] = {}
         skips: dict[str, int] = {}
-        with target_store.write_transaction() as target_connection:
+        transaction = _locked_transaction or target_store.write_transaction
+        with transaction() as target_connection:
             before = {table: _table_count(target_connection, table) for table in _MERGE_TABLES}
             cell_identity_map: dict[str, str] = {}
             for table in _MERGE_TABLES:
@@ -1022,6 +1026,8 @@ def main(
                 stage_args.database,
                 test_only_external_database_root=test_only_external_database_root,
             )
+            if target.is_relative_to(canonical_project_root() / "data" / "databases"):
+                raise ValueError("formal stage imports must use tools/msa_merge.py")
             _require_writable_target(target)
             source = _resolve_stage_source(
                 stage_args.source,

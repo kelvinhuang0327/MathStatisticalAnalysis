@@ -15,7 +15,7 @@
   - 修改：`lottolab db-registry add-writable <DB 檔名>` 或 `remove-writable <DB 檔名>`，都要 `--task-id <TASK_ID>` 與 `--authorization-file <絕對路徑>`；該檔必須含「我授權 <TASK_ID>」，否則工具拒絕。
   - 只有 `verify` 是 OK 時才能 add／remove。NO_CHANGELOG 或 UNRECORDED_CHANGE 時，先用 `backfill --entries <JSON 檔>`（同樣要 `--task-id` 與 `--authorization-file`，並需 Owner 授權）補上歷史紀錄，不得跳過。
   - 租約被占用時工具回報 `WAITING_ON_LEASE`，附上對方的租約內容：不要重試覆蓋，這不算 INCIDENT。
-  - 工具在 origin/main，目前主 checkout 不含它。請從 origin/main 的乾淨 worktree 執行，並加 `PYTHONPATH=<worktree>/src`、確認 `lottolab.__file__` 位於該 worktree 內（見「Python 直譯器」）；工具會自動解析到主專案的 `data/databases`。
+  - 工具在 origin/main，目前主 checkout 不含它。請從 origin/main 的乾淨 worktree 執行，並加 `PYTHONPATH=<worktree>/src`、確認 `lottolab.__file__` 位於該 worktree 內（見 `AGENTS.md`「驗證指令」）；工具會自動解析到主專案的 `data/databases`。
   - `legacy/INDEX.json` 目前沒有對應工具，仍照下一條手動追加紀錄。
 - 每次修改登記表或 INDEX.json，在同一步驟於 `data/databases/REGISTRY_CHANGELOG.jsonl` 追加一行，內容包括時間、TASK_ID、檔名、修改前與修改後的 sha256、授權句位置。
 - 核對期間發現資源的雜湊變了：

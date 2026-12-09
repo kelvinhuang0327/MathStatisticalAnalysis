@@ -90,9 +90,7 @@ def _csv_bytes(rows: object, fieldnames: tuple[str, ...], context: str) -> bytes
     writer.writeheader()
     for index, candidate in enumerate(typed_rows):
         if not isinstance(candidate, dict):
-            raise MultiTicketBacktestCliError(
-                f"report {context}[{index}] is malformed"
-            )
+            raise MultiTicketBacktestCliError(f"report {context}[{index}] is malformed")
         row = cast(dict[str, Any], candidate)
         writer.writerow(
             cast(
@@ -115,16 +113,12 @@ def _official_cross_period_stability_rows(
     universe = report.get("universe")
     rankings = report.get("official_rankings")
     if not isinstance(universe, list) or not isinstance(rankings, list):
-        raise MultiTicketBacktestCliError(
-            "report official ranking inputs are malformed"
-        )
+        raise MultiTicketBacktestCliError("report official ranking inputs are malformed")
     ranking_candidates = cast(list[object], rankings)
     ranking_index: dict[tuple[str, int, str], dict[str, object]] = {}
     for index, candidate in enumerate(ranking_candidates):
         if not isinstance(candidate, dict):
-            raise MultiTicketBacktestCliError(
-                f"report official_rankings[{index}] is malformed"
-            )
+            raise MultiTicketBacktestCliError(f"report official_rankings[{index}] is malformed")
         row = cast(dict[str, object], candidate)
         strategy_id = row.get("strategy_id")
         prefix_count = row.get("prefix_count")
@@ -152,22 +146,15 @@ def _official_cross_period_stability_rows(
         universe_row = cast(dict[str, object], candidate)
         strategy_id = universe_row.get("strategy_id")
         if not isinstance(strategy_id, str):
-            raise MultiTicketBacktestCliError(
-                f"report universe[{index}] has no strategy_id"
-            )
+            raise MultiTicketBacktestCliError(f"report universe[{index}] has no strategy_id")
         for prefix_count in _OFFICIAL_PREFIX_COUNTS:
             by_window = {
                 window: ranking_index.get((strategy_id, prefix_count, window), {})
                 for window in _OFFICIAL_WINDOWS
             }
-            rank_by_window = {
-                window: row.get("official_rank")
-                for window, row in by_window.items()
-            }
+            rank_by_window = {window: row.get("official_rank") for window, row in by_window.items()}
             ranked = {
-                window: value
-                for window, value in rank_by_window.items()
-                if type(value) is int
+                window: value for window, value in rank_by_window.items() if type(value) is int
             }
             best_window = min(
                 ranked,
@@ -187,17 +174,15 @@ def _official_cross_period_stability_rows(
                     "strategy_id": strategy_id,
                     "strategy_version": universe_row.get("strategy_version", ""),
                     "method_family": universe_row.get("method_family", ""),
-                    "reproduction_status": universe_row.get(
-                        "reproduction_status", ""
-                    ),
+                    "reproduction_status": universe_row.get("reproduction_status", ""),
                     **{
                         f"{window.lower()}_official_rank": rank_by_window[window]
                         for window in _OFFICIAL_WINDOWS
                     },
                     **{
-                        f"{window.lower()}_official_any_prize_rate": by_window[
-                            window
-                        ].get("official_any_prize_rate", "")
+                        f"{window.lower()}_official_any_prize_rate": by_window[window].get(
+                            "official_any_prize_rate", ""
+                        )
                         for window in _OFFICIAL_WINDOWS
                     },
                     "best_official_rank": best_rank,
@@ -205,9 +190,7 @@ def _official_cross_period_stability_rows(
                     "worst_official_rank": worst_rank,
                     "worst_window": worst_window,
                     "official_rank_range": (
-                        cast(int, worst_rank) - cast(int, best_rank)
-                        if ranked
-                        else ""
+                        cast(int, worst_rank) - cast(int, best_rank) if ranked else ""
                     ),
                 }
             )
@@ -220,9 +203,7 @@ def _official_review_markdown(report: dict[str, object]) -> bytes:
     official_rankings = report.get("official_rankings")
     if not isinstance(progress, dict):
         raise MultiTicketBacktestCliError("report progress is malformed")
-    if not isinstance(official_metrics, list) or not isinstance(
-        official_rankings, list
-    ):
+    if not isinstance(official_metrics, list) or not isinstance(official_rankings, list):
         raise MultiTicketBacktestCliError("report official ranking views are malformed")
 
     progress_row = cast(dict[str, object], progress)
@@ -269,9 +250,7 @@ def _official_review_markdown(report: dict[str, object]) -> bytes:
         "| ---: | ---: |",
     ]
     for prefix_count in _OFFICIAL_PREFIX_COUNTS:
-        lines.append(
-            f"| {prefix_count} | {baseline_by_prefix.get(prefix_count, 'UNAVAILABLE')} |"
-        )
+        lines.append(f"| {prefix_count} | {baseline_by_prefix.get(prefix_count, 'UNAVAILABLE')} |")
     lines.extend(
         [
             "",
@@ -372,6 +351,52 @@ def _report_files(report: dict[str, object]) -> dict[str, bytes]:
         "worst_window",
         "official_rank_range",
     )
+    execution_audit_fields = (
+        "strategy_id",
+        "strategy_version",
+        "target_draw_number",
+        "status",
+        "reason_code",
+        "history_cutoff_draw_number",
+        "history_cutoff_draw_date",
+        "candidate_k",
+        "combination_count",
+        "native_ticket_count",
+        "native_generation",
+        "native_duplicate_ticket_count",
+        "native_tickets",
+        "native_tickets_ordered_sha256",
+        "portfolio_ticket_count",
+        "portfolio_duplicate_ticket_count",
+        "ordered_portfolio",
+        "ordered_portfolio_sha256",
+        "portfolio_derivation",
+    )
+    audit_rows = report.get("execution_audit")
+    execution_audit_rows: object | None = audit_rows
+    if isinstance(audit_rows, list) and any(
+        isinstance(row, dict) and "candidate_combination_count" in cast(dict[str, object], row)
+        for row in cast(list[object], audit_rows)
+    ):
+        execution_audit_fields = (
+            *execution_audit_fields[:8],
+            "candidate_combination_count",
+            *execution_audit_fields[8:],
+        )
+        execution_audit_rows = cast(
+            list[object],
+            [
+                {
+                    **cast(dict[str, object], row),
+                    "candidate_combination_count": "null",
+                }
+                if isinstance(row, dict)
+                and "candidate_combination_count" in cast(dict[str, object], row)
+                and cast(dict[str, object], row)["candidate_combination_count"] is None
+                else row
+                for row in cast(list[object], audit_rows)
+            ],
+        )
     return {
         REPORT_JSON_FILENAME: _canonical_json_bytes(report),
         UNIVERSE_CSV_FILENAME: _csv_bytes(
@@ -390,28 +415,8 @@ def _report_files(report: dict[str, object]) -> dict[str, bytes]:
             "universe",
         ),
         EXECUTION_AUDIT_CSV_FILENAME: _csv_bytes(
-            report.get("execution_audit"),
-            (
-                "strategy_id",
-                "strategy_version",
-                "target_draw_number",
-                "status",
-                "reason_code",
-                "history_cutoff_draw_number",
-                "history_cutoff_draw_date",
-                "candidate_k",
-                "combination_count",
-                "native_ticket_count",
-                "native_generation",
-                "native_duplicate_ticket_count",
-                "native_tickets",
-                "native_tickets_ordered_sha256",
-                "portfolio_ticket_count",
-                "portfolio_duplicate_ticket_count",
-                "ordered_portfolio",
-                "ordered_portfolio_sha256",
-                "portfolio_derivation",
-            ),
+            execution_audit_rows,
+            execution_audit_fields,
             "execution_audit",
         ),
         METRICS_CSV_FILENAME: _csv_bytes(
@@ -523,14 +528,10 @@ def build_multi_ticket_backtest_report(
 
     try:
         if output_directory.exists() and not output_directory.is_dir():
-            raise MultiTicketBacktestCliError(
-                "output path exists and is not a directory"
-            )
+            raise MultiTicketBacktestCliError("output path exists and is not a directory")
         output_directory.mkdir(parents=True, exist_ok=True)
         existing = [
-            filename
-            for filename in _OUTPUT_FILENAMES
-            if (output_directory / filename).exists()
+            filename for filename in _OUTPUT_FILENAMES if (output_directory / filename).exists()
         ]
         if existing:
             raise MultiTicketBacktestCliError(

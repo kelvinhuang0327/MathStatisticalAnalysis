@@ -3,9 +3,14 @@
 Usage:
     python tools/msa_delete.py /absolute/path/to/target
     python tools/msa_delete.py --execute /absolute/path/to/target
+    python tools/msa_delete.py --from-list /absolute/path/to/targets.txt
+    python tools/msa_delete.py --execute --from-list /absolute/path/to/targets.txt
 
 The default is a preview. Execution requires an interactive stdin and an exact
 ``y`` confirmation. There is intentionally no confirmation bypass.
+Batch lists contain one absolute path per line; blank lines, comments, and
+duplicate paths are ignored. A batch execute asks for confirmation once and
+rechecks each target before acting.
 """
 
 # Traditional Chinese CLI copy intentionally uses full-width punctuation.
@@ -14,6 +19,7 @@ The default is a preview. Execution requires an interactive stdin and an exact
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -112,6 +118,14 @@ class Decision:
     reason: str
 
 
+@dataclass(frozen=True)
+class TargetListSnapshot:
+    mtime_ns: int
+    size: int
+    inode: int
+    sha256: str
+
+
 def _default_command_runner(
     argv: list[str], *, cwd: Path | None = None, timeout: int = 30
 ) -> subprocess.CompletedProcess[str]:
@@ -148,6 +162,25 @@ class DeleteManager:
     def __init__(self, runtime: Runtime):
         self.runtime = runtime
         self.command_runner = runtime.command_runner or _default_command_runner
+
+    def run_command(
+        self, argv: list[str], *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return self._run(argv, cwd=cwd)
+
+    def record(
+        self, decision: Decision, result: str, *, extra: dict[str, str] | None = None
+    ) -> int:
+        return self._record(decision, result, extra=extra)
+
+    def execute_action(self, decision: Decision) -> tuple[str, str]:
+        return self._execute(decision)
+
+    def print_decision(self, decision: Decision, output: TextIO) -> None:
+        self._print_decision(decision, output)
+
+    def print_result(self, decision: Decision, output: TextIO) -> None:
+        self._print_result(decision, output)
 
     def _run(self, argv: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
         command = list(argv)
@@ -964,6 +997,397 @@ def _action_text(action: str) -> str:
     }.get(action, action)
 
 
+def _snapshot_target_list(path: Path) -> tuple[TargetListSnapshot, bytes]:
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("清單必須是一般檔案，不能是 symlink 或特殊檔案。")
+    contents = path.read_bytes()
+    after = path.lstat()
+    if (
+        before.st_ino != after.st_ino
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise ValueError("讀取期間清單檔案有變動；拒絕使用。")
+    snapshot = TargetListSnapshot(
+        mtime_ns=after.st_mtime_ns,
+        size=after.st_size,
+        inode=after.st_ino,
+        sha256=hashlib.sha256(contents).hexdigest(),
+    )
+    return snapshot, contents
+
+
+def _read_target_list(path: Path) -> tuple[list[str], TargetListSnapshot]:
+    snapshot, contents = _snapshot_target_list(path)
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"清單不是 UTF-8：{exc}") from exc
+
+    targets: list[str] = []
+    seen: set[str] = set()
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        if "\x00" in value:
+            raise ValueError(f"第 {line_number} 行含有 NUL 字元。")
+        target = Path(value)
+        if not target.is_absolute():
+            raise ValueError(f"第 {line_number} 行不是絕對路徑：{value}")
+        normalized = os.path.normpath(value)
+        if normalized not in seen:
+            seen.add(normalized)
+            targets.append(normalized)
+    return targets, snapshot
+
+
+def _registered_worktree_root(manager: DeleteManager, target: str) -> Path | None:
+    result = manager.run_command(["git", "worktree", "list", "--porcelain"])
+    if result.returncode != 0:
+        raise RuntimeError(f"無法確認 worktree 登記狀態：{_command_error(result)}")
+
+    requested = _lexical_absolute(Path(target))
+    entries: list[str] = []
+    for line in [*result.stdout.splitlines(), ""]:
+        if not line:
+            continue
+        key, separator, value = line.partition(" ")
+        if separator and key == "worktree":
+            entries.append(value)
+    return next(
+        (
+            Path(value)
+            for value in entries
+            if _same_path(requested, Path(value))
+        ),
+        None,
+    )
+
+
+def _batch_freshness_block(
+    manager: DeleteManager, target: str, list_mtime_ns: int
+) -> str | None:
+    try:
+        worktree = _registered_worktree_root(manager, target)
+    except (OSError, RuntimeError) as exc:
+        return f"無法確認 worktree 登記狀態或 index/HEAD 是否變動：{exc}；跳過。"
+    if worktree is None:
+        return None
+
+    for name in ("index", "HEAD"):
+        result = manager.run_command(
+            [
+                "git",
+                "-C",
+                str(worktree),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                name,
+            ],
+            cwd=worktree,
+        )
+        if result.returncode != 0:
+            return f"無法確認 worktree {name} 是否在清單建立後變動；跳過。"
+        metadata_path = Path(result.stdout.strip())
+        if not metadata_path.is_absolute():
+            return f"無法解析 worktree {name} 路徑；跳過。"
+        try:
+            modified_ns = metadata_path.stat().st_mtime_ns
+        except OSError as exc:
+            return f"無法讀取 worktree {name} 時間：{exc}；跳過。"
+        if modified_ns >= list_mtime_ns:
+            return f"worktree {name} 在清單建立後有變動；跳過。"
+    return None
+
+
+def _write_batch_summary(
+    targets: list[str], decisions: list[Decision], output: TextIO
+) -> tuple[int, int]:
+    allowed = sum(1 for decision in decisions if decision.allowed)
+    blocked = len(decisions) - allowed
+    releasable_bytes = sum(
+        decision.size_bytes or 0 for decision in decisions if decision.allowed
+    )
+    output.write(
+        f"批次摘要：總數 {len(targets)}，允許 {allowed}，擋下 {blocked}，"
+        f"可釋放總大小 {_format_size(releasable_bytes)}\n"
+    )
+    output.flush()
+    return allowed, blocked
+
+
+def _record_batch_block(
+    manager: DeleteManager,
+    target: str,
+    reason: str,
+    output: TextIO,
+    *,
+    result: str = "BLOCKED_ON_RECHECK",
+    size_bytes: int | None = None,
+) -> bool:
+    blocked = Decision(False, target, Path(target), "none", size_bytes, reason)
+    manager.print_result(blocked, output)
+    return manager.record(blocked, result) != 2
+
+
+def _batch_stop_report(
+    output: TextIO, completed: list[str], uncompleted: list[str], reason: str
+) -> None:
+    output.write(f"批次因非預期錯誤停止：{reason}\n")
+    output.write(f"已完成項目（{len(completed)}）：\n")
+    output.write("\n".join(completed) if completed else "（無）")
+    output.write(f"\n未完成項目（{len(uncompleted)}）：\n")
+    output.write("\n".join(uncompleted) if uncompleted else "（無）")
+    output.write("\n")
+    output.flush()
+
+
+def _execute_batch(
+    manager: DeleteManager,
+    list_path: Path,
+    list_snapshot: TargetListSnapshot,
+    targets: list[str],
+    decisions: list[Decision],
+    input_stream: TextIO,
+    output: TextIO,
+) -> int:
+    allowed_targets = [
+        (target, decision)
+        for target, decision in zip(targets, decisions, strict=True)
+        if decision.allowed
+    ]
+    if not allowed_targets:
+        output.write("沒有允許項目可執行。\n")
+        output.flush()
+        return 1 if decisions else 0
+
+    if not _is_interactive(input_stream):
+        reason = "--execute 拒絕：stdin 不是互動終端，無法確認。"
+        log_failed = False
+        for target, decision in allowed_targets:
+            if not _record_batch_block(
+                manager, target, reason, output, result="BLOCKED", size_bytes=decision.size_bytes
+            ):
+                log_failed = True
+                break
+        output.write(reason + "\n")
+        if log_failed:
+            output.write("紀錄失敗；整批停止。\n")
+        output.flush()
+        return 1
+
+    output.write("請輸入一次小寫 y 確認執行整批：")
+    output.flush()
+    if input_stream.readline().strip() != "y":
+        for target, decision in allowed_targets:
+            if not _record_batch_block(
+                manager,
+                target,
+                "未輸入小寫 y；沒有變更目標。",
+                output,
+                result="CONFIRMATION_DECLINED",
+                size_bytes=decision.size_bytes,
+            ):
+                output.write("紀錄失敗；整批停止。\n")
+                return 2
+        output.write("未輸入小寫 y；整批未執行。\n")
+        output.flush()
+        return 1
+
+    try:
+        current_snapshot, _ = _snapshot_target_list(list_path)
+    except (OSError, ValueError) as exc:
+        current_snapshot = None
+        snapshot_error = str(exc)
+    else:
+        snapshot_error = ""
+    if current_snapshot != list_snapshot:
+        reason = (
+            "清單在預覽或確認期間有變動；整批取消。"
+            if not snapshot_error
+            else f"無法重新確認清單：{snapshot_error}；整批取消。"
+        )
+        for target, decision in allowed_targets:
+            if not _record_batch_block(
+                manager,
+                target,
+                reason,
+                output,
+                result="BLOCKED_STALE_LIST",
+                size_bytes=decision.size_bytes,
+            ):
+                output.write("紀錄失敗；整批停止。\n")
+                return 2
+        output.write(reason + "\n")
+        return 1
+
+    completed: list[str] = []
+    skipped: list[str] = []
+    for index, (target, original_decision) in enumerate(allowed_targets):
+        action_started = False
+        try:
+            stale_reason = _batch_freshness_block(
+                manager, target, list_snapshot.mtime_ns
+            )
+            if stale_reason:
+                if not _record_batch_block(
+                    manager,
+                    target,
+                    stale_reason,
+                    output,
+                    size_bytes=original_decision.size_bytes,
+                ):
+                    raise RuntimeError("無法寫入 worktree freshness 擋下紀錄。")
+                skipped.append(target)
+                continue
+
+            current = manager.evaluate(target)
+            stale_reason = _batch_freshness_block(
+                manager, target, list_snapshot.mtime_ns
+            )
+            if stale_reason:
+                if not _record_batch_block(
+                    manager,
+                    target,
+                    stale_reason,
+                    output,
+                    size_bytes=current.size_bytes,
+                ):
+                    raise RuntimeError("無法寫入 worktree freshness 擋下紀錄。")
+                skipped.append(target)
+                continue
+            if not current.allowed or current.action != original_decision.action:
+                manager.print_result(current, output)
+                if manager.record(current, "BLOCKED_ON_RECHECK") == 2:
+                    raise RuntimeError("無法寫入安全檢查擋下紀錄。")
+                skipped.append(target)
+                continue
+
+            action_started = True
+            outcome, detail = manager.execute_action(current)
+            completed.append(target)
+            result_decision = Decision(
+                True,
+                current.target,
+                current.path,
+                current.action,
+                current.size_bytes,
+                detail,
+            )
+            manager.print_result(result_decision, output)
+            if manager.record(result_decision, outcome, extra={"detail": detail}) == 2:
+                remaining = [item[0] for item in allowed_targets[index + 1 :]]
+                _batch_stop_report(
+                    output,
+                    completed,
+                    remaining,
+                    "動作已完成，但無法寫入紀錄。",
+                )
+                return 2
+        except Exception as exc:
+            error_detail = f"{type(exc).__name__}: {exc}"
+            failure = Decision(
+                False,
+                target,
+                Path(target),
+                "none",
+                original_decision.size_bytes,
+                f"批次執行失敗：{error_detail}",
+            )
+            manager.print_result(failure, output)
+            try:
+                record_status = manager.record(
+                    failure,
+                    "EXECUTION_FAILED" if action_started else "BATCH_STOPPED_UNEXPECTED_ERROR",
+                    extra={"detail": error_detail},
+                )
+                if record_status == 2:
+                    error_detail += "；無法寫入錯誤紀錄"
+            except Exception as record_exc:
+                error_detail += f"；紀錄例外：{type(record_exc).__name__}: {record_exc}"
+            _batch_stop_report(
+                output,
+                completed,
+                [item[0] for item in allowed_targets[index:]],
+                error_detail,
+            )
+            return 2
+
+    output.write(
+        f"批次執行結束：完成 {len(completed)}，安全檢查後跳過 {len(skipped)}。\n"
+    )
+    output.flush()
+    return 0
+
+
+def _run_batch(
+    list_path: Path,
+    *,
+    execute: bool,
+    runtime: Runtime,
+    stdin: TextIO,
+    stdout: TextIO,
+) -> int:
+    targets, list_snapshot = _read_target_list(list_path)
+    manager = DeleteManager(runtime)
+    decisions: list[Decision] = []
+    preview_error: str | None = None
+
+    previous_optional_locks = os.environ.get("GIT_OPTIONAL_LOCKS")
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        stdout.write(f"批次預覽：{len(targets)} 個唯一項目\n")
+        for index, target in enumerate(targets, start=1):
+            stdout.write(f"[{index}/{len(targets)}] ")
+            try:
+                decision = manager.evaluate(target)
+            except Exception as exc:
+                preview_error = f"{type(exc).__name__}: {exc}"
+                decision = Decision(
+                    False,
+                    target,
+                    Path(target),
+                    "none",
+                    None,
+                    f"預覽檢查發生錯誤：{type(exc).__name__}: {exc}",
+                )
+            manager.print_decision(decision, stdout)
+            record_status = manager.record(
+                decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED"
+            )
+            decisions.append(decision)
+            if record_status == 2:
+                stdout.write("紀錄失敗；停止批次預覽。\n")
+                _write_batch_summary(targets[: len(decisions)], decisions, stdout)
+                return 2
+
+        allowed, blocked = _write_batch_summary(targets, decisions, stdout)
+        if not execute:
+            return 0
+        if preview_error is not None:
+            stdout.write(f"批次因預覽錯誤停止，沒有執行：{preview_error}\n")
+            return 2
+        if allowed == 0 and blocked == 0:
+            return 0
+        return _execute_batch(
+            manager,
+            list_path,
+            list_snapshot,
+            targets,
+            decisions,
+            stdin,
+            stdout,
+        )
+    finally:
+        if previous_optional_locks is None:
+            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
+        else:
+            os.environ["GIT_OPTIONAL_LOCKS"] = previous_optional_locks
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -973,13 +1397,33 @@ def main(
 ) -> int:
     parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
     parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
-    parser.add_argument("target", help="一個絕對路徑或 launchd label")
+    parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
+    parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
     args = parser.parse_args(argv)
-    return DeleteManager(runtime or default_runtime()).run(
+    input_stream = stdin or sys.stdin
+    output_stream = stdout or sys.stdout
+    active_runtime = runtime or default_runtime()
+    if args.from_list is not None:
+        if args.target is not None:
+            parser.error("不能同時使用 --from-list 和單一目標。")
+        try:
+            return _run_batch(
+                args.from_list,
+                execute=args.execute,
+                runtime=active_runtime,
+                stdin=input_stream,
+                stdout=output_stream,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            output_stream.write(f"清單拒絕：{exc}\n")
+            return 2
+    if args.target is None:
+        parser.error("必須指定一個目標或 --from-list。")
+    return DeleteManager(active_runtime).run(
         args.target,
         execute=args.execute,
-        stdin=stdin,
-        stdout=stdout,
+        stdin=input_stream,
+        stdout=output_stream,
     )
 
 

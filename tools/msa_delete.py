@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, TypeGuard, cast
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 LOG_ROOT = CANONICAL_REPO / ".task-data/_scratch/msa_delete_log"
@@ -71,14 +71,34 @@ class Worktree:
     state_error: str | None = None
 
 
+def _new_protected_paths() -> list[ProtectedPath]:
+    return []
+
+
+def _new_labels() -> set[str]:
+    return set()
+
+
+def _new_worktrees() -> list[Worktree]:
+    return []
+
+
+def _new_open_pr_branches() -> set[str]:
+    return set()
+
+
+def _new_errors() -> list[str]:
+    return []
+
+
 @dataclass
 class ProtectionSnapshot:
-    paths: list[ProtectedPath] = field(default_factory=list)
-    labels: set[str] = field(default_factory=set)
-    worktrees: list[Worktree] = field(default_factory=list)
-    open_pr_branches: set[str] = field(default_factory=set)
+    paths: list[ProtectedPath] = field(default_factory=_new_protected_paths)
+    labels: set[str] = field(default_factory=_new_labels)
+    worktrees: list[Worktree] = field(default_factory=_new_worktrees)
+    open_pr_branches: set[str] = field(default_factory=_new_open_pr_branches)
     gh_error: str | None = None
-    errors: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=_new_errors)
 
 
 @dataclass(frozen=True)
@@ -454,14 +474,16 @@ class DeleteManager:
             snapshot.gh_error = _command_error(result)
         else:
             try:
-                rows = json.loads(result.stdout)
-                if not isinstance(rows, list):
+                rows: object = json.loads(result.stdout)
+                if not _is_object_list(rows):
                     raise ValueError("回傳不是 JSON 陣列")
-                snapshot.open_pr_branches = {
-                    row["headRefName"]
-                    for row in rows
-                    if isinstance(row, dict) and isinstance(row.get("headRefName"), str)
-                }
+                branches: set[str] = set()
+                for row in rows:
+                    if _is_string_keyed_dict(row):
+                        branch = row.get("headRefName")
+                        if isinstance(branch, str):
+                            branches.add(branch)
+                snapshot.open_pr_branches = branches
             except (json.JSONDecodeError, ValueError) as exc:
                 snapshot.gh_error = f"回傳格式無效：{exc}"
         return snapshot
@@ -506,11 +528,11 @@ class DeleteManager:
         for plist_path in files:
             try:
                 with plist_path.open("rb") as handle:
-                    payload = plistlib.load(handle)
+                    payload: object = plistlib.load(handle)
             except (OSError, plistlib.InvalidFileException, ValueError) as exc:
                 raise RuntimeError(f"無法讀取 {plist_path}: {exc}") from exc
             paths.append(ProtectedPath(plist_path, f"LaunchAgent plist {plist_path}"))
-            label = payload.get("Label") if isinstance(payload, dict) else None
+            label = payload.get("Label") if _is_string_keyed_dict(payload) else None
             if isinstance(label, str):
                 labels.add(label)
             for text_value in _string_values(payload):
@@ -780,19 +802,33 @@ def _path_from_reference(value: str, home: Path) -> Path:
 def _string_values(value: object) -> list[str]:
     if isinstance(value, str):
         return [value]
-    if isinstance(value, dict):
+    if _is_string_keyed_dict(value):
         output: list[str] = []
         for key, nested in value.items():
-            if isinstance(key, str):
-                output.append(key)
+            output.append(key)
             output.extend(_string_values(nested))
         return output
-    if isinstance(value, (list, tuple)):
+    if _is_object_sequence(value):
         output = []
         for nested in value:
             output.extend(_string_values(nested))
         return output
     return []
+
+
+def _is_object_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_object_sequence(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_string_keyed_dict(value: object) -> TypeGuard[dict[str, object]]:
+    if not isinstance(value, dict):
+        return False
+    entries = cast(dict[object, object], value)
+    return all(isinstance(key, str) for key in entries)
 
 
 def _lexical_absolute(path: Path) -> Path:

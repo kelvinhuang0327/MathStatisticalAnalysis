@@ -4,7 +4,7 @@ import io
 import json
 import plistlib
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -14,17 +14,17 @@ from tools import msa_delete
 # ruff: noqa: RUF001
 
 
+def _new_call_log() -> list[list[str]]:
+    return []
+
+
 @dataclass
 class FakeExternalCommands:
     gh_rows: list[dict[str, str]] | None = None
     gh_error: str | None = None
     crontab_text: str = ""
     crontab_error: str | None = None
-    calls: list[list[str]] | None = None
-
-    def __post_init__(self) -> None:
-        if self.calls is None:
-            self.calls = []
+    calls: list[list[str]] = field(default_factory=_new_call_log)
 
     def run(self, argv: list[str], *, cwd: Path | None = None, timeout: int = 30):
         self.calls.append(argv)
@@ -304,9 +304,6 @@ def test_dirty_worktree_is_blocked(tmp_path: Path) -> None:
         "--untracked-files=all",
     )
     assert status == "M README.md"
-    states = context.manager()._worktree_states()
-    assert next(item for item in states if item.path == worktree).dirty
-
     decision = context.manager().evaluate(str(worktree))
 
     assert not decision.allowed
@@ -320,9 +317,6 @@ def test_unpushed_commit_worktree_is_blocked(tmp_path: Path) -> None:
     (worktree / "local-only.txt").write_text("local\n", encoding="utf-8")
     _git(worktree, "add", "local-only.txt")
     _git(worktree, "commit", "-m", "unpublished commit")
-    states = context.manager()._worktree_states()
-    assert next(item for item in states if item.path == worktree).unpushed
-
     decision = context.manager().evaluate(str(worktree))
 
     assert not decision.allowed

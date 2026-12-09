@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import ClassVar, cast
 
 from lottolab.domain.draws import LotteryType
+from lottolab.domain.historical_replay import ReplayDraw, ReplayStrategy
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
     InvalidOutput,
@@ -134,8 +135,27 @@ class _BigLottoDisjointRepairAdapter(PortfolioBetAdapter):
         raw_tickets = self._parent.get_bets(history, lottery_type)
         return repair_tickets_disjoint(
             raw_tickets,
-            expected_ticket_count=self.native_ticket_count,
+            expected_ticket_count=len(raw_tickets),
         )
+
+    def expected_native_ticket_count(
+        self,
+        strategy: ReplayStrategy,
+        history: tuple[ReplayDraw, ...],
+        target: ReplayDraw,
+    ) -> int:
+        """Resolve the wrapper's ticket count from its parent's causal output."""
+
+        del strategy, target
+        causal_history = tuple(
+            CausalDrawRow(
+                draw=draw.draw_number,
+                date=draw.draw_date.isoformat(),
+                numbers=draw.main_numbers,
+            )
+            for draw in history
+        )
+        return len(self._parent.get_bets(causal_history, LotteryType.BIG_LOTTO))
 
 
 class BigLottoHighPrizeTrendDisjointRepairAdapter(_BigLottoDisjointRepairAdapter):
@@ -170,6 +190,8 @@ class BigLottoAprioriDisjointRepairAdapter(_BigLottoDisjointRepairAdapter):
     parent_strategy_id = "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2"
     parent_adapter_type = BigLottoAprioriPredictorAdapter
     native_ticket_count = 7
+    minimum_native_ticket_count = 2
+    maximum_native_ticket_count = 7
 
 
 class BigLottoTestPceDisjointRepairAdapter(_BigLottoDisjointRepairAdapter):

@@ -2,12 +2,17 @@
 
 A portfolio wins OFFICIAL_ANY_PRIZE on an outcome (main draw ``D``, special
 ``s``) when some ticket ``t`` has ``|t & D| >= 3``, or ``|t & D| == 2`` and
-``s in t`` -- the lowest official tier (柒獎), see
+``s in t`` -- the two-main-plus-special tier (柒獎), see
 ``lottolab.domain.lottery_rules.resolve_big_lotto_prize_tier``. The special is
 drawn uniformly from the ``pool_size - draw_size`` numbers not in ``D``
 (``main_special_overlap_allowed=False``), so on a main draw where no ticket
 reaches 3 matches the portfolio wins on exactly
 ``|U_{t: |t & D| == 2} (t - D)|`` of those specials.
+
+OFFICIAL_ANY_PRIZE includes GENERAL (普獎), preserving existing research and
+sealed portfolio results. OFFICIAL_RANKED_PRIZE excludes GENERAL and matches
+the formal ranking's success event; it provides a basis for ranking and a
+future holdout check. Its winning hit signatures come from the prize contract.
 
 Every count is exact: all ``C(pool_size, draw_size)`` main draws are enumerated
 as ``uint64`` bitmasks and the special is collapsed analytically
@@ -27,6 +32,8 @@ from math import comb
 import numpy as np
 import numpy.typing as npt
 
+from lottolab.domain.lottery_rules import BIG_LOTTO_RULE_CONTRACT, BigLottoPrizeTierId
+
 type Ticket = tuple[int, ...]
 type DrawMasks = npt.NDArray[np.uint64]
 
@@ -34,6 +41,15 @@ BIG_LOTTO_POOL_SIZE = 49
 BIG_LOTTO_DRAW_SIZE = 6
 BIG_LOTTO_OUTRIGHT_MATCHES = 3
 _DEFAULT_CHUNK_SIZE = 1 << 21
+_PRIZE_RULE = BIG_LOTTO_RULE_CONTRACT.prize_rule
+assert _PRIZE_RULE is not None
+_RANKED_TIERS = tuple(
+    tier for tier in _PRIZE_RULE.tiers if tier.tier_id != BigLottoPrizeTierId.GENERAL
+)
+_RANKED_OUTRIGHT_HITS = frozenset(tier.main_hits for tier in _RANKED_TIERS if not tier.special_hit)
+_RANKED_SPECIAL_HITS = frozenset(
+    tier.main_hits for tier in _RANKED_TIERS if tier.special_hit
+) - _RANKED_OUTRIGHT_HITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +60,9 @@ class ExactPortfolioProbability:
     special_count: int
     m3_plus_draw_count: int
     official_any_prize_outcome_count: int
+    # Older callers can still construct the four-field result; their ranked
+    # count is unknown, not zero, until evaluated by this module.
+    official_ranked_prize_outcome_count: int | None = None
 
     @property
     def m3_plus(self) -> Fraction:
@@ -58,6 +77,15 @@ class ExactPortfolioProbability:
         return Fraction(
             self.official_any_prize_outcome_count,
             self.main_draw_count * self.special_count,
+        )
+
+    @property
+    def official_ranked_prize(self) -> Fraction:
+        """P(some ticket wins a ranking prize, excluding GENERAL)."""
+        if self.official_ranked_prize_outcome_count is None:
+            raise ValueError("ranked-prize outcome count was not supplied")
+        return Fraction(
+            self.official_ranked_prize_outcome_count, self.main_draw_count * self.special_count
         )
 
 
@@ -115,7 +143,7 @@ def evaluate_portfolio(
     draws: DrawMasks | None = None,
     chunk_size: int = _DEFAULT_CHUNK_SIZE,
 ) -> ExactPortfolioProbability:
-    """Exact M3+ and OFFICIAL_ANY_PRIZE counts for one portfolio.
+    """Exact M3+, OFFICIAL_ANY_PRIZE and OFFICIAL_RANKED_PRIZE counts.
 
     Tickets must be ``draw_size`` distinct numbers in ``1..pool_size``. A
     repeated ticket is inert (success is a union over tickets). Pass ``draws``
@@ -145,23 +173,36 @@ def evaluate_portfolio(
     zero = np.uint64(0)
     m3_plus = 0
     rescued_specials = 0
+    ranked_outcomes = 0
     for start in range(0, draws.size, chunk_size):
         chunk = draws[start : start + chunk_size]
         won = np.zeros(chunk.size, dtype=np.bool_)
         rescue = np.zeros(chunk.size, dtype=np.uint64)
+        ranked_won = np.zeros(chunk.size, dtype=np.bool_)
+        ranked_rescue = np.zeros(chunk.size, dtype=np.uint64)
         for mask in masks:
             hits = np.bitwise_count(chunk & mask)
             won |= hits >= outright_matches
             # (a & ~D) | (b & ~D) == (a | b) & ~D: OR the tickets, strip D once below.
             rescue |= np.where(hits == rescue_matches, mask, zero)
+            for hit_count in _RANKED_OUTRIGHT_HITS:
+                ranked_won |= hits == hit_count
+            special_match = np.zeros(chunk.size, dtype=np.bool_)
+            for hit_count in _RANKED_SPECIAL_HITS:
+                special_match |= hits == hit_count
+            ranked_rescue |= np.where(special_match, mask, zero)
         rescue &= ~chunk
         m3_plus += int(np.count_nonzero(won))
         rescued_specials += int(np.bitwise_count(rescue[~won]).sum(dtype=np.int64))
+        ranked_rescue &= ~chunk
+        ranked_outcomes += int(np.count_nonzero(ranked_won)) * special_count
+        ranked_outcomes += int(np.bitwise_count(ranked_rescue[~ranked_won]).sum(dtype=np.int64))
     return ExactPortfolioProbability(
         main_draw_count=int(draws.size),
         special_count=special_count,
         m3_plus_draw_count=m3_plus,
         official_any_prize_outcome_count=m3_plus * special_count + rescued_specials,
+        official_ranked_prize_outcome_count=ranked_outcomes,
     )
 
 
@@ -169,6 +210,22 @@ def independent_random_official_any_prize(ticket_count: int) -> Fraction:
     """``1 - (1 - p)^k`` for ``k`` independent uniformly random tickets."""
 
     single = evaluate_single_ticket_closed_form()
+    return 1 - (1 - single) ** ticket_count
+
+
+def independent_random_official_ranked_prize(ticket_count: int) -> Fraction:
+    """Ranking success for independent uniformly random tickets with replacement."""
+    if type(ticket_count) is not int or ticket_count < 1:
+        raise ValueError("ticket_count must be a positive integer")
+    size = BIG_LOTTO_RULE_CONTRACT.main_number_count
+    pool = BIG_LOTTO_RULE_CONTRACT.main_number_max - BIG_LOTTO_RULE_CONTRACT.main_number_min + 1
+    wins = sum(
+        comb(size, tier.main_hits)
+        * comb(pool - size - 1, size - tier.main_hits - int(tier.special_hit))
+        for tier in _RANKED_TIERS
+        if 0 <= size - tier.main_hits - int(tier.special_hit) <= pool - size - 1
+    )
+    single = Fraction(wins, comb(pool, size))
     return 1 - (1 - single) ** ticket_count
 
 
@@ -202,5 +259,6 @@ __all__ = [
     "evaluate_portfolio",
     "evaluate_single_ticket_closed_form",
     "independent_random_official_any_prize",
+    "independent_random_official_ranked_prize",
     "ticket_mask",
 ]

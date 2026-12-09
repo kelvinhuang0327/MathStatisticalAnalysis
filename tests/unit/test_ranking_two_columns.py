@@ -99,6 +99,8 @@ def test_oracle_through_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
         assert 100 * summary["predictive_gain"] == Fraction(
             expected["predictive_gain_percentage_points"]
         )
+        assert row["structural_gain"] == float(summary["structural_gain"])
+        assert row["predictive_gain"] == float(summary["predictive_gain"])
         assert summary["delta"] == summary["structural_gain"] + summary["predictive_gain"]
         for period in periods:
             ref = expected_cell[(row["strategy_id"], period.target_draw_id)]

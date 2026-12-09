@@ -424,7 +424,12 @@ def test_negative_selection_accepts_both_native_ticket_count_boundaries(
 ) -> None:
     adapter = BigLottoNegativeSelectionBiglottoAdapter()
     predictions = tuple((1, 2, 3, 4, 5, 6) for _ in range(ticket_count))
-    monkeypatch.setattr(adapter, "_predict_all", lambda _history, _lottery: predictions)
+    def predict_at_boundary(
+        _history: tuple[CausalDrawRow, ...], _lottery: LotteryType
+    ) -> tuple[tuple[int, ...], ...]:
+        return predictions
+
+    monkeypatch.setattr(adapter, "_predict_all", predict_at_boundary)
 
     assert adapter.get_bets(_wave12_history(1), LotteryType.BIG_LOTTO) == predictions
 

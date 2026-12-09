@@ -5,18 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from lottolab.application.historical_replay_adapters import BigLottoReplayAdapter
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.domain.draws import LotteryType
-from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.domain.historical_replay import ReplayDraw, ReplayStrategy, ReplayTicket
 from lottolab.strategies.adapters.base import CausalDrawRow, InvalidOutput
 from lottolab.strategies.adapters.biglotto_apriori import BigLottoAprioriPredictorAdapter
 
@@ -41,7 +42,7 @@ APRIORI_REPAIR_ID = "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__di
 
 
 @contextmanager
-def _readonly_database(path: Path) -> Iterator[sqlite3.Connection]:
+def _readonly_database(path: Path) -> Generator[sqlite3.Connection]:
     connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
@@ -57,6 +58,18 @@ def _require_reference_databases() -> None:
         pytest.skip("read-only reference databases are unavailable")
 
 
+def _read_numbers(value: str, count: int) -> tuple[int, ...]:
+    decoded: object = json.loads(value)
+    assert type(decoded) is list
+    items = cast(list[object], decoded)
+    assert len(items) == count
+    numbers: list[int] = []
+    for item in items:
+        assert type(item) is int
+        numbers.append(item)
+    return tuple(numbers)
+
+
 def _read_draws() -> tuple[ReplayDraw, ...]:
     _require_reference_databases()
     with _readonly_database(SOURCE_DATABASE) as connection:
@@ -68,16 +81,14 @@ def _read_draws() -> tuple[ReplayDraw, ...]:
         ).fetchall()
     draws: list[ReplayDraw] = []
     for row in rows:
-        main_numbers = json.loads(row["main_numbers_json"])
-        special_numbers = json.loads(row["special_numbers_json"])
-        assert type(main_numbers) is list and len(main_numbers) == 6
-        assert type(special_numbers) is list and len(special_numbers) == 1
+        main_numbers = _read_numbers(row["main_numbers_json"], 6)
+        special_numbers = _read_numbers(row["special_numbers_json"], 1)
         draws.append(
             ReplayDraw(
                 lottery_type=LotteryType.BIG_LOTTO,
                 draw_number=str(row["draw_number"]),
                 draw_date=date.fromisoformat(row["draw_date"]),
-                main_numbers=tuple(main_numbers),
+                main_numbers=main_numbers,
                 special_number=special_numbers[0],
             )
         )
@@ -96,7 +107,7 @@ def _read_cells(database: Path, strategy_id: str, status: str) -> list[sqlite3.R
         ).fetchall()
 
 
-def _replay_bindings() -> dict[str, tuple[BigLottoReplayAdapter, object]]:
+def _replay_bindings() -> dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]]:
     bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
     return {
@@ -112,7 +123,7 @@ def _history_and_target(
     return draws[:target_position], draws[target_position], target_position
 
 
-def _ticket_payload(tickets: tuple[object, ...]) -> list[object]:
+def _ticket_payload(tickets: tuple[ReplayTicket, ...]) -> list[object]:
     return json.loads(json.dumps([asdict(ticket) for ticket in tickets]))
 
 
@@ -120,6 +131,13 @@ def _payload_sha256(payload: object) -> str:
     normalized = json.loads(json.dumps(payload))
     canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class _AprioriReferenceAdapter(BigLottoAprioriPredictorAdapter):
+    def raw_tickets(
+        self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
+    ) -> tuple[tuple[int, ...], ...]:
+        return self._predict_all(history, lottery_type)
 
 
 def _causal_rows(history: tuple[ReplayDraw, ...]) -> tuple[CausalDrawRow, ...]:
@@ -139,7 +157,7 @@ def reference_draws() -> tuple[ReplayDraw, ...]:
 
 
 @pytest.fixture(scope="module")
-def replay_bindings() -> dict[str, tuple[BigLottoReplayAdapter, object]]:
+def replay_bindings() -> dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]]:
     return _replay_bindings()
 
 
@@ -154,7 +172,7 @@ def test_five_completed_cells_match_read_only_stage_output_sha256(
     strategy_id: str,
     database: Path,
     reference_draws: tuple[ReplayDraw, ...],
-    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, object]],
+    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]],
 ) -> None:
     _require_reference_databases()
     cells = _read_cells(database, strategy_id, "COMPLETE")
@@ -179,7 +197,7 @@ def test_five_completed_cells_match_read_only_stage_output_sha256(
 
 def test_all_negative_selection_failed_cells_now_emit_native_outputs(
     reference_draws: tuple[ReplayDraw, ...],
-    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, object]],
+    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]],
 ) -> None:
     cells = _read_cells(STAGE_DATABASES[NEGATIVE_ID], NEGATIVE_ID, "FAILED")
     assert len(cells) == 3
@@ -201,19 +219,19 @@ def test_all_negative_selection_failed_cells_now_emit_native_outputs(
 
 def test_apriori_disjoint_repairs_all_nonempty_failures_and_rejects_empty_parent(
     reference_draws: tuple[ReplayDraw, ...],
-    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, object]],
+    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]],
 ) -> None:
     cells = _read_cells(STAGE_DATABASES[APRIORI_REPAIR_ID], APRIORI_REPAIR_ID, "FAILED")
     assert len(cells) == 56
     positions = {draw.draw_number: index for index, draw in enumerate(reference_draws)}
     replay, strategy = replay_bindings[APRIORI_REPAIR_ID]
-    parent = BigLottoAprioriPredictorAdapter()
+    parent = _AprioriReferenceAdapter()
     legal_outputs = 0
     zero_outputs = 0
 
     for cell in cells:
         history, target, _ = _history_and_target(reference_draws, positions, cell["target_draw_id"])
-        raw_parent = parent._predict_all(_causal_rows(history), LotteryType.BIG_LOTTO)
+        raw_parent = parent.raw_tickets(_causal_rows(history), LotteryType.BIG_LOTTO)
         if not raw_parent:
             zero_outputs += 1
             with pytest.raises(InvalidOutput, match="got 0"):
@@ -237,18 +255,18 @@ def test_apriori_disjoint_repairs_all_nonempty_failures_and_rejects_empty_parent
 
 def test_failed_sample_outputs_are_invariant_to_post_target_draw_mutation(
     reference_draws: tuple[ReplayDraw, ...],
-    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, object]],
+    replay_bindings: dict[str, tuple[BigLottoReplayAdapter, ReplayStrategy]],
 ) -> None:
     positions = {draw.draw_number: index for index, draw in enumerate(reference_draws)}
     selected: list[tuple[str, str]] = [
         (NEGATIVE_ID, cell["target_draw_id"])
         for cell in _read_cells(STAGE_DATABASES[NEGATIVE_ID], NEGATIVE_ID, "FAILED")
     ]
-    parent = BigLottoAprioriPredictorAdapter()
+    parent = _AprioriReferenceAdapter()
     apriori_cells = _read_cells(STAGE_DATABASES[APRIORI_REPAIR_ID], APRIORI_REPAIR_ID, "FAILED")
     for cell in apriori_cells:
         history, _, _ = _history_and_target(reference_draws, positions, cell["target_draw_id"])
-        if parent._predict_all(_causal_rows(history), LotteryType.BIG_LOTTO):
+        if parent.raw_tickets(_causal_rows(history), LotteryType.BIG_LOTTO):
             selected.append((APRIORI_REPAIR_ID, cell["target_draw_id"]))
             if sum(strategy_id == APRIORI_REPAIR_ID for strategy_id, _ in selected) == 5:
                 break

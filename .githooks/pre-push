@@ -1,0 +1,2 @@
+#!/bin/sh
+exec tools/pre_push_check.sh

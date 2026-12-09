@@ -83,40 +83,59 @@ if (( ${#missing_tools[@]} > 0 )); then
 fi
 
 set +e
-git -C "$repo_root" diff --quiet --no-renames --diff-filter=ACM 'origin/main...HEAD' -- '*.py'
+git -C "$repo_root" diff --quiet --no-renames --diff-filter=ACM 'origin/main...HEAD' --
 diff_status=$?
 set -e
 if (( diff_status > 1 )); then
-    printf 'ERROR: could not compare changed Python files with origin/main.\n' >&2
+    printf 'ERROR: could not compare changed files with origin/main.\n' >&2
     exit 2
 fi
-if (( diff_status == 0 )); then
+
+changed_files=()
+full_project_pyright=false
+while IFS= read -r -d '' path; do
+    case "$path" in
+        *.py)
+            changed_files+=("$path")
+            case "$path" in
+                src/*|tests/*) full_project_pyright=true ;;
+            esac
+            ;;
+        pyproject.toml|*/pyproject.toml|pyrightconfig.json|*/pyrightconfig.json)
+            full_project_pyright=true
+            ;;
+    esac
+done < <(git -C "$repo_root" diff --no-renames --name-only --diff-filter=ACM -z 'origin/main...HEAD')
+
+if (( ${#changed_files[@]} == 0 )) && [[ "$full_project_pyright" != true ]]; then
     printf 'No changed .py files relative to origin/main; skipping Ruff and Pyright.\n'
     exit 0
 fi
 
-changed_files=()
-while IFS= read -r -d '' path; do
-    case "$path" in
-        *.py) changed_files+=("$path") ;;
-    esac
-done < <(git -C "$repo_root" diff --no-renames --name-only --diff-filter=ACM -z 'origin/main...HEAD' -- '*.py')
-
-if (( ${#changed_files[@]} == 0 )); then
-    printf 'ERROR: Git reported changed Python files but no paths could be read.\n' >&2
-    exit 2
-fi
-
 cd "$repo_root" || exit 2
-printf 'Checking %d changed Python file(s) relative to origin/main:\n' "${#changed_files[@]}"
-for path in "${changed_files[@]}"; do
-    printf '  %s\n' "$path"
-done
-
 ruff_status=0
 pyright_status=0
-"$ruff" check --no-cache "${changed_files[@]}" || ruff_status=$?
-"$pyright" --pythonpath "$python" "${changed_files[@]}" || pyright_status=$?
+if (( ${#changed_files[@]} > 0 )); then
+    printf 'Checking %d changed Python file(s) relative to origin/main:\n' "${#changed_files[@]}"
+    for path in "${changed_files[@]}"; do
+        printf '  %s\n' "$path"
+    done
+    "$ruff" check --no-cache "${changed_files[@]}" || ruff_status=$?
+else
+    printf 'No changed .py files relative to origin/main; skipping Ruff.\n'
+fi
+
+if [[ "$full_project_pyright" == true ]]; then
+    printf 'Pyright mode: full project.\n'
+    pyright_args=(--pythonpath "$python")
+else
+    printf 'Pyright mode: changed files only.\n'
+    pyright_args=(--pythonpath "$python" "${changed_files[@]}")
+fi
+pyright_start=$SECONDS
+"$pyright" "${pyright_args[@]}" || pyright_status=$?
+pyright_elapsed=$((SECONDS - pyright_start))
+printf 'Pyright completed in %d seconds.\n' "$pyright_elapsed"
 
 if (( ruff_status == 0 && pyright_status == 0 )); then
     printf 'Pre-push checks passed: Ruff and Pyright reported 0 errors.\n'

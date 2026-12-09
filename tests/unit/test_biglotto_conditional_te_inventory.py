@@ -52,16 +52,6 @@ STRATEGIES_BY_ID = {
     "research_conditional_transfer_entropy_k3": (TE_VERSION, 3, "BigLottoConditionalTEK3Adapter"),
     "research_conditional_transfer_entropy_k5": (TE_VERSION, 5, "BigLottoConditionalTEK5Adapter"),
 }
-COMMON_FINGERPRINT_SOURCES = {
-    "src/lottolab/application/native_replay_inventory.py",
-    "src/lottolab/application/historical_replay_adapters.py",
-    "src/lottolab/application/replay_strategy_inventory.py",
-    "src/lottolab/domain/draws.py",
-    "src/lottolab/domain/historical_replay.py",
-    "src/lottolab/domain/lottery_rules.py",
-    "src/lottolab/domain/prize_evaluation.py",
-    "src/lottolab/strategies/adapters/base.py",
-}
 type NativeReplayImplementation = (
     BigLottoCausalRenewalHazardK2Adapter
     | BigLottoCausalRenewalHazardK3Adapter
@@ -79,9 +69,7 @@ NATIVE_ADAPTER_TYPES = (
     BigLottoConditionalTEK5Adapter,
 )
 type Prediction = tuple[tuple[int, ...], ...]
-type ProducerCallable = Callable[
-    [tuple[CausalDrawRow, ...], LotteryType], Prediction
-]
+type ProducerCallable = Callable[[tuple[CausalDrawRow, ...], LotteryType], Prediction]
 
 
 def _draw(index: int, numbers: tuple[int, ...]) -> ReplayDraw:
@@ -156,7 +144,7 @@ def test_native_inventory_returns_six_exact_fingerprinted_bindings() -> None:
             if strategy_id.startswith("research_causal_renewal_hazard_")
             else "src/lottolab/strategies/adapters/biglotto_conditional_te.py"
         )
-        assert set(source_hashes) == COMMON_FINGERPRINT_SOURCES | {algorithm_source}
+        assert set(source_hashes) == {algorithm_source}
         assert all(
             hashlib.sha256((project_root / relative_path).read_bytes()).hexdigest() == source_hash
             for relative_path, source_hash in source_hashes.items()

@@ -1,3 +1,5 @@
+> 已降為參考：寫正式庫用 tools/msa_merge.py，刪檔用 tools/msa_delete.py，見 AGENTS.md。
+
 # 回測結果寫入與合併規則
 
 > 本檔由 `AGENTS.md` 拆出，內容逐字搬移自原「回測結果寫入」各節（2026-12-03 瘦身）；需先讀本檔的觸發條件見 `AGENTS.md` 的「按需載入專題規則索引」。其他章節以標題名稱互相引用，標題在 `AGENTS.md` 或 `docs/rules/*.md` 內皆可找到。

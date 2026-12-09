@@ -255,6 +255,7 @@ def test_legacy_cannot_claim_native_or_fill_original_commit(
         replace(legacy_input, provenance_class="NATIVE_GENERATED").validate()
 
 
+@pytest.mark.large_disk
 def test_authorized_canonical_copy_preserves_every_v2_value(tmp_path: Path) -> None:
     locator = os.environ.get("LOTTOLAB_TEST_CANONICAL_RESEARCH_DB")
     if locator is None:

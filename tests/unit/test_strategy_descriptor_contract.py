@@ -124,3 +124,13 @@ def test_variant_uses_existing_family_entry_without_a_registry_edit(
     assert binding.strategy.strategy_version == variant.version
     assert binding.strategy.native_ticket_count == variant.ticket_count
     assert binding.implementation.strategy_id == variant.strategy_id
+
+
+def test_renewal_k5_is_discovered_once() -> None:
+    matches = [
+        descriptor
+        for descriptor in strategy_descriptors()
+        if descriptor.strategy_id == "research_causal_renewal_hazard_k5"
+    ]
+    assert len(matches) == 1
+    assert matches[0].ticket_count == 5

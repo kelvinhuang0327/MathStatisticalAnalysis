@@ -303,10 +303,20 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     assert "0 errors" in fixed.stdout
 
     _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
-    modified_source.unlink()
     (repository / "README.md").write_text("documentation only\n", encoding="utf-8")
     _commit(repository, "change documentation")
-    no_python_changes = _run_script(repository, "tools/pre_push_check.sh")
-    assert no_python_changes.returncode == 0, no_python_changes.stdout + no_python_changes.stderr
-    assert "No changed .py files relative to origin/main" in no_python_changes.stdout
-    assert "Checking " not in no_python_changes.stdout
+    documentation_only = _run_script(repository, "tools/pre_push_check.sh")
+    assert documentation_only.returncode == 0, (
+        documentation_only.stdout + documentation_only.stderr
+    )
+    assert "No changed .py files relative to origin/main" in documentation_only.stdout
+    assert "Checking " not in documentation_only.stdout
+    assert "Pyright mode:" not in documentation_only.stdout
+
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    modified_source.unlink()
+    _commit(repository, "delete Python file")
+    deletion_only = _run_script(repository, "tools/pre_push_check.sh")
+    assert deletion_only.returncode == 0, deletion_only.stdout + deletion_only.stderr
+    assert "No changed .py files relative to origin/main" in deletion_only.stdout
+    assert "Checking " not in deletion_only.stdout

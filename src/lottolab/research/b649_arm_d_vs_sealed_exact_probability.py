@@ -25,7 +25,7 @@ from typing import Final, cast
 import numpy as np
 
 from lottolab.application.b649_sealed_geometry_portfolio import canonical_portfolio_sha256
-from lottolab.research.b649_official_any_prize_exact_frozen import (
+from lottolab.research.b649_official_any_prize_exact import (
     BIG_LOTTO_DRAW_SIZE,
     BIG_LOTTO_POOL_SIZE,
     DrawMasks,
@@ -194,10 +194,10 @@ def verify_upstream_authority_file(upstream_path: Path | str | None = None) -> P
 
 
 def verify_evaluator_content_sha256(evaluator_path: Path | str | None = None) -> None:
-    """Verify the historical evaluator actually used by this frozen study."""
+    """Verify the b649_official_any_prize_exact.py source content digest."""
     if evaluator_path is None:
-        # This byte-for-byte copy preserves the original study's source pin.
-        evaluator_path = Path(__file__).parent / "b649_official_any_prize_exact_frozen.py"
+        # Resolve sibling module path relative to this file
+        evaluator_path = Path(__file__).parent / "b649_official_any_prize_exact.py"
     path = Path(evaluator_path)
     if not path.is_file():
         raise InconclusiveGateError(f"Exact evaluator file absent: {path}")

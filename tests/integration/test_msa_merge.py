@@ -8,8 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Generator
+from dataclasses import dataclass
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -20,23 +24,34 @@ from lottolab.interfaces.cli import replay_backfill as replay_cli
 from lottolab.interfaces.cli.replay_backfill import write_stage_merge_manifest
 
 TOOL = Path(__file__).resolve().parents[2] / "tools" / "msa_merge.py"
-HELPERS_SPEC = importlib.util.spec_from_file_location(
-    "g1_replay_helpers", Path(__file__).with_name("test_replay_backfill.py")
+HELPERS_LOADER = SourceFileLoader(
+    "g1_replay_helpers", str(Path(__file__).with_name("test_replay_backfill.py"))
 )
-assert HELPERS_SPEC and HELPERS_SPEC.loader
+HELPERS_SPEC = importlib.util.spec_from_loader(HELPERS_LOADER.name, HELPERS_LOADER)
+assert HELPERS_SPEC
 helpers = importlib.util.module_from_spec(HELPERS_SPEC)
 sys.modules[HELPERS_SPEC.name] = helpers
-HELPERS_SPEC.loader.exec_module(helpers)
-SPEC = importlib.util.spec_from_file_location("msa_merge", TOOL)
-assert SPEC and SPEC.loader
+HELPERS_LOADER.exec_module(helpers)
+LOADER = SourceFileLoader("msa_merge", str(TOOL))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+assert SPEC
 merge = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(merge)
+LOADER.exec_module(merge)
 SCRATCH = canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"
 pytestmark = pytest.mark.synthetic
 
 
+@dataclass(frozen=True)
+class MergeCase:
+    root: Path
+    source: Path
+    target: Path
+    manifest: Path
+    database_dir: Path
+
+
 @pytest.fixture
-def case(monkeypatch: pytest.MonkeyPatch):
+def case(monkeypatch: pytest.MonkeyPatch) -> Generator[MergeCase]:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="case-", dir=SCRATCH))
     try:
@@ -55,18 +70,21 @@ def case(monkeypatch: pytest.MonkeyPatch):
         database_dir.mkdir(parents=True)
         monkeypatch.setattr(merge, "canonical_project_root", lambda: root)
         monkeypatch.setattr(merge, "_registered_backfill_database", lambda: target)
-        monkeypatch.setattr(merge, "_verify_store_commit", lambda _: None)
-        monkeypatch.setattr(
-            merge, "verify_registry", lambda _: SimpleNamespace(status="OK", registry_sha256="test")
-        )
-        yield SimpleNamespace(
-            root=root, source=source, target=target, manifest=manifest, database_dir=database_dir
-        )
+
+        def verify_commit(_commit: str) -> None:
+            return None
+
+        def verify_registry(_root: Path) -> SimpleNamespace:
+            return SimpleNamespace(status="OK", registry_sha256="test")
+
+        monkeypatch.setattr(merge, "_verify_store_commit", verify_commit)
+        monkeypatch.setattr(merge, "verify_registry", verify_registry)
+        yield MergeCase(root, source, target, manifest, database_dir)
     finally:
         shutil.rmtree(root)
 
 
-def run_interactive(monkeypatch: pytest.MonkeyPatch, case, answer: str) -> int:
+def run_interactive(monkeypatch: pytest.MonkeyPatch, case: MergeCase, answer: str) -> int:
     master, slave = os.openpty()
     try:
         os.write(master, (answer + "\n").encode())
@@ -77,7 +95,7 @@ def run_interactive(monkeypatch: pytest.MonkeyPatch, case, answer: str) -> int:
         os.close(master)
 
 
-def test_non_tty_rejected_before_any_database_access(case):
+def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     before = case.target.read_bytes()
     completed = subprocess.run(
         [sys.executable, str(TOOL), "--source", str(case.source)],
@@ -92,7 +110,7 @@ def test_non_tty_rejected_before_any_database_access(case):
     assert not (case.database_dir / "backups").exists()
 
 
-def test_no_confirmation_no_backup(monkeypatch, case):
+def test_no_confirmation_no_backup(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> None:
     before = case.target.read_bytes()
     assert run_interactive(monkeypatch, case, "n") != 0
     assert case.target.read_bytes() == before
@@ -100,13 +118,15 @@ def test_no_confirmation_no_backup(monkeypatch, case):
     assert not (case.database_dir / "backups").exists()
 
 
-def test_merge_backup_readback_cleanup_and_log(monkeypatch, case):
+def test_merge_backup_readback_cleanup_and_log(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
     before = case.target.read_bytes()
     manifest = json.loads(case.manifest.read_text())
     original_readback = merge._readback
-    observed = []
+    observed: list[bool] = []
 
-    def check_readback(*args):
+    def check_readback(*args: Any) -> None:
         original_readback(*args)
         observed.append(True)
 
@@ -130,7 +150,9 @@ def test_merge_backup_readback_cleanup_and_log(monkeypatch, case):
     )
 
 
-def test_occupied_lease_rejected_immediately(monkeypatch, case, capsys):
+def test_occupied_lease_rejected_immediately(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
     locks = case.database_dir / "locks"
     locks.mkdir()
     (locks / f"{case.target.name}.lease.json").write_text('{"task_id":"other"}')
@@ -143,10 +165,12 @@ def test_occupied_lease_rejected_immediately(monkeypatch, case, capsys):
     assert not (case.database_dir / "backups").exists()
 
 
-def test_readback_failure_restores_exact_bytes(monkeypatch, case):
+def test_readback_failure_restores_exact_bytes(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
     before = case.target.read_bytes()
 
-    def fail(*args):
+    def fail(*args: Any) -> None:
         raise ValueError("injected readback mismatch")
 
     monkeypatch.setattr(merge, "_readback", fail)
@@ -157,7 +181,7 @@ def test_readback_failure_restores_exact_bytes(monkeypatch, case):
     assert len(list((case.database_dir / "backups").iterdir())) == 2
 
 
-def test_no_confirmation_bypass_flag(case):
+def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
     completed = subprocess.run(
         [sys.executable, str(TOOL), "--source", str(case.source), "--yes"],
         input="y\n",
@@ -169,12 +193,14 @@ def test_no_confirmation_bypass_flag(case):
     assert "unrecognized arguments" in completed.stderr
 
 
-def test_writer_lock_is_held_during_backup_and_api_readback(monkeypatch, case):
+def test_writer_lock_is_held_during_backup_and_api_readback(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
     original_backup = merge._backup
     original_readback = merge._readback
-    checked = []
+    checked: list[str] = []
 
-    def backup(*args):
+    def backup(*args: Any) -> str:
         with (
             pytest.raises(PermissionError, match="writer lock is held"),
             merge._acquire_writer_lock(case.target),
@@ -183,7 +209,7 @@ def test_writer_lock_is_held_during_backup_and_api_readback(monkeypatch, case):
         checked.append("backup")
         return original_backup(*args)
 
-    def readback(*args):
+    def readback(*args: Any) -> None:
         with (
             pytest.raises(PermissionError, match="writer lock is held"),
             merge._acquire_writer_lock(case.target),
@@ -198,17 +224,23 @@ def test_writer_lock_is_held_during_backup_and_api_readback(monkeypatch, case):
     assert checked == ["backup", "readback"]
 
 
-def test_old_cli_rejects_formal_stage_import(monkeypatch, case, capsys):
+def test_old_cli_rejects_formal_stage_import(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
     formal_target = case.database_dir / "formal.sqlite3"
     monkeypatch.setattr(replay_cli, "canonical_project_root", lambda: case.root)
-    monkeypatch.setattr(
-        replay_cli, "resolve_output_database", lambda *args, **kwargs: formal_target
-    )
+
+    def resolve_output(*_args: Any, **_kwargs: Any) -> Path:
+        return formal_target
+
+    monkeypatch.setattr(replay_cli, "resolve_output_database", resolve_output)
     assert replay_cli.main(["import-stage", "--source", str(case.source)]) != 0
     assert "must use tools/msa_merge.py" in capsys.readouterr().err
 
 
-def test_overlapping_cells_are_rejected_before_backup(monkeypatch, case):
+def test_overlapping_cells_are_rejected_before_backup(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
     replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
     before = case.target.read_bytes()
     assert run_interactive(monkeypatch, case, "y") != 0

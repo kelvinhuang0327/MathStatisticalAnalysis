@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Merge one verified replay stage into the registered database, with terminal approval."""
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import argparse
@@ -12,10 +14,13 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
+
+from fastapi.routing import APIRoute
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -59,16 +64,17 @@ def _readonly(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _stage_info(source: Path, manifest_path: Path) -> tuple[dict, str, str]:
+def _stage_info(source: Path, manifest_path: Path) -> tuple[dict[str, Any], str, str]:
     validate_database_path(source)
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage has SQLite sidecars; checkpoint it before merging")
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError("MERGE_PENDING.json is missing or a symlink")
     manifest_hash = _sha256(manifest_path)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
+    parsed: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
         raise ValueError("manifest must be an object")
+    manifest = cast(dict[str, Any], parsed)
     if manifest.get("manifest_version") != STAGE_MANIFEST_VERSION:
         raise ValueError("a versioned per-run stage manifest is required")
     if manifest.get("db_path") != str(source):
@@ -112,7 +118,7 @@ def _verify_store_commit(commit: str) -> None:
 
 
 @contextmanager
-def _lease(path: Path, task_id: str) -> Iterator[None]:
+def _lease(path: Path, task_id: str) -> Generator[None]:
     if path.parent.is_symlink():
         raise ValueError("lease directory is a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,7 +211,7 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
         raise RuntimeError("restore failed byte-for-byte verification")
 
 
-def _readback(source: Path, target: Path, manifest: dict, result: dict) -> None:
+def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any]) -> None:
     for table in _MERGE_TABLES:
         if result["added_rows"][table] != result["source_rows"][table]:
             raise ValueError(f"row increment mismatch: {table}")
@@ -224,14 +230,18 @@ def _readback(source: Path, target: Path, manifest: dict, result: dict) -> None:
     before = SQLiteBackfillStore(source, read_only=True)
     after = SQLiteBackfillStore(target, read_only=True)
     router = create_replay_backfill_router(after)
-    progress = next(route.endpoint for route in router.routes if route.name == "progress")
+    progress = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.name == "progress"
+    )
     api_runs = {run["run_id"] for run in after.list_runs()}
     for run_id in manifest["run_ids"]:
         if run_id not in api_runs or before.summary(run_id) != progress(run_id):
             raise ValueError(f"API readback differs for run {run_id}")
 
 
-def _append_log(path: Path, record: dict) -> None:
+def _append_log(path: Path, record: dict[str, Any]) -> None:
     if path.is_symlink():
         raise ValueError("merge log is a symlink")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)

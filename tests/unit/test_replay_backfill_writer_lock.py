@@ -124,14 +124,13 @@ def tmp_path():
 def fake_canonical_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     real_root = project_database_paths.canonical_project_root()
     original_boundary = replay_store.is_project_scratch_database_boundary
-    monkeypatch.setattr(
-        replay_store,
-        "is_project_scratch_database_boundary",
-        lambda path, ancestor: (
-            (ancestor == real_root and path.is_relative_to(real_root / ".task-data" / "_scratch"))
-            or original_boundary(path, ancestor)
-        ),
-    )
+
+    def scratch_boundary(path: Path, ancestor: Path) -> bool:
+        return (
+            ancestor == real_root and path.is_relative_to(real_root / ".task-data" / "_scratch")
+        ) or original_boundary(path, ancestor)
+
+    monkeypatch.setattr(replay_store, "is_project_scratch_database_boundary", scratch_boundary)
     project_root = tmp_path / "fake-canonical-project"
     database_directory = project_root / "data" / "databases"
     database_directory.mkdir(parents=True)

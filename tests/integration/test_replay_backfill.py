@@ -73,7 +73,7 @@ class Producer:
 
 @pytest.fixture(autouse=True)
 def isolate_project_database_registry(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: Any
 ) -> None:
     """Keep CLI registry resolution inside a disposable fake canonical project."""
     if request.node.name.startswith(("test_import_stage_", "test_export_and_import_stage_")):
@@ -107,7 +107,7 @@ def isolate_project_database_registry(
 
 
 @pytest.fixture
-def test_only_external_database_root(tmp_path: Path, request: pytest.FixtureRequest):
+def test_only_external_database_root(tmp_path: Path, request: Any):
     """Give CLI test injection a named root without depending on pytest's temp name."""
     if request.node.name.startswith(("test_import_stage_", "test_export_and_import_stage_")):
         scratch = canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"

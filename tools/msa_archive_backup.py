@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 import json
@@ -13,7 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -22,6 +24,7 @@ from typing import IO, Any, cast
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BACKUP_DIR = PROJECT_ROOT / "data" / "databases" / "backups"
 ARCHIVE_INDEX_NAME = "ARCHIVE_INDEX.json"
+LOCK_NAME = ".archive-index.lock"
 CHUNK_SIZE = 1024 * 1024
 
 
@@ -150,6 +153,35 @@ def _load_index(index_path: Path) -> tuple[dict[str, Any], bytes]:
     return typed_index, original
 
 
+@contextmanager
+def _archive_lock(backup_dir: Path) -> Generator[None]:
+    # Never unlink the lock: another process may already have its inode open.
+    fd = os.open(backup_dir / LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArchiveError("另一個封存正在執行") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _update_entry(index_path: Path, original_path: str, entry: dict[str, Any] | None) -> None:
+    index, _ = _load_index(index_path)
+    entries = cast(list[Any], index["entries"])
+    entries[:] = [
+        item
+        for item in entries
+        if not isinstance(item, dict)
+        or cast(dict[str, Any], item).get("original_path") != original_path
+    ]
+    if entry is not None:
+        entries.append(entry)
+    index["updated_at"] = _timestamp()
+    _atomic_write(index_path, _json_bytes(index))
+
+
 def _atomic_write(path: Path, payload: bytes) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
@@ -275,8 +307,8 @@ def preview(backup_dir: Path) -> int:
             print("  (none)")
         for item in candidates:
             metadata = item.lstat()
-            modified = datetime.fromtimestamp(metadata.st_mtime).astimezone().isoformat(
-                timespec="seconds"
+            modified = (
+                datetime.fromtimestamp(metadata.st_mtime).astimezone().isoformat(timespec="seconds")
             )
             archive_exists = (backup_dir / f"{item.name}.gz").exists()
             sidecar_exists = (backup_dir / f"{item.name}.original.sha256").exists()
@@ -357,7 +389,7 @@ def _metadata(
     }
 
 
-def execute_archive(
+def _execute_archive_locked(
     source: Path,
     backup_dir: Path,
     trash_dir: Path,
@@ -372,7 +404,7 @@ def execute_archive(
         archive = source.with_name(source.name + ".gz")
         sidecar = source.with_name(source.name + ".original.sha256")
         index_path = backup_dir / ARCHIVE_INDEX_NAME
-        index, index_original = _load_index(index_path)
+        index, _ = _load_index(index_path)
         original_relative_path = _relative_path(source.name)
         if archive.exists() or archive.is_symlink():
             raise ArchiveError(f"refusing to overwrite existing archive: {archive}")
@@ -451,15 +483,13 @@ def execute_archive(
                 "gzip_test": "PASS",
                 "status": "COMPRESSED_AND_VERIFIED_AFTER_OWNER_CONFIRMATION",
             }
-            index["updated_at"] = archived_at
-            index["entries"].append(entry)
             with sidecar.open("xb") as sidecar_file:
                 sidecar_created = True
                 sidecar_file.write(_json_bytes(initial_metadata))
                 sidecar_file.flush()
                 os.fsync(sidecar_file.fileno())
             index_updated = True
-            _atomic_write(index_path, _json_bytes(index))
+            _update_entry(index_path, original_relative_path, entry)
             if _stat_identity(source_before) != _stat_identity(source.stat()):
                 raise ArchiveError("source file changed before it could be moved to Trash")
             os.rename(source, trash_path)
@@ -486,9 +516,8 @@ def execute_archive(
             entry["decompressed_sha256_matches_original"] = True
             entry["gzip_test"] = "PASS"
             entry["status"] = "COMPRESSED_AND_VERIFIED_AFTER_OWNER_CONFIRMATION"
-            index["updated_at"] = source_removed_at
             _atomic_write(sidecar, _json_bytes(final_metadata))
-            _atomic_write(index_path, _json_bytes(index))
+            _update_entry(index_path, original_relative_path, entry)
             print(f"Original SHA-256: {original_sha256}", file=output)
             print(f"Gzip SHA-256: {archive_sha256}", file=output)
             print(f"Verified gzip: {archive}", file=output)
@@ -514,7 +543,7 @@ def execute_archive(
                     rollback_errors.append(f"could not restore original from Trash: {exc}")
             if index_updated:
                 try:
-                    _atomic_write(index_path, index_original)
+                    _update_entry(index_path, original_relative_path, None)
                 except OSError as exc:
                     rollback_errors.append(f"could not restore ARCHIVE_INDEX.json: {exc}")
             if sidecar_created:
@@ -537,11 +566,106 @@ def execute_archive(
         return 1
 
 
+def execute_archive(
+    source: Path,
+    backup_dir: Path,
+    trash_dir: Path,
+    *,
+    confirm: Callable[[str], str],
+    output: IO[str],
+    available_bytes: Callable[[Path], int] | None = None,
+) -> int:
+    try:
+        with _archive_lock(backup_dir):
+            return _execute_archive_locked(
+                source,
+                backup_dir,
+                trash_dir,
+                confirm=confirm,
+                output=output,
+                available_bytes=available_bytes,
+            )
+    except (OSError, ArchiveError) as exc:
+        print(f"ERROR: {exc}", file=output)
+        return 1
+
+
+def _repair_candidates(backup_dir: Path, output: IO[str]) -> list[dict[str, Any]]:
+    index, _ = _load_index(backup_dir / ARCHIVE_INDEX_NAME)
+    candidates: list[dict[str, Any]] = []
+    for sidecar in sorted(backup_dir.glob("*.sqlite3.original.sha256")):
+        original_name = sidecar.name.removesuffix(".original.sha256")
+        original_path = _relative_path(original_name)
+        archive = backup_dir / (original_name + ".gz")
+        if _indexed_original(index, original_path) or not archive.is_file() or archive.is_symlink():
+            continue
+        try:
+            if sidecar.is_symlink() or not sidecar.is_file():
+                raise ArchiveError("sidecar is not a regular file")
+            record: Any = json.loads(sidecar.read_bytes())
+            if not isinstance(record, dict):
+                raise ArchiveError("sidecar is not a JSON object")
+            metadata = cast(dict[str, Any], record)
+            if metadata.get("original_path") != original_path or metadata.get(
+                "archive_path"
+            ) != _relative_path(archive.name):
+                raise ArchiveError("sidecar paths do not match the archive")
+            actual_hash = _sha256_file(archive)
+            if actual_hash != metadata.get("archive_sha256"):
+                raise ArchiveError(f"SHA-256 mismatch (actual {actual_hash})")
+            print(f"  {original_name} | SHA-256 matches: {actual_hash}", file=output)
+            candidates.append(metadata)
+        except (OSError, ValueError, ArchiveError) as exc:
+            print(f"  {original_name} | SKIPPED: {exc}", file=output)
+    print(f"Repairable entries: {len(candidates)}", file=output)
+    return candidates
+
+
+def repair_index(
+    backup_dir: Path, *, execute: bool, confirm: Callable[[str], str], output: IO[str]
+) -> int:
+    try:
+        if not execute:
+            _repair_candidates(backup_dir, output)
+            return 0
+        with _archive_lock(backup_dir):
+            candidates = _repair_candidates(backup_dir, output)
+            if not candidates:
+                return 0
+            if confirm("Type exactly y to repair the archive index: ") != "y":
+                print("Cancelled; no index changes.", file=output)
+                return 1
+            index_path = backup_dir / ARCHIVE_INDEX_NAME
+            index, original = _load_index(index_path)
+            backup_path = (
+                backup_dir
+                / f"{ARCHIVE_INDEX_NAME}.backup-{datetime.now().strftime('%Y%m%dT%H%M%S%f')}"
+            )
+            with backup_path.open("xb") as backup:
+                backup.write(original)
+                backup.flush()
+                os.fsync(backup.fileno())
+            entries = cast(list[Any], index["entries"])
+            for entry in candidates:
+                if not _indexed_original(index, str(entry["original_path"])):
+                    entries.append(entry)
+            index["updated_at"] = _timestamp()
+            _atomic_write(index_path, _json_bytes(index))
+            print(f"Index backup: {backup_path}", file=output)
+            print(f"Repaired entries: {len(candidates)}", file=output)
+            return 0
+    except (OSError, ArchiveError) as exc:
+        print(f"ERROR: {exc}", file=output)
+        return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--execute",
         metavar="FILE",
+        nargs="?",
+        const="",
         help="archive one first-level .sqlite3 backup after interactive confirmation",
     )
     parser.add_argument(
@@ -549,7 +673,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         help="preview-only alternate backup directory (for read-only validation)",
     )
+    parser.add_argument(
+        "--repair-index", action="store_true", help="preview or repair missing index records"
+    )
     args = parser.parse_args(argv)
+    if args.repair_index:
+        if args.execute not in (None, ""):
+            parser.error("--repair-index --execute does not take a file")
+        if args.execute is not None:
+            if args.backup_dir is not None:
+                print("ERROR: --backup-dir is permitted only for preview.", file=sys.stderr)
+                return 1
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                print("ERROR: --execute requires an interactive terminal.", file=sys.stderr)
+                return 1
+        return repair_index(
+            args.backup_dir or BACKUP_DIR,
+            execute=args.execute is not None,
+            confirm=input,
+            output=sys.stdout,
+        )
+    if args.execute == "":
+        parser.error("--execute requires FILE unless --repair-index is used")
     if args.execute is None:
         return preview(args.backup_dir or BACKUP_DIR)
     if args.backup_dir is not None:

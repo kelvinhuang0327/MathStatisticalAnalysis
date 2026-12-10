@@ -225,6 +225,7 @@ from lottolab.interfaces.cli.research_backtest_runner import (
     run_biglotto_research_backtest_command,
 )
 from lottolab.interfaces.cli.research_store import research_store_command
+from lottolab.interfaces.cli.t539_best_layout import t539_best_layout_command
 from lottolab.interfaces.cli.t539_p638_schedule_certificate import (
     t539_p638_schedule_certificate_command,
 )
@@ -246,6 +247,7 @@ app.command("replay-predictions")(replay_predictions_command)
 app.command("register-pre-outcome-target")(register_pre_outcome_target_command)
 app.command("supplement-future-draw-identity")(supplement_future_draw_identity_command)
 app.command("t539-p638-schedule-certificate")(t539_p638_schedule_certificate_command)
+app.command("t539-best-layout")(t539_best_layout_command)
 app.command("b649-certified-k3")(b649_certified_k3_command)
 app.command("b649-canonical-schedule-authority-sync")(
     b649_canonical_schedule_authority_sync_command

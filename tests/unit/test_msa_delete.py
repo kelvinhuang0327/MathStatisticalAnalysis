@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1643,3 +1644,258 @@ def test_batch_rejects_relative_target_paths(tmp_path: Path) -> None:
     assert status == 2
     assert "不是絕對路徑" in output.getvalue()
     assert not context.log_root.exists()
+
+
+def _merge_pending_fixture(
+    context: Context, *, nested_marker: bool = False
+) -> tuple[Path, Path, Path]:
+    scratch_root = (context.main_checkout or context.repo) / ".task-data" / "_scratch"
+    stage_folder = scratch_root / "pending-stage"
+    marker_parent = stage_folder / "nested" if nested_marker else stage_folder
+    marker_parent.mkdir(parents=True, exist_ok=True)
+    marker = marker_parent / "MERGE_PENDING.json"
+    marker.write_text('{"status":"MERGE_PENDING"}\n', encoding="utf-8")
+    stage_db = stage_folder / "stage.sqlite"
+    stage_db.write_bytes(b"synthetic stage database")
+    return stage_folder, marker, stage_db
+
+
+def _age_merge_pending_folder(folder: Path) -> None:
+    old_ns = time.time_ns() - 3 * 24 * 60 * 60 * 1_000_000_000
+    for current, directories, filenames in os.walk(folder):
+        current_path = Path(current)
+        for filename in filenames:
+            _set_mtime(current_path / filename, old_ns)
+        for directory in directories:
+            _set_mtime(current_path / directory, old_ns)
+        _set_mtime(current_path, old_ns)
+
+
+def _write_merge_pending_audit(
+    context: Context,
+    marker: Path,
+    stage_db: Path,
+    *,
+    entry_overrides: dict[str, object] | None = None,
+    top_overrides: dict[str, object] | None = None,
+    omit_entry_field: str | None = None,
+    omit_top_field: str | None = None,
+) -> Path:
+    formal_db = context.repo / "formal.db"
+    formal_db.write_bytes(b"synthetic formal database")
+    entry: dict[str, object] = {
+        "merge_pending_json": str(marker.resolve()),
+        "stage_db": str(stage_db.resolve()),
+        "stage_db_sha256": hashlib.sha256(stage_db.read_bytes()).hexdigest(),
+        "stage_cells": 2,
+        "cells_found_in_formal": 2,
+        "all_cells_in_formal": True,
+    }
+    entry.update(entry_overrides or {})
+    if omit_entry_field:
+        entry.pop(omit_entry_field, None)
+    payload: dict[str, object] = {
+        "format_version": 1,
+        "formal_db": str(formal_db.resolve()),
+        "formal_db_sha256": hashlib.sha256(formal_db.read_bytes()).hexdigest(),
+        "generated_at": "2026-12-10T12:00:00+08:00",
+        "entries": [entry],
+    }
+    payload.update(top_overrides or {})
+    if omit_top_field:
+        payload.pop(omit_top_field, None)
+    payload = json.loads(json.dumps(payload))
+    audit_path = (
+        (context.main_checkout or context.repo)
+        / ".task-data"
+        / "_scratch"
+        / "merge_pending_audit"
+        / "merged_verified.json"
+    )
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    audit_path.write_text(json.dumps(payload), encoding="utf-8")
+    return audit_path
+
+
+def test_merge_pending_below_target_blocks_preview(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target, marker, _stage_db = _merge_pending_fixture(context, nested_marker=True)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+def test_merge_pending_ancestor_blocks_stage_database_target(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, stage_db = _merge_pending_fixture(context)
+
+    decision = context.manager().evaluate(str(stage_db))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+def test_matching_merge_pending_audit_preserves_original_delete_decision(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    _write_merge_pending_audit(context, marker, stage_db)
+    _age_merge_pending_folder(stage_folder)
+
+    decision = context.manager().evaluate(str(stage_folder))
+
+    assert decision.allowed
+    assert decision.action == "trash_directory"
+    assert decision.reason == (
+        "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
+        "均已檢查，沒有重疊；將移到 Trash。"
+    )
+
+
+@pytest.mark.parametrize(
+    "entry_overrides",
+    [
+        pytest.param({"stage_db_sha256": "0" * 64}, id="hash-mismatch"),
+        pytest.param({"all_cells_in_formal": False}, id="not-all-cells"),
+        pytest.param(
+            {"cells_found_in_formal": 1}, id="count-mismatch"
+        ),
+        pytest.param(
+            {"stage_cells": 0, "cells_found_in_formal": 0}, id="zero-count"
+        ),
+    ],
+)
+def test_merge_pending_audit_rejects_unverified_entries(
+    tmp_path: Path,
+    entry_overrides: dict[str, object],
+) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    _write_merge_pending_audit(
+        context, marker, stage_db, entry_overrides=entry_overrides
+    )
+
+    decision = context.manager().evaluate(str(stage_folder))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+@pytest.mark.parametrize(
+    "audit_problem",
+    [
+        pytest.param("missing", id="missing"),
+        pytest.param("invalid-json", id="invalid-json"),
+        pytest.param("wrong-version", id="wrong-version"),
+        pytest.param("missing-top-field", id="missing-top-field"),
+        pytest.param("missing-entry-field", id="missing-entry-field"),
+    ],
+)
+def test_merge_pending_audit_blocks_when_manifest_is_unavailable_or_invalid(
+    tmp_path: Path, audit_problem: str
+) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    audit_path = (
+        context.repo
+        / ".task-data"
+        / "_scratch"
+        / "merge_pending_audit"
+        / "merged_verified.json"
+    )
+    if audit_problem == "invalid-json":
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_path.write_text("{broken", encoding="utf-8")
+    elif audit_problem == "wrong-version":
+        _write_merge_pending_audit(
+            context, marker, stage_db, top_overrides={"format_version": 2}
+        )
+    elif audit_problem == "missing-top-field":
+        _write_merge_pending_audit(context, marker, stage_db, omit_top_field="entries")
+    elif audit_problem == "missing-entry-field":
+        _write_merge_pending_audit(
+            context,
+            marker,
+            stage_db,
+            omit_entry_field="cells_found_in_formal",
+        )
+
+    decision = context.manager().evaluate(str(stage_folder))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+def test_merge_pending_blocks_execute_without_moving_target(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target, marker, _stage_db = _merge_pending_fixture(context)
+    output = io.StringIO()
+
+    status = context.manager().run(
+        str(target),
+        execute=True,
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert target.is_dir()
+    assert not context.trash.exists()
+    assert f"含待合併暫存庫：{marker.resolve()}" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED"
+
+
+def test_merge_pending_is_rechecked_before_single_target_execute(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    scratch_root = context.repo / ".task-data" / "_scratch"
+    stage_folder = scratch_root / "late-pending-stage"
+    stage_folder.mkdir(parents=True)
+    target = stage_folder / "stage.sqlite"
+    target.write_bytes(b"keep")
+    _age_merge_pending_folder(stage_folder)
+    marker = stage_folder / "MERGE_PENDING.json"
+    output = io.StringIO()
+
+    class MarkingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            marker.write_text('{"status":"MERGE_PENDING"}\n', encoding="utf-8")
+            return super().readline(size)
+
+    status = context.manager().run(
+        str(target),
+        execute=True,
+        stdin=MarkingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert target.read_bytes() == b"keep"
+    assert not context.trash.exists()
+    assert f"含待合併暫存庫：{marker.resolve()}" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "BLOCKED_ON_RECHECK"
+    ]
+
+
+def test_target_without_merge_pending_keeps_original_decision(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "ordinary-folder"
+    target.mkdir()
+    (target / "value.txt").write_text("ordinary", encoding="utf-8")
+    _age_merge_pending_folder(target)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert decision.allowed
+    assert decision.action == "trash_directory"
+    assert decision.reason == (
+        "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
+        "均已檢查，沒有重疊；將移到 Trash。"
+    )

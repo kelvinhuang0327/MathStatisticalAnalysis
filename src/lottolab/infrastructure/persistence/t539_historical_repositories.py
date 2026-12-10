@@ -244,7 +244,6 @@ def _read_only_connection(database: Path) -> Generator[sqlite3.Connection]:
     try:
         try:
             connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-            connection.execute("PRAGMA query_only = ON")
             table_names = {
                 str(row[0])
                 for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -253,6 +252,9 @@ def _read_only_connection(database: Path) -> Generator[sqlite3.Connection]:
                 raise T539HistoricalResultsUnavailableError(
                     "T539 Wave 1 database is missing required tables"
                 )
+            if "extension_lineage" in table_names:
+                install_t539_extension_views(connection)
+            connection.execute("PRAGMA query_only = ON")
         except sqlite3.Error as exc:
             raise T539HistoricalResultsUnavailableError(
                 "cannot verify the T539 Wave 1 database safely"
@@ -260,6 +262,58 @@ def _read_only_connection(database: Path) -> Generator[sqlite3.Connection]:
         yield connection
     finally:
         connection.close()
+
+
+def install_t539_extension_views(connection: sqlite3.Connection) -> None:
+    """Expose an extension and its parent as one logical run in memory only."""
+    connection.execute("PRAGMA temp_store = MEMORY")
+    for table in ("prediction_tickets", "prediction_scores", "failure_ledger", "target_completion"):
+        columns = [str(row[1]) for row in connection.execute(f"PRAGMA main.table_info({table})")]
+        if not columns or columns[0] != "run_id":
+            raise T539HistoricalResultsUnavailableError("invalid T539 extension schema")
+        rest = ", ".join(f'parent."{column}"' for column in columns[1:])
+        connection.execute(
+            f"CREATE TEMP VIEW {table} AS "
+            f"SELECT * FROM main.{table} UNION ALL "
+            f"SELECT lineage.run_id, {rest} FROM main.{table} parent "
+            "JOIN main.extension_lineage lineage ON parent.run_id = lineage.parent_run_id"
+        )
+    connection.execute(
+        """CREATE TEMP VIEW strategy_coverage AS
+        SELECT coverage.* FROM main.strategy_coverage coverage
+        WHERE NOT EXISTS (SELECT 1 FROM main.extension_lineage lineage
+                          WHERE lineage.run_id = coverage.run_id)
+        UNION ALL
+        SELECT child.run_id, child.strategy_id, child.strategy_version, child.lottery_type,
+               child.native_ticket_count, child.min_history, parent.first_eligible_target_draw_id,
+               parent.expected_target_draw_count + child.expected_target_draw_count,
+               parent.processed_target_draw_count + child.processed_target_draw_count,
+               parent.successful_target_draw_count + child.successful_target_draw_count,
+               parent.failed_target_draw_count + child.failed_target_draw_count,
+               CASE WHEN parent.status = 'COMPLETE' AND child.status = 'COMPLETE'
+                    THEN 'COMPLETE' ELSE 'PARTIAL' END
+        FROM main.strategy_coverage child
+        JOIN main.extension_lineage lineage ON child.run_id = lineage.run_id
+        JOIN main.strategy_coverage parent ON parent.run_id = lineage.parent_run_id
+          AND parent.strategy_id = child.strategy_id
+          AND parent.strategy_version = child.strategy_version"""
+    )
+
+
+def t539_run_draw_boundary(connection: sqlite3.Connection, run_id: object) -> int:
+    """Exclude draws appended after a parent run, including on its as-of date."""
+    if not connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='extension_lineage'"
+    ).fetchone():
+        return 2**63 - 1
+    row = connection.execute(
+        "SELECT MIN(d.draw_order) FROM main.extension_lineage l "
+        "JOIN main.strategy_coverage c ON c.run_id=l.run_id "
+        "JOIN main.source_draws d ON d.draw_id=c.first_eligible_target_draw_id "
+        "WHERE l.parent_run_id=?",
+        (run_id,),
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 2**63 - 1
 
 
 def verify_schema_read_only(database: Path) -> bool:
@@ -416,7 +470,7 @@ class SQLiteT539HistoricalQueryRepository:
                 "SELECT run_id, schema_version, lottery_type, source_endpoint, source_sha256, "
                 "as_of_date, adapter_source_commit, status, strategy_set_json "
                 "FROM run_metadata "
-                "ORDER BY run_id ASC LIMIT ? OFFSET ?",
+                "ORDER BY as_of_date DESC, run_id ASC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
             items = tuple(self._row_to_run_summary(connection, row) for row in rows)
@@ -439,7 +493,11 @@ class SQLiteT539HistoricalQueryRepository:
         strategy_count = _scalar(
             connection, "SELECT COUNT(*) FROM strategy_coverage WHERE run_id = ?", (run_id,)
         )
-        draw_count = _scalar(connection, "SELECT COUNT(*) FROM source_draws")
+        boundary = t539_run_draw_boundary(connection, run_id)
+        draw_count = _scalar(
+            connection, "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
+            (as_of_date, boundary),
+        )
         eligible_target_count = _scalar(
             connection, "SELECT COUNT(*) FROM target_completion WHERE run_id = ?", (run_id,)
         )
@@ -450,10 +508,14 @@ class SQLiteT539HistoricalQueryRepository:
             connection, "SELECT COUNT(*) FROM failure_ledger WHERE run_id = ?", (run_id,)
         )
         first = connection.execute(
-            "SELECT draw_id, draw_date FROM source_draws ORDER BY draw_order ASC LIMIT 1"
+            "SELECT draw_id, draw_date FROM source_draws WHERE draw_date <= ? AND draw_order < ? "
+            "ORDER BY draw_order ASC LIMIT 1",
+            (as_of_date, boundary),
         ).fetchone()
         last = connection.execute(
-            "SELECT draw_id, draw_date FROM source_draws ORDER BY draw_order DESC LIMIT 1"
+            "SELECT draw_id, draw_date FROM source_draws WHERE draw_date <= ? AND draw_order < ? "
+            "ORDER BY draw_order DESC LIMIT 1",
+            (as_of_date, boundary),
         ).fetchone()
         return T539RunSummary(
             run_id=_text(run_id),
@@ -503,15 +565,22 @@ class SQLiteT539HistoricalQueryRepository:
 
     def list_draws(self, run_id: str, *, limit: int, offset: int) -> T539DrawPage | None:
         with _read_only_connection(self._database) as connection:
-            if connection.execute(
-                "SELECT 1 FROM run_metadata WHERE run_id = ?", (run_id,)
-            ).fetchone() is None:
+            metadata = connection.execute(
+                "SELECT as_of_date FROM run_metadata WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if metadata is None:
                 return None
-            total_count = _scalar(connection, "SELECT COUNT(*) FROM source_draws")
+            boundary = t539_run_draw_boundary(connection, run_id)
+            total_count = _scalar(
+                connection,
+                "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
+                (metadata[0], boundary),
+            )
             rows = connection.execute(
                 "SELECT draw_id, draw_date, main_numbers_json FROM source_draws "
+                "WHERE draw_date <= ? AND draw_order < ? "
                 "ORDER BY draw_order ASC LIMIT ? OFFSET ?",
-                (limit, offset),
+                (metadata[0], boundary, limit, offset),
             ).fetchall()
         return T539DrawPage(
             run_id=run_id,
@@ -530,13 +599,15 @@ class SQLiteT539HistoricalQueryRepository:
 
     def get_draw(self, run_id: str, draw_id: str) -> T539DrawRecord | None:
         with _read_only_connection(self._database) as connection:
-            if connection.execute(
-                "SELECT 1 FROM run_metadata WHERE run_id = ?", (run_id,)
-            ).fetchone() is None:
+            metadata = connection.execute(
+                "SELECT as_of_date FROM run_metadata WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if metadata is None:
                 return None
             row = connection.execute(
-                "SELECT draw_id, draw_date, main_numbers_json FROM source_draws WHERE draw_id = ?",
-                (draw_id,),
+                "SELECT draw_id, draw_date, main_numbers_json FROM source_draws "
+                "WHERE draw_id = ? AND draw_date <= ? AND draw_order < ?",
+                (draw_id, metadata[0], t539_run_draw_boundary(connection, run_id)),
             ).fetchone()
         if row is None:
             return None
@@ -743,7 +814,9 @@ class SQLiteT539HistoricalQueryRepository:
             status=_text(status),
             native_ticket_count=_db_int(native_ticket_count),
             tickets=tickets,
-            target_success=_text(status) == "SUCCESS",
+            target_success=(
+                any(ticket.is_winner for ticket in tickets) if status == "SUCCESS" else None
+            ),
         )
 
     def _row_to_ticket_record(self, row: Sequence[object]) -> T539TicketRecord:

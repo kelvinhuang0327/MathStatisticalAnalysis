@@ -23,6 +23,10 @@ from lottolab.domain.prize_evaluation import (
     evaluate_daily_539_ticket,
     evaluate_power_lotto_ticket,
 )
+from lottolab.infrastructure.persistence.t539_historical_repositories import (
+    install_t539_extension_views,
+    t539_run_draw_boundary,
+)
 
 BUSY_TIMEOUT_MS = 5_000
 
@@ -71,6 +75,10 @@ def _read_only_connection(database: Path) -> Generator[sqlite3.Connection]:
             "multi-window replay source cannot be opened read-only"
         ) from exc
     try:
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extension_lineage'"
+        ).fetchone():
+            install_t539_extension_views(connection)
         connection.execute("PRAGMA query_only = ON")
         yield connection
     except sqlite3.Error as exc:
@@ -187,7 +195,7 @@ class SQLiteMultiWindowSuccessSourceReader:
         metadata = connection.execute(
             """
             SELECT schema_version, lottery_type, source_sha256, adapter_source_commit,
-                   strategy_set_json, status
+                   strategy_set_json, status, as_of_date
             FROM run_metadata WHERE run_id = ?
             """,
             (run_id,),
@@ -226,7 +234,13 @@ class SQLiteMultiWindowSuccessSourceReader:
             raise MultiWindowSuccessResultsUnavailableError(
                 "T539 replay contains failed normal evidence"
             )
-        draw_count = _count(connection, "SELECT COUNT(*) FROM source_draws")
+        as_of_date = _text(metadata[6], "T539 as_of_date")
+        draw_count = _count(
+            connection,
+            "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
+            as_of_date,
+            t539_run_draw_boundary(connection, run_id),
+        )
         observations = self._read_t539_observations(connection, run_id, strategy_metadata)
         strategies = tuple(
             StrategySource(

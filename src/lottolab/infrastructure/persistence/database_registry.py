@@ -210,6 +210,13 @@ def install_read(
     source_path = _prepare_install_source(project_root, source_file)
     old_info = _inspect_database(old_path)
     source_info = _inspect_database(source_path)
+    if old_info.sha256 == source_info.sha256:
+        raise RegistryError(
+            f"read_databases key {key} is already bound to {old_filename} "
+            f"with sha256 {old_info.sha256}; no changes were made.",
+            status="ALREADY_INSTALLED",
+            exit_code=0,
+        )
     added_tables = _require_same_tables(old_info, source_info)
     _require_install_space(database_directory(project_root), source_info.size_bytes)
     new_filename = _new_read_database_filename(

@@ -583,6 +583,44 @@ def test_install_read_y_copies_switches_and_records_verified_change(
     assert "old sha256:" in output and "new sha256:" in output
 
 
+def test_install_read_same_content_is_noop_without_confirmation(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    registry_file = registry.registry_path(fake_project)
+    changelog_file = registry.changelog_path(fake_project)
+    directory = registry.database_directory(fake_project)
+    current_filename = json.loads(registry_file.read_text(encoding="utf-8"))["read_databases"][
+        "LOTTOLAB_TEST_DB"
+    ]
+    before_registry = registry_file.read_bytes()
+    before_changelog = changelog_file.read_bytes()
+    before_filenames = {path.name for path in directory.iterdir()}
+    source_sha256 = hashlib.sha256(source_database.read_bytes()).hexdigest()
+
+    def fail_confirmation(_prompt: str) -> str:
+        pytest.fail("confirmation must not be requested for identical database content")
+
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", fail_confirmation)
+    with pytest.raises(registry.RegistryError) as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert error.value.status == "ALREADY_INSTALLED"
+    assert error.value.exit_code == 0
+    assert "LOTTOLAB_TEST_DB" in str(error.value)
+    assert current_filename in str(error.value)
+    assert source_sha256 in str(error.value)
+    assert "no changes were made" in str(error.value)
+    assert current_filename != old_database.name
+    assert registry_file.read_bytes() == before_registry
+    assert changelog_file.read_bytes() == before_changelog
+    assert {path.name for path in directory.iterdir()} == before_filenames
+
+
 def test_install_read_non_y_leaves_all_files_unchanged(
     fake_project: Path,
     tmp_path: Path,
@@ -807,6 +845,41 @@ def test_install_read_noninteractive_rejects_without_writes(
         registry.REGISTRY_FILENAME,
         registry.CHANGELOG_FILENAME,
     }
+
+
+def test_install_read_same_content_is_noop_with_noninteractive_stdin(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+    registry_file = registry.registry_path(fake_project)
+    changelog_file = registry.changelog_path(fake_project)
+    directory = registry.database_directory(fake_project)
+    current_filename = json.loads(registry_file.read_text(encoding="utf-8"))["read_databases"][
+        "LOTTOLAB_TEST_DB"
+    ]
+    before_registry = registry_file.read_bytes()
+    before_changelog = changelog_file.read_bytes()
+    before_filenames = {path.name for path in directory.iterdir()}
+    monkeypatch.setattr(registry, "_stdin_is_interactive", lambda: False)
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _reject_confirmation)
+    monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
+    monkeypatch.setattr(project_database_paths, "PROJECT_ROOT", fake_project)
+
+    result = CliRunner().invoke(
+        main_app,
+        ["db-registry", "install-read", "LOTTOLAB_TEST_DB", str(source_database)],
+        input="",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "ALREADY_INSTALLED" in result.output
+    assert current_filename in result.output
+    assert registry_file.read_bytes() == before_registry
+    assert changelog_file.read_bytes() == before_changelog
+    assert {path.name for path in directory.iterdir()} == before_filenames
 
 
 def test_install_read_rejects_unknown_key_and_symlink_source(
@@ -1386,6 +1459,30 @@ def test_cli_install_read_and_set_read_commands(
     current = json.loads(registry.registry_path(fake_project).read_text(encoding="utf-8"))
     assert current["read_databases"]["LOTTOLAB_TEST_DB"] == old_database.name
     assert registry.verify_registry(fake_project).status == "OK"
+
+
+def test_cli_install_read_same_content_reports_already_installed(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+    monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
+    monkeypatch.setattr(project_database_paths, "PROJECT_ROOT", fake_project)
+
+    result = CliRunner().invoke(
+        main_app,
+        ["db-registry", "install-read", "LOTTOLAB_TEST_DB", str(source_database)],
+        input="y\n",
+    )
+
+    current_filename = json.loads(
+        registry.registry_path(fake_project).read_text(encoding="utf-8")
+    )["read_databases"]["LOTTOLAB_TEST_DB"]
+    assert result.exit_code == 0, result.output
+    assert "ALREADY_INSTALLED" in result.output
+    assert current_filename in result.output
 
 
 def test_cli_write_lease_conflict_uses_dedicated_exit_code(

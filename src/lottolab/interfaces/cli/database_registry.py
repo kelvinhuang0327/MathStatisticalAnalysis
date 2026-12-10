@@ -114,7 +114,8 @@ def install_read_command(
         _fail(exc)
     typer.echo(
         f"status=RECORDED operation=install-read before_sha256={result.before_sha256} "
-        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'} "
+        f"added_tables={','.join(result.added_tables) or 'none'}"
     )
 
 
@@ -140,7 +141,8 @@ def set_read_command(
         _fail(exc)
     typer.echo(
         f"status=RECORDED operation=set-read before_sha256={result.before_sha256} "
-        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'} "
+        f"added_tables={','.join(result.added_tables) or 'none'}"
     )
 
 

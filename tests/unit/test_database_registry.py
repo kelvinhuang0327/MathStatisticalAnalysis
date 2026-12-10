@@ -80,6 +80,42 @@ def _write_sqlite_database(path: Path, *, table_name: str = "draws") -> Path:
     return path
 
 
+def _write_sqlite_database_with_tables(path: Path, table_names: tuple[str, ...]) -> Path:
+    connection = sqlite3.connect(path)
+    try:
+        for table_name in table_names:
+            connection.execute(f'CREATE TABLE "{table_name}" (draw_id INTEGER PRIMARY KEY)')
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
+def _add_sqlite_table(path: Path, table_name: str) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(f'CREATE TABLE "{table_name}" (draw_id INTEGER PRIMARY KEY)')
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _prepare_cli_table_switch(
+    fake_project: Path,
+    tmp_path: Path,
+    *,
+    operation: str,
+    new_tables: tuple[str, ...],
+) -> tuple[Path, Path]:
+    old_database, _source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    _add_sqlite_table(old_database, "metadata")
+    if operation == "install-read":
+        candidate_path = tmp_path / "candidate.sqlite3"
+    else:
+        candidate_path = registry.database_directory(fake_project) / "candidate.sqlite3"
+    return old_database, _write_sqlite_database_with_tables(candidate_path, new_tables)
+
+
 def _prepare_read_database_pair(fake_project: Path, tmp_path: Path) -> tuple[Path, Path]:
     database_directory = registry.database_directory(fake_project)
     old_database = _write_sqlite_database(database_directory / "test.sqlite3")
@@ -625,6 +661,127 @@ def test_install_read_rejects_table_set_mismatch(fake_project: Path, tmp_path: P
         registry.install_read(fake_project, "LOTTOLAB_TEST_DB", mismatched)
 
     assert error.value.status == "DATABASE_TABLES_MISMATCH"
+
+
+@pytest.mark.parametrize("operation", ["install-read", "set-read"])
+def test_read_switch_allows_added_tables_and_records_them(
+    operation: str,
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, candidate = _prepare_cli_table_switch(
+        fake_project,
+        tmp_path,
+        operation=operation,
+        new_tables=("draws", "metadata", "extension_lineage"),
+    )
+    monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
+    result = CliRunner().invoke(
+        main_app,
+        [
+            "db-registry",
+            operation,
+            "LOTTOLAB_TEST_DB",
+            str(candidate) if operation == "install-read" else candidate.name,
+        ],
+        input="y\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("added_tables=extension_lineage") >= 2
+    assert any(
+        "status=RECORDED operation=" in line
+        and "added_tables=extension_lineage" in line
+        for line in result.output.splitlines()
+    )
+    row = json.loads(
+        registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert row["added_tables"] == ["extension_lineage"]
+
+
+@pytest.mark.parametrize("operation", ["install-read", "set-read"])
+def test_read_switch_rejects_missing_old_tables_without_registry_write(
+    operation: str,
+    fake_project: Path,
+    tmp_path: Path,
+) -> None:
+    _old_database, candidate = _prepare_cli_table_switch(
+        fake_project,
+        tmp_path,
+        operation=operation,
+        new_tables=("draws",),
+    )
+    registry_file = registry.registry_path(fake_project)
+    changelog = registry.changelog_path(fake_project)
+    before_registry = registry_file.read_bytes()
+    before_changelog = changelog.read_bytes()
+
+    with pytest.raises(registry.RegistryError, match="metadata") as error:
+        if operation == "install-read":
+            registry.install_read(fake_project, "LOTTOLAB_TEST_DB", candidate)
+        else:
+            registry.set_read(fake_project, "LOTTOLAB_TEST_DB", candidate.name)
+
+    assert error.value.status == "DATABASE_TABLES_MISMATCH"
+    assert registry_file.read_bytes() == before_registry
+    assert changelog.read_bytes() == before_changelog
+
+
+@pytest.mark.parametrize("operation", ["install-read", "set-read"])
+def test_read_switch_rejects_removed_and_replaced_table(
+    operation: str,
+    fake_project: Path,
+    tmp_path: Path,
+) -> None:
+    _old_database, candidate = _prepare_cli_table_switch(
+        fake_project,
+        tmp_path,
+        operation=operation,
+        new_tables=("draws", "renamed_metadata"),
+    )
+
+    with pytest.raises(registry.RegistryError, match="metadata") as error:
+        if operation == "install-read":
+            registry.install_read(fake_project, "LOTTOLAB_TEST_DB", candidate)
+        else:
+            registry.set_read(fake_project, "LOTTOLAB_TEST_DB", candidate.name)
+
+    assert error.value.status == "DATABASE_TABLES_MISMATCH"
+
+
+@pytest.mark.parametrize("operation", ["install-read", "set-read"])
+def test_read_switch_with_identical_tables_records_none(
+    operation: str,
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, candidate = _prepare_cli_table_switch(
+        fake_project,
+        tmp_path,
+        operation=operation,
+        new_tables=("draws", "metadata"),
+    )
+    monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
+    result = CliRunner().invoke(
+        main_app,
+        [
+            "db-registry",
+            operation,
+            "LOTTOLAB_TEST_DB",
+            str(candidate) if operation == "install-read" else candidate.name,
+        ],
+        input="y\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("added_tables=none") >= 2
+    row = json.loads(
+        registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert row["added_tables"] == []
 
 
 def test_install_read_rejects_quick_check_failure(fake_project: Path, tmp_path: Path) -> None:

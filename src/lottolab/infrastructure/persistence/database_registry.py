@@ -68,6 +68,7 @@ class OperationResult:
     after_sha256: str
     task_id: str | None
     entries_written: int = 1
+    added_tables: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,7 @@ def install_read(
     source_path = _prepare_install_source(project_root, source_file)
     old_info = _inspect_database(old_path)
     source_info = _inspect_database(source_path)
-    _require_same_tables(old_info, source_info)
+    added_tables = _require_same_tables(old_info, source_info)
     _require_install_space(database_directory(project_root), source_info.size_bytes)
     new_filename = _new_read_database_filename(
         key, source_path, source_info.sha256, database_directory(project_root)
@@ -224,6 +225,7 @@ def install_read(
         task_id=task_id,
         repository_root=repository_root,
         copy_source=source_path,
+        added_tables=added_tables,
     )
 
 
@@ -245,7 +247,7 @@ def set_read(
         raise RegistryError(f"{key} is already bound to {database_filename}")
     old_info = _inspect_database(_database_file_path(project_root, old_filename))
     new_info = _inspect_database(_database_file_path(project_root, database_filename))
-    _require_same_tables(old_info, new_info)
+    added_tables = _require_same_tables(old_info, new_info)
     return _change_read_binding(
         project_root,
         key,
@@ -257,6 +259,7 @@ def set_read(
         task_id=task_id,
         repository_root=repository_root,
         copy_source=None,
+        added_tables=added_tables,
     )
 
 
@@ -272,6 +275,7 @@ def _change_read_binding(
     task_id: str | None,
     repository_root: Path | None,
     copy_source: Path | None,
+    added_tables: tuple[str, ...],
 ) -> OperationResult:
     operation = "install-read" if copy_source is not None else "set-read"
     print(f"read_databases KEY: {key}")
@@ -281,6 +285,7 @@ def _change_read_binding(
     print(f"old sha256: {old_info.sha256}")
     print(f"new size_bytes: {new_info.size_bytes}")
     print(f"new sha256: {new_info.sha256}")
+    print(f"added_tables={','.join(added_tables) or 'none'}")
     if not _stdin_is_interactive():
         raise RegistryError(
             "interactive terminal required: stdin is not a TTY; no changes were made",
@@ -342,6 +347,7 @@ def _change_read_binding(
                 "new_database_filename": new_filename,
                 "old_database_sha256": old_info.sha256,
                 "new_database_sha256": new_info.sha256,
+                "added_tables": list(added_tables),
             }
         )
         original_changelog = changelog.read_bytes()
@@ -406,7 +412,9 @@ def _change_read_binding(
                 raise
             raise RegistryError(f"read binding write failed: {exc}") from exc
 
-        return OperationResult(operation, before_hash, after_hash, task_id)
+        return OperationResult(
+            operation, before_hash, after_hash, task_id, added_tables=added_tables
+        )
 
 
 def _change_writable(
@@ -656,12 +664,18 @@ def _database_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _require_same_tables(old_info: _DatabaseInspection, new_info: _DatabaseInspection) -> None:
-    if old_info.tables != new_info.tables:
+def _require_same_tables(
+    old_info: _DatabaseInspection, new_info: _DatabaseInspection
+) -> tuple[str, ...]:
+    missing_tables = sorted(old_info.tables - new_info.tables)
+    if missing_tables:
         raise RegistryError(
-            "database table set does not match the currently bound database",
+            "database table set does not match: missing tables from the currently "
+            "bound database: "
+            + ", ".join(missing_tables),
             status="DATABASE_TABLES_MISMATCH",
         )
+    return tuple(sorted(new_info.tables - old_info.tables))
 
 
 def _require_install_space(directory: Path, source_size_bytes: int) -> None:

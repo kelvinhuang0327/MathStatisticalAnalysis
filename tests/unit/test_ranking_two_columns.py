@@ -93,6 +93,11 @@ def test_oracle_through_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
         ):
             assert summary[actual] == Fraction(expected[reference])
             assert row[actual] == float(Fraction(expected[reference]))
+        expected_delta = Fraction(expected["actual_success_rate"]) - Fraction(
+            expected["iid_baseline"]
+        )
+        assert summary["delta"] == expected_delta
+        assert row["delta"] == float(expected_delta)
         assert 100 * summary["structural_gain"] == Fraction(
             expected["structural_gain_percentage_points"]
         )

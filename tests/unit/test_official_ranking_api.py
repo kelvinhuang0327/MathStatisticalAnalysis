@@ -3,6 +3,8 @@ import hashlib
 import json
 import sqlite3
 from datetime import date, timedelta
+from fractions import Fraction
+from math import comb
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1049,6 +1051,12 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     app = FastAPI()
     app.include_router(api_module.create_replay_backfill_router(store))
     client = TestClient(app)
+    single_ticket_probability = Fraction(
+        sum(comb(6, matches) * comb(43, 6 - matches) * 43 for matches in (4, 5, 6))
+        + comb(6, 3) * comb(43, 3) * 3
+        + comb(6, 2) * comb(43, 4) * 4,
+        comb(49, 6) * 43,
+    )
     numeric_key = ranking.ranking_target_sort_key
     results = {}
     for lottery in ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539"):
@@ -1066,7 +1074,20 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 )
                 assert response.status_code == 200
                 row = json.loads(json.dumps(rows))[0]
-                assert response.json()["items"][0] == row
+                api_row = response.json()["items"][0]
+                assert api_row == row
+                if lottery == "BIG_LOTTO":
+                    rate = Fraction(api_row["successes"], api_row["evaluated"])
+                    expected_api_values = {
+                        "rate": rate,
+                        "baseline": single_ticket_probability,
+                        "delta": rate - single_ticket_probability,
+                        "exact_expectation": single_ticket_probability,
+                        "structural_gain": Fraction(),
+                        "predictive_gain": rate - single_ticket_probability,
+                    }
+                    for field, exact_value in expected_api_values.items():
+                        assert api_row[field] == float(exact_value)
                 assert {c["target_draw_id"] for c in selected_cells if c["target_draw_id"]} == set(
                     row["target_ids"]
                 )
@@ -1084,10 +1105,17 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                         new["successes"],
                         new["evaluated"],
                     ) == (0, 50, 1, 50)
-                allowed = {"target_ids", "successes", "rate", "delta"}
+                allowed = {"target_ids", "successes", "rate", "delta", "predictive_gain"}
                 assert {k: v for k, v in old.items() if k not in allowed} == {
                     k: v for k, v in new.items() if k not in allowed
                 }
+                if lottery == "BIG_LOTTO":
+                    for row in (old, new):
+                        exact_rate = Fraction(row["successes"], row["evaluated"])
+                        assert row["predictive_gain"] == float(
+                            exact_rate - single_ticket_probability
+                        )
+                    assert old["predictive_gain"] != new["predictive_gain"]
             else:
                 assert set(old["target_ids"]) == set(new["target_ids"])
                 assert {k: v for k, v in old.items() if k != "target_ids"} == {
@@ -1103,7 +1131,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
             if lottery == "POWER_LOTTO":
                 assert (new["baseline"], new["delta"], new["rank"]) == (None, None, None)
             elif lottery == "BIG_LOTTO":
-                assert new["baseline"] == float(3629 / 249711)
+                assert new["baseline"] == float(single_ticket_probability)
                 assert new["rank"] == 1
             results[(lottery, window)] = new
     assert len(results) == 12

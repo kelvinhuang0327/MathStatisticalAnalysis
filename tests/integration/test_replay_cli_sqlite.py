@@ -10,6 +10,7 @@ from typing import Any, cast
 from typer.testing import CliRunner, Result
 
 from lottolab.application.draw_data import DrawHistoryQuery
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.draws import LotteryType
 from lottolab.evidence.replay_artifact import (
     causal_history_sha256,
@@ -78,7 +79,7 @@ def _seed(paths: LocalDataPaths) -> None:
 def _invoke(paths: LocalDataPaths, *args: str) -> Result:
     return runner.invoke(
         app,
-        ["replay-predictions", *_DATASET_ARGS, *args],
+        ["replay-predictions", *_DATASET_ARGS, "--read-mode", "standard", *args],
         env={DATA_DIRECTORY_ENV: str(paths.data_directory)},
     )
 
@@ -106,7 +107,9 @@ def _database_state(paths: LocalDataPaths) -> dict[str, object]:
             )
         )
         schema_version = connection.execute("PRAGMA schema_version").fetchone()
-    page = SQLiteDrawDataRepository(paths).list_draws(DrawHistoryQuery(page_size=1_000))
+    page = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD).list_draws(
+        DrawHistoryQuery(page_size=1_000)
+    )
     return {
         "tables": tables,
         "row_counts": row_counts,
@@ -144,13 +147,13 @@ def test_cli_emits_only_a_deterministic_canonical_artifact_and_never_mutates_sql
     assert artifact.lottery_type is LotteryType.BIG_LOTTO
     assert artifact.strategy_ids == (_SOCIAL,)
     assert tuple(target.draw_number for target in artifact.targets) == ("1000106",)
-    stored_target = SQLiteDrawDataRepository(paths).get_draw(
+    stored_target = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD).get_draw(
         LotteryType.BIG_LOTTO, "1000106"
     )
     assert stored_target is not None
     assert artifact.targets[0].draw_date == stored_target.draw_date
 
-    history = SQLiteDrawHistoryReader(paths).read_causal_history(
+    history = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD).read_causal_history(
         LotteryType.BIG_LOTTO, "1000106"
     )
     snapshot = artifact.snapshots[0]
@@ -212,7 +215,7 @@ def test_cli_preserves_caller_target_and_strategy_order_and_stored_target_dates(
         ("1000104", _ZONE),
         ("1000104", _SOCIAL),
     )
-    repository = SQLiteDrawDataRepository(paths)
+    repository = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD)
     for target in artifact.targets:
         stored = repository.get_draw(LotteryType.BIG_LOTTO, target.draw_number)
         assert stored is not None

@@ -27,6 +27,13 @@ from lottolab.application.draw_data import (
     RepositoryBusyError,
     RepositoryUnavailableError,
 )
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_excluded_ids,
+    draw_upper_bound,
+    load_boundaries,
+    visible_history,
+)
 from lottolab.application.use_cases.batch_draw_imports import BATCH_PARSER_VERSION
 from lottolab.domain.batch_imports import (
     BatchDrawImportCommit,
@@ -102,15 +109,40 @@ class _BatchChunkOutcome:
 class SQLiteDrawRepository:
     """Draw-table operations bound to one caller-owned connection."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+    ) -> None:
         self._connection = connection
+        self._mode = DrawReadMode(mode)
 
     def find(self, lottery_type: LotteryType, draw_number: str) -> DrawRecord | None:
+        upper_bound = draw_upper_bound(lottery_type.value, self._mode)
+        excluded_ids = draw_excluded_ids(lottery_type.value, self._mode)
+        bound_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+        excluded_clause = (
+            ""
+            if not excluded_ids
+            else " AND CAST(draw_number AS INTEGER) NOT IN ("
+            + ",".join("?" for _ in excluded_ids)
+            + ")"
+        )
+        parameters: tuple[object, ...] = (lottery_type.value, draw_number)
+        if upper_bound is not None:
+            parameters = (*parameters, upper_bound)
+        parameters = (*parameters, *(int(draw) for draw in excluded_ids))
         row = self._connection.execute(
-            f"SELECT {_DRAW_COLUMNS} FROM draws WHERE lottery_type = ? AND draw_number = ?",
-            (lottery_type.value, draw_number),
+            f"SELECT {_DRAW_COLUMNS} FROM draws WHERE lottery_type = ? AND draw_number = ?"
+            f"{bound_clause}{excluded_clause}",
+            parameters,
         ).fetchone()
-        return None if row is None else _draw_record(row)
+        if row is None:
+            return None
+        record = _draw_record(row)
+        visible_history(record.lottery_type.value, [record.draw_number], self._mode)
+        return record
 
     def insert(
         self,
@@ -147,7 +179,7 @@ class SQLiteDrawRepository:
         )
 
     def count(self, query: DrawHistoryQuery) -> int:
-        where_sql, parameters = _draw_filters(query)
+        where_sql, parameters = self._filters(query)
         row = self._connection.execute(
             f"SELECT COUNT(*) FROM draws{where_sql}", parameters
         ).fetchone()
@@ -156,7 +188,7 @@ class SQLiteDrawRepository:
         return _nonnegative_integer(row[0], "draw count")
 
     def query(self, query: DrawHistoryQuery) -> tuple[DrawRecord, ...]:
-        where_sql, parameters = _draw_filters(query)
+        where_sql, parameters = self._filters(query)
         offset = (query.page - 1) * query.page_size
         rows = self._connection.execute(
             f"""
@@ -167,7 +199,66 @@ class SQLiteDrawRepository:
             """,
             (*parameters, query.page_size, offset),
         ).fetchall()
-        return tuple(_draw_record(row) for row in rows)
+        records = tuple(_draw_record(row) for row in rows)
+        for lottery_type in {record.lottery_type for record in records}:
+            visible_history(
+                lottery_type.value,
+                [record.draw_number for record in records if record.lottery_type is lottery_type],
+                self._mode,
+            )
+        return records
+
+    def _filters(self, query: DrawHistoryQuery) -> tuple[str, tuple[object, ...]]:
+        where_sql, parameters = _draw_filters(query)
+        if self._mode is DrawReadMode.STANDARD:
+            if query.lottery_type is not None:
+                excluded_ids = draw_excluded_ids(query.lottery_type.value, self._mode)
+                clause = (
+                    ""
+                    if not excluded_ids
+                    else "CAST(draw_number AS INTEGER) NOT IN ("
+                    + ",".join("?" for _ in excluded_ids)
+                    + ")"
+                )
+                mode_parameters = tuple(int(draw) for draw in excluded_ids)
+            else:
+                bounds = load_boundaries()
+                clauses_by_lottery: list[str] = []
+                values: list[object] = []
+                for lottery in sorted(bounds):
+                    excluded_ids = draw_excluded_ids(lottery, self._mode)
+                    clauses_by_lottery.append(
+                        "(lottery_type = ? AND CAST(draw_number AS INTEGER) NOT IN ("
+                        + ",".join("?" for _ in excluded_ids)
+                        + "))"
+                    )
+                    values.extend((lottery, *(int(draw) for draw in excluded_ids)))
+                clause = "(" + " OR ".join(clauses_by_lottery) + ")"
+                mode_parameters = tuple(values)
+            separator = " AND " if where_sql else " WHERE "
+            return f"{where_sql}{separator}{clause}", (*parameters, *mode_parameters)
+
+        if query.lottery_type is not None:
+            upper_bound = draw_upper_bound(query.lottery_type.value, self._mode)
+            if upper_bound is None:  # pragma: no cover - bounded modes always have a ceiling
+                raise _StoredDataError("bounded draw read mode has no upper bound")
+            clause = "CAST(draw_number AS INTEGER) <= ?"
+            mode_parameters: tuple[object, ...] = (upper_bound,)
+        else:
+            bounds = load_boundaries()
+            clauses: list[str] = []
+            mode_values: list[object] = []
+            for lottery in sorted(bounds):
+                upper_bound = draw_upper_bound(lottery, self._mode)
+                if upper_bound is None:  # pragma: no cover - bounded modes always have a ceiling
+                    raise _StoredDataError("bounded draw read mode has no upper bound")
+                clauses.append("(lottery_type = ? AND CAST(draw_number AS INTEGER) <= ?)")
+                mode_values.extend((lottery, upper_bound))
+            clause = "(" + " OR ".join(clauses) + ")"
+            mode_parameters = tuple(mode_values)
+
+        separator = " AND " if where_sql else " WHERE "
+        return f"{where_sql}{separator}{clause}", (*parameters, *mode_parameters)
 
 
 class SQLiteIngestionRunRepository:
@@ -410,8 +501,16 @@ class SQLiteIngestionItemRepository:
 class SQLiteDrawDataRepository:
     """Fresh-connection implementation of the application draw-data ports."""
 
-    def __init__(self, paths: LocalDataPaths) -> None:
+    def __init__(
+        self,
+        paths: LocalDataPaths,
+        *,
+        mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+    ) -> None:
         self._paths = paths
+        self._mode = DrawReadMode(mode)
+        if self._mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
 
     def list_draws(self, query: DrawHistoryQuery) -> DrawHistoryPage:
         try:
@@ -420,7 +519,7 @@ class SQLiteDrawDataRepository:
             with open_database(self._paths, read_only=True) as connection:
                 connection.execute("BEGIN")
                 try:
-                    repository = SQLiteDrawRepository(connection)
+                    repository = SQLiteDrawRepository(connection, mode=self._mode)
                     total_count = repository.count(query)
                     records = repository.query(query)
                 finally:
@@ -446,7 +545,9 @@ class SQLiteDrawDataRepository:
             if not verify_schema_read_only(self._paths):
                 return None
             with open_database(self._paths, read_only=True) as connection:
-                return SQLiteDrawRepository(connection).find(lottery_type, draw_number)
+                return SQLiteDrawRepository(connection, mode=self._mode).find(
+                    lottery_type, draw_number
+                )
         except (
             LocalDataError,
             SchemaMigrationError,
@@ -666,7 +767,7 @@ class SQLiteDrawDataRepository:
         last_draw_number = rows[-1].draw_number if rows else None
         run_id = str(uuid.uuid4())
         started_at = _utc_now()
-        draw_repository = SQLiteDrawRepository(connection)
+        draw_repository = SQLiteDrawRepository(connection, mode=DrawReadMode.STANDARD)
         run_repository = SQLiteIngestionRunRepository(connection)
         item_repository = SQLiteIngestionItemRepository(connection)
 
@@ -884,7 +985,7 @@ class SQLiteDrawDataRepository:
         last_draw_number = rows[-1].draw_number
         lottery_type = _batch_lottery_type(rows)
         with open_database(self._paths) as connection:
-            draw_repository = SQLiteDrawRepository(connection)
+            draw_repository = SQLiteDrawRepository(connection, mode=DrawReadMode.STANDARD)
             run_repository = SQLiteIngestionRunRepository(connection)
             item_repository = SQLiteIngestionItemRepository(connection)
             connection.execute("BEGIN IMMEDIATE")
@@ -1042,7 +1143,7 @@ class SQLiteDrawDataRepository:
         context: IngestionAuditContext | None = None,
     ) -> ImportCommitResult:
         rows = result.normalized_rows
-        draw_repository = SQLiteDrawRepository(connection)
+        draw_repository = SQLiteDrawRepository(connection, mode=DrawReadMode.STANDARD)
         connection.execute("BEGIN IMMEDIATE")
         try:
             decisions = tuple(

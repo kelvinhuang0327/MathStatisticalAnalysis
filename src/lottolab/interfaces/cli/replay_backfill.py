@@ -25,6 +25,12 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     ReplayStrategyBinding,
 )
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.use_cases.historical_replay_controller import HistoricalReplayAdapter
 from lottolab.application.use_cases.replay_backfill import (
@@ -170,8 +176,20 @@ def source_history_provenance(
     database: Path,
     lottery_type: LotteryType,
     source_database_sha256: str,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> JsonObject:
     """Check every stored draw against the CSV import hash and source fields."""
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise ValueError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(lottery_type.value, resolved_mode)
+    cutoff_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+    cutoff_parameters: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        lottery_type.value, resolved_mode
+    )
+    read_parameters = (*cutoff_parameters, *exclusion_parameters)
     evidence: JsonObject = {
         "rule_name": "RULE_B_RECORD_HASH_V1",
         "status": "UNKNOWN",
@@ -211,8 +229,10 @@ def source_history_provenance(
             if missing_columns:
                 if "lottery_type" in columns:
                     row = connection.execute(
-                        "SELECT COUNT(*) FROM draws WHERE lottery_type=?",
-                        (lottery_type.value,),
+                        "SELECT COUNT(*) FROM draws WHERE lottery_type=?"
+                        + cutoff_clause
+                        + exclusion_clause,
+                        (lottery_type.value, *read_parameters),
                     ).fetchone()
                     count = int(row[0]) if row is not None else 0
                     evidence["checked_record_count"] = count
@@ -222,9 +242,15 @@ def source_history_provenance(
             rows = connection.execute(
                 "SELECT draw_number,draw_date,main_numbers_json,special_numbers_json,"
                 "normalized_record_hash,source_name,source_reference FROM draws "
-                "WHERE lottery_type=? ORDER BY draw_date,CAST(draw_number AS INTEGER)",
-                (lottery_type.value,),
+                "WHERE lottery_type=?" + cutoff_clause + exclusion_clause +
+                " ORDER BY draw_date,CAST(draw_number AS INTEGER)",
+                (lottery_type.value, *read_parameters),
             ).fetchall()
+            visible_history(
+                lottery_type.value,
+                [str(row[0]) for row in rows],
+                resolved_mode,
+            )
             evidence["checked_record_count"] = len(rows)
             hash_mismatches = 0
             missing_fields = 0
@@ -398,7 +424,11 @@ def import_known_research_artifacts(database: Path, source_database: Path) -> Js
     if manifest.get("source_hash") != before_hash:
         raise ValueError("candidate run uses a different official source database snapshot")
     source_identity = f"{source_database.resolve()}#{before_hash}"
-    draws = load_draw_snapshot(source_database, LotteryType.BIG_LOTTO)
+    draws = load_draw_snapshot(
+        source_database,
+        LotteryType.BIG_LOTTO,
+        mode=DrawReadMode.STANDARD,
+    )
     if source_database_hash(source_database) != before_hash:
         raise ValueError("source database changed while loading artifact targets")
     expected_dataset_identity = identity(
@@ -1066,6 +1096,12 @@ def main(
     parser.add_argument("--start-date", type=date.fromisoformat)
     parser.add_argument("--end-date", type=date.fromisoformat)
     parser.add_argument("--all-draws", action="store_true")
+    parser.add_argument(
+        "--read-mode",
+        choices=(DrawReadMode.EXPERIMENT.value, DrawReadMode.STANDARD.value),
+        default=DrawReadMode.EXPERIMENT.value,
+        help="Draw visibility mode; experiment is the safe default.",
+    )
     parser.add_argument("--batch-size", type=int, default=25)
     parser.add_argument("--max-cells", type=int)
     parser.add_argument("--retry-failed", action="store_true")
@@ -1139,12 +1175,21 @@ def main(
         if args.max_cells is not None and args.max_cells < 1:
             raise ValueError("max_cells must be positive")
         before_source_hash = source_database_hash(source)
-        draws = load_draw_snapshot(source, lottery_type)
+        draws = load_draw_snapshot(
+            source,
+            lottery_type,
+            mode=DrawReadMode(args.read_mode),
+        )
         cohort_draws: tuple[ReplayDraw, ...] | None = None
         if uses_weighted:
             assert args.weighted_subset_cohort_csv is not None
             cohort_draws = weighted_subset_cohort(draws, args.weighted_subset_cohort_csv)
-        provenance_evidence = source_history_provenance(source, lottery_type, before_source_hash)
+        provenance_evidence = source_history_provenance(
+            source,
+            lottery_type,
+            before_source_hash,
+            mode=DrawReadMode(args.read_mode),
+        )
         after_source_hash = source_database_hash(source)
         if before_source_hash != after_source_hash:
             raise ValueError("source database changed while the immutable snapshot was read")

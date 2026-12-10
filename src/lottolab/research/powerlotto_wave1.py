@@ -27,6 +27,12 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_excluded_ids,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import SourceNativePortfolioClosure
 
@@ -183,6 +189,26 @@ def normalize_draws(draws: Iterable[PowerLottoDrawRecord]) -> tuple[PowerLottoDr
     return ordered
 
 
+def _draws_for_read_mode(
+    draws: Sequence[PowerLottoDrawRecord], mode: DrawReadMode
+) -> tuple[PowerLottoDrawRecord, ...]:
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise ValueError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(LOTTERY_TYPE, resolved_mode)
+    excluded_ids = {int(draw) for draw in draw_excluded_ids(LOTTERY_TYPE, resolved_mode)}
+    visible = tuple(
+        draw
+        for draw in draws
+        if (upper_bound is None or int(draw.draw_number) <= upper_bound)
+        and int(draw.draw_number) not in excluded_ids
+    )
+    if not visible:
+        raise ValueError(f"POWER_LOTTO source has no draws visible in {resolved_mode.value} mode")
+    visible_history(LOTTERY_TYPE, [draw.draw_number for draw in visible], resolved_mode)
+    return visible
+
+
 def canonical_source_bytes(draws: Sequence[PowerLottoDrawRecord]) -> bytes:
     payload = [draw.canonical_dict() for draw in normalize_draws(draws)]
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
@@ -242,6 +268,7 @@ def fetch_official_powerlotto_draws(
     start_month: str = SOURCE_START_MONTH,
     end_month: str = SOURCE_END_MONTH,
     page_size: int = 1000,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[tuple[PowerLottoDrawRecord, ...], dict[str, object]]:
     """Fetch a bounded, paginated official source without touching a database."""
 
@@ -328,7 +355,10 @@ def fetch_official_powerlotto_draws(
             f"official POWER_LOTTO pagination incomplete: expected {total_size}, "
             f"got {len(normalized)}"
         )
+    normalized = _draws_for_read_mode(normalized, mode)
+    resolved_mode = DrawReadMode(mode)
     return normalized, {
+        "read_mode": resolved_mode.value,
         "source_kind": "OFFICIAL_PUBLIC_API",
         "source_url": SOURCE_API_URL,
         "query": {"month": start_month, "endMonth": end_month, "page_size": page_size},
@@ -340,6 +370,8 @@ def fetch_official_powerlotto_draws(
 
 def load_normalized_source(
     path: Path,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[tuple[PowerLottoDrawRecord, ...], dict[str, object]]:
     """Load a task-owned normalized JSON source for offline/reproducible runs."""
 
@@ -372,8 +404,10 @@ def load_normalized_source(
                 source_reference=str(raw_row.get("source_reference", path.name)),
             )
         )
-    normalized = normalize_draws(draws)
+    normalized = _draws_for_read_mode(normalize_draws(draws), mode)
+    resolved_mode = DrawReadMode(mode)
     return normalized, {
+        "read_mode": resolved_mode.value,
         "source_kind": "TASK_OWNED_NORMALIZED_EXPORT",
         "source_path": str(path),
         "normalized_sha256": source_sha256(normalized),
@@ -964,6 +998,7 @@ def run_replay(
     db_path: Path | None = None,
     source_manifest: Mapping[str, object] | None = None,
     selected_strategy_ids: Sequence[str] | None = None,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> ReplayResult:
     """Run/resume the complete selected replay into the task DB.
 
@@ -971,7 +1006,8 @@ def run_replay(
     pass a superset (e.g. Wave 1 + Wave 2) to replay a larger universe.
     """
 
-    normalized_draws = normalize_draws(draws)
+    resolved_mode = DrawReadMode(mode)
+    normalized_draws = _draws_for_read_mode(normalize_draws(draws), resolved_mode)
     runtime_root = runtime_root.resolve()
     runtime_root.mkdir(parents=True, exist_ok=True)
     resolved_db = _task_db_path(
@@ -999,6 +1035,7 @@ def run_replay(
     manifest = dict(source_manifest or {})
     manifest.setdefault("source_kind", "TASK_INPUT")
     manifest.setdefault("normalized_sha256", digest)
+    manifest["read_mode"] = resolved_mode.value
 
     coverage_rows: list[dict[str, object]] = []
     failure_rows: list[dict[str, object]] = []

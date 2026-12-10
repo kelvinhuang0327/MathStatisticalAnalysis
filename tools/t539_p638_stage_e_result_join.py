@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.prospective_observer import (
     ScoringPhaseService,
     repository_game_contracts,
@@ -67,7 +68,7 @@ def compose_t539_p638_stage_e_result_join(
         raise ValueError("connection must be an open sqlite3.Connection")
 
     paths = resolve_local_data_paths(environ={DATA_DIRECTORY_ENV: str(selected_data_directory)})
-    draw_repository = SQLiteDrawRepository(connection)
+    draw_repository = SQLiteDrawRepository(connection, mode=DrawReadMode.STANDARD)
     store = FileSystemProspectiveObservationStore(selected_prediction_root)
     contracts = repository_game_contracts()
     selected_clock = _utc_now if clock is None else clock

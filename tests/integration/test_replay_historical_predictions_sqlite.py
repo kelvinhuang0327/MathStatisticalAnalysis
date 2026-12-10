@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.build_causal_history import (
     BuildCausalHistory,
     BuildCausalHistoryInput,
@@ -127,7 +128,9 @@ def _assert_tables_unchanged(
 def _compose_real_replay(
     paths: LocalDataPaths,
 ) -> tuple[BuildCausalHistory, ReplayHistoricalPredictions]:
-    build_causal_history = BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths))
+    build_causal_history = BuildCausalHistory(
+        lambda: SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
+    )
     catalog = production_catalog()
     replay = ReplayHistoricalPredictions(
         build_causal_history,

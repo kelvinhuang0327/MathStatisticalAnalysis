@@ -245,7 +245,7 @@ def test_normal_cli_executes_seeded_strategy_without_database(
     def source_database_hash(_path: Path) -> str:
         return "source-hash"
 
-    def load_draw_snapshot(*_args: object) -> tuple[ReplayDraw, ...]:
+    def load_draw_snapshot(*_args: object, **_kwargs: object) -> tuple[ReplayDraw, ...]:
         return draws
 
     monkeypatch.setattr(replay_cli, "validate_database_path", validate_database_path)

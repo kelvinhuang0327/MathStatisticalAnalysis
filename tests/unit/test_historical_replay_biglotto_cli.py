@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 
 import lottolab.interfaces.cli.historical_replay_biglotto as replay_cli
 from lottolab.application.draw_data import DrawHistoryPage, DrawHistoryQuery, DrawRecord
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.biglotto_full_strategy_catalog import (
     ReproductionStatus,
     load_full_strategy_catalog,
@@ -106,7 +107,11 @@ def _patch_source(monkeypatch: pytest.MonkeyPatch, *draws: ReplayDraw) -> None:
         lottery_type=LotteryType.BIG_LOTTO,
         historical_draws=tuple(draws),
     )
-    monkeypatch.setattr(replay_cli, "build_b649_replay_source_snapshot", lambda: source)
+    monkeypatch.setattr(
+        replay_cli,
+        "build_b649_replay_source_snapshot",
+        lambda *, read_mode=DrawReadMode.EXPERIMENT: source,
+    )
 
 
 def _invoke(root: Path, *extra: str):
@@ -284,7 +289,13 @@ def test_source_composition_is_sorted_and_read_only(
     older = record("100000001", date(2026, 1, 1))
 
     class FakeRepository:
-        def __init__(self, _paths: LocalDataPaths) -> None:
+        def __init__(
+            self,
+            _paths: LocalDataPaths,
+            *,
+            mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+        ) -> None:
+            assert mode is DrawReadMode.EXPERIMENT
             pass
 
         def list_draws(self, query: DrawHistoryQuery) -> DrawHistoryPage:

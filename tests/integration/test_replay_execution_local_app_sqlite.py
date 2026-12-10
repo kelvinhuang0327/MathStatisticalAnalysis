@@ -13,6 +13,7 @@ from typing import Any, Never, cast
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.imports.csv_draws import parse_draw_csv
 from lottolab.infrastructure.persistence.draw_schema import (
@@ -133,7 +134,7 @@ def _database_inventory(
 
 def _client(monkeypatch: MonkeyPatch, paths: LocalDataPaths) -> TestClient:
     monkeypatch.setenv(DATA_DIRECTORY_ENV, str(paths.data_directory))
-    return TestClient(create_local_app())
+    return TestClient(create_local_app(read_mode=DrawReadMode.STANDARD))
 
 
 def _payload(

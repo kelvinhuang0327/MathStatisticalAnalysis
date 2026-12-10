@@ -576,19 +576,32 @@ class DeleteManager:
 
     def _collect_protections(self, target: Path | None = None) -> ProtectionSnapshot:
         snapshot = ProtectionSnapshot()
+        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
         try:
             for raw_line in self.runtime.protected_file.read_text(encoding="utf-8").splitlines():
                 value = raw_line.strip()
                 if not value or value.startswith("#"):
                     continue
                 if Path(value).is_absolute():
-                    snapshot.paths.append(ProtectedPath(Path(value), "tools/protected_paths.txt"))
+                    path = Path(value)
+                    snapshot.paths.append(
+                        ProtectedPath(
+                            path,
+                            "tools/protected_paths.txt",
+                            container=_is_container_reference(path, main_checkout_aliases),
+                        )
+                    )
                 elif _LABEL_RE.fullmatch(value):
                     snapshot.labels.add(value)
                 else:
                     snapshot.errors.append(f"保護清單格式無效：{value}")
         except (OSError, UnicodeError) as exc:
             snapshot.errors.append(f"無法讀取 tools/protected_paths.txt：{exc}")
+
+        try:
+            snapshot.paths.extend(self._database_map_references(main_checkout_aliases))
+        except RuntimeError as exc:
+            snapshot.errors.append(f"資料庫來源映射掃描失敗：{exc}")
 
         for ref in (self.runtime.origin_ref, None):
             try:
@@ -646,6 +659,74 @@ class DeleteManager:
                     except (json.JSONDecodeError, ValueError) as exc:
                         snapshot.gh_error = f"回傳格式無效：{exc}"
         return snapshot
+
+    def _database_map_references(
+        self, main_checkout_aliases: set[Path]
+    ) -> list[ProtectedPath]:
+        main_checkout = self.runtime.main_checkout or CANONICAL_REPO
+        locations_path = main_checkout / "data/databases/database-locations.json"
+        try:
+            locations_payload: object = json.loads(locations_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"無法讀取 {locations_path}: {exc}") from exc
+        if not _is_string_keyed_dict(locations_payload):
+            raise RuntimeError(f"格式無效：{locations_path}")
+
+        map_reference = locations_payload.get("source_to_target_map")
+        if not isinstance(map_reference, str) or not map_reference:
+            raise RuntimeError(f"source_to_target_map 無效：{locations_path}")
+        map_path = Path(map_reference).expanduser()
+        if not map_path.is_absolute():
+            map_path = locations_path.parent / map_path
+        try:
+            map_payload: object = json.loads(map_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"無法讀取 {map_path}: {exc}") from exc
+        if not _is_string_keyed_dict(map_payload):
+            raise RuntimeError(f"格式無效：{map_path}")
+        mappings = map_payload.get("mappings")
+        if not isinstance(mappings, list):
+            raise RuntimeError(f"mappings 無效：{map_path}")
+
+        references: list[ProtectedPath] = []
+
+        def add_reference(value: object, *, row_number: int, field_name: str) -> None:
+            if value is None:
+                return
+            if not isinstance(value, str) or not value:
+                raise RuntimeError(f"mappings[{row_number}].{field_name} 不是路徑")
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                path = map_path.parent / path
+            references.append(
+                ProtectedPath(
+                    path,
+                    f"database source-to-target map {map_path}",
+                    container=_is_container_reference(path, main_checkout_aliases),
+                )
+            )
+
+        add_reference(str(map_path), row_number=0, field_name="map_path")
+        for row_number, row in enumerate(cast(list[object], mappings)):
+            if not _is_string_keyed_dict(row):
+                raise RuntimeError(f"mappings[{row_number}] 格式無效：{map_path}")
+            for field_name in ("source", "target", "backup"):
+                add_reference(row.get(field_name), row_number=row_number, field_name=field_name)
+            source_identity = row.get("source_identity")
+            if source_identity is not None:
+                if not _is_string_keyed_dict(source_identity):
+                    raise RuntimeError(
+                        f"mappings[{row_number}].source_identity 格式無效：{map_path}"
+                    )
+                for field_name in ("path", "realpath"):
+                    add_reference(
+                        source_identity.get(field_name),
+                        row_number=row_number,
+                        field_name=f"source_identity.{field_name}",
+                    )
+        return references
 
     def _product_references(self, ref: str | None) -> list[ProtectedPath]:
         argv = ["git", "-C", str(self.runtime.repo), "grep"]

@@ -7,6 +7,7 @@ com.lottolab.b649-goalc-r1
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: operational prediction folders.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/
+# 預留目錄：tools/t539_forward_auto_cycle_adapter.py 指定的輸出根目錄，目前尚不存在。
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/T539_OPERATIONAL_PREDICTION_LOOP_R1/
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/P638_OPERATIONAL_PREDICTION_LOOP_R1/
 
@@ -19,7 +20,7 @@ com.lottolab.b649-goalc-r1
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/20261103/
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_D_STANDARD_HISTORY_CONTRACT_READ_1030_R1/
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/
-/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.worktrees/MathStatisticalAnalysis/
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/
 
 # Research artifacts replay_backfill._KNOWN_RESEARCH_ARTIFACTS reads by name under
 # /Users/kelvin/VibeCoding-WorkSpace/.task-data/ (result.json and backtest_rows.csv).
@@ -37,4 +38,6 @@ com.lottolab.b649-goalc-r1
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261103/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: formal database and every backup.
+# Keep the main checkout's _scratch root protected as a container; evaluate children separately.
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/data/

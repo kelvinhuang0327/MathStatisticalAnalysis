@@ -8,9 +8,13 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tools import msa_delete
+
+from lottolab.interfaces.api import research_backtests
+from lottolab.interfaces.cli import replay_backfill
 
 # Traditional Chinese output assertions intentionally use full-width punctuation.
 # ruff: noqa: RUF001
@@ -953,8 +957,20 @@ def test_cli_has_no_confirmation_bypass_flag(tmp_path: Path) -> None:
 
 
 def test_protected_paths_file_contains_g2_fixed_items() -> None:
-    contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
-        encoding="utf-8"
+    protected_file = Path(msa_delete.__file__).parent / "protected_paths.txt"
+    contents = protected_file.read_text(encoding="utf-8")
+    task_data = "/Users/kelvin/VibeCoding-WorkSpace/.task-data/"
+    local_task_data = "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/"
+    local_worktrees = "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.worktrees/"
+    known_artifacts = (
+        "NUMBER2_A_H12_TEMPORAL_TRIPLE_MOTIF_K5_REPLAY_R1",
+        "NUMBER2_A_H13_TEMPORAL_PAIR_GRAPH_K5_REPLAY_R1",
+        "NUMBER2_A_H10_DIRECT_TICKET_INTERACTION_K5_REPLAY_R1",
+        "NUMBER2_A_H09_DISPERSION_RELIABILITY_K5_REPLAY_R1",
+        "NUMBER2_A_H06_CONDITIONAL_MINORITY_K5_REPLAY_R1",
+        "NUMBER2_A_H05_REGIME_CONSENSUS_K5_REPLAY_R1",
+        "NUMBER2_A_H02_ERROR_GRAPH_PAIR_K5_REPLAY_R1",
+        "NUMBER2_A_H21_CONDITIONAL_SUPPRESSION_K5_REPLAY_R1",
     )
 
     assert "com.lottolab.b649-goalc-r1" in contents
@@ -962,14 +978,154 @@ def test_protected_paths_file_contains_g2_fixed_items() -> None:
     assert "B649_OPERATIONAL_PREDICTION_LOOP_R1" in contents
     assert "T539_OPERATIONAL_PREDICTION_LOOP_R1" in contents
     assert "P638_OPERATIONAL_PREDICTION_LOOP_R1" in contents
-    assert ".task-data/20261102/" in contents
-    assert ".task-data/20261103/" in contents
+    assert f"{task_data}20261102/" in contents
+    assert f"{local_task_data}20261102/" not in contents
+    assert f"{local_task_data}20261103/" in contents
+    assert f"{task_data}20261103/" in contents
+    for task_id in known_artifacts:
+        assert f"{task_data}{task_id}/" in contents
     assert (
         "/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/"
         in contents
     )
-    assert ".worktrees/MathStatisticalAnalysis/" in contents
+    assert "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/" in contents
+    assert f"{local_worktrees}MathStatisticalAnalysis/" not in contents
+    assert f"{local_task_data}_scratch/" in contents
     assert "/data/" in contents
+
+
+def test_scratch_container_is_protected_but_children_are_allowed(tmp_path: Path) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    scratch = main_checkout / ".task-data/_scratch"
+    scratch.mkdir(parents=True)
+    child = scratch / "candidate.txt"
+    child.write_text("preview", encoding="utf-8")
+    context = _context(tmp_path, main_checkout=main_checkout)
+    _write_fixed_path(context, scratch)
+
+    scratch_decision = context.manager().evaluate(str(scratch))
+    child_decision = context.manager().evaluate(str(child))
+
+    assert not scratch_decision.allowed
+    assert "tools/protected_paths.txt" in scratch_decision.reason
+    assert child_decision.allowed
+
+
+def test_protected_paths_are_present_or_marked_reserved() -> None:
+    protected_file = Path(msa_delete.__file__).parent / "protected_paths.txt"
+    pending_comments: list[str] = []
+
+    for raw_line in protected_file.read_text(encoding="utf-8").splitlines():
+        value = raw_line.strip()
+        if not value:
+            continue
+        if value.startswith("#"):
+            pending_comments.append(value[1:].strip())
+            continue
+        if not Path(value).is_absolute():
+            pending_comments.clear()
+            continue
+        if not Path(value).exists():
+            assert any(
+                "預留" in comment or "reserved" in comment.lower()
+                for comment in pending_comments
+            ), f"missing protected path must be marked reserved: {value}"
+        pending_comments.clear()
+
+
+def _protected_by_snapshot(snapshot: msa_delete.ProtectionSnapshot, path: Path) -> bool:
+    candidate = path.resolve(strict=False)
+    for protection in snapshot.paths:
+        protected = protection.path.resolve(strict=False)
+        if protection.container:
+            if protected == candidate or candidate in protected.parents:
+                return True
+        elif (
+            protected == candidate
+            or protected in candidate.parents
+            or candidate in protected.parents
+        ):
+            return True
+    return False
+
+
+def test_pinned_product_paths_are_protected(tmp_path: Path) -> None:
+    protected_contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
+        encoding="utf-8"
+    )
+    context = _context(tmp_path, main_checkout=msa_delete.CANONICAL_REPO)
+    context.protected_file.write_text(protected_contents, encoding="utf-8")
+    candidates = {research_backtests.DEFAULT_MANIFEST_PATH}
+    for value in research_backtests.PINNED_SOURCE_FILES.values():
+        path = value["path"]
+        assert isinstance(path, str)
+        candidates.add(Path(path))
+    for value in research_backtests.PINNED_SOURCE_RECEIPTS.values():
+        path = value["path"]
+        assert isinstance(path, str)
+        candidates.add(Path(path))
+    known_research_artifacts = replay_backfill._KNOWN_RESEARCH_ARTIFACTS  # pyright: ignore[reportPrivateUsage]
+    candidates.update(
+        Path("/Users/kelvin/VibeCoding-WorkSpace/.task-data") / artifact[0]
+        for artifact in known_research_artifacts
+    )
+
+    snapshot = context.manager()._collect_protections()  # pyright: ignore[reportPrivateUsage]
+    assert not snapshot.errors
+    assert len(candidates) == 8 + 1 + len(research_backtests.PINNED_SOURCE_FILES) + len(
+        research_backtests.PINNED_SOURCE_RECEIPTS
+    )
+    for candidate in candidates:
+        assert _protected_by_snapshot(snapshot, candidate), str(candidate)
+
+
+def test_database_source_to_target_map_paths_are_protected(tmp_path: Path) -> None:
+    locations_path = msa_delete.CANONICAL_REPO / "data/databases/database-locations.json"
+    if not locations_path.is_file():
+        pytest.skip("database-locations.json is not provisioned in this checkout")
+    locations_payload = cast(
+        dict[str, object], json.loads(locations_path.read_text(encoding="utf-8"))
+    )
+    map_reference = locations_payload.get("source_to_target_map")
+    assert isinstance(map_reference, str)
+    map_path = Path(map_reference).expanduser()
+    if not map_path.is_absolute():
+        map_path = locations_path.parent / map_path
+    map_payload = cast(dict[str, object], json.loads(map_path.read_text(encoding="utf-8")))
+    raw_mappings = map_payload.get("mappings")
+    assert isinstance(raw_mappings, list)
+    mappings = cast(list[object], raw_mappings)
+    assert len(mappings) == 162
+    candidates: set[Path] = {map_path}
+    for raw_row in mappings:
+        assert isinstance(raw_row, dict)
+        row = cast(dict[str, object], raw_row)
+        for field_name in ("source", "target", "backup"):
+            value = row.get(field_name)
+            if isinstance(value, str) and value:
+                path = Path(value).expanduser()
+                candidates.add(path if path.is_absolute() else map_path.parent / path)
+        source_identity = row.get("source_identity", {})
+        if isinstance(source_identity, dict):
+            source_identity = cast(dict[str, object], source_identity)
+            for field_name in ("path", "realpath"):
+                value = source_identity.get(field_name)
+                if isinstance(value, str) and value:
+                    path = Path(value).expanduser()
+                    candidates.add(path if path.is_absolute() else map_path.parent / path)
+
+    protected_contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
+        encoding="utf-8"
+    )
+    context = _context(tmp_path, main_checkout=msa_delete.CANONICAL_REPO)
+    context.protected_file.write_text(protected_contents, encoding="utf-8")
+    manager = context.manager()
+    snapshot = manager._collect_protections()  # pyright: ignore[reportPrivateUsage]
+
+    assert not snapshot.errors
+    assert len(candidates) >= len(mappings)
+    for candidate in candidates:
+        assert _protected_by_snapshot(snapshot, candidate), str(candidate)
 
 
 def test_batch_preview_reports_allowed_and_blocked_targets(tmp_path: Path) -> None:

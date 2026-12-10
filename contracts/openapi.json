@@ -18123,6 +18123,39 @@
             ],
             "title": "Delta"
           },
+          "exact_expectation": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exact Expectation"
+          },
+          "structural_gain": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structural Gain"
+          },
+          "predictive_gain": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain"
+          },
           "unknown_reason": {
             "anyOf": [
               {
@@ -18169,6 +18202,9 @@
           "rate",
           "baseline",
           "delta",
+          "exact_expectation",
+          "structural_gain",
+          "predictive_gain",
           "unknown_reason",
           "rank"
         ],

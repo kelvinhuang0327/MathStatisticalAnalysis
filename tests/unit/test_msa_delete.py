@@ -418,6 +418,92 @@ def test_dynamic_container_references_allow_unprotected_children(tmp_path: Path)
     assert "主 checkout" in main_checkout_decision.reason
 
 
+def test_external_worktree_container_allows_child_worktrees_through_alias(
+    tmp_path: Path,
+) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    main_checkout.mkdir()
+    external_container = main_checkout.parent / ".worktrees" / main_checkout.name
+    external_container.mkdir(parents=True)
+    container_alias = tmp_path / "external-worktrees"
+    container_alias.symlink_to(external_container, target_is_directory=True)
+    old_worktree = external_container / "old-worktree"
+    old_worktree.mkdir()
+    context = _context(
+        tmp_path,
+        product_source=f'WORKTREE_ROOT = "{container_alias}"\n',
+        main_checkout=main_checkout,
+    )
+
+    decision = context.manager().evaluate(str(old_worktree))
+
+    assert decision.allowed
+    assert "目標與保護項重疊" not in decision.reason
+
+
+def test_external_worktree_container_and_parent_are_blocked(tmp_path: Path) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    main_checkout.mkdir()
+    external_container = main_checkout.parent / ".worktrees" / main_checkout.name
+    external_container.mkdir(parents=True)
+    context = _context(
+        tmp_path,
+        product_source=f'WORKTREE_ROOT = "{external_container}"\n',
+        main_checkout=main_checkout,
+    )
+
+    container_decision = context.manager().evaluate(str(external_container))
+    parent_decision = context.manager().evaluate(str(external_container.parent))
+
+    assert not container_decision.allowed
+    assert not parent_decision.allowed
+    assert "目標與保護項重疊" in container_decision.reason
+    assert "目標與保護項重疊" in parent_decision.reason
+
+
+def test_exact_fixed_path_still_blocks_external_worktree(tmp_path: Path) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    main_checkout.mkdir()
+    external_container = main_checkout.parent / ".worktrees" / main_checkout.name
+    scheduled_worktree = external_container / "scheduled-worktree"
+    scheduled_worktree.mkdir(parents=True)
+    context = _context(
+        tmp_path,
+        product_source=f'WORKTREE_ROOT = "{external_container}"\n',
+        main_checkout=main_checkout,
+    )
+    _write_fixed_path(context, scheduled_worktree)
+
+    decision = context.manager().evaluate(str(scheduled_worktree))
+
+    assert not decision.allowed
+    assert "tools/protected_paths.txt" in decision.reason
+
+
+def test_other_non_container_product_reference_still_blocks_overlap(
+    tmp_path: Path,
+) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    main_checkout.mkdir()
+    protected_worktree = tmp_path / ".worktrees" / "other-project"
+    protected_worktree.mkdir(parents=True)
+    descendant = protected_worktree / "child.txt"
+    descendant.write_text("protected", encoding="utf-8")
+    context = _context(
+        tmp_path,
+        product_source=f'PROTECTED_WORKTREE = "{protected_worktree}"\n',
+        main_checkout=main_checkout,
+    )
+
+    descendant_decision = context.manager().evaluate(str(descendant))
+    ancestor_decision = context.manager().evaluate(str(protected_worktree.parent))
+
+    assert not descendant_decision.allowed
+    assert not ancestor_decision.allowed
+    assert "目標與保護項重疊" in descendant_decision.reason
+    assert "目標與保護項重疊" in ancestor_decision.reason
+
+
 def test_concrete_dynamic_references_still_block_descendants_and_ancestors(
     tmp_path: Path,
 ) -> None:

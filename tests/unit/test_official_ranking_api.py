@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 import lottolab.infrastructure.persistence.replay_backfill_store as store_module
 import lottolab.interfaces.api.replay_backfill as api_module
+from lottolab.application import replay_official_ranking as ranking_module
 from lottolab.application.replay_official_ranking import (
     _aggregate_ranking_materialized,
     aggregate_ranking,
@@ -1874,3 +1875,149 @@ def test_artifact_only_run_cells_are_not_evaluated_ranking_periods(
     row = next(item for item in response.json()["items"] if item["run_id"] == "artifact-run")
     assert (row["successes"], row["evaluated"], row["unknown"]) == (0, 0, 1)
     assert (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
+
+
+def _one_ticket_ranking_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
+    database = tmp_path / "exact-expectation-ranking.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(connection, "cache-run", [("cache-strategy", "v1")], ["1"])
+        _insert_ranking_cell(
+            connection, "cache-run", "cache-strategy", "v1", "1"
+        )
+    return _ranking_client(database, monkeypatch)
+
+
+def _write_one_ticket_expectation_cache(
+    database: Path, numerator: str = "3629", denominator: str = "249711"
+) -> None:
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE exact_expectation ("
+            "ticket_count INTEGER NOT NULL,geometry_key TEXT NOT NULL,"
+            "numerator TEXT NOT NULL,denominator TEXT NOT NULL,"
+            "PRIMARY KEY(ticket_count,geometry_key)) WITHOUT ROWID"
+        )
+        connection.execute(
+            "INSERT INTO exact_expectation VALUES (1,'[[0,43],[1,6]]',?,?)",
+            (numerator, denominator),
+        )
+
+
+def test_official_ranking_response_is_identical_with_persistent_expectation_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+    monkeypatch.delenv("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB", raising=False)
+    ranking_module.configure_exact_expectation_cache(None)
+    ranking_module._geometry_probability.cache_clear()
+    calls = 0
+
+    def evaluate(*_args: object, **_kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+
+    monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
+    monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
+    path = tmp_path / "expectations.sqlite3"
+    _write_one_ticket_expectation_cache(path)
+    try:
+        without_cache = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        )
+        assert without_cache.status_code == 200, without_cache.text
+        assert calls == 1
+
+        ranking_module.configure_exact_expectation_cache(path)
+        ranking_module._geometry_probability.cache_clear()
+        with_cache = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        )
+        assert with_cache.status_code == 200, with_cache.text
+        assert with_cache.json() == without_cache.json()
+        assert calls == 1
+    finally:
+        ranking_module.configure_exact_expectation_cache(None)
+        ranking_module._geometry_probability.cache_clear()
+
+
+def test_official_ranking_ignores_wrong_one_ticket_cache_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+    path = tmp_path / "wrong-expectations.sqlite3"
+    _write_one_ticket_expectation_cache(path, "1", "2")
+    ranking_module._geometry_probability.cache_clear()
+    calls = 0
+
+    def evaluate(*_args: object, **_kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+
+    monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
+    monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
+    try:
+        ranking_module.configure_exact_expectation_cache(path)
+        response = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        )
+        assert response.status_code == 200, response.text
+        row = response.json()["items"][0]
+        assert row["exact_expectation"] == pytest.approx(float(Fraction(3629, 249711)))
+        assert calls == 1
+    finally:
+        ranking_module.configure_exact_expectation_cache(None)
+        ranking_module._geometry_probability.cache_clear()
+
+
+@pytest.mark.parametrize("bad_schema", ["missing_table", "wrong_columns"])
+def test_official_ranking_ignores_cache_without_expected_table_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_schema: str
+) -> None:
+    from types import SimpleNamespace
+
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+    path = tmp_path / f"{bad_schema}.sqlite3"
+    with sqlite3.connect(path) as connection:
+        if bad_schema == "wrong_columns":
+            connection.execute(
+                "CREATE TABLE exact_expectation(ticket_count INTEGER,geometry_key TEXT)"
+            )
+    ranking_module._geometry_probability.cache_clear()
+    calls = 0
+
+    def evaluate(*_args: object, **_kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+
+    monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
+    monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
+    try:
+        ranking_module.configure_exact_expectation_cache(path)
+        response = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["items"][0]["exact_expectation"] == pytest.approx(
+            float(Fraction(3629, 249711))
+        )
+        assert calls == 1
+    finally:
+        ranking_module.configure_exact_expectation_cache(None)
+        ranking_module._geometry_probability.cache_clear()

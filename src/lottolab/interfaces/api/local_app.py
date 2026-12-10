@@ -27,6 +27,10 @@ from lottolab.application.ports import (
     ReplayScoringProjectionReader,
     T539HistoricalQueryRepository,
 )
+from lottolab.application.replay_official_ranking import (
+    EXACT_EXPECTATION_CACHE_DB_ENV,
+    configure_exact_expectation_cache,
+)
 from lottolab.application.t539_historical import T539HistoricalResultsUnavailableError
 from lottolab.application.use_cases.build_causal_history import BuildCausalHistory
 from lottolab.application.use_cases.generate_bet import (
@@ -436,9 +440,10 @@ def create_local_app(
     *,
     read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> FastAPI:
-    """Compose the normal local app without opening or modifying any database."""
+    """Compose the local app, opening its optional exact cache read-only."""
 
     environment = project_database_environment(os.environ)
+    configure_exact_expectation_cache(environment.get(EXACT_EXPECTATION_CACHE_DB_ENV))
     replay_catalog = production_catalog()
     replay_generate_one_bet = build_production_generate_one_bet()
     replay_executor = LocalReplayExecutor(
@@ -569,6 +574,7 @@ def local_draw_provider(
 __all__ = [
     "DRAW_PROVIDER_SOURCE_ENV",
     "DRAW_PROVIDER_URL_ENV",
+    "EXACT_EXPECTATION_CACHE_DB_ENV",
     "HISTORICAL_RESULTS_DB_ENV",
     "OFFICIAL_TAIWAN_LOTTERY_SOURCE",
     "P638_ALL10_RANKING_DB_ENV",

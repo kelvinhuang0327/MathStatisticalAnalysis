@@ -18,8 +18,11 @@ from lottolab.application.replay_official_ranking import (
 )
 from lottolab.interfaces.cli.main import app
 
+EXPECTED_TICKET_COUNTS = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 25, 30, 40, 54)
+
 
 def test_best_layout_probabilities_match_exact_probability() -> None:
+    assert set(BEST_LAYOUT_TICKETS) == set(EXPECTED_TICKET_COUNTS)
     assert set(BEST_LAYOUT_TICKETS) == set(BEST_LAYOUT_SUCCESS_PROBABILITIES)
     for ticket_count, tickets in BEST_LAYOUT_TICKETS.items():
         assert len(tickets) == ticket_count
@@ -29,6 +32,7 @@ def test_best_layout_probabilities_match_exact_probability() -> None:
 
 
 def test_random_portfolios_remap_to_the_best_geometry_for_each_count() -> None:
+    assert set(BEST_LAYOUT_TICKETS) == set(EXPECTED_TICKET_COUNTS)
     generator = random.Random(20261210)
     for ticket_count, best_layout in BEST_LAYOUT_TICKETS.items():
         expected_geometry = portfolio_geometry_key(best_layout)
@@ -45,22 +49,24 @@ def test_hand_computed_tie_breaking_example_maps_each_ticket() -> None:
     # Input is ten copies of (49, 2, 10, 4, 7, 1). Its strategy order is
     # 49, 2, 10, 4, 7, 1, 3, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18,
     # 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-    # 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48. The k=10 layout
-    # order is 7, 9, 10, 21, 23, 34, 36, 38, 43, 46, 47, 1, 2, 3, 4, 5, 6,
-    # 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 26, 27, 28,
-    # 29, 30, 31, 32, 33, 35, 37, 39, 40, 41, 42, 44, 45, 48, 49.
+    # 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48. Applying the
+    # stated frequency and tie-break rules independently to the new k=10
+    # snapshot gives layout order 1, 6, 8, 16, 28, 36, 37, 38, 39, 46, 49,
+    # 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22,
+    # 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 40, 41, 42, 43, 44,
+    # 45, 47, 48. Mapping those positions yields the expected tickets below.
     tickets = ((49, 2, 10, 4, 7, 1),) * 10
     expected = (
-        (11, 18, 24, 27, 34, 47),
-        (5, 12, 29, 39, 41, 43),
-        (6, 7, 13, 22, 25, 44),
-        (7, 10, 14, 19, 20, 35),
-        (4, 8, 15, 28, 33, 49),
-        (2, 8, 9, 10, 16, 21),
-        (3, 9, 17, 31, 46, 49),
-        (2, 3, 26, 30, 32, 38),
-        (1, 23, 36, 37, 40, 48),
-        (1, 4, 5, 6, 42, 45),
+        (1, 6, 8, 10, 45, 49),
+        (16, 18, 25, 26, 34, 49),
+        (11, 14, 17, 24, 33, 41),
+        (3, 4, 6, 12, 23, 31),
+        (2, 13, 19, 36, 39, 48),
+        (2, 5, 21, 27, 28, 40),
+        (9, 15, 35, 42, 43, 46),
+        (4, 7, 10, 22, 29, 37),
+        (5, 8, 9, 20, 30, 32),
+        (1, 3, 7, 38, 44, 47),
     )
 
     assert remap_to_best_layout(tickets) == expected
@@ -69,7 +75,8 @@ def test_hand_computed_tie_breaking_example_maps_each_ticket() -> None:
 @pytest.mark.parametrize(
     ("tickets", "message"),
     [
-        (((1, 2, 3, 4, 5, 6),) * 9, "unsupported ticket count 9"),
+        (((1, 2, 3, 4, 5, 6),), "unsupported ticket count 1"),
+        (((1, 2, 3, 4, 5, 6),) * 14, "unsupported ticket count 14"),
         (((1, 2, 3, 4, 5),) * 10, "exactly 6 numbers"),
         (((1, 2, 3, 4, 5, 6, 7),) * 10, "exactly 6 numbers"),
         (((1, 2, 3, 4, 5, 5),) * 10, "duplicate numbers"),

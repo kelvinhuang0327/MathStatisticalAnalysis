@@ -3,12 +3,16 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import json
+import os
+import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable, Sequence
 from datetime import date
 from fractions import Fraction
 from math import prod
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -19,6 +23,7 @@ from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 ROOT = Path(__file__).resolve().parents[2]
 TODAY = date(2026, 12, 9)
 SOURCE: dict[str, Any] = {"git_commit": "a" * 40, "parameters": {"size": 1}, "seed": 0}
+HOLDOUT_ID = "2026-12-09"
 
 
 def fake_probability(_portfolio: tuple[tuple[int, ...], ...]) -> Fraction:
@@ -39,6 +44,34 @@ def samples(win: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any
     main = [1, 2, 3, 4, 5, 6] if win else [10, 11, 12, 13, 14, 15]
     draws = [{"draw_id": d, "main_numbers": main, "special_number": 20} for d in ids]
     return tickets, draws
+
+
+def pin(monkeypatch: pytest.MonkeyPatch, draws: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pin the given synthetic outcomes in place of the real holdout hash."""
+
+    bounds: dict[str, Any] = json.loads(json.dumps(h.load_boundaries()))
+    bounds["BIG_LOTTO"]["holdout_outcome_sha256"] = h.canonical_sha256(draws)
+
+    def pinned(_path: Path = h.BOUNDARIES) -> dict[str, Any]:
+        return bounds
+
+    monkeypatch.setattr(h, "load_boundaries", pinned)
+    return bounds
+
+
+def returning(value: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+    def get() -> dict[str, Any]:
+        return value
+
+    return get
+
+
+def load_cli() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("msa_promote", ROOT / "tools/msa_promote.py")
+    assert spec and spec.loader
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
 
 
 def test_poisson_binomial_brute_force() -> None:
@@ -73,6 +106,7 @@ def test_exact_probability_matches_existing(portfolio: tuple[tuple[int, ...], ..
 
 def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
     bounds = h.load_boundaries()
+    assert isinstance(bounds["BIG_LOTTO"]["holdout_outcome_sha256"], str)
     for lottery, b in bounds.items():
         assert len(b["holdout_draw_ids"]) == 100
         assert h.visible_history(lottery, [b["selection_end"]], h.DrawReadMode.EXPERIMENT) == [
@@ -81,7 +115,7 @@ def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
         for draw in b["holdout_draw_ids"]:
             with pytest.raises(ValueError, match="selection end"):
                 h.visible_history(lottery, [draw], h.DrawReadMode.EXPERIMENT)
-    for change in ("missing", "reverse", "gap", "end", "year_end"):
+    for change in ("missing", "reverse", "gap", "end", "year_end", "hash"):
         obj = json.loads(json.dumps(bounds))
         b = obj["POWER_LOTTO"]
         if change == "missing":
@@ -94,25 +128,37 @@ def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
             b["selection_end"] = "114000064"
         if change == "year_end":
             b["year_end_ids"] = {}
+        if change == "hash":
+            b["holdout_outcome_sha256"] = "not-a-sha256"
         path = tmp_path / "bounds.json"
         path.write_text(json.dumps(obj))
         with pytest.raises(ValueError):
             h.load_boundaries(path)
 
 
-def test_rejections_and_renewal() -> None:
+def test_threshold_is_fixed_and_family_rate_is_capped() -> None:
+    b = h.load_boundaries()["BIG_LOTTO"]
+    threshold = h.check_threshold(b)
+    assert threshold == Fraction(1, 200)
+    assert threshold * b["renew_at_checks"] == Fraction(1, 20)
+
+
+def test_rejections_and_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
     tickets, draws = samples()
+    pin(monkeypatch, draws)
 
     def validate(
         strategy: str = "new_strategy",
         registered: str = "2026-12-09",
         source: dict[str, Any] = SOURCE,
         ts: list[dict[str, Any]] = tickets,
+        ds: list[dict[str, Any]] = draws,
         k: int = 0,
         today: date = TODAY,
     ) -> None:
-        h.validate_inputs(strategy, registered, source, ts, draws, today=today, completed_checks=k)
+        h.validate_inputs(strategy, registered, source, ts, ds, today=today, completed_checks=k)
 
+    validate()
     with pytest.raises(ValueError, match="舊策略只看前瞻追蹤"):
         validate(registered="2026-12-08")
     legacy = json.loads(h.LEGACY.read_text())["strategies"]["BIG_LOTTO"][0]
@@ -126,25 +172,89 @@ def test_rejections_and_renewal() -> None:
         validate(k=10)
     with pytest.raises(ValueError, match="需換新"):
         validate(today=date(2027, 12, 9))
+    _, other_draws = samples(win=True)
+    with pytest.raises(ValueError, match="pinned holdout hash"):
+        validate(ds=other_draws)
+
+
+def test_unpinned_outcomes_are_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    tickets, draws = samples()
+    bounds = pin(monkeypatch, draws)
+    del bounds["BIG_LOTTO"]["holdout_outcome_sha256"]
+    with pytest.raises(ValueError, match="not pinned"):
+        h.validate_inputs(
+            "new_strategy", "2026-12-09", SOURCE, tickets, draws, today=TODAY, completed_checks=0
+        )
 
 
 def test_pass_fail_and_k(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(h, "portfolio_probability", fake_probability)
     for n, win in enumerate((True, False, False)):
         tickets, draws = samples(win)
+        pin(monkeypatch, draws)
         record = h.check_promotion(
             "new_strategy", "2026-12-09", SOURCE, tickets, draws, today=TODAY, completed_checks=n
         )
         assert record["k"] == n + 1
-        assert record["threshold"] == float(Fraction(1, 20 * (n + 1)))
+        assert record["threshold"] == 0.005
+        assert record["threshold_exact"] == "1/200"
+        assert record["max_checks"] == 10
+        assert record["draw_sha256"] == h.canonical_sha256(draws)
         assert record["passed"] == win
         assert record["status"] == (
             "未在保留期被推翻\uff08前瞻追蹤中\uff09" if win else "晉升未通過"
         )
 
 
-def test_noninteractive_rejected(tmp_path: Path) -> None:
-    path = tmp_path / "no_log"
+def chained(records: Sequence[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    tip = h.LEDGER_GENESIS
+    for record in records:
+        line = h.ledger_line(record, tip)
+        lines.append(line)
+        tip = h.line_sha256(line)
+    return lines
+
+
+def test_ledger_counts_per_holdout_and_detects_tampering() -> None:
+    records: list[dict[str, Any]] = [
+        {"lottery": "BIG_LOTTO", "holdout_id": HOLDOUT_ID, "k": 1, "passed": False},
+        {"lottery": "DAILY_539", "holdout_id": HOLDOUT_ID, "k": 1, "passed": False},
+        {"lottery": "BIG_LOTTO", "holdout_id": HOLDOUT_ID, "k": 2, "passed": True},
+    ]
+    lines = chained(records)
+    raw = "".join(line + "\n" for line in lines)
+    k, tip = h.count_checks(raw, lottery="BIG_LOTTO", holdout_id=HOLDOUT_ID)
+    assert (k, tip) == (2, h.line_sha256(lines[-1]))
+    assert h.count_checks("", lottery="BIG_LOTTO", holdout_id=HOLDOUT_ID) == (
+        0,
+        h.LEDGER_GENESIS,
+    )
+
+    edited = lines[0].replace('"passed": false', '"passed": true')
+    assert edited != lines[0]
+    with pytest.raises(ValueError, match="hash chain"):
+        h.count_checks(
+            "".join(line + "\n" for line in (edited, *lines[1:])),
+            lottery="BIG_LOTTO",
+            holdout_id=HOLDOUT_ID,
+        )
+    with pytest.raises(ValueError, match="hash chain"):
+        h.count_checks(
+            lines[0] + "\n" + lines[2] + "\n", lottery="BIG_LOTTO", holdout_id=HOLDOUT_ID
+        )
+    skipped = chained([records[0], {**records[2], "k": 3}])
+    with pytest.raises(ValueError, match="sequence invalid"):
+        h.count_checks(
+            "".join(line + "\n" for line in skipped), lottery="BIG_LOTTO", holdout_id=HOLDOUT_ID
+        )
+    with pytest.raises(ValueError, match="incomplete"):
+        h.count_checks(raw.rstrip("\n"), lottery="BIG_LOTTO", holdout_id=HOLDOUT_ID)
+    with pytest.raises(ValueError, match="previous log hash"):
+        h.ledger_line(records[0], "not-a-hash")
+
+
+def test_noninteractive_rejected() -> None:
     run = subprocess.run(
         [
             sys.executable,
@@ -157,30 +267,70 @@ def test_noninteractive_rejected(tmp_path: Path) -> None:
             "none",
             "--tickets",
             "none",
-            "--draws",
-            "none",
-            "--log",
-            str(path),
         ],
         capture_output=True,
         text=True,
     )
     assert run.returncode == 2 and "需要互動終端" in run.stderr
-    assert not path.exists()
+
+
+@pytest.mark.parametrize("option", ["--log", "--draws"])
+def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools/msa_promote.py"),
+            "--strategy",
+            "new",
+            "--registration-date",
+            "2026-12-09",
+            "--source",
+            "none",
+            "--tickets",
+            "none",
+            option,
+            "anything.jsonl",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 2 and "unrecognized arguments" in run.stderr
+
+
+def test_ledger_is_shared_by_every_checkout() -> None:
+    cli = load_cli()
+    common = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert cli.ledger_path() == Path(common).parent / "data" / "holdout_promotion.jsonl"
 
 
 def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    spec = importlib.util.spec_from_file_location("msa_promote", ROOT / "tools/msa_promote.py")
-    assert spec and spec.loader
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
+    cli = load_cli()
 
     class FixedDate(date):
         @classmethod
         def today(cls) -> date:
             return TODAY
 
+    current: dict[str, list[dict[str, Any]]] = {}
+    commits: list[str] = []
+
+    def fake_read(_ids: Sequence[str]) -> list[dict[str, Any]]:
+        return current["draws"]
+
+    def fake_verify(commit: str) -> None:
+        commits.append(commit)
+
+    log = tmp_path / "data" / "holdout_promotion.jsonl"
+    log.parent.mkdir()
     monkeypatch.setattr(cli, "date", FixedDate)
+    monkeypatch.setattr(cli, "ledger_path", lambda: log)
+    monkeypatch.setattr(cli, "read_holdout_draws", fake_read)
+    monkeypatch.setattr(cli, "verify_source_commit", fake_verify)
     monkeypatch.setattr(h, "portfolio_probability", fake_probability)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -188,8 +338,6 @@ def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyP
     source = tmp_path / "source.json"
     source.write_text(json.dumps(SOURCE))
     tickets_path = tmp_path / "tickets.jsonl"
-    draws_path = tmp_path / "draws.jsonl"
-    log = tmp_path / "log.jsonl"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -203,26 +351,131 @@ def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyP
             str(source),
             "--tickets",
             str(tickets_path),
-            "--draws",
-            str(draws_path),
-            "--log",
-            str(log),
         ],
     )
     original = ""
     for win in (True, False):
         tickets, draws = samples(win)
+        monkeypatch.setattr(cli, "load_boundaries", returning(pin(monkeypatch, draws)))
+        current["draws"] = draws
         tickets_path.write_text("".join(json.dumps(row) + "\n" for row in tickets))
-        draws_path.write_text("".join(json.dumps(row) + "\n" for row in draws))
         assert cli.main() == 0
-        current = log.read_text()
-        assert current.startswith(original)
-        original = current
-    rows = [json.loads(line) for line in original.splitlines()]
+        text = log.read_text()
+        assert text.startswith(original)
+        original = text
+    lines = original.splitlines()
+    rows = [json.loads(line) for line in lines]
     assert [(r["k"], r["passed"], r["threshold"]) for r in rows] == [
-        (1, True, 0.05),
-        (2, False, 0.025),
+        (1, True, 0.005),
+        (2, False, 0.005),
     ]
+    assert rows[0]["prev_sha256"] == h.LEDGER_GENESIS
+    assert rows[1]["prev_sha256"] == h.line_sha256(lines[0])
+    assert commits == [SOURCE["git_commit"], SOURCE["git_commit"]]
     monkeypatch.setattr("builtins.input", confirm_no)
     assert cli.main() == 1
     assert log.read_text() == original
+
+    log.write_text(original.replace('"passed": true', '"passed": false', 1))
+    monkeypatch.setattr("builtins.input", confirm_yes)
+    assert cli.main() == 2
+
+
+def test_cli_refuses_missing_shared_log_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = load_cli()
+    tickets, draws = samples()
+
+    def fake_read(_ids: Sequence[str]) -> list[dict[str, Any]]:
+        return draws
+
+    monkeypatch.setattr(cli, "load_boundaries", returning(pin(monkeypatch, draws)))
+    monkeypatch.setattr(cli, "ledger_path", lambda: tmp_path / "absent" / "log.jsonl")
+    monkeypatch.setattr(cli, "read_holdout_draws", fake_read)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(SOURCE))
+    tickets_path = tmp_path / "tickets.jsonl"
+    tickets_path.write_text("".join(json.dumps(row) + "\n" for row in tickets))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "msa_promote",
+            "--strategy",
+            "new",
+            "--registration-date",
+            "2026-12-09",
+            "--source",
+            str(source),
+            "--tickets",
+            str(tickets_path),
+        ],
+    )
+    assert cli.main() == 2
+    assert not (tmp_path / "absent").exists()
+
+
+def draws_table(rows: Sequence[tuple[str, str, str, str]]) -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, "
+        "main_numbers_json TEXT, special_numbers_json TEXT)"
+    )
+    connection.executemany("INSERT INTO draws VALUES (?, ?, ?, ?)", rows)
+    return connection
+
+
+def test_fetch_holdout_draws_reads_in_boundary_order() -> None:
+    cli = load_cli()
+    connection = draws_table(
+        [
+            ("BIG_LOTTO", "115000013", "[9,8,7,6,5,4]", "[1]"),
+            ("BIG_LOTTO", "115000012", "[1,2,3,4,5,6]", "[7]"),
+            ("DAILY_539", "115000012", "[1,2,3,4,5]", "[]"),
+        ]
+    )
+    assert cli.fetch_holdout_draws(connection, ["115000012", "115000013"]) == [
+        {"draw_id": "115000012", "main_numbers": [1, 2, 3, 4, 5, 6], "special_number": 7},
+        {"draw_id": "115000013", "main_numbers": [4, 5, 6, 7, 8, 9], "special_number": 1},
+    ]
+    with pytest.raises(ValueError, match="missing 1 holdout draws"):
+        cli.fetch_holdout_draws(connection, ["115000012", "115000014"])
+    bad = draws_table([("BIG_LOTTO", "115000012", "[1,2,3,4,5,6]", "[7,8]")])
+    with pytest.raises(ValueError, match="invalid draw record"):
+        cli.fetch_holdout_draws(bad, ["115000012"])
+
+
+def test_verify_source_commit_requires_origin_main_ancestor(tmp_path: Path) -> None:
+    cli = load_cli()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(tmp_path / "repo"), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        ).stdout.strip()
+
+    (tmp_path / "repo").mkdir()
+    git("init", "-q")
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
+    git(*identity, "commit", "-q", "--allow-empty", "-m", "merged")
+    merged = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", merged)
+    git(*identity, "commit", "-q", "--allow-empty", "-m", "unmerged")
+    unmerged = git("rev-parse", "HEAD")
+
+    cli.verify_source_commit(merged, repo=tmp_path / "repo")
+    for commit in (unmerged, "b" * 40):
+        with pytest.raises(ValueError, match="not on origin/main"):
+            cli.verify_source_commit(commit, repo=tmp_path / "repo")

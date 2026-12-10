@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Interactive BIG_LOTTO promotion. See docs/holdout_promotion.md."""
+"""Interactive BIG_LOTTO promotion. See docs/holdout_promotion.md.
+
+The command reads the 100 holdout outcomes from the project draw database
+itself and checks them against the hash pinned in config/holdout_boundaries.json.
+Every check, passed or not, is appended as one hash-chained record to the single
+log in the main checkout's data/ directory, which all worktrees share.
+"""
 
 from __future__ import annotations
 
@@ -7,14 +13,45 @@ import argparse
 import fcntl
 import json
 import os
+import sqlite3
+import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
-from lottolab.application.holdout.promotion import CUTOVER, check_promotion, validate_inputs
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-DEFAULT_LOG = Path(__file__).resolve().parents[1] / "data" / "holdout_promotion.jsonl"
+from lottolab.application.holdout.promotion import (
+    check_promotion,
+    check_threshold,
+    count_checks,
+    ledger_line,
+    load_boundaries,
+    validate_inputs,
+)
+from lottolab.infrastructure.persistence.draw_schema import (
+    DATABASE_FILENAME,
+    LocalDataError,
+    LocalDataPaths,
+    SchemaMigrationError,
+    open_database,
+)
+from lottolab.infrastructure.persistence.project_database_paths import (
+    canonical_project_root,
+    project_database_directory,
+)
+
+LOTTERY = "BIG_LOTTO"
+LEDGER_NAME = "holdout_promotion.jsonl"
+REPO = Path(__file__).resolve().parents[1]
+
+
+def ledger_path() -> Path:
+    """The one log every checkout shares, so k never restarts in a new worktree."""
+
+    return canonical_project_root() / "data" / LEDGER_NAME
 
 
 def read_rows(path: Path) -> list[dict[str, Any]]:
@@ -27,20 +64,63 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def count_checks(raw: str) -> int:
-    if raw and not raw.endswith("\n"):
-        raise ValueError("incomplete promotion log; manual recovery required")
-    k = 0
-    for line in raw.splitlines():
-        record: Any = json.loads(line)
-        if not isinstance(record, dict):
-            raise ValueError("invalid promotion record")
-        record = cast(dict[str, Any], record)
-        if record.get("lottery") == "BIG_LOTTO" and record.get("holdout_id") == CUTOVER.isoformat():
-            k += 1
-            if record.get("k") != k or type(record.get("passed")) is not bool:
-                raise ValueError("promotion log sequence invalid")
-    return k
+def fetch_holdout_draws(
+    connection: sqlite3.Connection, draw_ids: Sequence[str]
+) -> list[dict[str, Any]]:
+    """Holdout outcomes in boundary order, shaped like the pinned hash input."""
+
+    placeholders = ",".join("?" for _ in draw_ids)
+    rows = connection.execute(
+        "SELECT draw_number, main_numbers_json, special_numbers_json FROM draws "
+        f"WHERE lottery_type = ? AND draw_number IN ({placeholders})",
+        (LOTTERY, *draw_ids),
+    ).fetchall()
+    by_id: dict[str, tuple[str, str]] = {}
+    for draw_number, main_json, special_json in rows:
+        by_id[str(draw_number)] = (str(main_json), str(special_json))
+    missing = [draw_id for draw_id in draw_ids if draw_id not in by_id]
+    if missing:
+        raise ValueError(f"draw database is missing {len(missing)} holdout draws")
+    outcomes: list[dict[str, Any]] = []
+    for draw_id in draw_ids:
+        main_json, special_json = by_id[draw_id]
+        main: object = json.loads(main_json)
+        special: object = json.loads(special_json)
+        if not isinstance(main, list) or not isinstance(special, list):
+            raise ValueError(f"invalid draw record in database: {draw_id}")
+        numbers = cast(list[object], main)
+        specials = cast(list[object], special)
+        if len(specials) != 1 or any(type(x) is not int for x in (*numbers, *specials)):
+            raise ValueError(f"invalid draw record in database: {draw_id}")
+        outcomes.append(
+            {
+                "draw_id": draw_id,
+                "main_numbers": sorted(cast(list[int], numbers)),
+                "special_number": cast(int, specials[0]),
+            }
+        )
+    return outcomes
+
+
+def read_holdout_draws(draw_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """Read the holdout from the project draw database, never from a caller file."""
+
+    directory = project_database_directory()
+    paths = LocalDataPaths(data_directory=directory, database=directory / DATABASE_FILENAME)
+    with open_database(paths, read_only=True) as connection:
+        return fetch_holdout_draws(connection, draw_ids)
+
+
+def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/main") -> None:
+    """The strategy code must already be merged, so the Owner has reviewed it."""
+
+    result = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, ref],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"source git_commit is not on {ref}; merge the strategy code first")
 
 
 def main() -> int:
@@ -49,21 +129,24 @@ def main() -> int:
     parser.add_argument("--registration-date", required=True, help="YYYY-MM-DD")
     parser.add_argument("--source", required=True, type=Path, help="JSON provenance object")
     parser.add_argument("--tickets", required=True, type=Path, help="100-line JSONL")
-    parser.add_argument("--draws", required=True, type=Path, help="trusted 100-line outcome JSONL")
-    parser.add_argument("--log", type=Path, default=DEFAULT_LOG)
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("拒絕: 需要互動終端", file=sys.stderr)
         return 2
     try:
+        boundary = load_boundaries()[LOTTERY]
+        holdout_id = str(boundary["pinned_date"])
         source: Any = json.loads(args.source.read_text(encoding="utf-8"))
         if not isinstance(source, dict):
             raise ValueError("source must be an object")
         source = cast(dict[str, Any], source)
         tickets = read_rows(args.tickets)
-        draws = read_rows(args.draws)
-        before = args.log.read_text(encoding="utf-8") if args.log.exists() else ""
-        completed = count_checks(before)
+        draws = read_holdout_draws(cast(list[str], boundary["holdout_draw_ids"]))
+        log_path = ledger_path()
+        if not log_path.parent.is_dir():
+            raise ValueError(f"shared log directory is missing: {log_path.parent}")
+        before = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        completed, _ = count_checks(before, lottery=LOTTERY, holdout_id=holdout_id)
         today = date.today()
         validate_inputs(
             args.strategy,
@@ -74,15 +157,22 @@ def main() -> int:
             today=today,
             completed_checks=completed,
         )
-        print(f"策略: {args.strategy}  k: {completed + 1}  門檻: {0.05 / (completed + 1):.8f}")
+        verify_source_commit(str(source["git_commit"]))
+        threshold = check_threshold(boundary)
+        print(f"紀錄: {log_path}")
+        print(
+            f"策略: {args.strategy}  k: {completed + 1}/{boundary['renew_at_checks']}  "
+            f"門檻: {float(threshold):.8f}"
+        )
         if input("輸入 y 確認晉升核對: ").strip() != "y":
             print("已取消")
             return 1
         # Open only after confirmation. All writers must use this lock and log.
-        with args.log.open("a+", encoding="utf-8") as log:
+        with log_path.open("a+", encoding="utf-8") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             log.seek(0)
-            if count_checks(log.read()) != completed:
+            recount, tip = count_checks(log.read(), lottery=LOTTERY, holdout_id=holdout_id)
+            if recount != completed:
                 raise ValueError("晉升紀錄已變更, 請重新執行並確認新的 k")
             result = check_promotion(
                 args.strategy,
@@ -93,12 +183,18 @@ def main() -> int:
                 today=date.today(),
                 completed_checks=completed,
             )
-            log.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n")
+            log.write(ledger_line(result, tip) + "\n")
             log.flush()
             os.fsync(log.fileno())
         print(f"{result['status']}: {result['successes']}/100, p={result['p_value']:.8g}")
         return 0
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+        LocalDataError,
+        SchemaMigrationError,
+    ) as exc:
         print(f"拒絕: {exc}", file=sys.stderr)
         return 2
 

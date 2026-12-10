@@ -3,6 +3,11 @@
 The success event is the official BIG_LOTTO any-prize event. Exact fair-draw
 probabilities are conditional on the supplied portfolios; the one-sided test
 assumes independent fair draws and all portfolios fixed before any holdout outcome.
+
+Every check uses the same threshold, 0.05 divided by the number of checks a
+holdout allows, so all checks on one holdout together keep the false-pass rate
+at or below 0.05. Draw outcomes must match the hash pinned in the boundary file,
+and the shared check log is hash-chained so an edited record is detected.
 """
 
 from __future__ import annotations
@@ -25,6 +30,9 @@ ROOT = Path(__file__).resolve().parents[4]
 BOUNDARIES = ROOT / "config/holdout_boundaries.json"
 LEGACY = ROOT / "config/holdout_legacy_strategies.json"
 CUTOVER = date(2026, 12, 9)
+FAMILY_ALPHA = Fraction(1, 20)
+LEDGER_GENESIS = "0" * 64
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class DrawReadMode(StrEnum):
@@ -89,7 +97,59 @@ def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
             or boundary.get("renew_after_years") != 1
         ):
             raise ValueError("invalid pinned date or renewal policy")
+        outcome_hash = boundary.get("holdout_outcome_sha256")
+        if outcome_hash is not None and (
+            not isinstance(outcome_hash, str) or not _SHA256_RE.fullmatch(outcome_hash)
+        ):
+            raise ValueError(f"invalid holdout outcome hash for lottery: {lottery}")
     return data
+
+
+def canonical_sha256(value: object) -> str:
+    """SHA-256 of the canonical JSON text used for every G4 digest."""
+
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def check_threshold(boundary: Mapping[str, Any]) -> Fraction:
+    """One-sided p-value threshold shared by every check on this holdout."""
+
+    return FAMILY_ALPHA / int(boundary["renew_at_checks"])
+
+
+def line_sha256(line: str) -> str:
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def count_checks(raw: str, *, lottery: str, holdout_id: str) -> tuple[int, str]:
+    """Verify the whole shared log; return this holdout's check count and the chain tip."""
+
+    if raw and not raw.endswith("\n"):
+        raise ValueError("incomplete promotion log; manual recovery required")
+    k = 0
+    tip = LEDGER_GENESIS
+    for line in raw.splitlines():
+        value: object = json.loads(line)
+        if not isinstance(value, dict):
+            raise ValueError("invalid promotion record")
+        record = cast(dict[str, Any], value)
+        if record.get("prev_sha256") != tip:
+            raise ValueError("promotion log hash chain is broken; manual recovery required")
+        if record.get("lottery") == lottery and record.get("holdout_id") == holdout_id:
+            k += 1
+            if record.get("k") != k or type(record.get("passed")) is not bool:
+                raise ValueError("promotion log sequence invalid")
+        tip = line_sha256(line)
+    return k, tip
+
+
+def ledger_line(record: Mapping[str, Any], prev_sha256: str) -> str:
+    """The JSON line to append for one check, linked to the previous line."""
+
+    if not _SHA256_RE.fullmatch(prev_sha256):
+        raise ValueError("invalid previous log hash")
+    return json.dumps({**record, "prev_sha256": prev_sha256}, ensure_ascii=False, sort_keys=True)
 
 
 def draw_upper_bound(
@@ -294,11 +354,15 @@ def validate_inputs(
         raise ValueError("draw file must cover exactly the 100 holdout draws in order")
     portfolios = [_tickets(row.get("tickets")) for row in tickets]
     outcomes: list[bool] = []
+    canonical_draws: list[dict[str, Any]] = []
     for row, portfolio in zip(draws, portfolios, strict=True):
         main = _numbers(row.get("main_numbers"))
         special = row.get("special_number")
         if type(special) is not int or not 1 <= special <= 49 or special in main:
             raise ValueError("invalid draw outcome")
+        canonical_draws.append(
+            {"draw_id": row["draw_id"], "main_numbers": list(main), "special_number": special}
+        )
         main_set = set(main)
         outcomes.append(
             any(
@@ -306,6 +370,11 @@ def validate_inputs(
                 for t in portfolio
             )
         )
+    pinned = b.get("holdout_outcome_sha256")
+    if not isinstance(pinned, str):
+        raise ValueError("holdout outcomes are not pinned for BIG_LOTTO")
+    if canonical_sha256(canonical_draws) != pinned:
+        raise ValueError("draw outcomes do not match the pinned holdout hash")
     return b, portfolios, outcomes
 
 
@@ -331,12 +400,7 @@ def check_promotion(
     probs = [portfolio_probability(p) for p in portfolios]
     pvalue = poisson_binomial_tail(probs, sum(outcomes))
     k = completed_checks + 1
-    threshold = Fraction(1, 20 * k)
-
-    def digest(obj: object) -> str:
-        return hashlib.sha256(
-            json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-        ).hexdigest()
+    threshold = check_threshold(b)
 
     return {
         "lottery": "BIG_LOTTO",
@@ -352,9 +416,11 @@ def check_promotion(
         "p_value": float(pvalue),
         "p_value_exact": f"{pvalue.numerator}/{pvalue.denominator}",
         "threshold": float(threshold),
+        "threshold_exact": f"{threshold.numerator}/{threshold.denominator}",
+        "max_checks": b["renew_at_checks"],
         "passed": pvalue < threshold,
         "status": "未在保留期被推翻\uff08前瞻追蹤中\uff09" if pvalue < threshold else "晉升未通過",
-        "ticket_sha256": digest(tickets),
-        "draw_sha256": digest(draws),
+        "ticket_sha256": canonical_sha256(list(tickets)),
+        "draw_sha256": b["holdout_outcome_sha256"],
         "probabilities": [f"{p.numerator}/{p.denominator}" for p in probs],
     }

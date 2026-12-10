@@ -9,6 +9,7 @@ import typer
 
 from lottolab.infrastructure.persistence.database_registry import (
     RegistryError,
+    add_read,
     add_writable,
     backfill_changelog,
     install_read,
@@ -116,6 +117,32 @@ def install_read_command(
         f"status=RECORDED operation=install-read before_sha256={result.before_sha256} "
         f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'} "
         f"added_tables={','.join(result.added_tables) or 'none'}"
+    )
+
+
+@app.command("add-read")
+def add_read_command(
+    key: str,
+    source_file: Annotated[Path, typer.Argument(help="Source SQLite database file to install.")],
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Optional explanatory note recorded with the change."),
+    ] = None,
+) -> None:
+    """Add a new read binding after interactive terminal confirmation."""
+    try:
+        result = add_read(
+            canonical_project_root(),
+            key,
+            source_file,
+            task_id=task_id,
+            repository_root=_repository_root(),
+        )
+    except RegistryError as exc:
+        _fail(exc)
+    typer.echo(
+        f"status=RECORDED operation=add-read before_sha256={result.before_sha256} "
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
     )
 
 

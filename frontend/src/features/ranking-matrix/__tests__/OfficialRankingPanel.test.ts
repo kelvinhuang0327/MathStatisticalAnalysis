@@ -74,7 +74,8 @@ it('switches lottery and window and displays unknown results without a rank', as
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.text()).toContain('依現行獎規計算')
-  expect(wrapper.text()).toContain('成功從柒獎起（至少中 2 個主號及特別號）')
+  expect(wrapper.text()).toContain('成功從柒獎起：中 4 個主號以上（不論特別號），或中 2–3 個主號且特別號在同一張票')
+  expect(wrapper.text()).toContain('中 4 個主號以上')
   expect(wrapper.text()).toContain('不含普獎（中 3 個主號但未中特別號）')
   expect(wrapper.text()).toContain('歷史獎規變更未追溯')
   expect(wrapper.text()).toContain('未登記')
@@ -116,4 +117,56 @@ it('shows an undetermined window without a rate or rank', async () => {
   expect(row).toContain('WINDOW_UNDETERMINED')
   expect(row).toContain('窗口無法判定')
   expect(row).toContain('UNKNOWN')
+})
+
+it('shows exact expectation and both gains, using UNKNOWN for null values', async () => {
+  const row = (
+    strategy_id: string,
+    exact_expectation: number | null,
+    structural_gain: number | null,
+    predictive_gain: number | null,
+  ) => ({
+    strategy_id,
+    strategy_name: strategy_id,
+    registered: true,
+    strategy_version: 'v1',
+    execution_version: 'exec-v1',
+    dataset_identity: 'dataset-v1',
+    run_id: 'run',
+    scope_status: 'MANIFEST',
+    missing_target_evidence: 0,
+    conflicting_target_evidence: 0,
+    ticket_count: 1,
+    target_ids: ['1'],
+    start_date: '2026-01-01',
+    end_date: '2026-01-01',
+    successes: 1,
+    evaluated: 1,
+    missing: 0,
+    unknown: 0,
+    failed_count: 0,
+    not_eligible_count: 0,
+    rate: 0.55,
+    baseline: 0.35,
+    delta: 0.2,
+    exact_expectation,
+    structural_gain,
+    predictive_gain,
+    unknown_reason: null,
+    rank: 1,
+  })
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ items: [row('a-values', 0.42, 0.07, 0.13), row('b-null', null, null, null)] }),
+  } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(wrapper.get('thead').text()).toContain('精確期望')
+  expect(wrapper.get('thead').text()).toContain('排法增益')
+  expect(wrapper.get('thead').text()).toContain('預測增益')
+  const rows = wrapper.findAll('tbody tr')
+  expect(rows[0]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['42.00%', '7.00 pp', '13.00 pp'])
+  expect(rows[1]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN', 'UNKNOWN'])
 })

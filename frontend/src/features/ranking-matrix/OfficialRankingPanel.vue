@@ -47,8 +47,8 @@ function delta(n: number | null): string { return n === null ? 'UNKNOWN' : `${(n
 <template>
   <section data-testid="official-ranking-panel">
     <h2>正式庫排行</h2>
-    <p>同彩種、相同注數、執行版本、Run、資料身份及目標期別才可比較。基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。</p>
-    <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；成功從柒獎起（至少中 2 個主號及特別號），不含普獎（中 3 個主號但未中特別號）；歷史獎規變更未追溯。</p>
+    <p>同彩種、相同注數、執行版本、Run、資料身份及目標期別才可比較。基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。差值 = 排法增益 + 預測增益；排法增益是票組排法的精確期望減基準，預測增益是實際成功率減精確期望。</p>
+    <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；成功從柒獎起：中 4 個主號以上（不論特別號），或中 2–3 個主號且特別號在同一張票；不含普獎（中 3 個主號但未中特別號）；歷史獎規變更未追溯。</p>
     <p v-if="lottery === 'POWER_LOTTO'">威力彩現行獎規來源未核實，成功率、基準及差值為 UNKNOWN，不列入排名。</p>
     <aside v-if="runDiagnostics.length" data-testid="ranking-run-diagnostics" aria-label="無法排名的 Run 診斷">
       <h3>無有效策略身分的 Run</h3>
@@ -58,8 +58,8 @@ function delta(n: number | null): string { return n === null ? 'UNKNOWN' : `${(n
     <label>窗口 <select v-model="windowSize" data-testid="official-window"><option value="FULL">全期</option><option value="RECENT_750">近750期</option><option value="RECENT_300">近300期</option><option value="RECENT_50">近50期</option></select></label>
     <label>注數 <select v-model="ticketFilter"><option value="ALL">全部</option><option v-for="count in ticketCounts" :key="count" :value="String(count)">{{ count }}</option></select></label>
     <p v-if="loading">載入中…</p><p v-else-if="error" role="alert">{{ error }}</p>
-    <div v-else class="table-wrap"><table><thead><tr><th>排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>未知原因</th></tr></thead><tbody>
-      <tr v-for="row in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><td>{{ row.rank ?? '—' }}</td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="!row.registered">未登記</strong></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}</td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr>
+    <div v-else class="table-wrap"><table><thead><tr><th>排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>排法增益</th><th>預測增益</th><th>未知原因</th></tr></thead><tbody>
+      <tr v-for="row in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><td>{{ row.rank ?? '—' }}</td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="!row.registered">未登記</strong></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}</td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr>
     </tbody></table><p v-if="!visibleRows.length">沒有結果。</p></div>
   </section>
 </template>

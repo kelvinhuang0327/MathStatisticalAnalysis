@@ -4411,6 +4411,9 @@ export interface components {
           "rate": number | null
           "baseline": number | null
           "delta": number | null
+          "exact_expectation": number | null
+          "structural_gain": number | null
+          "predictive_gain": number | null
           "unknown_reason": string | null
           "rank": number | null
         }

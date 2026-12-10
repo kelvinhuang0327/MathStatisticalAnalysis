@@ -38,6 +38,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
+if __package__:
+    from .msa_main_freshness import check_main_freshness
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_main_freshness import check_main_freshness
+
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 LOG_ROOT = CANONICAL_REPO / ".task-data/_scratch/msa_delete_log"
 LOG_FILE_NAME = "msa_delete.jsonl"
@@ -1727,6 +1733,9 @@ def main(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> int:
+    freshness_status = check_main_freshness("msa_delete", argv)
+    if freshness_status:
+        return freshness_status
     parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
     parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
     parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")

@@ -11,7 +11,9 @@ from lottolab.infrastructure.persistence.database_registry import (
     RegistryError,
     add_writable,
     backfill_changelog,
+    install_read,
     remove_writable,
+    set_read,
     verify_registry,
 )
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
@@ -86,6 +88,58 @@ def remove_writable_command(
         _fail(exc)
     typer.echo(
         f"status=RECORDED operation=remove before_sha256={result.before_sha256} "
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
+    )
+
+
+@app.command("install-read")
+def install_read_command(
+    key: str,
+    source_file: Annotated[Path, typer.Argument(help="Source SQLite database file to install.")],
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Optional explanatory note recorded with the change."),
+    ] = None,
+) -> None:
+    """Copy a validated database and switch an existing read binding."""
+    try:
+        result = install_read(
+            canonical_project_root(),
+            key,
+            source_file,
+            task_id=task_id,
+            repository_root=_repository_root(),
+        )
+    except RegistryError as exc:
+        _fail(exc)
+    typer.echo(
+        f"status=RECORDED operation=install-read before_sha256={result.before_sha256} "
+        f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
+    )
+
+
+@app.command("set-read")
+def set_read_command(
+    key: str,
+    database_filename: str,
+    task_id: Annotated[
+        str | None,
+        typer.Option("--task-id", help="Optional explanatory note recorded with the change."),
+    ] = None,
+) -> None:
+    """Switch an existing read binding to a validated database filename."""
+    try:
+        result = set_read(
+            canonical_project_root(),
+            key,
+            database_filename,
+            task_id=task_id,
+            repository_root=_repository_root(),
+        )
+    except RegistryError as exc:
+        _fail(exc)
+    typer.echo(
+        f"status=RECORDED operation=set-read before_sha256={result.before_sha256} "
         f"after_sha256={result.after_sha256} task_id={result.task_id or 'null'}"
     )
 

@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -73,6 +75,15 @@ class _ParsedChangelog:
     rows: tuple[dict[str, object], ...]
     status: str
     detail: str | None = None
+
+
+@dataclass(frozen=True)
+class _DatabaseInspection:
+    path: Path
+    size_bytes: int
+    sha256: str
+    tables: frozenset[str]
+    signature: tuple[int, int, int, int]
 
 
 def database_directory(project_root: Path) -> Path:
@@ -179,6 +190,225 @@ def remove_writable(
     )
 
 
+def install_read(
+    project_root: Path,
+    key: str,
+    source_file: Path,
+    *,
+    task_id: str | None = None,
+    repository_root: Path | None = None,
+) -> OperationResult:
+    """Install a validated database file and switch an existing read binding."""
+    _validate_optional_task_id(task_id)
+    registry = registry_path(project_root)
+    original = _read_registry(registry)
+    read_databases = _read_database_mapping(original)
+    old_filename = _read_database_filename(read_databases, key)
+    old_path = _database_file_path(project_root, old_filename)
+    source_path = _prepare_install_source(project_root, source_file)
+    old_info = _inspect_database(old_path)
+    source_info = _inspect_database(source_path)
+    _require_same_tables(old_info, source_info)
+    _require_install_space(database_directory(project_root), source_info.size_bytes)
+    new_filename = _new_read_database_filename(
+        key, source_path, source_info.sha256, database_directory(project_root)
+    )
+    return _change_read_binding(
+        project_root,
+        key,
+        old_filename,
+        new_filename,
+        old_info,
+        source_info,
+        preview_registry=original,
+        task_id=task_id,
+        repository_root=repository_root,
+        copy_source=source_path,
+    )
+
+
+def set_read(
+    project_root: Path,
+    key: str,
+    database_filename: str,
+    *,
+    task_id: str | None = None,
+    repository_root: Path | None = None,
+) -> OperationResult:
+    """Switch an existing read binding to another validated database file."""
+    _validate_optional_task_id(task_id)
+    _validate_database_filename(database_filename)
+    original = _read_registry(registry_path(project_root))
+    read_databases = _read_database_mapping(original)
+    old_filename = _read_database_filename(read_databases, key)
+    if database_filename == old_filename:
+        raise RegistryError(f"{key} is already bound to {database_filename}")
+    old_info = _inspect_database(_database_file_path(project_root, old_filename))
+    new_info = _inspect_database(_database_file_path(project_root, database_filename))
+    _require_same_tables(old_info, new_info)
+    return _change_read_binding(
+        project_root,
+        key,
+        old_filename,
+        database_filename,
+        old_info,
+        new_info,
+        preview_registry=original,
+        task_id=task_id,
+        repository_root=repository_root,
+        copy_source=None,
+    )
+
+
+def _change_read_binding(
+    project_root: Path,
+    key: str,
+    old_filename: str,
+    new_filename: str,
+    old_info: _DatabaseInspection,
+    new_info: _DatabaseInspection,
+    *,
+    preview_registry: bytes,
+    task_id: str | None,
+    repository_root: Path | None,
+    copy_source: Path | None,
+) -> OperationResult:
+    operation = "install-read" if copy_source is not None else "set-read"
+    print(f"read_databases KEY: {key}")
+    print(f"old filename: {old_filename}")
+    print(f"new filename: {new_filename}")
+    print(f"old size_bytes: {old_info.size_bytes}")
+    print(f"old sha256: {old_info.sha256}")
+    print(f"new size_bytes: {new_info.size_bytes}")
+    print(f"new sha256: {new_info.sha256}")
+    if not _stdin_is_interactive():
+        raise RegistryError(
+            "interactive terminal required: stdin is not a TTY; no changes were made",
+            status="INTERACTIVE_TERMINAL_REQUIRED",
+        )
+    try:
+        answer = _read_terminal_confirmation("Type y to confirm: ")
+    except (EOFError, OSError) as exc:
+        raise RegistryError(
+            "terminal confirmation could not be read; no changes were made"
+        ) from exc
+    if answer != "y":
+        raise RegistryError("confirmation was not exactly 'y'; no changes were made")
+
+    directory = database_directory(project_root)
+    registry = registry_path(project_root)
+    changelog = changelog_path(project_root)
+    target = directory / new_filename
+    copied_identity: tuple[int, int] | None = None
+    with _write_lease(project_root, task_id, None):
+        current = _read_registry(registry)
+        before_hash = hashlib.sha256(current).hexdigest()
+        if current != preview_registry:
+            raise RegistryError(
+                "registry changed after the preview; no changes were made",
+                status="REGISTRY_CHANGED_DURING_CONFIRMATION",
+            )
+        _require_verified(project_root)
+        mapped = _read_database_mapping(current)
+        if _read_database_filename(mapped, key) != old_filename:
+            raise RegistryError(
+                "read binding changed after the preview; no changes were made",
+                status="REGISTRY_CHANGED_DURING_CONFIRMATION",
+            )
+        _require_database_signature(old_info)
+        _require_database_signature(new_info)
+        payload = _updated_read_database(current, key, new_filename)
+        after_hash = hashlib.sha256(payload).hexdigest()
+        confirmed_at = _utc_now()
+        row = _change_row(
+            operation=operation,
+            task_id=task_id,
+            before_hash=before_hash,
+            after_hash=after_hash,
+            authorization_path=None,
+            repository_root=repository_root or project_root,
+            evidence=[],
+            note=(
+                f"Changed read_databases[{key}] from {old_filename} to {new_filename} "
+                "after terminal confirmation."
+            ),
+            time_utc=confirmed_at,
+            confirmation={"time_utc": confirmed_at, "method": "interactive_terminal_y"},
+        )
+        row.update(
+            {
+                "key": key,
+                "old_database_filename": old_filename,
+                "new_database_filename": new_filename,
+                "old_database_sha256": old_info.sha256,
+                "new_database_sha256": new_info.sha256,
+            }
+        )
+        original_changelog = changelog.read_bytes()
+        if original_changelog and not original_changelog.endswith(b"\n"):
+            raise RegistryError(
+                "changelog must end with a newline before a read binding change"
+            )
+        changelog_row = _serialize_changelog_row(row)
+        try:
+            if copy_source is not None:
+                _require_install_space(directory, new_info.size_bytes)
+                copied_identity = _copy_database_exclusive(
+                    copy_source, target, new_info.signature
+                )
+            if copied_identity is not None:
+                copied_sha256 = _database_sha256(target)
+                if copied_sha256 != new_info.sha256:
+                    raise RegistryError(
+                        "copied database SHA-256 does not match the source",
+                        status="COPY_HASH_MISMATCH",
+                    )
+            _atomic_replace_registry(registry, payload, before_hash)
+            _append_changelog(changelog, (row,))
+            verification = verify_registry(project_root)
+            if verification.status != "OK":
+                raise RegistryError(
+                    "post-write registry verification failed: "
+                    f"{verification.status} {verification.detail or ''}".strip(),
+                    status="VERIFY_AFTER_WRITE_FAILED",
+                )
+        except Exception as exc:
+            rollback_error: Exception | None = None
+            try:
+                _rollback_read_binding(
+                    registry,
+                    changelog,
+                    current,
+                    original_changelog,
+                    payload,
+                    changelog_row,
+                )
+            except Exception as rollback_exc:
+                rollback_error = rollback_exc
+            if copied_identity is not None:
+                try:
+                    _remove_created_database(target, copied_identity)
+                    copied_identity = None
+                except Exception as cleanup_exc:
+                    rollback_error = rollback_error or cleanup_exc
+            if rollback_error is not None:
+                raise RegistryError(
+                    "read binding write failed and rollback was incomplete: "
+                    f"{rollback_error}",
+                    status="ROLLBACK_INCOMPLETE",
+                ) from exc
+            if isinstance(exc, RegistryError):
+                if exc.status == "COPY_HASH_MISMATCH":
+                    raise RegistryError(
+                        "copied database SHA-256 does not match the source; copy removed",
+                        status="COPY_HASH_MISMATCH",
+                    ) from exc
+                raise
+            raise RegistryError(f"read binding write failed: {exc}") from exc
+
+        return OperationResult(operation, before_hash, after_hash, task_id)
+
+
 def _change_writable(
     project_root: Path,
     database_filename: str,
@@ -245,6 +475,332 @@ def _change_writable(
         )
         _append_changelog(changelog_path(project_root), (row,))
         return OperationResult(operation, before_hash, after_hash, task_id)
+
+
+def _validate_optional_task_id(task_id: str | None) -> None:
+    if task_id is not None and (not task_id.strip() or task_id.strip() != task_id):
+        raise RegistryError("task-id note must be nonempty and trimmed when supplied")
+
+
+def _read_database_mapping(raw: bytes) -> dict[str, str]:
+    try:
+        parsed: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RegistryError("registry is not valid UTF-8 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise RegistryError("registry must be a JSON object")
+    document = cast(dict[str, object], parsed)
+    value = document.get("read_databases")
+    if not isinstance(value, dict):
+        raise RegistryError("read_databases must be an object of keys and filenames")
+    mapping: dict[str, str] = {}
+    for raw_key, raw_filename in cast(dict[object, object], value).items():
+        if not isinstance(raw_key, str) or not isinstance(raw_filename, str):
+            raise RegistryError("read_databases must map string keys to filenames")
+        _validate_database_filename(raw_filename)
+        mapping[raw_key] = raw_filename
+    return mapping
+
+
+def _read_database_filename(mapping: dict[str, str], key: str) -> str:
+    if key not in mapping:
+        raise RegistryError(f"unknown read_databases key: {key}", status="UNKNOWN_READ_KEY")
+    return mapping[key]
+
+
+def _updated_read_database(original: bytes, key: str, database_filename: str) -> bytes:
+    _validate_database_filename(database_filename)
+    try:
+        text = original.decode("utf-8")
+        parsed: object = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RegistryError("registry is not valid UTF-8 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise RegistryError("registry must be a JSON object")
+    document = cast(dict[str, object], parsed)
+    raw_mapping = document.get("read_databases")
+    if not isinstance(raw_mapping, dict):
+        raise RegistryError("read_databases must be an object of keys and filenames")
+    mapping = cast(dict[object, object], raw_mapping)
+    if key not in mapping:
+        raise RegistryError(f"unknown read_databases key: {key}", status="UNKNOWN_READ_KEY")
+    mapping[key] = database_filename
+    indent = _detect_indent(text)
+    ensure_ascii = "\\u" in text
+    rendered = json.dumps(document, ensure_ascii=ensure_ascii, indent=indent)
+    if text.endswith("\r\n"):
+        rendered += "\r\n"
+    elif text.endswith("\n"):
+        rendered += "\n"
+    return rendered.encode("utf-8")
+
+
+def _database_file_path(project_root: Path, database_filename: str) -> Path:
+    _validate_database_filename(database_filename)
+    data_directory = project_root / "data"
+    directory = database_directory(project_root)
+    for path, label in (
+        (project_root, "project root"),
+        (data_directory, "data directory"),
+        (directory, "database directory"),
+    ):
+        _reject_symlink(path, label)
+    path = directory / database_filename
+    _reject_symlink(path, "database file")
+    return path
+
+
+def _prepare_install_source(project_root: Path, source_file: Path) -> Path:
+    _reject_symlink(source_file, "source database")
+    try:
+        source_stat = source_file.lstat()
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise RegistryError("source database must be a regular file")
+        source = source_file.resolve(strict=True)
+        resolved_stat = source.lstat()
+        source_stat_after = source_file.lstat()
+        database_directory_path = database_directory(project_root).resolve(strict=True)
+    except RegistryError:
+        raise
+    except OSError as exc:
+        raise RegistryError(f"cannot inspect source database {source_file}: {exc}") from exc
+    if (
+        not stat.S_ISREG(source_stat_after.st_mode)
+        or _database_signature(source_stat) != _database_signature(source_stat_after)
+        or _database_signature(source_stat_after) != _database_signature(resolved_stat)
+    ):
+        raise RegistryError(
+            "source database changed during path validation", status="DATABASE_CHANGED"
+        )
+    if source == database_directory_path or source.is_relative_to(database_directory_path):
+        raise RegistryError(
+            "source database must be outside data/databases",
+            status="SOURCE_INSIDE_DATABASE_DIRECTORY",
+        )
+    return source
+
+
+def _inspect_database(path: Path) -> _DatabaseInspection:
+    _reject_symlink(path, "database file")
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise RegistryError(f"cannot inspect database file {path}: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise RegistryError(f"database must be a regular file: {path}")
+    signature = _database_signature(before)
+    sha256 = _database_sha256(path)
+    try:
+        uri = f"{path.resolve(strict=True).as_uri()}?mode=ro&immutable=1"
+        connection = sqlite3.connect(uri, uri=True)
+    except (OSError, sqlite3.Error) as exc:
+        raise RegistryError(
+            f"database quick_check failed for {path}: {exc}",
+            status="DATABASE_QUICK_CHECK_FAILED",
+        ) from exc
+    try:
+        quick_check = connection.execute("PRAGMA quick_check").fetchall()
+        if quick_check != [("ok",)]:
+            raise RegistryError(
+                f"database quick_check failed for {path}: {quick_check!r}",
+                status="DATABASE_QUICK_CHECK_FAILED",
+            )
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        tables = frozenset(row[0] for row in rows if isinstance(row[0], str))
+    except sqlite3.Error as exc:
+        raise RegistryError(
+            f"database quick_check failed for {path}: {exc}",
+            status="DATABASE_QUICK_CHECK_FAILED",
+        ) from exc
+    finally:
+        connection.close()
+    try:
+        after = path.lstat()
+    except OSError as exc:
+        raise RegistryError(f"database changed during inspection: {path}: {exc}") from exc
+    if _database_signature(after) != signature:
+        raise RegistryError(
+            f"database changed during inspection: {path}", status="DATABASE_CHANGED"
+        )
+    return _DatabaseInspection(path, before.st_size, sha256, tables, signature)
+
+
+def _database_signature(metadata: os.stat_result) -> tuple[int, int, int, int]:
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+
+
+def _require_database_signature(info: _DatabaseInspection) -> None:
+    try:
+        metadata = info.path.lstat()
+    except OSError as exc:
+        raise RegistryError(f"database changed after preview: {info.path}: {exc}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise RegistryError(f"database changed after preview: {info.path}")
+    if _database_signature(metadata) != info.signature:
+        raise RegistryError(
+            f"database changed after preview: {info.path}", status="DATABASE_CHANGED"
+        )
+
+
+def _database_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise RegistryError(f"cannot hash database file {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def _require_same_tables(old_info: _DatabaseInspection, new_info: _DatabaseInspection) -> None:
+    if old_info.tables != new_info.tables:
+        raise RegistryError(
+            "database table set does not match the currently bound database",
+            status="DATABASE_TABLES_MISMATCH",
+        )
+
+
+def _require_install_space(directory: Path, source_size_bytes: int) -> None:
+    try:
+        available = _available_disk_bytes(directory)
+    except OSError as exc:
+        raise RegistryError(f"cannot determine free space for {directory}: {exc}") from exc
+    required = source_size_bytes + 2 * 1024 * 1024 * 1024
+    if available < required:
+        raise RegistryError(
+            f"insufficient free space: {available} bytes available, {required} bytes required",
+            status="INSUFFICIENT_DISK_SPACE",
+        )
+
+
+def _available_disk_bytes(directory: Path) -> int:
+    return shutil.disk_usage(directory).free
+
+
+def _new_read_database_filename(
+    key: str, source_path: Path, source_sha256: str, directory: Path
+) -> str:
+    key_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", key).strip(".-_") or "read-db"
+    source_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", source_path.stem).strip(".-_") or "database"
+    base = f"{source_slug[:72]}-{key_slug[:48]}-{source_sha256[:12]}.sqlite3"
+    candidate = base
+    index = 2
+    while os.path.lexists(directory / candidate):
+        candidate = f"{base[:-8]}-{index}.sqlite3"
+        index += 1
+    _validate_database_filename(candidate)
+    return candidate
+
+
+def _copy_database_exclusive(
+    source: Path,
+    target: Path,
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int]:
+    source_fd = -1
+    target_fd = -1
+    target_identity: tuple[int, int] | None = None
+    try:
+        source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        if _database_signature(os.fstat(source_fd)) != expected_signature:
+            raise RegistryError("source database changed after preview", status="DATABASE_CHANGED")
+        target_fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        target_stat = os.fstat(target_fd)
+        target_identity = (target_stat.st_dev, target_stat.st_ino)
+        with (
+            os.fdopen(source_fd, "rb") as source_handle,
+            os.fdopen(target_fd, "wb") as target_handle,
+        ):
+            source_fd = -1
+            target_fd = -1
+            shutil.copyfileobj(source_handle, target_handle, length=1024 * 1024)
+            target_handle.flush()
+            os.fsync(target_handle.fileno())
+        if _database_signature(os.stat(source, follow_symlinks=False)) != expected_signature:
+            raise RegistryError("source database changed while copying", status="DATABASE_CHANGED")
+        _fsync_directory(target.parent)
+        assert target_identity is not None
+        return target_identity
+    except Exception as exc:
+        if source_fd >= 0:
+            os.close(source_fd)
+        if target_fd >= 0:
+            os.close(target_fd)
+        if target_identity is not None:
+            try:
+                _remove_created_database(target, target_identity)
+            except Exception as cleanup_exc:
+                raise RegistryError(
+                    f"database copy failed and partial copy cleanup failed: {cleanup_exc}",
+                    status="ROLLBACK_INCOMPLETE",
+                ) from exc
+        if isinstance(exc, RegistryError):
+            raise
+        raise RegistryError(f"database copy failed: {exc}") from exc
+
+
+def _remove_created_database(path: Path, identity: tuple[int, int]) -> None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RegistryError(f"cannot inspect copied database for cleanup: {exc}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise RegistryError("copied database changed before cleanup; refusing to remove it")
+    if (metadata.st_dev, metadata.st_ino) != identity:
+        raise RegistryError(
+            "copied database identity changed before cleanup; refusing to remove it"
+        )
+    try:
+        path.unlink()
+        _fsync_directory(path.parent)
+    except OSError as exc:
+        raise RegistryError(f"cannot remove failed database copy: {exc}") from exc
+
+
+def _rollback_read_binding(
+    registry: Path,
+    changelog: Path,
+    original_registry: bytes,
+    original_changelog: bytes,
+    updated_registry: bytes,
+    appended_row: bytes,
+) -> None:
+    current_log = changelog.read_bytes()
+    if current_log != original_changelog:
+        suffix = current_log[len(original_changelog) :]
+        if not current_log.startswith(original_changelog) or not appended_row.startswith(suffix):
+            raise RegistryError("changelog changed unexpectedly; rollback cannot safely continue")
+        _atomic_replace_file_bytes(
+            changelog,
+            original_changelog,
+            hashlib.sha256(current_log).hexdigest(),
+            label="changelog",
+        )
+    current_registry = _read_registry(registry)
+    if current_registry != original_registry:
+        if current_registry != updated_registry:
+            raise RegistryError("registry changed unexpectedly; rollback cannot safely continue")
+        _atomic_replace_registry(
+            registry,
+            original_registry,
+            hashlib.sha256(updated_registry).hexdigest(),
+        )
+
+
+def _serialize_changelog_row(row: dict[str, object]) -> bytes:
+    return (
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
 
 
 def _writable_database_names(raw: bytes) -> list[str]:
@@ -675,6 +1231,52 @@ def _atomic_replace_registry(path: Path, payload: bytes, expected_hash: str) -> 
         raise
     except OSError as exc:
         raise RegistryError(f"atomic registry write failed: {exc}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if not replaced:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def _atomic_replace_file_bytes(
+    path: Path, payload: bytes, expected_hash: str, *, label: str
+) -> None:
+    _reject_symlink(path.parent, f"{label} directory")
+    _reject_symlink(path, label)
+    try:
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RegistryError(f"{label} must be a regular file")
+        file_mode = stat.S_IMODE(metadata.st_mode)
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+        )
+    except RegistryError:
+        raise
+    except OSError as exc:
+        raise RegistryError(f"cannot prepare atomic {label} restore: {exc}") from exc
+    temporary = Path(temp_name)
+    replaced = False
+    try:
+        os.fchmod(descriptor, file_mode)
+        _write_all(descriptor, payload)
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = -1
+        if _file_sha256(path) != expected_hash:
+            raise RegistryError(f"{label} changed before atomic restore")
+        os.replace(temporary, path)
+        replaced = True
+        _fsync_directory(path.parent)
+    except RegistryError:
+        raise
+    except OSError as exc:
+        raise RegistryError(f"atomic {label} restore failed: {exc}") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)

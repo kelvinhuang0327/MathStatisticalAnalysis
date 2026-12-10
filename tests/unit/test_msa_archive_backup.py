@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
 import io
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tools import msa_archive_backup as archive_tool
@@ -24,6 +27,7 @@ class TTYOutput(io.StringIO):
 def _fixture_dirs(tmp_path: Path) -> tuple[Path, Path, bytes]:
     backups = tmp_path / "data" / "databases" / "backups"
     backups.mkdir(parents=True)
+    (backups / archive_tool.LOCK_NAME).touch()
     trash = tmp_path / "Trash"
     trash.mkdir()
     payload = (b"replay-backup-payload\x00" * 4096) + b"end"
@@ -177,9 +181,7 @@ def test_decompressed_sha_mismatch_rolls_back_new_gzip_and_keeps_index(
 
 
 @pytest.mark.parametrize("source_kind", ["outside", "symlink"])
-def test_outside_or_symlink_source_is_rejected(
-    tmp_path: Path, source_kind: str
-) -> None:
+def test_outside_or_symlink_source_is_rejected(tmp_path: Path, source_kind: str) -> None:
     backups, trash, _ = _fixture_dirs(tmp_path)
     outside = tmp_path / "outside.sqlite3"
     outside.write_bytes(b"outside")
@@ -247,3 +249,166 @@ def test_preview_lists_only_first_level_and_estimates_using_index_ratio(
     assert "hidden.sqlite3" not in output
     assert "Estimated space released" in output
     assert "estimated gzip/original ratio 20.0%" in output
+
+
+def _relative_path(name: str) -> str:
+    return f"data/databases/backups/{name}"
+
+
+def _missing_record(backups: Path, name: str = "missing.sqlite3") -> dict[str, object]:
+    archive = backups / f"{name}.gz"
+    archive.write_bytes(b"gzip fixture bytes")
+    record: dict[str, object] = {
+        "format_version": 1,
+        "original_path": _relative_path(name),
+        "archive_path": _relative_path(archive.name),
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "original_bytes": 42,
+    }
+    (backups / f"{name}.original.sha256").write_text(json.dumps(record), encoding="utf-8")
+    return record
+
+
+def test_lock_contention_changes_nothing(tmp_path: Path) -> None:
+    backups, trash, _ = _fixture_dirs(tmp_path)
+    before = _file_state(backups)
+    with (backups / archive_tool.LOCK_NAME).open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, output = _execute(backups, trash)
+        assert code == 1
+        assert "另一個封存正在執行" in output.getvalue()
+        assert _file_state(backups) == before
+        assert list(trash.iterdir()) == []
+
+
+def test_index_updates_retain_other_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backups, trash, _ = _fixture_dirs(tmp_path)
+    index_path = backups / archive_tool.ARCHIVE_INDEX_NAME
+    other = {"original_path": _relative_path("other.sqlite3")}
+    write_name = "_atomic_write"
+    write = cast(Callable[[Path, bytes], None], getattr(archive_tool, write_name))
+    added = False
+
+    def concurrent_write(path: Path, payload: bytes) -> None:
+        nonlocal added
+        if path.name == "sample.sqlite3.original.sha256" and not added:
+            index = json.loads(index_path.read_text("utf-8"))
+            index["entries"].append(other)
+            index_path.write_text(json.dumps(index), encoding="utf-8")
+            added = True
+        write(path, payload)
+
+    monkeypatch.setattr(archive_tool, "_atomic_write", concurrent_write)
+    code, _ = _execute(backups, trash)
+    assert code == 0
+    paths = {
+        entry["original_path"] for entry in json.loads(index_path.read_text("utf-8"))["entries"]
+    }
+    assert paths == {other["original_path"], _relative_path("sample.sqlite3")}
+
+
+def test_rollback_preserves_other_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backups, trash, _ = _fixture_dirs(tmp_path)
+    index_path = backups / archive_tool.ARCHIVE_INDEX_NAME
+    other = {"original_path": _relative_path("other.sqlite3")}
+    write_name = "_atomic_write"
+    write = cast(Callable[[Path, bytes], None], getattr(archive_tool, write_name))
+
+    def fail_after_other_write(path: Path, payload: bytes) -> None:
+        if path.name == "sample.sqlite3.original.sha256":
+            index = json.loads(index_path.read_text("utf-8"))
+            index["entries"].append(other)
+            index_path.write_text(json.dumps(index), encoding="utf-8")
+            raise OSError("simulated failure")
+        write(path, payload)
+
+    monkeypatch.setattr(archive_tool, "_atomic_write", fail_after_other_write)
+    code, _ = _execute(backups, trash)
+    assert code == 1
+    assert json.loads(index_path.read_text("utf-8"))["entries"] == [other]
+    assert (backups / "sample.sqlite3").exists()
+
+
+def test_repair_preview_read_only(tmp_path: Path) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    record = _missing_record(backups)
+    before = _file_state(backups)
+    output = TTYOutput()
+    assert (
+        archive_tool.repair_index(backups, execute=False, confirm=lambda _: "y", output=output) == 0
+    )
+    assert _file_state(backups) == before
+    assert f"SHA-256 matches: {record['archive_sha256']}" in output.getvalue()
+    assert "Repairable entries: 1" in output.getvalue()
+
+
+@pytest.mark.parametrize("answer, expected", [("y", 0), ("yes", 1), ("Y", 1)])
+def test_repair_confirmation(tmp_path: Path, answer: str, expected: int) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    record = _missing_record(backups)
+    index_path = backups / archive_tool.ARCHIVE_INDEX_NAME
+    original = index_path.read_bytes()
+    output = TTYOutput()
+    code = archive_tool.repair_index(backups, execute=True, confirm=lambda _: answer, output=output)
+    assert code == expected
+    backups_of_index = list(backups.glob("ARCHIVE_INDEX.json.backup-*"))
+    if answer == "y":
+        assert json.loads(index_path.read_text("utf-8"))["entries"] == [record]
+        assert len(backups_of_index) == 1
+        assert backups_of_index[0].read_bytes() == original
+    else:
+        assert index_path.read_bytes() == original
+        assert not backups_of_index
+
+
+def test_repair_noninteractive_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    _missing_record(backups)
+    before = _file_state(backups)
+    monkeypatch.setattr(archive_tool, "BACKUP_DIR", backups)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    assert archive_tool.main(["--repair-index", "--execute"]) == 1
+    assert _file_state(backups) == before
+
+
+def test_repair_wrong_hash_is_skipped(tmp_path: Path) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    _missing_record(backups)
+    (backups / "missing.sqlite3.gz").write_bytes(b"changed")
+    before = _file_state(backups)
+    output = TTYOutput()
+    assert (
+        archive_tool.repair_index(backups, execute=True, confirm=lambda _: "y", output=output) == 0
+    )
+    assert _file_state(backups) == before
+    assert "SHA-256 mismatch" in output.getvalue()
+    assert "Repairable entries: 0" in output.getvalue()
+
+
+def test_repair_uses_same_lock(tmp_path: Path) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    _missing_record(backups)
+    before = _file_state(backups)
+    output = TTYOutput()
+    with (backups / archive_tool.LOCK_NAME).open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert (
+            archive_tool.repair_index(backups, execute=True, confirm=lambda _: "y", output=output)
+            == 1
+        )
+    assert "另一個封存正在執行" in output.getvalue()
+    assert _file_state(backups) == before
+
+
+def test_repair_cli_interactive_y(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backups, _, _ = _fixture_dirs(tmp_path)
+    record = _missing_record(backups)
+    monkeypatch.setattr(archive_tool, "BACKUP_DIR", backups)
+    monkeypatch.setattr(sys, "stdin", TTYInput("y\n"))
+    monkeypatch.setattr(sys, "stdout", TTYOutput())
+    assert archive_tool.main(["--repair-index", "--execute"]) == 0
+    index = json.loads((backups / archive_tool.ARCHIVE_INDEX_NAME).read_text("utf-8"))
+    assert index["entries"] == [record]

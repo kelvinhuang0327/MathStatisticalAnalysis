@@ -223,11 +223,11 @@ class SQLiteP638BaseDataQueryRepository:
             target_row = connection.execute(
                 f"SELECT COUNT(*), SUM(status = 'COMPLETE'), "
                 f"SUM(status = 'EXCLUDED_INSUFFICIENT_HISTORY'), "
-                f"SUM(status = 'EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE'), "
-                f"MIN(target_draw_number), MIN(target_draw_date), MAX(target_draw_number), "
-                f"MAX(target_draw_date) FROM p638_current_target WHERE {target_predicate}",
+                f"SUM(status = 'EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE') "
+                f"FROM p638_current_target WHERE {target_predicate}",
                 tuple(target_parameters),
             ).fetchone()
+            bounds = _target_boundaries(connection, target_predicate, tuple(target_parameters))
             ticket_count = _scalar(
                 connection,
                 f"SELECT COUNT(*) FROM p638_current_ticket WHERE {ticket_predicate}",
@@ -261,10 +261,10 @@ class SQLiteP638BaseDataQueryRepository:
             combined_zone1_4plus_zone2_hit_count=combined,
             zone1_hit_distribution=tuple((_db_int(row[0]), _db_int(row[1])) for row in zone1_rows),
             zone2_hit_distribution=tuple((_db_int(row[0]), _db_int(row[1])) for row in zone2_rows),
-            first_draw_number=_optional_text(target_row[4]),
-            first_draw_date=_optional_text(target_row[5]),
-            last_draw_number=_optional_text(target_row[6]),
-            last_draw_date=_optional_text(target_row[7]),
+            first_draw_number=bounds[0],
+            first_draw_date=bounds[1],
+            last_draw_number=bounds[2],
+            last_draw_date=bounds[3],
         )
 
     def _row_to_run(
@@ -331,11 +331,13 @@ class SQLiteP638BaseDataQueryRepository:
         strategy_id, version, native_count, min_history, source_paths, provenance = row
         counts = connection.execute(
             "SELECT SUM(status = 'COMPLETE'), SUM(status = 'EXCLUDED_INSUFFICIENT_HISTORY'), "
-            "SUM(status = 'EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE'), "
-            "MIN(target_draw_number), MIN(target_draw_date), MAX(target_draw_number), "
-            "MAX(target_draw_date) FROM p638_current_target WHERE run_id = ? AND strategy_id = ?",
+            "SUM(status = 'EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE') "
+            "FROM p638_current_target WHERE run_id = ? AND strategy_id = ?",
             (run_id, strategy_id),
         ).fetchone()
+        bounds = _target_boundaries(
+            connection, "run_id = ? AND strategy_id = ?", (run_id, strategy_id)
+        )
         ticket_count = _scalar(
             connection,
             "SELECT COUNT(*) FROM p638_current_ticket WHERE run_id = ? AND strategy_id = ?",
@@ -383,10 +385,10 @@ class SQLiteP638BaseDataQueryRepository:
             ticket_count=ticket_count,
             zone1_hit_distribution=tuple((_db_int(item[0]), _db_int(item[1])) for item in zone1),
             zone2_hit_distribution=tuple((_db_int(item[0]), _db_int(item[1])) for item in zone2),
-            first_draw_number=_optional_text(counts[3]),
-            first_draw_date=_optional_text(counts[4]),
-            last_draw_number=_optional_text(counts[5]),
-            last_draw_date=_optional_text(counts[6]),
+            first_draw_number=bounds[0],
+            first_draw_date=bounds[1],
+            last_draw_number=bounds[2],
+            last_draw_date=bounds[3],
         )
 
     def _records(
@@ -550,6 +552,27 @@ class SQLiteP638BaseDataQueryRepository:
             connection.close()
 
 
+def _target_boundaries(
+    connection: sqlite3.Connection, predicate: str, parameters: tuple[object, ...]
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Pair each boundary date with its chronologically ordered draw number."""
+    first = connection.execute(
+        f"SELECT target_draw_number, target_draw_date FROM p638_current_target "
+        f"WHERE {predicate} ORDER BY target_draw_date ASC, "
+        "CAST(target_draw_number AS INTEGER) ASC LIMIT 1",
+        parameters,
+    ).fetchone()
+    last = connection.execute(
+        f"SELECT target_draw_number, target_draw_date FROM p638_current_target "
+        f"WHERE {predicate} ORDER BY target_draw_date DESC, "
+        "CAST(target_draw_number AS INTEGER) DESC LIMIT 1",
+        parameters,
+    ).fetchone()
+    if first is None or last is None:
+        return (None, None, None, None)
+    return (_text(first[0]), _text(first[1]), _text(last[0]), _text(last[1]))
+
+
 @contextmanager
 def _projection_connection(database: Path) -> Generator[sqlite3.Connection]:
     try:
@@ -666,10 +689,6 @@ def _scalar(
     if row is None:
         raise P638HistoricalResultsUnavailableError("expected P638 aggregate is missing")
     return _db_int(row[0] or 0)
-
-
-def _optional_text(value: object) -> str | None:
-    return None if value is None else _text(value)
 
 
 def _text(value: object) -> str:

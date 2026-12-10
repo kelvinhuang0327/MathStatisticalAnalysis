@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for destructive MSA commands and direct database access."""
+"""Claude Code and Codex PreToolUse guard for protected MSA operations."""
 
 from __future__ import annotations
 
@@ -566,9 +566,16 @@ def main() -> int:
     try:
         payload: Any = json.load(sys.stdin)
     except (json.JSONDecodeError, OSError):
-        print("Blocked because Claude Code hook input was unreadable.", file=sys.stderr)
+        print("Blocked because hook input was unreadable.", file=sys.stderr)
         return 2
-    reason = evaluate_payload(payload)
+    try:
+        reason = evaluate_payload(payload)
+    except Exception as exc:  # Fail closed if policy evaluation itself breaks.
+        print(
+            f"Blocked because hook evaluation failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        return 2
     if reason:
         print(reason, file=sys.stderr)
         return 2

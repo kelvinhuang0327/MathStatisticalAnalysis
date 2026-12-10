@@ -1,4 +1,4 @@
-"""Sample-driven tests for the project Claude Code PreToolUse guard."""
+"""Sample-driven tests for the project Claude Code and Codex PreToolUse guard."""
 
 from __future__ import annotations
 
@@ -136,6 +136,19 @@ def test_hook_reads_stdin_and_exits_two_with_official_command_guidance(
     assert "tools/msa_delete.py" in capsys.readouterr().err
 
 
+def test_hook_evaluation_errors_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_sample("git status")))
+
+    def fail_evaluation(*args: Any, **kwargs: Any) -> str | None:
+        raise RuntimeError("unexpected policy failure")
+
+    monkeypatch.setattr(GUARD, "evaluate_payload", fail_evaluation)
+    assert GUARD.main() == 2
+    assert "hook evaluation failed" in capsys.readouterr().err
+
+
 def test_hook_allows_git_status_and_diff_payloads(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -168,3 +181,15 @@ def test_project_settings_register_a_fail_closed_bash_pretooluse_hook() -> None:
     assert handler["type"] == "command"
     assert handler["onFailure"] == "block"
     assert "msa_guard.py" in handler["command"]
+
+
+def test_codex_project_hooks_register_shared_bash_pretooluse_guard() -> None:
+    hooks_path = REPO_ROOT / ".codex" / "hooks.json"
+    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    registrations = hooks["hooks"]["PreToolUse"]
+    bash_registration = next(item for item in registrations if item["matcher"] == "Bash")
+    handler = bash_registration["hooks"][0]
+    assert handler["type"] == "command"
+    assert handler["timeout"] == 10
+    assert "git rev-parse --show-toplevel" in handler["command"]
+    assert ".claude/hooks/msa_guard.py" in handler["command"]

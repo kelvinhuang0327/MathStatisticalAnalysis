@@ -5,6 +5,9 @@ persisted ticket set and draw are complete before scoring a period.
 """
 
 import json
+import logging
+import os
+import sqlite3
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -12,6 +15,7 @@ from fractions import Fraction
 from functools import cache, lru_cache
 from itertools import groupby
 from math import comb
+from pathlib import Path
 from threading import Lock
 from typing import Any, TypeGuard, cast
 
@@ -32,6 +36,122 @@ from lottolab.research.b649_official_ranked_prize_exact import (
 
 JsonObject = dict[str, Any]
 _draws_lock = Lock()
+EXACT_EXPECTATION_CACHE_DB_ENV = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+_exact_expectation_cache_lock = Lock()
+_exact_expectation_cache_path: str | None = None
+_exact_expectation_cache_connection: sqlite3.Connection | None = None
+_logger = logging.getLogger(__name__)
+
+
+def _fraction_from_cache_row(numerator: object, denominator: object) -> Fraction:
+    if not isinstance(numerator, str) or not isinstance(denominator, str):
+        raise ValueError("exact expectation numerator and denominator must be text")
+    return Fraction(int(numerator), int(denominator))
+
+
+def validate_exact_expectation_cache(
+    connection: sqlite3.Connection, *, query_only: bool = True
+) -> None:
+    if query_only:
+        connection.execute("PRAGMA query_only=ON")
+    columns = connection.execute("PRAGMA table_info(exact_expectation)").fetchall()
+    expected = (
+        ("ticket_count", "INTEGER", 1, 1),
+        ("geometry_key", "TEXT", 1, 2),
+        ("numerator", "TEXT", 1, 0),
+        ("denominator", "TEXT", 1, 0),
+    )
+    actual = tuple((row[1], str(row[2]).upper(), row[3], row[5]) for row in columns)
+    if actual != expected:
+        raise ValueError("exact_expectation table is missing or has an incompatible schema")
+
+    row = connection.execute(
+        "SELECT numerator,denominator FROM exact_expectation "
+        "WHERE ticket_count=1 AND geometry_key='[[0,43],[1,6]]'"
+    ).fetchone()
+    if row is not None and _fraction_from_cache_row(row[0], row[1]) != Fraction(3629, 249711):
+        raise ValueError("exact expectation cache has an invalid one-ticket sentinel")
+
+
+def open_exact_expectation_cache_read_only(path: str | Path) -> sqlite3.Connection:
+    """Open and validate the persistent cache without permitting database writes."""
+    database = Path(path).expanduser().resolve(strict=True)
+    connection = sqlite3.connect(
+        f"{database.as_uri()}?mode=ro", uri=True, check_same_thread=False
+    )
+    try:
+        validate_exact_expectation_cache(connection)
+    except (sqlite3.Error, TypeError, ValueError, ZeroDivisionError):
+        connection.close()
+        raise
+    return connection
+
+
+def configure_exact_expectation_cache(path: str | Path | None) -> None:
+    """Select one optional read-only cache for this process; invalid files fail closed."""
+    global _exact_expectation_cache_connection, _exact_expectation_cache_path
+
+    resolved = None if path is None or str(path) == "" else str(Path(path).expanduser().resolve())
+    with _exact_expectation_cache_lock:
+        if resolved == _exact_expectation_cache_path:
+            return
+        if _exact_expectation_cache_connection is not None:
+            _exact_expectation_cache_connection.close()
+            _exact_expectation_cache_connection = None
+        _exact_expectation_cache_path = resolved
+        if resolved is None:
+            return
+        try:
+            _exact_expectation_cache_connection = open_exact_expectation_cache_read_only(resolved)
+        except (OSError, sqlite3.Error, TypeError, ValueError, ZeroDivisionError) as exc:
+            _logger.warning("Ignoring exact expectation cache at %s: %s", resolved, exc)
+
+
+def _disable_exact_expectation_cache_locked(reason: str) -> None:
+    global _exact_expectation_cache_connection
+
+    if _exact_expectation_cache_connection is not None:
+        _exact_expectation_cache_connection.close()
+        _exact_expectation_cache_connection = None
+    _logger.warning("Ignoring exact expectation cache: %s", reason)
+
+
+def _persistent_exact_expectation(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> Fraction | None:
+    environment_path = os.environ.get(EXACT_EXPECTATION_CACHE_DB_ENV)
+    if environment_path:
+        selected = str(Path(environment_path).expanduser().resolve())
+        with _exact_expectation_cache_lock:
+            configured = _exact_expectation_cache_path
+        if selected != configured:
+            configure_exact_expectation_cache(selected)
+
+    geometry_key = portfolio_geometry_key_json(key)
+    with _exact_expectation_cache_lock:
+        connection = _exact_expectation_cache_connection
+        if connection is None:
+            return None
+        try:
+            row = connection.execute(
+                "SELECT numerator,denominator FROM exact_expectation "
+                "WHERE ticket_count=? AND geometry_key=?",
+                (ticket_count, geometry_key),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            _disable_exact_expectation_cache_locked(str(exc))
+            return None
+        if row is None:
+            return None
+        try:
+            probability = _fraction_from_cache_row(row[0], row[1])
+        except (TypeError, ValueError, ZeroDivisionError) as exc:
+            _disable_exact_expectation_cache_locked(str(exc))
+            return None
+        if not 0 <= probability <= 1:
+            _disable_exact_expectation_cache_locked("cached probability is outside [0, 1]")
+            return None
+        return probability
 
 
 def portfolio_geometry_key(tickets: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, int], ...]:
@@ -51,6 +171,35 @@ def portfolio_geometry_key(tickets: tuple[tuple[int, ...], ...]) -> tuple[tuple[
     return tuple(sorted(Counter(membership).items()))
 
 
+def portfolio_geometry_key_json(key: tuple[tuple[int, int], ...]) -> str:
+    """Serialize a geometry key in the stable compact form used by SQLite caches."""
+    return json.dumps([list(part) for part in key], separators=(",", ":"))
+
+
+def representative_tickets_from_geometry_key(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> tuple[tuple[int, ...], ...]:
+    """Rebuild one portfolio with the requested membership geometry."""
+    if type(ticket_count) is not int or ticket_count < 1:
+        raise ValueError("ticket count must be a positive integer")
+    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
+    number = 1
+    for membership, count in key:
+        if type(membership) is not int or membership < 0 or type(count) is not int or count < 1:
+            raise ValueError("invalid portfolio geometry key")
+        if membership >> ticket_count:
+            raise ValueError("geometry key references a missing ticket")
+        for _ in range(count):
+            for index, ticket in enumerate(tickets):
+                if membership & (1 << index):
+                    ticket.append(number)
+            number += 1
+    result = tuple(tuple(ticket) for ticket in tickets)
+    if any(len(ticket) != 6 for ticket in result) or portfolio_geometry_key(result) != key:
+        raise ValueError("geometry key does not describe a valid Big Lotto portfolio")
+    return result
+
+
 @cache
 def _build_ranking_draws() -> DrawMasks:
     return all_main_draw_masks(49, 6)
@@ -64,14 +213,10 @@ def ranking_draws() -> DrawMasks:
 
 @cache
 def _geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -> Fraction:
-    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
-    number = 1
-    for membership, count in key:
-        for _ in range(count):
-            for index, ticket in enumerate(tickets):
-                if membership & (1 << index):
-                    ticket.append(number)
-            number += 1
+    cached = _persistent_exact_expectation(key, ticket_count)
+    if cached is not None:
+        return cached
+    tickets = representative_tickets_from_geometry_key(key, ticket_count)
     return evaluate_portfolio(tickets, draws=ranking_draws()).official_ranked_prize
 
 

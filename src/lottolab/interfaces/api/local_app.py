@@ -14,6 +14,7 @@ from lottolab.application.historical_prefix_success_windows import (
     HistoricalPrefixSuccessWindowsUnavailableError,
 )
 from lottolab.application.historical_queries import HistoricalResultsUnavailableError
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.ports import (
     DrawDataProvider,
     HistoricalPrefixSuccessWindowSourceReader,
@@ -130,21 +131,27 @@ class LocalReplayExecutor:
     paths_provider: LocalDataPathsProvider
     generate_one_bet: GenerateOneBet
     catalog: StrategyCatalog
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT
 
     def execute(
         self, request: ReplayHistoricalPredictionsInput
     ) -> ReplayHistoricalPredictionsResult:
+        read_mode = DrawReadMode(self.read_mode)
+        if read_mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
         paths = self.paths_provider()
         if not paths.database.is_file():
             raise FileNotFoundError("local draw database is unavailable")
 
-        repository = SQLiteDrawDataRepository(paths)
+        repository = SQLiteDrawDataRepository(paths, mode=read_mode)
         canonical_targets = tuple(
             self._canonical_target(repository, request.lottery_type, target)
             for target in request.targets
         )
         replay = ReplayHistoricalPredictions(
-            BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+            BuildCausalHistory(
+                lambda: SQLiteDrawHistoryReader(paths, mode=read_mode)
+            ),
             self.generate_one_bet,
             self.catalog,
         )
@@ -425,7 +432,10 @@ def local_p638_current_replay_composition(
     return LocalP638CurrentReplayComposition(database=Path(configured))
 
 
-def create_local_app() -> FastAPI:
+def create_local_app(
+    *,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> FastAPI:
     """Compose the normal local app without opening or modifying any database."""
 
     environment = project_database_environment(os.environ)
@@ -435,6 +445,7 @@ def create_local_app() -> FastAPI:
         paths_provider=resolve_local_data_paths,
         generate_one_bet=replay_generate_one_bet,
         catalog=replay_catalog,
+        read_mode=read_mode,
     )
     composition = local_historical_composition(environment)
     replay_scoring_composition = local_replay_scoring_composition(environment)

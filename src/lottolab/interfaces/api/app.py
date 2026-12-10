@@ -19,6 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from lottolab.application.draw_data import DrawHistoryQuery
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.ports import (
     B649ExactNativeRecordReaderFactory,
     B649K5RecordReaderFactory,
@@ -226,7 +227,10 @@ def create_app(
     )
 
     def repository_factory() -> SQLiteDrawDataRepository:
-        return SQLiteDrawDataRepository(resolved_paths_provider())
+        return SQLiteDrawDataRepository(
+            resolved_paths_provider(),
+            mode=DrawReadMode.EXPERIMENT,
+        )
 
     def replay_window_draw_reader(
         lottery_type: LotteryType, start_date: date, end_date: date
@@ -234,7 +238,7 @@ def create_app(
         paths = resolved_paths_provider()
         if not verify_schema_read_only(paths):
             raise RuntimeError("canonical draw database is unavailable")
-        repository = SQLiteDrawDataRepository(paths)
+        repository = SQLiteDrawDataRepository(paths, mode=DrawReadMode.EXPERIMENT)
         query = DrawHistoryQuery(
             lottery_type=lottery_type,
             date_from=start_date,

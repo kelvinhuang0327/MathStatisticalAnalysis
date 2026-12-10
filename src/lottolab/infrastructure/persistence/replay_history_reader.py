@@ -20,6 +20,12 @@ import sqlite3
 from datetime import date
 from typing import cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.ports import TargetDrawNotFoundError
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.lottery_rules import LOTTERY_RULE_CONTRACTS, resolve_lottery_rule_contract
@@ -51,8 +57,16 @@ class SQLiteDrawHistoryReader:
     Implements :class:`lottolab.application.ports.DrawHistoryReader`.
     """
 
-    def __init__(self, paths: LocalDataPaths) -> None:
+    def __init__(
+        self,
+        paths: LocalDataPaths,
+        *,
+        mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+    ) -> None:
         self._paths = paths
+        self._mode = DrawReadMode(mode)
+        if self._mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
 
     def read_causal_history(
         self,
@@ -64,6 +78,9 @@ class SQLiteDrawHistoryReader:
         if maximum_history_draws is not None and maximum_history_draws <= 0:
             raise ValueError("maximum_history_draws must be positive when provided")
 
+        visible_history(lottery_type.value, [target_draw_number], self._mode)
+        upper_bound = draw_upper_bound(lottery_type.value, self._mode)
+
         if verify_schema_read_only(self._paths) is False:
             raise TargetDrawNotFoundError(
                 f"no {lottery_type.value} draw matches draw_number={target_draw_number!r}"
@@ -71,7 +88,11 @@ class SQLiteDrawHistoryReader:
 
         with open_database(self._paths, read_only=True) as connection:
             target_date_text, target_numeric = self._resolve_target(
-                connection, lottery_type, target_draw_number
+                connection,
+                lottery_type,
+                target_draw_number,
+                upper_bound=upper_bound,
+                mode=self._mode,
             )
             rows = self._select_rows_before_target(
                 connection,
@@ -79,7 +100,14 @@ class SQLiteDrawHistoryReader:
                 target_date_text=target_date_text,
                 target_numeric=target_numeric,
                 maximum_history_draws=maximum_history_draws,
+                upper_bound=upper_bound,
+                mode=self._mode,
             )
+        visible_history(
+            lottery_type.value,
+            [cast(str, row[0]) for row in rows],
+            self._mode,
+        )
         return tuple(_decode_row(row, lottery_type) for row in rows)
 
     @staticmethod
@@ -87,10 +115,22 @@ class SQLiteDrawHistoryReader:
         connection: sqlite3.Connection,
         lottery_type: LotteryType,
         target_draw_number: str,
+        *,
+        upper_bound: int | None,
+        mode: DrawReadMode,
     ) -> tuple[str, int]:
+        bound_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+        exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+            lottery_type.value, mode
+        )
+        parameters: tuple[object, ...] = (lottery_type.value, target_draw_number)
+        if upper_bound is not None:
+            parameters = (*parameters, upper_bound)
+        parameters = (*parameters, *exclusion_parameters)
         target = connection.execute(
-            "SELECT draw_date, draw_number FROM draws WHERE lottery_type = ? AND draw_number = ?",
-            (lottery_type.value, target_draw_number),
+            "SELECT draw_date, draw_number FROM draws WHERE lottery_type = ? AND draw_number = ?"
+            f"{bound_clause}{exclusion_clause}",
+            parameters,
         ).fetchone()
         if target is None:
             raise TargetDrawNotFoundError(
@@ -109,19 +149,30 @@ class SQLiteDrawHistoryReader:
         target_date_text: str,
         target_numeric: int,
         maximum_history_draws: int | None,
+        upper_bound: int | None,
+        mode: DrawReadMode,
     ) -> list[tuple[object, ...]]:
-        base_parameters = (
+        base_predicate = _BASE_PREDICATE
+        base_parameters: tuple[object, ...] = (
             lottery_type.value,
             target_date_text,
             target_date_text,
             target_numeric,
         )
+        if upper_bound is not None:
+            base_predicate += " AND CAST(draw_number AS INTEGER) <= ?"
+            base_parameters = (*base_parameters, upper_bound)
+        exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+            lottery_type.value, mode
+        )
+        base_predicate += exclusion_clause
+        base_parameters = (*base_parameters, *exclusion_parameters)
 
         if maximum_history_draws is None:
             query = f"""
                 SELECT {_COLUMNS}
                 FROM draws
-                WHERE {_BASE_PREDICATE}
+                WHERE {base_predicate}
                 ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC
             """
             return connection.execute(query, base_parameters).fetchall()
@@ -131,7 +182,7 @@ class SQLiteDrawHistoryReader:
             FROM (
                 SELECT {_COLUMNS}
                 FROM draws
-                WHERE {_BASE_PREDICATE}
+                WHERE {base_predicate}
                 ORDER BY draw_date DESC, CAST(draw_number AS INTEGER) DESC
                 LIMIT ?
             )

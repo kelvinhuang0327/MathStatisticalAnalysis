@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator, Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import typer
 
@@ -15,6 +15,7 @@ from lottolab.application.draw_data import (
     DrawHistoryQuery,
     DrawRecord,
 )
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.b649_historical_replay import (
     B649HistoricalReplayRequest,
     B649HistoricalReplayResult,
@@ -55,15 +56,19 @@ _DRAW_PAGE_SIZE = 1_000
 def build_b649_replay_source_snapshot(
     *,
     paths: LocalDataPaths | None = None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> ReplaySourceSnapshot:
     """Read the owner-maintained local BIG_LOTTO draw source without mutation."""
 
     try:
+        read_mode = DrawReadMode(read_mode)
+        if read_mode is DrawReadMode.PROMOTION:
+            raise B649ReplayCliError("promotion mode is reserved for the promotion command")
         resolved_paths = resolve_local_data_paths() if paths is None else paths
         if not verify_schema_read_only(resolved_paths):
             raise B649ReplayCliError("local BIG_LOTTO draw database is unavailable")
 
-        repository = SQLiteDrawDataRepository(resolved_paths)
+        repository = SQLiteDrawDataRepository(resolved_paths, mode=read_mode)
         first_page = repository.list_draws(
             DrawHistoryQuery(
                 lottery_type=LotteryType.BIG_LOTTO,
@@ -115,6 +120,7 @@ def build_b649_historical_replay_result(
     raw_history_root: Path,
     strategy_id: str | None = None,
     cutoff_draw_number: str | None = None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> B649HistoricalReplayResult:
     """Compose the existing B649 use case for one or all identities."""
 
@@ -127,7 +133,7 @@ def build_b649_historical_replay_result(
         use_case = B649HistoricalReplayUseCase(raw_history_root)
         return use_case.execute(
             B649HistoricalReplayRequest(
-                source=build_b649_replay_source_snapshot(),
+                source=build_b649_replay_source_snapshot(read_mode=read_mode),
                 mode=HistoricalReplayMode.FULL_REPLAY,
                 strategy_id=strategy_id,
                 cutoff_draw_number=cutoff_draw_number,
@@ -225,6 +231,10 @@ def historical_replay_biglotto_command(
         str | None,
         typer.Option("--cutoff-draw-number", help="Inclusive numeric replay cutoff."),
     ] = None,
+    read_mode: Annotated[
+        Literal["experiment", "standard"],
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = "experiment",
     output_mode: Annotated[
         str,
         typer.Option(
@@ -241,6 +251,7 @@ def historical_replay_biglotto_command(
             raw_history_root=raw_history_root,
             strategy_id=strategy_id,
             cutoff_draw_number=cutoff_draw_number,
+            read_mode=DrawReadMode(read_mode),
         )
         if selected_mode is B649ReplayOutputMode.SUMMARY:
             typer.echo(serialize_b649_summary(result))

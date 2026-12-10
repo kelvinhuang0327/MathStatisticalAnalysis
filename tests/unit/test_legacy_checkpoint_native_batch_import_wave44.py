@@ -74,12 +74,19 @@ def _fake_history() -> PinnedBigLottoHistory:
 
 
 def _canonical_bytes(document: dict[str, object]) -> bytes:
-    return json.dumps(
+    serialized = json.dumps(
         document,
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
+    # Keep the pinned checkpoint context for generation, but exercise the
+    # evaluator using synthetic pre-selection IDs rather than holdout IDs.
+    for index in range(11, 27):
+        serialized = serialized.replace(
+            f'"115000{index:03d}"'.encode(), f'"105000{index:03d}"'.encode()
+        )
+    return serialized
 
 
 def test_wave44_batch_preserves_causal_checkpoint_coverage(

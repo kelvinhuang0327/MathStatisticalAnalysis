@@ -12,6 +12,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.research_backtest_runner import (
     BigLottoResearchBacktestManifest,
     ResearchBacktestError,
@@ -86,6 +87,10 @@ def run_biglotto_research_backtest_command(
             help="Absolute existing task-owned research destination (scratch mode).",
         ),
     ] = None,
+    read_mode: Annotated[
+        DrawReadMode,
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = DrawReadMode.EXPERIMENT,
     production: Annotated[
         bool,
         typer.Option(
@@ -108,6 +113,11 @@ def run_biglotto_research_backtest_command(
 
     signal.signal(signal.SIGTERM, request_safe_stop)
     try:
+        if read_mode is DrawReadMode.PROMOTION:
+            raise ResearchBacktestCliError(
+                "PROMOTION_MODE_RESERVED",
+                "promotion mode is reserved for the promotion command",
+            )
         _validate_mode_selection(research_data_dir, production=production)
         if production:
             manifest_path, draw_directory = _validate_manifest_and_draw_data_paths(
@@ -151,7 +161,8 @@ def run_biglotto_research_backtest_command(
         result = RunBigLottoResearchBacktest(
             repository_factory=repository_factory,
             source_reader=SQLiteOrderedCandidateMaterializationReader(
-                draw_paths
+                draw_paths,
+                mode=read_mode,
             ),
             catalog=catalog,
             executable_registry=executable_registry,

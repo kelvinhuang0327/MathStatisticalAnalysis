@@ -12,6 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from lottolab.application.biglotto_multi_ticket_backtest import INPUT_SCHEMA_VERSION
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.replay_backed_batch_import import (
     ReplayBatchImportError,
     load_pinned_biglotto_history,
@@ -173,6 +174,7 @@ def test_materialization_preserves_native_counts_order_and_one_ordered_20(
     document = materialize_exact_replay_batch(
         database=database,
         expected_database_sha256=database_sha256,
+        mode=DrawReadMode.STANDARD,
     )
 
     assert document["schema_version"] == INPUT_SCHEMA_VERSION
@@ -207,11 +209,13 @@ def test_noncausal_replay_and_wrong_database_pin_are_rejected(tmp_path: Path) ->
         materialize_exact_replay_batch(
             database=database,
             expected_database_sha256=database_sha256,
+            mode=DrawReadMode.STANDARD,
         )
     with pytest.raises(ReplayBatchImportError, match="caller pin"):
         materialize_exact_replay_batch(
             database=database,
             expected_database_sha256="0" * 64,
+            mode=DrawReadMode.STANDARD,
         )
 
 
@@ -225,6 +229,7 @@ def test_load_pinned_biglotto_history_defaults_to_requiring_replay_authority(
         load_pinned_biglotto_history(
             database=database,
             expected_database_sha256=database_sha256,
+            mode=DrawReadMode.STANDARD,
         )
 
 
@@ -238,6 +243,7 @@ def test_load_pinned_biglotto_history_without_replay_authority_reads_draws_only(
         database=database,
         expected_database_sha256=database_sha256,
         require_replay_authority=False,
+        mode=DrawReadMode.STANDARD,
     )
 
     assert len(history.draws) == 10
@@ -256,6 +262,7 @@ def test_materialize_exact_replay_batch_still_requires_replay_authority(
         materialize_exact_replay_batch(
             database=database,
             expected_database_sha256=database_sha256,
+            mode=DrawReadMode.STANDARD,
         )
 
 
@@ -269,6 +276,8 @@ def test_cli_creates_canonical_input_and_refuses_overwrite(tmp_path: Path) -> No
         str(database),
         "--expected-database-sha256",
         database_sha256,
+        "--read-mode",
+        "standard",
         "--output-file",
         str(output),
     ]

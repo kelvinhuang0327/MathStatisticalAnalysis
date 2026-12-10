@@ -19,6 +19,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeVar, cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.research_store import (
     ClosureInput,
     CompletedTargetCursor,
@@ -2942,8 +2948,16 @@ def fetch_research_draw_bindings_for_dataset(
     *,
     lottery_type: str,
     draw_data_version: str,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[list[tuple[str, str, str]], int]:
     """Read bounded draw bindings from the research store for dataset ingestion."""
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is DrawReadMode.PROMOTION:
+        raise ValueError("promotion mode is reserved for the promotion command")
+    upper_bound = draw_upper_bound(lottery_type, resolved_mode)
+    cutoff_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+    cutoff_parameters: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(lottery_type, resolved_mode)
     rows = connection.execute(
         """
         SELECT draw_number, draw_date, main_numbers_json
@@ -2951,15 +2965,18 @@ def fetch_research_draw_bindings_for_dataset(
         WHERE lottery_type = ?
           AND draw_data_version = ?
           AND draw_number != replace(draw_date, '-', '')
-        ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC
-        """,
-        (lottery_type, draw_data_version),
+        """
+        + cutoff_clause
+        + exclusion_clause
+        + " ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC",
+        (lottery_type, draw_data_version, *cutoff_parameters, *exclusion_parameters),
     ).fetchall()
     (total_count,) = connection.execute(
         "SELECT count(*) FROM research_draw_bindings "
-        "WHERE lottery_type = ? AND draw_data_version = ?",
-        (lottery_type, draw_data_version),
+        "WHERE lottery_type = ? AND draw_data_version = ?" + cutoff_clause + exclusion_clause,
+        (lottery_type, draw_data_version, *cutoff_parameters, *exclusion_parameters),
     ).fetchone()
+    visible_history(lottery_type, [str(row[0]) for row in rows], resolved_mode)
     return (
         [(str(r[0]), str(r[1]), str(r[2])) for r in rows],
         int(total_count),

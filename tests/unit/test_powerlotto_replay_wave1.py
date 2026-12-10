@@ -10,9 +10,11 @@ from pathlib import Path
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode, load_boundaries
 from lottolab.research.powerlotto_wave1 import (
     TARGET_STATUS_EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE,
     PowerLottoDrawRecord,
+    load_normalized_source,
     run_replay,
 )
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
@@ -34,18 +36,65 @@ def _draws(count: int = 80) -> tuple[PowerLottoDrawRecord, ...]:
     )
 
 
+def test_normalized_research_source_defaults_to_selection_end(tmp_path: Path) -> None:
+    selection_end = "114000065"
+    holdout_draw = "114000066"
+    after_holdout = str(load_boundaries()["POWER_LOTTO"]["holdout_draw_ids"][-1])
+    after_holdout = f"{int(after_holdout) + 1:09d}"
+    source = tmp_path / "powerlotto.json"
+    source.write_text(
+        json.dumps(
+            {
+                "draws": [
+                    {
+                        "draw_number": selection_end,
+                        "draw_date": "2025-01-01",
+                        "main_numbers": [1, 2, 3, 4, 5, 6],
+                        "second_number": 7,
+                    },
+                    {
+                        "draw_number": holdout_draw,
+                        "draw_date": "2025-01-02",
+                        "main_numbers": [2, 3, 4, 5, 6, 7],
+                        "second_number": 8,
+                    },
+                    {
+                        "draw_number": after_holdout,
+                        "draw_date": "2025-01-03",
+                        "main_numbers": [3, 4, 5, 6, 7, 8],
+                        "second_number": 1,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    experiment_draws, experiment_metadata = load_normalized_source(source)
+    standard_draws, standard_metadata = load_normalized_source(
+        source, mode=DrawReadMode.STANDARD
+    )
+
+    assert tuple(draw.draw_number for draw in experiment_draws) == (selection_end,)
+    assert experiment_metadata["read_mode"] == DrawReadMode.EXPERIMENT.value
+    assert tuple(draw.draw_number for draw in standard_draws) == (selection_end, after_holdout)
+    assert standard_metadata["read_mode"] == DrawReadMode.STANDARD.value
+
+
 def test_replay_writes_complete_native_portfolios_and_is_idempotent(tmp_path: Path) -> None:
     draws = _draws()
     first = run_replay(
         draws=draws,
         strategy_objects=WAVE1_STRATEGIES,
         runtime_root=tmp_path,
+        mode=DrawReadMode.STANDARD,
     )
     first_db_sha256 = hashlib.sha256(first.db_path.read_bytes()).hexdigest()
     second = run_replay(
         draws=draws,
         strategy_objects=WAVE1_STRATEGIES,
         runtime_root=tmp_path,
+        mode=DrawReadMode.STANDARD,
     )
     second_db_sha256 = hashlib.sha256(second.db_path.read_bytes()).hexdigest()
 
@@ -172,6 +221,7 @@ def test_replay_rejects_a_database_outside_the_task_runtime(tmp_path: Path) -> N
             strategy_objects=WAVE1_STRATEGIES,
             runtime_root=tmp_path,
             db_path=tmp_path.parent / "outside-p638.sqlite3",
+            mode=DrawReadMode.STANDARD,
         )
 
 
@@ -200,6 +250,7 @@ def test_replay_accounts_source_native_portfolio_closure_without_failure(
         strategy_objects=(spec,),
         runtime_root=tmp_path,
         selected_strategy_ids=(spec.strategy_id,),
+        mode=DrawReadMode.STANDARD,
     )
     first_db_sha256 = hashlib.sha256(first.db_path.read_bytes()).hexdigest()
     second = run_replay(
@@ -207,6 +258,7 @@ def test_replay_accounts_source_native_portfolio_closure_without_failure(
         strategy_objects=(spec,),
         runtime_root=tmp_path,
         selected_strategy_ids=(spec.strategy_id,),
+        mode=DrawReadMode.STANDARD,
     )
 
     assert first == second

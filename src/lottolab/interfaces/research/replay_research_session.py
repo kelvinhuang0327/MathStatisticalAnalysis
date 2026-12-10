@@ -41,6 +41,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from lottolab.application.draw_data import DrawDataApplicationError, DrawHistoryQuery
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.build_causal_history import BuildCausalHistory
 from lottolab.application.use_cases.generate_bet import (
     build_production_generate_one_bet,
@@ -106,19 +107,27 @@ class ReplayResearchSession:
         lottery_type: LotteryType = LotteryType.BIG_LOTTO,
         cache: ReplayResearchCache | None = None,
         paths: LocalDataPaths | None = None,
+        read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
     ) -> None:
         paths = _resolve_local_data_paths() if paths is None else paths
         self._lottery_type = lottery_type
-        self._repository = SQLiteDrawDataRepository(paths)
+        self._read_mode = DrawReadMode(read_mode)
+        if self._read_mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
+        self._repository = SQLiteDrawDataRepository(paths, mode=self._read_mode)
         self._cache = cache if cache is not None else ReplayResearchCache()
         self._replay = ReplayHistoricalPredictions(
-            BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+            BuildCausalHistory(
+                lambda: SQLiteDrawHistoryReader(paths, mode=self._read_mode)
+            ),
             build_production_generate_one_bet(),
             production_catalog(),
             cache=self._cache,
         )
         self._replay_portfolio = ReplayHistoricalPortfolioPredictions(
-            BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths)),
+            BuildCausalHistory(
+                lambda: SQLiteDrawHistoryReader(paths, mode=self._read_mode)
+            ),
             build_production_generate_portfolio(),
             production_catalog(),
         )

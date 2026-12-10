@@ -25,6 +25,7 @@ from lottolab.application.historical_success_random_baseline import (
     official_any_prize_probability,
     portfolio_success_probability,
 )
+from lottolab.application.holdout.promotion import DrawReadMode, visible_history
 from lottolab.domain.biglotto_full_strategy_catalog import (
     FullStrategyCatalog,
     ReproductionStatus,
@@ -616,7 +617,16 @@ def _validate_backtest_input(
     raw_input: bytes,
     *,
     catalog: FullStrategyCatalog | None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> _ValidatedBacktestInput:
+    try:
+        resolved_read_mode = DrawReadMode(read_mode)
+    except ValueError as exc:
+        raise MultiTicketBacktestInputError(f"unsupported draw read mode: {read_mode!r}") from exc
+    if resolved_read_mode is DrawReadMode.PROMOTION:
+        raise MultiTicketBacktestInputError(
+            "promotion mode is reserved for the promotion command"
+        )
     try:
         parsed = json.loads(raw_input)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -646,6 +656,14 @@ def _validate_backtest_input(
 
     active_catalog = catalog or load_full_strategy_catalog()
     targets = _parse_targets(document)
+    try:
+        visible_history(
+            "BIG_LOTTO",
+            [target.draw_number for target in targets],
+            resolved_read_mode,
+        )
+    except ValueError as exc:
+        raise MultiTicketBacktestInputError(str(exc)) from exc
     executions = _parse_executions(
         document,
         catalog=active_catalog,
@@ -667,10 +685,11 @@ def evaluate_biglotto_multi_ticket_backtest(
     raw_input: bytes,
     *,
     catalog: FullStrategyCatalog | None = None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> dict[str, object]:
     """Validate one artifact and return the complete-universe report payload."""
 
-    validated = _validate_backtest_input(raw_input, catalog=catalog)
+    validated = _validate_backtest_input(raw_input, catalog=catalog, read_mode=read_mode)
     document = validated.document
     dataset_id = validated.dataset_id
     dataset_version = validated.dataset_version
@@ -1197,6 +1216,7 @@ def evaluate_biglotto_exact_native_official_metrics(
     raw_input: bytes,
     *,
     catalog: FullStrategyCatalog | None = None,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> dict[str, object]:
     """Score exact native K2/K3 outputs under the canonical official metric.
 
@@ -1208,7 +1228,7 @@ def evaluate_biglotto_exact_native_official_metrics(
     truncated, expanded, or zero-filled.
     """
 
-    validated = _validate_backtest_input(raw_input, catalog=catalog)
+    validated = _validate_backtest_input(raw_input, catalog=catalog, read_mode=read_mode)
     document = validated.document
     active_catalog = validated.catalog
     targets = validated.targets

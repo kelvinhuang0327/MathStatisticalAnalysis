@@ -20,6 +20,7 @@ from lottolab.application.future_draw_identity import (
     OwnerCertifiedFutureDrawIdentityInput,
     ScheduledDrawOutcomeState,
 )
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.schedule_sync import (
     CanonicalScheduleSyncConflictError,
     OfficialScheduleFetchResult,
@@ -642,7 +643,7 @@ def test_future_schedule_has_no_outcome_and_state_is_derived_from_completed_draw
         LotteryType.BIG_LOTTO,
         datetime(2099, 1, 1, tzinfo=UTC),
     ) is None
-    completed = SQLiteDrawDataRepository(paths).get_draw(
+    completed = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD).get_draw(
         LotteryType.BIG_LOTTO,
         "209900001",
     )
@@ -668,7 +669,7 @@ def test_future_schedule_has_no_outcome_and_state_is_derived_from_completed_draw
                 """
             )
         connection.rollback()
-    unchanged_completed = SQLiteDrawDataRepository(paths).get_draw(
+    unchanged_completed = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD).get_draw(
         LotteryType.BIG_LOTTO,
         "209900001",
     )
@@ -818,7 +819,7 @@ def test_schedule_after_outcome_and_mismatching_outcome_are_rejected_atomically(
         assert connection.execute(
             "SELECT COUNT(*) FROM draw_schedules WHERE draw_number = '209900020'"
         ).fetchone() == (0,)
-    completed = SQLiteDrawDataRepository(paths).get_draw(
+    completed = SQLiteDrawDataRepository(paths, mode=DrawReadMode.STANDARD).get_draw(
         LotteryType.BIG_LOTTO,
         "209900020",
     )

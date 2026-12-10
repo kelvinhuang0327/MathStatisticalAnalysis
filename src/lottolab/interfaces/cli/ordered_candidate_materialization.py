@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import typer
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.generate_ordered_candidate_emission import (
     build_production_generate_ordered_candidate_emission,
 )
@@ -47,6 +48,7 @@ def build_ordered_candidate_materialization_cli_summary(
     maximum_history_draws: int,
     replicate: int,
     output_directory: Path,
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> str:
     """Compose the production boundaries and return one compact sorted summary."""
 
@@ -74,7 +76,7 @@ def build_ordered_candidate_materialization_cli_summary(
         paths = resolve_local_data_paths()
         result = MaterializeOrderedCandidateEmissions(
             reader_factory=lambda: SQLiteOrderedCandidateMaterializationReader(
-                paths
+                paths, mode=read_mode
             ),
             writer_factory=OrderedCandidatePackageWriter,
             generate_ordered_candidate_emission=(
@@ -110,6 +112,10 @@ def materialize_ordered_candidate_emissions_command(
     ],
     replicate: Annotated[int, typer.Option("--replicate")],
     output_directory: Annotated[Path, typer.Option("--output-directory")],
+    read_mode: Annotated[
+        Literal["experiment", "standard"],
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = "experiment",
 ) -> None:
     """Seal caller-ordered BIG_LOTTO candidate emissions outside Git worktrees."""
 
@@ -125,6 +131,7 @@ def materialize_ordered_candidate_emissions_command(
             maximum_history_draws=maximum_history_draws,
             replicate=replicate,
             output_directory=output_directory,
+            read_mode=DrawReadMode(read_mode),
         )
     except OrderedCandidateMaterializationCliError as exc:
         _fail(str(exc))

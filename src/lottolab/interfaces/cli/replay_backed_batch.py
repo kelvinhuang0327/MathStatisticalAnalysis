@@ -10,6 +10,7 @@ from typing import Annotated, NoReturn, cast
 
 import typer
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.replay_backed_batch_import import (
     ReplayBatchImportError,
     materialize_exact_replay_batch,
@@ -37,15 +38,19 @@ def build_exact_replay_batch_input(
     database: Path,
     expected_database_sha256: str,
     output_file: Path,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> str:
     """Materialize and atomically create one evaluator input artifact."""
 
+    if mode is DrawReadMode.PROMOTION:
+        raise ReplayBatchCliError("promotion mode is reserved for the promotion command")
     if output_file.exists():
         raise ReplayBatchCliError("refusing to overwrite existing output file")
     try:
         document = materialize_exact_replay_batch(
             database=database,
             expected_database_sha256=expected_database_sha256,
+            mode=mode,
         )
         content = _canonical_bytes(document)
         output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +99,10 @@ def materialize_exact_replay_batch_command(
         typer.Option("--expected-database-sha256"),
     ],
     output_file: Annotated[Path, typer.Option("--output-file")],
+    read_mode: Annotated[
+        DrawReadMode,
+        typer.Option("--read-mode", help="experiment (default) or standard"),
+    ] = DrawReadMode.EXPERIMENT,
 ) -> None:
     """Create causal ordered-20 evaluator input for the exact replay batch."""
 
@@ -103,6 +112,7 @@ def materialize_exact_replay_batch_command(
                 database=database,
                 expected_database_sha256=expected_database_sha256,
                 output_file=output_file,
+                mode=read_mode,
             )
         )
     except ReplayBatchCliError as exc:

@@ -13,6 +13,7 @@ from typing import NamedTuple
 import pytest
 from typer.testing import CliRunner
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.research_backtest_runner import (
     BIG_LOTTO_RESEARCH_BACKTEST_RUN_MANIFEST_V1,
     BigLottoResearchBacktestManifest,
@@ -83,7 +84,7 @@ def _manifest(
     minimum: int = 2,
 ) -> BigLottoResearchBacktestManifest:
     snapshot = SQLiteOrderedCandidateMaterializationReader(
-        draw_paths
+        draw_paths, mode=DrawReadMode.STANDARD
     ).read_source_snapshot(LotteryType.BIG_LOTTO)
     return BigLottoResearchBacktestManifest(
         schema_version=BIG_LOTTO_RESEARCH_BACKTEST_RUN_MANIFEST_V1,
@@ -123,6 +124,8 @@ def _args(
         str(draw_data_dir),
         "--research-data-dir",
         str(research_data_dir),
+        "--read-mode",
+        "standard",
     ]
 
 
@@ -147,6 +150,7 @@ def _production_args(
     ]
     if production:
         args.append("--production")
+    args += ["--read-mode", "standard"]
     if research_data_dir is not None:
         args += ["--research-data-dir", str(research_data_dir)]
     return args

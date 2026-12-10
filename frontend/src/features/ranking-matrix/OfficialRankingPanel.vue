@@ -49,7 +49,7 @@ function delta(n: number | null): string { return n === null ? 'UNKNOWN' : `${(n
     <h2>正式庫排行</h2>
     <p>同彩種、相同注數、執行版本、Run、資料身份及目標期別才可比較。基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。差值 = 排法增益 + 預測增益；排法增益是票組排法的精確期望減基準，預測增益是實際成功率減精確期望。</p>
     <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；成功從柒獎起：中 4 個主號以上（不論特別號），或中 2–3 個主號且特別號在同一張票；不含普獎（中 3 個主號但未中特別號）；歷史獎規變更未追溯。</p>
-    <p v-if="lottery === 'POWER_LOTTO'">威力彩現行獎規來源未核實，成功率、基準及差值為 UNKNOWN，不列入排名。</p>
+    <p v-if="lottery === 'POWER_LOTTO'">威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。精確期望、排法增益、預測增益尚未計算。</p>
     <aside v-if="runDiagnostics.length" data-testid="ranking-run-diagnostics" aria-label="無法排名的 Run 診斷">
       <h3>無有效策略身分的 Run</h3>
       <ul><li v-for="diagnostic in runDiagnostics" :key="diagnostic.run_id">Run {{ diagnostic.run_id }}：manifest 無可用的策略/version 身分；矩陣原因：{{ diagnostic.matrix_reason }}。此診斷不代表策略列；成功、可評估與分母皆為 0，成功率、基準、差值與排名皆為 UNKNOWN。</li></ul>

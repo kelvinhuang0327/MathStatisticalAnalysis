@@ -106,16 +106,34 @@ def test_exact_probability_matches_existing(portfolio: tuple[tuple[int, ...], ..
 
 def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
     bounds = h.load_boundaries()
+    expected_deferred = {
+        "BIG_LOTTO": ("115000112", "115000112", 1),
+        "DAILY_539": ("115000203", "115000296", 94),
+        "POWER_LOTTO": ("115000062", "115000098", 37),
+    }
     assert isinstance(bounds["BIG_LOTTO"]["holdout_outcome_sha256"], str)
     for lottery, b in bounds.items():
         assert len(b["holdout_draw_ids"]) == 100
+        deferred = b["deferred_selection_draw_ids"]
+        assert (deferred[0], deferred[-1], len(deferred)) == expected_deferred[lottery]
         assert h.visible_history(lottery, [b["selection_end"]], h.DrawReadMode.EXPERIMENT) == [
             b["selection_end"]
         ]
+        with pytest.raises(ValueError, match="deferred next-selection period"):
+            h.visible_history(lottery, [deferred[0]], h.DrawReadMode.EXPERIMENT)
         for draw in b["holdout_draw_ids"]:
             with pytest.raises(ValueError, match="selection end"):
                 h.visible_history(lottery, [draw], h.DrawReadMode.EXPERIMENT)
-    for change in ("missing", "reverse", "gap", "end", "year_end", "hash"):
+    for change in (
+        "missing",
+        "reverse",
+        "gap",
+        "end",
+        "year_end",
+        "hash",
+        "missing_deferred",
+        "deferred_gap",
+    ):
         obj = json.loads(json.dumps(bounds))
         b = obj["POWER_LOTTO"]
         if change == "missing":
@@ -130,6 +148,10 @@ def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
             b["year_end_ids"] = {}
         if change == "hash":
             b["holdout_outcome_sha256"] = "not-a-sha256"
+        if change == "missing_deferred":
+            del b["deferred_selection_draw_ids"]
+        if change == "deferred_gap":
+            b["deferred_selection_draw_ids"].pop(1)
         path = tmp_path / "bounds.json"
         path.write_text(json.dumps(obj))
         with pytest.raises(ValueError):
@@ -199,10 +221,13 @@ def test_pass_fail_and_k(monkeypatch: pytest.MonkeyPatch) -> None:
         assert record["threshold"] == 0.005
         assert record["threshold_exact"] == "1/200"
         assert record["max_checks"] == 10
+        assert record["evaluation_design"] == "frozen_100_draw_portfolio"
         assert record["draw_sha256"] == h.canonical_sha256(draws)
         assert record["passed"] == win
         assert record["status"] == (
-            "未在保留期被推翻\uff08前瞻追蹤中\uff09" if win else "晉升未通過"
+            "凍結版保留期核對通過"
+            if win
+            else "凍結版保留期核對未通過"
         )
 
 

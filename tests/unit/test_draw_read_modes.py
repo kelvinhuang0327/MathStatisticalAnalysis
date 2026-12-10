@@ -113,6 +113,10 @@ def test_standard_reads_require_explicit_mode_and_exclude_reserved_holdout(
     selection_end, first_holdout, _last_holdout, after_retention = _readable_periods(
         lottery_type.value
     )
+    deferred_start = str(
+        load_boundaries()[lottery_type.value]["deferred_selection_draw_ids"][0]
+    )
+    assert after_retention == deferred_start
     connection = _draw_connection()
     for draw_number in (selection_end, first_holdout, after_retention):
         _insert_draw(connection, lottery_type.value, draw_number)
@@ -122,6 +126,10 @@ def test_standard_reads_require_explicit_mode_and_exclude_reserved_holdout(
     assert default_reader.find(lottery_type, after_retention) is None
     assert standard_reader.find(lottery_type, first_holdout) is None
     assert standard_reader.find(lottery_type, after_retention) is not None
+    with pytest.raises(ValueError, match="deferred next-selection period"):
+        visible_history(
+            lottery_type.value, [deferred_start], mode=DrawReadMode.EXPERIMENT
+        )
     connection.close()
 
 

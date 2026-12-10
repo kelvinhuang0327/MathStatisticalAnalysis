@@ -19,6 +19,7 @@ rechecks each target before acting.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -47,6 +48,9 @@ _HOME_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_])~/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{
 _QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[^"'\r\n]+)["']""")
 _RECENT_USE_WINDOW_NS = 24 * 60 * 60 * 1_000_000_000
 _RECENT_CONVERSATION_WINDOW_NS = 48 * 60 * 60 * 1_000_000_000
+_REGENERABLE_CACHE_DIRECTORIES = frozenset(
+    {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules"}
+)
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -99,6 +103,32 @@ def _new_open_pr_branches() -> set[str]:
 
 def _new_errors() -> list[str]:
     return []
+
+
+def _is_ignored_regenerable_cache_entry(status_line: str) -> bool:
+    if not status_line.startswith("!! "):
+        return False
+
+    raw_path = status_line[3:]
+    path = raw_path
+    if raw_path.startswith('"'):
+        try:
+            decoded_path = ast.literal_eval(raw_path)
+        except (SyntaxError, ValueError):
+            return False
+        if not isinstance(decoded_path, str):
+            return False
+        path = decoded_path
+
+    is_directory = path.endswith("/")
+    path_parts = path.rstrip("/").split("/")
+    if any(part in _REGENERABLE_CACHE_DIRECTORIES for part in path_parts):
+        return True
+    if is_directory:
+        return False
+
+    filename = path_parts[-1]
+    return filename == ".coverage" or filename.endswith((".pyc", ".pyo"))
 
 
 @dataclass
@@ -778,7 +808,10 @@ class DeleteManager:
                     )
                 )
                 continue
-            dirty = bool(status.stdout.strip())
+            dirty = any(
+                not _is_ignored_regenerable_cache_entry(line)
+                for line in status.stdout.splitlines()
+            )
             unpushed, push_error = self._has_unpushed_commits(path)
             worktrees.append(
                 Worktree(

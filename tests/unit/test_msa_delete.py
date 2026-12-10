@@ -138,6 +138,23 @@ def _write_fixed_path(context: Context, path: Path) -> None:
     context.protected_file.write_text(f"# test source\n{path}\n", encoding="utf-8")
 
 
+def _ignore_worktree_paths(worktree: Path, *patterns: str) -> None:
+    exclude_file = Path(
+        _git(
+            worktree,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        )
+    )
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    separator = "" if not existing or existing.endswith("\n") else "\n"
+    exclude_file.write_text(
+        f"{existing}{separator}{'\n'.join(patterns)}\n", encoding="utf-8"
+    )
+
+
 def _new_pushed_worktree(context: Context, path: Path, branch: str = "pushed-clean") -> Path:
     _git(context.repo, "worktree", "add", "-b", branch, str(path), "main")
     (path / "pushed.txt").write_text("pushed\n", encoding="utf-8")
@@ -591,6 +608,171 @@ def test_dirty_worktree_is_blocked(tmp_path: Path) -> None:
 
     assert not decision.allowed
     assert "未提交改動" in decision.reason
+
+
+def test_ignored_regenerable_cache_files_do_not_mark_worktree_dirty(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "cache-only-worktree")
+    ignored_paths = (
+        "src/__pycache__/module.pyc",
+        ".pytest_cache/v/cache/nodeids",
+        ".ruff_cache/0/cache",
+        ".mypy_cache/3.13/cache",
+        "node_modules/pkg/index.js",
+        ".coverage",
+        "build/module.pyc",
+        "build/module.pyo",
+    )
+    _ignore_worktree_paths(
+        worktree,
+        "__pycache__/",
+        ".pytest_cache/",
+        ".ruff_cache/",
+        ".mypy_cache/",
+        "node_modules/",
+        ".coverage",
+        "*.pyc",
+        "*.pyo",
+    )
+    for relative_path in ignored_paths:
+        cache_file = worktree / relative_path
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("regenerable cache\n", encoding="utf-8")
+    _age_pushed_worktree(context, worktree)
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    assert status
+    assert all(line.startswith("!! ") for line in status.splitlines())
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert decision.allowed
+    assert decision.action == "worktree_remove"
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "ignore_pattern"),
+    [
+        (".task-data/x", ".task-data/"),
+        ("db/formal.sqlite3", "*.sqlite3"),
+        (".env", ".env"),
+    ],
+)
+def test_non_cache_ignored_file_still_blocks_worktree_removal(
+    tmp_path: Path, relative_path: str, ignore_pattern: str
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "other-ignored-worktree")
+    _ignore_worktree_paths(worktree, ignore_pattern)
+    ignored_file = worktree / relative_path
+    ignored_file.parent.mkdir(parents=True, exist_ok=True)
+    ignored_file.write_text("keep protected\n", encoding="utf-8")
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    assert status
+    assert all(line.startswith("!! ") for line in status.splitlines())
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "未提交改動" in decision.reason
+
+
+def test_ignored_cache_mixed_with_other_ignored_file_still_blocks_worktree_removal(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "mixed-ignored-worktree")
+    _ignore_worktree_paths(worktree, "__pycache__/", ".env")
+    cache_file = worktree / "src/__pycache__/module.pyc"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("cache\n", encoding="utf-8")
+    (worktree / ".env").write_text("secret\n", encoding="utf-8")
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    assert status
+    assert all(line.startswith("!! ") for line in status.splitlines())
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "未提交改動" in decision.reason
+
+
+@pytest.mark.parametrize("change", ["tracked", "untracked"])
+def test_tracked_modification_and_unignored_untracked_file_still_block(
+    tmp_path: Path, change: str
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / f"{change}-dirty-worktree")
+    if change == "tracked":
+        (worktree / "README.md").write_text("modified\n", encoding="utf-8")
+    else:
+        (worktree / "new-file.txt").write_text("untracked\n", encoding="utf-8")
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+    )
+    assert status == ("M README.md" if change == "tracked" else "?? new-file.txt")
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "未提交改動" in decision.reason
+
+
+def test_exact_protected_worktree_path_remains_blocked_with_cache_only_status(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "protected-cache-worktree")
+    _ignore_worktree_paths(worktree, "__pycache__/")
+    cache_file = worktree / "src/__pycache__/module.pyc"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_text("cache\n", encoding="utf-8")
+    _write_fixed_path(context, worktree)
+    status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    assert status
+    assert all(line.startswith("!! ") for line in status.splitlines())
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "目標與保護項重疊" in decision.reason
+    assert "tools/protected_paths.txt" in decision.reason
 
 
 def test_unpushed_commit_worktree_is_blocked(tmp_path: Path) -> None:

@@ -32,6 +32,7 @@ VERIFY_EXIT_CODES = {
     "WAITING_ON_LEASE": 75,
 }
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_READ_DATABASE_KEY_PATTERN = re.compile(r"^LOTTOLAB_[A-Z0-9_]+_DB$")
 
 
 class RegistryError(Exception):
@@ -229,6 +230,47 @@ def install_read(
     )
 
 
+def add_read(
+    project_root: Path,
+    key: str,
+    source_file: Path,
+    *,
+    task_id: str | None = None,
+    repository_root: Path | None = None,
+) -> OperationResult:
+    """Add a validated database under a new read binding after confirmation."""
+    _validate_optional_task_id(task_id)
+    _validate_read_database_key(key)
+    original = _read_registry(registry_path(project_root))
+    read_databases = _read_database_mapping(original)
+    if key in read_databases:
+        raise RegistryError(
+            f"read_databases key already exists: {key}; use install-read to replace it",
+            status="READ_KEY_EXISTS",
+        )
+    source_path = _prepare_install_source(project_root, source_file)
+    source_info = _inspect_database(source_path)
+    directory = database_directory(project_root)
+    _require_install_space(directory, source_info.size_bytes)
+    new_filename = _new_read_database_filename(
+        key, source_path, source_info.sha256, directory
+    )
+    return _change_read_binding(
+        project_root,
+        key,
+        None,
+        new_filename,
+        None,
+        source_info,
+        preview_registry=original,
+        task_id=task_id,
+        repository_root=repository_root,
+        copy_source=source_path,
+        added_tables=(),
+        add=True,
+    )
+
+
 def set_read(
     project_root: Path,
     key: str,
@@ -266,9 +308,9 @@ def set_read(
 def _change_read_binding(
     project_root: Path,
     key: str,
-    old_filename: str,
+    old_filename: str | None,
     new_filename: str,
-    old_info: _DatabaseInspection,
+    old_info: _DatabaseInspection | None,
     new_info: _DatabaseInspection,
     *,
     preview_registry: bytes,
@@ -276,15 +318,21 @@ def _change_read_binding(
     repository_root: Path | None,
     copy_source: Path | None,
     added_tables: tuple[str, ...],
+    add: bool = False,
 ) -> OperationResult:
-    operation = "install-read" if copy_source is not None else "set-read"
+    operation = "add-read" if add else "install-read" if copy_source is not None else "set-read"
     print(f"read_databases KEY: {key}")
-    print(f"old filename: {old_filename}")
-    print(f"new filename: {new_filename}")
-    print(f"old size_bytes: {old_info.size_bytes}")
-    print(f"old sha256: {old_info.sha256}")
+    if copy_source is not None:
+        print(f"source path: {copy_source}")
+    if old_info is not None:
+        print(f"old filename: {old_filename}")
+        print(f"old size_bytes: {old_info.size_bytes}")
+        print(f"old sha256: {old_info.sha256}")
+    print(f"target filename: {new_filename}" if add else f"new filename: {new_filename}")
     print(f"new size_bytes: {new_info.size_bytes}")
     print(f"new sha256: {new_info.sha256}")
+    if add:
+        print(f"tables: {','.join(sorted(new_info.tables)) or 'none'}")
     print(f"added_tables={','.join(added_tables) or 'none'}")
     if not _stdin_is_interactive():
         raise RegistryError(
@@ -315,14 +363,22 @@ def _change_read_binding(
             )
         _require_verified(project_root)
         mapped = _read_database_mapping(current)
-        if _read_database_filename(mapped, key) != old_filename:
-            raise RegistryError(
-                "read binding changed after the preview; no changes were made",
-                status="REGISTRY_CHANGED_DURING_CONFIRMATION",
-            )
-        _require_database_signature(old_info)
+        if add:
+            if key in mapped:
+                raise RegistryError(
+                    f"read_databases key already exists: {key}; use install-read to replace it",
+                    status="READ_KEY_EXISTS",
+                )
+        else:
+            if _read_database_filename(mapped, key) != old_filename:
+                raise RegistryError(
+                    "read binding changed after the preview; no changes were made",
+                    status="REGISTRY_CHANGED_DURING_CONFIRMATION",
+                )
+            assert old_info is not None
+            _require_database_signature(old_info)
         _require_database_signature(new_info)
-        payload = _updated_read_database(current, key, new_filename)
+        payload = _updated_read_database(current, key, new_filename, add=add)
         after_hash = hashlib.sha256(payload).hexdigest()
         confirmed_at = _utc_now()
         row = _change_row(
@@ -334,7 +390,9 @@ def _change_read_binding(
             repository_root=repository_root or project_root,
             evidence=[],
             note=(
-                f"Changed read_databases[{key}] from {old_filename} to {new_filename} "
+                f"Added read_databases[{key}] as {new_filename} after terminal confirmation."
+                if add
+                else f"Changed read_databases[{key}] from {old_filename} to {new_filename} "
                 "after terminal confirmation."
             ),
             time_utc=confirmed_at,
@@ -345,7 +403,7 @@ def _change_read_binding(
                 "key": key,
                 "old_database_filename": old_filename,
                 "new_database_filename": new_filename,
-                "old_database_sha256": old_info.sha256,
+                "old_database_sha256": old_info.sha256 if old_info is not None else None,
                 "new_database_sha256": new_info.sha256,
                 "added_tables": list(added_tables),
             }
@@ -516,7 +574,9 @@ def _read_database_filename(mapping: dict[str, str], key: str) -> str:
     return mapping[key]
 
 
-def _updated_read_database(original: bytes, key: str, database_filename: str) -> bytes:
+def _updated_read_database(
+    original: bytes, key: str, database_filename: str, *, add: bool = False
+) -> bytes:
     _validate_database_filename(database_filename)
     try:
         text = original.decode("utf-8")
@@ -530,7 +590,12 @@ def _updated_read_database(original: bytes, key: str, database_filename: str) ->
     if not isinstance(raw_mapping, dict):
         raise RegistryError("read_databases must be an object of keys and filenames")
     mapping = cast(dict[object, object], raw_mapping)
-    if key not in mapping:
+    if add and key in mapping:
+        raise RegistryError(
+            f"read_databases key already exists: {key}; use install-read to replace it",
+            status="READ_KEY_EXISTS",
+        )
+    if not add and key not in mapping:
         raise RegistryError(f"unknown read_databases key: {key}", status="UNKNOWN_READ_KEY")
     mapping[key] = database_filename
     indent = _detect_indent(text)
@@ -541,6 +606,15 @@ def _updated_read_database(original: bytes, key: str, database_filename: str) ->
     elif text.endswith("\n"):
         rendered += "\n"
     return rendered.encode("utf-8")
+
+
+def _validate_read_database_key(key: str) -> None:
+    if not _READ_DATABASE_KEY_PATTERN.fullmatch(key):
+        raise RegistryError(
+            "read database key must start with LOTTOLAB_, end with _DB, and contain only "
+            "uppercase letters, digits, and underscores",
+            status="INVALID_READ_KEY",
+        )
 
 
 def _database_file_path(project_root: Path, database_filename: str) -> Path:

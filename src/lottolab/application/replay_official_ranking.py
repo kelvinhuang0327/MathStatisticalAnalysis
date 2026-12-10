@@ -22,12 +22,16 @@ from typing import Any, TypeGuard, cast
 from lottolab.domain.lottery_rules import (
     BIG_LOTTO_RULE_CONTRACT,
     DAILY_539_RULE_CONTRACT,
+    POWER_LOTTO_RULE_CONTRACT,
     BigLottoPrizeTier,
     BigLottoPrizeTierId,
     resolve_big_lotto_prize_tier,
     score_big_lotto_ticket,
 )
-from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
+from lottolab.domain.prize_evaluation import (
+    DAILY_FIVE39_PRIZE_RULE_CONTRACT,
+    POWER_LOTTO_PRIZE_RULE_CONTRACT,
+)
 from lottolab.research.b649_official_any_prize_exact import DrawMasks
 from lottolab.research.b649_official_ranked_prize_exact import (
     all_main_draw_masks,
@@ -233,7 +237,7 @@ def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
 
 @lru_cache(maxsize=3)
 def single_ticket_probability(lottery_type: str) -> Fraction | None:
-    """Count winning legal tickets exactly; Power Lotto's source is unverified."""
+    """Count winning legal tickets exactly under the current prize contracts."""
     if lottery_type == "BIG_LOTTO":
         rule = BIG_LOTTO_RULE_CONTRACT
         total = rule.main_number_max - rule.main_number_min + 1
@@ -260,7 +264,25 @@ def single_ticket_probability(lottery_type: str) -> Fraction | None:
         )
         return Fraction(wins, comb(total, size))
     if lottery_type == "POWER_LOTTO":
-        return None
+        rule = POWER_LOTTO_RULE_CONTRACT
+        prize_rule = POWER_LOTTO_PRIZE_RULE_CONTRACT
+        prize_rule.validate()
+        zone1_pool = rule.main_number_max - rule.main_number_min + 1
+        zone1_ticket_size = rule.main_number_count
+        zone2_pool = rule.special_number_max - rule.special_number_min + 1
+        total = comb(zone1_pool, zone1_ticket_size) * zone2_pool
+        winning = 0
+        for zone1_hits in range(zone1_ticket_size + 1):
+            zone1_draws = comb(zone1_ticket_size, zone1_hits) * comb(
+                zone1_pool - zone1_ticket_size, zone1_ticket_size - zone1_hits
+            )
+            zone2_draws = (
+                (zone2_pool - 1)
+                * (prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=False) is not None)
+                + (prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=True) is not None)
+            )
+            winning += zone1_draws * zone2_draws
+        return Fraction(winning, total)
     raise ValueError("unsupported lottery type")
 
 
@@ -278,10 +300,52 @@ def score_period(
     tickets: tuple[tuple[int, ...], ...],
     winning_main: tuple[int, ...],
     winning_special: int | None = None,
+    ticket_specials: tuple[int, ...] | None = None,
 ) -> bool | None:
     """Score complete evidence; invalid or unverified evidence remains unknown."""
     if lottery_type == "POWER_LOTTO":
-        return None
+        rule = POWER_LOTTO_RULE_CONTRACT
+        if (
+            type(tickets) is not tuple
+            or not tickets
+            or type(winning_special) is not int
+            or not rule.special_number_min <= winning_special <= rule.special_number_max
+            or type(ticket_specials) is not tuple
+            or len(ticket_specials) != len(tickets)
+        ):
+            return None
+
+        def valid_main(numbers: tuple[int, ...]) -> bool:
+            return (
+                type(numbers) is tuple
+                and len(numbers) == rule.main_number_count
+                and all(
+                    type(number) is int
+                    and rule.main_number_min <= number <= rule.main_number_max
+                    for number in numbers
+                )
+                and len(set(numbers)) == len(numbers)
+            )
+
+        if (
+            not valid_main(winning_main)
+            or not all(valid_main(ticket) for ticket in tickets)
+            or any(
+                type(number) is not int
+                or not rule.special_number_min <= number <= rule.special_number_max
+                for number in ticket_specials
+            )
+        ):
+            return None
+        prize_rule = POWER_LOTTO_PRIZE_RULE_CONTRACT
+        return any(
+            prize_rule.resolve(
+                zone1_hits=len(set(ticket) & set(winning_main)),
+                zone2_hit=ticket_special == winning_special,
+            )
+            is not None
+            for ticket, ticket_special in zip(tickets, ticket_specials, strict=True)
+        )
     if lottery_type not in ("BIG_LOTTO", "DAILY_539"):
         raise ValueError("unsupported lottery type")
     if not tickets:
@@ -562,7 +626,6 @@ def _aggregate_ranking_materialized(
             if (
                 lineage_reason is None
                 and provenance_status == "VERIFIED"
-                and lottery_type != "POWER_LOTTO"
                 and base_key[-1] != "WINDOW_UNDETERMINED"
                 and count is not None
                 and len(saved) == count
@@ -577,17 +640,29 @@ def _aggregate_ranking_materialized(
                 ]
                 winning_main = tuple(json.loads(target["main"]))
                 winning_special = tuple(json.loads(target["special"]))
-                if (
-                    [t[0] for t in saved_tickets] == list(range(1, count + 1))
-                    and all(not t[2] for t in saved_tickets)
+                ticket_specials = (
+                    tuple(t[2][0] for t in saved_tickets)
+                    if lottery_type == "POWER_LOTTO"
+                    and all(len(t[2]) == 1 for t in saved_tickets)
+                    else None
+                )
+                special_evidence_valid = (
+                    len(winning_special) == 1 and ticket_specials is not None
+                    if lottery_type == "POWER_LOTTO"
+                    else all(not t[2] for t in saved_tickets)
                     and (lottery_type != "BIG_LOTTO" or len(winning_special) == 1)
                     and (lottery_type != "DAILY_539" or not winning_special)
+                )
+                if (
+                    [t[0] for t in saved_tickets] == list(range(1, count + 1))
+                    and special_evidence_valid
                 ):
                     outcome = score_period(
                         lottery_type,
                         tuple(t[1] for t in saved_tickets),
                         winning_main,
                         winning_special[0] if winning_special else None,
+                        ticket_specials=ticket_specials,
                     )
                     if lottery_type == "BIG_LOTTO" and outcome is not None:
                         exact_expectation = exact_portfolio_probability(
@@ -746,9 +821,7 @@ def _aggregate_ranking_materialized(
                     "不在 run 評估清單或未連結 run"
                     if scope != "MANIFEST"
                     else (
-                        "現行獎規來源未核實"
-                        if lottery_type == "POWER_LOTTO"
-                        else "票券、開獎或注數證據不完整"
+                        "票券、開獎或注數證據不完整"
                     )
                 )
             )

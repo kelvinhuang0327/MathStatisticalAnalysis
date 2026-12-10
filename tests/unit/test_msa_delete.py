@@ -147,6 +147,102 @@ def _new_pushed_worktree(context: Context, path: Path, branch: str = "pushed-cle
     return path
 
 
+def _set_mtime(path: Path, timestamp_ns: int) -> None:
+    os.utime(path, ns=(timestamp_ns, timestamp_ns))
+
+
+def _age_pushed_worktree(context: Context, worktree: Path) -> None:
+    old_ns = time.time_ns() - 3 * 24 * 60 * 60 * 1_000_000_000
+    old_seconds = old_ns // 1_000_000_000
+    environment = {
+        **os.environ,
+        "GIT_AUTHOR_DATE": f"@{old_seconds}",
+        "GIT_COMMITTER_DATE": f"@{old_seconds}",
+    }
+    amended = subprocess.run(
+        ["git", "commit", "--amend", "--no-edit", f"--date=@{old_seconds}"],
+        cwd=worktree,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert amended.returncode == 0, amended.stderr
+    branch = _git(worktree, "branch", "--show-current")
+    _git(worktree, "push", "--force", "origin", f"HEAD:refs/heads/{branch}")
+
+    for current, directories, filenames in os.walk(worktree):
+        directories[:] = [name for name in directories if name != ".git"]
+        for filename in filenames:
+            if filename != ".git":
+                _set_mtime(Path(current) / filename, old_ns)
+    gitdir = Path(
+        _git(
+            worktree,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+        )
+    )
+    for relative in ("HEAD", "logs/HEAD", "index"):
+        metadata = gitdir / relative
+        if metadata.exists():
+            _set_mtime(metadata, old_ns)
+
+
+def _age_recency_inputs(worktree: Path, now_ns: int) -> tuple[Path, Path]:
+    old_ns = now_ns - 3 * 24 * 60 * 60 * 1_000_000_000
+    for current, directories, filenames in os.walk(worktree):
+        directories[:] = [name for name in directories if name != ".git"]
+        for filename in filenames:
+            if filename != ".git":
+                _set_mtime(Path(current) / filename, old_ns)
+    gitdir = Path(
+        _git(
+            worktree,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+        )
+    )
+    head_path = gitdir / "HEAD"
+    logs_head_path = gitdir / "logs/HEAD"
+    _set_mtime(head_path, old_ns)
+    if logs_head_path.exists():
+        _set_mtime(logs_head_path, old_ns)
+    return head_path, logs_head_path
+
+
+def _write_codex_session(
+    context: Context,
+    *,
+    cwd: Path,
+    now_ns: int,
+    mtime_ns: int | None = None,
+    mentioned_path: Path | None = None,
+) -> Path:
+    session = context.home / ".codex/sessions/nested/rollout-test.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    records = [json.dumps({"payload": {"cwd": str(cwd)}})]
+    if mentioned_path is not None:
+        records.append(json.dumps({"message": f"Path {mentioned_path}"}))
+    session.write_text("\n".join(records) + "\n", encoding="utf-8")
+    _set_mtime(session, mtime_ns or now_ns - 60 * 60 * 1_000_000_000)
+    return session
+
+
+def _write_claude_session(
+    context: Context, *, records: list[dict[str, str]], now_ns: int
+) -> Path:
+    session = context.home / ".claude/projects/project/session.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    _set_mtime(session, now_ns - 60 * 60 * 1_000_000_000)
+    return session
+
+
 def _log_records(context: Context) -> list[dict[str, object]]:
     log_path = context.log_root / msa_delete.LOG_FILE_NAME
     return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -453,6 +549,7 @@ def test_gh_failure_blocks_worktree_removal(tmp_path: Path) -> None:
 def test_clean_pushed_worktree_can_be_removed_without_force(tmp_path: Path) -> None:
     context = _context(tmp_path)
     worktree = _new_pushed_worktree(context, context.repo.parent / "clean-pushed-worktree")
+    _age_pushed_worktree(context, worktree)
     output = io.StringIO()
 
     status = context.manager().run(
@@ -622,19 +719,22 @@ def test_batch_rechecks_target_that_becomes_protected_after_preview(
     ]
 
 
-def test_batch_skips_worktree_changed_after_list_creation(tmp_path: Path) -> None:
+def test_batch_skips_worktree_with_recent_head_after_list_creation(
+    tmp_path: Path,
+) -> None:
     context = _context(tmp_path)
     worktree = _new_pushed_worktree(context, tmp_path / "candidate-worktree")
+    _age_pushed_worktree(context, worktree)
     target_list = tmp_path / "targets.txt"
     target_list.write_text(f"{worktree}\n", encoding="utf-8")
-    list_mtime_ns = target_list.stat().st_mtime_ns
-    index_path = Path(_git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    gitdir = Path(_git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+    head_path = gitdir / "HEAD"
     output = io.StringIO()
 
     class StalingInput(FakeInput):
         def readline(self, size: int = -1) -> str:
-            changed_ns = max(list_mtime_ns + 2_000_000_000, time.time_ns() + 1_000_000_000)
-            os.utime(index_path, ns=(changed_ns, changed_ns))
+            changed_ns = time.time_ns() + 1_000_000_000
+            os.utime(head_path, ns=(changed_ns, changed_ns))
             return "y\n"
 
     status = msa_delete.main(
@@ -646,11 +746,289 @@ def test_batch_skips_worktree_changed_after_list_creation(tmp_path: Path) -> Non
 
     assert status == 0
     assert worktree.is_dir()
-    assert "worktree index 在清單建立後有變動" in output.getvalue()
+    assert "worktree 近期使用，保留" in output.getvalue()
     assert [record["result"] for record in _log_records(context)] == [
         "PREVIEW_ONLY",
         "BLOCKED_ON_RECHECK",
     ]
+
+
+def test_batch_does_not_skip_when_only_index_mtime_is_recent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "index-only-worktree")
+    _age_pushed_worktree(context, worktree)
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{worktree}\n", encoding="utf-8")
+    index_path = Path(
+        _git(
+            worktree,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        )
+    )
+    output = io.StringIO()
+    executed: list[str] = []
+
+    class IndexTouchingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            changed_ns = time.time_ns() + 1_000_000_000
+            os.utime(index_path, ns=(changed_ns, changed_ns))
+            return "y\n"
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=IndexTouchingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert worktree.is_dir()
+    assert executed == [str(worktree)]
+    assert "worktree 近期使用，保留" not in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "MOVED_TO_TRASH",
+    ]
+
+
+@pytest.mark.parametrize("signal", ["head", "logs_head", "commit", "file", "conversation"])
+def test_recent_use_assessment_covers_each_signal(
+    tmp_path: Path, signal: str
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / f"recent-{signal}")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    head_path, logs_head_path = _age_recency_inputs(worktree, now_ns)
+    recent_ns = now_ns - 2 * 60 * 60 * 1_000_000_000
+
+    if signal == "head":
+        _set_mtime(head_path, recent_ns)
+    elif signal == "logs_head":
+        assert logs_head_path.exists()
+        _set_mtime(logs_head_path, recent_ns)
+    elif signal == "commit":
+        environment = {
+            **os.environ,
+            "GIT_AUTHOR_DATE": f"@{recent_ns // 1_000_000_000}",
+            "GIT_COMMITTER_DATE": f"@{recent_ns // 1_000_000_000}",
+        }
+        committed = subprocess.run(
+            ["git", "commit", "--allow-empty", "-m", "recent commit"],
+            cwd=worktree,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert committed.returncode == 0, committed.stderr
+        _set_mtime(head_path, now_ns - 3 * 24 * 60 * 60 * 1_000_000_000)
+        if logs_head_path.exists():
+            _set_mtime(logs_head_path, now_ns - 3 * 24 * 60 * 60 * 1_000_000_000)
+    elif signal == "file":
+        recent_file = worktree / "recent-file.txt"
+        recent_file.write_text("recent\n", encoding="utf-8")
+        _set_mtime(recent_file, recent_ns)
+    else:
+        _write_codex_session(
+            context, cwd=worktree, now_ns=now_ns, mtime_ns=recent_ns
+        )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert assessment.recent
+    assert assessment.error is None
+    expected_signal = {
+        "head": "(a)",
+        "logs_head": "(a)",
+        "commit": "(b)",
+        "file": "(c)",
+        "conversation": "(d)",
+    }[signal]
+    assert expected_signal in assessment.reason
+
+
+def test_recent_conversation_content_path_does_not_mark_target_recent(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "mentioned-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=context.home,
+        now_ns=now_ns,
+        mentioned_path=worktree,
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert not assessment.recent
+    assert assessment.error is None
+
+
+@pytest.mark.parametrize("use_child_directory", [False, True])
+def test_recent_conversation_working_directory_matches_target_or_descendant(
+    tmp_path: Path, use_child_directory: bool
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "cwd-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    cwd = worktree / "nested" if use_child_directory else worktree
+    cwd.mkdir(exist_ok=True)
+    _write_codex_session(context, cwd=cwd, now_ns=now_ns)
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert assessment.recent
+    assert "(d)" in assessment.reason
+    assert assessment.error is None
+
+
+def test_recent_claude_session_reads_each_cwd_field(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "claude-cwd-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_claude_session(
+        context,
+        now_ns=now_ns,
+        records=[
+            {"cwd": str(context.home), "text": str(worktree)},
+            {"cwd": str(worktree / "nested"), "text": "unrelated"},
+        ],
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.recent
+    assert "(d)" in assessment.reason
+    assert assessment.error is None
+
+
+def test_conversation_file_older_than_48_hours_does_not_mark_target_recent(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "old-session-worktree")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=worktree,
+        now_ns=now_ns,
+        mtime_ns=now_ns - 49 * 60 * 60 * 1_000_000_000,
+    )
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert not assessment.recent
+    assert assessment.error is None
+
+
+def test_cleanup_conversation_does_not_mark_other_paths_recent(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    cleanup_worktree = _new_pushed_worktree(
+        context, tmp_path / "cleanup-worktree", branch="cleanup"
+    )
+    other_worktree = _new_pushed_worktree(
+        context, tmp_path / "other-worktree", branch="other"
+    )
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(cleanup_worktree, now_ns)
+    _age_recency_inputs(other_worktree, now_ns)
+    _write_codex_session(
+        context,
+        cwd=cleanup_worktree,
+        now_ns=now_ns,
+        mentioned_path=other_worktree,
+    )
+
+    cleanup_assessment = msa_delete.assess_recent_use(
+        context.manager(), str(cleanup_worktree), now_ns=now_ns
+    )
+    other_assessment = msa_delete.assess_recent_use(
+        context.manager(), str(other_worktree), now_ns=now_ns
+    )
+
+    assert cleanup_assessment.recent
+    assert "(d)" in cleanup_assessment.reason
+    assert not other_assessment.recent
+    assert other_assessment.error is None
+
+
+def test_recent_use_assessment_ignores_recent_index_mtime(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "index-only-recent")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    _age_recency_inputs(worktree, now_ns)
+    index_path = Path(
+        _git(
+            worktree,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        )
+    )
+    _set_mtime(index_path, now_ns - 2 * 60 * 60 * 1_000_000_000)
+
+    assessment = msa_delete.assess_recent_use(
+        context.manager(), str(worktree), now_ns=now_ns
+    )
+
+    assert assessment.applicable
+    assert not assessment.recent
+    assert assessment.error is None
+
+
+def test_single_target_preview_blocks_recent_worktree(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "single-recent-worktree")
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "worktree 近期使用，保留" in decision.reason
+
+
+def test_cached_recent_use_short_circuits_protection_scans(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "cached-recent-worktree")
+    manager = context.manager()
+    assessment = msa_delete.assess_recent_use(manager, str(worktree))
+    manager.cache_recent_use_assessment(str(worktree), assessment)
+
+    decision = manager.evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert "worktree 近期使用，保留" in decision.reason
+    assert not any(call[0] in {"gh", "crontab"} for call in context.external.calls)
 
 
 def test_batch_uses_one_confirmation_for_all_allowed_targets(

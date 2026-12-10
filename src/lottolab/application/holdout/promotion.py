@@ -440,7 +440,7 @@ def check_promotion(
         "max_checks": b["renew_at_checks"],
         "passed": pvalue < threshold,
         "status": (
-            "凍結版保留期核對通過"
+            "凍結版未在保留期被推翻 (仍需前瞻追蹤)"
             if pvalue < threshold
             else "凍結版保留期核對未通過"
         ),

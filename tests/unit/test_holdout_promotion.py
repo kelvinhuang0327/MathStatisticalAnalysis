@@ -225,7 +225,7 @@ def test_pass_fail_and_k(monkeypatch: pytest.MonkeyPatch) -> None:
         assert record["draw_sha256"] == h.canonical_sha256(draws)
         assert record["passed"] == win
         assert record["status"] == (
-            "凍結版保留期核對通過"
+            "凍結版未在保留期被推翻 (仍需前瞻追蹤)"
             if win
             else "凍結版保留期核對未通過"
         )

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.research.b649_eh01_eh10_dataset import (
     DEFAULT_SQLITE_PATH,
     DatasetAuthorityError,
@@ -20,23 +21,21 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_clean_history_matches_the_independently_audited_and_precedent_counts() -> None:
-    # This exact (row_count, excluded_count, date_range) triple was
-    # independently reached twice before this task: the 2026-08-12
-    # contamination audit (memory: biglotto-uniformity-audit-and-baseline-
-    # contamination) and the sealed REGIME_CHANGE_POINT_CUSUM_B649_V1 cell's
-    # own `provenance` block
-    # (docs/research/matrix-native-results/regime-changepoint-cusum-b649-v1-result.json).
-    # A third independent hit here is strong evidence this loader has the
-    # dataset-authority rule right, not a coincidence.
-    history = load_clean_b649_history()
-    assert history.row_count == 2138
+    # Standard history intentionally omits configured holdout IDs. The hash
+    # pins the resulting readable series while retaining the independent
+    # contamination exclusion checks from the canonical dataset audit.
+    history = load_clean_b649_history(mode=DrawReadMode.STANDARD)
+    assert history.row_count == 2074
     assert history.excluded_date_like_contaminants == 150
     assert history.draw_dates[0] == "2007-03-09"
-    assert history.draw_dates[-1] == "2026-07-31"
+    assert history.draw_dates[-1] == "2026-02-06"
+    assert history.logical_sha256 == (
+        "da7047a77195f5849e7c3f1e9d4fd38a0cfba32061bba7d077d82fb7956cbfe2"
+    )
 
 
 def test_clean_history_is_strictly_ascending_by_date_with_no_duplicates() -> None:
-    history = load_clean_b649_history()
+    history = load_clean_b649_history(mode=DrawReadMode.STANDARD)
     assert list(history.draw_dates) == sorted(history.draw_dates)
     assert len(set(history.draw_dates)) == len(history.draw_dates)
     assert len(set(history.draw_ids)) == len(history.draw_ids)
@@ -45,15 +44,15 @@ def test_clean_history_is_strictly_ascending_by_date_with_no_duplicates() -> Non
 def test_every_main_number_sum_is_in_the_valid_big_lotto_range() -> None:
     # 6 distinct numbers from 1..49: minimum possible sum is 1+2+..+6=21,
     # maximum is 44+45+..+49=279.
-    history = load_clean_b649_history()
+    history = load_clean_b649_history(mode=DrawReadMode.STANDARD)
     assert min(history.main_number_sums) >= 21
     assert max(history.main_number_sums) <= 279
     assert len(history.main_number_sums) == history.row_count
 
 
 def test_logical_sha256_is_deterministic_across_repeated_loads() -> None:
-    first = load_clean_b649_history()
-    second = load_clean_b649_history()
+    first = load_clean_b649_history(mode=DrawReadMode.STANDARD)
+    second = load_clean_b649_history(mode=DrawReadMode.STANDARD)
     assert first.logical_sha256 == second.logical_sha256
     assert len(first.logical_sha256) == 64
 

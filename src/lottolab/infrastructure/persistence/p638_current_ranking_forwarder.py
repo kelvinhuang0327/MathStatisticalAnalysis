@@ -38,6 +38,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.p638_historical import P638RankingRecord
 from lottolab.domain.prize_evaluation import (
     POWER_LOTTO_PRIZE_RULE_CONTRACT,
@@ -610,6 +611,7 @@ def build_p638_current_ranking(
         runtime_root=runtime_root,
         db_path=replay_db_path,
         selected_strategy_ids=CURRENT_SELECTED_STRATEGY_IDS,
+        mode=DrawReadMode.STANDARD,
     )
     if replay_result.failed_target_count != 0:
         raise P638CurrentRankingBuildError(

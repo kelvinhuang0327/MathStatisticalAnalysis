@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import date
+from enum import StrEnum
 from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,14 @@ ROOT = Path(__file__).resolve().parents[4]
 BOUNDARIES = ROOT / "config/holdout_boundaries.json"
 LEGACY = ROOT / "config/holdout_legacy_strategies.json"
 CUTOVER = date(2026, 12, 9)
+
+
+class DrawReadMode(StrEnum):
+    """Visibility scope for reads used by backtests and research."""
+
+    EXPERIMENT = "experiment"
+    PROMOTION = "promotion"
+    STANDARD = "standard"
 
 
 def _draw_id(value: object) -> str:
@@ -42,17 +51,25 @@ def _successor(left: str, right: str, year_ends: Mapping[str, str]) -> bool:
     )
 
 
+@lru_cache(maxsize=8)
 def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
     raw: object = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("boundary lotteries invalid")
     data = cast(dict[str, Any], raw)
-    if set(data) != {"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"}:
+    expected_lotteries = {"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"}
+    missing_lotteries = expected_lotteries - set(data)
+    if missing_lotteries:
+        missing = ", ".join(sorted(missing_lotteries))
+        raise ValueError(f"selection end is not configured for lottery: {missing}")
+    if set(data) != expected_lotteries:
         raise ValueError("boundary lotteries invalid")
-    for raw_boundary in data.values():
+    for lottery, raw_boundary in data.items():
         if not isinstance(raw_boundary, dict):
             raise ValueError("invalid boundary")
         boundary = cast(dict[str, Any], raw_boundary)
+        if not isinstance(boundary.get("selection_end"), str):
+            raise ValueError(f"selection end is not configured for lottery: {lottery}")
         ids = boundary.get("holdout_draw_ids")
         year_ends = boundary.get("year_end_ids")
         if not isinstance(ids, list) or not isinstance(year_ends, dict):
@@ -75,21 +92,122 @@ def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
     return data
 
 
-def visible_history(lottery: str, draws: Sequence[str], mode: str) -> list[str]:
-    """Return only pre-holdout draws in experiment mode; explicit later requests fail.
+def draw_upper_bound(
+    lottery: str,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> int | None:
+    """Return the final draw number readable in a mode, or ``None`` for standard reads."""
+
+    try:
+        resolved_mode = DrawReadMode(mode)
+    except ValueError as exc:
+        raise ValueError(f"unsupported draw read mode: {mode!r}") from exc
+    bounds = load_boundaries()
+    boundary_obj = bounds.get(lottery)
+    if not isinstance(boundary_obj, dict):
+        raise ValueError(
+            f"{resolved_mode.value} mode is unavailable: no selection end is configured "
+            f"for lottery {lottery!r}"
+        )
+    boundary = cast(dict[str, Any], boundary_obj)
+    selection_end = boundary.get("selection_end")
+    if not isinstance(selection_end, str):
+        raise ValueError(
+            f"{resolved_mode.value} mode is unavailable: no selection end is configured "
+            f"for lottery {lottery!r}"
+        )
+    _draw_id(selection_end)
+    if resolved_mode is DrawReadMode.EXPERIMENT:
+        return int(selection_end)
+    if resolved_mode is DrawReadMode.STANDARD:
+        return None
+
+    holdout_ids = boundary.get("holdout_draw_ids")
+    if not isinstance(holdout_ids, list) or not holdout_ids:
+        raise ValueError(f"promotion mode has no retention draws configured for {lottery!r}")
+    last_holdout = _draw_id(cast(list[object], holdout_ids)[-1])
+    return int(last_holdout)
+
+
+def draw_excluded_ids(
+    lottery: str,
+    mode: DrawReadMode,
+) -> tuple[str, ...]:
+    """Return reserved holdout IDs that standard readers must omit."""
+
+    resolved_mode = DrawReadMode(mode)
+    if resolved_mode is not DrawReadMode.STANDARD:
+        return ()
+    bounds = load_boundaries()
+    boundary_obj = bounds.get(lottery)
+    if not isinstance(boundary_obj, dict):
+        raise ValueError(
+            f"{resolved_mode.value} mode is unavailable: no selection end is configured "
+            f"for lottery {lottery!r}"
+        )
+    holdout_ids = cast(dict[str, Any], boundary_obj).get("holdout_draw_ids")
+    if not isinstance(holdout_ids, list) or not holdout_ids:
+        raise ValueError(
+            f"{resolved_mode.value} mode has no retention draws configured for {lottery!r}"
+        )
+    return tuple(_draw_id(draw) for draw in cast(list[object], holdout_ids))
+
+
+def draw_exclusion_clause(
+    lottery: str,
+    mode: DrawReadMode,
+    *,
+    column: str = "draw_number",
+) -> tuple[str, tuple[object, ...]]:
+    """Build a SQL predicate excluding reserved IDs in standard mode."""
+
+    ids = draw_excluded_ids(lottery, mode)
+    if not ids:
+        return "", ()
+    placeholders = ",".join("?" for _ in ids)
+    clause = f" AND CAST({column} AS INTEGER) NOT IN ({placeholders})"
+    return clause, tuple(int(draw) for draw in ids)
+
+
+def visible_history(
+    lottery: str,
+    draws: Sequence[str],
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> list[str]:
+    """Validate which draw IDs a reader may return in the selected mode.
 
     Pass only the requested draw IDs, not an unfiltered whole source. Promotion
-    access is intentionally separate from this experiment-only entry point.
+    reads stop at the pinned retention end. Standard reads are available only
+    when their caller explicitly selects that mode.
     """
-    if mode != "experiment":
-        raise ValueError("only experiment mode is supported")
-    bounds = load_boundaries()
-    if lottery not in bounds:
-        raise ValueError("unknown lottery")
-    end = int(bounds[lottery]["selection_end"])
-    result = [_draw_id(draw) for draw in draws]
-    if any(int(draw) > end for draw in result):
-        raise ValueError("requested draw exceeds selection end")
+    resolved_mode = DrawReadMode(mode)
+    upper_bound = draw_upper_bound(lottery, resolved_mode)
+    if upper_bound is None:
+        result = list(draws)
+        excluded = {int(draw) for draw in draw_excluded_ids(lottery, resolved_mode)}
+        for draw in result:
+            try:
+                draw_number = int(draw)
+            except (TypeError, ValueError):
+                # Readers also pass missing caller-supplied IDs through this
+                # guard before querying. Let the repository return its normal
+                # not-found result for those IDs.
+                continue
+            if draw_number in excluded:
+                raise ValueError("requested draw belongs to the reserved holdout period")
+        return result
+    result = list(draws)
+    for draw in result:
+        try:
+            draw_number = int(draw)
+        except (TypeError, ValueError):
+            # Missing caller-supplied IDs are queried after this guard and
+            # must retain the repository's normal not-found behavior.
+            continue
+        if draw_number > upper_bound:
+            if resolved_mode is DrawReadMode.EXPERIMENT:
+                raise ValueError("requested draw exceeds selection end")
+            raise ValueError("requested draw exceeds promotion retention end")
     return result
 
 

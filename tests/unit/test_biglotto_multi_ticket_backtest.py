@@ -15,9 +15,14 @@ from typer.testing import CliRunner
 from lottolab.application.biglotto_multi_ticket_backtest import (
     INPUT_SCHEMA_VERSION,
     MultiTicketBacktestInputError,
-    evaluate_biglotto_exact_native_official_metrics,
-    evaluate_biglotto_multi_ticket_backtest,
 )
+from lottolab.application.biglotto_multi_ticket_backtest import (
+    evaluate_biglotto_exact_native_official_metrics as _evaluate_exact_native,
+)
+from lottolab.application.biglotto_multi_ticket_backtest import (
+    evaluate_biglotto_multi_ticket_backtest as _evaluate_backtest,
+)
+from lottolab.application.holdout.promotion import DrawReadMode, load_boundaries
 from lottolab.domain.biglotto_full_strategy_catalog import (
     ReproductionStatus,
     load_full_strategy_catalog,
@@ -120,9 +125,21 @@ def _input_bytes(document: dict[str, object] | None = None) -> bytes:
     ).encode("utf-8")
 
 
+def _standard_evaluate_backtest(raw_input: bytes) -> dict[str, object]:
+    """Use the explicit full-history mode for synthetic evaluator fixtures."""
+
+    return _evaluate_backtest(raw_input, read_mode=DrawReadMode.STANDARD)
+
+
+def _standard_evaluate_exact_native(raw_input: bytes) -> dict[str, object]:
+    """Use the explicit full-history mode for synthetic evaluator fixtures."""
+
+    return _evaluate_exact_native(raw_input, read_mode=DrawReadMode.STANDARD)
+
+
 @pytest.fixture(scope="module")
 def report() -> dict[str, object]:
-    return evaluate_biglotto_multi_ticket_backtest(_input_bytes())
+    return _standard_evaluate_backtest(_input_bytes())
 
 
 def test_report_uses_all_four_prefixes_windows_and_eight_criteria(
@@ -144,6 +161,35 @@ def test_report_uses_all_four_prefixes_windows_and_eight_criteria(
     assert len(rankings) == 4 * 4 * 8 * 221
     assert len(top_10) == 4 * 4 * 8
     assert all(len(metric["execution_status_counts"]) >= 1 for metric in metrics)
+
+
+def test_default_experiment_backtest_rejects_targets_after_selection_end() -> None:
+    document = _input_document()
+    first_future = int(load_boundaries()["BIG_LOTTO"]["selection_end"]) + 1
+    targets = cast(list[dict[str, object]], document["targets"])
+    targets[0]["draw_number"] = f"{first_future:09d}"
+    targets[1]["draw_number"] = f"{first_future + 1:09d}"
+
+    with pytest.raises(MultiTicketBacktestInputError, match="exceeds selection end"):
+        _evaluate_backtest(_input_bytes(document))
+
+
+def test_standard_backtest_must_be_explicit_to_accept_post_selection_targets() -> None:
+    document = _input_document()
+    holdout_ids = load_boundaries()["BIG_LOTTO"]["holdout_draw_ids"]
+    first_future = int(holdout_ids[-1]) + 1
+    targets = cast(list[dict[str, object]], document["targets"])
+    executions = cast(list[dict[str, object]], document["executions"])
+    for index in range(2):
+        draw_number = f"{first_future + index:09d}"
+        targets[index]["draw_number"] = draw_number
+        executions[index]["target_draw_number"] = draw_number
+
+    report = _evaluate_backtest(
+        _input_bytes(document),
+        read_mode=DrawReadMode.STANDARD,
+    )
+    assert report["target_draw_count"] == 2
 
 
 def test_report_exposes_official_primary_metrics_and_isolates_ticket_windows(
@@ -184,7 +230,7 @@ def test_report_exposes_official_primary_metrics_and_isolates_ticket_windows(
 
 
 def test_exact_native_metrics_score_only_the_two_native_ticket_positions() -> None:
-    exact_report = evaluate_biglotto_exact_native_official_metrics(_input_bytes())
+    exact_report = _standard_evaluate_exact_native(_input_bytes())
     records = cast(list[dict[str, Any]], exact_report["records"])
     k2_full = next(row for row in records if row["ticket_count"] == 2 and row["window"] == "FULL")
     k3_full = next(row for row in records if row["ticket_count"] == 3 and row["window"] == "FULL")
@@ -213,7 +259,7 @@ def test_variable_native_cardinality_is_typed_unavailable_not_partially_scored()
     executions[1]["native_tickets"] = [*native_tickets, native_tickets[0]]
     executions[1]["native_ticket_count"] = 3
 
-    exact_report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(document))
+    exact_report = _standard_evaluate_exact_native(_input_bytes(document))
     records = cast(list[dict[str, Any]], exact_report["records"])
 
     assert len(records) == 8
@@ -236,7 +282,7 @@ def test_two_main_plus_special_is_official_success_but_not_m3_plus() -> None:
         execution["native_tickets"] = [two_main_plus_special, two_main_plus_special]
         execution["ordered_portfolio"] = [two_main_plus_special for _ in range(20)]
 
-    report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+    report = _standard_evaluate_backtest(_input_bytes(document))
     metrics = cast(list[dict[str, Any]], report["metrics"])
     official_metrics = cast(list[dict[str, Any]], report["official_metrics"])
     m3 = next(
@@ -324,10 +370,10 @@ def test_candidate_combination_count_stays_distinct_in_report_and_csv() -> None:
     with_executions[0]["candidate_combination_count"] = 38760
     with_executions[0]["combination_count"] = 4
 
-    without_report = evaluate_biglotto_multi_ticket_backtest(
+    without_report = _standard_evaluate_backtest(
         _input_bytes(document_without_candidate_count)
     )
-    report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document_with_candidate_count))
+    report = _standard_evaluate_backtest(_input_bytes(document_with_candidate_count))
     without_audit = cast(list[dict[str, Any]], without_report["execution_audit"])
     audit = cast(list[dict[str, Any]], report["execution_audit"])
 
@@ -383,7 +429,7 @@ def test_candidate_combination_count_distinguishes_omitted_null_and_zero() -> No
     executions[2]["candidate_k"] = 5
     executions[2]["candidate_combination_count"] = 0
     executions[2]["combination_count"] = 4
-    report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+    report = _standard_evaluate_backtest(_input_bytes(document))
     audit = cast(list[dict[str, Any]], report["execution_audit"])
 
     assert audit[0]["candidate_combination_count"] == 38760
@@ -413,7 +459,7 @@ def test_candidate_combination_count_rejects_non_integer_or_negative_values(
         MultiTicketBacktestInputError,
         match="candidate_combination_count must be absent, null, or a non-negative integer",
     ):
-        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+        _standard_evaluate_backtest(_input_bytes(document))
 
 
 def test_closed_execution_rejects_candidate_combination_count() -> None:
@@ -434,7 +480,7 @@ def test_closed_execution_rejects_candidate_combination_count() -> None:
         MultiTicketBacktestInputError,
         match="closed execution cannot carry ticket semantics",
     ):
-        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+        _standard_evaluate_backtest(_input_bytes(document))
 
 
 def test_candidate_combination_count_omission_preserves_existing_output_bytes(
@@ -526,7 +572,7 @@ def test_noncausal_cutoff_is_rejected() -> None:
     executions[0]["history_cutoff_draw_date"] = "2020-01-02"
 
     with pytest.raises(MultiTicketBacktestInputError, match="not strictly before"):
-        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+        _standard_evaluate_backtest(_input_bytes(document))
 
 
 def test_native_generation_cutoff_must_match_execution() -> None:
@@ -551,7 +597,7 @@ def test_native_generation_cutoff_must_match_execution() -> None:
     }
 
     with pytest.raises(MultiTicketBacktestInputError, match="cutoff contradicts"):
-        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+        _standard_evaluate_backtest(_input_bytes(document))
 
 
 def test_portfolio_must_have_exactly_twenty_positions() -> None:
@@ -560,7 +606,7 @@ def test_portfolio_must_have_exactly_twenty_positions() -> None:
     executions[0]["ordered_portfolio"] = cast(list[object], executions[0]["ordered_portfolio"])[:19]
 
     with pytest.raises(MultiTicketBacktestInputError, match="exactly 20"):
-        evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+        _standard_evaluate_backtest(_input_bytes(document))
 
 
 def test_closed_result_semantics_are_explicit_and_carry_no_tickets() -> None:
@@ -576,7 +622,7 @@ def test_closed_result_semantics_are_explicit_and_carry_no_tickets() -> None:
         }
     ]
 
-    closed_report = evaluate_biglotto_multi_ticket_backtest(_input_bytes(document))
+    closed_report = _standard_evaluate_backtest(_input_bytes(document))
     audit = cast(list[dict[str, Any]], closed_report["execution_audit"])
     assert audit == [
         {
@@ -605,6 +651,8 @@ def test_cli_exports_json_csv_and_checksums(tmp_path: Path) -> None:
             str(input_file),
             "--output-directory",
             str(output),
+            "--read-mode",
+            "standard",
         ],
     )
 
@@ -701,7 +749,7 @@ def test_case_a_execution_failure_inside_recent_50_makes_window_unavailable() ->
         "strategy_version": strategy_version,
         "target_draw_number": "190",
     }
-    report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(doc))
+    report = _standard_evaluate_exact_native(_input_bytes(doc))
     records = cast(list[dict[str, Any]], report["records"])
     recent_50_k2 = next(
         r
@@ -724,7 +772,7 @@ def test_case_b_incomplete_observations_inside_window_remain_available() -> None
         "strategy_version": strategy_version,
         "target_draw_number": "190",
     }
-    report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(doc))
+    report = _standard_evaluate_exact_native(_input_bytes(doc))
     records = cast(list[dict[str, Any]], report["records"])
     recent_50_k2 = next(
         r
@@ -748,7 +796,7 @@ def test_case_c_execution_failure_outside_recent_50_preserves_recent_50_availabi
         "strategy_version": strategy_version,
         "target_draw_number": "120",
     }
-    report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(doc))
+    report = _standard_evaluate_exact_native(_input_bytes(doc))
     records = cast(list[dict[str, Any]], report["records"])
     recent_50_k2 = next(
         r
@@ -771,7 +819,7 @@ def test_case_d_failure_inside_full_but_outside_recent_50() -> None:
         "strategy_version": strategy_version,
         "target_draw_number": "120",
     }
-    report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(doc))
+    report = _standard_evaluate_exact_native(_input_bytes(doc))
     records = cast(list[dict[str, Any]], report["records"])
     full_k2 = next(
         r
@@ -805,7 +853,7 @@ def test_closed_execution_accepts_reason_attribute_fallback() -> None:
         "strategy_version": strategy_version,
         "target_draw_number": "190",
     }
-    report = evaluate_biglotto_exact_native_official_metrics(_input_bytes(doc))
+    report = _standard_evaluate_exact_native(_input_bytes(doc))
     records = cast(list[dict[str, Any]], report["records"])
     recent_50_k2 = next(
         r

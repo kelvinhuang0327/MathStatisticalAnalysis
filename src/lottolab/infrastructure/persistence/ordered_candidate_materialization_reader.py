@@ -7,6 +7,12 @@ import sqlite3
 from datetime import date
 from typing import cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.ordered_candidate_materialization import (
     OrderedCandidateSourceRow,
@@ -37,8 +43,16 @@ class OrderedCandidateMaterializationStorageError(RuntimeError):
 class SQLiteOrderedCandidateMaterializationReader:
     """Read every BIG_LOTTO row in one consistent read-only transaction."""
 
-    def __init__(self, paths: LocalDataPaths) -> None:
+    def __init__(
+        self,
+        paths: LocalDataPaths,
+        *,
+        mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+    ) -> None:
         self._paths = paths
+        self._mode = DrawReadMode(mode)
+        if self._mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
 
     def read_source_snapshot(
         self,
@@ -46,6 +60,10 @@ class SQLiteOrderedCandidateMaterializationReader:
     ) -> OrderedCandidateSourceSnapshot:
         if lottery_type is not LotteryType.BIG_LOTTO:
             raise ValueError("ordered-candidate materialization is BIG_LOTTO only")
+        upper_bound = draw_upper_bound(lottery_type.value, self._mode)
+        exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+            lottery_type.value, self._mode
+        )
 
         with open_database(self._paths, read_only=True) as connection:
             if connection.execute("PRAGMA query_only").fetchone() != (1,):
@@ -54,16 +72,28 @@ class SQLiteOrderedCandidateMaterializationReader:
                 )
             connection.execute("BEGIN")
             try:
+                bound_clause = (
+                    "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+                )
+                parameters: tuple[object, ...] = (lottery_type.value,)
+                if upper_bound is not None:
+                    parameters = (*parameters, upper_bound)
+                parameters = (*parameters, *exclusion_parameters)
                 raw_rows = connection.execute(
                     f"""
                     SELECT {_SOURCE_COLUMNS}
                     FROM draws
-                    WHERE lottery_type = ?
+                    WHERE lottery_type = ?{bound_clause}{exclusion_clause}
                     ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC
                     """,
-                    (lottery_type.value,),
+                    parameters,
                 ).fetchall()
                 rows = tuple(_decode_source_row(row) for row in raw_rows)
+                visible_history(
+                    lottery_type.value,
+                    [row.draw_number for row in rows],
+                    self._mode,
+                )
                 digest = source_snapshot_sha256(rows)
             except BaseException:
                 connection.rollback()

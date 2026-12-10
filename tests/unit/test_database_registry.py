@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -66,6 +68,31 @@ def _write_registry(path: Path, *, writable: list[str] | None = None) -> bytes:
     raw = payload.encode("utf-8")
     path.write_bytes(raw)
     return raw
+
+
+def _write_sqlite_database(path: Path, *, table_name: str = "draws") -> Path:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(f"CREATE TABLE {table_name} (draw_id INTEGER PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
+def _prepare_read_database_pair(fake_project: Path, tmp_path: Path) -> tuple[Path, Path]:
+    database_directory = registry.database_directory(fake_project)
+    old_database = _write_sqlite_database(database_directory / "test.sqlite3")
+    current_hash = _registry_hash(fake_project)
+    _write_log(fake_project, [_row("0" * 64, current_hash)])
+    source_database = _write_sqlite_database(tmp_path / "source.sqlite3")
+    connection = sqlite3.connect(source_database)
+    try:
+        connection.execute("INSERT INTO draws (draw_id) VALUES (1)")
+        connection.commit()
+    finally:
+        connection.close()
+    return old_database, source_database
 
 
 def _registry_hash(project: Path) -> str:
@@ -470,6 +497,268 @@ def test_noninteractive_stdin_rejects_add_and_remove_without_writes(
     assert not lease.exists()
 
 
+def test_install_read_y_copies_switches_and_records_verified_change(
+    fake_project: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    registry_file = registry.registry_path(fake_project)
+    before_registry = registry_file.read_bytes()
+    result = registry.install_read(
+        fake_project,
+        "LOTTOLAB_TEST_DB",
+        source_database,
+        task_id=TASK_ID,
+    )
+
+    parsed = json.loads(registry_file.read_text(encoding="utf-8"))
+    new_filename = parsed["read_databases"]["LOTTOLAB_TEST_DB"]
+    installed = registry.database_directory(fake_project) / new_filename
+    assert new_filename != old_database.name
+    assert installed.is_file()
+    assert hashlib.sha256(installed.read_bytes()).hexdigest() == hashlib.sha256(
+        source_database.read_bytes()
+    ).hexdigest()
+    assert old_database.is_file()
+    assert parsed["read_databases"] == {"LOTTOLAB_TEST_DB": new_filename}
+    assert result.operation == "install-read"
+    assert result.before_sha256 == hashlib.sha256(before_registry).hexdigest()
+    assert registry.verify_registry(fake_project).status == "OK"
+
+    row = cast(
+        dict[str, object],
+        json.loads(registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]),
+    )
+    assert row["operation"] == "install-read"
+    assert row["key"] == "LOTTOLAB_TEST_DB"
+    assert row["old_database_filename"] == old_database.name
+    assert row["new_database_filename"] == new_filename
+    assert row["old_database_sha256"] == hashlib.sha256(old_database.read_bytes()).hexdigest()
+    assert row["new_database_sha256"] == hashlib.sha256(source_database.read_bytes()).hexdigest()
+    assert row["confirmation"] == {
+        "time_utc": row["time_utc"],
+        "method": "interactive_terminal_y",
+    }
+    output = capsys.readouterr().out
+    assert "read_databases KEY: LOTTOLAB_TEST_DB" in output
+    assert f"old filename: {old_database.name}" in output
+    assert f"new filename: {new_filename}" in output
+    assert "old size_bytes:" in output and "new size_bytes:" in output
+    assert "old sha256:" in output and "new sha256:" in output
+
+
+def test_install_read_non_y_leaves_all_files_unchanged(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    directory = registry.database_directory(fake_project)
+    before_registry = registry.registry_path(fake_project).read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+    before_names = {path.name for path in directory.iterdir()}
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _confirm_n)
+
+    with pytest.raises(registry.RegistryError, match="not exactly 'y'"):
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert registry.registry_path(fake_project).read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+    assert {path.name for path in directory.iterdir()} == before_names
+
+
+def test_install_read_noninteractive_rejects_without_writes(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    before_registry = registry.registry_path(fake_project).read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+    monkeypatch.setattr(registry, "_stdin_is_interactive", lambda: False)
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _reject_confirmation)
+
+    with pytest.raises(registry.RegistryError, match="stdin is not a TTY") as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert error.value.status == "INTERACTIVE_TERMINAL_REQUIRED"
+    assert registry.registry_path(fake_project).read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+    assert {path.name for path in registry.database_directory(fake_project).iterdir()} == {
+        "test.sqlite3",
+        registry.REGISTRY_FILENAME,
+        registry.CHANGELOG_FILENAME,
+    }
+
+
+def test_install_read_rejects_unknown_key_and_symlink_source(
+    fake_project: Path,
+    tmp_path: Path,
+) -> None:
+    old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    with pytest.raises(registry.RegistryError, match="unknown read_databases key"):
+        registry.install_read(fake_project, "LOTTOLAB_UNKNOWN", source_database)
+
+    source_link = tmp_path / "source-link.sqlite3"
+    source_link.symlink_to(source_database)
+    with pytest.raises(registry.RegistryError, match="must not be a symlink"):
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_link)
+    assert old_database.is_file()
+
+
+def test_install_read_rejects_source_inside_database_directory(
+    fake_project: Path, tmp_path: Path
+) -> None:
+    _old_database, _source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    existing = _write_sqlite_database(
+        registry.database_directory(fake_project) / "candidate.sqlite3"
+    )
+
+    with pytest.raises(registry.RegistryError, match="outside data/databases"):
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", existing)
+
+
+def test_install_read_rejects_table_set_mismatch(fake_project: Path, tmp_path: Path) -> None:
+    _old_database, _source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    mismatched = _write_sqlite_database(tmp_path / "different.sqlite3", table_name="other")
+
+    with pytest.raises(registry.RegistryError, match="table set does not match") as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", mismatched)
+
+    assert error.value.status == "DATABASE_TABLES_MISMATCH"
+
+
+def test_install_read_rejects_quick_check_failure(fake_project: Path, tmp_path: Path) -> None:
+    _old_database, _source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    corrupt = tmp_path / "corrupt.sqlite3"
+    corrupt.write_bytes(b"not a SQLite database")
+
+    with pytest.raises(registry.RegistryError, match="quick_check failed") as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", corrupt)
+
+    assert error.value.status == "DATABASE_QUICK_CHECK_FAILED"
+
+
+def test_install_read_rejects_insufficient_space_without_changes(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    before_registry = registry.registry_path(fake_project).read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+
+    def no_available_disk(_directory: Path) -> int:
+        return 1
+
+    monkeypatch.setattr(registry, "_available_disk_bytes", no_available_disk)
+
+    with pytest.raises(registry.RegistryError, match="insufficient free space") as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert error.value.status == "INSUFFICIENT_DISK_SPACE"
+    assert registry.registry_path(fake_project).read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+
+
+def test_install_read_copy_hash_mismatch_removes_copy_and_preserves_registry(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    before_registry = registry.registry_path(fake_project).read_bytes()
+    before_changelog = registry.changelog_path(fake_project).read_bytes()
+    directory = registry.database_directory(fake_project)
+    before_names = {path.name for path in directory.iterdir()}
+    real_database_sha256 = cast(
+        Callable[[Path], str], registry.__dict__["_database_sha256"]
+    )
+
+    def mismatched_copy_sha256(path: Path) -> str:
+        if path.parent == directory and path.name not in {"test.sqlite3"}:
+            return "0" * 64
+        return real_database_sha256(path)
+
+    monkeypatch.setattr(registry, "_database_sha256", mismatched_copy_sha256)
+    with pytest.raises(registry.RegistryError, match="SHA-256 does not match") as error:
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert error.value.status == "COPY_HASH_MISMATCH"
+    assert registry.registry_path(fake_project).read_bytes() == before_registry
+    assert registry.changelog_path(fake_project).read_bytes() == before_changelog
+    assert {path.name for path in directory.iterdir() if path.name != "locks"} == before_names
+    assert not (directory / "locks" / registry.LEASE_FILENAME).exists()
+    assert registry.verify_registry(fake_project).status == "OK"
+
+
+def test_install_read_changelog_failure_rolls_back_binding_and_copy(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    registry_file = registry.registry_path(fake_project)
+    changelog = registry.changelog_path(fake_project)
+    before_registry = registry_file.read_bytes()
+    before_changelog = changelog.read_bytes()
+    directory = registry.database_directory(fake_project)
+    before_names = {path.name for path in directory.iterdir()}
+
+    def fail_changelog_append(
+        _path: Path, _rows: tuple[dict[str, object], ...]
+    ) -> None:
+        raise registry.RegistryError("simulated changelog append failure")
+
+    monkeypatch.setattr(registry, "_append_changelog", fail_changelog_append)
+    with pytest.raises(registry.RegistryError, match="simulated changelog append failure"):
+        registry.install_read(fake_project, "LOTTOLAB_TEST_DB", source_database)
+
+    assert registry_file.read_bytes() == before_registry
+    assert changelog.read_bytes() == before_changelog
+    assert {path.name for path in directory.iterdir() if path.name != "locks"} == before_names
+    assert not (directory / "locks" / registry.LEASE_FILENAME).exists()
+    assert registry.verify_registry(fake_project).status == "OK"
+
+
+def test_set_read_switches_back_to_existing_database(fake_project: Path, tmp_path: Path) -> None:
+    old_database, _source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    replacement = _write_sqlite_database(
+        registry.database_directory(fake_project) / "replacement.sqlite3"
+    )
+    registry_file = registry.registry_path(fake_project)
+    current = json.loads(registry_file.read_text(encoding="utf-8"))
+    current["read_databases"]["LOTTOLAB_TEST_DB"] = replacement.name
+    registry_file.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    current_hash = _registry_hash(fake_project)
+    _write_log(fake_project, [_row("0" * 64, current_hash)])
+    result = registry.set_read(
+        fake_project,
+        "LOTTOLAB_TEST_DB",
+        old_database.name,
+        task_id=TASK_ID,
+    )
+
+    parsed = json.loads(registry.registry_path(fake_project).read_text(encoding="utf-8"))
+    assert parsed["read_databases"]["LOTTOLAB_TEST_DB"] == old_database.name
+    assert old_database.is_file()
+    assert result.operation == "set-read"
+    assert registry.verify_registry(fake_project).status == "OK"
+    row = cast(
+        dict[str, object],
+        json.loads(registry.changelog_path(fake_project).read_text(encoding="utf-8").splitlines()[-1]),
+    )
+    assert row["operation"] == "set-read"
+    assert row["key"] == "LOTTOLAB_TEST_DB"
+    assert row["old_database_filename"] == replacement.name
+    assert row["new_database_filename"] == old_database.name
+    assert row["old_database_sha256"] == hashlib.sha256(replacement.read_bytes()).hexdigest()
+    assert row["new_database_sha256"] == hashlib.sha256(old_database.read_bytes()).hexdigest()
+    assert row["confirmation"] == {
+        "time_utc": row["time_utc"],
+        "method": "interactive_terminal_y",
+    }
+
+
 def test_add_without_task_id_still_verifies_from_terminal_confirmation(fake_project: Path) -> None:
     before_hash = _registry_hash(fake_project)
     _write_log(fake_project, [_row("0" * 64, before_hash)])
@@ -723,6 +1012,39 @@ def test_cli_add_remove_and_backfill_commands_exit_zero(
     )
     assert backfilled.exit_code == 0
     assert "operation=backfill" in backfilled.stdout
+    assert registry.verify_registry(fake_project).status == "OK"
+
+
+def test_cli_install_read_and_set_read_commands(
+    fake_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_database, source_database = _prepare_read_database_pair(fake_project, tmp_path)
+    monkeypatch.setattr(registry_cli, "canonical_project_root", lambda: fake_project)
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", _confirm_from_stdin)
+    runner = CliRunner()
+
+    installed = runner.invoke(
+        main_app,
+        ["db-registry", "install-read", "LOTTOLAB_TEST_DB", str(source_database)],
+        input="y\n",
+    )
+    assert installed.exit_code == 0
+    assert "operation=install-read" in installed.stdout
+    assert "new sha256:" in installed.stdout
+    current = json.loads(registry.registry_path(fake_project).read_text(encoding="utf-8"))
+    assert current["read_databases"]["LOTTOLAB_TEST_DB"] != old_database.name
+
+    switched_back = runner.invoke(
+        main_app,
+        ["db-registry", "set-read", "LOTTOLAB_TEST_DB", old_database.name],
+        input="y\n",
+    )
+    assert switched_back.exit_code == 0
+    assert "operation=set-read" in switched_back.stdout
+    current = json.loads(registry.registry_path(fake_project).read_text(encoding="utf-8"))
+    assert current["read_databases"]["LOTTOLAB_TEST_DB"] == old_database.name
     assert registry.verify_registry(fake_project).status == "OK"
 
 

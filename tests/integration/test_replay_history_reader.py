@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.ports import TargetDrawNotFoundError
 from lottolab.application.use_cases.build_causal_history import (
     BuildCausalHistory,
@@ -105,7 +106,7 @@ def _seed_standard_history(paths: LocalDataPaths) -> None:
 def test_exact_target_resolution_and_ascending_order(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
 
@@ -117,7 +118,7 @@ def test_lexical_vs_numeric_tie_break_on_shared_draw_date(tmp_path: Path) -> Non
 
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
     same_date_rows = [r for r in history if r.draw_date == date(2026, 1, 10)]
@@ -130,7 +131,7 @@ def test_lexical_vs_numeric_tie_break_on_shared_draw_date(tmp_path: Path) -> Non
 def test_target_and_future_draws_are_excluded(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
 
@@ -142,7 +143,7 @@ def test_target_and_future_draws_are_excluded(tmp_path: Path) -> None:
 def test_main_and_special_numbers_are_preserved_exactly(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
     by_draw = {row.draw_number: row for row in history}
@@ -156,7 +157,7 @@ def test_main_and_special_numbers_are_preserved_exactly(tmp_path: Path) -> None:
 def test_repeat_query_gives_identical_results(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     first = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
     second = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
@@ -167,7 +168,7 @@ def test_repeat_query_gives_identical_results(tmp_path: Path) -> None:
 def test_maximum_history_draws_returns_most_recent_n_ascending(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20", maximum_history_draws=2)
 
@@ -177,7 +178,7 @@ def test_maximum_history_draws_returns_most_recent_n_ascending(tmp_path: Path) -
 def test_missing_target_raises_target_draw_not_found(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     with pytest.raises(TargetDrawNotFoundError):
         reader.read_causal_history(LotteryType.BIG_LOTTO, "does-not-exist")
@@ -186,7 +187,7 @@ def test_missing_target_raises_target_draw_not_found(tmp_path: Path) -> None:
 def test_target_with_zero_pre_target_history_returns_empty_tuple(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _insert(paths, row("1", "2026-01-01"))
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "1")
 
@@ -196,7 +197,7 @@ def test_target_with_zero_pre_target_history_returns_empty_tuple(tmp_path: Path)
 def test_read_only_queries_never_mutate_draws_or_ingestion_tables(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     before = _table_snapshot(paths)
     reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
@@ -215,7 +216,7 @@ def test_read_only_queries_never_mutate_draws_or_ingestion_tables(tmp_path: Path
 def test_different_lottery_type_target_is_not_found(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     # DAILY_539 shares no rows with the BIG_LOTTO fixture, so draw_number "20"
     # must resolve as not-found under a different lottery_type.
@@ -226,7 +227,7 @@ def test_different_lottery_type_target_is_not_found(tmp_path: Path) -> None:
 def test_maximum_history_draws_rejects_non_positive_values(tmp_path: Path) -> None:
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     with pytest.raises(ValueError):
         reader.read_causal_history(LotteryType.BIG_LOTTO, "20", maximum_history_draws=0)
@@ -238,7 +239,7 @@ def test_absent_database_raises_target_draw_not_found_and_creates_nothing(
     paths = task_paths(tmp_path)
     assert not paths.data_directory.exists()
     assert not paths.database.exists()
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     with pytest.raises(TargetDrawNotFoundError):
         reader.read_causal_history(LotteryType.BIG_LOTTO, "1")
@@ -254,7 +255,9 @@ def test_build_causal_history_closes_absent_database_as_target_not_found(
     tmp_path: Path,
 ) -> None:
     paths = task_paths(tmp_path)
-    use_case = BuildCausalHistory(lambda: SQLiteDrawHistoryReader(paths))
+    use_case = BuildCausalHistory(
+        lambda: SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
+    )
 
     result = use_case.execute(
         BuildCausalHistoryInput(
@@ -276,7 +279,7 @@ def test_unbounded_query_does_not_use_sqlite_row_factory_row_type(tmp_path: Path
 
     paths = task_paths(tmp_path)
     _seed_standard_history(paths)
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
 
@@ -293,7 +296,7 @@ def test_daily_539_causal_history_decodes_five_numbers_and_no_special(tmp_path: 
         daily539_row("2", "2026-01-02", main_numbers="6|7|8|9|10"),
         daily539_row("3", "2026-01-03", main_numbers="11|12|13|14|15"),
     )
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.DAILY_539, "3")
 
@@ -313,7 +316,7 @@ def test_power_lotto_causal_history_decodes_six_numbers_and_one_special(tmp_path
         power_lotto_row("2", "2026-01-02", main_numbers="7|8|9|10|11|12", special_number="3"),
         power_lotto_row("3", "2026-01-03", main_numbers="13|14|15|16|17|18", special_number="1"),
     )
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     history = reader.read_causal_history(LotteryType.POWER_LOTTO, "3")
 
@@ -335,7 +338,7 @@ def test_daily_539_and_big_lotto_causal_histories_stay_isolated_by_lottery_type(
         daily539_row("1", "2026-01-01", main_numbers="1|2|3|4|5"),
         daily539_row("20", "2026-01-12", main_numbers="6|7|8|9|10"),
     )
-    reader = SQLiteDrawHistoryReader(paths)
+    reader = SQLiteDrawHistoryReader(paths, mode=DrawReadMode.STANDARD)
 
     big_lotto_history = reader.read_causal_history(LotteryType.BIG_LOTTO, "20")
     daily539_history = reader.read_causal_history(LotteryType.DAILY_539, "20")

@@ -24,6 +24,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence.project_database_paths import default_legacy_database_path
 from lottolab.infrastructure.persistence.research_repository import (
     fetch_research_draw_bindings_for_dataset,
@@ -73,7 +74,11 @@ def _parse_main_numbers(main_numbers_json: str, draw_id: int) -> tuple[int, ...]
     return tuple(numbers)
 
 
-def load_clean_b649_history(sqlite_path: Path | str = DEFAULT_SQLITE_PATH) -> CleanB649History:
+def load_clean_b649_history(
+    sqlite_path: Path | str = DEFAULT_SQLITE_PATH,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> CleanB649History:
     """Read the sealed baseline read-only and return the frozen clean series.
 
     Fails closed (``DatasetAuthorityError``) on any duplicate draw identity,
@@ -93,6 +98,7 @@ def load_clean_b649_history(sqlite_path: Path | str = DEFAULT_SQLITE_PATH) -> Cl
             connection,
             lottery_type=LOTTERY_TYPE,
             draw_data_version=DRAW_DATA_VERSION,
+            mode=mode,
         )
     finally:
         connection.close()

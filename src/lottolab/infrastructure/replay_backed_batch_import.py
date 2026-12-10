@@ -13,6 +13,12 @@ from typing import cast
 from urllib.parse import quote
 
 from lottolab.application.biglotto_multi_ticket_backtest import INPUT_SCHEMA_VERSION
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.application.replay_backed_native_reproduction import (
     SUPPORTED_REPLAY_REGISTRY_IDS,
     TRIPLE_STRIKE_REGISTRY_ID,
@@ -137,14 +143,32 @@ def _columns(connection: sqlite3.Connection, relation: str) -> set[str]:
 def _read_draws(
     connection: sqlite3.Connection,
     replays: tuple[_Replay, ...],
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[tuple[PinnedBigLottoDraw, ...], int]:
+    upper_bound = draw_upper_bound("BIG_LOTTO", mode)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        "BIG_LOTTO", mode, column="draw"
+    )
     if not _columns(
         connection, "draws_big_lotto_canonical_main"
     ) >= _REQUIRED_DRAW_COLUMNS:
         raise ReplayBatchImportError("canonical BIG_LOTTO view schema is incomplete")
+    bound_clause = (
+        ""
+        if upper_bound is None and not exclusion_clause
+        else (
+            " WHERE 1=1" + exclusion_clause
+            if upper_bound is None
+            else " WHERE CAST(draw AS INTEGER) <= ?" + exclusion_clause
+        )
+    )
+    parameters: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    parameters = (*parameters, *exclusion_parameters)
     rows = connection.execute(
         "SELECT draw,date,numbers,special "
-        "FROM draws_big_lotto_canonical_main ORDER BY date,draw"
+        f"FROM draws_big_lotto_canonical_main{bound_clause} ORDER BY date,draw",
+        parameters,
     )
     canonical_draws = tuple(
         PinnedBigLottoDraw(
@@ -176,10 +200,19 @@ def _read_draws(
         if target_number in by_number:
             continue
         matching_raw_rows: list[PinnedBigLottoDraw] = []
+        raw_exclusion_clause, raw_exclusion_parameters = draw_exclusion_clause(
+            "BIG_LOTTO", mode, column="draw"
+        )
+        raw_bound_clause = "" if upper_bound is None else " AND CAST(draw AS INTEGER) <= ?"
+        raw_parameters: tuple[object, ...] = (target_number,)
+        if upper_bound is not None:
+            raw_parameters = (*raw_parameters, upper_bound)
+        raw_parameters = (*raw_parameters, *raw_exclusion_parameters)
         for row in connection.execute(
             "SELECT date,numbers,special FROM draws "
-            "WHERE lottery_type='BIG_LOTTO' AND draw=?",
-            (target_number,),
+            "WHERE lottery_type='BIG_LOTTO' AND draw=?"
+            f"{raw_bound_clause}{raw_exclusion_clause}",
+            raw_parameters,
         ):
             candidate = PinnedBigLottoDraw(
                 draw_number=target_number,
@@ -198,6 +231,7 @@ def _read_draws(
     draws = tuple(
         sorted(by_number.values(), key=lambda draw: (draw.draw_date, draw.draw_number))
     )
+    visible_history("BIG_LOTTO", [draw.draw_number for draw in draws], mode)
     if len({draw.draw_date for draw in draws}) != len(draws):
         raise ReplayBatchImportError("augmented draw history has duplicate dates")
     for draw in draws:
@@ -212,22 +246,35 @@ def _read_draws(
     return draws, supplemented
 
 
-def _read_replays(connection: sqlite3.Connection) -> tuple[_Replay, ...]:
+def _read_replays(
+    connection: sqlite3.Connection,
+    *,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+) -> tuple[_Replay, ...]:
     if not _columns(
         connection, "strategy_prediction_replays"
     ) >= _REQUIRED_REPLAY_COLUMNS:
         raise ReplayBatchImportError("strategy replay table schema is incomplete")
     placeholders = ",".join("?" for _ in SUPPORTED_REPLAY_REGISTRY_IDS)
+    upper_bound = draw_upper_bound("BIG_LOTTO", mode)
+    exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+        "BIG_LOTTO", mode, column="target_draw"
+    )
+    bound_clause = "" if upper_bound is None else " AND CAST(target_draw AS INTEGER) <= ?"
     query = (
         "SELECT id,target_draw,target_date,strategy_id,strategy_version,"
         "history_cutoff_draw,replay_status,reject_reason,predicted_numbers,"
         "actual_numbers,actual_special,replay_run_id,bet_index "
         "FROM strategy_prediction_replays "
-        f"WHERE strategy_id IN ({placeholders}) "
+        f"WHERE strategy_id IN ({placeholders}){bound_clause}{exclusion_clause} "
         "ORDER BY target_date,target_draw,strategy_id,bet_index,id"
     )
+    parameters: tuple[object, ...] = SUPPORTED_REPLAY_REGISTRY_IDS
+    if upper_bound is not None:
+        parameters = (*parameters, upper_bound)
+    parameters = (*parameters, *exclusion_parameters)
     output: list[_Replay] = []
-    for row in connection.execute(query, SUPPORTED_REPLAY_REGISTRY_IDS):
+    for row in connection.execute(query, parameters):
         context = f"replay row {row[0]}"
         if row[6] != "PREDICTED" or row[7] not in (None, ""):
             raise ReplayBatchImportError(f"{context}: replay is not PREDICTED")
@@ -255,6 +302,7 @@ def _read_replays(connection: sqlite3.Connection) -> tuple[_Replay, ...]:
         SUPPORTED_REPLAY_REGISTRY_IDS
     ):
         raise ReplayBatchImportError("both exact-mapped replay strategies are required")
+    visible_history("BIG_LOTTO", [row.target_draw for row in output], mode)
     return tuple(output)
 
 
@@ -271,6 +319,7 @@ def _load_pinned_replay_source(
     database: Path,
     expected_database_sha256: str,
     require_replay_authority: bool = True,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> tuple[PinnedBigLottoHistory, tuple[_Replay, ...]]:
     if database.is_symlink() or not database.is_file():
         raise ReplayBatchImportError("database must be a regular non-symlink file")
@@ -285,8 +334,8 @@ def _load_pinned_replay_source(
 
     try:
         with _readonly_connection(database) as connection:
-            replays = _read_replays(connection) if require_replay_authority else ()
-            draws, supplemented_draw_count = _read_draws(connection, replays)
+            replays = _read_replays(connection, mode=mode) if require_replay_authority else ()
+            draws, supplemented_draw_count = _read_draws(connection, replays, mode=mode)
     except sqlite3.Error as exc:
         raise ReplayBatchImportError("legacy database read failed") from exc
     after_sha256 = _file_sha256(database)
@@ -308,6 +357,7 @@ def load_pinned_biglotto_history(
     database: Path,
     expected_database_sha256: str,
     require_replay_authority: bool = True,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> PinnedBigLottoHistory:
     """Read all validated draws without exposing replay prediction outputs.
 
@@ -325,6 +375,7 @@ def load_pinned_biglotto_history(
         database=database,
         expected_database_sha256=expected_database_sha256,
         require_replay_authority=require_replay_authority,
+        mode=mode,
     )
     return history
 
@@ -333,12 +384,14 @@ def materialize_exact_replay_batch(
     *,
     database: Path,
     expected_database_sha256: str,
+    mode: DrawReadMode = DrawReadMode.EXPERIMENT,
 ) -> dict[str, object]:
     """Build evaluator input without writing to or outcome-feeding the source DB."""
 
     history, replays = _load_pinned_replay_source(
         database=database,
         expected_database_sha256=expected_database_sha256,
+        mode=mode,
     )
     draws = history.draws
     before_sha256 = history.database_sha256_before

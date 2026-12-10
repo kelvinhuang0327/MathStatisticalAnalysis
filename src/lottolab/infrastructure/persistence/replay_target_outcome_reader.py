@@ -7,6 +7,12 @@ import sqlite3
 from datetime import date
 from typing import cast
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_exclusion_clause,
+    draw_upper_bound,
+    visible_history,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_scoring import (
     ReplayTargetOutcome,
@@ -29,14 +35,32 @@ class ReplayTargetOutcomeStorageError(RuntimeError):
 class SQLiteReplayTargetOutcomeReader:
     """Exact, read-only implementation of ``ReplayTargetOutcomeReader``."""
 
-    def __init__(self, paths: LocalDataPaths) -> None:
+    def __init__(
+        self,
+        paths: LocalDataPaths,
+        *,
+        mode: DrawReadMode = DrawReadMode.EXPERIMENT,
+    ) -> None:
         self._paths = paths
+        self._mode = DrawReadMode(mode)
+        if self._mode is DrawReadMode.PROMOTION:
+            raise ValueError("promotion mode is reserved for the promotion command")
 
     def load_target_outcome(
         self,
         lottery_type: LotteryType,
         target_draw_number: str,
     ) -> ReplayTargetOutcomeReadResult:
+        visible_history(lottery_type.value, [target_draw_number], self._mode)
+        upper_bound = draw_upper_bound(lottery_type.value, self._mode)
+        bound_clause = "" if upper_bound is None else " AND CAST(draw_number AS INTEGER) <= ?"
+        exclusion_clause, exclusion_parameters = draw_exclusion_clause(
+            lottery_type.value, self._mode
+        )
+        parameters: tuple[object, ...] = (lottery_type.value, target_draw_number)
+        if upper_bound is not None:
+            parameters = (*parameters, upper_bound)
+        parameters = (*parameters, *exclusion_parameters)
         try:
             if not verify_schema_read_only(self._paths):
                 return ReplayTargetOutcomeReadResult.not_found(
@@ -44,12 +68,13 @@ class SQLiteReplayTargetOutcomeReader:
                 )
             with open_database(self._paths, read_only=True) as connection:
                 row = connection.execute(
-                    """
+                    f"""
                     SELECT draw_number, draw_date, main_numbers_json, special_numbers_json
                     FROM draws
                     WHERE lottery_type = ? AND draw_number = ?
+                    {bound_clause}{exclusion_clause}
                     """,
-                    (lottery_type.value, target_draw_number),
+                    parameters,
                 ).fetchone()
             if row is None:
                 return ReplayTargetOutcomeReadResult.not_found(

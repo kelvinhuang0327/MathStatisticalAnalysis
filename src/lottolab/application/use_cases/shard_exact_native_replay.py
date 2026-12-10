@@ -25,13 +25,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.replay_exact_native_targets import (
-    DEFAULT_EXPECTED_MAIN_NUMBERS,
-    DEFAULT_EXPECTED_SPECIAL_NUMBER,
-    DEFAULT_MAX_VISIBLE_DRAW,
     ExactNativeReplayRuntimeError,
     catalog_freeze,
     load_authoritative_draws,
+    resolve_max_visible_draw,
     source_freeze,
 )
 from lottolab.domain.exact_native_replay import (
@@ -77,10 +76,11 @@ class ShardExactNativeReplayRequest:
     repository_root: Path
     output_root: Path
     shard_count: int
+    read_mode: DrawReadMode = DrawReadMode.EXPERIMENT
     native_ticket_counts: tuple[int, ...] = DEFAULT_NATIVE_TICKET_COUNTS
-    max_visible_draw: str = DEFAULT_MAX_VISIBLE_DRAW
-    expected_main_numbers: tuple[int, ...] | None = DEFAULT_EXPECTED_MAIN_NUMBERS
-    expected_special_number: int | None = DEFAULT_EXPECTED_SPECIAL_NUMBER
+    max_visible_draw: str | None = None
+    expected_main_numbers: tuple[int, ...] | None = None
+    expected_special_number: int | None = None
     window_order: tuple[str, ...] = DEFAULT_WINDOW_ORDER
     window_sizes: Mapping[str, int | None] = field(
         default_factory=lambda: dict(DEFAULT_WINDOW_SIZES)
@@ -121,9 +121,11 @@ def _shard_command(
         str(boundary.start_index),
         "--end-index",
         str(boundary.end_index),
-        "--max-visible-draw",
-        request.max_visible_draw,
+        "--read-mode",
+        request.read_mode.value,
     ]
+    if request.max_visible_draw is not None:
+        command += ["--max-visible-draw", request.max_visible_draw]
     for count in request.native_ticket_counts:
         command += ["--native-ticket-count", str(count)]
     if request.expected_main_numbers is not None:
@@ -146,10 +148,18 @@ def run_sharded_exact_native_replay(
     descriptors, catalog_universe = catalog_freeze(
         native_ticket_counts=request.native_ticket_counts
     )
-    loaded_draws, draw_authority = load_authoritative_draws(request.draw_authority_db)
+    loaded_draws, draw_authority = load_authoritative_draws(
+        request.draw_authority_db,
+        mode=request.read_mode,
+    )
+    max_visible_draw = resolve_max_visible_draw(
+        request.max_visible_draw,
+        loaded_draws,
+        request.read_mode,
+    )
     all_draws = freeze_visible_draws(
         loaded_draws,
-        max_visible_draw=request.max_visible_draw,
+        max_visible_draw=max_visible_draw,
         expected_main_numbers=request.expected_main_numbers,
         expected_special_number=request.expected_special_number,
     )
@@ -157,7 +167,7 @@ def run_sharded_exact_native_replay(
         all_draws, window_order=request.window_order, window_sizes=request.window_sizes
     )
     later_present = any(
-        int(draw.draw_number) > int(request.max_visible_draw) for draw in loaded_draws
+        int(draw.draw_number) > int(max_visible_draw) for draw in loaded_draws
     )
     total_targets = len(all_draws)
     boundaries = compute_shard_boundaries(total_targets, request.shard_count)
@@ -232,7 +242,7 @@ def run_sharded_exact_native_replay(
         source=source,
         catalog=catalog_universe,
         draw_authority=draw_authority,
-        max_visible_draw=request.max_visible_draw,
+        max_visible_draw=max_visible_draw,
         later_draws_present_in_authority=later_present,
         visible_draw_count=total_targets,
         target_windows=windows,

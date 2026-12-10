@@ -18,6 +18,7 @@ from tools.t539_p638_stage_e_result_join import (
     open_t539_p638_stage_e_result_join,
 )
 
+from lottolab.application.holdout.promotion import load_boundaries
 from lottolab.application.prospective_observer import (
     ProducerFingerprintDriftError,
 )
@@ -408,6 +409,22 @@ def _seal_stage_c(
 # =============================================================================
 # E2E Integration Acceptance
 # =============================================================================
+
+
+@pytest.mark.parametrize("lottery_type", (LotteryType.DAILY_539, LotteryType.POWER_LOTTO))
+def test_stage_e_standard_reader_excludes_reserved_outcome(
+    tmp_path: Path, lottery_type: LotteryType
+) -> None:
+    paths = _paths(tmp_path / "draw-data")
+    holdout_id = str(load_boundaries()[lottery_type.value]["holdout_draw_ids"][0])
+    _seed_official_outcome_draw(paths, lottery_type, draw_number=holdout_id)
+
+    with open_t539_p638_stage_e_result_join(
+        lottery_type=lottery_type,
+        data_directory=paths.data_directory,
+        prediction_store_root=tmp_path / "prediction-seals",
+    ) as comp:
+        assert comp.draw_repository.find(lottery_type, holdout_id) is None
 
 
 def test_t539_and_p638_e2e_stage_e_join_and_replay(tmp_path: Path) -> None:

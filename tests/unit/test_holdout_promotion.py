@@ -75,12 +75,12 @@ def test_boundaries_validate_and_hide_holdout(tmp_path: Path) -> None:
     bounds = h.load_boundaries()
     for lottery, b in bounds.items():
         assert len(b["holdout_draw_ids"]) == 100
-        assert h.visible_history(lottery, [b["selection_end"]], "experiment") == [
+        assert h.visible_history(lottery, [b["selection_end"]], h.DrawReadMode.EXPERIMENT) == [
             b["selection_end"]
         ]
         for draw in b["holdout_draw_ids"]:
             with pytest.raises(ValueError, match="selection end"):
-                h.visible_history(lottery, [draw], "experiment")
+                h.visible_history(lottery, [draw], h.DrawReadMode.EXPERIMENT)
     for change in ("missing", "reverse", "gap", "end", "year_end"):
         obj = json.loads(json.dumps(bounds))
         b = obj["POWER_LOTTO"]

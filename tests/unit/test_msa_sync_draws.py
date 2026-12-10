@@ -77,8 +77,16 @@ def test_sync_appends_missing_draws_and_second_run_is_idempotent(tmp_path: Path)
             "SELECT COUNT(*) FROM draws WHERE lottery_type=? AND draw_number=?",
             ("BIG_LOTTO", "115000001"),
         ).fetchone()[0]
+        provenance = connection.execute(
+            "SELECT source_name, source_reference FROM draws "
+            "WHERE lottery_type='DAILY_539' AND draw_number='115000002'"
+        ).fetchone()
     assert count == 1
     assert after_row == before_row
+    assert provenance == (
+        "official_scheduler_database",
+        "sqlite:official-scheduler/draws/DAILY_539/115000002",
+    )
 
 
 def test_declined_confirmation_does_not_write_or_create_backup(tmp_path: Path) -> None:
@@ -94,7 +102,13 @@ def test_declined_confirmation_does_not_write_or_create_backup(tmp_path: Path) -
 
 
 def test_confirmation_accepts_only_y(monkeypatch: pytest.MonkeyPatch) -> None:
-    for answer, expected in (("y", True), ("Y", False), ("yes", False), ("n", False)):
+    for answer, expected in (
+        ("y", True),
+        ("Y", False),
+        ("yes", False),
+        ("n", False),
+        (" y ", False),
+    ):
 
         def answer_input(_prompt: str, value: str = answer) -> str:
             return value
@@ -143,12 +157,13 @@ def test_readback_mismatch_restores_database_byte_for_byte(tmp_path: Path) -> No
     assert backups[0].read_bytes() == before_bytes
 
 
-def test_execute_refuses_noninteractive_terminal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["--source", "--relabel-source"])
+def test_execute_refuses_noninteractive_terminal(tmp_path: Path, mode: str) -> None:
     result = subprocess.run(
         [
             sys.executable,
             "tools/msa_sync_draws.py",
-            "--source",
+            mode,
             str(tmp_path / "stage.db"),
             "--execute",
         ],
@@ -164,12 +179,27 @@ def _staged(path: Path, source: dict[tuple[str, str], Draw]) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
             "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
-            "main_numbers_json TEXT, special_numbers_json TEXT)"
+            "main_numbers_json TEXT, special_numbers_json TEXT, source_name TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE ingestion_runs (lottery_type TEXT, operation_type TEXT, "
+            "status TEXT, source_filename TEXT)"
         )
         conn.executemany(
-            "INSERT INTO draws VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO ingestion_runs VALUES (?, 'IMPORT', 'COMPLETED', ?)",
+            [(game, "taiwan_lottery_official_api") for game in sync.GAMES],
+        )
+        conn.executemany(
+            "INSERT INTO draws VALUES (?, ?, ?, ?, ?, ?)",
             [
-                (game, number, draw.date, json.dumps(draw.main), json.dumps(draw.special))
+                (
+                    game,
+                    number,
+                    draw.date,
+                    json.dumps(draw.main),
+                    json.dumps(draw.special),
+                    "TAIWAN_LOTTERY_OFFICIAL_API",
+                )
                 for (game, number), draw in source.items()
             ],
         )
@@ -250,6 +280,49 @@ def test_source_preview_and_conflict(
     assert "CONFLICT" in capsys.readouterr().err
 
 
+def test_relabel_option_previews_without_writing_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory, _ = _project(tmp_path, monkeypatch)
+    monkeypatch.setattr(sync, "project_database_directory", lambda: directory)
+    target = tmp_path / "data" / "databases" / "lottolab.db"
+    _insert_target_draws(target, _source())
+    source_path = tmp_path / "stage.db"
+    _staged(source_path, _source())
+    scheduler_path = (
+        tmp_path / "Library" / "Application Support" / "LottoLab" / "lottolab.db"
+    )
+    scheduler_path.parent.mkdir(parents=True)
+    _staged(scheduler_path, {})
+    monkeypatch.setenv("HOME", str(tmp_path))
+    before_bytes = target.read_bytes()
+    before_stat = target.stat()
+
+    assert _run_main(monkeypatch, "--relabel-source", str(source_path)) == 0
+
+    output = capsys.readouterr().out
+    assert "BIG_LOTTO: 1 eligible" in output
+    assert "DAILY_539: 1 eligible" in output
+    assert "POWER_LOTTO: 1 eligible" in output
+    assert target.read_bytes() == before_bytes
+    assert target.stat().st_size == before_stat.st_size
+    assert target.stat().st_mtime_ns == before_stat.st_mtime_ns
+
+
+def test_build_import_result_keeps_scheduler_source_by_default() -> None:
+    draw = _source()[("DAILY_539", "115000002")]
+    result = build_import_result(
+        {("DAILY_539", "115000002"): draw},
+        "DAILY_539",
+        [(("DAILY_539", "115000002"), draw)],
+    )
+    row = result.normalized_rows[0]
+    assert row.source_name == "official_scheduler_database"
+    assert row.source == "sqlite:official-scheduler/draws/DAILY_539/115000002"
+
+
 @pytest.mark.parametrize(
     "schema, expected",
     [
@@ -325,6 +398,14 @@ def test_chosen_source_execute_confirmation(
     assert "DAILY_539: 1 new draws; range: 115000002-115000002" in prompts[0]
     with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM draws").fetchone()[0] == expected
+        if answer == "y":
+            source_name, source_reference = conn.execute(
+                "SELECT source_name, source_reference FROM draws "
+                "WHERE lottery_type='DAILY_539' AND draw_number='115000002'"
+            ).fetchone()
+            assert source_name == "TAIWAN_LOTTERY_OFFICIAL_API"
+            assert f"sha256:{_digest(source_path)[:16]}" in source_reference
+            assert source_reference.endswith("/draws/DAILY_539/115000002")
     if answer == "n":
         assert target.read_bytes() == before
     else:
@@ -362,3 +443,154 @@ def test_chosen_source_mid_write_failure_restores(
     assert target.read_bytes() == before
     backups = list((tmp_path / "scratch/draw-sync-backups").glob("*.sqlite3"))
     assert len(backups) == 1 and backups[0].read_bytes() == before
+
+
+def test_non_official_source_is_rejected_for_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, target = _project(tmp_path, monkeypatch)
+    source_path = tmp_path / "other-source.db"
+    with sqlite3.connect(source_path) as conn:
+        conn.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
+            "main_numbers_json TEXT, special_numbers_json TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO draws VALUES ('DAILY_539', '115000002', '2026-12-02', '[1,2,3,4,5]', '[]')"
+        )
+    before = _digest(source_path)
+    target_before = _digest(target)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert _run_main(monkeypatch, "--source", str(source_path), "--execute") == 1
+    assert "tools/msa_fetch_official_draws.py" in capsys.readouterr().err
+    assert _digest(source_path) == before
+    assert _digest(target) == target_before
+
+
+def _insert_target_draws(target: Path, draws: dict[tuple[str, str], Draw]) -> None:
+    repository = SQLiteDrawDataRepository(LocalDataPaths(target.parent, target))
+    for game in sync.GAMES:
+        game_rows = [(key, draw) for key, draw in draws.items() if key[0] == game]
+        if game_rows:
+            repository.apply_valid_import(
+                build_import_result(dict(draws), game, game_rows)
+            )
+
+
+def test_relabel_changes_only_eligible_source_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = _target(tmp_path)
+    big_lotto = Draw("2026-12-01", (1, 2, 3, 4, 5, 6), (7,))
+    daily_539 = Draw("2026-12-02", (1, 2, 3, 4, 5), ())
+    power_lotto = Draw("2026-12-03", (1, 2, 3, 4, 5, 6), (7,))
+    date_mismatch = Draw("2026-12-04", (2, 3, 4, 5, 6), ())
+    other_label = Draw("2026-12-05", (3, 4, 5, 6, 7), ())
+    target_draws = {
+        ("BIG_LOTTO", "115000001"): big_lotto,
+        ("DAILY_539", "115000002"): daily_539,
+        ("POWER_LOTTO", "115000003"): power_lotto,
+        ("DAILY_539", "115000004"): date_mismatch,
+        ("DAILY_539", "115000005"): other_label,
+    }
+    _insert_target_draws(target, target_draws)
+    with sqlite3.connect(target) as conn:
+        conn.execute(
+            "UPDATE draws SET source_name='TAIWAN_LOTTERY_OFFICIAL_API', "
+            "source_reference='already-official' WHERE lottery_type='DAILY_539' "
+            "AND draw_number='115000005'"
+        )
+
+    source_path = tmp_path / "stage.db"
+    staged_draws = {
+        **target_draws,
+        ("DAILY_539", "115000004"): Draw("2026-12-06", (2, 3, 4, 5, 6), ()),
+    }
+    _staged(source_path, staged_draws)
+    scheduler_path = tmp_path / "scheduler.db"
+    _staged(
+        scheduler_path,
+        {
+            ("BIG_LOTTO", "115000001"): big_lotto,
+            ("POWER_LOTTO", "115000003"): Draw("2026-12-03", (2, 3, 4, 5, 6, 7), (8,)),
+        },
+    )
+    with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as conn:
+        columns = [str(row[1]) for row in conn.execute("PRAGMA table_info(draws)")]
+        before_rows = {
+            (str(row[1]), str(row[2])): tuple(row)
+            for row in conn.execute("SELECT * FROM draws")
+        }
+    before_bytes = target.read_bytes()
+
+    changed, backup = sync.relabel_source(
+        source_path,
+        target,
+        scheduler_path,
+        tmp_path / "scratch",
+        confirm=lambda _prompt: True,
+    )
+
+    output = capsys.readouterr().out
+    assert "BIG_LOTTO: 0 eligible" in output
+    assert "DAILY_539: 1 eligible" in output
+    assert "POWER_LOTTO: 1 eligible" in output
+    assert changed == 2
+    assert backup is not None and backup.read_bytes() == before_bytes
+    with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as conn:
+        after_rows = {
+            (str(row[1]), str(row[2])): tuple(row)
+            for row in conn.execute("SELECT * FROM draws")
+        }
+    assert set(after_rows) == set(before_rows)
+    allowed = {"source_name", "source_reference", "updated_at"}
+    indices = {column: columns.index(column) for column in columns}
+    eligible = {("DAILY_539", "115000002"), ("POWER_LOTTO", "115000003")}
+    for key, before_row in before_rows.items():
+        after_row = after_rows[key]
+        if key not in eligible:
+            assert after_row == before_row
+        else:
+            for column, index in indices.items():
+                if column not in allowed:
+                    assert after_row[index] == before_row[index]
+            assert after_row[indices["source_name"]] == "TAIWAN_LOTTERY_OFFICIAL_API"
+            assert f"sha256:{_digest(source_path)[:16]}" in str(
+                after_row[indices["source_reference"]]
+            )
+            assert after_row[indices["updated_at"]] != before_row[indices["updated_at"]]
+
+
+def test_relabel_rejects_confirmation_other_than_y(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _target(tmp_path)
+    draw = _source()[("DAILY_539", "115000002")]
+    _insert_target_draws(target, {("DAILY_539", "115000002"): draw})
+    source_path = tmp_path / "stage.db"
+    _staged(source_path, _source())
+    scheduler_path = tmp_path / "scheduler.db"
+    _staged(scheduler_path, {})
+    before = _digest(target)
+    before_mtime = target.stat().st_mtime_ns
+    def uppercase_confirmation(_prompt: str) -> str:
+        return "Y"
+
+    monkeypatch.setattr("builtins.input", uppercase_confirmation)
+
+    changed, backup = sync.relabel_source(
+        source_path,
+        target,
+        scheduler_path,
+        tmp_path / "scratch",
+        confirm=sync.confirm_interactively,
+    )
+
+    assert changed == 0
+    assert backup is None
+    assert _digest(target) == before
+    assert target.stat().st_mtime_ns == before_mtime
+    assert not (tmp_path / "scratch").exists()

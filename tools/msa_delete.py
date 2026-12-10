@@ -1051,6 +1051,15 @@ def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> boo
     }
     if _path_aliases(path) & external_worktree_container_aliases:
         return True
+    # Tools name the scratch root only as the place their outputs go, so a
+    # reference to it protects the root itself, not every task folder below it.
+    scratch_root_aliases = {
+        alias
+        for checkout_alias in main_checkout_aliases
+        for alias in _path_aliases(checkout_alias / ".task-data" / "_scratch")
+    }
+    if _path_aliases(path) & scratch_root_aliases:
+        return True
     return any(
         _is_ancestor_or_same(path_alias, checkout_alias)
         for path_alias in _path_aliases(path)

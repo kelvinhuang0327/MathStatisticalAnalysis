@@ -435,6 +435,50 @@ def test_dynamic_container_references_allow_unprotected_children(tmp_path: Path)
     assert "主 checkout" in main_checkout_decision.reason
 
 
+def test_scratch_root_reference_allows_task_folders_below_it(tmp_path: Path) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    scratch_root = main_checkout / ".task-data" / "_scratch"
+    task_folder = scratch_root / "old-task"
+    task_folder.mkdir(parents=True)
+    rows = task_folder / "rows.csv"
+    rows.write_text("preview", encoding="utf-8")
+    old_ns = time.time_ns() - 3 * 24 * 60 * 60 * 1_000_000_000
+    _set_mtime(rows, old_ns)
+    _set_mtime(task_folder, old_ns)
+    context = _context(
+        tmp_path,
+        product_source=f'SCRATCH = Path("{scratch_root}")\n',
+        main_checkout=main_checkout,
+    )
+
+    task_decision = context.manager().evaluate(str(task_folder))
+    root_decision = context.manager().evaluate(str(scratch_root))
+
+    assert task_decision.allowed, task_decision.reason
+    assert not root_decision.allowed
+    assert "目標與保護項重疊" in root_decision.reason
+    assert str(scratch_root) in root_decision.reason
+
+
+def test_scratch_folder_outside_main_checkout_still_blocks_children(tmp_path: Path) -> None:
+    main_checkout = (tmp_path / "main-checkout").resolve()
+    main_checkout.mkdir()
+    other_scratch = (tmp_path / "other-project").resolve() / ".task-data" / "_scratch"
+    kept = other_scratch / "kept"
+    kept.mkdir(parents=True)
+    context = _context(
+        tmp_path,
+        product_source=f'OTHER_SCRATCH = Path("{other_scratch}")\n',
+        main_checkout=main_checkout,
+    )
+
+    decision = context.manager().evaluate(str(kept))
+
+    assert not decision.allowed
+    assert "目標與保護項重疊" in decision.reason
+    assert str(other_scratch) in decision.reason
+
+
 def test_external_worktree_container_allows_child_worktrees_through_alias(
     tmp_path: Path,
 ) -> None:

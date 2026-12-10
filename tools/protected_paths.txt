@@ -11,10 +11,30 @@ com.lottolab.b649-goalc-r1
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/P638_OPERATIONAL_PREDICTION_LOOP_R1/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: product-referenced external task data.
-/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261102/
-/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261103/
+# 20261102: research_backtests manifest, pinned source files and receipts, and
+#           database-locations.json source_to_target_map.
+# 20261103: research_backtest_events BASE_EVENTS_PATH and VARIANT_EVENTS_PATH.
+# HISTORY_CONTRACT: research_backtests PINNED_SOURCE_RECEIPTS["history_contract"].
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261103/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_D_STANDARD_HISTORY_CONTRACT_READ_1030_R1/
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.worktrees/MathStatisticalAnalysis/
+
+# Research artifacts replay_backfill._KNOWN_RESEARCH_ARTIFACTS reads by name under
+# /Users/kelvin/VibeCoding-WorkSpace/.task-data/ (result.json and backtest_rows.csv).
+# The product path scan only sees the .task-data container, so each folder is listed here.
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H12_TEMPORAL_TRIPLE_MOTIF_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H13_TEMPORAL_PAIR_GRAPH_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H10_DIRECT_TICKET_INTERACTION_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H09_DISPERSION_RELIABILITY_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H06_CONDITIONAL_MINORITY_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H05_REGIME_CONSENSUS_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H02_ERROR_GRAPH_PAIR_K5_REPLAY_R1/
+/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H21_CONDITIONAL_SUPPRESSION_K5_REPLAY_R1/
+
+# In-project 20261103 holds the pre-v2 dispatch ledger, kept as read-only history (AGENTS.md).
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261103/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: formal database and every backup.
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/data/

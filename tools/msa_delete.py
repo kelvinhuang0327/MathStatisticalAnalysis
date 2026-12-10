@@ -1009,6 +1009,15 @@ def _paths_overlap(left: Path, right: Path) -> bool:
 def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> bool:
     if path.name in {".task-data", ".worktrees"}:
         return True
+    external_worktree_container_aliases = {
+        alias
+        for checkout_alias in main_checkout_aliases
+        for alias in _path_aliases(
+            checkout_alias.parent / ".worktrees" / checkout_alias.name
+        )
+    }
+    if _path_aliases(path) & external_worktree_container_aliases:
+        return True
     return any(
         _is_ancestor_or_same(path_alias, checkout_alias)
         for path_alias in _path_aliases(path)

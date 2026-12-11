@@ -24,21 +24,14 @@ LOCAL_PATH_MARKERS = ("/Users/" + "kelvin", "Path." + "home(")
 
 FROZEN_LOCAL_PATH_FILES = frozenset(
     {
-        "tests/contract/test_b649_research_board_v2_api.py",
-        "tests/contract/test_b649_research_record_archive_api.py",
         "tests/integration/test_replay_backfill.py",
-        "tests/test_b649_sealed084_replays_api.py",
         "tests/unit/test_b649_consensus_promotion.py",
         "tests/unit/test_b649_cutover_checkpoint.py",
         "tests/unit/test_b649_goalc_local_scheduler.py",
         "tests/unit/test_b649_production_cutover.py",
-        "tests/unit/test_b649_research_board_v2_reader.py",
-        "tests/unit/test_b649_research_record_archive_reader.py",
-        "tests/unit/test_change_aware_verification.py",
         "tests/unit/test_msa_delete.py",
         "tests/unit/test_msa_guard_hook.py",
         "tests/unit/test_protected_paths_coverage.py",
-        "tests/unit/test_retrospective_decision_gate.py",
         "tests/unit/test_run_focused_pytest.py",
     }
 )

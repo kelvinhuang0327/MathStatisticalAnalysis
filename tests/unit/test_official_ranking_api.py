@@ -414,9 +414,9 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
                 row["predictive_gain"],
             ) == (
                 0,
-                None,
-                None,
-                None,
+                float(Fraction(15490, 131461)),
+                0.0,
+                float(1 - Fraction(15490, 131461)),
             )
     # General Prize (three main hits without special) is outside the event.
     with sqlite3.connect(database) as connection:
@@ -1154,9 +1154,9 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     new["structural_gain"],
                     new["predictive_gain"],
                 ) == (
-                    None,
-                    None,
-                    None,
+                    float(Fraction(15490, 131461)),
+                    0.0,
+                    float(Fraction(new["successes"], new["evaluated"]) - Fraction(15490, 131461)),
                 )
             elif lottery == "BIG_LOTTO":
                 assert new["baseline"] == float(single_ticket_probability)

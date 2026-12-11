@@ -14,18 +14,20 @@ from lottolab.research.b649_official_ranked_prize_exact import evaluate_portfoli
 ORACLE = Path(__file__).parents[1] / "fixtures/ranking_two_columns/oracle.json"
 
 
-def test_daily_539_matches_prechange_aggregate() -> None:
+def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
     fixture = json.loads((ORACLE.parent / "daily_539_baseline.json").read_text())
     rows = ranking.aggregate_ranking("DAILY_539", "FULL", fixture["targets"], fixture["cells"], {})
     assert len(rows) == len(fixture["rows"]) == 1
-    for row in rows:
-        assert tuple(
-            row.pop(k) for k in ("exact_expectation", "structural_gain", "predictive_gain")
-        ) == (
-            None,
-            None,
-            None,
-        )
+    exact = ranking.single_ticket_probability("DAILY_539")
+    assert exact is not None
+    row = rows[0]
+    assert (
+        row["exact_expectation"],
+        row["structural_gain"],
+        row["predictive_gain"],
+    ) == (float(exact), 0.0, float(1 - exact))
+    for key in ("exact_expectation", "structural_gain", "predictive_gain"):
+        row.pop(key)
     assert rows == fixture["rows"]
 
 
@@ -136,6 +138,130 @@ def test_geometry_cache_random_and_renumbering() -> None:
         renamed = tuple(tuple(permutation[n - 1] for n in ticket) for ticket in portfolio)
         assert ranking.portfolio_geometry_key(portfolio) == ranking.portfolio_geometry_key(renamed)
         assert ranking.exact_portfolio_probability(renamed) == exact
+
+
+def test_exact_expectation_geometry_caches_539_and_power_renumberings() -> None:
+    daily = ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10))
+    daily_cache_name = "_daily_539_geometry_probability"
+    daily_cache = getattr(ranking, daily_cache_name)
+    daily_cache.cache_clear()
+    daily_exact = ranking.exact_daily_539_portfolio_probability(daily)
+    daily_renamed = tuple(tuple(number + 20 for number in ticket) for ticket in daily)
+    assert ranking.exact_daily_539_portfolio_probability(daily_renamed) == daily_exact
+    assert daily_cache.cache_info().hits == 1
+
+    power = (((1, 2, 3, 4, 5, 6), 1), ((7, 8, 9, 10, 11, 12), 2))
+    power_cache_name = "_power_lotto_geometry_probability"
+    power_cache = getattr(ranking, power_cache_name)
+    power_cache.cache_clear()
+    power_exact = ranking.exact_power_lotto_portfolio_probability(power)
+    number_map = {number: number + 20 for number in range(1, 19)}
+    power_renamed = tuple(
+        (tuple(number_map[number] for number in main), {1: 8, 2: 6}[zone])
+        for main, zone in power
+    )
+    assert ranking.exact_power_lotto_portfolio_probability(power_renamed) == power_exact
+    assert power_cache.cache_info().hits == 1
+
+
+def test_539_and_power_exact_gains_are_averaged_and_unknown_with_incomplete_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_summarize = ranking.summarize_periods
+    captured: list[tuple[str, list[ranking.RankingPeriod], dict[str, Any]]] = []
+
+    def capture(
+        lottery: str, periods: list[ranking.RankingPeriod], window: str
+    ) -> dict[str, Any]:
+        summary = original_summarize(lottery, periods, window)
+        captured.append((lottery, periods, summary.copy()))
+        return summary
+
+    monkeypatch.setattr(ranking, "summarize_periods", capture)
+
+    def exercise(
+        lottery: str,
+        portfolios: tuple[tuple[tuple[tuple[int, ...], int | None], ...], ...],
+    ) -> None:
+        daily = lottery == "DAILY_539"
+        winning_main = (1, 2, 3, 4, 5) if daily else (1, 2, 3, 4, 5, 6)
+        winning_special = () if daily else (1,)
+        targets = [
+            {
+                "run_id": "r",
+                "target_draw_id": str(index),
+                "target_draw_date": f"2026-01-0{index}",
+                "main": json.dumps(winning_main),
+                "special": json.dumps(winning_special),
+            }
+            for index in (1, 2)
+        ]
+        cells: list[dict[str, Any]] = []
+        expectations: list[Fraction] = []
+        for index, portfolio in enumerate(portfolios, start=1):
+            saved = [
+                (position, json.dumps(main), json.dumps([] if zone is None else [zone]))
+                for position, (main, zone) in enumerate(portfolio, start=1)
+            ]
+            cells.append(
+                {
+                    "run_id": "r",
+                    "target_draw_id": str(index),
+                    "target_draw_date": f"2026-01-0{index}",
+                    "strategy_id": "s",
+                    "strategy_version": "v",
+                    "execution_version": "e",
+                    "dataset_identity": "d",
+                    "execution_status": "COMPLETE",
+                    "ticket_count": len(saved),
+                    "ticket_evidence_valid": True,
+                    "source_history_provenance_status": "VERIFIED",
+                    "tickets": saved,
+                }
+            )
+            if daily:
+                expectations.append(
+                    ranking.exact_daily_539_portfolio_probability(
+                        tuple(main for main, _zone in portfolio)
+                    )
+                )
+            else:
+                expectations.append(
+                    ranking.exact_power_lotto_portfolio_probability(
+                        tuple((main, zone) for main, zone in portfolio if zone is not None)
+                    )
+                )
+
+        row = ranking.aggregate_ranking(lottery, "FULL", targets, cells, {})[0]
+        summary = captured[-1][2]
+        exact = sum(expectations, Fraction()) / len(expectations)
+        baseline = ranking.iid_period_probability(lottery, len(portfolios[0]))
+        assert baseline is not None
+        assert summary["exact_expectation"] == exact
+        assert summary["structural_gain"] == exact - baseline
+        assert summary["predictive_gain"] == 1 - exact
+        assert row["exact_expectation"] == float(exact)
+        assert row["structural_gain"] == float(exact - baseline)
+        assert row["predictive_gain"] == float(1 - exact)
+        period_expectations = [period.exact_expectation for period in captured[-1][1]]
+        assert period_expectations == expectations
+
+        incomplete_cells = [dict(cell) for cell in cells]
+        incomplete_cells[1]["ticket_evidence_valid"] = False
+        incomplete = ranking.aggregate_ranking(lottery, "FULL", targets, incomplete_cells, {})[0]
+        assert incomplete["unknown"] == 1
+        assert (
+            incomplete["exact_expectation"],
+            incomplete["structural_gain"],
+            incomplete["predictive_gain"],
+        ) == (None, None, None)
+
+    daily_a = (((1, 2, 3, 4, 5), None), ((6, 7, 8, 9, 10), None))
+    daily_b = (((1, 2, 3, 4, 5), None), ((1, 2, 6, 7, 8), None))
+    power_a = (((1, 2, 3, 4, 5, 6), 1), ((7, 8, 9, 10, 11, 12), 2))
+    power_b = (((1, 2, 3, 4, 5, 6), 1), ((7, 8, 9, 10, 11, 12), 1))
+    exercise("DAILY_539", (daily_a, daily_b))
+    exercise("POWER_LOTTO", (power_a, power_b))
 
 
 def test_all_two_ticket_overlaps() -> None:

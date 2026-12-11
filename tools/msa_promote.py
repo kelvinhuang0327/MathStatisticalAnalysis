@@ -130,9 +130,6 @@ def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/m
 
 
 def main() -> int:
-    freshness_status = check_main_freshness("msa_promote")
-    if freshness_status:
-        return freshness_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strategy", required=True)
     parser.add_argument("--registration-date", required=True, help="YYYY-MM-DD")
@@ -142,6 +139,11 @@ def main() -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("拒絕: 需要互動終端", file=sys.stderr)
         return 2
+    # Argument and terminal rejections above write nothing, so they run before
+    # the freshness check; every path below can append to the shared ledger.
+    freshness_status = check_main_freshness("msa_promote")
+    if freshness_status:
+        return freshness_status
     try:
         boundary = load_boundaries()[LOTTERY]
         holdout_id = str(boundary["pinned_date"])

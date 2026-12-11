@@ -294,6 +294,25 @@ def test_active_workspace_metadata_holds_worktree(
     assert row["active_workspace_metadata"] is True
 
 
+def test_oversized_workspace_receipt_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, candidate, home, now = _scenario(tmp_path, monkeypatch)
+    receipt = repository.parent / ".task-data" / "session" / "result.json"
+    receipt.parent.mkdir(parents=True)
+    with receipt.open("wb") as output:
+        output.truncate(20 * 1024 * 1024 + 1)
+
+    plan = _scan(repository, home, now)
+    row = _candidate_row(plan, candidate)
+    scan = plan["workspace_metadata_scan"]
+    assert isinstance(scan, dict)
+
+    assert scan["status"] == "UNVERIFIED"
+    assert scan["unverified_reason_counts"] == {"FILE_OVER_20_MIB": 1}
+    assert row["category"] == "HOLD_WORKSPACE_METADATA_UNVERIFIED"
+
+
 def test_plan_writer_hashes_canonical_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository, _candidate, home, now = _scenario(tmp_path, monkeypatch)
     output = tmp_path / "evidence"

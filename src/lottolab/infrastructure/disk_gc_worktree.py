@@ -423,8 +423,11 @@ def _metadata_files(repository: Path) -> tuple[list[Path], bool]:
 
 def _scan_workspace_metadata(
     repository: Path, worktrees: Sequence[_RegisteredWorktree]
-) -> tuple[bool, dict[str, dict[str, bool]], int]:
+) -> tuple[bool, dict[str, dict[str, bool]], int, dict[str, int]]:
     files, complete = _metadata_files(repository)
+    unverified_reasons: Counter[str] = Counter()
+    if not complete:
+        unverified_reasons["WALK_INCOMPLETE"] += 1
     findings: dict[str, dict[str, bool]] = {
         item.realpath: {"preserve": False, "active": False} for item in worktrees
     }
@@ -438,10 +441,12 @@ def _scan_workspace_metadata(
         try:
             if path.stat().st_size > 20 * 1024 * 1024:
                 complete = False
+                unverified_reasons["FILE_OVER_20_MIB"] += 1
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             complete = False
+            unverified_reasons["READ_ERROR"] += 1
             continue
         preserve = bool(PRESERVE_MARKER_RE.search(text))
         active = bool(ACTIVE_MARKER_RE.search(text))
@@ -449,7 +454,7 @@ def _scan_workspace_metadata(
             if any(candidate in text for candidate in candidates):
                 findings[realpath]["preserve"] = findings[realpath]["preserve"] or preserve
                 findings[realpath]["active"] = findings[realpath]["active"] or active
-    return complete, findings, len(files)
+    return complete, findings, len(files), dict(sorted(unverified_reasons.items()))
 
 
 def _capacity_record(args: Sequence[str]) -> dict[str, object]:
@@ -525,9 +530,12 @@ def scan_registered_worktrees(
     schedule_ok, schedule_references, schedule_files_scanned = _scan_schedule_references(
         repo, effective_home, worktrees, extra_project_schedule_paths
     )
-    metadata_ok, metadata_findings, metadata_files_scanned = _scan_workspace_metadata(
-        repo, worktrees
-    )
+    (
+        metadata_ok,
+        metadata_findings,
+        metadata_files_scanned,
+        metadata_unverified_reasons,
+    ) = _scan_workspace_metadata(repo, worktrees)
     lsof_ok, open_paths = _check_open_files([item.realpath for item in worktrees])
     capacity = {
         "df_k_system_volumes_data": _capacity_record(("df", "-k", "/System/Volumes/Data")),
@@ -667,6 +675,7 @@ def scan_registered_worktrees(
         "workspace_metadata_scan": {
             "status": "VERIFIED" if metadata_ok else "UNVERIFIED",
             "files_scanned": metadata_files_scanned,
+            "unverified_reason_counts": metadata_unverified_reasons,
         },
         "process_scan": {"status": "VERIFIED" if lsof_ok else "UNVERIFIED"},
         "total_registered_worktrees": len(worktrees),

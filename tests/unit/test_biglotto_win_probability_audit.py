@@ -57,8 +57,10 @@ def test_overlapping_portfolio_shows_a_structural_loss_that_remapping_removes() 
 
 
 def test_counts_without_a_known_layout_still_get_exact_and_random_figures() -> None:
-    tickets = tuple(tuple(range(start, start + 6)) for start in range(1, 44, 3))
-    assert len(tickets) == 15
+    tickets = tuple(tuple(range(start, start + 6)) for start in range(1, 44, 3)) + tuple(
+        tuple(range(start, start + 6)) for start in range(2, 34, 3)
+    )
+    assert len(tickets) == 26
     audit = audit_portfolio(tickets)
     for item in audit.definitions:
         assert item.best_known_source is None

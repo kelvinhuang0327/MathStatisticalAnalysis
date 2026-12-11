@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import TextIO
 
 import pytest
 from tools import msa_main_freshness
@@ -123,16 +124,40 @@ def test_official_write_entrypoints_stop_on_stale_primary(
     primary, origin = init_repo(tmp_path)
     advance_origin(tmp_path, origin)
     git("fetch", "origin", cwd=primary)
+    (primary / "tools/msa_delete.py").write_text("# synthetic delete tool\n", encoding="utf-8")
+    protected_file = primary / "tools/protected_paths.txt"
+    protected_file.write_text("# synthetic protections\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    runtime = msa_delete.Runtime(
+        repo=primary,
+        protected_file=protected_file,
+        home=home,
+        trash=home / ".Trash",
+        log_root=tmp_path / "log",
+        main_checkout=primary,
+    )
 
-    def check_temp_checkout(tool_name: str, args: Sequence[str] | None = None) -> int:
+    def check_temp_checkout(
+        tool_name: str,
+        args: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
         return msa_main_freshness.check_main_freshness(
-            tool_name, args, repo_path=primary
+            tool_name,
+            args,
+            repo_path=repo_path or primary,
+            stdout=stdout,
+            stderr=stderr,
         )
 
     for module in (msa_delete, msa_merge, msa_promote):
         monkeypatch.setattr(module, "check_main_freshness", check_temp_checkout)
 
-    assert msa_delete.main(["--execute", "/unused/target"]) == 2
+    assert msa_delete.main(["--execute", "/unused/target"], runtime=runtime) == 2
     assert msa_merge.main(["--source", "/unused/stage.sqlite3"]) == 2
     assert msa_promote.main() == 2
 

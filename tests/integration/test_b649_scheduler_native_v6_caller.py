@@ -413,6 +413,16 @@ def _run_test_git(repository: Path, *arguments: str) -> bytes:
     return completed.stdout
 
 
+def _git_worktree_is_clean(repository: Path) -> bool:
+    return not _run_test_git(
+        repository,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ).strip()
+
+
 def _create_dependency_repository(
     repository: Path,
     *,
@@ -746,7 +756,7 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     source_binding = producer_output["provenance"]["scheduler_source_binding"]
     assert source_binding["validation_mode"] == "EXPLICIT_SHA256_MAP"
     assert source_binding["repository_root"] == str(PROJECT_ROOT.resolve())
-    assert source_binding["working_tree_clean"] is False
+    assert source_binding["working_tree_clean"] is _git_worktree_is_clean(PROJECT_ROOT)
     assert source_binding["dependency_sha256"] == expected_hashes
     expected_head = _run_test_git(PROJECT_ROOT, "rev-parse", "HEAD").decode().strip()
     assert source_binding["git_head"] == expected_head

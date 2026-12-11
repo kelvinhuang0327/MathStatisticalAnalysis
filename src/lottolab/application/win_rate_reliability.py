@@ -51,6 +51,11 @@ def _binomial_cdf(successes: int, trials: int, probability: float) -> float:
     return min(1.0, math.exp(peak) * math.fsum(math.exp(term - peak) for term in terms))
 
 
+def binomial_upper_tail(successes: int, trials: int, probability: float) -> float:
+    """P(X >= successes) for X ~ Binomial(trials, probability)."""
+    return max(0.0, 1.0 - _binomial_cdf(successes - 1, trials, probability))
+
+
 def _solve_increasing(function: Callable[[float], float], target: float) -> float:
     """Bisection for p in [0, 1] where an increasing function crosses ``target``."""
     low, high = 0.0, 1.0

@@ -48,13 +48,13 @@ def test_binomial_upper_tail_edges() -> None:
 def test_baselines_are_exact_any_prize_probabilities() -> None:
     assert baseline_probability("random", 1) == Fraction(7729, 249711)
     assert baseline_probability("best_known_layout", 10) == Fraction(536005, 1827672)
-    assert baseline_probability("best_known_layout", 26) is None
+    assert baseline_probability("best_known_layout", 55) is None
 
 
 def test_entries_without_a_known_layout_are_left_out_of_that_family() -> None:
     entries = (
         StrategyWinRate("a", "statistical", 10, 600, 2000),
-        StrategyWinRate("b", "statistical", 26, 800, 2000),
+        StrategyWinRate("b", "statistical", 55, 800, 2000),
     )
     random_results = compare_against_baseline(entries, "random")
     layout_results = compare_against_baseline(entries, "best_known_layout")

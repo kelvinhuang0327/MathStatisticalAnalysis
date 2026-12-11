@@ -79,7 +79,7 @@ def test_big_lotto_k10_sealed_optimum() -> None:
         best_known_layout,
     )
 
-    for ticket_count, expected in ((10, 176_345_645), (11, 191_096_689)):
+    for ticket_count, expected in ((10, 176_345_645), (11, 191_284_450)):
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
         assert choice is not None
         assert covered_outcomes(choice.tickets) == expected

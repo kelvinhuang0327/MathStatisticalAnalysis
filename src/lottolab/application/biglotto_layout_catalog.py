@@ -14,9 +14,9 @@ Win definitions:
 * ``OFFICIAL_ANY_PRIZE``: any official prize including 普獎. Computed by
   ``research.b649_official_any_prize_exact``.
 
-"Best known" is not "proven optimal": K1-K8 (disjoint tickets) and K10 under
-``OFFICIAL_ANY_PRIZE`` are proven by repository certificates; other entries are
-the best layout found so far (K14-K24 come from ``biglotto_searched_layouts``).
+"Best known" is not "proven optimal": K1-K10 under ``OFFICIAL_ANY_PRIZE`` are
+proven by repository certificates; other entries are the best layout found so
+far (K11-K29, K31-K39 and K41-K53 come from ``biglotto_searched_layouts``).
 """
 
 from __future__ import annotations

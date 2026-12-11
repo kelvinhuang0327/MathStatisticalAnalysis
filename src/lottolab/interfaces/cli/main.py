@@ -214,6 +214,9 @@ from lottolab.interfaces.cli.ordered_candidate_materialization import (
 from lottolab.interfaces.cli.p638_historical_forward import (
     forward_p638_historical_command,
 )
+from lottolab.interfaces.cli.power_lotto_best_layout import (
+    power_lotto_best_layout_command,
+)
 from lottolab.interfaces.cli.pre_outcome_target import (
     register_pre_outcome_target_command,
 )
@@ -250,6 +253,7 @@ app.command("supplement-future-draw-identity")(supplement_future_draw_identity_c
 app.command("t539-p638-schedule-certificate")(t539_p638_schedule_certificate_command)
 app.command("t539-best-layout")(t539_best_layout_command)
 app.command("biglotto-best-layout")(biglotto_best_layout_command)
+app.command("power-lotto-best-layout")(power_lotto_best_layout_command)
 app.command("b649-certified-k3")(b649_certified_k3_command)
 app.command("b649-canonical-schedule-authority-sync")(
     b649_canonical_schedule_authority_sync_command

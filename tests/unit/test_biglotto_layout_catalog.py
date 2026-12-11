@@ -76,9 +76,49 @@ EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]
         ("biglotto_best_layout", Fraction(659416, 3579191)),
         ("biglotto_best_layout", Fraction(2864279, 7809144)),
     ),
+    14: (
+        ("searched_ranked", Fraction(14867870, 75163011)),
+        ("searched_any", Fraction(11196617, 28633528)),
+    ),
+    15: (
+        ("searched_ranked", Fraction(690773, 3267957)),
+        ("searched_any", Fraction(35657185, 85900584)),
+    ),
+    16: (
+        ("searched_ranked", Fraction(5635785, 25054337)),
+        ("searched_any", Fraction(1795517, 4090504)),
+    ),
+    17: (
+        ("searched_ranked", Fraction(126818, 533071)),
+        ("searched_ranked", Fraction(449033, 976143)),
+    ),
+    18: (
+        ("searched_ranked", Fraction(1712044, 6833001)),
+        ("searched_ranked", Fraction(1248643, 2603048)),
+    ),
+    19: (
+        ("searched_ranked", Fraction(1798763, 6833001)),
+        ("searched_ranked", Fraction(43000345, 85900584)),
+    ),
     20: (
         ("sealed_geometry", Fraction(987573, 3579191)),
         ("sealed_geometry", Fraction(1864666, 3579191)),
+    ),
+    21: (
+        ("searched_ranked", Fraction(21684644, 75163011)),
+        ("searched_any", Fraction(15447805, 28633528)),
+    ),
+    22: (
+        ("searched_ranked", Fraction(2057750, 6833001)),
+        ("searched_any", Fraction(260423, 466851)),
+    ),
+    23: (
+        ("searched_ranked", Fraction(7861817, 25054337)),
+        ("searched_ranked", Fraction(2062286, 3579191)),
+    ),
+    24: (
+        ("searched_ranked", Fraction(500723, 1533939)),
+        ("searched_ranked", Fraction(12779785, 21475146)),
     ),
     25: (
         ("biglotto_best_layout", Fraction(3635917, 10737573)),
@@ -157,12 +197,32 @@ def test_remap_gives_the_most_used_numbers_the_most_used_positions() -> None:
 
 
 def test_unsupported_counts_and_mismatched_layouts_are_rejected() -> None:
-    fifteen = tuple(
-        tuple(random.Random(index).sample(range(1, 50), 6)) for index in range(15)
+    twenty_six = tuple(
+        tuple(random.Random(index).sample(range(1, 50), 6)) for index in range(26)
     )
-    with pytest.raises(ValueError, match="no known layout for 15 tickets"):
-        remap_to_best_known_layout(fifteen, OFFICIAL_RANKED_PRIZE)
+    with pytest.raises(ValueError, match="no known layout for 26 tickets"):
+        remap_to_best_known_layout(twenty_six, OFFICIAL_RANKED_PRIZE)
     with pytest.raises(ValueError, match="layout has 2 tickets"):
         remap_onto_layout(disjoint_layout(3), disjoint_layout(2))
     with pytest.raises(ValueError, match=r"1\.\.8"):
         disjoint_layout(9)
+
+
+def test_searched_layouts_are_valid_and_beat_random_tickets() -> None:
+    from lottolab.application.biglotto_best_layout import validate_big_lotto_tickets
+    from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKETS
+
+    for ticket_count, entries in SEARCHED_LAYOUT_TICKETS.items():
+        for _, tickets in entries:
+            assert len(validate_big_lotto_tickets(tickets)) == ticket_count
+            assert len({frozenset(ticket) for ticket in tickets}) == ticket_count
+
+
+def test_win_probability_rises_with_every_added_ticket() -> None:
+    for definition in WIN_DEFINITIONS:
+        previous = Fraction(0)
+        for ticket_count in range(1, 26):
+            choice = best_known_layout(ticket_count, definition)
+            assert choice is not None
+            assert choice.probability > previous
+            previous = choice.probability

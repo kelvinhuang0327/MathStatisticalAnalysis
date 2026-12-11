@@ -62,11 +62,14 @@ def test_best_known_never_exceeds_the_upper_bound() -> None:
 
 
 def test_counts_without_a_layout_or_a_bound_report_none() -> None:
-    no_layout = layout_win_probability("BIG_LOTTO", 34)
-    assert no_layout.best_known is None
-    assert no_layout.best_known_source is None
-    assert no_layout.ceiling is not None
-    assert no_layout.gap is None
+    for ticket_count in (34, 54, 55):
+        result = layout_win_probability("BIG_LOTTO", ticket_count)
+        assert (result.best_known is None) == (result.best_known_source is None)
+        assert (result.ceiling is None) == (result.ceiling_kind is None)
+        missing = result.best_known is None or result.ceiling is None
+        assert (result.gap is None) == missing
+    assert layout_win_probability("BIG_LOTTO", 55).best_known is None
+    assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
     no_bound = layout_win_probability("DAILY_539", 11)
     assert no_bound.best_known is not None

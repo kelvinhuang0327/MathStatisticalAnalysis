@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import importlib.util
+import io
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from tools import msa_main_freshness
+
+ROOT = Path(__file__).resolve().parents[2]
+UPDATE_MAIN_SOURCE = ROOT / "tools" / "msa_update_main.py"
+
+
+def git(*args: str, cwd: Path) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+    )
+    return result.stdout.strip()
+
+
+def git_status(cwd: Path) -> str:
+    return git(
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        cwd=cwd,
+    )
+
+
+def init_repo(tmp_path: Path) -> tuple[Path, Path]:
+    origin = tmp_path / "origin.git"
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git("init", "--bare", "-b", "main", str(origin), cwd=tmp_path)
+    git("init", "-b", "main", str(primary), cwd=tmp_path)
+    tools_dir = primary / "tools"
+    tools_dir.mkdir()
+    shutil.copyfile(UPDATE_MAIN_SOURCE, tools_dir / "msa_update_main.py")
+    (primary / "tracked.txt").write_text("base\n", encoding="utf-8")
+    git("add", ".", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "base",
+        cwd=primary,
+    )
+    git("remote", "add", "origin", str(origin), cwd=primary)
+    git("push", "-u", "origin", "HEAD:refs/heads/main", cwd=primary)
+    git("fetch", "origin", cwd=primary)
+    return primary, origin
+
+
+def advance_origin(tmp_path: Path, origin: Path, filename: str = "remote.txt") -> str:
+    clone = tmp_path / "remote-writer"
+    git("clone", str(origin), str(clone), cwd=tmp_path)
+    (clone / filename).write_text("from origin\n", encoding="utf-8")
+    git("add", filename, cwd=clone)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "advance origin",
+        cwd=clone,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=clone)
+    return git("rev-parse", "HEAD", cwd=clone)
+
+
+def update_script(repo: Path) -> Path:
+    return repo / "tools" / "msa_update_main.py"
+
+
+def run_update(script: Path, *, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(script)], cwd=cwd, capture_output=True, text=True, check=False
+    )
+
+
+def load_update_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("msa_update_main_candidate", UPDATE_MAIN_SOURCE)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_main_checkout_behind_refuses_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_delete", ["--execute"], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "ahead by 1 commit" in captured.err
+    assert "tools/msa_update_main.py" in captured.err
+
+
+def test_official_write_entrypoints_stop_on_stale_primary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_delete, msa_merge, msa_promote
+
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    def check_temp_checkout(tool_name: str, args: Sequence[str] | None = None) -> int:
+        return msa_main_freshness.check_main_freshness(
+            tool_name, args, repo_path=primary
+        )
+
+    for module in (msa_delete, msa_merge, msa_promote):
+        monkeypatch.setattr(module, "check_main_freshness", check_temp_checkout)
+
+    assert msa_delete.main(["--execute", "/unused/target"]) == 2
+    assert msa_merge.main(["--source", "/unused/stage.sqlite3"]) == 2
+    assert msa_promote.main() == 2
+
+
+def test_main_checkout_preview_only_warns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness("msa_delete", [], repo_path=primary)
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "does not contain origin/main" in captured.out
+
+
+def test_fetch_failure_warns_and_uses_local_ref_timestamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    original_git = msa_main_freshness._git  # pyright: ignore[reportPrivateUsage]
+
+    def fail_fetch(
+        args: Sequence[str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        if args == ["fetch", "origin"]:
+            return subprocess.CompletedProcess(["git", *args], 1, "", "offline")
+        return original_git(args, cwd)
+
+    monkeypatch.setattr(msa_main_freshness, "_git", fail_fetch)  # pyright: ignore[reportPrivateUsage]
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_delete", ["--execute"], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "git fetch origin failed" in captured.err
+    assert "time:" in captured.err
+    assert "refusing write" in captured.err
+
+
+def test_stale_worktree_only_warns_for_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    linked = tmp_path / "linked"
+    git("worktree", "add", "-b", "task", str(linked), "HEAD", cwd=primary)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_delete", ["--execute"], repo_path=linked
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "this worktree does not contain origin/main" in captured.err
+    assert "refusing write" not in captured.err
+
+
+def test_dirty_primary_checkout_is_not_changed(tmp_path: Path) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    dirty_file = primary / "untracked.txt"
+    dirty_file.write_text("keep me\n", encoding="utf-8")
+    before_head = git("rev-parse", "HEAD", cwd=primary)
+    before_ref = git("rev-parse", "refs/remotes/origin/main", cwd=primary)
+    before_status = git_status(primary)
+
+    result = run_update(update_script(primary), cwd=primary)
+
+    assert result.returncode != 0
+    assert "modified or untracked" in result.stderr
+    assert git("rev-parse", "HEAD", cwd=primary) == before_head
+    assert git("rev-parse", "refs/remotes/origin/main", cwd=primary) == before_ref
+    assert git_status(primary) == before_status
+    assert dirty_file.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, _origin = init_repo(tmp_path)
+    module = load_update_module()
+    def find_primary(_script: Path | None = None) -> Path:
+        return primary
+
+    def busy_processes(_root: Path) -> list[str]:
+        return ["pid=123 type=python"]
+
+    monkeypatch.setattr(module, "find_main_checkout", find_primary)
+    monkeypatch.setattr(module, "list_relevant_processes", busy_processes)
+    input_stream = io.StringIO()
+    output_stream = io.StringIO()
+    error_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", error_stream)
+
+    result = module.main(stdin=input_stream, stdout=output_stream)
+
+    assert result != 0
+    assert "interactive terminal is required" in error_stream.getvalue()
+    assert "pid=123" in output_stream.getvalue()
+    assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "origin/main", cwd=primary)
+
+
+def test_diverged_checkout_is_untouched(tmp_path: Path) -> None:
+    primary, origin = init_repo(tmp_path)
+    (primary / "local.txt").write_text("local branch\n", encoding="utf-8")
+    git("add", "local.txt", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "local only",
+        cwd=primary,
+    )
+    local_head = git("rev-parse", "HEAD", cwd=primary)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    origin_head = git("rev-parse", "refs/remotes/origin/main", cwd=primary)
+    before_status = git_status(primary)
+    before_files = {path.name: path.read_bytes() for path in primary.iterdir() if path.is_file()}
+
+    result = run_update(update_script(primary), cwd=primary)
+
+    assert result.returncode != 0
+    assert "not an ancestor" in result.stderr
+    assert git("rev-parse", "HEAD", cwd=primary) == local_head
+    assert git("rev-parse", "refs/remotes/origin/main", cwd=primary) == origin_head
+    assert git_status(primary) == before_status
+    after_files = {path.name: path.read_bytes() for path in primary.iterdir() if path.is_file()}
+    assert after_files == before_files
+
+
+def test_running_from_linked_worktree_updates_primary_checkout(tmp_path: Path) -> None:
+    primary, origin = init_repo(tmp_path)
+    linked = tmp_path / "linked"
+    git("worktree", "add", "-b", "task", str(linked), "HEAD", cwd=primary)
+    primary_head = git("rev-parse", "HEAD", cwd=primary)
+    remote_head = advance_origin(tmp_path, origin)
+
+    result = run_update(update_script(linked), cwd=linked)
+
+    assert result.returncode == 0, result.stderr
+    assert "Fast-forward complete" in result.stdout
+    assert "changed_files=1" in result.stdout
+    assert git("rev-parse", "HEAD", cwd=primary) == remote_head
+    assert git("rev-parse", "HEAD", cwd=linked) == primary_head
+    assert git_status(primary) == ""

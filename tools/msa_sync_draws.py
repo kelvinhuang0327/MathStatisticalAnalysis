@@ -41,6 +41,7 @@ from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepos
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 SCHEDULER_SOURCE_NAME = "official_scheduler_database"
 OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
+PROJECT_DATABASE_SOURCE_NAME = "project_canonical_database"
 OFFICIAL_STAGE_FILENAME = "taiwan_lottery_official_api"
 SOURCE_COLUMNS = {
     "lottery_type",
@@ -113,6 +114,11 @@ def _project_root() -> Path:
         text=True,
     ).strip()
     return Path(common_directory).resolve().parent
+
+
+def _scheduler_database_path() -> Path:
+    """Resolve the scheduler database location only for scheduler operations."""
+    return Path.home() / "Library/Application Support/LottoLab/lottolab.db"
 
 
 def compare(
@@ -279,28 +285,56 @@ def build_import_result(
     source_name: str = SCHEDULER_SOURCE_NAME,
     source_sha256: str | None = None,
 ) -> DrawCsvParseResult:
-    if source_name == OFFICIAL_API_SOURCE_NAME and not source_sha256:
-        raise ValueError("official API source writes require the source database SHA-256")
-    lottery = LotteryType(game)
+    return _build_import_result(
+        source,
+        game=game,
+        missing=missing,
+        source_name=source_name,
+        source_sha256=source_sha256,
+    )
+
+
+def _build_import_result(
+    source: dict[tuple[str, str], Draw],
+    *,
+    game: str,
+    missing: list[tuple[tuple[str, str], Draw]],
+    source_name: str,
+    source_sha256: str | None,
+) -> DrawCsvParseResult:
+    if (
+        source_name in {OFFICIAL_API_SOURCE_NAME, PROJECT_DATABASE_SOURCE_NAME}
+        and not source_sha256
+    ):
+        raise ValueError(f"{source_name} writes require the source database SHA-256")
+    if source_name not in {
+        SCHEDULER_SOURCE_NAME,
+        OFFICIAL_API_SOURCE_NAME,
+        PROJECT_DATABASE_SOURCE_NAME,
+    }:
+        raise ValueError(f"unsupported draw database source: {source_name}")
+
     rows: list[NormalizedDrawInput] = []
-    for index, ((_, number), draw) in enumerate(missing, start=1):
+    for index, ((row_game, number), draw) in enumerate(missing, start=1):
+        if row_game not in GAMES or row_game != game:
+            raise ValueError(f"unexpected lottery type in import rows: {row_game}")
         draw_date = date.fromisoformat(draw.date)
         rows.append(
             NormalizedDrawInput(
                 source_row_number=index,
-                lottery_type=lottery,
+                lottery_type=LotteryType(row_game),
                 draw_number=number,
                 draw_date=draw_date,
                 main_numbers=draw.main,
                 special_numbers=draw.special,
                 source=(
-                    f"sqlite:official-scheduler/draws/{game}/{number}"
+                    f"sqlite:official-scheduler/draws/{row_game}/{number}"
                     if source_name == SCHEDULER_SOURCE_NAME
                     else f"sqlite:{source_name}/sha256:{(source_sha256 or '')[:16]}"
-                    f"/draws/{game}/{number}"
+                    f"/draws/{row_game}/{number}"
                 ),
                 normalized_record_hash=normalized_draw_record_hash(
-                    lottery_type=lottery,
+                    lottery_type=LotteryType(row_game),
                     draw_number=number,
                     draw_date_value=draw_date,
                     main_numbers=draw.main,
@@ -320,11 +354,11 @@ def build_import_result(
     return DrawCsvParseResult(
         source_filename=source_name.lower(),
         content_sha256=source_sha256 or content_hash,
-        parser_version=(
-            "OFFICIAL_SCHEDULER_SYNC_V1"
-            if source_name == SCHEDULER_SOURCE_NAME
-            else "OFFICIAL_API_STAGE_SYNC_V1"
-        ),
+        parser_version={
+            SCHEDULER_SOURCE_NAME: "OFFICIAL_SCHEDULER_SYNC_V1",
+            OFFICIAL_API_SOURCE_NAME: "OFFICIAL_API_STAGE_SYNC_V1",
+            PROJECT_DATABASE_SOURCE_NAME: "PROJECT_CANONICAL_SYNC_V1",
+        }[source_name],
         total_rows=len(rows),
         blank_rows=0,
         duplicate_input_rows=0,
@@ -332,6 +366,27 @@ def build_import_result(
         ignored_columns=(),
         normalized_rows=tuple(rows),
         errors=(),
+    )
+
+
+def build_project_import_results(
+    source: dict[tuple[str, str], Draw],
+    missing: list[tuple[tuple[str, str], Draw]],
+    *,
+    source_sha256: str,
+) -> tuple[DrawCsvParseResult, ...]:
+    """Build per-game append records from the canonical project database."""
+
+    return tuple(
+        build_import_result(
+            source,
+            game,
+            [entry for entry in missing if entry[0][0] == game],
+            source_name=PROJECT_DATABASE_SOURCE_NAME,
+            source_sha256=source_sha256,
+        )
+        for game in GAMES
+        if any(entry[0][0] == game for entry in missing)
     )
 
 
@@ -391,6 +446,156 @@ def _backup_database(target: Path, scratch_root: Path) -> Path:
     with backup.open("rb") as backup_file:
         os.fsync(backup_file.fileno())
     return backup
+
+
+def _backup_live_database(target: Path, scratch_root: Path) -> Path:
+    """Take a consistent SQLite snapshot while the scheduler may be reading."""
+
+    backup_dir = scratch_root / "draw-sync-backups"
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup_name = f"scheduler-lottolab-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.sqlite3"
+    backup = backup_dir / backup_name
+    source = sqlite3.connect(target.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+    destination = sqlite3.connect(backup)
+    try:
+        source.execute("PRAGMA query_only = ON")
+        source.backup(destination)
+    finally:
+        destination.close()
+        source.close()
+    backup.chmod(0o600)
+    with backup.open("rb") as backup_file:
+        os.fsync(backup_file.fileno())
+    return backup
+
+
+def report_project_to_scheduler(
+    source_path: Path,
+    target_path: Path,
+    *,
+    quiet: bool = False,
+) -> tuple[
+    dict[tuple[str, str], Draw],
+    list[tuple[tuple[str, str], Draw]],
+    list[str],
+    set[tuple[str, str]],
+]:
+    """Preview canonical project draws against the scheduled database."""
+
+    _validate_source(source_path, target_path)
+    target_paths = LocalDataPaths(target_path.parent, target_path)
+    if not verify_schema_read_only(target_paths):
+        raise ValueError("scheduler target is not an initialized, current draw database")
+    source = _load_official(source_path)
+    target, unknown = _read(
+        target_path,
+        "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+        "FROM draws",
+    )
+    missing, conflicts = compare(source, target, GAMES)
+    source_keys = set(source)
+    scheduler_only = set(target) - source_keys
+
+    if not quiet:
+        print(f"SOURCE canonical project database: {source_path.resolve()}")
+        print(f"TARGET scheduler database: {target_path.resolve()}")
+        if unknown:
+            print(f"TARGET records without draw numbers: {unknown}")
+        for game in GAMES:
+            source_count = sum(key[0] == game for key in source)
+            target_count = sum(key[0] == game for key in target)
+            missing_count = sum(key[0] == game for key, _ in missing)
+            scheduler_only_count = sum(key[0] == game for key in scheduler_only)
+            conflict_count = sum(item.startswith(f"{game} ") for item in conflicts)
+            print(
+                f"{game}: project_periods={source_count} scheduler_periods={target_count} "
+                f"to_append={missing_count} scheduler_only={scheduler_only_count} "
+                f"conflicts={conflict_count}"
+            )
+    return source, missing, conflicts, scheduler_only
+
+
+def execute_scheduler_sync(
+    source_path: Path,
+    target_path: Path,
+    scratch_root: Path,
+    *,
+    confirm: Callable[[str], bool],
+) -> tuple[int, Path | None]:
+    """Append missing canonical project draws to the scheduler database."""
+
+    source, missing, conflicts, scheduler_only = report_project_to_scheduler(
+        source_path, target_path
+    )
+    if conflicts:
+        raise ValueError("draw conflicts found; no database was written")
+    if scheduler_only:
+        raise ValueError(
+            "scheduler database contains draws absent from the canonical project database; "
+            "no database was written"
+        )
+    if not missing:
+        print("0 new draws; scheduler database is already current")
+        return 0, None
+
+    with sqlite3.connect(target_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True) as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    if str(journal_mode).casefold() != "delete":
+        raise ValueError(f"scheduler database must use rollback journal mode, found {journal_mode}")
+
+    prompt = (
+        f"Append {len(missing)} canonical project draws to {target_path}? "
+        "Only missing rows will be inserted. Type y to continue: "
+    )
+    if not confirm(prompt):
+        print("Cancelled; no database was written")
+        return 0, None
+
+    inserted = 0
+    backup: Path | None = None
+    with _write_guard(target_path):
+        current_source, current_missing, current_conflicts, current_scheduler_only = (
+            report_project_to_scheduler(source_path, target_path, quiet=True)
+        )
+        if current_conflicts:
+            raise ValueError("draw conflicts appeared during confirmation; no database was written")
+        if current_scheduler_only:
+            raise ValueError(
+                "scheduler-only draws appeared during confirmation; no database was written"
+            )
+        if current_source != source or current_missing != missing:
+            raise ValueError(
+                "project or scheduler database changed during confirmation; "
+                "rerun the preview before writing"
+            )
+        if not current_missing:
+            print("0 new draws; scheduler database is already current")
+            return 0, None
+
+        backup = _backup_live_database(target_path, scratch_root)
+        source_sha256 = _source_sha256(source_path)
+        repository = SQLiteDrawDataRepository(LocalDataPaths(target_path.parent, target_path))
+        for result in build_project_import_results(
+            current_source,
+            current_missing,
+            source_sha256=source_sha256,
+        ):
+            game_missing = [
+                entry
+                for entry in current_missing
+                if entry[0][0] == result.normalized_rows[0].lottery_type.value
+            ]
+            try:
+                commit = repository.apply_valid_import(result)
+                _verify_readback(target_path, dict(game_missing))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"scheduler sync stopped after {inserted} inserted draws; "
+                    f"the operation is append-only and can be previewed again. "
+                    f"Consistent pre-write backup retained at {backup}"
+                ) from exc
+            inserted += commit.inserted_count
+    return inserted, backup
 
 
 def _restore_database(target: Path, backup: Path) -> None:
@@ -688,7 +893,12 @@ def main() -> int:
     )
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
-        "--source", type=Path, help="source SQLite database (default: scheduler)"
+        "--source", type=Path, help="official API stage SQLite database to append to project"
+    )
+    source_group.add_argument(
+        "--sync-scheduler",
+        action="store_true",
+        help="preview appending canonical project draws to the scheduler database",
     )
     source_group.add_argument(
         "--relabel-source",
@@ -703,6 +913,30 @@ def main() -> int:
         project = _project_root()
         directory = project / "data" / "databases"
         target = directory / "lottolab.db"
+        if args.sync_scheduler or (args.source is None and args.relabel_source is None):
+            canonical_source = project_database_directory().resolve() / "lottolab.db"
+            if (
+                directory.is_symlink()
+                or target.is_symlink()
+                or target.resolve() != canonical_source
+            ):
+                raise ValueError("source must be the canonical project lottolab.db file")
+            scheduler_path = _scheduler_database_path()
+            if not args.execute:
+                _, _, conflicts, scheduler_only = report_project_to_scheduler(
+                    target,
+                    scheduler_path,
+                )
+                return 1 if conflicts or scheduler_only else 0
+            count, backup = execute_scheduler_sync(
+                target,
+                scheduler_path,
+                project / ".task-data" / "_scratch" / "draw-source-of-truth",
+                confirm=confirm_interactively,
+            )
+            if backup is not None:
+                print(f"Appended {count} draws; backup: {backup}")
+            return 0
         if args.relabel_source is not None:
             _validate_source(args.relabel_source, target)
             _validate_official_source(args.relabel_source, target)
@@ -713,7 +947,7 @@ def main() -> int:
                 or target.resolve() != canonical_target
             ):
                 raise ValueError("write target must be the canonical lottolab.db file")
-            scheduler_path = Path.home() / "Library/Application Support/LottoLab/lottolab.db"
+            scheduler_path = _scheduler_database_path()
             count, backup = relabel_source(
                 args.relabel_source,
                 target,
@@ -722,14 +956,12 @@ def main() -> int:
                 confirm=confirm_interactively if args.execute else None,
             )
             return 0
-        source_path = (
-            args.source or Path.home() / "Library/Application Support/LottoLab/lottolab.db"
-        )
-        if args.source is not None:
-            _validate_source(source_path, directory / "lottolab.db")
-            print(f"SOURCE database: {source_path.resolve()}")
-            if args.execute:
-                _validate_official_source(source_path, target)
+        assert args.source is not None
+        source_path = args.source
+        _validate_source(source_path, directory / "lottolab.db")
+        print(f"SOURCE database: {source_path.resolve()}")
+        if args.execute:
+            _validate_official_source(source_path, target)
         source, conflicts = report(source_path, directory)
         if conflicts:
             return 1
@@ -738,16 +970,14 @@ def main() -> int:
         canonical_target = project_database_directory().resolve() / "lottolab.db"
         if directory.is_symlink() or target.is_symlink() or target.resolve() != canonical_target:
             raise ValueError("write target must be the canonical lottolab.db file")
-        source_sha256 = _source_sha256(source_path) if args.source is not None else None
+        source_sha256 = _source_sha256(source_path)
         count, backup = execute_sync(
             source,
             target,
             project / ".task-data" / "_scratch" / "draw-sync",
             confirm=confirm_interactively,
             source_path=source_path,
-            source_name=(
-                OFFICIAL_API_SOURCE_NAME if args.source is not None else SCHEDULER_SOURCE_NAME
-            ),
+            source_name=OFFICIAL_API_SOURCE_NAME,
             source_sha256=source_sha256,
         )
         if backup is not None:

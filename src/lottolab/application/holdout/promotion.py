@@ -24,6 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
+from lottolab.application.holdout.sequential_e_value import shadow_report
 from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -447,4 +448,5 @@ def check_promotion(
         "ticket_sha256": canonical_sha256(list(tickets)),
         "draw_sha256": b["holdout_outcome_sha256"],
         "probabilities": [f"{p.numerator}/{p.denominator}" for p in probs],
+        "shadow_sequential_e_value": shadow_report(probs, outcomes),
     }

@@ -1,0 +1,38 @@
+{
+  "payload": {
+    "task_id": "B649_K11_OFFICIAL_ANY_PRIZE_UPPER_BOUND_R1",
+    "event": "OFFICIAL_ANY_PRIZE",
+    "outcome_count": 601304088,
+    "ticket_count": 11,
+    "status": "UPPER_BOUND_PROVEN_OPTIMUM_OPEN",
+    "inputs": {
+      "single_ticket_outcomes": 18611432,
+      "k10_optimum_outcomes": 176345645,
+      "k10_certificate": {
+        "path": "docs/research/matrix-native-results/b649-k10-global-optimum-proof-certificate-r1.json",
+        "sha256": "fc6bb3717b51b5fcf46710a6d34a933f2f2d2f7b50cf3dd43e0919977cfbd8c3"
+      },
+      "full_support_lemma": "src/lottolab/research/b649_k1_k8_global_optimality.py",
+      "k_max": 8
+    },
+    "derivation": [
+      "(K-1) U + M2 <= K opt(K-1)  [removal averaging]",
+      "K S1 <= U + (k_max - 1) M2  [each outcome won by at most k_max tickets]",
+      "((K-1)(k_max-1) - 1) U <= K (k_max-1) opt(K-1) - K S1",
+      "K=11, k_max=8: 69 U <= 77 opt(10) - 11 S1"
+    ],
+    "upper_bound_outcomes": 193824477,
+    "upper_bound_probability": "839067/2603048",
+    "best_known_outcomes": 191096689,
+    "best_known_probability": "580841/1827672",
+    "best_known_source": "src/lottolab/application/biglotto_best_layout.py",
+    "gap_outcomes": 2727788,
+    "previous_simple_bounds_outcomes": {
+      "opt10_plus_single": 194957077,
+      "eleven_tenths_opt10": 193980209,
+      "union_bound": 204725752
+    },
+    "check_command": "PYTHONPATH=src python -m lottolab.research.b649_k11_upper_bound_r1 --check"
+  },
+  "payload_sha256": "7081a316ee2ab09193ff9ece8faa918288056f235301cb8fe952fbf1fa5c3e0c"
+}

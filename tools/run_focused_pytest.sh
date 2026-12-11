@@ -264,4 +264,4 @@ cd -- "$repo_root" || exit 70
 export PYTHONPATH="$repo_root/src"
 export PYTHONDONTWRITEBYTECODE=1
 
-exec "$PYTHON" -B -m pytest -p no:cacheprovider --basetemp="$pytest_basetemp" "$@"
+exec "$PYTHON" -B tools/run_focused_pytest_dispatch.py "$pytest_basetemp" "$@"

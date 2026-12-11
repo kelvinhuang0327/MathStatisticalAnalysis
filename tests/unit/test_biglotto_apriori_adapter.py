@@ -307,12 +307,13 @@ def test_catalog_registry_and_production_paths_resolve_native_apriori() -> None:
         (LotteryType.BIG_LOTTO,),
         LifecycleStatus.ONLINE,
         True,
-        adapter.min_history,
+        9,  # Replay catalog excludes the eight known short-history failures.
         ResponseShape.PORTFOLIO,
         7,
         (2, 7),
         "lottolab.strategies.adapters.biglotto_apriori:BigLottoAprioriPredictorAdapter",
     )
+    assert adapter.min_history == 1  # Preserve the frozen producer's direct behavior.
     assert adapter.native_ticket_count_bounds() == (2, 7)
     assert ExecutableRegistry(catalog).load_adapter(STRATEGY_ID) is (
         BigLottoAprioriPredictorAdapter

@@ -17,6 +17,7 @@ import lottolab.infrastructure.persistence.replay_backfill_store as store_module
 import lottolab.interfaces.api.replay_backfill as api_module
 from lottolab.application import replay_official_ranking as ranking_module
 from lottolab.application.replay_official_ranking import (
+    RELIABILITY_FIELDS,
     _aggregate_ranking_materialized,
     aggregate_ranking,
 )
@@ -1129,7 +1130,14 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     new["successes"],
                     new["evaluated"],
                 ) == (0, 50, 1, 50)
-                allowed = {"target_ids", "successes", "rate", "delta", "predictive_gain"}
+                allowed = {
+                    "target_ids",
+                    "successes",
+                    "rate",
+                    "delta",
+                    "predictive_gain",
+                    *RELIABILITY_FIELDS,
+                }
                 assert {k: v for k, v in old.items() if k not in allowed} == {
                     k: v for k, v in new.items() if k not in allowed
                 }

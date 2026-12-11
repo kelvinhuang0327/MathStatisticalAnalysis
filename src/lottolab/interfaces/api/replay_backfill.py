@@ -96,6 +96,26 @@ class OfficialRankingRow(BaseModel):
     exact_expectation: float | None
     structural_gain: float | None
     predictive_gain: float | None
+    predictive_gain_ci_low: float | None = Field(
+        default=None,
+        description="95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only.",
+    )
+    predictive_gain_ci_high: float | None = Field(
+        default=None,
+        description="95% exact (Clopper-Pearson) upper bound of the predictive gain. Display only.",
+    )
+    predictive_gain_p_value: float | None = Field(
+        default=None,
+        description="Exact one-sided Poisson-binomial p-value of wins above the exact expectation.",
+    )
+    predictive_gain_p_holm: float | None = Field(
+        default=None,
+        description="Holm-adjusted p-value within the ranked cohort. Does not change rank.",
+    )
+    predictive_gain_shrunk: float | None = Field(
+        default=None,
+        description="Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only.",
+    )
     unknown_reason: str | None
     rank: int | None
 

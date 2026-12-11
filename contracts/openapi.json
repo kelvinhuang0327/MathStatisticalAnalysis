@@ -18156,6 +18156,66 @@
             ],
             "title": "Predictive Gain"
           },
+          "predictive_gain_ci_low": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Ci Low",
+            "description": "95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only."
+          },
+          "predictive_gain_ci_high": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Ci High",
+            "description": "95% exact (Clopper-Pearson) upper bound of the predictive gain. Display only."
+          },
+          "predictive_gain_p_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain P Value",
+            "description": "Exact one-sided Poisson-binomial p-value of wins above the exact expectation."
+          },
+          "predictive_gain_p_holm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain P Holm",
+            "description": "Holm-adjusted p-value within the ranked cohort. Does not change rank."
+          },
+          "predictive_gain_shrunk": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Shrunk",
+            "description": "Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only."
+          },
           "unknown_reason": {
             "anyOf": [
               {

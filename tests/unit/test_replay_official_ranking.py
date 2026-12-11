@@ -229,9 +229,9 @@ def test_aggregate_requires_complete_saved_evidence_and_valid_power_specials():
     assert (row["successes"], row["evaluated"], row["rank"], row["rate"]) == (1, 1, 1, 1.0)
     assert row["baseline"] == float(Fraction(15490, 131461))
     assert (row["exact_expectation"], row["structural_gain"], row["predictive_gain"]) == (
-        None,
-        None,
-        None,
+        float(Fraction(15490, 131461)),
+        0.0,
+        float(1 - Fraction(15490, 131461)),
     )
     missing_power_zone2 = {
         **power_cell,
@@ -241,6 +241,11 @@ def test_aggregate_requires_complete_saved_evidence_and_valid_power_specials():
     assert (row["unknown"], row["rate"], row["baseline"], row["delta"], row["rank"]) == (
         1,
         None,
+        None,
+        None,
+        None,
+    )
+    assert (row["exact_expectation"], row["structural_gain"], row["predictive_gain"]) == (
         None,
         None,
         None,

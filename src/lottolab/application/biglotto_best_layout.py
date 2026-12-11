@@ -325,6 +325,11 @@ def _validate_tickets(tickets: Sequence[Sequence[int]]) -> Tickets:
     return normalized
 
 
+def validate_big_lotto_tickets(tickets: Sequence[Sequence[int]]) -> Tickets:
+    """Public form of the ticket check: six distinct integers in 1-49 per ticket."""
+    return _validate_tickets(tickets)
+
+
 def remap_to_best_layout(tickets: Sequence[Sequence[int]]) -> Tickets:
     """Preserve a portfolio's number preference while applying its best layout."""
     normalized = _validate_tickets(tickets)

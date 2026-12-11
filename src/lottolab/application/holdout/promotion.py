@@ -2,7 +2,7 @@
 
 The success event is the official BIG_LOTTO any-prize event. Exact fair-draw
 probabilities are conditional on the supplied portfolios; the one-sided test
-assumes independent fair draws and all portfolios fixed before any holdout outcome.
+assumes the complete 100-draw portfolio was fixed before any holdout outcome.
 
 Every check uses the same threshold, 0.05 divided by the number of checks a
 holdout allows, so all checks on one holdout together keep the false-pass rate
@@ -91,6 +91,15 @@ def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
         ends = cast(dict[str, str], year_ends)
         if any(not _successor(a, b, ends) for a, b in itertools.pairwise(ordered)):
             raise ValueError("boundary must be contiguous, oldest first, after selection end")
+        deferred = boundary.get("deferred_selection_draw_ids")
+        if not isinstance(deferred, list) or not deferred:
+            raise ValueError("deferred next-selection draws must be configured")
+        deferred_ids = [_draw_id(x) for x in cast(list[Any], deferred)]
+        if any(
+            not _successor(a, b, ends)
+            for a, b in itertools.pairwise([ordered[-1], *deferred_ids])
+        ):
+            raise ValueError("deferred next-selection draws must follow the holdout contiguously")
         if (
             boundary.get("pinned_date") != "2026-12-09"
             or boundary.get("renew_at_checks") != 10
@@ -266,6 +275,16 @@ def visible_history(
             continue
         if draw_number > upper_bound:
             if resolved_mode is DrawReadMode.EXPERIMENT:
+                boundary = cast(dict[str, Any], load_boundaries()[lottery])
+                deferred_ids = {
+                    int(draw_id)
+                    for draw_id in cast(list[str], boundary["deferred_selection_draw_ids"])
+                }
+                if draw_number in deferred_ids:
+                    raise ValueError(
+                        "requested draw belongs to the deferred next-selection period; "
+                        "it is unavailable until holdout renewal"
+                    )
                 raise ValueError("requested draw exceeds selection end")
             raise ValueError("requested draw exceeds promotion retention end")
     return result
@@ -411,6 +430,7 @@ def check_promotion(
         "source": dict(source),
         "checked_on": today.isoformat(),
         "success_definition": "official_any_prize",
+        "evaluation_design": "frozen_100_draw_portfolio",
         "successes": sum(outcomes),
         "draw_count": len(outcomes),
         "p_value": float(pvalue),
@@ -419,7 +439,11 @@ def check_promotion(
         "threshold_exact": f"{threshold.numerator}/{threshold.denominator}",
         "max_checks": b["renew_at_checks"],
         "passed": pvalue < threshold,
-        "status": "未在保留期被推翻\uff08前瞻追蹤中\uff09" if pvalue < threshold else "晉升未通過",
+        "status": (
+            "凍結版未在保留期被推翻 (仍需前瞻追蹤)"
+            if pvalue < threshold
+            else "凍結版保留期核對未通過"
+        ),
         "ticket_sha256": canonical_sha256(list(tickets)),
         "draw_sha256": b["holdout_outcome_sha256"],
         "probabilities": [f"{p.numerator}/{p.denominator}" for p in probs],

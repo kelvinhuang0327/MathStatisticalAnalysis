@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Claude Code and Codex PreToolUse guard for protected MSA operations."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+DELETE_COMMANDS = {"rm", "rmdir", "mv", "trash"}
+SHELL_COMMANDS = {"bash", "sh", "zsh", "dash", "ksh"}
+DB_PATH_RE = re.compile(
+    r"(?i)(?:file:)?(?:[a-z0-9_~.$-]+/)*data/databases/"
+    r"[a-z0-9_~./-]+\.(?:sqlite3|db)(?:\?[a-z0-9_=&%+-]*)?"
+)
+MODE_RO_RE = re.compile(r"(?:^|[?&])mode=ro(?:&|$)", re.IGNORECASE)
+ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+WRAPPER_VALUE_OPTIONS = {
+    "sudo": {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-C",
+        "--close-from",
+        "-D",
+        "--chdir",
+        "-R",
+        "--chroot",
+        "-T",
+        "--command-timeout",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+    },
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "xargs": {"-I", "--replace", "-n", "--max-args", "-d", "--delimiter", "-P", "--max-procs"},
+}
+GIT_VALUE_OPTIONS = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--exec-path",
+}
+GIT_BOOLEAN_OPTIONS = {
+    "--no-pager",
+    "--paginate",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--no-optional-locks",
+}
+PUSH_VALUE_OPTIONS = {"-o", "--push-option", "--receive-pack", "--exec"}
+
+
+def _is_within(path: Path, base: Path) -> bool:
+    return path == base or base in path.parents
+
+
+def _split_commands(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(
+        command.replace("\r\n", "\n").replace("\n", " ; "), posix=True, punctuation_chars=";&|()"
+    )
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    tokens = list(lexer)
+    segments: list[list[str]] = []
+    current: list[str] = []
+    separators = {";", "&&", "||", "|", "&", "(", ")", ";;", ";&", "|&"}
+    for token in tokens:
+        if token in separators:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _unwrap(tokens: Sequence[str]) -> tuple[str | None, list[str]]:
+    args = list(tokens)
+    index = 0
+    while index < len(args) and ASSIGNMENT_RE.match(args[index]):
+        index += 1
+    while index < len(args):
+        name = Path(args[index]).name
+        if name not in {"sudo", "command", "builtin", "nohup", "env", "time", "stdbuf"}:
+            break
+        index += 1
+        while index < len(args) and args[index].startswith("-"):
+            option = args[index]
+            if option == "--":
+                index += 1
+                break
+            if option in WRAPPER_VALUE_OPTIONS.get(name, set()):
+                index += 2
+            elif option.startswith("--") and "=" in option:
+                index += 1
+            else:
+                index += 1
+        while index < len(args) and name == "env" and ASSIGNMENT_RE.match(args[index]):
+            index += 1
+    if index >= len(args):
+        return None, []
+    return Path(args[index]).name, args[index + 1 :]
+
+
+def _worktree_roots(cwd: Path) -> list[Path]:
+    roots: list[Path] = []
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "worktree", "list", "--porcelain"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if line.startswith("worktree "):
+                    roots.append(Path(line[len("worktree ") :]).resolve(strict=False))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not roots:
+        fallback = os.environ.get("CLAUDE_PROJECT_DIR")
+        roots.append(Path(fallback or str(cwd)).resolve(strict=False))
+    return roots
+
+
+def _current_branch(cwd: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "branch", "--show-current"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    branch = result.stdout.strip()
+    return branch if result.returncode == 0 and branch else None
+
+
+def _normalize_path(raw: str, cwd: Path) -> Path | None:
+    value = raw.strip().strip("\"'")
+    if not value or value in {".", ".."}:
+        value = value or "."
+    if value.startswith("file:"):
+        value = value[len("file:") :]
+    value = value.split("?", 1)[0].split("#", 1)[0]
+    value = value.replace("\\", "/")
+    project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+    value = value.replace("${PWD}", str(cwd)).replace("$PWD", str(cwd))
+    if project_dir:
+        value = value.replace("${CLAUDE_PROJECT_DIR}", project_dir).replace(
+            "$CLAUDE_PROJECT_DIR", project_dir
+        )
+    value = os.path.expandvars(value)
+    unknown_variable_base = project_dir or str(cwd)
+    value = re.sub(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*", unknown_variable_base, value)
+    if value.startswith("~/"):
+        value = str(Path.home() / value[2:])
+    path = Path(value)
+    if not path.is_absolute():
+        path = cwd / path
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return Path(os.path.abspath(str(path)))
+
+
+def _target_paths(args: Sequence[str], cwd: Path) -> list[Path]:
+    paths: list[Path] = []
+    after_options = False
+    for arg in args:
+        if arg == "--":
+            after_options = True
+            continue
+        candidates = [arg]
+        if arg.startswith("--") and "=" in arg:
+            candidates = [arg.split("=", 1)[1]]
+        elif not after_options and arg.startswith("-"):
+            continue
+        for candidate in candidates:
+            normalized = _normalize_path(candidate, cwd)
+            if normalized is not None:
+                paths.append(normalized)
+    return paths
+
+
+def _protected_path_reason(path: Path, roots: Sequence[Path]) -> str | None:
+    for root in roots:
+        root = root.resolve(strict=False)
+        for protected_name, label in (("data", "data/"), (".task-data", ".task-data/")):
+            protected = root / protected_name
+            if _is_within(path, protected) or _is_within(protected, path):
+                return label
+        if path == root or _is_within(root, path):
+            return "a worktree root or one of its parent directories"
+    return None
+
+
+def _deletion_block(
+    command_name: str, args: Sequence[str], roots: Sequence[Path], cwd: Path
+) -> str | None:
+    for path in _target_paths(args, cwd):
+        protected = _protected_path_reason(path, roots)
+        if protected:
+            return (
+                f"Blocked destructive command on {protected}. Use `tools/msa_delete.py` "
+                "to preview; only execute after the Owner confirms `y` in the terminal."
+            )
+    return None
+
+
+def _git_subcommand(args: Sequence[str], cwd: Path) -> tuple[str | None, list[str], Path]:
+    index = 0
+    effective_cwd = cwd
+    while index < len(args):
+        token = args[index]
+        if token in GIT_VALUE_OPTIONS and index + 1 < len(args):
+            value = args[index + 1]
+            if token == "-C":
+                candidate = Path(value)
+                effective_cwd = (
+                    candidate if candidate.is_absolute() else effective_cwd / candidate
+                ).resolve(strict=False)
+            index += 2
+        elif token in GIT_BOOLEAN_OPTIONS or (token.startswith("--") and "=" in token):
+            index += 1
+        elif token.startswith("-C") and len(token) > 2:
+            candidate = Path(token[2:])
+            effective_cwd = (
+                candidate if candidate.is_absolute() else effective_cwd / candidate
+            ).resolve(strict=False)
+            index += 1
+        elif (token.startswith("-c") and len(token) > 2) or token.startswith("-"):
+            index += 1
+        else:
+            return token, list(args[index + 1 :]), effective_cwd
+    return None, [], effective_cwd
+
+
+def _is_main_ref(refspec: str) -> bool:
+    destination = refspec.rsplit(":", 1)[-1].lstrip("+")
+    if not destination:
+        return False
+    destination = destination.removeprefix("refs/heads/")
+    return destination == "main"
+
+
+def _push_positionals(args: Sequence[str]) -> list[str]:
+    positionals: list[str] = []
+    after_options = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            after_options = True
+            index += 1
+            continue
+        if not after_options and token.startswith("-"):
+            if token in PUSH_VALUE_OPTIONS:
+                index += 2
+            else:
+                index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    return positionals
+
+
+def _git_block(args: Sequence[str], cwd: Path, current_branch: str | None) -> str | None:
+    subcommand, subargs, effective_cwd = _git_subcommand(args, cwd)
+    if subcommand == "worktree" and subargs and subargs[0] in {"remove", "prune"}:
+        return (
+            f"Blocked `git worktree {subargs[0]}`. Use `tools/msa_delete.py` to preview "
+            "worktree removal; the Owner confirms execution with `y` in the terminal."
+        )
+    if subcommand == "clean":
+        return (
+            "Blocked `git clean` because it can erase untracked task artifacts. "
+            "Use `tools/msa_delete.py <absolute path>` for a preview and Owner-confirmed cleanup."
+        )
+    if subcommand == "branch" and any(
+        arg == "-D" or (arg.startswith("-") and not arg.startswith("--") and "D" in arg)
+        for arg in subargs
+    ):
+        return (
+            "Blocked `git branch -D` because it force-deletes a branch. Preserve it for review; "
+            "use `tools/msa_delete.py` only when removing an approved worktree."
+        )
+    if subcommand == "push":
+        force = any(
+            arg in {"-f", "--force"}
+            or arg.startswith("--force=")
+            or arg.startswith("--force-with-lease")
+            for arg in subargs
+        )
+        positionals = _push_positionals(subargs)
+        main_target = any(_is_main_ref(ref) for ref in positionals[1:])
+        pushes_all = "--all" in subargs or "--mirror" in subargs
+        effective_branch = (
+            current_branch if effective_cwd == cwd else _current_branch(effective_cwd)
+        )
+        if force:
+            return "Blocked force push. Push the task branch normally; use a PR for `main`."
+        if (
+            main_target
+            or pushes_all
+            or (effective_branch == "main" and (len(positionals) <= 1 or positionals[-1] == "HEAD"))
+        ):
+            return "Blocked push to `main`. Push a task branch and open a PR for Owner review."
+        if len(positionals) <= 1:
+            upstream = _upstream_branch(effective_cwd)
+            if upstream == "main":
+                return "Blocked push whose upstream is `main`. Push a task branch and open a PR."
+    return None
+
+
+def _upstream_branch(cwd: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cwd),
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    branch = result.stdout.strip().rsplit("/", 1)[-1]
+    return branch or None
+
+
+def _gh_block(args: Sequence[str]) -> str | None:
+    for index in range(len(args) - 1):
+        if args[index : index + 2] == ["pr", "merge"]:
+            return "Blocked `gh pr merge`, including `--auto`. The Owner merges after review."
+    return None
+
+
+def _python_command(command_name: str) -> bool:
+    return re.fullmatch(r"(?:python(?:[0-9.]*)?|pypy(?:[0-9.]*)?)", command_name) is not None
+
+
+def _is_msa_script(args: Sequence[str]) -> bool:
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "-c":
+            return False
+        if arg == "-m":
+            return (
+                index + 1 < len(args)
+                and re.fullmatch(r"tools\.msa_[A-Za-z0-9_]+", args[index + 1]) is not None
+            )
+        if arg in {"-W", "-X"}:
+            index += 2
+            continue
+        if arg.startswith("-"):
+            index += 1
+            continue
+        return re.search(r"(?:^|[/\\])tools[/\\]msa_[A-Za-z0-9_]+\.py$", arg) is not None
+
+    return False
+
+
+def _database_reference_reason(text: str) -> str | None:
+    for match in DB_PATH_RE.finditer(text):
+        reference = match.group(0)
+        query = reference.split("?", 1)[1] if "?" in reference else ""
+        if not MODE_RO_RE.search("?" + query if query else ""):
+            return (
+                "Blocked direct access to a database under `data/databases/` without `mode=ro`. "
+                "Use a read-only SQLite URI with `?mode=ro` or an approved "
+                "`tools/msa_*.py` command."
+            )
+    return None
+
+
+def _python_source_text(args: Sequence[str], cwd: Path) -> str:
+    parts = list(args)
+    for index, arg in enumerate(parts):
+        if arg == "-c" and index + 1 < len(parts):
+            return " ".join(parts[index + 1 :])
+        if arg == "-m" and index + 1 < len(parts):
+            return " ".join(parts[index + 1 :])
+    for arg in parts:
+        if arg.endswith(".py"):
+            script = Path(arg)
+            if not script.is_absolute():
+                script = cwd / script
+            try:
+                return script.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+    return " ".join(parts)
+
+
+def _python_database_block(args: Sequence[str], cwd: Path) -> str | None:
+    if _is_msa_script(args):
+        return None
+    source_text = _python_source_text(args, cwd)
+    command_text = " ".join(args)
+    combined_text = command_text + "\n" + source_text
+    if not DB_PATH_RE.search(combined_text):
+        return None
+    # Printing or passing a path is not opening it. Check for common direct-open
+    # APIs in Python code when the database reference is embedded in -c or a file.
+    has_open_call = re.search(
+        r"(?i)(?:sqlite\w*\s*\.\s*connect|\bconnect\s*\(|\bopen\s*\(|\.open\s*\(|create_engine\s*\(|apsw\s*\.\s*connection)",
+        source_text,
+    )
+    if "-c" in args and not has_open_call:
+        return None
+    if not has_open_call and any(arg.endswith(".py") for arg in args):
+        # If a script is unavailable to inspect, fail closed when it is handed
+        # a protected database path. Existing scripts are checked by source.
+        script_args = [arg for arg in args if arg.endswith(".py")]
+        if script_args and not any(
+            (Path(arg) if Path(arg).is_absolute() else cwd / arg).is_file() for arg in script_args
+        ):
+            return _database_reference_reason(command_text)
+        return None
+    return _database_reference_reason(combined_text)
+
+
+def _inspect_segment(
+    tokens: Sequence[str],
+    cwd: Path,
+    roots: Sequence[Path],
+    current_branch: str | None,
+    depth: int = 0,
+) -> str | None:
+    if not tokens or depth > 5:
+        return None
+    command_name, args = _unwrap(tokens)
+    if command_name is None:
+        return None
+    if command_name in SHELL_COMMANDS:
+        for index, arg in enumerate(args):
+            if arg in {"-c", "--command"} and index + 1 < len(args):
+                return _inspect_command(args[index + 1], cwd, roots, current_branch, depth + 1)
+            if (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and "c" in arg[1:]
+                and index + 1 < len(args)
+            ):
+                return _inspect_command(args[index + 1], cwd, roots, current_branch, depth + 1)
+    if command_name in DELETE_COMMANDS:
+        reason = _deletion_block(command_name, args, roots, cwd)
+        if reason:
+            return reason
+    if command_name == "git":
+        reason = _git_block(args, cwd, current_branch)
+        if reason:
+            return reason
+    if command_name == "gh":
+        reason = _gh_block(args)
+        if reason:
+            return reason
+    if command_name == "xargs":
+        index = 0
+        while index < len(args) and args[index].startswith("-"):
+            option = args[index]
+            index += 2 if option in WRAPPER_VALUE_OPTIONS["xargs"] and index + 1 < len(args) else 1
+        nested = _inspect_segment(args[index:], cwd, roots, current_branch, depth + 1)
+        if nested:
+            return nested
+    if command_name in {"find", "find.exe"}:
+        for index, arg in enumerate(args):
+            if arg in {"-exec", "-execdir"}:
+                nested = _inspect_segment(args[index + 1 :], cwd, roots, current_branch, depth + 1)
+                if nested:
+                    return nested
+    if command_name == "sqlite3":
+        return _database_reference_reason(" ".join(args))
+    if _python_command(command_name):
+        return _python_database_block(args, cwd)
+    return None
+
+
+def _inspect_command(
+    command: str,
+    cwd: Path,
+    roots: Sequence[Path],
+    current_branch: str | None,
+    depth: int = 0,
+) -> str | None:
+    try:
+        segments = _split_commands(command)
+    except ValueError:
+        if re.search(r"(?i)\b(rm|rmdir|mv|trash|sqlite3|python[0-9.]*)\b", command):
+            return (
+                "Blocked because a command with a protected operation could not be parsed safely."
+            )
+        return None
+    for segment in segments:
+        reason = _inspect_segment(segment, cwd, roots, current_branch, depth)
+        if reason:
+            return reason
+    return None
+
+
+def check_command(
+    command: str,
+    cwd: str,
+    worktree_roots: Sequence[str] | None = None,
+    current_branch: str | None = None,
+) -> str | None:
+    working_directory = Path(cwd).resolve(strict=False)
+    roots = (
+        [Path(root).resolve(strict=False) for root in worktree_roots]
+        if worktree_roots is not None
+        else _worktree_roots(working_directory)
+    )
+    branch = current_branch if current_branch is not None else _current_branch(working_directory)
+    return _inspect_command(command, working_directory, roots, branch)
+
+
+def evaluate_payload(payload: Any) -> str | None:
+    if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return None
+    cwd_value = payload.get("cwd")
+    cwd = cwd_value if isinstance(cwd_value, str) and cwd_value else os.getcwd()
+    return check_command(command, cwd)
+
+
+def main() -> int:
+    try:
+        payload: Any = json.load(sys.stdin)
+    except (json.JSONDecodeError, OSError):
+        print("Blocked because hook input was unreadable.", file=sys.stderr)
+        return 2
+    try:
+        reason = evaluate_payload(payload)
+    except Exception as exc:  # Fail closed if policy evaluation itself breaks.
+        print(
+            f"Blocked because hook evaluation failed ({type(exc).__name__}).",
+            file=sys.stderr,
+        )
+        return 2
+    if reason:
+        print(reason, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

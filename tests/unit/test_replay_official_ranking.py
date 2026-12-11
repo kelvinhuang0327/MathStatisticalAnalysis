@@ -12,6 +12,7 @@ from lottolab.application.replay_official_ranking import (
     single_ticket_probability,
     summarize_periods,
 )
+from lottolab.domain.prize_evaluation import POWER_LOTTO_PRIZE_RULE_CONTRACT
 
 
 def test_big_lotto_seventh_prize_and_no_prize():
@@ -49,8 +50,8 @@ def test_exact_probability_and_replacement():
         == Fraction(3629, 249711)
     )
     assert iid_period_probability("BIG_LOTTO", 2) == Fraction(1799232797, 62355583521)
-    assert single_ticket_probability("POWER_LOTTO") is None
-    assert iid_period_probability("POWER_LOTTO", 1) is None
+    assert single_ticket_probability("POWER_LOTTO") == Fraction(15490, 131461)
+    assert iid_period_probability("POWER_LOTTO", 1) == Fraction(15490, 131461)
     assert score_period("POWER_LOTTO", (), (), None) is None
     with pytest.raises(ValueError):
         iid_period_probability("DAILY_539", 0)
@@ -81,8 +82,9 @@ def test_summary_rejects_mixed_tickets_duplicates_and_unknown_scoring():
         )
     with pytest.raises(ValueError, match="duplicate"):
         summarize_periods("BIG_LOTTO", [first, first], "FULL")
-    with pytest.raises(ValueError, match="unscorable"):
-        summarize_periods("POWER_LOTTO", [first], "FULL")
+    power = summarize_periods("POWER_LOTTO", [first], "FULL")
+    assert (power["successes"], power["evaluated"], power["rate"]) == (1, 1, 1.0)
+    assert power["baseline"] == Fraction(15490, 131461)
     unknown = summarize_periods(
         "POWER_LOTTO", [RankingPeriod("1", "2026-01-01", "UNKNOWN")], "FULL"
     )
@@ -98,7 +100,77 @@ def test_big_lotto_general_prize_is_excluded():
     assert score_period("BIG_LOTTO", ((1, 2, 3, 8, 9, 10),), (1, 2, 3, 4, 5, 6), 7) is False
 
 
-def test_aggregate_requires_complete_saved_evidence_and_keeps_power_unknown():
+@pytest.mark.parametrize(
+    ("zone1_hits", "zone2_hit"),
+    [(tier.zone1_hits, tier.zone2_hit) for tier in POWER_LOTTO_PRIZE_RULE_CONTRACT.tiers],
+)
+def test_power_lotto_each_official_prize_counts_as_success(
+    zone1_hits: int, zone2_hit: bool
+) -> None:
+    draw: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+    ticket = (*draw[:zone1_hits], *range(7, 7 + (6 - zone1_hits)))
+    ticket_special = 7 if zone2_hit else 8
+    assert (
+        score_period("POWER_LOTTO", (ticket,), draw, 7, (ticket_special,)) is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("zone1_hits", "zone2_hit"), [(0, True), (0, False), (1, False), (2, False)]
+)
+def test_power_lotto_non_prize_signatures_are_failures(
+    zone1_hits: int, zone2_hit: bool
+) -> None:
+    draw: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+    ticket = (*draw[:zone1_hits], *range(7, 7 + (6 - zone1_hits)))
+    ticket_special = 7 if zone2_hit else 8
+    assert (
+        score_period("POWER_LOTTO", (ticket,), draw, 7, (ticket_special,)) is False
+    )
+
+
+def test_power_lotto_multiple_tickets_use_each_ticket_second_zone_number():
+    draw = (1, 2, 3, 4, 5, 6)
+    one_main_hit = (*draw[:1], *range(7, 12))
+    two_main_hits = (*draw[:2], *range(7, 11))
+    assert score_period(
+        "POWER_LOTTO", (two_main_hits, one_main_hit), draw, 7, (8, 7)
+    ) is True
+    assert score_period(
+        "POWER_LOTTO", (one_main_hit, two_main_hits), draw, 7, (8, 8)
+    ) is False
+
+
+@pytest.mark.parametrize(
+    ("tickets", "winning_main", "winning_special", "ticket_specials"),
+    [
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5, 6), 7, None),
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5, 6), 7, (9,)),
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5, 6), None, (7,)),
+        (((1, 2, 3, 4, 5),), (1, 2, 3, 4, 5, 6), 7, (7,)),
+        (((1, 1, 2, 3, 4, 5),), (1, 2, 3, 4, 5, 6), 7, (7,)),
+        (((1, 2, 3, 4, 5, 39),), (1, 2, 3, 4, 5, 6), 7, (7,)),
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5), 7, (7,)),
+        (((1, 2, 3, 4, 5, 6),), (1, 1, 2, 3, 4, 5), 7, (7,)),
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5, 39), 7, (7,)),
+        (((1, 2, 3, 4, 5, 6),), (1, 2, 3, 4, 5, 6), 9, (7,)),
+    ],
+)
+def test_power_lotto_invalid_zone_evidence_stays_unknown(
+    tickets: tuple[tuple[int, ...], ...],
+    winning_main: tuple[int, ...],
+    winning_special: int | None,
+    ticket_specials: tuple[int, ...] | None,
+) -> None:
+    assert (
+        score_period(
+            "POWER_LOTTO", tickets, winning_main, winning_special, ticket_specials
+        )
+        is None
+    )
+
+
+def test_aggregate_requires_complete_saved_evidence_and_valid_power_specials():
     import json
 
     from lottolab.application.replay_official_ranking import aggregate_ranking
@@ -142,10 +214,38 @@ def test_aggregate_requires_complete_saved_evidence_and_keeps_power_unknown():
     )
     row = aggregate_ranking("BIG_LOTTO", "FULL", [target], [{**cell, "tickets": []}], {})[0]
     assert (row["unknown"], row["rate"], row["rank"]) == (1, None, None)
-    row = aggregate_ranking("POWER_LOTTO", "FULL", [target], [cell], {})[0]
+    power_payload = {
+        **payload,
+        "predicted_tickets": [
+            {"ticket_position": 1, "main_numbers": [1, 2, 8, 9, 10, 11], "special_number": 7}
+        ],
+    }
+    power_cell = {
+        **cell,
+        "payload_json": json.dumps(power_payload),
+        "tickets": [(1, "[1,2,8,9,10,11]", "[7]")],
+    }
+    row = aggregate_ranking("POWER_LOTTO", "FULL", [target], [power_cell], {})[0]
+    assert (row["successes"], row["evaluated"], row["rank"], row["rate"]) == (1, 1, 1, 1.0)
+    assert row["baseline"] == float(Fraction(15490, 131461))
+    assert (row["exact_expectation"], row["structural_gain"], row["predictive_gain"]) == (
+        float(Fraction(15490, 131461)),
+        0.0,
+        float(1 - Fraction(15490, 131461)),
+    )
+    missing_power_zone2 = {
+        **power_cell,
+        "tickets": [(1, "[1,2,8,9,10,11]", "[]")],
+    }
+    row = aggregate_ranking("POWER_LOTTO", "FULL", [target], [missing_power_zone2], {})[0]
     assert (row["unknown"], row["rate"], row["baseline"], row["delta"], row["rank"]) == (
         1,
         None,
+        None,
+        None,
+        None,
+    )
+    assert (row["exact_expectation"], row["structural_gain"], row["predictive_gain"]) == (
         None,
         None,
         None,

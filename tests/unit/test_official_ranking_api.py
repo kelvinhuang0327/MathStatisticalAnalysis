@@ -270,7 +270,7 @@ def _ranking_client(
     return TestClient(app)
 
 
-def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
+def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = tmp_path / "fixture.sqlite3"
@@ -281,11 +281,13 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
         )
         for lottery, run in [("BIG_LOTTO", "b"), ("POWER_LOTTO", "p"), ("DAILY_539", "d")]:
             is_daily = lottery == "DAILY_539"
+            is_power = lottery == "POWER_LOTTO"
             winning = [1, 2, 3, 4, 5] if is_daily else [1, 2, 3, 4, 5, 6]
             ticket = [1, 2, 8, 9, 10] if is_daily else [1, 2, 3, 8, 9, 10]
             if lottery == "BIG_LOTTO":
                 ticket = [1, 2, 7, 8, 9, 10]
             special = None if is_daily else 7
+            ticket_special = 7 if is_power else None
             connection.execute(
                 "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) "
                 "VALUES (?, ?, ?)",
@@ -343,7 +345,7 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
                     {
                         "ticket_position": 1,
                         "main_numbers": ticket,
-                        "special_number": None,
+                        "special_number": ticket_special,
                     }
                 ],
                 "winning_numbers": {"main_numbers": winning, "special_number": special},
@@ -370,7 +372,12 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
             connection.execute(
                 "INSERT INTO replay_backfill_tickets(cell_identity,ticket_position,"
                 "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
-                (run, 1, json.dumps(ticket), "[]"),
+                (
+                    run,
+                    1,
+                    json.dumps(ticket),
+                    json.dumps([] if ticket_special is None else [ticket_special]),
+                ),
             )
     _install_synthetic_execution_lineage(database)
     monkeypatch.setattr(store_module, "validate_database_path", lambda p: p)
@@ -397,14 +404,19 @@ def test_official_ranking_api_uses_saved_tickets_and_unknown_power(
         row = response.json()["items"][0]
         assert row["registered"] is False
         assert row["ticket_count"] == 1
-        if lottery != LotteryType.POWER_LOTTO:
-            assert (row["successes"], row["evaluated"], row["rank"]) == (1, 1, 1)
-        else:
-            assert (row["unknown"], row["rate"], row["baseline"], row["rank"]) == (
-                1,
-                None,
-                None,
-                None,
+        assert (row["successes"], row["evaluated"], row["rank"]) == (1, 1, 1)
+        if lottery == LotteryType.POWER_LOTTO:
+            assert row["baseline"] == float(Fraction(15490, 131461))
+            assert (
+                row["unknown"],
+                row["exact_expectation"],
+                row["structural_gain"],
+                row["predictive_gain"],
+            ) == (
+                0,
+                float(Fraction(15490, 131461)),
+                0.0,
+                float(1 - Fraction(15490, 131461)),
             )
     # General Prize (three main hits without special) is outside the event.
     with sqlite3.connect(database) as connection:
@@ -993,11 +1005,18 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     else ([1, 2, 7, 8, 9, 10] if draw_id == "31" else [1, 8, 9, 10, 11, 12])
                 )
                 ident = lottery + draw_id
+                ticket_special = (
+                    7 if draw_id == "31" else 8
+                ) if lottery == "POWER_LOTTO" else None
                 payload = {
                     "source_history_provenance_status": "VERIFIED",
                     "expected_native_ticket_count": 1,
                     "predicted_tickets": [
-                        {"ticket_position": 1, "main_numbers": ticket, "special_number": None}
+                        {
+                            "ticket_position": 1,
+                            "main_numbers": ticket,
+                            "special_number": ticket_special,
+                        }
                     ],
                     "winning_numbers": {"main_numbers": winning, "special_number": special},
                 }
@@ -1036,7 +1055,12 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 conn.execute(
                     "INSERT INTO replay_backfill_tickets(cell_identity,ticket_position,"
                     "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
-                    (ident, 1, json.dumps(ticket), "[]"),
+                    (
+                        ident,
+                        1,
+                        json.dumps(ticket),
+                        json.dumps([] if ticket_special is None else [ticket_special]),
+                    ),
                 )
     _install_synthetic_execution_lineage(database)
     monkeypatch.setattr(store_module, "validate_database_path", lambda p: p)
@@ -1099,13 +1123,12 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 expected_ids = ["31"] + [i for i, _ in target_table[3:]]
                 assert new["target_ids"] == expected_ids
                 assert old["target_ids"] == ["9", *expected_ids[1:]]
-                if lottery != "POWER_LOTTO":
-                    assert (
-                        old["successes"],
-                        old["evaluated"],
-                        new["successes"],
-                        new["evaluated"],
-                    ) == (0, 50, 1, 50)
+                assert (
+                    old["successes"],
+                    old["evaluated"],
+                    new["successes"],
+                    new["evaluated"],
+                ) == (0, 50, 1, 50)
                 allowed = {"target_ids", "successes", "rate", "delta", "predictive_gain"}
                 assert {k: v for k, v in old.items() if k not in allowed} == {
                     k: v for k, v in new.items() if k not in allowed
@@ -1122,15 +1145,19 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 assert {k: v for k, v in old.items() if k != "target_ids"} == {
                     k: v for k, v in new.items() if k != "target_ids"
                 }
-            assert (new["missing"], new["unknown"], new["ticket_count"]) == (
-                0,
-                50
-                if lottery == "POWER_LOTTO" and window == "RECENT_50"
-                else (52 if lottery == "POWER_LOTTO" else 0),
-                1,
-            )
+            assert (new["missing"], new["unknown"], new["ticket_count"]) == (0, 0, 1)
             if lottery == "POWER_LOTTO":
-                assert (new["baseline"], new["delta"], new["rank"]) == (None, None, None)
+                assert new["baseline"] == float(Fraction(15490, 131461))
+                assert new["rank"] == 1
+                assert (
+                    new["exact_expectation"],
+                    new["structural_gain"],
+                    new["predictive_gain"],
+                ) == (
+                    float(Fraction(15490, 131461)),
+                    0.0,
+                    float(Fraction(new["successes"], new["evaluated"]) - Fraction(15490, 131461)),
+                )
             elif lottery == "BIG_LOTTO":
                 assert new["baseline"] == float(single_ticket_probability)
                 assert new["rank"] == 1

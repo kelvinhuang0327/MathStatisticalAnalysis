@@ -51,6 +51,8 @@ _RECENT_CONVERSATION_WINDOW_NS = 48 * 60 * 60 * 1_000_000_000
 _REGENERABLE_CACHE_DIRECTORIES = frozenset(
     {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules"}
 )
+_MERGE_PENDING_NAME = "MERGE_PENDING.json"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -383,6 +385,26 @@ class DeleteManager:
                 "none",
                 size_bytes,
                 "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
+            )
+
+        scratch_root = (
+            self.runtime.main_checkout or CANONICAL_REPO
+        ) / ".task-data" / "_scratch"
+        merge_pending_reason, merge_pending_error = _merge_pending_guard(
+            path,
+            scratch_root,
+            scratch_root / "merge_pending_audit" / "merged_verified.json",
+        )
+        if merge_pending_reason:
+            return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
+        if merge_pending_error:
+            return Decision(
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                "無法完整檢查待合併暫存庫標記：" + merge_pending_error,
             )
 
         trash_aliases = _path_aliases(self.runtime.trash)
@@ -1037,6 +1059,189 @@ def _is_ancestor_or_same(parent: Path, child: Path) -> bool:
 
 def _paths_overlap(left: Path, right: Path) -> bool:
     return _is_ancestor_or_same(left, right) or _is_ancestor_or_same(right, left)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _find_merge_pending_markers(
+    target: Path,
+    scratch_root: Path,
+    *,
+    stop_after_first: bool,
+) -> tuple[list[Path], str | None]:
+    markers: set[Path] = set()
+    errors: list[str] = []
+    candidates = sorted({_lexical_absolute(target), _resolved(target)}, key=str)
+
+    def add_marker(marker: Path) -> bool:
+        if marker.is_file():
+            markers.add(_lexical_absolute(marker))
+            return stop_after_first
+        return False
+
+    for candidate in candidates:
+        if candidate.name == _MERGE_PENDING_NAME and add_marker(candidate):
+            return sorted(markers, key=str), None
+
+        if candidate.is_dir() and not candidate.is_symlink():
+
+            def on_walk_error(exc: OSError) -> None:
+                errors.append(f"{exc.filename or target}: {exc.strerror or exc}")
+
+            for root, directories, files in os.walk(
+                candidate, topdown=True, onerror=on_walk_error, followlinks=False
+            ):
+                directories[:] = sorted(
+                    name
+                    for name in directories
+                    if not (Path(root) / name).is_symlink()
+                )
+                if _MERGE_PENDING_NAME in files:
+                    marker = Path(root) / _MERGE_PENDING_NAME
+                    add_marker(marker)
+                    if stop_after_first:
+                        return sorted(markers, key=str), None
+
+        scratch = _resolved(scratch_root)
+        if _is_ancestor_or_same(scratch, candidate):
+            current = candidate if candidate.is_dir() else candidate.parent
+            while _is_ancestor_or_same(scratch, current):
+                marker = current / _MERGE_PENDING_NAME
+                if add_marker(marker) and stop_after_first:
+                    return sorted(markers, key=str), None
+                if current == scratch:
+                    break
+                current = current.parent
+
+    error = "；".join(errors) if errors else None
+    return sorted(markers, key=str), error
+
+
+def _load_merged_verified_entries(
+    audit_path: Path,
+) -> tuple[list[dict[str, object]] | None, str | None]:
+    try:
+        raw = json.loads(
+            audit_path.read_text(encoding="utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"非標準 JSON 常數：{value}")
+            ),
+        )
+        payload = json.loads(json.dumps(raw))
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return None, str(exc)
+
+    if not _is_string_keyed_dict(payload):
+        return None, "頂層必須是 JSON 物件。"
+    required_top_level = {
+        "format_version",
+        "formal_db",
+        "formal_db_sha256",
+        "generated_at",
+        "entries",
+    }
+    if not required_top_level.issubset(payload):
+        return None, "缺少必要欄位。"
+    if type(payload["format_version"]) is not int or payload["format_version"] != 1:
+        return None, "format_version 必須是 1。"
+    formal_db = payload["formal_db"]
+    formal_db_sha256 = payload["formal_db_sha256"]
+    generated_at = payload["generated_at"]
+    raw_entries = payload["entries"]
+    if (
+        not isinstance(formal_db, str)
+        or not Path(formal_db).is_absolute()
+        or not isinstance(formal_db_sha256, str)
+        or not _SHA256_RE.fullmatch(formal_db_sha256)
+        or not isinstance(generated_at, str)
+        or not isinstance(raw_entries, list)
+    ):
+        return None, "頂層欄位格式無效。"
+    try:
+        datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None, "generated_at 不是 ISO 時間。"
+
+    required_entry_fields = {
+        "merge_pending_json",
+        "stage_db",
+        "stage_db_sha256",
+        "stage_cells",
+        "cells_found_in_formal",
+        "all_cells_in_formal",
+    }
+    entries: list[dict[str, object]] = []
+    for raw_entry in cast(list[object], raw_entries):
+        if not _is_string_keyed_dict(raw_entry):
+            return None, "entry 必須是 JSON 物件。"
+        if not required_entry_fields.issubset(raw_entry):
+            return None, "entry 缺少必要欄位。"
+        merge_pending_json = raw_entry["merge_pending_json"]
+        stage_db = raw_entry["stage_db"]
+        stage_db_sha256 = raw_entry["stage_db_sha256"]
+        stage_cells = raw_entry["stage_cells"]
+        cells_found_in_formal = raw_entry["cells_found_in_formal"]
+        all_cells_in_formal = raw_entry["all_cells_in_formal"]
+        if (
+            not isinstance(merge_pending_json, str)
+            or not Path(merge_pending_json).is_absolute()
+            or not isinstance(stage_db, str)
+            or not Path(stage_db).is_absolute()
+            or not isinstance(stage_db_sha256, str)
+            or not _SHA256_RE.fullmatch(stage_db_sha256)
+            or type(stage_cells) is not int
+            or type(cells_found_in_formal) is not int
+            or not isinstance(all_cells_in_formal, bool)
+        ):
+            return None, "entry 欄位格式無效。"
+        entries.append(raw_entry)
+    return entries, None
+
+
+def _merge_pending_entry_matches(
+    marker: Path, entry: dict[str, object]
+) -> bool:
+    if entry["merge_pending_json"] != str(marker):
+        return False
+    if entry["all_cells_in_formal"] is not True:
+        return False
+    stage_cells = cast(int, entry["stage_cells"])
+    cells_found_in_formal = cast(int, entry["cells_found_in_formal"])
+    if stage_cells <= 0 or stage_cells != cells_found_in_formal:
+        return False
+    stage_db = Path(cast(str, entry["stage_db"]))
+    try:
+        return _sha256_file(stage_db) == entry["stage_db_sha256"]
+    except OSError:
+        return False
+
+
+def _merge_pending_guard(
+    target: Path, scratch_root: Path, audit_path: Path
+) -> tuple[str | None, str | None]:
+    markers, scan_error = _find_merge_pending_markers(
+        target,
+        scratch_root,
+        stop_after_first=not audit_path.is_file(),
+    )
+    if not markers:
+        return (None, scan_error)
+    if not audit_path.is_file():
+        return f"含待合併暫存庫：{markers[0]}", None
+
+    entries, _ = _load_merged_verified_entries(audit_path)
+    if entries is None:
+        return f"含待合併暫存庫：{markers[0]}", None
+    for marker in markers:
+        if not any(_merge_pending_entry_matches(marker, entry) for entry in entries):
+            return f"含待合併暫存庫：{marker}", None
+    return None, scan_error
 
 
 def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> bool:

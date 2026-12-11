@@ -65,10 +65,11 @@ it('resets the ticket filter when lottery or window changes', async () => {
   expect(wrapper.findAll('tbody tr')).toHaveLength(2)
 })
 
-it('switches lottery and window and displays unknown results without a rank', async () => {
+it('switches lottery and window and displays Power Lotto success-rate results', async () => {
   const fetchMock = vi.fn(async (url: string) => {
     const power = url.includes('POWER_LOTTO')
-    return { ok: true, json: async () => ({ items: [{ strategy_id: 's', strategy_name: 's', registered: false, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', ticket_count: 2, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: power ? 0 : 1, evaluated: power ? 0 : 1, missing: 0, unknown: power ? 1 : 0, rate: power ? null : 1, baseline: power ? null : .1, delta: power ? null : .9, rank: power ? null : 1, unknown_reason: power ? '來源未核實' : null }] }) } as Response
+    const powerBaseline = 15490 / 131461
+    return { ok: true, json: async () => ({ items: [{ strategy_id: 's', strategy_name: 's', registered: false, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', ticket_count: 2, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 1, missing: 0, unknown: 0, rate: 1, baseline: power ? powerBaseline : .1, delta: power ? 1 - powerBaseline : .9, rank: 1, exact_expectation: null, structural_gain: null, predictive_gain: null, unknown_reason: null }] }) } as Response
   })
   vi.stubGlobal('fetch', fetchMock)
   const wrapper = mount(OfficialRankingPanel)
@@ -84,10 +85,15 @@ it('switches lottery and window and displays unknown results without a rank', as
   await wrapper.get('[data-testid="official-window"]').setValue('RECENT_50')
   await flushPromises()
   expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('lottery_type=POWER_LOTTO&window=RECENT_50')
-  expect(wrapper.text()).toContain('UNKNOWN')
-  expect(wrapper.text()).toContain('來源未核實')
-  expect(wrapper.get('tbody tr').text()).toContain('—')
-  expect(wrapper.get('tbody tr').text()).toContain('UNKNOWN')
+  expect(wrapper.text()).toContain('威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。')
+  expect(wrapper.text()).not.toContain('精確期望、排法增益、預測增益尚未計算。')
+  expect(wrapper.get('tbody tr').text()).toContain('100.00%')
+  expect(wrapper.get('tbody tr').text()).toContain('11.78%')
+  expect(wrapper.get('tbody tr').findAll('td').slice(16, 19).map(cell => cell.text())).toEqual([
+    'UNKNOWN',
+    'UNKNOWN',
+    'UNKNOWN',
+  ])
 })
 
 it('does not display zero successes when a cohort has no evaluated periods', async () => {

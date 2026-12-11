@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -16,12 +17,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / "tools" / "run_focused_pytest.sh"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-REQUIRED_PYTHON = Path(
-    os.environ.get(
-        "MSA_PYTHON_EXECUTABLE",
-        "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python",
-    )
-)
+REQUIRED_PYTHON = Path(sys.executable)
 
 
 def _run_helper(
@@ -29,7 +25,11 @@ def _run_helper(
     tmpdir: Path | None,
     extra_environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    environment = {**os.environ, **(extra_environment or {})}
+    environment = {
+        **os.environ,
+        "MSA_PYTHON_EXECUTABLE": sys.executable,
+        **(extra_environment or {}),
+    }
     if tmpdir is None:
         environment.pop("TMPDIR", None)
     else:
@@ -199,18 +199,17 @@ def test_linux_rejects_external_tmpdir_and_preserves_sentinel(tmp_path: Path) ->
     assert list(external_data.iterdir()) == [sentinel]
 
 
-def _shared_main_checkout_root() -> Path:
-    result = subprocess.run(
-        ["git", "rev-parse", "--git-common-dir"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
+def _fake_git_for_registered_worktree(tmp_path: Path) -> Path:
+    fake_bin = tmp_path / "fake-git-bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\nprintf 'worktree %s\\000HEAD abc\\000branch refs/heads/main\\000' "
+        '"$FAKE_WORKTREE_PATH"\n',
+        encoding="utf-8",
     )
-    common_dir = Path(result.stdout.strip())
-    if not common_dir.is_absolute():
-        common_dir = REPO_ROOT / common_dir
-    return common_dir.resolve().parent
+    fake_git.chmod(0o755)
+    return fake_bin
 
 
 def test_requires_at_least_one_focused_target(tmp_path: Path) -> None:
@@ -232,7 +231,7 @@ def test_unset_tmpdir_uses_the_default_system_temp_root(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     basetemp = _reported_basetemp(result.stdout).resolve()
-    assert basetemp.is_dir()
+    assert not basetemp.exists()
     assert basetemp.is_relative_to(Path("/tmp").resolve())
 
 
@@ -456,33 +455,42 @@ def test_rejects_tmpdir_inside_repository_without_creating_basetemp() -> None:
 
 
 def test_rejects_tmpdir_at_shared_main_checkout(tmp_path: Path) -> None:
-    main_checkout = _shared_main_checkout_root()
-    assert main_checkout.is_dir()
+    registered_worktree = tmp_path / "registered-main-checkout"
+    registered_worktree.mkdir()
+    fake_bin = _fake_git_for_registered_worktree(tmp_path)
 
     result = _run_helper(
         "tests/unit/test_run_focused_pytest.py",
-        tmpdir=main_checkout,
+        tmpdir=registered_worktree,
+        extra_environment={
+            "FAKE_WORKTREE_PATH": str(registered_worktree),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
     )
 
     assert result.returncode == 73
-    if main_checkout == REPO_ROOT.resolve():
-        assert "TMPDIR must resolve outside the repository" in result.stderr
-    else:
-        assert "TMPDIR must resolve outside every registered worktree" in result.stderr
+    assert "TMPDIR must resolve outside every registered worktree" in result.stderr
     assert "MSA_PYTEST_BASETEMP=" not in result.stdout
 
 
 def test_resolves_tmpdir_symlink_before_worktree_boundary_check(tmp_path: Path) -> None:
-    main_checkout = _shared_main_checkout_root()
+    registered_worktree = tmp_path / "registered-main-checkout"
+    registered_worktree.mkdir()
     symlink_tmpdir = tmp_path / "linked-main-checkout"
-    symlink_tmpdir.symlink_to(main_checkout, target_is_directory=True)
+    symlink_tmpdir.symlink_to(registered_worktree, target_is_directory=True)
+    fake_bin = _fake_git_for_registered_worktree(tmp_path)
 
     result = _run_helper(
         "tests/unit/test_run_focused_pytest.py",
         tmpdir=symlink_tmpdir,
+        extra_environment={
+            "FAKE_WORKTREE_PATH": str(registered_worktree),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        },
     )
 
     assert result.returncode == 73
+    assert "TMPDIR must resolve outside every registered worktree" in result.stderr
     assert "MSA_PYTEST_BASETEMP=" not in result.stdout
 
 
@@ -646,7 +654,7 @@ def test_second_target():
     observed = cast(dict[str, Any], json.loads(observation.read_text(encoding="utf-8")))
     assert reported_basetemp.parent == scratch
     assert reported_basetemp.name.startswith("msa-pytest.")
-    assert reported_basetemp.is_dir()
+    assert not reported_basetemp.exists()
     assert observed["basetemp"] == str(reported_basetemp)
     assert observed["cacheprovider_loaded"] is False
     assert Path(observed["executable"]).samefile(REQUIRED_PYTHON)
@@ -669,3 +677,123 @@ def test_preserves_pytest_failure_status(tmp_path: Path) -> None:
     assert result.returncode == 1
     basetemp = _reported_basetemp(result.stdout)
     assert basetemp.is_dir()
+    assert f"MSA_PYTEST_BASETEMP_KEPT={basetemp}" in result.stdout.splitlines()
+
+
+def _load_dispatch_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))  # pyright: ignore[reportUnknownMemberType]
+    spec = importlib.util.spec_from_file_location(
+        "focused_pytest_dispatch_cleanup", REPO_ROOT / "tools/run_focused_pytest_dispatch.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_removes_basetemp_when_every_group_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    cleanup = cast(Callable[..., bool], module._finish_basetemp)
+    validated_root = tmp_path / "validated-system-temp"
+    validated_root.mkdir()
+    basetemp = validated_root / "msa-pytest.this-run"
+    (basetemp / "nested").mkdir(parents=True)
+    monkeypatch.setenv("MSA_PYTEST_CREATED_BASETEMP", str(basetemp))
+
+    removed = cleanup(
+        str(basetemp),
+        str(validated_root),
+        all_groups_returned_zero=True,
+        keep_requested=False,
+    )
+
+    assert removed is True
+    assert not basetemp.exists()
+    assert capsys.readouterr().out == ""
+
+
+def test_keeps_basetemp_and_reports_it_when_a_group_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    cleanup = cast(Callable[..., bool], module._finish_basetemp)
+    validated_root = tmp_path / "validated-system-temp"
+    validated_root.mkdir()
+    basetemp = validated_root / "msa-pytest.this-run"
+    basetemp.mkdir()
+    monkeypatch.setenv("MSA_PYTEST_CREATED_BASETEMP", str(basetemp))
+
+    removed = cleanup(
+        str(basetemp),
+        str(validated_root),
+        all_groups_returned_zero=False,
+        keep_requested=False,
+    )
+
+    assert removed is False
+    assert basetemp.is_dir()
+    assert capsys.readouterr().out.splitlines()[-1] == f"MSA_PYTEST_BASETEMP_KEPT={basetemp}"
+
+
+def test_keep_basetemp_environment_preserves_successful_run(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_keep_basetemp_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper(
+        str(probe),
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTEST_KEEP_BASETEMP": "1"},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    basetemp = _reported_basetemp(result.stdout)
+    assert basetemp.is_dir()
+    assert result.stdout.splitlines()[-1] == f"MSA_PYTEST_BASETEMP_KEPT={basetemp}"
+    assert "MSA_PYTEST_BASETEMP_CLEANUP_SKIPPED=MSA_PYTEST_KEEP_BASETEMP=1" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "unsafe_target", ["wrong-prefix", "outside-root", "different-created-path"]
+)
+def test_rejects_unsafe_basetemp_path_without_removing_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    unsafe_target: str,
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    cleanup = cast(Callable[..., bool], module._finish_basetemp)
+    validated_root = tmp_path / "validated-system-temp"
+    validated_root.mkdir()
+    if unsafe_target == "wrong-prefix":
+        basetemp = validated_root / "not-a-pytest-temp"
+    elif unsafe_target == "different-created-path":
+        basetemp = validated_root / "msa-pytest.not-this-run"
+    else:
+        basetemp = tmp_path / "msa-pytest.outside"
+    basetemp.mkdir()
+    created_basetemp = (
+        validated_root / "msa-pytest.actual-run"
+        if unsafe_target == "different-created-path"
+        else basetemp
+    )
+    monkeypatch.setenv("MSA_PYTEST_CREATED_BASETEMP", str(created_basetemp))
+
+    removed = cleanup(
+        str(basetemp),
+        str(validated_root),
+        all_groups_returned_zero=True,
+        keep_requested=False,
+    )
+
+    assert removed is False
+    assert basetemp.is_dir()
+    output = capsys.readouterr().out.splitlines()
+    assert output[0].startswith("MSA_PYTEST_BASETEMP_CLEANUP_SKIPPED=")
+    assert output[-1] == f"MSA_PYTEST_BASETEMP_KEPT={basetemp}"

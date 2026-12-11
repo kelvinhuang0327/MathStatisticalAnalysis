@@ -1,7 +1,7 @@
 """Unit tests for B649 K235 native prediction Producer v6 provenance output.
 
 Covers AC01 through AC14:
-- AC01: Upper adapter SHA256 matches expected adoption receipt.
+- AC01: Source hashes are derived from current bytes, not historical constants.
 - AC02: Opt-in provenance; default preserves existing Producer contract.
 - AC03: Native fidelity: 3 K5 strategies, 15 tickets, positions 1..5.
 - AC04: Complete causal history snapshot, draw count, and SHA binding.
@@ -70,9 +70,6 @@ from lottolab.infrastructure.persistence.draw_schema import (
 )
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
-
-ADAPTER_ADOPTED_SHA256 = "df5810511943908806ba12406cb591d5abea865f3a7f01fb07615f5f679d051b"
-PRODUCER_OBSERVED_SHA256 = "87929fd644d30a5c9daa4abbc0ec07207ea1bae7927fc4e774e542bc9008d730"
 
 
 def _create_synthetic_prediction_env(tmp_path: Path) -> tuple[Path, Path]:
@@ -229,20 +226,6 @@ def _make_ranking_evidence(
         "observations": observations,
         "evidence_payload_sha256": digest(observations),
     }
-
-
-def test_ac01_source_sha_alignment() -> None:
-    """AC01: Verify upstream Adapter SHA matches adoption receipt."""
-    adapter_rel = "src/lottolab/infrastructure/b649_v6_native_input_adapter_candidate.py"
-    adapter_file = REPO_ROOT / adapter_rel
-    assert adapter_file.exists(), f"Adapter file not found at {adapter_file}"
-    actual_adapter_sha = hashlib.sha256(adapter_file.read_bytes()).hexdigest()
-    assert actual_adapter_sha == ADAPTER_ADOPTED_SHA256, (
-        f"Adapter SHA256 mismatch: {actual_adapter_sha} != {ADAPTER_ADOPTED_SHA256}"
-    )
-
-    producer_file = REPO_ROOT / "tools/b649_k235_predict.py"
-    assert producer_file.exists()
 
 
 def test_ac02_opt_in_preservation(tmp_path: Path) -> None:

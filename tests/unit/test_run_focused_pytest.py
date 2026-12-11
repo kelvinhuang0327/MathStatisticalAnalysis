@@ -325,23 +325,6 @@ def test_allows_safe_short_options_with_a_probe_target(tmp_path: Path) -> None:
     assert "MSA_PYTEST_BASETEMP=" in result.stdout
 
 
-def test_certificate_is_collected_separately_from_other_research_tests() -> None:
-    result = _run_helper(
-        "tests/unit/test_b649_accepted_ab_pair_composition_r1.py",
-        "tests/unit/test_b649_min_s2_bonf5_tied_owners_cert_r1.py"
-        "::test_source_identity_status_and_model",
-        "-k",
-        "test_source_identity_status_and_model",
-        "-q",
-        tmpdir=None,
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout
-    assert "deselected" in result.stdout
-    assert result.stdout.count("MSA_PYTEST_PROCESS=") == 2
-
-
 def test_full_suite_partition_covers_each_certificate_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

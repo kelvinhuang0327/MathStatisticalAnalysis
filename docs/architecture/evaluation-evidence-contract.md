@@ -390,6 +390,25 @@ artifact 宣告的 parameters hash 對其策略身份具有拘束力）。
 Tie-breaker 清單必須以 `strategy_id`（字典序）結尾以保證全序。Checker
 **只**回傳 eligibility 與 reason code；不排序、不產生任何排名輸出。
 
+## Canonical 排除規則（不可重算／不可重現）
+
+策略輸出要進 canonical evidence，必須同時可由本 repo 重算、且可精確重現：
+公式（method 實作）在 repo 內、特徵定義與超參數已宣告、計算為確定性或有
+宣告的固定 seed policy（`src/lottolab/evidence/canonical_exclusion.py`）。
+
+- Ledger-replay 真 ML 策略若公式／特徵／超參數不在 repo（只能驗 retained
+  output 的 hash），標記 `EXCLUDED_FROM_CANONICAL_EVIDENCE:FORMULA_NOT_IN_REPO`
+  等 reason，不得登記為 canonical evidence；補齊特徵／超參／重算路徑後
+  才可重新宣告。
+- 保留 donor unseeded 隨機（如 `Math.random`）的 adapter 輸出不可重現，
+  標記 `UNSEEDED_NONREPRODUCIBLE`，排除評估證據資格。
+- 可重算性或可重現性未知（`None`）、或宣稱可重現卻未宣告 seed policy，
+  一律 fail-closed 排除；retained replay output 本身永遠不證明可重算，
+  非 reconstructable 的 inventory 項目不能被宣告覆寫成 eligible。
+
+排除只是證據資格標記：不刪除任何資料、不改變策略語意，排除中的策略仍可
+保留描述性（descriptive-only）結果。
+
 ## 目前不存在的東西
 
 - 沒有任何真實（非 synthetic）證據。

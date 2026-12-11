@@ -160,6 +160,20 @@ def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     assert not (case.database_dir / "backups").exists()
 
 
+def test_non_tty_rejection_runs_before_the_freshness_check(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stale_checkout(_tool_name: str, _args: Sequence[str] | None = None) -> int:
+        raise AssertionError("freshness must not run before the terminal check")
+
+    monkeypatch.setattr(merge, "check_main_freshness", stale_checkout)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    before = case.target.read_bytes()
+    assert merge.main(["--source", str(case.source)]) == 1
+    assert "interactive terminal" in capsys.readouterr().err
+    assert case.target.read_bytes() == before
+
+
 def test_no_confirmation_no_backup(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> None:
     before = case.target.read_bytes()
     assert run_interactive(monkeypatch, case, "n") != 0

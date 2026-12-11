@@ -522,7 +522,7 @@ _PRODUCTION_DESCRIPTORS = (
         lifecycle_status=LifecycleStatus.ONLINE,
         executable=True,
         adapter_path=("lottolab.strategies.adapters.biglotto_wave5:BigLottoSixBetClusterAdapter"),
-        min_history=1,
+        min_history=3,
         provenance=(
             "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
             "legacy_source:tools/predict_biglotto_6bets_cluster.py",
@@ -543,7 +543,7 @@ _PRODUCTION_DESCRIPTORS = (
         lifecycle_status=LifecycleStatus.ONLINE,
         executable=True,
         adapter_path=("lottolab.strategies.adapters.biglotto_wave5:BigLottoSevenBetClusterAdapter"),
-        min_history=1,
+        min_history=3,
         provenance=(
             "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
             "legacy_source:tools/predict_biglotto_7bets_cluster.py",
@@ -2341,7 +2341,7 @@ _PRODUCTION_DESCRIPTORS = (
         adapter_path=(
             "lottolab.strategies.adapters.biglotto_apriori:BigLottoAprioriPredictorAdapter"
         ),
-        min_history=1,
+        min_history=9,
         provenance=(
             "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
             "legacy_source:tools/predict_biglotto_apriori.py",

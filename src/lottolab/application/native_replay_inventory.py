@@ -41,7 +41,12 @@ from lottolab.strategies.adapters.biglotto_conditional_te import (
     BigLottoConditionalTEK3Adapter,
     BigLottoConditionalTEK5Adapter,
 )
-from lottolab.strategies.adapters.biglotto_disjoint_repair import DISJOINT_REPAIR_ADAPTER_TYPES
+from lottolab.strategies.adapters.biglotto_disjoint_repair import (
+    DISJOINT_REPAIR_ADAPTER_TYPES,
+    BigLottoAprioriDisjointRepairAdapter,
+    BigLottoSevenBetClusterDisjointRepairAdapter,
+    _BigLottoDisjointRepairAdapter,
+)
 from lottolab.strategies.adapters.biglotto_evolution_bounded import BigLottoBoundedEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_causal import BigLottoCausalEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_strict import BigLottoStrictEvolutionAdapter
@@ -64,6 +69,26 @@ CONDITIONAL_TE_ADAPTERS_BY_K = {
     2: BigLottoConditionalTEK2Adapter,
     3: BigLottoConditionalTEK3Adapter,
     5: BigLottoConditionalTEK5Adapter,
+}
+
+
+class _ReplayAprioriDisjointRepairAdapter(BigLottoAprioriDisjointRepairAdapter):
+    """Replay eligibility for the Apriori parent's earliest causal failures."""
+
+    min_history = 9
+
+
+class _ReplaySevenBetClusterDisjointRepairAdapter(BigLottoSevenBetClusterDisjointRepairAdapter):
+    """Replay eligibility for the seven-bet parent's earliest causal failures."""
+
+    min_history = 3
+
+
+_REPLAY_DISJOINT_OVERRIDES: dict[
+    type[_BigLottoDisjointRepairAdapter], type[_BigLottoDisjointRepairAdapter]
+] = {
+    BigLottoAprioriDisjointRepairAdapter: _ReplayAprioriDisjointRepairAdapter,
+    BigLottoSevenBetClusterDisjointRepairAdapter: _ReplaySevenBetClusterDisjointRepairAdapter,
 }
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
@@ -318,7 +343,9 @@ def native_strategy_inventory(
                 runtime_dependencies
             )
         for repair_adapter_type in DISJOINT_REPAIR_ADAPTER_TYPES:
-            repair_implementation = repair_adapter_type()
+            repair_implementation = _REPLAY_DISJOINT_OVERRIDES.get(
+                repair_adapter_type, repair_adapter_type
+            )()
             fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
                 repair_implementation,
                 algorithm="disjoint_repair",

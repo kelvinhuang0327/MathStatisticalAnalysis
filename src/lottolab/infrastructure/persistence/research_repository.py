@@ -95,6 +95,10 @@ class ResearchConflictError(ResearchRepositoryError):
     """Stored immutable bytes conflict with a recomputed identity."""
 
 
+class ResearchSchemaVersionError(ResearchRepositoryError):
+    """The research store is not at the schema version required by a reader."""
+
+
 @dataclass(frozen=True, slots=True)
 class HistoricalReplayDiscoveryCorpusRows:
     """Raw read-only rows for one target-bounded historical replay corpus."""
@@ -164,12 +168,23 @@ class LiveForecastCurrentResult:
 
 
 class SQLiteResearchRepository:
-    """The only production-authorized SQL writer for research tables."""
+    """The only production-authorized SQL reader and writer for research tables."""
 
     def __init__(self, paths: ResearchDataPaths, *, initialize: bool = True) -> None:
         self._paths = paths
         if initialize:
             initialize_schema(paths)
+
+    @classmethod
+    def for_existing_database(cls, database: str | Path) -> SQLiteResearchRepository:
+        """Build a non-initializing repository for one existing research database."""
+
+        resolved_database = Path(database).expanduser().resolve(strict=True)
+        paths = ResearchDataPaths(
+            data_directory=resolved_database.parent,
+            database=resolved_database,
+        )
+        return cls(paths, initialize=False)
 
     @property
     def paths(self) -> ResearchDataPaths:
@@ -184,6 +199,72 @@ class SQLiteResearchRepository:
                 scope,
             ).fetchone()
         return 0 if row is None else int(row[0])
+
+    def read_immutable_forecast_version(
+        self,
+        *,
+        lottery_type: str,
+        target_draw_number: str,
+        forecast_stream_id: str,
+        version: int,
+    ) -> tuple[sqlite3.Row, ...]:
+        """Read one frozen forecast and its source evidence in a read-only transaction."""
+
+        database = self._paths.database.expanduser().resolve(strict=True)
+        connection = sqlite3.connect(
+            f"{database.as_uri()}?mode=ro",
+            uri=True,
+            timeout=BUSY_TIMEOUT_MS / 1_000,
+            isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            try:
+                schema_version = connection.execute(
+                    "SELECT MAX(version) FROM research_schema_migrations"
+                ).fetchone()
+                if schema_version is None or schema_version[0] != 6:
+                    raise ResearchSchemaVersionError("research database must use Schema v6")
+                rows = connection.execute(
+                    """
+                    SELECT
+                        v.version,
+                        v.run_id,
+                        v.lottery_type,
+                        v.target_draw_number,
+                        v.target_draw_date,
+                        v.forecast_stream_id,
+                        v.provenance_class,
+                        v.original_execution_provenance_status,
+                        v.payload_bytes,
+                        v.payload_sha256,
+                        v.source_payload_sha256,
+                        v.provenance_envelope_json,
+                        v.provenance_envelope_sha256,
+                        v.producer_json,
+                        v.source_execution_json,
+                        r.producer_identity,
+                        r.execution_code_version,
+                        r.source_commit_oid,
+                        r.started_at
+                    FROM research_live_forecast_versions AS v
+                    JOIN research_runs AS r ON r.id = v.run_id
+                    WHERE v.lottery_type = ?
+                      AND v.target_draw_number = ?
+                      AND v.forecast_stream_id = ?
+                      AND v.version = ?
+                    """,
+                    (lottery_type, target_draw_number, forecast_stream_id, version),
+                ).fetchall()
+                connection.commit()
+                return tuple(rows)
+            except BaseException:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
 
     def find_live_request(self, request_id: str, request_sha256: str) -> LiveForecastResult | None:
         with open_database(self._paths, read_only=True) as connection:

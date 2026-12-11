@@ -18,8 +18,11 @@ from typing import cast
 from lottolab.application.replay_official_ranking import exact_portfolio_probability
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
+from lottolab.infrastructure.persistence.research_repository import (
+    ResearchSchemaVersionError,
+    SQLiteResearchRepository,
+)
 
-_RESEARCH_SCHEMA_VERSION = 6
 _SHA256_LENGTH = 64
 
 
@@ -299,50 +302,16 @@ def _read_forecast_version(
     research_db: str | Path, key: ForecastVersionKey
 ) -> _StoredForecast:
     try:
-        with _read_only_transaction(research_db) as connection:
-            schema_version = connection.execute(
-                "SELECT MAX(version) FROM research_schema_migrations"
-            ).fetchone()
-            if schema_version is None or schema_version[0] != _RESEARCH_SCHEMA_VERSION:
-                raise ForecastSettlementError("research database must use Schema v6")
-            rows = connection.execute(
-                """
-                SELECT
-                    v.version,
-                    v.run_id,
-                    v.lottery_type,
-                    v.target_draw_number,
-                    v.target_draw_date,
-                    v.forecast_stream_id,
-                    v.provenance_class,
-                    v.original_execution_provenance_status,
-                    v.payload_bytes,
-                    v.payload_sha256,
-                    v.source_payload_sha256,
-                    v.provenance_envelope_json,
-                    v.provenance_envelope_sha256,
-                    v.producer_json,
-                    v.source_execution_json,
-                    r.producer_identity,
-                    r.execution_code_version,
-                    r.source_commit_oid,
-                    r.started_at
-                FROM research_live_forecast_versions AS v
-                JOIN research_runs AS r ON r.id = v.run_id
-                WHERE v.lottery_type = ?
-                  AND v.target_draw_number = ?
-                  AND v.forecast_stream_id = ?
-                  AND v.version = ?
-                """,
-                (
-                    key.lottery_type,
-                    key.target_draw_number,
-                    key.forecast_stream_id,
-                    key.version,
-                ),
-            ).fetchall()
-    except ForecastSettlementError:
-        raise
+        rows = SQLiteResearchRepository.for_existing_database(
+            research_db
+        ).read_immutable_forecast_version(
+            lottery_type=key.lottery_type,
+            target_draw_number=key.target_draw_number,
+            forecast_stream_id=key.forecast_stream_id,
+            version=key.version,
+        )
+    except ResearchSchemaVersionError as exc:
+        raise ForecastSettlementError("research database must use Schema v6") from exc
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise ForecastSettlementError("could not read the Schema v6 research database") from exc
 

@@ -174,11 +174,13 @@ def test_exact_version_settlement_ignores_newer_pointer_and_preserves_payload_by
             ("115000004", next_date.isoformat(), (1, 4, 7, 13, 22, 34), 9),
         ],
     )
+    database_bytes_before_settlement = repository.paths.database.read_bytes()
     result = settle_live_forecast_version(
         research_db=repository.paths.database,
         draw_db=draw_db,
         key=_key("115000003", 1),
     )
+    assert repository.paths.database.read_bytes() == database_bytes_before_settlement
     with sqlite3.connect(repository.paths.database) as connection:
         after = connection.execute(
             "SELECT payload_bytes FROM research_live_forecast_versions WHERE run_id = ?",

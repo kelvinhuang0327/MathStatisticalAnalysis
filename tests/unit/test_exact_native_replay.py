@@ -17,11 +17,9 @@ from typing import cast
 
 import pytest
 
-from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.use_cases.replay_exact_native_targets import (
     catalog_freeze,
     causal_row,
-    load_authoritative_draws,
     replay_cell,
     runtime_bindings,
 )
@@ -42,13 +40,18 @@ from lottolab.evidence.exact_native_replay_manifest import (
     canonical_json_bytes,
     history_fingerprint,
 )
-from lottolab.infrastructure.persistence.draw_schema import resolve_local_data_paths
 
 FIXTURE_PATH = (
     Path(__file__).resolve().parents[1]
     / "fixtures"
     / "replay"
-    / "biglotto_exact_native_115000083_parity_slice.jsonl"
+    / "biglotto_exact_native_115000011_parity_slice.jsonl"
+)
+DRAW_HISTORY_FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "fixtures"
+    / "replay"
+    / "biglotto_selection_draws_115000011.jsonl"
 )
 RUN_ID = "B649_K5_K10_K20_EXACT_NATIVE_EXPERIMENT_115000011_R1"
 MAX_VISIBLE_DRAW = "115000011"
@@ -56,22 +59,27 @@ EXPECTED_MAIN_NUMBERS = (4, 12, 24, 25, 39, 48)
 EXPECTED_SPECIAL_NUMBER = 9
 
 
-def _draw_data_path() -> Path:
-    return resolve_local_data_paths().database
-
-
-draw_authority_present = pytest.mark.skipif(
-    not _draw_data_path().is_file(),
-    reason="the real LottoLab draw-authority database is not present on this machine",
-)
+def _selection_draws() -> tuple[Draw, ...]:
+    draws: list[Draw] = []
+    with DRAW_HISTORY_FIXTURE_PATH.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = cast(dict[str, object], json.loads(line))
+            draws.append(
+                Draw(
+                    draw_number=cast(str, row["draw_number"]),
+                    draw_date=date.fromisoformat(cast(str, row["draw_date"])),
+                    main_numbers=tuple(cast(list[int], row["main_numbers"])),
+                    special_number=cast(int, row["special_number"]),
+                )
+            )
+    return tuple(draws)
 
 
 def _current_universe() -> tuple[Draw, ...]:
-    loaded_draws, _authority = load_authoritative_draws(
-        _draw_data_path(), mode=DrawReadMode.EXPERIMENT
-    )
     return freeze_visible_draws(
-        loaded_draws,
+        _selection_draws(),
         max_visible_draw=MAX_VISIBLE_DRAW,
         expected_main_numbers=EXPECTED_MAIN_NUMBERS,
         expected_special_number=EXPECTED_SPECIAL_NUMBER,
@@ -401,9 +409,14 @@ def test_history_fingerprint_matches_fixtures_empty_history_row() -> None:
     assert history_fingerprint(()) == first_row["causal_history_fingerprint"]
 
 
-@pytest.mark.real_draw_authority_db
-@pytest.mark.readonly_draw_authority_db
-@draw_authority_present
+def test_selection_draw_fixture_stops_at_the_experiment_boundary() -> None:
+    draws = _selection_draws()
+
+    assert len(draws) == 2093
+    assert draws[-1].draw_number == MAX_VISIBLE_DRAW
+    assert all(int(draw.draw_number) <= int(MAX_VISIBLE_DRAW) for draw in draws)
+
+
 def test_replay_cell_is_deterministic_across_repeated_calls() -> None:
     descriptors, _universe = catalog_freeze()
     bindings = runtime_bindings(descriptors)
@@ -461,9 +474,6 @@ def test_all_seven_bindings_load_without_error() -> None:
 # --- monkeypatch unreachability ----------------------------------------------
 
 
-@pytest.mark.real_draw_authority_db
-@pytest.mark.readonly_draw_authority_db
-@draw_authority_present
 def test_evolution_engine_monkeypatch_targets_unreachable_over_fixture() -> None:
     """Falsifiable sentinel trace: every symbol the donor's
     ``_apply_runtime_optimizations()`` historically rebound on

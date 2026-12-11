@@ -39,7 +39,6 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
-SCHEDULER_DATABASE = Path.home() / "Library/Application Support/LottoLab/lottolab.db"
 SCHEDULER_SOURCE_NAME = "official_scheduler_database"
 OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
 PROJECT_DATABASE_SOURCE_NAME = "project_canonical_database"
@@ -115,6 +114,11 @@ def _project_root() -> Path:
         text=True,
     ).strip()
     return Path(common_directory).resolve().parent
+
+
+def _scheduler_database_path() -> Path:
+    """Resolve the scheduler database location only for scheduler operations."""
+    return Path.home() / "Library/Application Support/LottoLab/lottolab.db"
 
 
 def compare(
@@ -917,7 +921,7 @@ def main() -> int:
                 or target.resolve() != canonical_source
             ):
                 raise ValueError("source must be the canonical project lottolab.db file")
-            scheduler_path = SCHEDULER_DATABASE
+            scheduler_path = _scheduler_database_path()
             if not args.execute:
                 _, _, conflicts, scheduler_only = report_project_to_scheduler(
                     target,
@@ -943,7 +947,7 @@ def main() -> int:
                 or target.resolve() != canonical_target
             ):
                 raise ValueError("write target must be the canonical lottolab.db file")
-            scheduler_path = SCHEDULER_DATABASE
+            scheduler_path = _scheduler_database_path()
             count, backup = relabel_source(
                 args.relabel_source,
                 target,

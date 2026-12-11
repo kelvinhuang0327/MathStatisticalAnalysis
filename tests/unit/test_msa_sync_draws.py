@@ -297,7 +297,7 @@ def test_default_direction_previews_project_to_scheduler(
     source, scheduler = _scheduler_sync_databases(tmp_path)
     monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
     monkeypatch.setattr(sync, "project_database_directory", lambda: source.parent)
-    monkeypatch.setattr(sync, "SCHEDULER_DATABASE", scheduler)
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler)
     source_before = _digest(source)
     before = _digest(scheduler)
 
@@ -318,7 +318,7 @@ def test_sync_scheduler_preview_is_read_only(
     source, scheduler = _scheduler_sync_databases(tmp_path)
     monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
     monkeypatch.setattr(sync, "project_database_directory", lambda: source.parent)
-    monkeypatch.setattr(sync, "SCHEDULER_DATABASE", scheduler)
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler)
     source_before = _digest(source)
     before = _digest(scheduler)
 
@@ -432,7 +432,7 @@ def test_relabel_option_previews_without_writing_by_default(
     )
     scheduler_path.parent.mkdir(parents=True)
     _staged(scheduler_path, {})
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler_path)
     before_bytes = target.read_bytes()
     before_stat = target.stat()
 

@@ -63,6 +63,8 @@ def _evaluation_payload(evaluation: ReplayEvaluation) -> JsonObject:
         payload.pop("historical_rule_id", None)
     if evaluation.scorer_version is None:
         payload.pop("scorer_version", None)
+    if evaluation.prize_rule_version is None:
+        payload.pop("prize_rule_version", None)
     return payload
 
 

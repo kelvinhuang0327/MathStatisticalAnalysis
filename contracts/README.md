@@ -1,6 +1,14 @@
 # API 契約
 
-`openapi.json` 是前後端之間的機器可驗契約，由 FastAPI 匯出：
+`openapi.json` 是前後端之間的機器可驗契約，由 FastAPI 匯出。一個指令重生契約與前端型別（`--check` 只檢查、不寫檔，過期時回傳 1）：
+
+```bash
+uv run python tools/msa_regen_snapshots.py
+uv run python tools/msa_regen_snapshots.py --check
+uv run python tools/msa_regen_snapshots.py --check --shards   # 另外檢查 CI 測試分片
+```
+
+等同於以下兩步：
 
 ```bash
 uv run python -c "import json; from lottolab.interfaces.api.app import create_app; \

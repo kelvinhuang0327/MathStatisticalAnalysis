@@ -865,9 +865,6 @@ def _activate_single_version_cohorts(
 
 
 def main(argv: list[str] | None = None) -> int:
-    freshness_status = check_main_freshness("msa_merge", argv)
-    if freshness_status:
-        return freshness_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
@@ -906,6 +903,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--execute requires --activate-single-version-cohorts")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    plain_merge = args.source is not None and not args.check
+    if plain_merge and not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    # Argument and terminal rejections above write nothing, so they run before
+    # the freshness check, which keeps their tests independent of origin/main.
+    freshness_status = check_main_freshness("msa_merge", argv)
+    if freshness_status:
+        return freshness_status
     if args.check and args.source is not None:
         try:
             return _run_source_preflight(args.source)

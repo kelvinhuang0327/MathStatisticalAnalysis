@@ -38,18 +38,25 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
     origin = tmp_path / "origin.git"
     primary = tmp_path / "primary"
     primary.mkdir()
-    git("init", "--bare", str(origin), cwd=tmp_path)
+    git("init", "--bare", "-b", "main", str(origin), cwd=tmp_path)
     git("init", "-b", "main", str(primary), cwd=tmp_path)
-    git("config", "user.name", "Test User", cwd=primary)
-    git("config", "user.email", "test@example.invalid", cwd=primary)
     tools_dir = primary / "tools"
     tools_dir.mkdir()
     shutil.copyfile(UPDATE_MAIN_SOURCE, tools_dir / "msa_update_main.py")
     (primary / "tracked.txt").write_text("base\n", encoding="utf-8")
     git("add", ".", cwd=primary)
-    git("commit", "-m", "base", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "base",
+        cwd=primary,
+    )
     git("remote", "add", "origin", str(origin), cwd=primary)
-    git("push", "-u", "origin", "main", cwd=primary)
+    git("push", "-u", "origin", "HEAD:refs/heads/main", cwd=primary)
     git("fetch", "origin", cwd=primary)
     return primary, origin
 
@@ -57,12 +64,19 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
 def advance_origin(tmp_path: Path, origin: Path, filename: str = "remote.txt") -> str:
     clone = tmp_path / "remote-writer"
     git("clone", str(origin), str(clone), cwd=tmp_path)
-    git("config", "user.name", "Test User", cwd=clone)
-    git("config", "user.email", "test@example.invalid", cwd=clone)
     (clone / filename).write_text("from origin\n", encoding="utf-8")
     git("add", filename, cwd=clone)
-    git("commit", "-m", "advance origin", cwd=clone)
-    git("push", "origin", "main", cwd=clone)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "advance origin",
+        cwd=clone,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=clone)
     return git("rev-parse", "HEAD", cwd=clone)
 
 
@@ -233,7 +247,16 @@ def test_diverged_checkout_is_untouched(tmp_path: Path) -> None:
     primary, origin = init_repo(tmp_path)
     (primary / "local.txt").write_text("local branch\n", encoding="utf-8")
     git("add", "local.txt", cwd=primary)
-    git("commit", "-m", "local only", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "local only",
+        cwd=primary,
+    )
     local_head = git("rev-parse", "HEAD", cwd=primary)
     advance_origin(tmp_path, origin)
     git("fetch", "origin", cwd=primary)

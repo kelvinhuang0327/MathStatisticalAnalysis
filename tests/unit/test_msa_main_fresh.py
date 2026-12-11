@@ -156,6 +156,25 @@ def test_official_write_entrypoints_stop_on_stale_primary(
 
     for module in (msa_delete, msa_merge, msa_promote):
         monkeypatch.setattr(module, "check_main_freshness", check_temp_checkout)
+    # Argument and terminal checks run first, so present valid arguments and an
+    # interactive terminal to reach the freshness gate of each write path.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "msa_promote",
+            "--strategy",
+            "unused",
+            "--registration-date",
+            "2026-12-09",
+            "--source",
+            "/unused/source.json",
+            "--tickets",
+            "/unused/tickets.jsonl",
+        ],
+    )
 
     assert msa_delete.main(["--execute", "/unused/target"], runtime=runtime) == 2
     assert msa_merge.main(["--source", "/unused/stage.sqlite3"]) == 2

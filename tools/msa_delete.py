@@ -30,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -59,6 +60,7 @@ _REGENERABLE_CACHE_DIRECTORIES = frozenset(
 )
 _MERGE_PENDING_NAME = "MERGE_PENDING.json"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CONFIRMATION_TIMEOUT_SECONDS = 30 * 60
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -74,6 +76,13 @@ class Runtime:
     main_checkout: Path | None = None
     origin_ref: str = DEFAULT_ORIGIN_REF
     command_runner: CommandRunner | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionGuardSnapshot:
+    delete_script_sha256: str | None
+    protected_paths_sha256: str | None
+    main_head: str | None
 
 
 @dataclass(frozen=True)
@@ -212,11 +221,113 @@ def default_runtime() -> Runtime:
     )
 
 
+def _runtime_git_revision(runtime: Runtime, revision: str) -> str | None:
+    checkout = runtime.main_checkout or runtime.repo
+    runner = runtime.command_runner or _default_command_runner
+    result = runner(
+        ["git", "-c", "core.fsmonitor=false", "rev-parse", "--verify", revision],
+        cwd=checkout,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def _capture_file_sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _capture_execution_guard(runtime: Runtime) -> ExecutionGuardSnapshot:
+    return ExecutionGuardSnapshot(
+        delete_script_sha256=_capture_file_sha256(
+            runtime.repo / "tools/msa_delete.py"
+        ),
+        protected_paths_sha256=_capture_file_sha256(runtime.protected_file),
+        main_head=_runtime_git_revision(runtime, "HEAD"),
+    )
+
+
+def _recheck_execution_guard(
+    runtime: Runtime, initial: ExecutionGuardSnapshot, output: TextIO
+) -> str | None:
+    main_checkout = runtime.main_checkout or runtime.repo
+    freshness_status = check_main_freshness(
+        "msa_delete",
+        ["--execute"],
+        repo_path=main_checkout,
+        stdout=output,
+        stderr=output,
+    )
+    current = _capture_execution_guard(runtime)
+    reasons: list[str] = []
+
+    if initial.delete_script_sha256 is None or current.delete_script_sha256 is None:
+        reasons.append("無法讀取 tools/msa_delete.py 的 SHA-256")
+    elif current.delete_script_sha256 != initial.delete_script_sha256:
+        reasons.append("tools/msa_delete.py 的 SHA-256 在確認期間改變")
+
+    if initial.protected_paths_sha256 is None or current.protected_paths_sha256 is None:
+        reasons.append("無法讀取 tools/protected_paths.txt 的 SHA-256")
+    elif current.protected_paths_sha256 != initial.protected_paths_sha256:
+        reasons.append("tools/protected_paths.txt 的 SHA-256 在確認期間改變")
+
+    if initial.main_head is None or current.main_head is None:
+        reasons.append("無法讀取主 checkout 的 HEAD")
+    elif current.main_head != initial.main_head:
+        reasons.append("主 checkout 的 HEAD 在確認期間改變")
+
+    origin_head = _runtime_git_revision(runtime, runtime.origin_ref)
+    if current.main_head is None or origin_head is None:
+        reasons.append(f"無法確認主 checkout HEAD 與 {runtime.origin_ref}")
+    elif current.main_head != origin_head:
+        reasons.append(f"主 checkout HEAD 不等於 {runtime.origin_ref}")
+
+    if freshness_status != 0:
+        reasons.append("重新 freshness 檢查未通過")
+
+    if not reasons:
+        return None
+    return "；".join(reasons) + "；請重新預覽後再執行。"
+
+
+def _read_confirmation(input_stream: TextIO) -> str | None:
+    """Read one confirmation line, returning None when the prompt expires."""
+    completed = threading.Event()
+    result: dict[str, str | Exception] = {}
+
+    def read_line() -> None:
+        try:
+            result["line"] = input_stream.readline()
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            completed.set()
+
+    threading.Thread(target=read_line, daemon=True).start()
+    if not completed.wait(CONFIRMATION_TIMEOUT_SECONDS):
+        return None
+    error = result.get("error")
+    if isinstance(error, Exception):
+        raise error
+    line = result.get("line")
+    return line if isinstance(line, str) else ""
+
+
 class DeleteManager:
     """Safety checks and actions, with runtime paths injectable for tests."""
 
-    def __init__(self, runtime: Runtime):
+    def __init__(
+        self,
+        runtime: Runtime,
+        execution_guard: ExecutionGuardSnapshot | None = None,
+    ):
         self.runtime = runtime
+        self.execution_guard = execution_guard
         self.command_runner = runtime.command_runner or _default_command_runner
         self.recent_conversation_paths: set[str] = set()
         self._recent_conversation_targets: set[str] = set()
@@ -289,6 +400,7 @@ class DeleteManager:
     ) -> int:
         input_stream = stdin or sys.stdin
         output_stream = stdout or sys.stdout
+        execution_guard = self.execution_guard or _capture_execution_guard(self.runtime)
         decision = self.evaluate(target)
 
         if execute and not _is_interactive(input_stream):
@@ -309,7 +421,22 @@ class DeleteManager:
 
         output_stream.write("請輸入 y 確認執行：")
         output_stream.flush()
-        if input_stream.readline().strip() != "y":
+        confirmation = _read_confirmation(input_stream)
+        if confirmation is None:
+            expired = Decision(
+                allowed=False,
+                target=decision.target,
+                path=decision.path,
+                action=decision.action,
+                size_bytes=decision.size_bytes,
+                reason=(
+                    f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；"
+                    "沒有變更目標。"
+                ),
+            )
+            self._print_result(expired, output_stream)
+            return self._record(expired, "CONFIRMATION_TIMED_OUT")
+        if confirmation.strip() != "y":
             declined = Decision(
                 allowed=False,
                 target=decision.target,
@@ -320,6 +447,21 @@ class DeleteManager:
             )
             self._print_result(declined, output_stream)
             return self._record(declined, "CONFIRMATION_DECLINED")
+
+        guard_reason = _recheck_execution_guard(
+            self.runtime, execution_guard, output_stream
+        )
+        if guard_reason is not None:
+            stale = Decision(
+                allowed=False,
+                target=decision.target,
+                path=decision.path,
+                action=decision.action,
+                size_bytes=decision.size_bytes,
+                reason=guard_reason,
+            )
+            self._print_result(stale, output_stream)
+            return self._record(stale, "BLOCKED_ON_RECHECK")
 
         # Rebuild every protection source after confirmation, immediately before action.
         current = self.evaluate(target)
@@ -1798,7 +1940,26 @@ def _execute_batch(
 
     output.write("請輸入一次小寫 y 確認執行整批：")
     output.flush()
-    if input_stream.readline().strip() != "y":
+    confirmation = _read_confirmation(input_stream)
+    if confirmation is None:
+        reason = (
+            f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；整批沒有變更目標。"
+        )
+        for target, decision in allowed_targets:
+            if not _record_batch_block(
+                manager,
+                target,
+                reason,
+                output,
+                result="CONFIRMATION_TIMED_OUT",
+                size_bytes=decision.size_bytes,
+            ):
+                output.write("紀錄失敗；整批停止。\n")
+                return 2
+        output.write("確認逾時；整批未執行。\n")
+        output.flush()
+        return 1
+    if confirmation.strip() != "y":
         for target, decision in allowed_targets:
             if not _record_batch_block(
                 manager,
@@ -1811,6 +1972,26 @@ def _execute_batch(
                 output.write("紀錄失敗；整批停止。\n")
                 return 2
         output.write("未輸入小寫 y；整批未執行。\n")
+        output.flush()
+        return 1
+
+    execution_guard = manager.execution_guard or _capture_execution_guard(
+        manager.runtime
+    )
+    guard_reason = _recheck_execution_guard(manager.runtime, execution_guard, output)
+    if guard_reason is not None:
+        for target, decision in allowed_targets:
+            if not _record_batch_block(
+                manager,
+                target,
+                guard_reason,
+                output,
+                result="BLOCKED_ON_RECHECK",
+                size_bytes=decision.size_bytes,
+            ):
+                output.write("紀錄失敗；整批停止。\n")
+                return 2
+        output.write("確認後 freshness 檢查未通過；整批未執行，請重新預覽。\n")
         output.flush()
         return 1
 
@@ -1945,11 +2126,12 @@ def _run_batch(
     *,
     execute: bool,
     runtime: Runtime,
+    execution_guard: ExecutionGuardSnapshot,
     stdin: TextIO,
     stdout: TextIO,
 ) -> int:
     targets, list_snapshot = _read_target_list(list_path)
-    manager = DeleteManager(runtime)
+    manager = DeleteManager(runtime, execution_guard)
     manager.prepare_recent_conversation_paths(targets)
     recency_observed_ns = time.time_ns()
     for target in targets:
@@ -2019,17 +2201,25 @@ def main(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> int:
-    freshness_status = check_main_freshness("msa_delete", argv)
+    action_args = list(sys.argv[1:] if argv is None else argv)
+    active_runtime = runtime or default_runtime()
+    input_stream = stdin or sys.stdin
+    output_stream = stdout or sys.stdout
+    execution_guard = _capture_execution_guard(active_runtime)
+    freshness_status = check_main_freshness(
+        "msa_delete",
+        action_args,
+        repo_path=active_runtime.main_checkout or active_runtime.repo,
+        stdout=output_stream,
+        stderr=output_stream,
+    )
     if freshness_status:
         return freshness_status
     parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
     parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
     parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
     parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
-    args = parser.parse_args(argv)
-    input_stream = stdin or sys.stdin
-    output_stream = stdout or sys.stdout
-    active_runtime = runtime or default_runtime()
+    args = parser.parse_args(action_args)
     if args.from_list is not None:
         if args.target is not None:
             parser.error("不能同時使用 --from-list 和單一目標。")
@@ -2038,6 +2228,7 @@ def main(
                 args.from_list,
                 execute=args.execute,
                 runtime=active_runtime,
+                execution_guard=execution_guard,
                 stdin=input_stream,
                 stdout=output_stream,
             )
@@ -2046,7 +2237,7 @@ def main(
             return 2
     if args.target is None:
         parser.error("必須指定一個目標或 --from-list。")
-    return DeleteManager(active_runtime).run(
+    return DeleteManager(active_runtime, execution_guard).run(
         args.target,
         execute=args.execute,
         stdin=input_stream,

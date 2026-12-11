@@ -17,6 +17,7 @@ from lottolab.application.live_forecast_settlement import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.research_live_forecast import NATIVE_STREAM
+from lottolab.infrastructure.persistence.research_repository import SQLiteResearchRepository
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -52,8 +53,7 @@ def _render_text(result: LiveForecastSettlement) -> str:
             (
                 f"draw_date: {result.draw_date}",
                 f"any_prize: {result.any_prize}",
-                "exact_portfolio_probability: "
-                f"{probability.numerator}/{probability.denominator}"
+                f"exact_portfolio_probability: {probability.numerator}/{probability.denominator}"
                 if probability is not None
                 else "exact_portfolio_probability: unavailable",
             )
@@ -65,6 +65,7 @@ def _render_text(result: LiveForecastSettlement) -> str:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        forecast_repository = SQLiteResearchRepository.for_existing_database(args.research_db)
         key = ForecastVersionKey(
             lottery_type=args.lottery_type,
             target_draw_number=args.target_draw,
@@ -72,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
             version=args.version,
         )
         result = settle_live_forecast_version(
-            research_db=args.research_db,
+            forecast_repository=forecast_repository,
             draw_db=args.draw_db,
             key=key,
         )

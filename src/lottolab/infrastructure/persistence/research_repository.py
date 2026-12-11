@@ -1079,9 +1079,7 @@ class SQLiteResearchRepository:
         )
 
     # INTENT: Provide canonical research repository reader for consensus candidate authorities
-    def get_consensus_candidate_authority(
-        self, candidate_ref: str
-    ) -> dict[str, object] | None:
+    def get_consensus_candidate_authority(self, candidate_ref: str) -> dict[str, object] | None:
         """Fetch an admitted consensus candidate record by candidate_ref."""
         with open_database(self._paths, read_only=True) as connection:
             row = connection.execute(

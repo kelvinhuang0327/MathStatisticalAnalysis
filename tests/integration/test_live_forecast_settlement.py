@@ -176,7 +176,7 @@ def test_exact_version_settlement_ignores_newer_pointer_and_preserves_payload_by
     )
     database_bytes_before_settlement = repository.paths.database.read_bytes()
     result = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key("115000003", 1),
     )
@@ -250,17 +250,17 @@ def test_unavailable_draw_and_rule_o_boundary_are_reported_exactly(
     )
 
     old_result = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key(old_target, 1),
     )
     new_result = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key(new_target, 2),
     )
     missing_result = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key(missing_target, 3),
     )
@@ -312,12 +312,12 @@ def test_repeated_settlement_is_idempotent_and_summary_stays_descriptive(
         [(target, target_date.isoformat(), (1, 4, 7, 13, 22, 34), 9)],
     )
     first = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key(target, 1),
     )
     second = settle_live_forecast_version(
-        research_db=repository.paths.database,
+        forecast_repository=repository,
         draw_db=draw_db,
         key=_key(target, 1),
     )

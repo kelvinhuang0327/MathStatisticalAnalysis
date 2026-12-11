@@ -13,15 +13,11 @@ from datetime import date
 from enum import StrEnum
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from lottolab.application.replay_official_ranking import exact_portfolio_probability
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
-from lottolab.infrastructure.persistence.research_repository import (
-    ResearchSchemaVersionError,
-    SQLiteResearchRepository,
-)
 
 _SHA256_LENGTH = 64
 
@@ -218,6 +214,17 @@ class _StoredForecast:
     execution_source_identity: dict[str, object]
 
 
+class LiveForecastVersionReader(Protocol):
+    def read_immutable_forecast_version(
+        self,
+        *,
+        lottery_type: str,
+        target_draw_number: str,
+        forecast_stream_id: str,
+        version: int,
+    ) -> tuple[sqlite3.Row, ...]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _DrawOutcome:
     draw_date: str
@@ -278,9 +285,8 @@ def _required_text(value: object, field: str) -> str:
 
 def _required_sha256(value: object, field: str) -> str:
     text = _required_text(value, field)
-    if (
-        len(text) != _SHA256_LENGTH
-        or any(character not in "0123456789abcdef" for character in text)
+    if len(text) != _SHA256_LENGTH or any(
+        character not in "0123456789abcdef" for character in text
     ):
         raise ForecastSettlementError(f"stored {field} is not a SHA-256 digest")
     return text
@@ -299,19 +305,17 @@ def _decode_json_object(value: object, field: str) -> dict[str, object]:
 
 
 def _read_forecast_version(
-    research_db: str | Path, key: ForecastVersionKey
+    version_reader: LiveForecastVersionReader, key: ForecastVersionKey
 ) -> _StoredForecast:
     try:
-        rows = SQLiteResearchRepository.for_existing_database(
-            research_db
-        ).read_immutable_forecast_version(
+        rows = version_reader.read_immutable_forecast_version(
             lottery_type=key.lottery_type,
             target_draw_number=key.target_draw_number,
             forecast_stream_id=key.forecast_stream_id,
             version=key.version,
         )
-    except ResearchSchemaVersionError as exc:
-        raise ForecastSettlementError("research database must use Schema v6") from exc
+    except RuntimeError as exc:
+        raise ForecastSettlementError(str(exc)) from exc
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise ForecastSettlementError("could not read the Schema v6 research database") from exc
 
@@ -344,9 +348,7 @@ def _read_forecast_version(
         raise ForecastSettlementError("stored forecast source payload hash does not match payload")
 
     envelope = _decode_json_object(row[11], "provenance_envelope_json")
-    provenance_envelope_sha256 = _required_sha256(
-        row[12], "provenance_envelope_sha256"
-    )
+    provenance_envelope_sha256 = _required_sha256(row[12], "provenance_envelope_sha256")
     if _json_sha256(envelope) != provenance_envelope_sha256:
         raise ForecastSettlementError("stored provenance envelope hash does not match its content")
 
@@ -432,9 +434,7 @@ def _stored_tickets(payload_bytes: bytes) -> tuple[_StoredTicket, ...]:
                         strategy_id=strategy_id,
                         strategy_version=strategy_version,
                         position=position,
-                        main_numbers=_decode_ticket_numbers(
-                            position_row.get("numbers"), ticket_id
-                        ),
+                        main_numbers=_decode_ticket_numbers(position_row.get("numbers"), ticket_id),
                     )
                 )
     elif isinstance(payload.get("buckets"), list):
@@ -530,7 +530,7 @@ def _fraction_payload(value: Fraction) -> dict[str, str]:
 
 def settle_live_forecast_version(
     *,
-    research_db: str | Path,
+    forecast_repository: LiveForecastVersionReader,
     draw_db: str | Path,
     key: ForecastVersionKey,
 ) -> LiveForecastSettlement:
@@ -538,7 +538,7 @@ def settle_live_forecast_version(
 
     if key.lottery_type != LotteryType.BIG_LOTTO.value:
         raise ForecastSettlementError("exact portfolio settlement currently supports BIG_LOTTO")
-    stored = _read_forecast_version(research_db, key)
+    stored = _read_forecast_version(forecast_repository, key)
     tickets = _stored_tickets(stored.payload)
     repeated_ticket_count = _repeat_count(tickets)
     forecast_snapshot_sha256 = _json_sha256(

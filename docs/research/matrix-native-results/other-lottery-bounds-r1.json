@@ -1,0 +1,154 @@
+{
+  "payload": {
+    "task_id": "OTHER_LOTTERY_OPTIMA_AND_UPPER_BOUNDS_R1",
+    "event": "ANY_OFFICIAL_PRIZE",
+    "status": "SMALL_K_OPTIMA_PROVEN_LARGER_K_UPPER_BOUNDS",
+    "games": {
+      "DAILY_539": {
+        "outcome_count": 575757,
+        "single_ticket_outcomes": 65621,
+        "disjoint_pair_outcomes": 3100,
+        "proven_optima": [
+          {
+            "ticket_count": 1,
+            "optimum_outcomes": 65621,
+            "optimum_probability": "65621/575757"
+          },
+          {
+            "ticket_count": 2,
+            "optimum_outcomes": 128142,
+            "optimum_probability": "2034/9139"
+          },
+          {
+            "ticket_count": 3,
+            "optimum_outcomes": 187563,
+            "optimum_probability": "62521/191919"
+          },
+          {
+            "ticket_count": 4,
+            "optimum_outcomes": 243884,
+            "optimum_probability": "12836/30303"
+          },
+          {
+            "ticket_count": 5,
+            "optimum_outcomes": 297105,
+            "optimum_probability": "99035/191919"
+          },
+          {
+            "ticket_count": 6,
+            "optimum_outcomes": 347226,
+            "optimum_probability": "115742/191919"
+          },
+          {
+            "ticket_count": 7,
+            "optimum_outcomes": 394247,
+            "optimum_probability": "56321/82251"
+          }
+        ],
+        "upper_bounds": [
+          {
+            "ticket_count": 8,
+            "k_max": 3,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 444844,
+            "upper_bound_probability": "444844/575757",
+            "best_known_outcomes": 432632,
+            "best_known_probability": "432632/575757",
+            "gap_outcomes": 12212
+          },
+          {
+            "ticket_count": 9,
+            "k_max": 5,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 497541,
+            "upper_bound_probability": "165847/191919",
+            "best_known_outcomes": 450720,
+            "best_known_probability": "50080/63973",
+            "gap_outcomes": 46821
+          },
+          {
+            "ticket_count": 10,
+            "k_max": 8,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 551155,
+            "upper_bound_probability": "551155/575757",
+            "best_known_outcomes": 470091,
+            "best_known_probability": "156697/191919",
+            "gap_outcomes": 81064
+          }
+        ]
+      },
+      "POWER_LOTTO": {
+        "outcome_count": 22085448,
+        "single_ticket_outcomes": 2602320,
+        "disjoint_pair_outcomes": 102002,
+        "proven_optima": [
+          {
+            "ticket_count": 1,
+            "optimum_outcomes": 2602320,
+            "optimum_probability": "15490/131461"
+          },
+          {
+            "ticket_count": 2,
+            "optimum_outcomes": 5102638,
+            "optimum_probability": "2551319/11042724"
+          },
+          {
+            "ticket_count": 3,
+            "optimum_outcomes": 7500954,
+            "optimum_probability": "1250159/3680908"
+          },
+          {
+            "ticket_count": 4,
+            "optimum_outcomes": 9797268,
+            "optimum_probability": "816439/1840454"
+          },
+          {
+            "ticket_count": 5,
+            "optimum_outcomes": 11991580,
+            "optimum_probability": "2997895/5521362"
+          },
+          {
+            "ticket_count": 6,
+            "optimum_outcomes": 14083890,
+            "optimum_probability": "2347315/3680908"
+          }
+        ],
+        "upper_bounds": [
+          {
+            "ticket_count": 7,
+            "k_max": 4,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 16326202,
+            "upper_bound_probability": "8163101/11042724",
+            "best_known_outcomes": 15834300,
+            "best_known_probability": "1319525/1840454",
+            "gap_outcomes": 491902
+          },
+          {
+            "ticket_count": 8,
+            "k_max": 6,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 18594985,
+            "upper_bound_probability": "18594985/22085448",
+            "best_known_outcomes": 17423712,
+            "best_known_probability": "725988/920227",
+            "gap_outcomes": 1171273
+          },
+          {
+            "ticket_count": 9,
+            "k_max": 8,
+            "binding": "removal_kmax",
+            "upper_bound_outcomes": 20873875,
+            "upper_bound_probability": "5875/6216",
+            "best_known_outcomes": 18094143,
+            "best_known_probability": "6031381/7361816",
+            "gap_outcomes": 2779732
+          }
+        ]
+      }
+    },
+    "check_command": "PYTHONPATH=src python -m lottolab.research.other_lottery_bounds_r1 --check"
+  },
+  "payload_sha256": "d9407d68b9e190ebbe525792aaccddc66c93a619b43d73e2f435d303b3684e02"
+}

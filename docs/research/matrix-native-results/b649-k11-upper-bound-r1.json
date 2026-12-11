@@ -23,10 +23,10 @@
     ],
     "upper_bound_outcomes": 193824477,
     "upper_bound_probability": "839067/2603048",
-    "best_known_outcomes": 191096689,
-    "best_known_probability": "580841/1827672",
-    "best_known_source": "src/lottolab/application/biglotto_best_layout.py",
-    "gap_outcomes": 2727788,
+    "best_known_outcomes": 191284450,
+    "best_known_probability": "13663175/42950292",
+    "best_known_source": "src/lottolab/application/biglotto_searched_layouts.py",
+    "gap_outcomes": 2540027,
     "previous_simple_bounds_outcomes": {
       "opt10_plus_single": 194957077,
       "eleven_tenths_opt10": 193980209,
@@ -34,5 +34,5 @@
     },
     "check_command": "PYTHONPATH=src python -m lottolab.research.b649_k11_upper_bound_r1 --check"
   },
-  "payload_sha256": "7081a316ee2ab09193ff9ece8faa918288056f235301cb8fe952fbf1fa5c3e0c"
+  "payload_sha256": "5411a25df367f90d1cc6a6686d49eec901200baf46b3e207fdb53c1b01955e5b"
 }

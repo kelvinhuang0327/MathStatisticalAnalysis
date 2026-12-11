@@ -66,7 +66,7 @@ K10_CERTIFICATE = f"{RESULTS}/b649-k10-global-optimum-proof-certificate-r1.json"
 TICKET_COUNT = 11
 K10_OPTIMUM_OUTCOMES = 176_345_645
 # biglotto_best_layout K11, pinned in tests/unit/test_biglotto_layout_catalog.py.
-K11_BEST_KNOWN_PROBABILITY = Fraction(580841, 1827672)
+K11_BEST_KNOWN_PROBABILITY = Fraction(13663175, 42950292)
 
 CHECK_COMMAND = "PYTHONPATH=src python -m lottolab.research.b649_k11_upper_bound_r1 --check"
 
@@ -165,7 +165,7 @@ def certificate_payload() -> dict[str, Any]:
         "upper_bound_probability": str(Fraction(bound, total)),
         "best_known_outcomes": best,
         "best_known_probability": str(K11_BEST_KNOWN_PROBABILITY),
-        "best_known_source": "src/lottolab/application/biglotto_best_layout.py",
+        "best_known_source": "src/lottolab/application/biglotto_searched_layouts.py",
         "gap_outcomes": bound - best,
         "previous_simple_bounds_outcomes": {
             "opt10_plus_single": K10_OPTIMUM_OUTCOMES + OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES,

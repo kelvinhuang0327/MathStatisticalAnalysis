@@ -9,7 +9,7 @@
       "k10_optimum_outcomes": 176345645,
       "k11_certificate": {
         "path": "docs/research/matrix-native-results/b649-k11-upper-bound-r1.json",
-        "sha256": "44077f54ce42298738ce03da12f9491ad85c2028c182151387a49447596036dd"
+        "sha256": "4a1a3a7eef296061b09355f4863defd52924a718f5dbdffbb3bf1bc22d57a5c0"
       },
       "full_support_lemma": "src/lottolab/research/b649_k1_k8_global_optimality.py"
     },
@@ -28,9 +28,9 @@
         "binding": "removal_kmax",
         "upper_bound_outcomes": 193824477,
         "upper_bound_probability": "839067/2603048",
-        "best_known_outcomes": 191096689,
-        "best_known_probability": "580841/1827672",
-        "gap_outcomes": 2727788
+        "best_known_outcomes": 191284450,
+        "best_known_probability": "13663175/42950292",
+        "gap_outcomes": 2540027
       },
       {
         "ticket_count": 12,
@@ -38,9 +38,9 @@
         "binding": "removal_kmax",
         "upper_bound_outcomes": 211323534,
         "upper_bound_probability": "35220589/100217348",
-        "best_known_outcomes": 205867130,
-        "best_known_probability": "2100685/6135756",
-        "gap_outcomes": 5456404
+        "best_known_outcomes": 206140249,
+        "best_known_probability": "29448607/85900584",
+        "gap_outcomes": 5183285
       },
       {
         "ticket_count": 13,
@@ -48,9 +48,9 @@
         "binding": "removal_kmax",
         "upper_bound_outcomes": 228834478,
         "upper_bound_probability": "114417239/300652044",
-        "best_known_outcomes": 220549483,
-        "best_known_probability": "2864279/7809144",
-        "gap_outcomes": 8284995
+        "best_known_outcomes": 220705954,
+        "best_known_probability": "15764711/42950292",
+        "gap_outcomes": 8128524
       },
       {
         "ticket_count": 14,
@@ -241,5 +241,5 @@
     ],
     "check_command": "PYTHONPATH=src python -m lottolab.research.b649_chained_upper_bounds_r1 --check"
   },
-  "payload_sha256": "a332f7fa05fb3b35ea7b918ac75ee0793ed27205dfba3dda4154d5bcee894c9f"
+  "payload_sha256": "11a89fc12332ebb95b7d26d5f96e6a1fc491e9f32e6e63a8fe88e398e44ba83e"
 }

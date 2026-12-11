@@ -49,7 +49,7 @@ def test_k11_bound_matches_closed_form() -> None:
 def test_k11_bound_sits_above_best_known_and_below_simple_bounds() -> None:
     payload = certificate_payload()
     best = payload["best_known_outcomes"]
-    assert best == 191_096_689
+    assert best == 191_284_450
     assert payload["upper_bound_outcomes"] > best
     simple = payload["previous_simple_bounds_outcomes"]
     assert payload["upper_bound_outcomes"] < min(simple.values())

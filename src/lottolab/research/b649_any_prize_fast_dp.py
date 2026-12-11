@@ -139,6 +139,58 @@ def covered_outcomes(tickets: Sequence[Sequence[int]], lottery: Lottery = BIG_LO
     return (comb(lottery.pool, lottery.outcome_size) - losing) * lottery.outcomes_per_set
 
 
+def _losing_after_reassign(
+    table: Table, space: _Space, before: tuple[int, ...], after: tuple[int, ...]
+) -> int:
+    """Losing subsets once one number's step changes from ``before`` to ``after``.
+
+    Only the layers below the top are undone, one row at a time: the top layer's
+    sum follows from ``sum(table[top]) = sum(without[top]) + sum(without[top-1]
+    over codes valid for before)``.
+    """
+    top = table.shape[0] - 1
+    _, sources, delta = space.step(before)
+    previous = table[0].copy()
+    for layer in range(1, top):
+        current = table[layer].copy()
+        current[sources + delta] -= previous[sources]
+        previous = current
+    valid_before, _, _ = space.step(before)
+    valid_after, _, _ = space.step(after)
+    return (
+        int(table[top].sum()) - int(previous[valid_before].sum()) + int(previous[valid_after].sum())
+    )
+
+
+def _swap_scores_from_table(
+    table: Table,
+    space: _Space,
+    signatures: Sequence[tuple[int, ...]],
+    tickets: Sequence[Sequence[int]],
+    ticket_index: int,
+    removed: int,
+) -> dict[int, int]:
+    lottery = space.lottery
+    target = tuple(tickets[ticket_index])
+    if removed not in target:
+        raise ValueError(f"{removed} is not in ticket {ticket_index}")
+    kept = {number for number in target if number != removed}
+    removed_signature = signatures[removed - 1]
+    reduced_signature = tuple(i for i in removed_signature if i != ticket_index)
+    reduced = _backward(table, space, removed_signature)
+    _forward(reduced, space, reduced_signature)
+    total = comb(lottery.pool, lottery.outcome_size)
+    scores: dict[int, int] = {}
+    for number in range(1, lottery.pool + 1):
+        if number in kept:
+            continue
+        before = reduced_signature if number == removed else signatures[number - 1]
+        after = tuple(sorted((*before, ticket_index)))
+        losing = _losing_after_reassign(reduced, space, before, after)
+        scores[number] = (total - losing) * lottery.outcomes_per_set
+    return scores
+
+
 def swap_scores(
     tickets: Sequence[Sequence[int]], ticket_index: int, removed: int, lottery: Lottery = BIG_LOTTO
 ) -> dict[int, int]:
@@ -147,30 +199,10 @@ def swap_scores(
     Keys are every number not already in that ticket; ``removed`` itself maps to
     the current coverage.
     """
-    target = tuple(tickets[ticket_index])
-    if removed not in target:
-        raise ValueError(f"{removed} is not in ticket {ticket_index}")
-    kept = tuple(number for number in target if number != removed)
     space = _Space(lottery, len(tickets))
     signatures = _signatures(lottery, tickets)
-    reduced = [
-        tuple(i for i in sig if not (i == ticket_index and n == removed))
-        for n, sig in enumerate(signatures, start=1)
-    ]
-    table = _build(space, reduced)
-    top = lottery.outcome_size
-    total = comb(lottery.pool, top)
-    scores: dict[int, int] = {}
-    for number in range(1, lottery.pool + 1):
-        if number in kept:
-            continue
-        before = reduced[number - 1]
-        without = _backward(table, space, before)
-        after = tuple(sorted((*before, ticket_index)))
-        valid, _, _ = space.step(after)
-        losing = int(without[top].sum()) + int(without[top - 1][valid].sum())
-        scores[number] = (total - losing) * lottery.outcomes_per_set
-    return scores
+    table = _build(space, signatures)
+    return _swap_scores_from_table(table, space, signatures, tickets, ticket_index, removed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,11 +229,15 @@ def swap_climb(
     covered = covered_outcomes(current, lottery)
     start = covered
     moves = 0
+    space = _Space(lottery, len(current))
     while max_moves is None or moves < max_moves:
         best: tuple[int, int, int, int] | None = None
+        signatures = _signatures(lottery, current)
+        table = _build(space, signatures)
         for index, ticket in enumerate(current):
             for removed in ticket:
-                for number, score in sorted(swap_scores(current, index, removed, lottery).items()):
+                scores = _swap_scores_from_table(table, space, signatures, current, index, removed)
+                for number, score in sorted(scores.items()):
                     if score > covered and (best is None or score > best[0]):
                         best = (score, index, removed, number)
         if best is None:

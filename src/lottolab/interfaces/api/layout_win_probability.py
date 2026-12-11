@@ -19,9 +19,9 @@ from pydantic import BaseModel, ConfigDict
 
 from lottolab.application.layout_win_probability import (
     MAX_TICKET_COUNT,
-    CeilingKind,
+    LayoutCeilingKind,
+    LayoutLottery,
     LayoutWinProbability,
-    Lottery,
     layout_win_probability,
 )
 from lottolab.interfaces.api.draw_data import (
@@ -45,7 +45,7 @@ def _float(value: Fraction | None) -> float | None:
 class LayoutWinProbabilityResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    lottery: Lottery
+    lottery: LayoutLottery
     ticket_count: int
     win_definition: str
     best_known_probability: str | None
@@ -53,7 +53,7 @@ class LayoutWinProbabilityResponse(BaseModel):
     best_known_source: str | None
     ceiling_probability: str | None
     ceiling_value: float | None
-    ceiling_kind: CeilingKind | None
+    ceiling_kind: LayoutCeilingKind | None
     gap_value: float | None
 
     @classmethod
@@ -83,7 +83,7 @@ def create_layout_win_probability_router() -> APIRouter:
     )
     def query_layout_win_probability(
         request: Request,
-        lottery: Lottery,
+        lottery: LayoutLottery,
         ticket_count: Annotated[int, Query(ge=1, le=MAX_TICKET_COUNT)],
     ) -> LayoutWinProbabilityResponse | JSONResponse:
         unexpected = sorted(set(request.query_params.keys()) - _ALLOWED_QUERY_FIELDS)

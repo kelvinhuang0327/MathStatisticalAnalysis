@@ -3423,7 +3423,6 @@ export interface components {
           "preview"?: components['schemas']["BatchImportPreviewResponse"] | null
           "fields"?: Array<components['schemas']["RequestValidationIssueView"]>
         }
-    "CeilingKind": "PROVEN_OPTIMUM" | "UPPER_BOUND"
     "CommitConflictResponse": {
           "error_code": string
           "message": string
@@ -4312,8 +4311,10 @@ export interface components {
           "old": components['schemas']["ReplayBackfillPredictionItemView"] | null
           "new": components['schemas']["ReplayBackfillPredictionItemView"]
         }
+    "LayoutCeilingKind": "PROVEN_OPTIMUM" | "UPPER_BOUND"
+    "LayoutLottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
     "LayoutWinProbabilityResponse": {
-          "lottery": components['schemas']["Lottery"]
+          "lottery": components['schemas']["LayoutLottery"]
           "ticket_count": number
           "win_definition": string
           "best_known_probability": string | null
@@ -4321,7 +4322,7 @@ export interface components {
           "best_known_source": string | null
           "ceiling_probability": string | null
           "ceiling_value": number | null
-          "ceiling_kind": components['schemas']["CeilingKind"] | null
+          "ceiling_kind": components['schemas']["LayoutCeilingKind"] | null
           "gap_value": number | null
         }
     "LifecycleStatus": "IDEA" | "OBSERVATION" | "ONLINE" | "REJECTED" | "RETIRED"
@@ -4337,7 +4338,6 @@ export interface components {
           "philosophy": string | null
           "reason_code": components['schemas']["GenerateLiveZoneSplitBetsReason"] | null
         }
-    "Lottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
     "LotteryType": "DAILY_539" | "BIG_LOTTO" | "POWER_LOTTO"
     "MeasurementMode": "CANDIDATE_COVERAGE" | "LEGAL_TICKET_PRIZE" | "OFFICIAL_PRIZE_TIER"
     "MultiWindowRowView": {

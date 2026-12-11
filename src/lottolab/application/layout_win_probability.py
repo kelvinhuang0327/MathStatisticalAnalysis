@@ -46,10 +46,10 @@ from lottolab.research.other_lottery_bounds_r1 import (
     chained_bounds as other_chained_bounds,
 )
 
-type Lottery = Literal["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"]
-type CeilingKind = Literal["PROVEN_OPTIMUM", "UPPER_BOUND"]
+type LayoutLottery = Literal["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"]
+type LayoutCeilingKind = Literal["PROVEN_OPTIMUM", "UPPER_BOUND"]
 
-LOTTERIES: Final[tuple[Lottery, ...]] = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+LOTTERIES: Final[tuple[LayoutLottery, ...]] = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 MAX_TICKET_COUNT: Final = 100
 
 # Two disjoint Big Lotto tickets that both win: shared outcomes for the K1-K8 optimum.
@@ -64,12 +64,12 @@ BIG_LOTTO_PROVEN_MAX: Final = 10
 class LayoutWinProbability:
     """Best-known win probability and proven ceiling for one ticket count."""
 
-    lottery: Lottery
+    lottery: LayoutLottery
     ticket_count: int
     best_known: Fraction | None
     best_known_source: str | None
     ceiling: Fraction | None
-    ceiling_kind: CeilingKind | None
+    ceiling_kind: LayoutCeilingKind | None
 
     @property
     def gap(self) -> Fraction | None:
@@ -111,7 +111,9 @@ def _other_upper_bounds(game: Game) -> dict[int, Fraction]:
     }
 
 
-def _ceiling(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, CeilingKind | None]:
+def _ceiling(
+    lottery: LayoutLottery, ticket_count: int
+) -> tuple[Fraction | None, LayoutCeilingKind | None]:
     if lottery == "BIG_LOTTO":
         if ticket_count <= BIG_LOTTO_PROVEN_MAX:
             return big_lotto_proven_optimum(ticket_count), "PROVEN_OPTIMUM"
@@ -125,7 +127,7 @@ def _ceiling(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, Ceil
     return (bound, "UPPER_BOUND") if bound is not None else (None, None)
 
 
-def _best_known(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, str | None]:
+def _best_known(lottery: LayoutLottery, ticket_count: int) -> tuple[Fraction | None, str | None]:
     if lottery == "BIG_LOTTO":
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
         return (None, None) if choice is None else (choice.probability, choice.source)
@@ -135,7 +137,7 @@ def _best_known(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, s
 
 
 @cache
-def layout_win_probability(lottery: Lottery, ticket_count: int) -> LayoutWinProbability:
+def layout_win_probability(lottery: LayoutLottery, ticket_count: int) -> LayoutWinProbability:
     """Best-known probability, proven ceiling and gap for ``ticket_count`` tickets."""
     if lottery not in LOTTERIES:
         raise ValueError(f"unsupported lottery: {lottery}")

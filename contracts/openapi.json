@@ -12232,13 +12232,6 @@
         ],
         "title": "BatchImportValidationErrorResponse"
       },
-      "CeilingKind": {
-        "type": "string",
-        "enum": [
-          "PROVEN_OPTIMUM",
-          "UPPER_BOUND"
-        ]
-      },
       "CommitConflictResponse": {
         "properties": {
           "error_code": {
@@ -17379,10 +17372,25 @@
         "title": "K3ComparisonRowView",
         "description": "One candidate draw paired to its saved original, or an explicit gap."
       },
+      "LayoutCeilingKind": {
+        "type": "string",
+        "enum": [
+          "PROVEN_OPTIMUM",
+          "UPPER_BOUND"
+        ]
+      },
+      "LayoutLottery": {
+        "type": "string",
+        "enum": [
+          "BIG_LOTTO",
+          "DAILY_539",
+          "POWER_LOTTO"
+        ]
+      },
       "LayoutWinProbabilityResponse": {
         "properties": {
           "lottery": {
-            "$ref": "#/components/schemas/Lottery"
+            "$ref": "#/components/schemas/LayoutLottery"
           },
           "ticket_count": {
             "type": "integer",
@@ -17450,7 +17458,7 @@
           "ceiling_kind": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/CeilingKind"
+                "$ref": "#/components/schemas/LayoutCeilingKind"
               },
               {
                 "type": "null"
@@ -17599,14 +17607,6 @@
           "reason_code"
         ],
         "title": "LiveZoneSplitResponse"
-      },
-      "Lottery": {
-        "type": "string",
-        "enum": [
-          "BIG_LOTTO",
-          "DAILY_539",
-          "POWER_LOTTO"
-        ]
       },
       "LotteryType": {
         "type": "string",

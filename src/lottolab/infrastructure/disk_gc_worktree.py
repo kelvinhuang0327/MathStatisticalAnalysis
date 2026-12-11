@@ -41,6 +41,10 @@ HOLD_REASON_ORDER: tuple[str, ...] = (
 )
 ACTIVE_MARKER_RE = re.compile(r"\b(?:IN_PROGRESS|RUNNING|ACTIVE)\b", re.IGNORECASE)
 PRESERVE_MARKER_RE = re.compile(r"\bPRESERVE\b")
+ACTIVE_MARKER_BYTES_RE = re.compile(rb"\b(?:IN_PROGRESS|RUNNING|ACTIVE)\b", re.IGNORECASE)
+PRESERVE_MARKER_BYTES_RE = re.compile(rb"\bPRESERVE\b")
+METADATA_SCAN_CHUNK_BYTES = 1024 * 1024
+DATABASE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
 METADATA_NAMES = frozenset(
     {
         "result.json",
@@ -126,12 +130,45 @@ def _canonical_now(now: datetime | None) -> datetime:
     return value.astimezone(UTC)
 
 
-def _measure_tree(path: Path) -> tuple[int, int | None, bool, bool]:
-    """Return allocated KiB, latest mtime ns, scan completeness, and data presence."""
+def _official_database_file_ids(root: Path) -> tuple[set[tuple[int, int]], bool]:
+    """Return physical file identities under the primary repository database directory."""
+    identities: set[tuple[int, int]] = set()
+    if not root.exists():
+        return identities, True
+    complete = True
+    pending = [root]
+    while pending:
+        folder = pending.pop()
+        try:
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError:
+            complete = False
+            continue
+        for entry in entries:
+            try:
+                item_stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                complete = False
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(Path(entry.path))
+            elif stat.S_ISREG(item_stat.st_mode):
+                identities.add((item_stat.st_dev, item_stat.st_ino))
+    return identities, complete
+
+
+def _measure_tree(
+    path: Path,
+    *,
+    untracked_paths: set[str],
+    official_database_root: str,
+    official_database_file_ids: set[tuple[int, int]],
+) -> tuple[int, int | None, bool, bool]:
+    """Return allocated KiB, latest mtime ns, scan completeness, and local data presence."""
     allocated_blocks = 0
     latest_mtime_ns: int | None = None
     complete = True
-    has_protected_data = (path / "data").exists() or (path / "data").is_symlink()
+    has_protected_data = False
     pending = [path]
     while pending:
         folder = pending.pop()
@@ -151,6 +188,23 @@ def _measure_tree(path: Path) -> tuple[int, int | None, bool, bool]:
                 complete = False
                 continue
             latest_mtime_ns = max(latest_mtime_ns or 0, stat_result.st_mtime_ns)
+            relative = os.path.relpath(entry.path, path).replace(os.sep, "/")
+            if "_scratch" in relative.split("/") and relative in untracked_paths:
+                has_protected_data = True
+            if (
+                relative in untracked_paths
+                and Path(relative).suffix.lower() in DATABASE_SUFFIXES
+            ):
+                has_protected_data = True
+            if entry.is_symlink():
+                resolved = _realpath(Path(entry.path))
+                if official_database_root and _path_is_within(resolved, official_database_root):
+                    has_protected_data = True
+            elif stat.S_ISREG(stat_result.st_mode) and (
+                stat_result.st_dev,
+                stat_result.st_ino,
+            ) in official_database_file_ids:
+                has_protected_data = True
             if entry.is_dir(follow_symlinks=False):
                 pending.append(Path(entry.path))
             else:
@@ -207,6 +261,25 @@ def _worktree_head(path: Path) -> str | None:
     if result is None or result.returncode != 0:
         return None
     return result.stdout.strip() or None
+
+
+def _worktree_branch_tip(path: Path) -> tuple[str | None, bool]:
+    """Return the checked-out branch tip, or verify that HEAD is detached."""
+    symbolic = _git(path, "symbolic-ref", "--quiet", "HEAD")
+    if symbolic is None:
+        return None, False
+    if symbolic.returncode == 1:
+        return None, True
+    if symbolic.returncode != 0:
+        return None, False
+    branch_ref = symbolic.stdout.strip()
+    if not branch_ref.startswith("refs/heads/"):
+        return None, False
+    tip = _git(path, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
+    if tip is None or tip.returncode != 0:
+        return None, False
+    value = tip.stdout.strip()
+    return value or None, bool(value)
 
 
 def _remote_reaches_head(repository: Path, head: str, remote_refs: dict[str, str]) -> bool | None:
@@ -423,7 +496,7 @@ def _metadata_files(repository: Path) -> tuple[list[Path], bool]:
 
 def _scan_workspace_metadata(
     repository: Path, worktrees: Sequence[_RegisteredWorktree]
-) -> tuple[bool, dict[str, dict[str, bool]], int, dict[str, int]]:
+) -> tuple[bool, dict[str, dict[str, bool]], int, dict[str, int], int]:
     files, complete = _metadata_files(repository)
     unverified_reasons: Counter[str] = Counter()
     if not complete:
@@ -437,11 +510,42 @@ def _scan_workspace_metadata(
         )
         for item in worktrees
     }
+    encoded_identities = {
+        realpath: tuple(candidate.encode("utf-8") for candidate in candidates)
+        for realpath, candidates in identities.items()
+    }
+    pattern_lengths = [
+        len(candidate)
+        for candidates in encoded_identities.values()
+        for candidate in candidates
+    ]
+    pattern_lengths.extend(
+        [len(b"IN_PROGRESS"), len(b"PRESERVE")]
+    )
+    overlap_size = max(pattern_lengths, default=1) - 1
+    streamed_large_file_count = 0
     for path in files:
         try:
             if path.stat().st_size > 20 * 1024 * 1024:
-                complete = False
-                unverified_reasons["FILE_OVER_20_MIB"] += 1
+                streamed_large_file_count += 1
+                matched_paths: set[str] = set()
+                preserve = False
+                active = False
+                overlap = b""
+                with path.open("rb") as receipt:
+                    while block := receipt.read(METADATA_SCAN_CHUNK_BYTES):
+                        window = overlap + block
+                        if PRESERVE_MARKER_BYTES_RE.search(window):
+                            preserve = True
+                        if ACTIVE_MARKER_BYTES_RE.search(window):
+                            active = True
+                        for realpath, candidates in encoded_identities.items():
+                            if any(candidate in window for candidate in candidates):
+                                matched_paths.add(realpath)
+                        overlap = window[-overlap_size:] if overlap_size else b""
+                for realpath in matched_paths:
+                    findings[realpath]["preserve"] |= preserve
+                    findings[realpath]["active"] |= active
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -454,7 +558,13 @@ def _scan_workspace_metadata(
             if any(candidate in text for candidate in candidates):
                 findings[realpath]["preserve"] = findings[realpath]["preserve"] or preserve
                 findings[realpath]["active"] = findings[realpath]["active"] or active
-    return complete, findings, len(files), dict(sorted(unverified_reasons.items()))
+    return (
+        complete,
+        findings,
+        len(files),
+        dict(sorted(unverified_reasons.items())),
+        streamed_large_file_count,
+    )
 
 
 def _capacity_record(args: Sequence[str]) -> dict[str, object]:
@@ -535,7 +645,15 @@ def scan_registered_worktrees(
         metadata_findings,
         metadata_files_scanned,
         metadata_unverified_reasons,
+        metadata_streamed_large_file_count,
     ) = _scan_workspace_metadata(repo, worktrees)
+    official_database_directory = Path(main_root) / "data" / "databases"
+    official_database_root = (
+        _realpath(official_database_directory) if official_database_directory.exists() else ""
+    )
+    official_database_file_ids, official_database_scan_ok = _official_database_file_ids(
+        official_database_directory
+    )
     lsof_ok, open_paths = _check_open_files([item.realpath for item in worktrees])
     capacity = {
         "df_k_system_volumes_data": _capacity_record(("df", "-k", "/System/Volumes/Data")),
@@ -557,7 +675,50 @@ def scan_registered_worktrees(
             reasons.append("WORKTREE_MISSING")
             allocated_kib, latest_ns, filesystem_ok, protected_data = 0, None, False, False
         else:
-            allocated_kib, latest_ns, filesystem_ok, protected_data = _measure_tree(path)
+            untracked_files = _git(
+                path,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            )
+            ignored_files = _git(
+                path,
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            )
+            git_file_lists_ok = (
+                untracked_files is not None
+                and untracked_files.returncode == 0
+                and ignored_files is not None
+                and ignored_files.returncode == 0
+            )
+            untracked_paths: set[str] = set()
+            if (
+                git_file_lists_ok
+                and untracked_files is not None
+                and ignored_files is not None
+            ):
+                untracked_paths = {
+                    item.rstrip("/")
+                    for item in (
+                        untracked_files.stdout.split("\0")
+                        + ignored_files.stdout.split("\0")
+                    )
+                    if item
+                }
+            allocated_kib, latest_ns, filesystem_ok, protected_data = _measure_tree(
+                path,
+                untracked_paths=untracked_paths,
+                official_database_root=official_database_root,
+                official_database_file_ids=official_database_file_ids,
+            )
+            filesystem_ok = filesystem_ok and git_file_lists_ok and official_database_scan_ok
             if not filesystem_ok:
                 reasons.append("FILESYSTEM_UNVERIFIED")
         if path.is_dir():
@@ -570,34 +731,31 @@ def scan_registered_worktrees(
             reasons.append("LOCKED")
 
         head = _worktree_head(path) if path.is_dir() else None
+        branch_tip, branch_verified = (
+            _worktree_branch_tip(path) if path.is_dir() else (None, False)
+        )
         remote_state = "UNVERIFIED"
         origin_main_is_ancestor_of_head: bool | None = None
         head_is_ancestor_of_origin_main: bool | None = None
-        if not remote_main_verified or not local_only_ok or head is None:
+        if not remote_ok or head is None or not branch_verified:
             reasons.append("REMOTE_UNVERIFIED")
         else:
-            head_is_ancestor_of_origin_main = _git_ancestor(repo, head, local_main or "")
-            origin_main_is_ancestor_of_head = _git_ancestor(repo, local_main or "", head)
-            if (
-                head_is_ancestor_of_origin_main is None
-                or origin_main_is_ancestor_of_head is None
-            ):
+            if local_main is not None:
+                head_is_ancestor_of_origin_main = _git_ancestor(repo, head, local_main)
+                origin_main_is_ancestor_of_head = _git_ancestor(repo, local_main, head)
+            worktree_tips = {head}
+            if branch_tip is not None:
+                worktree_tips.add(branch_tip)
+            reachability = [
+                _remote_reaches_head(repo, tip, remote_heads) for tip in sorted(worktree_tips)
+            ]
+            if any(result is False for result in reachability):
+                reasons.append("UNPUSHED_COMMITS")
+                remote_state = "HEAD_OR_BRANCH_TIP_NOT_REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS"
+            elif any(result is None for result in reachability):
                 reasons.append("REMOTE_UNVERIFIED")
-            elif not head_is_ancestor_of_origin_main and not origin_main_is_ancestor_of_head:
-                reasons.append("ORIGIN_MAIN_DIVERGED")
-                remote_state = "DIVERGED_FROM_ORIGIN_MAIN"
             else:
-                reaches_remote = _remote_reaches_head(repo, head, remote_heads)
-                if reaches_remote is None:
-                    reasons.append("REMOTE_UNVERIFIED")
-                elif not reaches_remote:
-                    reasons.append("UNPUSHED_COMMITS")
-                    remote_state = "HEAD_NOT_REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS"
-                else:
-                    remote_state = "REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS"
-        if local_only_ok and local_only_commits:
-            reasons.append("UNPUSHED_COMMITS")
-            remote_state = "LOCAL_ONLY_BRANCH_COMMITS"
+                remote_state = "HEAD_AND_BRANCH_TIP_REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS"
 
         if not schedule_ok:
             reasons.append("SCHEDULE_UNVERIFIED")
@@ -638,6 +796,7 @@ def scan_registered_worktrees(
                 "realpath": entry.realpath,
                 "parent_directory": str(Path(entry.realpath).parent),
                 "HEAD": head,
+                "branch_tip": branch_tip,
                 "allocated_kib": allocated_kib if filesystem_ok else None,
                 "latest_mtime": latest_mtime,
                 "category": category,
@@ -655,6 +814,11 @@ def scan_registered_worktrees(
         )
 
     category_counts = Counter(str(row["category"]) for row in classifications)
+    hold_reason_counts = Counter(
+        reason
+        for row in classifications
+        for reason in cast(list[str], row["hold_reasons"])
+    )
     plan: dict[str, object] = {
         "schema_version": 1,
         "observed_at": observed_at.isoformat().replace("+00:00", "Z"),
@@ -675,12 +839,14 @@ def scan_registered_worktrees(
         "workspace_metadata_scan": {
             "status": "VERIFIED" if metadata_ok else "UNVERIFIED",
             "files_scanned": metadata_files_scanned,
+            "streamed_large_file_count": metadata_streamed_large_file_count,
             "unverified_reason_counts": metadata_unverified_reasons,
         },
         "process_scan": {"status": "VERIFIED" if lsof_ok else "UNVERIFIED"},
         "total_registered_worktrees": len(worktrees),
         "classified_count": len(classifications),
         "classification_counts": dict(sorted(category_counts.items())),
+        "hold_reason_counts": dict(sorted(hold_reason_counts.items())),
         "classifications": classifications,
         "parent_summaries": _parent_summaries(classifications),
         "estimated_releasable_physical_kib": sum(
@@ -731,12 +897,14 @@ def write_worktree_plan(
 def _render_markdown(plan: dict[str, object]) -> str:
     summaries_value = plan["parent_summaries"]
     categories_value = plan["classification_counts"]
+    hold_reason_counts_value = plan["hold_reason_counts"]
     capacity_value = plan["capacity_baseline"]
     assert isinstance(summaries_value, list)
     assert isinstance(categories_value, dict)
     assert isinstance(capacity_value, dict)
     summaries = cast(list[dict[str, object]], summaries_value)
     categories = cast(dict[str, int], categories_value)
+    hold_reason_counts = cast(dict[str, int], hold_reason_counts_value)
     capacity = cast(dict[str, dict[str, object]], capacity_value)
     df_json = json.dumps(capacity["df_k_system_volumes_data"], ensure_ascii=False, sort_keys=True)
     swap_json = json.dumps(capacity["sysctl_vm_swapusage"], ensure_ascii=False, sort_keys=True)
@@ -773,6 +941,9 @@ def _render_markdown(plan: dict[str, object]) -> str:
     for category, count in sorted(categories.items()):
         if category.startswith("HOLD_"):
             lines.append(f"- `{category}`: {count}")
+    lines.extend(["", "## HOLD reason hits", ""])
+    for reason, count in sorted(hold_reason_counts.items()):
+        lines.append(f"- `{reason}`: {count}")
     lines.extend(
         [
             "",
@@ -783,8 +954,8 @@ def _render_markdown(plan: dict[str, object]) -> str:
             "",
             "## Authorization draft",
             "",
-            "Owner 核對本計畫 SHA-256 與精確路徑清單後可另行決定是否授權處理 "
-            "`APPROVE_CANDIDATE` 項目。",
+            f"Owner 確認本計畫 SHA-256 為 `{plan['plan_sha256']}`, 並核對下列 "
+            "`APPROVE_CANDIDATE` 精確路徑後, 可授權僅處理此雜湊綁定計畫列出的項目。",
             "",
             "本文件僅提供唯讀分類及估算。此計畫不執行任何刪除。",
             "",
@@ -805,6 +976,27 @@ def _render_markdown(plan: dict[str, object]) -> str:
             f"{row['allocated_kib'] if row['allocated_kib'] is not None else 'UNKNOWN'} | "
             f"`{row['latest_mtime'] or 'UNKNOWN'}` | {reasons} |"
         )
+    comparison_value = plan.get("r1_comparison")
+    if isinstance(comparison_value, dict):
+        comparison = cast(dict[str, object], comparison_value)
+        metrics_value = comparison.get("metrics")
+        if isinstance(metrics_value, list):
+            lines.extend(
+                [
+                    "",
+                    "## R1 vs R2",
+                    "",
+                    f"- R1 plan SHA-256: `{comparison.get('r1_plan_sha256', 'UNKNOWN')}`",
+                    "",
+                    "| Metric | R1 | R2 | Delta (R2 - R1) |",
+                    "|---|---:|---:|---:|",
+                ]
+            )
+            for metric in cast(list[dict[str, object]], metrics_value):
+                lines.append(
+                    f"| {metric.get('label', 'UNKNOWN')} | {metric.get('r1', 'UNKNOWN')} | "
+                    f"{metric.get('r2', 'UNKNOWN')} | {metric.get('delta', 'UNKNOWN')} |"
+                )
     return "\n".join(lines) + "\n"
 
 

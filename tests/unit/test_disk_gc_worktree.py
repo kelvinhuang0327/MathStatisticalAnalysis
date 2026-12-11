@@ -129,6 +129,28 @@ def _scan(repository: Path, home: Path, now: datetime) -> dict[str, object]:
     return disk_gc_worktree.scan_registered_worktrees(repository, now=now, home=home)
 
 
+def _write_large_preserve_receipt(receipt: Path, candidate: Path) -> None:
+    chunk_size = 1024 * 1024
+    prefix = b'{"padding":"'
+    candidate_bytes = str(candidate.resolve()).encode("utf-8")
+    with receipt.open("wb") as output:
+        output.write(prefix)
+        output.write(b" " * (chunk_size - 4 - len(prefix)))
+        output.write(b"PRESERVE ")
+        output.write(b'","worktree":"')
+        padding = (chunk_size - 4 - output.tell() % chunk_size) % chunk_size
+        output.write(b" " * padding)
+        output.write(candidate_bytes)
+        output.write(b'","payload":"')
+        remaining = 20 * chunk_size + 1
+        filler = b"x" * chunk_size
+        while remaining:
+            part = filler[: min(len(filler), remaining)]
+            output.write(part)
+            remaining -= len(part)
+        output.write(b'"}\n')
+
+
 def test_clean_old_pushed_unlocked_worktree_is_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -154,19 +176,33 @@ def test_dirty_worktree_is_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "HOLD_DIRTY" in row["hold_reasons"]
 
 
-def test_any_unpushed_local_branch_commit_holds_worktrees(
+def test_unpushed_local_branch_does_not_hold_merged_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository, candidate, home, now = _scenario(tmp_path, monkeypatch)
+    (candidate / "code.txt").write_text("merged candidate change\n")
+    _git(candidate, "add", "code.txt")
+    _git(candidate, "commit", "-m", "candidate change")
+    _git(repository, "merge", "--no-ff", "candidate", "-m", "merge candidate")
+    _git(repository, "push", "origin", "main")
+    _git(repository, "fetch", "origin")
     _git(repository, "switch", "-c", "unpublished")
     (repository / "unpublished.txt").write_text("private commit\n")
     _git(repository, "add", "unpublished.txt")
     _git(repository, "commit", "-m", "unpublished")
+    unpublished = tmp_path / "unpublished-parent" / "unpublished-worktree"
+    unpublished.parent.mkdir()
+    _git(repository, "worktree", "add", "--detach", str(unpublished), "unpublished")
+    _age_worktree(candidate, (now - timedelta(hours=7)).timestamp())
+    _age_worktree(unpublished, (now - timedelta(hours=7)).timestamp())
 
     plan = _scan(repository, home, now)
     row = _candidate_row(plan, candidate)
+    unpublished_row = _candidate_row(plan, unpublished)
 
-    assert row["category"] == "HOLD_UNPUSHED_COMMITS"
+    assert row["category"] == "APPROVE_CANDIDATE"
+    assert "HOLD_UNPUSHED_COMMITS" not in cast(list[str], row["hold_reasons"])
+    assert unpublished_row["category"] == "HOLD_UNPUSHED_COMMITS"
     remote = plan["remote_verification"]
     assert isinstance(remote, dict)
     assert remote["local_only_branch_commit_count"] == 1
@@ -294,23 +330,72 @@ def test_active_workspace_metadata_holds_worktree(
     assert row["active_workspace_metadata"] is True
 
 
-def test_oversized_workspace_receipt_fails_closed(
+def test_large_workspace_receipt_streams_and_preserves_only_named_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository, candidate, home, now = _scenario(tmp_path, monkeypatch)
+    unmentioned = tmp_path / "third-parent" / "unmentioned"
+    unmentioned.parent.mkdir()
+    _git(repository, "worktree", "add", "--detach", str(unmentioned), "main")
+    _age_worktree(unmentioned, (now - timedelta(hours=7)).timestamp())
     receipt = repository.parent / ".task-data" / "session" / "result.json"
     receipt.parent.mkdir(parents=True)
-    with receipt.open("wb") as output:
-        output.truncate(20 * 1024 * 1024 + 1)
+    _write_large_preserve_receipt(receipt, candidate)
 
     plan = _scan(repository, home, now)
-    row = _candidate_row(plan, candidate)
+    named_row = _candidate_row(plan, candidate)
+    unmentioned_row = _candidate_row(plan, unmentioned)
     scan = plan["workspace_metadata_scan"]
     assert isinstance(scan, dict)
 
-    assert scan["status"] == "UNVERIFIED"
-    assert scan["unverified_reason_counts"] == {"FILE_OVER_20_MIB": 1}
-    assert row["category"] == "HOLD_WORKSPACE_METADATA_UNVERIFIED"
+    assert scan["status"] == "VERIFIED"
+    assert scan["streamed_large_file_count"] == 1
+    assert scan["unverified_reason_counts"] == {}
+    assert named_row["category"] == "HOLD_PRESERVE_RECEIPT"
+    assert named_row["preserve_receipt"] is True
+    assert unmentioned_row["category"] == "APPROVE_CANDIDATE"
+    assert unmentioned_row["preserve_receipt"] is False
+
+
+def test_tracked_static_files_are_not_protected_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, candidate, home, now = _scenario(tmp_path, monkeypatch)
+    static_data = candidate / "data" / "static.md"
+    static_data.parent.mkdir()
+    static_data.write_text("tracked static project data\n")
+    _git(candidate, "add", "data/static.md")
+    _git(candidate, "commit", "-m", "add tracked static file")
+    _git(candidate, "push", "origin", "candidate")
+    _git(repository, "fetch", "origin")
+    _age_worktree(candidate, (now - timedelta(hours=7)).timestamp())
+
+    clean_row = _candidate_row(_scan(repository, home, now), candidate)
+    assert clean_row["category"] == "APPROVE_CANDIDATE"
+    assert "HOLD_PROTECTED_DATA" not in cast(list[str], clean_row["hold_reasons"])
+
+    local_database = candidate / "session.sqlite3"
+    local_database.write_bytes(b"local database fixture")
+    scratch_file = candidate / "_scratch" / "notes.json"
+    scratch_file.parent.mkdir()
+    scratch_file.write_text("temporary data\n")
+    _age_worktree(candidate, (now - timedelta(hours=7)).timestamp())
+
+    local_data_row = _candidate_row(_scan(repository, home, now), candidate)
+    assert "HOLD_PROTECTED_DATA" in cast(list[str], local_data_row["hold_reasons"])
+
+    local_database.unlink()
+    scratch_file.unlink()
+    scratch_file.parent.rmdir()
+    official_db = repository / "data" / "databases" / "formal.sqlite3"
+    official_db.parent.mkdir(parents=True)
+    official_db.write_bytes(b"formal database fixture")
+    physical_reference = candidate / "formal-copy.bin"
+    os.link(official_db, physical_reference)
+    _age_worktree(candidate, (now - timedelta(hours=7)).timestamp())
+
+    protected_row = _candidate_row(_scan(repository, home, now), candidate)
+    assert "HOLD_PROTECTED_DATA" in cast(list[str], protected_row["hold_reasons"])
 
 
 def test_plan_writer_hashes_canonical_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -329,4 +414,14 @@ def test_plan_writer_hashes_canonical_json(tmp_path: Path, monkeypatch: pytest.M
     assert json_path.name == "plan_worktree_20261211.json"
     assert markdown_path.name == "plan_worktree_20261211.md"
     assert digest == actual == plan["plan_sha256"]
-    assert "## Authorization draft" in markdown_path.read_text()
+    markdown = markdown_path.read_text()
+    assert "## Authorization draft" in markdown
+    assert f"SHA-256 為 `{digest}`" in markdown
+
+    plan["r1_comparison"] = {
+        "r1_plan_sha256": "a" * 64,
+        "metrics": [{"label": "HOLD_UNPUSHED_COMMITS hits", "r1": 4, "r2": 1, "delta": -3}],
+    }
+    comparison_markdown = disk_gc_worktree._render_markdown(plan)
+    assert "## R1 vs R2" in comparison_markdown
+    assert "HOLD_UNPUSHED_COMMITS hits" in comparison_markdown

@@ -541,6 +541,7 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
         exact_expectation = sum(
             (p.exact_expectation for p in evaluated if p.exact_expectation is not None), Fraction()
         ) / len(evaluated)
+    reliability = _predictive_gain_reliability(evaluated) if exact_expectation is not None else None
     return {
         "target_ids": [p.target_draw_id for p in selected],
         "start_date": selected[0].target_draw_date if selected else None,
@@ -564,7 +565,18 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
         "predictive_gain": (
             None if exact_expectation is None or rate is None else rate - exact_expectation
         ),
+        "predictive_gain_reliability": reliability,
     }
+
+
+def _predictive_gain_reliability(evaluated: list[RankingPeriod]) -> Any | None:
+    """Exact p-value and interval of the predictive gain (read-only display fields).
+
+    Imported lazily because ``win_rate_reliability`` imports ``RankingPeriod``.
+    """
+    from lottolab.application.win_rate_reliability import predictive_gain_from_periods
+
+    return predictive_gain_from_periods(evaluated)
 
 
 def _aggregate_ranking_materialized(
@@ -829,6 +841,7 @@ def _aggregate_ranking_materialized(
     for base_key in discovered - grouped_base_keys:
         groups[(*base_key, None)] = {}
     rows: list[JsonObject] = []
+    reliability_by_row: dict[int, Any] = {}
     for (strategy, version, execution, dataset, run, scope, count), periods in groups.items():
         base_key = (strategy, version, execution, dataset, run, scope)
         scoped_targets = (
@@ -870,6 +883,7 @@ def _aggregate_ranking_materialized(
             summary.pop(k, None)
             for k in ("exact_expectation", "structural_gain", "predictive_gain")
         )
+        reliability = summary.pop("predictive_gain_reliability", None)
         status_reasons = summary.pop("status_reasons", [])
         failed_count = summary.pop("failed_count", 0)
         not_eligible_count = summary.pop("not_eligible_count", 0)
@@ -894,6 +908,7 @@ def _aggregate_ranking_materialized(
         ):
             rate = baseline = delta = None
             exact = structural = predictive = None
+            reliability = None
         name = names.get((strategy, version)) or names.get((strategy, ""))
         reasons: list[str] = []
         if not matrix_valid:
@@ -943,10 +958,13 @@ def _aggregate_ranking_materialized(
                 "exact_expectation": None if exact is None else float(exact),
                 "structural_gain": None if structural is None else float(structural),
                 "predictive_gain": None if predictive is None else float(predictive),
+                **reliability_fields(reliability),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
             }
         )
+        if reliability is not None:
+            reliability_by_row[id(rows[-1])] = reliability
     cohorts: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:
         if (
@@ -976,7 +994,46 @@ def _aggregate_ranking_materialized(
         )
         for rank, row in enumerate(cohort, 1):
             row["rank"] = rank
+        annotate_cohort_reliability(cohort, reliability_by_row)
     return rows
+
+
+RELIABILITY_FIELDS = (
+    "predictive_gain_ci_low",
+    "predictive_gain_ci_high",
+    "predictive_gain_p_value",
+    "predictive_gain_p_holm",
+    "predictive_gain_shrunk",
+)
+
+
+def reliability_fields(reliability: Any | None) -> JsonObject:
+    """Per-row display fields; cohort-level ones are filled in after ranking."""
+    fields: JsonObject = dict.fromkeys(RELIABILITY_FIELDS)
+    if reliability is not None:
+        low, high = reliability.rate_interval
+        fields["predictive_gain_ci_low"] = low - reliability.expected_rate
+        fields["predictive_gain_ci_high"] = high - reliability.expected_rate
+        fields["predictive_gain_p_value"] = reliability.p_value
+    return fields
+
+
+def annotate_cohort_reliability(cohort: list[JsonObject], by_row: dict[int, Any]) -> None:
+    """Holm-adjusted p-values and shrunk gains within one ranked cohort.
+
+    Display only: the rank above is already fixed and is not changed here.
+    """
+    from lottolab.application.win_rate_multiple_comparison import holm_adjust
+    from lottolab.application.win_rate_reliability import shrink_predictive_gains
+
+    scored = [(row, by_row[id(row)]) for row in cohort if id(row) in by_row]
+    if not scored:
+        return
+    adjusted = holm_adjust([gain.p_value for _, gain in scored])
+    shrunk = shrink_predictive_gains([(row["strategy_id"], gain) for row, gain in scored])
+    for (row, _), p_holm, shrink in zip(scored, adjusted, shrunk, strict=True):
+        row["predictive_gain_p_holm"] = p_holm
+        row["predictive_gain_shrunk"] = shrink.shrunk_gain
 
 
 def aggregate_ranking(

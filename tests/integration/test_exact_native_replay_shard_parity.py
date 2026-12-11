@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import draw_upper_bound
 from lottolab.application.use_cases.replay_exact_native_targets import (
     ReplayTargetRangeRequest,
     catalog_freeze,
@@ -105,6 +106,11 @@ def _write_draw_authority_fixture_db(tmp_path: Path) -> Path:
 
 
 def _current_universe() -> tuple[Draw, ...]:
+    selection_end = draw_upper_bound("BIG_LOTTO")
+    assert selection_end is not None and int(MAX_VISIBLE_DRAW) <= selection_end, (
+        f"parity fixture requires draw {MAX_VISIBLE_DRAW}, outside the experiment "
+        f"selection end {selection_end}; the reserved holdout cannot be read for this test"
+    )
     return freeze_visible_draws(
         _selection_draws(),
         max_visible_draw=MAX_VISIBLE_DRAW,

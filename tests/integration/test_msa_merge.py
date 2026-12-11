@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -77,6 +77,11 @@ def case(monkeypatch: pytest.MonkeyPatch) -> Generator[MergeCase]:
         write_stage_merge_manifest(source, manifest, task_id="G1_TEST", store_commit="a" * 40)
         database_dir = root / "data" / "databases"
         database_dir.mkdir(parents=True)
+
+        def allow_freshness(_tool_name: str, _args: Sequence[str] | None = None) -> int:
+            return 0
+
+        monkeypatch.setattr(merge, "check_main_freshness", allow_freshness)
         monkeypatch.setattr(merge, "canonical_project_root", lambda: root)
         monkeypatch.setattr(merge, "_registered_backfill_database", lambda: target)
 

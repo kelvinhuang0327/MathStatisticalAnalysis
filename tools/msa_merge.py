@@ -22,6 +22,12 @@ from typing import Any, Literal, cast
 
 from fastapi.routing import APIRoute
 
+if __package__:
+    from .msa_main_freshness import check_main_freshness
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_main_freshness import check_main_freshness
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lottolab.infrastructure.persistence.database_registry import verify_registry
@@ -626,6 +632,9 @@ def _install_lineage_schema(*, check_only: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    freshness_status = check_main_freshness("msa_merge", argv)
+    if freshness_status:
+        return freshness_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")

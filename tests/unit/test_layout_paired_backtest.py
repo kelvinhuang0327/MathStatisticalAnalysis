@@ -81,9 +81,9 @@ def test_rejects_mixed_or_unsupported_ticket_counts() -> None:
         paired_layout_backtest([period, shorter])
     with pytest.raises(ValueError, match="at least one"):
         paired_layout_backtest([])
-    twenty_six = tuple(islice(combinations(range(1, 50), 6), 26))
+    fifty_five = tuple(islice(combinations(range(1, 50), 6), 55))
     with pytest.raises(ValueError, match="no known layout"):
-        paired_layout_backtest([PairedPeriod("y", twenty_six, (1, 2, 3, 4, 5, 6), 7)])
+        paired_layout_backtest([PairedPeriod("y", fifty_five, (1, 2, 3, 4, 5, 6), 7)])
 
 
 def _database(path: Path, periods: list[PairedPeriod]) -> None:

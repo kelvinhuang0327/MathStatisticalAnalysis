@@ -57,9 +57,9 @@ CHECK_COMMAND: Final = (
 # Best-known OFFICIAL_ANY_PRIZE probabilities, pinned in
 # tests/unit/test_biglotto_layout_catalog.py (not proven optimal).
 BEST_KNOWN_PROBABILITY: Final[dict[int, Fraction]] = {
-    11: Fraction(580841, 1827672),
-    12: Fraction(2100685, 6135756),
-    13: Fraction(2864279, 7809144),
+    11: Fraction(13663175, 42950292),
+    12: Fraction(29448607, 85900584),
+    13: Fraction(15764711, 42950292),
     14: Fraction(11196617, 28633528),
     15: Fraction(35657185, 85900584),
     16: Fraction(1795517, 4090504),

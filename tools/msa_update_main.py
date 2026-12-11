@@ -179,9 +179,21 @@ def main(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> int:
-    del argv  # The updater intentionally has no alternate target or mode.
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
+    arguments = list(argv or ())
+    usage = "usage: msa_update_main.py [-h | --help]"
+    if arguments:
+        if len(arguments) == 1 and arguments[0] in {"-h", "--help"}:
+            print(usage, file=output_stream)
+            return 0
+        print(
+            f"error: unrecognized arguments: {' '.join(arguments)}",
+            file=sys.stderr,
+        )
+        print(usage, file=sys.stderr)
+        return 2
+
     try:
         main_checkout = find_main_checkout(script_path)
     except (OSError, ValueError) as exc:
@@ -231,4 +243,4 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

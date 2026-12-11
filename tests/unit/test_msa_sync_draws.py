@@ -38,6 +38,22 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _draw_snapshot(path: Path) -> dict[tuple[str, str], Draw]:
+    with sqlite3.connect(path) as connection:
+        rows = connection.execute(
+            "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+            "FROM draws"
+        ).fetchall()
+    return {
+        (str(game), str(number)): Draw(
+            str(draw_date),
+            tuple(json.loads(main)),
+            tuple(json.loads(special)),
+        )
+        for game, number, draw_date, main, special in rows
+    }
+
+
 def test_sync_appends_missing_draws_and_second_run_is_idempotent(tmp_path: Path) -> None:
     target = _target(tmp_path)
     source = _source()
@@ -175,6 +191,17 @@ def test_execute_refuses_noninteractive_terminal(tmp_path: Path, mode: str) -> N
     assert "requires an interactive terminal" in result.stderr
 
 
+def test_sync_scheduler_execute_refuses_noninteractive_terminal() -> None:
+    result = subprocess.run(
+        [sys.executable, "tools/msa_sync_draws.py", "--sync-scheduler", "--execute"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "requires an interactive terminal" in result.stderr
+
+
 def _staged(path: Path, source: dict[tuple[str, str], Draw]) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -246,17 +273,126 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
     return sync.main()
 
 
-def test_default_source_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _project(tmp_path, monkeypatch)
-    seen: list[Path] = []
+def _seed(path: Path, rows: dict[tuple[str, str], Draw]) -> None:
+    repository = SQLiteDrawDataRepository(LocalDataPaths(path.parent, path))
+    for game in sync.GAMES:
+        selected = [(key, draw) for key, draw in rows.items() if key[0] == game]
+        if selected:
+            repository.apply_valid_import(build_import_result(rows, game, selected))
 
-    def fake_report(path: Path, _directory: Path) -> tuple[dict[tuple[str, str], Draw], list[str]]:
-        seen.append(path)
-        return {}, []
 
-    monkeypatch.setattr(sync, "report", fake_report)
+def _scheduler_sync_databases(tmp_path: Path) -> tuple[Path, Path]:
+    source = _target(tmp_path / "data" / "databases")
+    _seed(source, _source())
+    scheduler = _target(tmp_path / "scheduler")
+    _seed(scheduler, {key: draw for key, draw in _source().items() if key[0] == "BIG_LOTTO"})
+    return source, scheduler
+
+
+def test_default_direction_previews_project_to_scheduler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, scheduler = _scheduler_sync_databases(tmp_path)
+    monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
+    monkeypatch.setattr(sync, "project_database_directory", lambda: source.parent)
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler)
+    source_before = _digest(source)
+    before = _digest(scheduler)
+
     assert _run_main(monkeypatch) == 0
-    assert seen == [Path.home() / "Library/Application Support/LottoLab/lottolab.db"]
+
+    assert "DAILY_539: project_periods=1 scheduler_periods=0 to_append=1" in (
+        capsys.readouterr().out
+    )
+    assert _digest(source) == source_before
+    assert _digest(scheduler) == before
+
+
+def test_sync_scheduler_preview_is_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, scheduler = _scheduler_sync_databases(tmp_path)
+    monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
+    monkeypatch.setattr(sync, "project_database_directory", lambda: source.parent)
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler)
+    source_before = _digest(source)
+    before = _digest(scheduler)
+
+    assert _run_main(monkeypatch, "--sync-scheduler") == 0
+
+    output = capsys.readouterr().out
+    assert "SOURCE canonical project database:" in output
+    assert "DAILY_539: project_periods=1 scheduler_periods=0 to_append=1" in output
+    assert "POWER_LOTTO: project_periods=1 scheduler_periods=0 to_append=1" in output
+    assert "main=" not in output
+    assert _digest(source) == source_before
+    assert _digest(scheduler) == before
+
+
+def test_sync_scheduler_appends_from_project_with_backup(tmp_path: Path) -> None:
+    source, scheduler = _scheduler_sync_databases(tmp_path)
+    confirmed: list[str] = []
+
+    inserted, backup = sync.execute_scheduler_sync(
+        source,
+        scheduler,
+        tmp_path / "scratch",
+        confirm=lambda prompt: confirmed.append(prompt) or True,
+    )
+
+    assert inserted == 2
+    assert backup is not None and backup.is_file()
+    assert len(confirmed) == 1
+    assert "Append 2 canonical project draws" in confirmed[0]
+    assert _draw_snapshot(scheduler) == _draw_snapshot(source)
+    with sqlite3.connect(scheduler) as connection:
+        imported = connection.execute(
+            "SELECT COUNT(*) FROM draws WHERE source_name = ?",
+            (sync.PROJECT_DATABASE_SOURCE_NAME,),
+        ).fetchone()[0]
+    assert imported == 2
+
+
+def test_sync_scheduler_stops_on_scheduler_only_draws(tmp_path: Path) -> None:
+    source, scheduler = _scheduler_sync_databases(tmp_path)
+    before = _digest(scheduler)
+    extra = {("DAILY_539", "115000004"): Draw("2026-12-04", (1, 2, 3, 4, 5), ())}
+    _seed(scheduler, extra)
+    before_with_extra = _digest(scheduler)
+
+    with pytest.raises(ValueError, match="absent from the canonical project database"):
+        sync.execute_scheduler_sync(
+            source,
+            scheduler,
+            tmp_path / "scratch",
+            confirm=lambda _: pytest.fail("prompted despite scheduler-only draws"),
+        )
+
+    assert _digest(scheduler) == before_with_extra
+    assert before != before_with_extra
+
+
+def test_sync_scheduler_stops_on_conflicting_draw(tmp_path: Path) -> None:
+    source, scheduler = _scheduler_sync_databases(tmp_path)
+    changed = {
+        ("DAILY_539", "115000002"): Draw("2026-12-02", (2, 3, 4, 5, 6), ())
+    }
+    _seed(scheduler, changed)
+    before = _digest(scheduler)
+
+    with pytest.raises(ValueError, match="draw conflicts found"):
+        sync.execute_scheduler_sync(
+            source,
+            scheduler,
+            tmp_path / "scratch",
+            confirm=lambda _: pytest.fail("prompted despite conflicting draws"),
+        )
+
+    assert _digest(scheduler) == before
 
 
 def test_source_preview_and_conflict(
@@ -296,7 +432,7 @@ def test_relabel_option_previews_without_writing_by_default(
     )
     scheduler_path.parent.mkdir(parents=True)
     _staged(scheduler_path, {})
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler_path)
     before_bytes = target.read_bytes()
     before_stat = target.stat()
 

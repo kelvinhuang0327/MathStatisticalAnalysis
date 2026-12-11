@@ -21,6 +21,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+if __package__:
+    from .msa_main_freshness import check_main_freshness
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_main_freshness import check_main_freshness
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lottolab.application.holdout.promotion import (
@@ -124,6 +130,9 @@ def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/m
 
 
 def main() -> int:
+    freshness_status = check_main_freshness("msa_promote")
+    if freshness_status:
+        return freshness_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strategy", required=True)
     parser.add_argument("--registration-date", required=True, help="YYYY-MM-DD")

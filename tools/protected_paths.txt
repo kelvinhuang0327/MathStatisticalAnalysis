@@ -1,5 +1,6 @@
 # MSA v2 process spec, 2026-12-09, section 2 G2: scheduled production job.
 com.lottolab.b649-goalc-r1
+# Reserved: formal scheduled worktree is provisioned only on the production workstation.
 /Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: launchd-owned database and notices.

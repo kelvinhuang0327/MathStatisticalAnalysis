@@ -1,0 +1,245 @@
+{
+  "payload": {
+    "task_id": "B649_CHAINED_OFFICIAL_ANY_PRIZE_UPPER_BOUNDS_R1",
+    "event": "OFFICIAL_ANY_PRIZE",
+    "outcome_count": 601304088,
+    "status": "UPPER_BOUNDS_PROVEN_OPTIMA_OPEN",
+    "inputs": {
+      "single_ticket_outcomes": 18611432,
+      "k10_optimum_outcomes": 176345645,
+      "k11_certificate": {
+        "path": "docs/research/matrix-native-results/b649-k11-upper-bound-r1.json",
+        "sha256": "44077f54ce42298738ce03da12f9491ad85c2028c182151387a49447596036dd"
+      },
+      "full_support_lemma": "src/lottolab/research/b649_k1_k8_global_optimality.py"
+    },
+    "derivation": [
+      "B(10) = proven K=10 optimum",
+      "removal_kmax: ((K-1)(k_max-1) - 1) U <= K (k_max-1) B(K-1) - K S1",
+      "previous_plus_single: U <= B(K-1) + S1",
+      "removal_ratio: U <= K B(K-1) / (K-1)",
+      "B(K) = floor(min of the three); each grows with B(K-1), so the chain is valid"
+    ],
+    "first_uncapped_ticket_count": 14,
+    "rows": [
+      {
+        "ticket_count": 11,
+        "k_max": 8,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 193824477,
+        "upper_bound_probability": "839067/2603048",
+        "best_known_outcomes": 191096689,
+        "best_known_probability": "580841/1827672",
+        "gap_outcomes": 2727788
+      },
+      {
+        "ticket_count": 12,
+        "k_max": 10,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 211323534,
+        "upper_bound_probability": "35220589/100217348",
+        "best_known_outcomes": 205867130,
+        "best_known_probability": "2100685/6135756",
+        "gap_outcomes": 5456404
+      },
+      {
+        "ticket_count": 13,
+        "k_max": 12,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 228834478,
+        "upper_bound_probability": "114417239/300652044",
+        "best_known_outcomes": 220549483,
+        "best_known_probability": "2864279/7809144",
+        "gap_outcomes": 8284995
+      },
+      {
+        "ticket_count": 14,
+        "k_max": 14,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 246353065,
+        "upper_bound_probability": "35193295/85900584",
+        "best_known_outcomes": 235128957,
+        "best_known_probability": "11196617/28633528",
+        "gap_outcomes": 11224108
+      },
+      {
+        "ticket_count": 15,
+        "k_max": 15,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 263871652,
+        "upper_bound_probability": "5997083/13666002",
+        "best_known_outcomes": 249600295,
+        "best_known_probability": "35657185/85900584",
+        "gap_outcomes": 14271357
+      },
+      {
+        "ticket_count": 16,
+        "k_max": 16,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 281390239,
+        "upper_bound_probability": "281390239/601304088",
+        "best_known_outcomes": 263940999,
+        "best_known_probability": "1795517/4090504",
+        "gap_outcomes": 17449240
+      },
+      {
+        "ticket_count": 17,
+        "k_max": 17,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 298908826,
+        "upper_bound_probability": "149454413/300652044",
+        "best_known_outcomes": 276604328,
+        "best_known_probability": "449033/976143",
+        "gap_outcomes": 22304498
+      },
+      {
+        "ticket_count": 18,
+        "k_max": 18,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 316427413,
+        "upper_bound_probability": "316427413/601304088",
+        "best_known_outcomes": 288436533,
+        "best_known_probability": "1248643/2603048",
+        "gap_outcomes": 27990880
+      },
+      {
+        "ticket_count": 19,
+        "k_max": 19,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 333946000,
+        "upper_bound_probability": "41743250/75163011",
+        "best_known_outcomes": 301002415,
+        "best_known_probability": "43000345/85900584",
+        "gap_outcomes": 32943585
+      },
+      {
+        "ticket_count": 20,
+        "k_max": 20,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 351464587,
+        "upper_bound_probability": "15281069/26143656",
+        "best_known_outcomes": 313263888,
+        "best_known_probability": "1864666/3579191",
+        "gap_outcomes": 38200699
+      },
+      {
+        "ticket_count": 21,
+        "k_max": 21,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 368983174,
+        "upper_bound_probability": "26355941/42950292",
+        "best_known_outcomes": 324403905,
+        "best_known_probability": "15447805/28633528",
+        "gap_outcomes": 44579269
+      },
+      {
+        "ticket_count": 22,
+        "k_max": 22,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 386501761,
+        "upper_bound_probability": "386501761/601304088",
+        "best_known_outcomes": 335424824,
+        "best_known_probability": "260423/466851",
+        "gap_outcomes": 51076937
+      },
+      {
+        "ticket_count": 23,
+        "k_max": 23,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 404020348,
+        "upper_bound_probability": "101005087/150326022",
+        "best_known_outcomes": 346464048,
+        "best_known_probability": "2062286/3579191",
+        "gap_outcomes": 57556300
+      },
+      {
+        "ticket_count": 24,
+        "k_max": 24,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 421538935,
+        "upper_bound_probability": "421538935/601304088",
+        "best_known_outcomes": 357833980,
+        "best_known_probability": "12779785/21475146",
+        "gap_outcomes": 63704955
+      },
+      {
+        "ticket_count": 25,
+        "k_max": 25,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 439057522,
+        "upper_bound_probability": "219528761/300652044",
+        "best_known_outcomes": 367981901,
+        "best_known_probability": "52568843/85900584",
+        "gap_outcomes": 71075621
+      },
+      {
+        "ticket_count": 26,
+        "k_max": 26,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 456576109,
+        "upper_bound_probability": "41506919/54664008"
+      },
+      {
+        "ticket_count": 27,
+        "k_max": 27,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 474094696,
+        "upper_bound_probability": "59261837/75163011"
+      },
+      {
+        "ticket_count": 28,
+        "k_max": 28,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 491613283,
+        "upper_bound_probability": "70230469/85900584"
+      },
+      {
+        "ticket_count": 29,
+        "k_max": 29,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 509131870,
+        "upper_bound_probability": "254565935/300652044"
+      },
+      {
+        "ticket_count": 30,
+        "k_max": 30,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 526650457,
+        "upper_bound_probability": "526650457/601304088",
+        "best_known_outcomes": 414671103,
+        "best_known_probability": "1795113/2603048",
+        "gap_outcomes": 111979354
+      },
+      {
+        "ticket_count": 31,
+        "k_max": 31,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 544169044,
+        "upper_bound_probability": "136042261/150326022"
+      },
+      {
+        "ticket_count": 32,
+        "k_max": 32,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 561687631,
+        "upper_bound_probability": "561687631/601304088"
+      },
+      {
+        "ticket_count": 33,
+        "k_max": 33,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 579206218,
+        "upper_bound_probability": "289603109/300652044"
+      },
+      {
+        "ticket_count": 34,
+        "k_max": 34,
+        "binding": "removal_kmax",
+        "upper_bound_outcomes": 596724805,
+        "upper_bound_probability": "596724805/601304088"
+      }
+    ],
+    "check_command": "PYTHONPATH=src python -m lottolab.research.b649_chained_upper_bounds_r1 --check"
+  },
+  "payload_sha256": "a332f7fa05fb3b35ea7b918ac75ee0793ed27205dfba3dda4154d5bcee894c9f"
+}

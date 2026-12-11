@@ -85,7 +85,8 @@ it('switches lottery and window and displays Power Lotto success-rate results', 
   await wrapper.get('[data-testid="official-window"]').setValue('RECENT_50')
   await flushPromises()
   expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('lottery_type=POWER_LOTTO&window=RECENT_50')
-  expect(wrapper.text()).toContain('威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。精確期望、排法增益、預測增益尚未計算。')
+  expect(wrapper.text()).toContain('威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。')
+  expect(wrapper.text()).not.toContain('精確期望、排法增益、預測增益尚未計算。')
   expect(wrapper.get('tbody tr').text()).toContain('100.00%')
   expect(wrapper.get('tbody tr').text()).toContain('11.78%')
   expect(wrapper.get('tbody tr').findAll('td').slice(16, 19).map(cell => cell.text())).toEqual([

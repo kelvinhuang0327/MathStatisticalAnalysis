@@ -19,6 +19,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, TypeGuard, cast
 
+from lottolab.application.power_lotto_exact import exact_power_success
+from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.domain.lottery_rules import (
     BIG_LOTTO_RULE_CONTRACT,
     DAILY_539_RULE_CONTRACT,
@@ -226,6 +228,82 @@ def _geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -
 
 def exact_portfolio_probability(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
     return _geometry_probability(portfolio_geometry_key(tickets), len(tickets))
+
+
+def _membership_geometry_key(
+    tickets: tuple[tuple[int, ...], ...], *, ticket_size: int, number_pool: int
+) -> tuple[tuple[int, int], ...]:
+    if not tickets:
+        raise ValueError("empty portfolio")
+    membership = [0] * number_pool
+    for ticket_index, ticket in enumerate(tickets):
+        if (
+            len(ticket) != ticket_size
+            or len(set(ticket)) != ticket_size
+            or any(type(number) is not int or not 1 <= number <= number_pool for number in ticket)
+        ):
+            raise ValueError("invalid ticket in portfolio")
+        for number in ticket:
+            membership[number - 1] |= 1 << ticket_index
+    return tuple(sorted(Counter(membership).items()))
+
+
+def _representative_tickets_from_membership_geometry(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> tuple[tuple[int, ...], ...]:
+    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
+    number = 1
+    for membership, count in key:
+        for _ in range(count):
+            for ticket_index, ticket in enumerate(tickets):
+                if membership & (1 << ticket_index):
+                    ticket.append(number)
+            number += 1
+    return tuple(tuple(ticket) for ticket in tickets)
+
+
+@lru_cache(maxsize=4096)
+def _daily_539_geometry_probability(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> Fraction:
+    tickets = _representative_tickets_from_membership_geometry(key, ticket_count)
+    return exact_t539_success_probability(tickets)
+
+
+def exact_daily_539_portfolio_probability(
+    tickets: tuple[tuple[int, ...], ...],
+) -> Fraction:
+    """Return the exact DAILY_539 success chance, cached by number geometry."""
+    key = _membership_geometry_key(tickets, ticket_size=5, number_pool=39)
+    return _daily_539_geometry_probability(key, len(tickets))
+
+
+@lru_cache(maxsize=131072)
+def _power_lotto_geometry_probability(
+    key: tuple[tuple[int, int], ...], zone_classes: tuple[int, ...]
+) -> Fraction:
+    mains = _representative_tickets_from_membership_geometry(key, len(zone_classes))
+    tickets = tuple(
+        (main, zone_class + 1) for main, zone_class in zip(mains, zone_classes, strict=True)
+    )
+    return exact_power_success(tickets)
+
+
+def exact_power_lotto_portfolio_probability(
+    tickets: tuple[tuple[tuple[int, ...], int], ...],
+) -> Fraction:
+    """Return exact Power Lotto success chance, cached by both zone geometries."""
+    mains = tuple(main for main, _zone in tickets)
+    key = _membership_geometry_key(mains, ticket_size=6, number_pool=38)
+    zone_indexes: dict[int, int] = {}
+    zone_classes: list[int] = []
+    for _main, zone in tickets:
+        if type(zone) is not int or not 1 <= zone <= 8:
+            raise ValueError("zone 2 must be an integer in 1..8")
+        if zone not in zone_indexes:
+            zone_indexes[zone] = len(zone_indexes)
+        zone_classes.append(zone_indexes[zone])
+    return _power_lotto_geometry_probability(key, tuple(zone_classes))
 
 
 def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
@@ -456,7 +534,7 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
     rate = Fraction(successes, len(selected)) if window_complete else None
     exact_expectation: Fraction | None = None
     if (
-        lottery_type == "BIG_LOTTO"
+        lottery_type in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
         and window_complete
         and all(p.exact_expectation is not None for p in evaluated)
     ):
@@ -667,6 +745,23 @@ def _aggregate_ranking_materialized(
                     if lottery_type == "BIG_LOTTO" and outcome is not None:
                         exact_expectation = exact_portfolio_probability(
                             tuple(t[1] for t in saved_tickets)
+                        )
+                    elif lottery_type == "DAILY_539" and outcome is not None:
+                        exact_expectation = exact_daily_539_portfolio_probability(
+                            tuple(t[1] for t in saved_tickets)
+                        )
+                    elif (
+                        lottery_type == "POWER_LOTTO"
+                        and outcome is not None
+                        and ticket_specials is not None
+                    ):
+                        exact_expectation = exact_power_lotto_portfolio_probability(
+                            tuple(
+                                (ticket[1], ticket_special)
+                                for ticket, ticket_special in zip(
+                                    saved_tickets, ticket_specials, strict=True
+                                )
+                            )
                         )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass

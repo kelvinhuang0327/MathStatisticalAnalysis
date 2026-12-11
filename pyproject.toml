@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 research = [
     "ortools>=9.15,<9.16",
+    "arch>=9.0,<10",
 ]
 
 [project.scripts]

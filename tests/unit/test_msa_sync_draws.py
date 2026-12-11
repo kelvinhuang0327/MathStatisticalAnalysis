@@ -432,7 +432,7 @@ def test_relabel_option_previews_without_writing_by_default(
     )
     scheduler_path.parent.mkdir(parents=True)
     _staged(scheduler_path, {})
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sync, "SCHEDULER_DATABASE", scheduler_path)
     before_bytes = target.read_bytes()
     before_stat = target.stat()
 

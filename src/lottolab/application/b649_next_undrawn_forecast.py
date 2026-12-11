@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import random
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from fractions import Fraction
 from typing import Protocol, cast
 
+from lottolab.application.biglotto_structural_variants import StructuralVariant, structural_variant
 from lottolab.application.historical_success_random_baseline import (
     OFFICIAL_ANY_PRIZE_BASELINE_POLICY_VERSION,
     official_any_prize_probability,
@@ -27,6 +30,11 @@ from lottolab.application.prospective_prediction_seal import (
     RunnablePredictionSealService,
     RunnableTargetRegistrationService,
 )
+from lottolab.application.replay_official_ranking import (
+    RankingPeriod,
+    exact_portfolio_probability,
+    iid_period_probability,
+)
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBet,
     GenerateOneBetInput,
@@ -37,6 +45,12 @@ from lottolab.application.use_cases.generate_bet import (
     instantiate_portfolio_adapter,
 )
 from lottolab.application.use_cases.replay_exact_native_targets import causal_row, seed_metadata
+from lottolab.application.win_rate_multiple_comparison import holm_adjust
+from lottolab.application.win_rate_reliability import (
+    PredictiveGain,
+    predictive_gain_from_periods,
+    shrink_predictive_gains,
+)
 from lottolab.domain.b649_next_undrawn_forecast import (
     COHORT_ID,
     OUTPUT_BUCKETS,
@@ -497,6 +511,206 @@ class ForecastRequest:
         )
 
 
+@dataclass(slots=True)
+class _CandidateSelectionEvidence:
+    strategy_id: str
+    payload: dict[str, object]
+    reliability: PredictiveGain | None
+    predictive_gain: Fraction | None
+    holm_adjusted_p_value: float | None = None
+    shrunk_gain: float | None = None
+
+
+def _layout_variant_payload(
+    strategy_id: str, tickets: tuple[tuple[int, ...], ...]
+) -> dict[str, object]:
+    """Describe an S1 comparison without changing native strategy output."""
+    try:
+        variant: StructuralVariant = structural_variant(strategy_id, tickets)
+    except ValueError as exc:
+        return {
+            "status": "UNAVAILABLE",
+            "source_strategy_id": strategy_id,
+            "reason": str(exc),
+        }
+    counts = Counter(tickets)
+    return {
+        "status": "AVAILABLE",
+        "identity_relation": "SEPARATE_STRUCTURAL_VARIANT",
+        "source_strategy_id": variant.source_strategy_id,
+        "strategy_id": variant.strategy_id,
+        "definition": variant.definition,
+        "original_tickets": [list(ticket) for ticket in variant.original_tickets],
+        "layout_tickets": [list(ticket) for ticket in variant.tickets],
+        "duplicate_ticket_count": sum(count - 1 for count in counts.values()),
+        "duplicate_ticket_group_count": sum(count > 1 for count in counts.values()),
+        "unique_ticket_count": len(counts),
+        "original_coverage_probability": rational_payload(variant.original_probability),
+        "layout_coverage_probability": rational_payload(variant.structural_probability),
+        "coverage_probability_delta": rational_payload(variant.gain),
+        "random_coverage_probability": rational_payload(variant.random_probability),
+        "layout_structural_gain": rational_payload(
+            variant.structural_probability - variant.random_probability
+        ),
+    }
+
+
+def _candidate_selection_evidence(
+    request: ForecastRequest, candidate: CandidateEvidence
+) -> _CandidateSelectionEvidence:
+    cutoff_value = int(request.required_cutoff)
+    history_by_id = {draw.draw_number: draw for draw in request.history}
+    if any(int(draw.draw_number) > cutoff_value for draw in request.history):
+        raise ForecastContractError("FUTURE_HISTORY_BEYOND_CUTOFF")
+    observations_by_id = {
+        observation.draw_number: observation
+        for observation in request.observations
+        if observation.strategy_id == candidate.descriptor.strategy_id
+    }
+    if any(int(draw_id) > cutoff_value for draw_id in observations_by_id):
+        raise ForecastContractError("FUTURE_OBSERVATION_BEYOND_CUTOFF")
+
+    periods: list[RankingPeriod] = []
+    period_tickets: list[tuple[str, tuple[tuple[int, ...], ...]]] = []
+    for cell in candidate.observations:
+        if int(cell.draw_number) > cutoff_value or cell.status is not ObservationStatus.EVALUATED:
+            continue
+        observation = observations_by_id[cell.draw_number]
+        draw = history_by_id[cell.draw_number]
+        tickets = observation.tickets
+        if not tickets:
+            raise ForecastContractError("EVALUATED_PORTFOLIO_REQUIRED_FOR_RELIABILITY")
+        expectation = exact_portfolio_probability(tickets)
+        periods.append(
+            RankingPeriod(
+                target_draw_id=draw.draw_number,
+                target_draw_date=draw.draw_date.isoformat(),
+                status="EVALUATED",
+                success=cell.official_any_prize,
+                ticket_count=len(tickets),
+                exact_expectation=expectation,
+            )
+        )
+        period_tickets.append((draw.draw_number, tickets))
+
+    complete = candidate.complete and bool(periods)
+    actual_rate = candidate.metric.rate
+    structural_rate: Fraction | None = None
+    random_rate: Fraction | None = None
+    predictive_gain_value: Fraction | None = None
+    reliability: PredictiveGain | None = None
+    if complete:
+        expectations = [period.exact_expectation for period in periods]
+        if any(expectation is None for expectation in expectations):
+            raise ForecastContractError("EXACT_STRUCTURAL_EXPECTATION_REQUIRED")
+        exact_values = [expectation for expectation in expectations if expectation is not None]
+        structural_rate = sum(exact_values, Fraction()) / len(exact_values)
+        random_probabilities = [
+            iid_period_probability(LotteryType.BIG_LOTTO.value, period.ticket_count or 0)
+            for period in periods
+        ]
+        if any(probability is None for probability in random_probabilities):
+            raise ForecastContractError("EXACT_RANDOM_BASELINE_REQUIRED")
+        random_values = [
+            probability for probability in random_probabilities if probability is not None
+        ]
+        random_rate = sum(random_values, Fraction()) / len(random_values)
+        if actual_rate is None:
+            raise ForecastContractError("OBSERVED_HIT_RATE_REQUIRED")
+        predictive_gain_value = actual_rate - structural_rate
+        reliability = predictive_gain_from_periods(periods)
+
+    latest_layout: dict[str, object] | None = None
+    if period_tickets:
+        _latest_draw_id, latest_tickets = period_tickets[-1]
+        latest_layout = _layout_variant_payload(candidate.descriptor.strategy_id, latest_tickets)
+
+    observation_counts = {
+        status.value: sum(cell.status is status for cell in candidate.observations)
+        for status in ObservationStatus
+    }
+    confidence_interval: tuple[float | None, float | None] = (None, None)
+    if reliability is not None and structural_rate is not None:
+        low, high = reliability.rate_interval
+        expected_rate = float(structural_rate)
+        confidence_interval = (low - expected_rate, high - expected_rate)
+    payload: dict[str, object] = {
+        "cutoff_draw_id": request.required_cutoff,
+        "evaluation_status": "COMPLETE" if complete else "INCOMPLETE_OR_EMPTY",
+        "evaluated_periods": len(periods),
+        "success_periods": candidate.metric.numerator,
+        "missing_periods": observation_counts[ObservationStatus.MISSING.value],
+        "failed_periods": observation_counts[ObservationStatus.FAILURE.value],
+        "metric_unavailable_periods": observation_counts[
+            ObservationStatus.METRIC_UNAVAILABLE.value
+        ],
+        "not_eligible_periods": observation_counts[ObservationStatus.WARMUP.value],
+        "random_expected_hit_rate": rational_payload(random_rate),
+        "exact_structure_expected_hit_rate": rational_payload(structural_rate),
+        "structural_gain": (
+            rational_payload(structural_rate - random_rate)
+            if structural_rate is not None and random_rate is not None
+            else None
+        ),
+        "actual_hit_rate": rational_payload(actual_rate),
+        "predictive_gain": rational_payload(predictive_gain_value),
+        "confidence_level": 0.95,
+        "predictive_gain_ci_low": confidence_interval[0],
+        "predictive_gain_ci_high": confidence_interval[1],
+        "predictive_gain_p_value": None if reliability is None else reliability.p_value,
+        "predictive_gain_p_holm": None,
+        "predictive_gain_shrunk": None,
+        "robust_rank": None,
+        "robust_ranking_mode": (
+            "SHRUNK_PREDICTIVE_GAIN_DESC_THEN_HOLM_ASC_THEN_RAW_GAIN_DESC_THEN_ID_ASC"
+        ),
+        "latest_period_draw_id": None if not period_tickets else period_tickets[-1][0],
+        "latest_layout_variant": latest_layout,
+    }
+    return _CandidateSelectionEvidence(
+        candidate.descriptor.strategy_id,
+        payload,
+        reliability,
+        predictive_gain_value,
+    )
+
+
+def _annotate_robust_cohort(
+    cohort: tuple[_CandidateSelectionEvidence, ...],
+) -> tuple[str, ...]:
+    scored = tuple(
+        sorted(
+            ((item, item.reliability) for item in cohort if item.reliability is not None),
+            key=lambda pair: pair[0].strategy_id,
+        )
+    )
+    adjusted = holm_adjust([reliability.p_value for _, reliability in scored])
+    shrunk = shrink_predictive_gains(
+        [(item.strategy_id, reliability) for item, reliability in scored]
+    )
+    for index, (item, _reliability) in enumerate(scored):
+        item.holm_adjusted_p_value = adjusted[index]
+        item.shrunk_gain = shrunk[index].shrunk_gain
+        item.payload["predictive_gain_p_holm"] = item.holm_adjusted_p_value
+        item.payload["predictive_gain_shrunk"] = item.shrunk_gain
+
+    def robust_key(item: _CandidateSelectionEvidence) -> tuple[float, float, float, str]:
+        assert item.shrunk_gain is not None
+        assert item.holm_adjusted_p_value is not None
+        assert item.predictive_gain is not None
+        return (
+            -item.shrunk_gain,
+            item.holm_adjusted_p_value,
+            -float(item.predictive_gain),
+            item.strategy_id,
+        )
+
+    ranked = tuple(sorted((item for item, _ in scored), key=robust_key))
+    for rank, item in enumerate(ranked, 1):
+        item.payload["robust_rank"] = rank
+    return tuple(item.strategy_id for item in ranked)
+
+
 def evaluate_evidence(request: ForecastRequest) -> tuple[CandidateEvidence, ...]:
     """Account for every FULL-history cell; only canonical warm-up reduces eligibility."""
     descriptors = {d.strategy_id: d for d in request.catalog if catalog_exclusion(d) is None}
@@ -624,12 +838,19 @@ def prepare_forecast(
     request: ForecastRequest, generator: NativeTicketGenerator
 ) -> PreparedForecast:
     evidence = evaluate_evidence(request)
+    selection_evidence = {
+        candidate.descriptor.strategy_id: _candidate_selection_evidence(request, candidate)
+        for candidate in evidence
+    }
     configs = {c.strategy_id: c for c in request.generation_configs}
     identity = request.identity
     entries: list[PredictionEntryDraft] = []
     buckets: list[dict[str, object]] = []
     for k in OUTPUT_BUCKETS:
         candidates = tuple(c for c in evidence if c.descriptor.native_ticket_count == k)
+        robust_ranked_ids = _annotate_robust_cohort(
+            tuple(selection_evidence[c.descriptor.strategy_id] for c in candidates)
+        )
         ranked = rank_candidates(candidates)
         complete = bool(ranked) and all(c.complete for c in candidates)
         winner = ranked[0] if complete else None
@@ -656,6 +877,11 @@ def prepare_forecast(
                 status = "UNAVAILABLE_GENERATION_FAILURE"
                 generation_failure = f"{type(exc).__name__}:{exc}"
                 tickets = ()
+        selected_layout_variant = (
+            None
+            if winner is None or not tickets
+            else _layout_variant_payload(winner.descriptor.strategy_id, tickets)
+        )
         selected = (
             None
             if winner is None
@@ -705,8 +931,11 @@ def prepare_forecast(
                 "status": status,
                 "entry_identity": member_identity,
                 "ranking_complete": complete,
+                "robust_ranking_complete": bool(candidates)
+                and len(robust_ranked_ids) == len(candidates),
                 "selected": selected,
                 "tickets": [list(t) for t in tickets],
+                "selected_layout_variant": selected_layout_variant,
                 "generation_status": "COMPLETE"
                 if available
                 else "FAILURE"
@@ -723,10 +952,18 @@ def prepare_forecast(
                 ],
                 "display_tie_break": "strategy_id ASCENDING",
                 "ranked_strategy_ids": [c.descriptor.strategy_id for c in ranked],
+                "robust_ranked_strategy_ids": list(robust_ranked_ids),
                 "candidate_count": len(candidates),
                 "rankable_count": len(ranked),
                 "excluded_count": len(candidates) - len(ranked),
-                "candidates": [{**c.payload(), "diagnostics": _diagnostics(c)} for c in candidates],
+                "candidates": [
+                    {
+                        **c.payload(),
+                        "diagnostics": _diagnostics(c),
+                        "selection_evidence": selection_evidence[c.descriptor.strategy_id].payload,
+                    }
+                    for c in candidates
+                ],
                 "baseline": baseline_material if available else None,
             }
         )

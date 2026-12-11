@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -321,6 +323,25 @@ def test_allows_safe_short_options_with_a_probe_target(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MSA_PYTEST_BASETEMP=" in result.stdout
+
+
+def test_full_suite_partition_covers_each_certificate_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))  # pyright: ignore[reportUnknownMemberType]
+    spec = importlib.util.spec_from_file_location(
+        "focused_pytest_dispatch", REPO_ROOT / "tools/run_focused_pytest_dispatch.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    partition = cast(Callable[[list[str]], tuple[list[str], list[list[str]]]], module.partition)
+    certificates = cast(tuple[str, ...], module.CERTIFICATE_FILES)
+
+    options, groups = partition(["tests", "-q"])
+    assert options == ["-q"]
+    assert groups[:-1] == [[certificate] for certificate in certificates]
+    assert groups[-1] == ["tests", *(f"--ignore={certificate}" for certificate in certificates)]
 
 
 def test_k_condition_selects_only_the_named_probe_test(tmp_path: Path) -> None:

@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from tools import msa_merge_safety
+
+
+@dataclass(frozen=True)
+class DiskSpace:
+    total: int
+    used: int
+    free: int
+
+
+def create_database(path: Path) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sample VALUES ('before')")
+
+
+def disk_space(
+    free_bytes: int,
+) -> msa_merge_safety.DiskUsageFunction:
+    def usage(_path: str | os.PathLike[str]) -> DiskSpace:
+        return DiskSpace(total=free_bytes, used=0, free=free_bytes)
+
+    return usage
+
+
+def test_backup_uses_clone_path_and_verifies_sha_and_quick_check(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+    before_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+    clone_calls: list[tuple[Path, Path]] = []
+
+    def clone(source: Path, destination: Path) -> None:
+        clone_calls.append((source, destination))
+        shutil.copyfile(source, destination)
+
+    result = msa_merge_safety.create_backup(
+        target,
+        backup,
+        workload_bytes=4096,
+        disk_usage=disk_space(4 * msa_merge_safety.GIB),
+        clonefile=clone,
+    )
+
+    assert result.kind == "apfs_clone"
+    assert result.original_sha256 == before_hash
+    assert hashlib.sha256(backup.read_bytes()).hexdigest() == before_hash
+    assert clone_calls == [(target, backup)]
+    assert list(backup.parent.iterdir()) == [backup]
+    assert not Path(f"{backup}.raw").exists()
+    with sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+
+def test_backup_falls_back_to_one_full_copy_when_clonefile_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+
+    def unavailable(_source: Path, _destination: Path) -> None:
+        raise OSError("clonefile unsupported")
+
+    result = msa_merge_safety.create_backup(
+        target,
+        backup,
+        workload_bytes=4096,
+        disk_usage=disk_space(512 * 1024**2),
+        clonefile=unavailable,
+    )
+
+    assert result.kind == "full_copy"
+    assert msa_merge_safety.clone_space_requirement(4096) > 512 * 1024**2
+    assert result.required_space_bytes == 2 * target.stat().st_size
+    assert backup.read_bytes() == target.read_bytes()
+    assert list(backup.parent.iterdir()) == [backup]
+    assert not Path(f"{backup}.raw").exists()
+
+
+def test_backup_rejects_insufficient_clone_space_without_leaving_backup(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+    clone_calls: list[bool] = []
+
+    def clone(source: Path, destination: Path) -> None:
+        clone_calls.append(True)
+        shutil.copyfile(source, destination)
+
+    with pytest.raises(msa_merge_safety.InsufficientBackupSpaceError, match="APFS clone estimate"):
+        msa_merge_safety.create_backup(
+            target,
+            backup,
+            workload_bytes=0,
+            disk_usage=disk_space(msa_merge_safety.GIB),
+            clonefile=clone,
+        )
+
+    assert clone_calls == [True]
+    assert not backup.exists()
+
+
+def test_backup_rejects_copy_fallback_when_legacy_space_gate_fails(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+
+    def disk_usage_after_clone_attempt(_path: str | os.PathLike[str]) -> DiskSpace:
+        return DiskSpace(total=0, used=0, free=0)
+
+    def unavailable(_source: Path, _destination: Path) -> None:
+        raise OSError("clonefile unsupported")
+
+    with pytest.raises(
+        msa_merge_safety.InsufficientBackupSpaceError,
+        match="full-copy fallback",
+    ):
+        msa_merge_safety.create_backup(
+            target,
+            backup,
+            workload_bytes=0,
+            disk_usage=disk_usage_after_clone_attempt,
+            clonefile=unavailable,
+        )
+
+    assert not backup.exists()

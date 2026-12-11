@@ -25,6 +25,11 @@ jobs:
           run-provenance: "false"
       - name: Verify every collected test node belongs to exactly one shard
         run: uv run --python 3.13.8 --no-sync python -B tools/backend_test_shards.py --check
+      - name: Stop stacked pull requests whose base branch is already merged
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: uv run --python 3.13.8 --no-sync python -B tools/msa_stacked_pr_guard.py
 
   backend-lint:
     runs-on: ubuntu-24.04

@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from tools import msa_regen_snapshots as regen
 
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
@@ -60,7 +61,6 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         and row["execution_capability"] == "EXECUTABLE"
         for row in successor_rows
     )
-    multiseed_count = len(_multiseed_fixture()["seed_identities"])
     native_identities = {
         (f"{prefix}_k{ticket_count}", version)
         for prefix, version in (
@@ -87,7 +87,6 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         )
     )
     native_identities.add(("research_biglotto__quick_ml_corrected_successor_v2", "v2"))
-    native_identity_count = len(native_identities)
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh06_k5_event_kernel_gate_v1",
@@ -97,27 +96,16 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     }
     assert len(native_identities) == 17
     assert len(eh5_ids) == 5
-    assert payload["total_discovered_strategies"] == (
-        768 + multiseed_count + native_identity_count + len(eh5_ids) + 9
+    # Totals live in a snapshot so a catalog change needs one command, not hand edits.
+    counts_path = Path(__file__).parent.parent / regen.INVENTORY_COUNTS.relative_to("tests")
+    expected_counts = json.loads(counts_path.read_text(encoding="utf-8"))
+    assert regen.inventory_counts(payload) == expected_counts, (
+        f"replay inventory totals changed; to regenerate, run: {regen.REGEN_COMMAND}"
     )
-    assert payload["total_unique_strategies"] == (
-        513 + multiseed_count + native_identity_count + len(eh5_ids) + 3
-    )
-    assert payload["total_executable"] == 224 + native_identity_count + 4
-    assert payload["total_reconstructable"] == 224 + native_identity_count + 4
     assert payload["total_has_history"] == 0
-    assert payload["total_artifact_only"] == 135
-    assert payload["total_rejected"] == 74
-    assert payload["lifecycle_status_counts"]["ONLINE"] == 142
-    assert payload["lifecycle_status_counts"]["OBSERVATION"] == 0
-    assert payload["lifecycle_status_counts"]["OFFLINE"] == 0
-    assert payload["lifecycle_status_counts"]["CODE_ONLY"] == 9
-    assert payload["source_status_counts"]["OBSERVATION"] == 2
-    assert payload["replay_data_status_counts"]["CODE_ONLY"] == 5
-    assert payload["execution_capability_counts"]["EXECUTABLE"] == (
-        224 + native_identity_count + 4
+    assert payload["lifecycle_status_counts"]["ONLINE"] == len(
+        [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
     )
-    assert payload["execution_capability_counts"]["UNAVAILABLE"] == (293 + multiseed_count)
     assert payload["strategy_count"] == payload["total_unique_strategies"]
     assert len(payload["executable_strategy_ids"]) == payload["total_executable"]
     assert native_identities <= {
@@ -215,7 +203,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     assert rejected["reconstruction_reason"].startswith("CLOSED_UNEXECUTABLE:")
 
     online_rows = [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
-    assert len(online_rows) == 142
+    assert len(online_rows) == expected_counts["lifecycle_status_counts"]["ONLINE"]
     assert all(row["historical_data_count"] == 0 for row in online_rows)
 
 

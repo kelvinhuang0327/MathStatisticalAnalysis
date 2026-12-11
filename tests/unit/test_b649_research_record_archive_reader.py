@@ -6,9 +6,9 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
-from pathlib import Path
 
 import pytest
+from tests.fixtures.owner_workspace import owner_workspace
 
 from lottolab.infrastructure import b649_research_record_archive_reader as reader_module
 from lottolab.infrastructure.b649_research_record_archive_reader import (
@@ -18,9 +18,11 @@ from lottolab.infrastructure.b649_research_record_archive_reader import (
     B649ResearchRecordSourceNotFound,
 )
 
-ARCHIVE_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/"
-    "NUMBER2_C_BACKTEST_RECOVERY_BUNDLE_20261102_R1"
+ARCHIVE_ROOT = (
+    owner_workspace()
+    / ".task-data"
+    / "20261102"
+    / "NUMBER2_C_BACKTEST_RECOVERY_BUNDLE_20261102_R1"
 )
 _HAS_OWNER_ARCHIVE = all(
     (ARCHIVE_ROOT / filename).is_file()

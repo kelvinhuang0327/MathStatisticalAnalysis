@@ -17,6 +17,7 @@ from typing import Any, Protocol, cast
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.fixtures.owner_workspace import owner_workspace
 
 import lottolab.interfaces.api.b649_sealed084_replays as sealed084_api
 from lottolab.interfaces.api.app import create_app
@@ -30,10 +31,12 @@ class JsonTestClient(Protocol):
     def get(self, url: str, **kwargs: object) -> httpx.Response: ...
 
 
-SOURCE_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102")
-ARCHIVE_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/.runs/MathStatisticalAnalysis/"
-    "B649_SEALED084_REPLAY_ARCHIVE_V1"
+SOURCE_ROOT = owner_workspace() / ".task-data" / "20261102"
+ARCHIVE_ROOT = (
+    owner_workspace()
+    / ".runs"
+    / "MathStatisticalAnalysis"
+    / "B649_SEALED084_REPLAY_ARCHIVE_V1"
 )
 API_PATH = "/api/v1/b649/sealed-084-replays"
 STATUS_PATH = f"{API_PATH}/status"

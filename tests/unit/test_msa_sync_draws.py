@@ -5,7 +5,9 @@ import json
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 import tools.msa_sync_draws as sync
@@ -38,6 +40,11 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _logical_snapshot(path: Path) -> tuple[str, ...]:
+    with sqlite3.connect(path) as connection:
+        return tuple(connection.iterdump())
+
+
 def _draw_snapshot(path: Path) -> dict[tuple[str, str], Draw]:
     with sqlite3.connect(path) as connection:
         rows = connection.execute(
@@ -68,11 +75,13 @@ def test_sync_appends_missing_draws_and_second_run_is_idempotent(tmp_path: Path)
             "normalized_record_hash,created_at,updated_at FROM draws "
             "WHERE lottery_type='BIG_LOTTO' AND draw_number='115000001'"
         ).fetchone()
-    before_bytes = target.read_bytes()
+    before_snapshot = _logical_snapshot(target)
     inserted, backup = execute_sync(source, target, tmp_path / "scratch", confirm=lambda _: True)
     assert inserted == 2
     assert backup is not None and backup.is_file()
-    assert backup.read_bytes() == before_bytes
+    assert _logical_snapshot(backup) == before_snapshot
+    with sqlite3.connect(backup) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
     before_repeat = _digest(target)
     repeated, no_backup = execute_sync(
         source,
@@ -156,9 +165,9 @@ def test_conflict_stops_before_backup_and_leaves_database_unchanged(tmp_path: Pa
     assert not (tmp_path / "scratch").exists()
 
 
-def test_readback_mismatch_restores_database_byte_for_byte(tmp_path: Path) -> None:
+def test_readback_mismatch_restores_logical_database_snapshot(tmp_path: Path) -> None:
     target = _target(tmp_path)
-    before_bytes = target.read_bytes()
+    before_snapshot = _logical_snapshot(target)
 
     def reject_readback(_path: Path, _expected: dict[tuple[str, str], Draw]) -> None:
         raise RuntimeError("simulated read-back mismatch")
@@ -167,10 +176,40 @@ def test_readback_mismatch_restores_database_byte_for_byte(tmp_path: Path) -> No
         execute_sync(
             _source(), target, tmp_path / "scratch", confirm=lambda _: True, verify=reject_readback
         )
-    assert target.read_bytes() == before_bytes
+    assert _logical_snapshot(target) == before_snapshot
     backups = list((tmp_path / "scratch" / "draw-sync-backups").glob("*.sqlite3"))
     assert len(backups) == 1
-    assert backups[0].read_bytes() == before_bytes
+    assert _logical_snapshot(backups[0]) == before_snapshot
+
+
+def test_online_backups_validate_wal_database_while_connection_remains_open(
+    tmp_path: Path,
+) -> None:
+    target = _target(tmp_path)
+    scratch = tmp_path / "scratch"
+    with sqlite3.connect(target) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("CREATE TABLE backup_probe (value TEXT NOT NULL)")
+        writer.execute("INSERT INTO backup_probe VALUES ('committed in WAL')")
+        writer.commit()
+
+        module_namespace = vars(sync)
+        backup_functions = (
+            cast(Callable[[Path, Path], Path], module_namespace["_backup_database"]),
+            cast(Callable[[Path, Path], Path], module_namespace["_backup_live_database"]),
+        )
+        for backup_function in backup_functions:
+            backup = backup_function(target, scratch)
+            with sqlite3.connect(backup) as connection:
+                assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                assert connection.execute("SELECT value FROM backup_probe").fetchall() == [
+                    ("committed in WAL",)
+                ]
+
+
+def test_sync_draws_has_no_sqlite_copy2_calls() -> None:
+    source = Path(sync.__file__).read_text(encoding="utf-8")
+    assert "copy2(" not in source
 
 
 @pytest.mark.parametrize("mode", ["--source", "--relabel-source"])
@@ -327,7 +366,15 @@ def test_sync_scheduler_preview_is_read_only(
     output = capsys.readouterr().out
     assert "SOURCE canonical project database:" in output
     assert "DAILY_539: project_periods=1 scheduler_periods=0 to_append=1" in output
+    assert (
+        "DAILY_539: project_periods=1 scheduler_periods=0 to_append=1 "
+        'to_append_periods=["115000002"]'
+    ) in output
     assert "POWER_LOTTO: project_periods=1 scheduler_periods=0 to_append=1" in output
+    assert (
+        "POWER_LOTTO: project_periods=1 scheduler_periods=0 to_append=1 "
+        'to_append_periods=["115000003"]'
+    ) in output
     assert "main=" not in output
     assert _digest(source) == source_before
     assert _digest(scheduler) == before
@@ -378,9 +425,7 @@ def test_sync_scheduler_stops_on_scheduler_only_draws(tmp_path: Path) -> None:
 
 def test_sync_scheduler_stops_on_conflicting_draw(tmp_path: Path) -> None:
     source, scheduler = _scheduler_sync_databases(tmp_path)
-    changed = {
-        ("DAILY_539", "115000002"): Draw("2026-12-02", (2, 3, 4, 5, 6), ())
-    }
+    changed = {("DAILY_539", "115000002"): Draw("2026-12-02", (2, 3, 4, 5, 6), ())}
     _seed(scheduler, changed)
     before = _digest(scheduler)
 
@@ -427,9 +472,7 @@ def test_relabel_option_previews_without_writing_by_default(
     _insert_target_draws(target, _source())
     source_path = tmp_path / "stage.db"
     _staged(source_path, _source())
-    scheduler_path = (
-        tmp_path / "Library" / "Application Support" / "LottoLab" / "lottolab.db"
-    )
+    scheduler_path = tmp_path / "Library" / "Application Support" / "LottoLab" / "lottolab.db"
     scheduler_path.parent.mkdir(parents=True)
     _staged(scheduler_path, {})
     monkeypatch.setattr(sync, "_scheduler_database_path", lambda: scheduler_path)
@@ -508,7 +551,7 @@ def test_chosen_source_execute_confirmation(
     directory, target = _project(tmp_path, monkeypatch)
     source_path = tmp_path / "stage.db"
     _staged(source_path, _source())
-    before = target.read_bytes()
+    before_snapshot = _logical_snapshot(target)
     prompts: list[str] = []
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
@@ -543,12 +586,12 @@ def test_chosen_source_execute_confirmation(
             assert f"sha256:{_digest(source_path)[:16]}" in source_reference
             assert source_reference.endswith("/draws/DAILY_539/115000002")
     if answer == "n":
-        assert target.read_bytes() == before
+        assert _logical_snapshot(target) == before_snapshot
     else:
         backups = list(
             (tmp_path / ".task-data/_scratch/draw-sync/draw-sync-backups").glob("*.sqlite3")
         )
-        assert len(backups) == 1 and backups[0].read_bytes() == before
+        assert len(backups) == 1 and _logical_snapshot(backups[0]) == before_snapshot
 
 
 def test_chosen_source_mid_write_failure_restores(
@@ -559,7 +602,7 @@ def test_chosen_source_mid_write_failure_restores(
     _staged(source_path, _source())
     source, conflicts = sync.report(source_path, directory)
     assert not conflicts
-    before = target.read_bytes()
+    before_snapshot = _logical_snapshot(target)
     original = SQLiteDrawDataRepository.apply_valid_import
     calls = 0
 
@@ -576,9 +619,9 @@ def test_chosen_source_mid_write_failure_restores(
             source, target, tmp_path / "scratch", confirm=lambda _: True, source_path=source_path
         )
     assert calls == 2
-    assert target.read_bytes() == before
+    assert _logical_snapshot(target) == before_snapshot
     backups = list((tmp_path / "scratch/draw-sync-backups").glob("*.sqlite3"))
-    assert len(backups) == 1 and backups[0].read_bytes() == before
+    assert len(backups) == 1 and _logical_snapshot(backups[0]) == before_snapshot
 
 
 def test_non_official_source_is_rejected_for_writes(
@@ -611,9 +654,7 @@ def _insert_target_draws(target: Path, draws: dict[tuple[str, str], Draw]) -> No
     for game in sync.GAMES:
         game_rows = [(key, draw) for key, draw in draws.items() if key[0] == game]
         if game_rows:
-            repository.apply_valid_import(
-                build_import_result(dict(draws), game, game_rows)
-            )
+            repository.apply_valid_import(build_import_result(dict(draws), game, game_rows))
 
 
 def test_relabel_changes_only_eligible_source_fields(
@@ -657,10 +698,9 @@ def test_relabel_changes_only_eligible_source_fields(
     with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as conn:
         columns = [str(row[1]) for row in conn.execute("PRAGMA table_info(draws)")]
         before_rows = {
-            (str(row[1]), str(row[2])): tuple(row)
-            for row in conn.execute("SELECT * FROM draws")
+            (str(row[1]), str(row[2])): tuple(row) for row in conn.execute("SELECT * FROM draws")
         }
-    before_bytes = target.read_bytes()
+    before_snapshot = _logical_snapshot(target)
 
     changed, backup = sync.relabel_source(
         source_path,
@@ -675,11 +715,10 @@ def test_relabel_changes_only_eligible_source_fields(
     assert "DAILY_539: 1 eligible" in output
     assert "POWER_LOTTO: 1 eligible" in output
     assert changed == 2
-    assert backup is not None and backup.read_bytes() == before_bytes
+    assert backup is not None and _logical_snapshot(backup) == before_snapshot
     with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as conn:
         after_rows = {
-            (str(row[1]), str(row[2])): tuple(row)
-            for row in conn.execute("SELECT * FROM draws")
+            (str(row[1]), str(row[2])): tuple(row) for row in conn.execute("SELECT * FROM draws")
         }
     assert set(after_rows) == set(before_rows)
     allowed = {"source_name", "source_reference", "updated_at"}
@@ -712,6 +751,7 @@ def test_relabel_rejects_confirmation_other_than_y(
     _staged(scheduler_path, {})
     before = _digest(target)
     before_mtime = target.stat().st_mtime_ns
+
     def uppercase_confirmation(_prompt: str) -> str:
         return "Y"
 

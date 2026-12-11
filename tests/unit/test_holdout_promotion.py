@@ -74,6 +74,15 @@ def load_cli() -> ModuleType:
     return cli
 
 
+def fresh_checkout(_tool_name: str, _args: Sequence[str] | None = None) -> int:
+    """Stand in for the live origin/main check so CI merges cannot change results."""
+    return 0
+
+
+def stale_checkout(_tool_name: str, _args: Sequence[str] | None = None) -> int:
+    raise AssertionError("freshness must not run before argument and terminal checks")
+
+
 def test_poisson_binomial_brute_force() -> None:
     for n in range(1, 13):
         ps = [Fraction((i % 4) + 1, 5) for i in range(n)]
@@ -322,6 +331,33 @@ def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
     assert run.returncode == 2 and "unrecognized arguments" in run.stderr
 
 
+def test_rejections_that_write_nothing_skip_the_freshness_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli = load_cli()
+    monkeypatch.setattr(cli, "check_main_freshness", stale_checkout)
+    argv = [
+        "msa_promote",
+        "--strategy",
+        "new",
+        "--registration-date",
+        "2026-12-09",
+        "--source",
+        "none",
+        "--tickets",
+        "none",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert cli.main() == 2
+    assert "需要互動終端" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", [*argv, "--log", "anything.jsonl"])
+    with pytest.raises(SystemExit) as raised:
+        cli.main()
+    assert raised.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
 def test_ledger_is_shared_by_every_checkout() -> None:
     cli = load_cli()
     common = subprocess.run(
@@ -352,6 +388,7 @@ def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     log = tmp_path / "data" / "holdout_promotion.jsonl"
     log.parent.mkdir()
+    monkeypatch.setattr(cli, "check_main_freshness", fresh_checkout)
     monkeypatch.setattr(cli, "date", FixedDate)
     monkeypatch.setattr(cli, "ledger_path", lambda: log)
     monkeypatch.setattr(cli, "read_holdout_draws", fake_read)
@@ -415,6 +452,7 @@ def test_cli_refuses_missing_shared_log_directory(
     def fake_read(_ids: Sequence[str]) -> list[dict[str, Any]]:
         return draws
 
+    monkeypatch.setattr(cli, "check_main_freshness", fresh_checkout)
     monkeypatch.setattr(cli, "load_boundaries", returning(pin(monkeypatch, draws)))
     monkeypatch.setattr(cli, "ledger_path", lambda: tmp_path / "absent" / "log.jsonl")
     monkeypatch.setattr(cli, "read_holdout_draws", fake_read)

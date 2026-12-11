@@ -1391,6 +1391,64 @@
         }
       }
     },
+    "/api/v1/layout-win-probability": {
+      "get": {
+        "tags": [
+          "layout-win-probability"
+        ],
+        "summary": "Query Layout Win Probability",
+        "operationId": "queryLayoutWinProbability",
+        "parameters": [
+          {
+            "name": "lottery",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "BIG_LOTTO",
+                "DAILY_539",
+                "POWER_LOTTO"
+              ],
+              "type": "string",
+              "title": "Lottery"
+            }
+          },
+          {
+            "name": "ticket_count",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Ticket Count"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LayoutWinProbabilityResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      }
+    },
     "/api/v1/draw-imports/preview": {
       "post": {
         "tags": [
@@ -12174,6 +12232,13 @@
         ],
         "title": "BatchImportValidationErrorResponse"
       },
+      "CeilingKind": {
+        "type": "string",
+        "enum": [
+          "PROVEN_OPTIMUM",
+          "UPPER_BOUND"
+        ]
+      },
       "CommitConflictResponse": {
         "properties": {
           "error_code": {
@@ -17314,6 +17379,111 @@
         "title": "K3ComparisonRowView",
         "description": "One candidate draw paired to its saved original, or an explicit gap."
       },
+      "LayoutWinProbabilityResponse": {
+        "properties": {
+          "lottery": {
+            "$ref": "#/components/schemas/Lottery"
+          },
+          "ticket_count": {
+            "type": "integer",
+            "title": "Ticket Count"
+          },
+          "win_definition": {
+            "type": "string",
+            "title": "Win Definition"
+          },
+          "best_known_probability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Probability"
+          },
+          "best_known_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Value"
+          },
+          "best_known_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Source"
+          },
+          "ceiling_probability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Probability"
+          },
+          "ceiling_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Value"
+          },
+          "ceiling_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CeilingKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gap_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gap Value"
+          }
+        },
+        "type": "object",
+        "required": [
+          "lottery",
+          "ticket_count",
+          "win_definition",
+          "best_known_probability",
+          "best_known_value",
+          "best_known_source",
+          "ceiling_probability",
+          "ceiling_value",
+          "ceiling_kind",
+          "gap_value"
+        ],
+        "title": "LayoutWinProbabilityResponse"
+      },
       "LifecycleStatus": {
         "type": "string",
         "enum": [
@@ -17429,6 +17599,14 @@
           "reason_code"
         ],
         "title": "LiveZoneSplitResponse"
+      },
+      "Lottery": {
+        "type": "string",
+        "enum": [
+          "BIG_LOTTO",
+          "DAILY_539",
+          "POWER_LOTTO"
+        ]
       },
       "LotteryType": {
         "type": "string",

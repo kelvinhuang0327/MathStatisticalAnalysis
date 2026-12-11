@@ -1403,6 +1403,7 @@ def test_smoke_verifies_health_proxy_catalog_openapi_and_local_listeners(
                                 "/api/v1/strategy-overview": {"get": {}},
                                 "/api/v1/strategy-evidence": {"get": {}},
                                 "/api/v1/strategy-matrix/structural": {"get": {}},
+                                "/api/v1/layout-win-probability": {"get": {}},
                             "/api/v1/b649/sealed-084-replays/status": {"get": {}},
                             "/api/v1/b649/sealed-084-replays": {"get": {}},
                             "/api/v1/b649-research-backtests/record-sources": {"get": {}},

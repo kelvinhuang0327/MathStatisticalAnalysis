@@ -427,6 +427,28 @@ export interface paths {
                 }
         }
     }
+  "/api/v1/layout-win-probability": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
+              "ticket_count": number
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["LayoutWinProbabilityResponse"]
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/draw-imports/preview": {
       post: {
           parameters: Record<string, never>
@@ -3401,6 +3423,7 @@ export interface components {
           "preview"?: components['schemas']["BatchImportPreviewResponse"] | null
           "fields"?: Array<components['schemas']["RequestValidationIssueView"]>
         }
+    "CeilingKind": "PROVEN_OPTIMUM" | "UPPER_BOUND"
     "CommitConflictResponse": {
           "error_code": string
           "message": string
@@ -4289,6 +4312,18 @@ export interface components {
           "old": components['schemas']["ReplayBackfillPredictionItemView"] | null
           "new": components['schemas']["ReplayBackfillPredictionItemView"]
         }
+    "LayoutWinProbabilityResponse": {
+          "lottery": components['schemas']["Lottery"]
+          "ticket_count": number
+          "win_definition": string
+          "best_known_probability": string | null
+          "best_known_value": number | null
+          "best_known_source": string | null
+          "ceiling_probability": string | null
+          "ceiling_value": number | null
+          "ceiling_kind": components['schemas']["CeilingKind"] | null
+          "gap_value": number | null
+        }
     "LifecycleStatus": "IDEA" | "OBSERVATION" | "ONLINE" | "REJECTED" | "RETIRED"
     "LiveZoneSplitRequest": {
           "num_bets": number
@@ -4302,6 +4337,7 @@ export interface components {
           "philosophy": string | null
           "reason_code": components['schemas']["GenerateLiveZoneSplitBetsReason"] | null
         }
+    "Lottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
     "LotteryType": "DAILY_539" | "BIG_LOTTO" | "POWER_LOTTO"
     "MeasurementMode": "CANDIDATE_COVERAGE" | "LEGAL_TICKET_PRIZE" | "OFFICIAL_PRIZE_TIER"
     "MultiWindowRowView": {

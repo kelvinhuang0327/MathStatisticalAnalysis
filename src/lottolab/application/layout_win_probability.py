@@ -1,0 +1,146 @@
+"""Best-known multi-ticket win probability next to its proven ceiling.
+
+For each lottery and ticket count this reports two exact numbers:
+
+* the best-known layout's probability that at least one ticket wins any
+  prize (Big Lotto includes 普獎), taken from the repository's layout tables;
+* the proven ceiling: the optimum where it is proven, otherwise the chained
+  upper bound from the research certificates.
+
+The gap between them is the most a better layout could still add. Big Lotto
+optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
+proven for 1-7 and bounded for 8-10; Power Lotto optima are proven for 1-6 and
+bounded for 7-9. Outside those ranges there is no ceiling. Nothing here reads
+draw history or predicts numbers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import cache
+from math import comb
+from typing import Final, Literal
+
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.other_lottery_layout_search import (
+    best_known_power,
+    best_known_t539,
+)
+from lottolab.research.b649_chained_upper_bounds_r1 import (
+    chained_bounds as big_lotto_chained_bounds,
+)
+from lottolab.research.b649_chained_upper_bounds_r1 import last_useful_ticket_count
+from lottolab.research.b649_k1_k8_global_optimality import (
+    OFFICIAL_ANY_PRIZE_DENOMINATOR,
+    OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES,
+)
+from lottolab.research.b649_k11_upper_bound_r1 import K10_OPTIMUM_OUTCOMES
+from lottolab.research.other_lottery_bounds_r1 import (
+    POWER,
+    T539,
+    Game,
+    disjoint_optimum,
+)
+from lottolab.research.other_lottery_bounds_r1 import (
+    chained_bounds as other_chained_bounds,
+)
+
+type Lottery = Literal["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"]
+type CeilingKind = Literal["PROVEN_OPTIMUM", "UPPER_BOUND"]
+
+LOTTERIES: Final[tuple[Lottery, ...]] = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+MAX_TICKET_COUNT: Final = 100
+
+# Two disjoint Big Lotto tickets that both win: shared outcomes for the K1-K8 optimum.
+BIG_LOTTO_DISJOINT_PAIR_OUTCOMES: Final = 107_800
+BIG_LOTTO_DISJOINT_MAX: Final = 8
+# Proven by the K9 global-optimality certificate.
+BIG_LOTTO_K9_OPTIMUM_OUTCOMES: Final = 161_337_120
+BIG_LOTTO_PROVEN_MAX: Final = 10
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutWinProbability:
+    """Best-known win probability and proven ceiling for one ticket count."""
+
+    lottery: Lottery
+    ticket_count: int
+    best_known: Fraction | None
+    best_known_source: str | None
+    ceiling: Fraction | None
+    ceiling_kind: CeilingKind | None
+
+    @property
+    def gap(self) -> Fraction | None:
+        """Ceiling minus best known: the most a better layout could still add."""
+        if self.best_known is None or self.ceiling is None:
+            return None
+        return self.ceiling - self.best_known
+
+
+def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
+    """Proven optimum for 1-10 Big Lotto tickets (any prize, 普獎 included)."""
+    if not 1 <= ticket_count <= BIG_LOTTO_PROVEN_MAX:
+        raise ValueError(f"Big Lotto optimum is proven for 1..{BIG_LOTTO_PROVEN_MAX} tickets")
+    if ticket_count <= BIG_LOTTO_DISJOINT_MAX:
+        outcomes = (
+            ticket_count * OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES
+            - comb(ticket_count, 2) * BIG_LOTTO_DISJOINT_PAIR_OUTCOMES
+        )
+    elif ticket_count == 9:
+        outcomes = BIG_LOTTO_K9_OPTIMUM_OUTCOMES
+    else:
+        outcomes = K10_OPTIMUM_OUTCOMES
+    return Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+
+
+@cache
+def _big_lotto_upper_bounds() -> dict[int, Fraction]:
+    return {
+        step.ticket_count: Fraction(step.bound_outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+        for step in big_lotto_chained_bounds(last_useful_ticket_count())
+    }
+
+
+@cache
+def _other_upper_bounds(game: Game) -> dict[int, Fraction]:
+    return {
+        ticket_count: Fraction(bound, game.outcomes)
+        for ticket_count, bound, _ in other_chained_bounds(game)
+    }
+
+
+def _ceiling(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, CeilingKind | None]:
+    if lottery == "BIG_LOTTO":
+        if ticket_count <= BIG_LOTTO_PROVEN_MAX:
+            return big_lotto_proven_optimum(ticket_count), "PROVEN_OPTIMUM"
+        bound = _big_lotto_upper_bounds().get(ticket_count)
+    else:
+        game = T539 if lottery == "DAILY_539" else POWER
+        if ticket_count <= game.max_disjoint:
+            optimum = Fraction(disjoint_optimum(game, ticket_count), game.outcomes)
+            return optimum, "PROVEN_OPTIMUM"
+        bound = _other_upper_bounds(game).get(ticket_count)
+    return (bound, "UPPER_BOUND") if bound is not None else (None, None)
+
+
+def _best_known(lottery: Lottery, ticket_count: int) -> tuple[Fraction | None, str | None]:
+    if lottery == "BIG_LOTTO":
+        choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+        return (None, None) if choice is None else (choice.probability, choice.source)
+    finder = best_known_t539 if lottery == "DAILY_539" else best_known_power
+    found = finder(ticket_count)
+    return (None, None) if found is None else (found.probability, found.source)
+
+
+@cache
+def layout_win_probability(lottery: Lottery, ticket_count: int) -> LayoutWinProbability:
+    """Best-known probability, proven ceiling and gap for ``ticket_count`` tickets."""
+    if lottery not in LOTTERIES:
+        raise ValueError(f"unsupported lottery: {lottery}")
+    if type(ticket_count) is not int or not 1 <= ticket_count <= MAX_TICKET_COUNT:
+        raise ValueError(f"ticket_count must be an integer in 1..{MAX_TICKET_COUNT}")
+    best_known, source = _best_known(lottery, ticket_count)
+    ceiling, kind = _ceiling(lottery, ticket_count)
+    return LayoutWinProbability(lottery, ticket_count, best_known, source, ceiling, kind)

@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -182,10 +181,7 @@ def _validate_official_source(source_path: Path, target: Path) -> None:
     _validate_source(source_path, target)
     with sqlite3.connect(source_path.resolve(strict=True).as_uri() + "?mode=ro", uri=True) as conn:
         tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
         if "ingestion_runs" not in tables:
             raise ValueError(
@@ -203,9 +199,7 @@ def _validate_official_source(source_path: Path, target: Path) -> None:
                 "writing from --source requires a complete official API stage "
                 "from tools/msa_fetch_official_draws.py"
             )
-        source_names = {
-            row[0] for row in conn.execute("SELECT DISTINCT source_name FROM draws")
-        }
+        source_names = {row[0] for row in conn.execute("SELECT DISTINCT source_name FROM draws")}
         if source_names != {OFFICIAL_API_SOURCE_NAME}:
             raise ValueError(
                 "writing from --source requires every staged draw to be labeled "
@@ -215,6 +209,50 @@ def _validate_official_source(source_path: Path, target: Path) -> None:
 
 def _source_sha256(source_path: Path) -> str:
     return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def _database_snapshot_sha256(database_path: Path) -> str:
+    """Hash the logical SQLite contents, including committed WAL records."""
+
+    uri = database_path.resolve(strict=True).as_uri() + "?mode=ro"
+    digest = hashlib.sha256()
+    with sqlite3.connect(uri, uri=True) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        for statement in connection.iterdump():
+            digest.update(statement.encode("utf-8"))
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _online_backup(source_path: Path, destination_path: Path) -> None:
+    """Create and validate a transaction-consistent SQLite snapshot."""
+
+    destination_path.touch(mode=0o600, exist_ok=False)
+    try:
+        source_uri = source_path.resolve(strict=True).as_uri() + "?mode=ro"
+        source = sqlite3.connect(source_uri, uri=True)
+        try:
+            source.execute("PRAGMA query_only = ON")
+            destination = sqlite3.connect(destination_path)
+            try:
+                source.backup(destination)
+                quick_check = destination.execute("PRAGMA quick_check").fetchall()
+                if quick_check != [("ok",)]:
+                    details = "; ".join(str(row[0]) for row in quick_check)
+                    raise sqlite3.DatabaseError(
+                        f"SQLite backup quick_check failed for {destination_path}: {details}"
+                    )
+            finally:
+                destination.close()
+        finally:
+            source.close()
+
+        destination_path.chmod(0o600)
+        with destination_path.open("rb") as backup_file:
+            os.fsync(backup_file.fileno())
+    except BaseException:
+        destination_path.unlink(missing_ok=True)
+        raise
 
 
 def report(source_path: Path, directory: Path) -> tuple[dict[tuple[str, str], Draw], list[str]]:
@@ -440,11 +478,9 @@ def _write_guard(target: Path) -> Generator[None]:
 
 def _backup_database(target: Path, scratch_root: Path) -> Path:
     backup_dir = scratch_root / "draw-sync-backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup = backup_dir / f"lottolab-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.sqlite3"
-    shutil.copy2(target, backup)
-    with backup.open("rb") as backup_file:
-        os.fsync(backup_file.fileno())
+    _online_backup(target, backup)
     return backup
 
 
@@ -455,17 +491,7 @@ def _backup_live_database(target: Path, scratch_root: Path) -> Path:
     backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     backup_name = f"scheduler-lottolab-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.sqlite3"
     backup = backup_dir / backup_name
-    source = sqlite3.connect(target.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
-    destination = sqlite3.connect(backup)
-    try:
-        source.execute("PRAGMA query_only = ON")
-        source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
-    backup.chmod(0o600)
-    with backup.open("rb") as backup_file:
-        os.fsync(backup_file.fileno())
+    _online_backup(target, backup)
     return backup
 
 
@@ -504,13 +530,21 @@ def report_project_to_scheduler(
         for game in GAMES:
             source_count = sum(key[0] == game for key in source)
             target_count = sum(key[0] == game for key in target)
-            missing_count = sum(key[0] == game for key, _ in missing)
-            scheduler_only_count = sum(key[0] == game for key in scheduler_only)
-            conflict_count = sum(item.startswith(f"{game} ") for item in conflicts)
+            missing_periods = sorted(
+                number for (row_game, number), _ in missing if row_game == game
+            )
+            scheduler_only_periods = sorted(
+                number for row_game, number in scheduler_only if row_game == game
+            )
+            conflict_periods = sorted(
+                item.split(maxsplit=2)[1] for item in conflicts if item.startswith(f"{game} ")
+            )
             print(
                 f"{game}: project_periods={source_count} scheduler_periods={target_count} "
-                f"to_append={missing_count} scheduler_only={scheduler_only_count} "
-                f"conflicts={conflict_count}"
+                f"to_append={len(missing_periods)} to_append_periods={json.dumps(missing_periods)} "
+                f"scheduler_only={len(scheduler_only_periods)} "
+                f"scheduler_only_periods={json.dumps(scheduler_only_periods)} "
+                f"conflicts={len(conflict_periods)} conflict_periods={json.dumps(conflict_periods)}"
             )
     return source, missing, conflicts, scheduler_only
 
@@ -600,9 +634,7 @@ def execute_scheduler_sync(
 
 def _restore_database(target: Path, backup: Path) -> None:
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.restore")
-    shutil.copy2(backup, temporary)
-    with temporary.open("rb") as restore_file:
-        os.fsync(restore_file.fileno())
+    _online_backup(backup, temporary)
     os.replace(temporary, target)
 
 
@@ -662,9 +694,9 @@ def execute_sync(
     if not confirm(prompt):
         print("Cancelled; no database was written")
         return 0, None
-    target_before = hashlib.sha256(target.read_bytes()).hexdigest()
     with _write_guard(target):
         backup = _backup_database(target, scratch_root)
+        backup_digest = _database_snapshot_sha256(backup)
         try:
             by_game = {
                 game: [(key, draw) for key, draw in missing if key[0] == game] for game in GAMES
@@ -685,10 +717,10 @@ def execute_sync(
             return len(missing), backup
         except Exception as exc:
             _restore_database(target, backup)
-            restored_hash = hashlib.sha256(target.read_bytes()).hexdigest()
-            if restored_hash != target_before:
+            restored_hash = _database_snapshot_sha256(target)
+            if restored_hash != backup_digest:
                 raise RuntimeError(
-                    "read-back failed and byte-for-byte database restoration failed"
+                    "read-back failed and database restoration verification failed"
                 ) from exc
             raise
 
@@ -710,9 +742,7 @@ def _target_draw_snapshot(
         }
         missing = required - set(columns)
         if missing:
-            raise ValueError(
-                f"target draws table missing columns: {', '.join(sorted(missing))}"
-            )
+            raise ValueError(f"target draws table missing columns: {', '.join(sorted(missing))}")
         rows = {
             (str(row[columns.index("lottery_type")]), str(row[columns.index("draw_number")])): row
             for row in conn.execute("SELECT * FROM draws")
@@ -806,13 +836,13 @@ def relabel_source(
         print("Cancelled; no database was written")
         return 0, None
 
-    target_before = _source_sha256(target_path)
     updated_at = datetime.now(UTC).isoformat()
     candidate_keys = {(candidate.game, candidate.number) for candidate in candidates}
     index = {column: columns.index(column) for column in columns}
     backup: Path | None = None
     with _write_guard(target_path):
         backup = _backup_database(target_path, scratch_root)
+        backup_digest = _database_snapshot_sha256(backup)
         try:
             with sqlite3.connect(target_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -857,9 +887,8 @@ def relabel_source(
                     columns, before_row, after_row, strict=True
                 ):
                     if (
-                        (key not in candidate_keys or column not in allowed_columns)
-                        and after_value != before_value
-                    ):
+                        key not in candidate_keys or column not in allowed_columns
+                    ) and after_value != before_value:
                         raise RuntimeError(
                             f"unexpected target field change while relabeling: {key} {column}"
                         )
@@ -878,19 +907,17 @@ def relabel_source(
             return len(candidates), backup
         except Exception as exc:
             _restore_database(target_path, backup)
-            restored_hash = _source_sha256(target_path)
-            if restored_hash != target_before:
+            restored_hash = _database_snapshot_sha256(target_path)
+            if restored_hash != backup_digest:
                 raise RuntimeError(
-                    "relabel failed and byte-for-byte database restoration failed"
+                    "relabel failed and database restoration verification failed"
                 ) from exc
             raise
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--execute", action="store_true", help="write after terminal confirmation"
-    )
+    parser.add_argument("--execute", action="store_true", help="write after terminal confirmation")
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--source", type=Path, help="official API stage SQLite database to append to project"

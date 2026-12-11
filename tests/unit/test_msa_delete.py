@@ -114,6 +114,7 @@ def _context(
     (repo / "tools").mkdir()
     (repo / "src/lottolab/product.py").write_text(product_source, encoding="utf-8")
     (repo / "tools/fake_tool.py").write_text("# synthetic tool\n", encoding="utf-8")
+    (repo / "tools/msa_delete.py").write_text("# synthetic delete tool\n", encoding="utf-8")
     protected_file = repo / "tools/protected_paths.txt"
     protected_file.write_text("# synthetic fixed paths\n", encoding="utf-8")
     (repo / "README.md").write_text("base\n", encoding="utf-8")
@@ -909,6 +910,122 @@ def test_file_moves_to_trash_after_confirmation_and_is_logged(tmp_path: Path) ->
     assert records[0]["target"] == str(target)
 
 
+def test_confirmation_timeout_cancels_without_moving_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "timeout-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    monkeypatch.setattr(msa_delete, "CONFIRMATION_TIMEOUT_SECONDS", 0.001, raising=False)
+
+    class SlowInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            time.sleep(0.05)
+            return "y\n"
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=SlowInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert "逾時" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "CONFIRMATION_TIMED_OUT"
+
+
+def test_changed_delete_script_after_confirmation_is_rejected(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / "stale-script-first.txt", tmp_path / "stale-script-second.txt"]
+    for target in targets:
+        target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    script = context.repo / "tools/msa_delete.py"
+
+    class ChangingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            script.write_text("# changed during confirmation\n", encoding="utf-8")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=ChangingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status != 0
+    assert all(target.read_text(encoding="utf-8") == "keep" for target in targets)
+    assert not context.trash.exists()
+    assert "tools/msa_delete.py" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "PREVIEW_ONLY",
+        "BLOCKED_ON_RECHECK",
+        "BLOCKED_ON_RECHECK",
+    ]
+
+
+def test_changed_protected_paths_after_confirmation_is_rejected(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "stale-protected-paths-target.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    class ChangingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            with context.protected_file.open("a", encoding="utf-8") as handle:
+                handle.write("# harmless content change\n")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=ChangingInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert "protected_paths.txt" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
+def test_origin_main_advance_after_confirmation_is_rejected(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "stale-main-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    origin = Path(_git(context.repo, "remote", "get-url", "origin"))
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", str(origin), str(publisher))
+    _git(publisher, "config", "user.name", "MSA G2 test")
+    _git(publisher, "config", "user.email", "msa-g2-test@example.invalid")
+
+    class AdvancingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            (publisher / "README.md").write_text("origin advanced\n", encoding="utf-8")
+            _git(publisher, "add", "README.md")
+            _git(publisher, "commit", "-m", "advance origin main")
+            _git(publisher, "push", "origin", "main")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=AdvancingInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert "origin/main" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
 def test_data_directory_and_main_checkout_are_always_blocked(tmp_path: Path) -> None:
     context = _context(tmp_path)
     data = context.repo / "data"
@@ -1161,15 +1278,18 @@ def test_batch_rechecks_target_that_becomes_protected_after_preview(
     tmp_path: Path,
 ) -> None:
     context = _context(tmp_path)
-    target = tmp_path / "becomes-protected.txt"
+    stage_folder = context.repo / ".task-data" / "_scratch" / "late-protection-stage"
+    stage_folder.mkdir(parents=True)
+    target = stage_folder / "stage.sqlite"
     target.write_text("keep", encoding="utf-8")
+    marker = stage_folder / "MERGE_PENDING.json"
     target_list = tmp_path / "targets.txt"
     target_list.write_text(f"{target}\n", encoding="utf-8")
     output = io.StringIO()
 
     class ProtectingInput(FakeInput):
         def readline(self, size: int = -1) -> str:
-            _write_fixed_path(context, target)
+            marker.write_text('{"status":"MERGE_PENDING"}\n', encoding="utf-8")
             return "y\n"
 
     status = msa_delete.main(
@@ -1181,7 +1301,7 @@ def test_batch_rechecks_target_that_becomes_protected_after_preview(
 
     assert status == 0
     assert target.read_text(encoding="utf-8") == "keep"
-    assert "BLOCKED_ON_RECHECK" in {record["result"] for record in _log_records(context)}
+    assert f"含待合併暫存庫：{marker.resolve()}" in output.getvalue()
     assert [record["result"] for record in _log_records(context)] == [
         "PREVIEW_ONLY",
         "BLOCKED_ON_RECHECK",

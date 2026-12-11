@@ -58,4 +58,5 @@ com.lottolab.b649-goalc-r1
 # MSA v2 process spec, 2026-12-09, section 2 G2: formal database and every backup.
 # Reserved container: keep the main checkout's _scratch root protected; evaluate children separately.
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/
+# Reserved path: the canonical data directory is not provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/data/

@@ -8,9 +8,11 @@ com.lottolab.b649-goalc-r1
 /Users/kelvin/Library/Application Support/LottoLab/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: operational prediction folders.
+# Reserved path: operational prediction folders may be absent in CI; keep B649 protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/
 # 預留目錄：tools/t539_forward_auto_cycle_adapter.py 指定的輸出根目錄，目前尚不存在。
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/T539_OPERATIONAL_PREDICTION_LOOP_R1/
+# Reserved path: operational prediction folders may be absent in CI; keep P638 protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/P638_OPERATIONAL_PREDICTION_LOOP_R1/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: product-referenced external task data.

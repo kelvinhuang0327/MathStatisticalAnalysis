@@ -207,3 +207,32 @@ it('shows read-only reliability columns without changing the server rank order',
   expect(rows[0]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['-0.77 pp ~ 9.60 pp', '0.0800 / 0.1600', '0.00 pp'])
   expect(rows[1]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN / UNKNOWN', 'UNKNOWN'])
 })
+
+it('marks zero-gain strategies and merged aliases', async () => {
+  const base = {
+    strategy_name: 's', registered: true, strategy_version: 'v1', execution_version: 'exec-v1',
+    dataset_identity: 'dataset-v1', run_id: 'run', scope_status: 'MANIFEST',
+    missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 1, target_ids: ['1'],
+    start_date: '2026-01-01', end_date: '2026-01-01', evaluated: 100, missing: 0, unknown: 0,
+    failed_count: 0, not_eligible_count: 0, baseline: 0.03, exact_expectation: 0.03,
+    structural_gain: 0, successes: 3, rate: 0.03, delta: 0, predictive_gain: 0,
+    predictive_gain_ci_low: null, predictive_gain_ci_high: null, predictive_gain_p_value: null,
+    predictive_gain_p_holm: null,
+  }
+  const items = [
+    { ...base, strategy_id: 'kept', rank: 1, predictive_gain_shrunk: 0, zero_predictive_gain: true,
+      merged_into: null, unknown_reason: null },
+    { ...base, strategy_id: 'alias', rank: null, predictive_gain_shrunk: null, zero_predictive_gain: false,
+      merged_into: 'kept', unknown_reason: '重複別名, 已合併到 kept, 不另排名' },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  const rows = wrapper.findAll('tbody tr')
+  expect(rows[0]?.find('[data-testid="zero-gain"]').text()).toBe('零增益')
+  expect(rows[0]?.find('[data-testid="merged-alias"]').exists()).toBe(false)
+  expect(rows[1]?.find('[data-testid="merged-alias"]').text()).toBe('別名，已合併到 kept')
+  expect(rows[1]?.find('[data-testid="zero-gain"]').exists()).toBe(false)
+})

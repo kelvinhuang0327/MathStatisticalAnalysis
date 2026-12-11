@@ -4455,6 +4455,8 @@ export interface components {
           "predictive_gain_p_value"?: number | null
           "predictive_gain_p_holm"?: number | null
           "predictive_gain_shrunk"?: number | null
+          "merged_into"?: string | null
+          "zero_predictive_gain"?: boolean
           "unknown_reason": string | null
           "rank": number | null
         }

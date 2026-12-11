@@ -18394,6 +18394,24 @@
             "title": "Predictive Gain Shrunk",
             "description": "Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only."
           },
+          "merged_into": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merged Into",
+            "description": "Target strategy when this row is a duplicate alias; such rows are not ranked."
+          },
+          "zero_predictive_gain": {
+            "type": "boolean",
+            "title": "Zero Predictive Gain",
+            "description": "True when the shrunk predictive gain is zero. Display only.",
+            "default": false
+          },
           "unknown_reason": {
             "anyOf": [
               {

@@ -16,7 +16,7 @@ Win definitions:
 
 "Best known" is not "proven optimal": K1-K8 (disjoint tickets) and K10 under
 ``OFFICIAL_ANY_PRIZE`` are proven by repository certificates; other entries are
-the best layout found so far.
+the best layout found so far (K14-K24 come from ``biglotto_searched_layouts``).
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from lottolab.application.biglotto_best_layout import (
     BEST_LAYOUT_TICKETS,
     remap_onto_layout,
 )
+from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKETS
 from lottolab.application.replay_official_ranking import (
     exact_portfolio_probability,
     iid_period_probability,
@@ -130,8 +131,11 @@ def disjoint_layout(ticket_count: int) -> Tickets:
     )
 
 
-# Filled by the local layout search (plan task A3); exact values are pinned in tests.
-SEARCHED_LAYOUTS: Final[dict[int, tuple[LayoutCandidate, ...]]] = {}
+# Found by the local layout search (plan task A3); exact values are pinned in tests.
+SEARCHED_LAYOUTS: Final[dict[int, tuple[LayoutCandidate, ...]]] = {
+    ticket_count: tuple(LayoutCandidate(source, tickets) for source, tickets in entries)
+    for ticket_count, entries in SEARCHED_LAYOUT_TICKETS.items()
+}
 
 
 def layout_candidates(ticket_count: int) -> tuple[LayoutCandidate, ...]:

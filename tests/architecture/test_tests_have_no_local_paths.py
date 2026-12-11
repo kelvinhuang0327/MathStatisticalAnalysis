@@ -1,7 +1,7 @@
 """Tests must not depend on the Owner's laptop paths or home directory.
 
 AGENTS.md forbids unit tests from reading the real laptop home or
-``Path.home()``. CI runs on Linux runners where those paths do not exist, so a
+the home directory API. CI runs on Linux runners where those paths do not exist, so a
 new reference turns into a CI-only failure (the g2-protect-fix runs on
 Dec 10-11 2026 are one example).
 

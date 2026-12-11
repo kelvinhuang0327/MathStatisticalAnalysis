@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from lottolab.infrastructure.persistence.database_registry import verify_registry
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
+    is_project_scratch_database_boundary,
     require_project_database_write_ready,
 )
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
@@ -66,6 +67,11 @@ from lottolab.interfaces.cli.replay_backfill import (
     _verify_stage_schema,
     import_stage_database,
     source_database_hash,
+)
+from tools.msa_merge_lineage_decisions import (
+    ActivationPlan,
+    plan_single_version_activations,
+    record_single_version_activations,
 )
 
 if __package__:
@@ -694,6 +700,170 @@ def _install_lineage_schema(*, check_only: bool) -> int:
     return 0
 
 
+def _activation_plan_identity(plan: ActivationPlan) -> tuple[object, ...]:
+    return (
+        tuple(
+            (
+                item.cohort_key,
+                item.execution_version,
+                item.run_id,
+                item.source_sha256,
+            )
+            for item in plan.candidates
+        ),
+        tuple((item.cohort_key, item.execution_versions) for item in plan.multi_version_cohorts),
+        tuple((item.cohort_key, item.reason) for item in plan.skipped),
+    )
+
+
+def _print_activation_plan(plan: ActivationPlan) -> None:
+    print(f"Single-version ACTIVATE candidates: {len(plan.candidates)}")
+    print(f"Multi-version cohorts (not activated): {len(plan.multi_version_cohorts)}")
+    for item in plan.multi_version_cohorts:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        versions = ",".join(item.execution_versions)
+        print(
+            "MULTI_VERSION "
+            f"{lottery_type}|{strategy_id}|{strategy_version}|{versions}"
+        )
+    print(f"Skipped single-version cohorts: {len(plan.skipped)}")
+    for item in plan.skipped:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        print(f"SKIPPED {lottery_type}|{strategy_id}|{strategy_version}|{item.reason}")
+    for item in plan.candidates:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        print(
+            "ACTIVATE "
+            f"{lottery_type}|{strategy_id}|{strategy_version}|{item.execution_version}|"
+            f"run={item.run_id}|source={item.source_path}|sha256={item.source_sha256}"
+        )
+
+
+def _activate_single_version_cohorts(
+    *, execute: bool, clone_target: Path | None
+) -> int:
+    root = canonical_project_root()
+    registry_sha256: str | None = None
+    if clone_target is None:
+        registry = verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        registry_sha256 = registry.registry_sha256
+        target = _registered_backfill_database()
+        require_project_database_write_ready(target)
+        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
+        backup_directory = root / "data" / "databases" / "backups"
+        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    else:
+        target = validate_database_path(clone_target)
+        if not is_project_scratch_database_boundary(target, root):
+            raise ValueError("--clone-target must be inside the ignored project scratch directory")
+        if not target.is_file():
+            raise FileNotFoundError(f"clone target is missing: {target}")
+        if target == _registered_backfill_database():
+            raise ValueError("--clone-target must not name the registered formal database")
+        evidence_directory = target.parent / "lineage-evidence"
+        backup_directory = target.parent
+        lease = target.parent / f"{target.name}.lease.json"
+
+    if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
+        raise PermissionError(f"target is not writable: {target}")
+    with closing(_readonly(target)) as connection:
+        verify_execution_lineage_schema(connection)
+        plan = plan_single_version_activations(connection, evidence_directory)
+    print(f"Target: {target}")
+    _print_activation_plan(plan)
+    if not execute:
+        print("Preview only; no database or evidence files were written.")
+        return 0
+    if not plan.candidates:
+        print("No new ACTIVATE decisions are required.")
+        return 0
+    required_space = clone_space_requirement(0)
+    available_space = shutil.disk_usage(target.parent).free
+    if available_space < required_space:
+        raise ValueError(
+            f"insufficient clone-backup space: available {available_space}, "
+            f"required {required_space} bytes"
+        )
+    if not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    if input("Write single-version ACTIVATE decisions? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+
+    root_backup_directory = backup_directory
+    if clone_target is None:
+        root_backup_directory.mkdir(parents=True, exist_ok=True)
+        backup = root_backup_directory / (
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
+            f"{uuid.uuid4().hex}.sqlite3"
+        )
+    else:
+        backup = root_backup_directory / (
+            f"{target.name}.{uuid.uuid4().hex}.pre-activation.sqlite3"
+        )
+    if backup.exists():
+        raise FileExistsError(f"backup already exists: {backup}")
+
+    with _lease(lease, "activate-single-version-cohorts"), _acquire_writer_lock(target):
+        if clone_target is None:
+            verified = verify_registry(root)
+            if (
+                registry_sha256 is None
+                or verified.status != "OK"
+                or verified.registry_sha256 != registry_sha256
+            ):
+                raise ValueError("registry changed after confirmation")
+        with closing(_readonly(target)) as connection:
+            verify_execution_lineage_schema(connection)
+            locked_plan = plan_single_version_activations(connection, evidence_directory)
+        if _activation_plan_identity(locked_plan) != _activation_plan_identity(plan):
+            raise ValueError("cohort activation plan changed after confirmation")
+
+        backup_artifact = _backup(target, backup, workload_bytes=0)
+        try:
+            store = SQLiteBackfillStore(target)
+            with store._open_connection(target, write=True) as connection:
+                recorded = record_single_version_activations(
+                    connection,
+                    evidence_directory,
+                    decision_actor="msa_merge",
+                )
+            if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
+                raise ValueError("ACTIVATE readback differs from the approved plan")
+            if clone_target is None:
+                _append_log(
+                    root / "data" / "databases" / "MERGE_CHANGELOG.jsonl",
+                    {
+                        "time_utc": datetime.now(UTC).isoformat(),
+                        "task_id": "activate-single-version-cohorts",
+                        "operation": "activate_single_version_cohorts",
+                        "target": str(target),
+                        "backup": str(backup),
+                        "backup_kind": backup_artifact.kind,
+                        "activated_cohorts": len(recorded.candidates),
+                        "multi_version_cohorts_not_activated": len(
+                            recorded.multi_version_cohorts
+                        ),
+                        "authorization": "interactive terminal confirmation",
+                    },
+                )
+        except BaseException:
+            _restore(backup, target, backup_artifact.original_sha256)
+            raise
+
+    print(
+        f"ACTIVATE decisions recorded: {len(recorded.candidates)}; "
+        f"multi-version cohorts left unchanged: {len(recorded.multi_version_cohorts)}; "
+        f"backup: {backup} ({backup_artifact.kind})"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     freshness_status = check_main_freshness("msa_merge", argv)
     if freshness_status:
@@ -706,12 +876,36 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Install only the replay cell and execution lineage schema",
     )
+    mode.add_argument(
+        "--activate-single-version-cohorts",
+        action="store_true",
+        help="Preview or record source-backed ACTIVATE decisions for single-version cohorts",
+    )
     parser.add_argument(
         "--check",
         action="store_true",
         help="Run all applicable merge checks without taking a lease or creating a backup",
     )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Request the interactive confirmation before writing cohort decisions",
+    )
+    parser.add_argument(
+        "--clone-target",
+        type=Path,
+        help=(
+            "Clone-only target under project scratch; never use the registered "
+            "formal database path"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.clone_target is not None and not args.activate_single_version_cohorts:
+        parser.error("--clone-target requires --activate-single-version-cohorts")
+    if args.execute and not args.activate_single_version_cohorts:
+        parser.error("--execute requires --activate-single-version-cohorts")
+    if args.check and args.execute:
+        parser.error("--check and --execute cannot be combined")
     if args.check and args.source is not None:
         try:
             return _run_source_preflight(args.source)
@@ -721,6 +915,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.install_lineage_schema:
         try:
             return _install_lineage_schema(check_only=args.check)
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
+    if args.activate_single_version_cohorts:
+        try:
+            return _activate_single_version_cohorts(
+                execute=args.execute,
+                clone_target=args.clone_target,
+            )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1

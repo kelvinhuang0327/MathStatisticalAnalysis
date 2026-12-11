@@ -62,6 +62,26 @@ from lottolab.interfaces.cli.replay_backfill import (
     source_database_hash,
 )
 
+if __package__:
+    from .msa_merge_preflight import SourcePreflightHooks, run_source_preflight
+    from .msa_merge_safety import (
+        BackupArtifact,
+        clone_space_requirement,
+        create_backup,
+        full_copy_space_requirement,
+        restore_backup,
+    )
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_merge_preflight import SourcePreflightHooks, run_source_preflight
+    from tools.msa_merge_safety import (
+        BackupArtifact,
+        clone_space_requirement,
+        create_backup,
+        full_copy_space_requirement,
+        restore_backup,
+    )
+
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -191,37 +211,35 @@ def _check_target(target: Path, source: Path) -> None:
             raise ValueError("stage overlaps target cell keys")
 
 
-def _backup(target: Path, backup: Path) -> str:
-    if backup.parent.is_symlink():
-        raise ValueError("backup directory is a symlink")
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    original_hash = _sha256(target)
-    # Exclusive creation prevents accidentally overwriting an existing snapshot.
-    descriptor = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(descriptor)
-    with closing(_readonly(target)) as original, closing(sqlite3.connect(backup)) as destination:
-        original.backup(destination)
-        if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise ValueError("backup quick_check failed")
-    raw_backup = Path(str(backup) + ".raw")
-    with target.open("rb") as original, raw_backup.open("xb") as destination:
-        shutil.copyfileobj(original, destination)
-        destination.flush()
-        os.fsync(destination.fileno())
-    if _sha256(target) != original_hash or _sha256(raw_backup) != original_hash:
-        raise ValueError("raw backup is not byte-identical to the original target")
-    return original_hash
+def _source_preflight_hooks() -> SourcePreflightHooks:
+    return SourcePreflightHooks(
+        canonical_root=canonical_project_root,
+        verify_registry=verify_registry,
+        registered_target=_registered_backfill_database,
+        require_write_ready=require_project_database_write_ready,
+        resolve_source=_resolve_stage_source,
+        validate_database_path=validate_database_path,
+        source_database_hash=source_database_hash,
+        sha256_file=_sha256,
+        readonly=_readonly,
+        verify_stage_schema=_verify_stage_schema,
+        validate_manifest=validate_stage_merge_manifest,
+        verify_store_commit=_verify_store_commit,
+        check_target=_check_target,
+        manifest_version=STAGE_MANIFEST_VERSION,
+    )
+
+
+def _run_source_preflight(source: Path) -> int:
+    return run_source_preflight(source, _source_preflight_hooks())
+
+
+def _backup(target: Path, backup: Path, *, workload_bytes: int = 0) -> BackupArtifact:
+    return create_backup(target, backup, workload_bytes=workload_bytes)
 
 
 def _restore(backup: Path, target: Path, original_hash: str) -> None:
-    with backup.open("rb") as source, target.open("r+b") as destination:
-        destination.seek(0)
-        shutil.copyfileobj(source, destination)
-        destination.truncate()
-        destination.flush()
-        os.fsync(destination.fileno())
-    if _sha256(target) != original_hash:
-        raise RuntimeError("restore failed byte-for-byte verification")
+    restore_backup(backup, target, original_hash)
 
 
 def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any]) -> None:
@@ -449,7 +467,7 @@ def _preflight_lineage_target(
         status=status,
         target_size=target_size,
         free_space=shutil.disk_usage(target.parent).free,
-        required_space=2 * target_size,
+        required_space=clone_space_requirement(0) if layers else 0,
         basic_rows=basic_rows,
         master_objects=master_objects,
         objects_to_install=objects,
@@ -461,16 +479,32 @@ def _print_lineage_preflight(preflight: _LineagePreflight) -> None:
     print(f"Target: {preflight.target}")
     print(f"Target size: {preflight.target_size} bytes")
     print(f"Free space: {preflight.free_space} bytes")
-    print(f"Required free space (2x target size): {preflight.required_space} bytes")
     print(f"Lineage status: {preflight.status}")
+    print(f"PASS schema: lineage status {preflight.status}")
     if preflight.layers_to_install:
         print("不會改動任何資料列; 只會新增必要的 lineage schema marker rows")
         print(f"Install layers: {', '.join(preflight.layers_to_install)}")
         print(f"Install objects: {', '.join(preflight.objects_to_install)}")
         indexes = sorted(_expected_implicit_lineage_indexes(preflight.layers_to_install))
         print(f"SQLite-generated primary-key indexes: {', '.join(indexes)}")
+        formula = f"0 * 2 + 2 GiB = {preflight.required_space} bytes"
+        space_passed = preflight.free_space >= preflight.required_space
+        print(
+            f"{'PASS' if space_passed else 'FAIL'} space: available "
+            f"{preflight.free_space} bytes {'≥' if space_passed else '<'} required {formula}"
+        )
+        fallback_required = full_copy_space_requirement(preflight.target_size)
+        fallback_capacity = (
+            "available" if preflight.free_space >= fallback_required else "insufficient"
+        )
+        print(
+            "Full-copy fallback if clonefile is unavailable: "
+            f"{preflight.target_size} bytes * 2 = {fallback_required} bytes; "
+            f"capacity {fallback_capacity}"
+        )
     else:
         print("不會改動任何資料列")
+        print("PASS space: no backup required because lineage schema is already complete")
 
 
 def _expected_implicit_lineage_indexes(layers: tuple[LineageLayer, ...]) -> set[str]:
@@ -530,20 +564,40 @@ def _readback_lineage_install(
 
 def _install_lineage_schema(*, check_only: bool) -> int:
     root = canonical_project_root()
-    registry = verify_registry(root)
-    if registry.status != "OK":
-        raise ValueError(f"registry verification is {registry.status}")
-    target = _registered_backfill_database()
-    preflight = _preflight_lineage_target(target)
+    try:
+        registry = verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        target = _registered_backfill_database()
+    except Exception as exc:
+        if check_only:
+            print(f"FAIL registry: {exc}")
+            print("FAIL schema: blocked by registry verification")
+            print("FAIL space: blocked by registry verification")
+            return 1
+        raise
+    print(f"PASS registry: registry OK; target {target}")
+    try:
+        preflight = _preflight_lineage_target(target)
+    except Exception as exc:
+        if check_only:
+            print(f"FAIL schema: {exc}", file=sys.stderr)
+            print("FAIL space: blocked by schema verification")
+            return 1
+        raise
     _print_lineage_preflight(preflight)
 
     if preflight.status == "complete":
         print("已安裝")
         return 0
+    fallback_required = full_copy_space_requirement(preflight.target_size)
+    if (
+        preflight.free_space < preflight.required_space
+        and preflight.free_space < fallback_required
+    ):
+        print("insufficient space for clone-backed lineage installation", file=sys.stderr)
+        return 1
     if check_only:
-        if preflight.free_space < preflight.required_space:
-            print("insufficient space for both backup copies", file=sys.stderr)
-            return 1
         print("Preflight: ready")
         return 0
 
@@ -554,8 +608,11 @@ def _install_lineage_schema(*, check_only: bool) -> int:
         / "backups"
         / (f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3")
     )
-    print(f"SQLite backup: {backup}")
-    print(f"Byte restore copy: {backup}.raw")
+    print(f"Backup path: {backup}")
+    print(
+        "Space requirement: available >= (0 bytes * 2) + 2 GiB = "
+        f"{clone_space_requirement(0)} bytes"
+    )
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
@@ -575,10 +632,16 @@ def _install_lineage_schema(*, check_only: bool) -> int:
             or locked_preflight.master_objects != preflight.master_objects
         ):
             raise ValueError("target lineage schema changed after confirmation")
-        if locked_preflight.free_space < 2 * target.stat().st_size:
-            raise ValueError("insufficient space for both backup copies")
+        locked_clone_required = clone_space_requirement(0)
+        locked_fallback_required = full_copy_space_requirement(locked_preflight.target_size)
+        if (
+            locked_preflight.free_space < locked_clone_required
+            and locked_preflight.free_space < locked_fallback_required
+        ):
+            raise ValueError("insufficient space for clone and full-copy fallback")
 
-        original_hash = _backup(target, backup)
+        backup_artifact = _backup(target, backup, workload_bytes=0)
+        original_hash = backup_artifact.original_sha256
         store = SQLiteBackfillStore(target)
         try:
             with store._open_connection(target, write=True) as connection:
@@ -603,7 +666,7 @@ def _install_lineage_schema(*, check_only: bool) -> int:
                 "before_sha256": original_hash,
                 "after_sha256": after_hash,
                 "backup": str(backup),
-                "byte_restore_copy": str(backup) + ".raw",
+                "backup_kind": backup_artifact.kind,
                 "installed_layers": list(locked_preflight.layers_to_install),
                 "basic_table_rows_before": locked_preflight.basic_rows,
                 "basic_table_rows_after": after_rows,
@@ -614,7 +677,7 @@ def _install_lineage_schema(*, check_only: bool) -> int:
             }
             _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
         except BaseException:
-            _restore(Path(str(backup) + ".raw"), target, original_hash)
+            _restore(backup, target, original_hash)
             raise
 
         print(
@@ -637,11 +700,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Run a read-only lineage installation preflight",
+        help="Run all applicable merge checks without taking a lease or creating a backup",
     )
     args = parser.parse_args(argv)
-    if args.check and not args.install_lineage_schema:
-        parser.error("--check may only be used with --install-lineage-schema")
+    if args.check and args.source is not None:
+        try:
+            return _run_source_preflight(args.source)
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
     if args.install_lineage_schema:
         try:
             return _install_lineage_schema(check_only=args.check)
@@ -665,6 +732,10 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path = source.parent / "MERGE_PENDING.json"
         manifest, stage_hash, manifest_hash = _stage_info(source, manifest_path)
         _verify_store_commit(manifest["store_commit"])
+        stage_size = source.stat().st_size
+        required_space = clone_space_requirement(stage_size)
+        fallback_required = full_copy_space_requirement(target.stat().st_size)
+        available_space = shutil.disk_usage(target.parent).free
         backup = (
             root
             / "data"
@@ -674,9 +745,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"Target: {target}\nStage: {source}\nRows: {json.dumps(manifest['table_rows'])}\n"
-            f"SQLite backup: {backup}\nByte restore copy: {backup}.raw\n"
+            f"Backup: {backup}\n"
+            f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
+            f"= {required_space} bytes; available {available_space} bytes\n"
+            f"Full-copy fallback if clonefile is unavailable: "
+            f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes\n"
             f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}"
         )
+        if available_space < required_space and available_space < fallback_required:
+            raise ValueError(
+                "insufficient space for APFS clone and full-copy fallback: "
+                f"available {available_space}, clone {required_space}, "
+                f"full copy {fallback_required} bytes"
+            )
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")
             return 1
@@ -692,9 +773,19 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError("stage or manifest changed after confirmation")
             _check_target(target, source)
-            if shutil.disk_usage(target.parent).free < 2 * target.stat().st_size:
-                raise ValueError("insufficient space for both backup copies")
-            original_hash = _backup(target, backup)
+            locked_available = shutil.disk_usage(target.parent).free
+            locked_required = clone_space_requirement(source.stat().st_size)
+            locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
+            if locked_available < locked_required and locked_available < locked_fallback_required:
+                raise ValueError(
+                    "insufficient space for APFS clone and full-copy fallback after acquiring "
+                    f"writer lock: available {locked_available}, clone {locked_required}, "
+                    f"full copy {locked_fallback_required} bytes"
+                )
+            backup_artifact = _backup(
+                target, backup, workload_bytes=source.stat().st_size
+            )
+            original_hash = backup_artifact.original_sha256
             store = SQLiteBackfillStore(target)
             try:
                 result = import_stage_database(
@@ -716,7 +807,7 @@ def main(argv: list[str] | None = None) -> int:
                     "before_sha256": original_hash,
                     "after_sha256": _sha256(target),
                     "backup": str(backup),
-                    "byte_restore_copy": str(backup) + ".raw",
+                    "backup_kind": backup_artifact.kind,
                     "stage": str(source),
                     "stage_sha256": stage_hash,
                     "stage_size": source.stat().st_size,
@@ -729,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
             except BaseException:
-                _restore(Path(str(backup) + ".raw"), target, original_hash)
+                _restore(backup, target, original_hash)
                 raise
             source.unlink()
             manifest_path.unlink()

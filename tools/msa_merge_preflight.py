@@ -1,0 +1,218 @@
+"""Read-only checks for a staged replay database before a G1 merge."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+from tools.msa_merge_safety import (
+    clone_space_requirement,
+    full_copy_space_requirement,
+)
+
+
+class RegistryResult(Protocol):
+    @property
+    def status(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class SourcePreflightHooks:
+    canonical_root: Callable[[], Path]
+    verify_registry: Callable[[Path], RegistryResult]
+    registered_target: Callable[[], Path]
+    require_write_ready: Callable[[Path], None]
+    resolve_source: Callable[[Path], Path]
+    validate_database_path: Callable[[Path], Path]
+    source_database_hash: Callable[[Path], str]
+    sha256_file: Callable[[Path], str]
+    readonly: Callable[[Path], sqlite3.Connection]
+    verify_stage_schema: Callable[[sqlite3.Connection], None]
+    validate_manifest: Callable[..., None]
+    verify_store_commit: Callable[[str], None]
+    check_target: Callable[[Path, Path], None]
+    manifest_version: int
+
+
+@dataclass(frozen=True)
+class _Check:
+    name: str
+    passed: bool
+    detail: str
+
+
+def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
+    """Run every source merge check without taking a lease or writing files."""
+    checks: list[_Check] = []
+    root: Path | None = None
+    target: Path | None = None
+    source: Path | None = None
+    manifest_path: Path | None = None
+    manifest: dict[str, Any] | None = None
+    manifest_sha256: str | None = None
+    stage_sha256: str | None = None
+
+    try:
+        root = hooks.canonical_root()
+        registry = hooks.verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        target = hooks.registered_target()
+        hooks.require_write_ready(target)
+        checks.append(_Check("registry", True, f"registry OK; target {target}"))
+    except Exception as exc:
+        checks.append(_Check("registry", False, str(exc)))
+
+    try:
+        source = hooks.resolve_source(source_arg)
+        hooks.validate_database_path(source)
+        if target is not None and source == target:
+            raise ValueError("stage and target must differ")
+        if any(
+            Path(str(source) + suffix).exists()
+            for suffix in ("-wal", "-shm", "-journal")
+        ):
+            raise ValueError("stage has SQLite sidecars; checkpoint it before merging")
+        manifest_path = source.parent / "MERGE_PENDING.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise ValueError("MERGE_PENDING.json is missing or a symlink")
+        manifest_sha256 = hooks.sha256_file(manifest_path)
+        parsed: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("manifest must be an object")
+        manifest = cast(dict[str, Any], parsed)
+        if manifest.get("manifest_version") != hooks.manifest_version:
+            raise ValueError("a versioned per-run stage manifest is required")
+        if manifest.get("db_path") != str(source):
+            raise ValueError("manifest stage path does not match the source")
+        stage_sha256 = hooks.source_database_hash(source)
+        checks.append(
+            _Check(
+                "manifest",
+                True,
+                f"version {hooks.manifest_version}; stage SHA-256 {stage_sha256}",
+            )
+        )
+    except Exception as exc:
+        checks.append(_Check("manifest", False, str(exc)))
+
+    schema_ok = False
+    if source is None:
+        checks.append(_Check("schema", False, "source could not be resolved"))
+    else:
+        try:
+            with closing(hooks.readonly(source)) as connection:
+                connection.execute("BEGIN")
+                hooks.verify_stage_schema(connection)
+                schema_version = connection.execute(
+                    "SELECT version FROM replay_backfill_schema"
+                ).fetchone()
+            schema_ok = True
+            checks.append(_Check("schema", True, f"stage schema version {schema_version[0]}"))
+        except Exception as exc:
+            checks.append(_Check("schema", False, str(exc)))
+
+    if manifest is None or source is None or stage_sha256 is None:
+        checks.append(_Check("manifest contents", False, "blocked by manifest validation"))
+    elif not schema_ok:
+        checks.append(_Check("manifest contents", False, "blocked by schema validation"))
+    else:
+        try:
+            with closing(hooks.readonly(source)) as connection:
+                connection.execute("BEGIN")
+                hooks.validate_manifest(connection, manifest, db_sha256=stage_sha256)
+            checks.append(_Check("manifest contents", True, "matches stage database rows"))
+        except Exception as exc:
+            checks.append(_Check("manifest contents", False, str(exc)))
+
+    if manifest is None:
+        checks.append(_Check("store commit", False, "blocked by manifest validation"))
+    else:
+        try:
+            commit = manifest.get("store_commit")
+            if not isinstance(commit, str):
+                raise ValueError("manifest store_commit is missing or invalid")
+            hooks.verify_store_commit(commit)
+            checks.append(_Check("store commit", True, f"{commit} is available in origin/main"))
+        except Exception as exc:
+            checks.append(_Check("store commit", False, str(exc)))
+
+    if source is None:
+        checks.append(_Check("cell provenance", False, "source could not be resolved"))
+    else:
+        try:
+            count = 0
+            with closing(hooks.readonly(source)) as connection:
+                connection.execute("BEGIN")
+                for (payload,) in connection.execute(
+                    "SELECT payload_json FROM replay_backfill_cells"
+                ):
+                    status = json.loads(payload).get("source_history_provenance_status")
+                    if not isinstance(status, str) or not status:
+                        raise ValueError("a stage cell is missing source history provenance")
+                    count += 1
+            checks.append(_Check("cell provenance", True, f"verified {count} stage cells"))
+        except Exception as exc:
+            checks.append(_Check("cell provenance", False, str(exc)))
+
+    if target is None or source is None:
+        checks.append(_Check("six-column key overlap", False, "target or source unavailable"))
+    else:
+        try:
+            hooks.check_target(target, source)
+            checks.append(_Check("six-column key overlap", True, "no overlapping cell keys"))
+        except Exception as exc:
+            checks.append(_Check("six-column key overlap", False, str(exc)))
+
+    if target is None or source is None:
+        checks.append(_Check("space", False, "target or source unavailable"))
+    else:
+        try:
+            stage_bytes = source.stat().st_size
+            required = clone_space_requirement(stage_bytes)
+            fallback_required = full_copy_space_requirement(target.stat().st_size)
+            available = shutil.disk_usage(target.parent).free
+            equation = f"{stage_bytes} * 2 + 2 GiB = {required} bytes"
+            fallback_equation = (
+                f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes"
+            )
+            fallback_capacity = (
+                "available" if available >= fallback_required else "insufficient"
+            )
+            checks.append(
+                _Check(
+                    "space",
+                    available >= required,
+                    f"available {available} bytes ≥ required {equation}"
+                    f"; full-copy fallback {fallback_equation} ({fallback_capacity})"
+                    if available >= required
+                    else f"available {available} bytes < required {equation}; "
+                    f"full-copy fallback {fallback_equation} ({fallback_capacity})",
+                )
+            )
+        except Exception as exc:
+            checks.append(_Check("space", False, str(exc)))
+
+    if source is not None and manifest_path is not None and stage_sha256 and manifest_sha256:
+        try:
+            if hooks.source_database_hash(source) != stage_sha256:
+                raise ValueError("stage database changed during preflight")
+            if hooks.sha256_file(manifest_path) != manifest_sha256:
+                raise ValueError("manifest changed during preflight")
+        except Exception as exc:
+            for index, check in enumerate(checks):
+                if check.name == "manifest":
+                    checks[index] = _Check("manifest", False, str(exc))
+                    break
+
+    for check in checks:
+        print(f"{'PASS' if check.passed else 'FAIL'} {check.name}: {check.detail}")
+    passed = all(check.passed for check in checks)
+    print(f"Preflight: {'ready' if passed else 'blocked'}")
+    return 0 if passed else 1

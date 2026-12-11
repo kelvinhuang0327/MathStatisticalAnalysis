@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tools import msa_merge_safety
 
 from lottolab.application.use_cases.replay_backfill import BackfillSelection
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
@@ -202,8 +203,8 @@ def test_install_lineage_schema_installs_both_layers_and_preserves_base_data(
     assert after_non_lineage == before_non_lineage
 
     backups = list((case.database_dir / "backups").iterdir())
-    assert len(backups) == 2
-    assert next(path for path in backups if path.suffix == ".raw").read_bytes() == before_bytes
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == before_bytes
     record = json.loads((case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()[0])
     assert record["operation"] == "install_lineage_schema"
     assert record["before_sha256"] == before_hash
@@ -267,7 +268,9 @@ def test_lineage_check_is_read_only_for_all_schema_states(
     output = capsys.readouterr().out
     assert f"Lineage status: {expected_status}" in output
     assert "Target size:" in output and "Free space:" in output
-    assert "Required free space (2x target size):" in output
+    assert "PASS space:" in output
+    if state != "complete":
+        assert "0 * 2 + 2 GiB = 2147483648 bytes" in output
     assert "不會改動任何資料列" in output
     if state == "cell":
         assert "Install layers: execution" in output
@@ -342,7 +345,7 @@ def test_low_space_refuses_lineage_install_before_backup(
 
     assert run_lineage_install_interactive(monkeypatch, "y") == 1
 
-    assert "insufficient space for both backup copies" in capsys.readouterr().err
+    assert "insufficient space for clone-backed lineage installation" in capsys.readouterr().err
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
     assert not (
@@ -370,8 +373,8 @@ def test_execution_install_failure_restores_exact_original_bytes(
     assert hashlib.sha256(restored).hexdigest() == before_hash
     assert restored == before
     backups = list((case.database_dir / "backups").iterdir())
-    assert len(backups) == 2
-    assert next(path for path in backups if path.suffix == ".raw").read_bytes() == before
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == before
     assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
 
 
@@ -408,8 +411,8 @@ def test_merge_backup_readback_cleanup_and_log(
     monkeypatch.setattr(merge, "_readback", check_readback)
     assert run_interactive(monkeypatch, case, "y") == 0
     backups = list((case.database_dir / "backups").iterdir())
-    assert len(backups) == 2
-    assert next(path for path in backups if path.suffix == ".raw").read_bytes() == before
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == before
     assert observed == [True]
     assert not case.source.exists() and not case.manifest.exists()
     lines = (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()
@@ -444,6 +447,26 @@ def test_readback_failure_restores_exact_bytes(
     monkeypatch: pytest.MonkeyPatch, case: MergeCase
 ) -> None:
     before = case.target.read_bytes()
+    before_hash = hashlib.sha256(before).hexdigest()
+    original_create_backup = merge.create_backup
+    backup_artifacts: list[msa_merge_safety.BackupArtifact] = []
+
+    def copy_clone(source: Path, destination: Path) -> None:
+        shutil.copyfile(source, destination)
+
+    def force_clone(
+        target: Path, backup: Path, *, workload_bytes: int
+    ) -> msa_merge_safety.BackupArtifact:
+        artifact = original_create_backup(
+            target,
+            backup,
+            workload_bytes=workload_bytes,
+            clonefile=copy_clone,
+        )
+        backup_artifacts.append(artifact)
+        return artifact
+
+    monkeypatch.setattr(merge, "create_backup", force_clone)
 
     def fail(*args: Any) -> None:
         raise ValueError("injected readback mismatch")
@@ -451,9 +474,13 @@ def test_readback_failure_restores_exact_bytes(
     monkeypatch.setattr(merge, "_readback", fail)
     assert run_interactive(monkeypatch, case, "y") != 0
     assert case.target.read_bytes() == before
+    assert hashlib.sha256(case.target.read_bytes()).hexdigest() == before_hash
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
-    assert len(list((case.database_dir / "backups").iterdir())) == 2
+    backups = list((case.database_dir / "backups").iterdir())
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == before
+    assert backup_artifacts[0].kind == "apfs_clone"
 
 
 def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
@@ -468,7 +495,7 @@ def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
     assert "unrecognized arguments" in completed.stderr
 
 
-def test_cli_requires_exactly_one_mode_and_scopes_check_to_install(
+def test_cli_requires_exactly_one_mode_and_allows_source_preflight(
     case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as both_modes:
@@ -478,10 +505,40 @@ def test_cli_requires_exactly_one_mode_and_scopes_check_to_install(
     assert both_modes.value.code == 2
     assert "not allowed with argument" in capsys.readouterr().err
 
-    with pytest.raises(SystemExit) as source_check:
-        merge.main(["--source", str(case.source), "--check"])
-    assert source_check.value.code == 2
-    assert "--check may only be used with --install-lineage-schema" in capsys.readouterr().err
+    assert merge.main(["--source", str(case.source), "--check"]) == 0
+    output = capsys.readouterr().out
+    for check in (
+        "PASS registry:",
+        "PASS manifest:",
+        "PASS schema:",
+        "PASS manifest contents:",
+        "PASS store commit:",
+        "PASS cell provenance:",
+        "PASS six-column key overlap:",
+        "PASS space:",
+    ):
+        assert check in output
+    assert not (case.database_dir / "backups").exists()
+
+
+def test_source_preflight_reports_overlap_failure_without_writes(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    before = case.target.read_bytes()
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+
+    output = capsys.readouterr().out
+    assert "PASS registry:" in output
+    assert "FAIL six-column key overlap: stage overlaps target cell keys" in output
+    assert "Preflight: blocked" in output
+    assert case.target.read_bytes() == before
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+    assert not (
+        case.database_dir / "locks" / f"{case.target.name}.lease.json"
+    ).exists()
 
 
 def test_writer_lock_is_held_during_backup_and_api_readback(
@@ -491,14 +548,14 @@ def test_writer_lock_is_held_during_backup_and_api_readback(
     original_readback = merge._readback
     checked: list[str] = []
 
-    def backup(*args: Any) -> str:
+    def backup(*args: Any, **kwargs: Any) -> msa_merge_safety.BackupArtifact:
         with (
             pytest.raises(PermissionError, match="writer lock is held"),
             merge._acquire_writer_lock(case.target),
         ):
             pass
         checked.append("backup")
-        return original_backup(*args)
+        return original_backup(*args, **kwargs)
 
     def readback(*args: Any) -> None:
         with (

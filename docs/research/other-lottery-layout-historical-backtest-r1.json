@@ -1,0 +1,738 @@
+{
+  "configuration_catalog_sha256": "60b345444d46002106ce43bb121385a95098d6d8e7b6fc341475bb75cb2f01fc",
+  "configuration_count": 12,
+  "draw_dataset_summary": [
+    {
+      "draw_data_sha256": "73897d03396c4d3b46088c9103e60f1e55383c77a7eac1d2830cd5a0b61cdea7",
+      "evaluation_periods": 296,
+      "first_draw_date": "2026-01-01",
+      "first_draw_number": "115000001",
+      "last_draw_date": "2026-12-08",
+      "last_draw_number": "115000296",
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0
+    },
+    {
+      "draw_data_sha256": "6d9726f78375a749e73df0fcdb2f6acf2852b96f2a8c41a88938329f2d3d2dfa",
+      "evaluation_periods": 98,
+      "first_draw_date": "2026-01-01",
+      "first_draw_number": "115000001",
+      "last_draw_date": "2026-12-07",
+      "last_draw_number": "115000098",
+      "lottery_type": "POWER_LOTTO",
+      "missing_draws": 0
+    }
+  ],
+  "invariants_verified": {
+    "dependency_layer_rules_pass": true,
+    "fixed_layouts_no_future_draw_data": true,
+    "historical_scoring_uses_domain_evaluator": true,
+    "number_relabeling_invariance": true,
+    "pr588_exact_expectation_matches": true
+  },
+  "results_table": [
+    {
+      "K": 8,
+      "actual_success_rate": {
+        "decimal": 0.7567567567567568,
+        "denominator": "37",
+        "numerator": "28"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.4465756792327309,
+          "exact_fraction_sha256": "6e879714704864470b72871df2aa017bc4a3e1aa870e7ebf9ebe998c343d4f3d"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.6061903457743764,
+          "exact_fraction_sha256": "8ae0381f35f2fa92bc6a83d78bcf4240a21bf649a4ec79780f57da2bd04aadb1"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.8930349485858019,
+          "exact_fraction_sha256": "b25d27bc9c92feb3ae55c4c2814964946c7909005a1e5f5e718599d90c64f923"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.6201833788904002,
+        "denominator": "12075741681825329279054342509873396125879072801",
+        "numerator": "7489174278842076605309372515033365497800128545"
+      },
+      "p_layout": {
+        "decimal": 0.7514142250984356,
+        "denominator": "575757",
+        "numerator": "432632"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.005342531658321132,
+        "denominator": "575757",
+        "numerator": "3076"
+      },
+      "structure_gain": {
+        "decimal": 0.13123084620803543,
+        "denominator": "12075741681825329279054342509873396125879072801",
+        "numerator": "1584709799495582957068224819834551197492008631"
+      },
+      "success_periods": 224
+    },
+    {
+      "K": 9,
+      "actual_success_rate": {
+        "decimal": 0.7905405405405406,
+        "denominator": "148",
+        "numerator": "117"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.4056876204844433,
+          "exact_fraction_sha256": "7ba00320ff4a9945add1ae57e045a252cb590be18a65ce271f11d27447f61863"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.6483211048336593,
+          "exact_fraction_sha256": "69f55a1b87d9b1e3e4d7c93800394e7ac00d0bb4482bca1a82e8913415b37e2c"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.7784550598588587,
+          "exact_fraction_sha256": "2c20adf214169e218a72a4db108a32a37f4f9be3512a99602952656da34202a6"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.6634723818792184,
+        "denominator": "6952692803502706109720491080457176933247757318685357",
+        "numerator": "4612919654814441523746927067169463068762077011706541"
+      },
+      "p_layout": {
+        "decimal": 0.782830256514467,
+        "denominator": "63973",
+        "numerator": "50080"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.0077102840260735,
+        "denominator": "255892",
+        "numerator": "1973"
+      },
+      "structure_gain": {
+        "decimal": 0.11935787463524856,
+        "denominator": "6952692803502706109720491080457176933247757318685357",
+        "numerator": "829858636017870888908446188880674033094138681160179"
+      },
+      "success_periods": 234
+    },
+    {
+      "K": 13,
+      "actual_success_rate": {
+        "decimal": 0.8986486486486487,
+        "denominator": "148",
+        "numerator": "133"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.5429744153465573,
+          "exact_fraction_sha256": "b8b530049bed28cde4e2a85fe5f9608a8ea61280891eae2973f5ea158ba653b7"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.5336370422105893,
+          "exact_fraction_sha256": "195be6b0c9c4c8613697f95cef789344572efd30095bc4d4ddddb30dba57cc48"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 1.0,
+          "exact_fraction_sha256": "253d950f11ebdbeb4c2d54c57803deb69869b832a2e03010620d462a85d15290"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.792600504978694,
+        "denominator": "764029184509927111054595935343172832224038971764775273982974557432565820157",
+        "numerator": "605569917461028002142774338045074760494693426413355272325592570535747087101"
+      },
+      "p_layout": {
+        "decimal": 0.8984085299874773,
+        "denominator": "82251",
+        "numerator": "73895"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.00024011866117129276,
+        "denominator": "329004",
+        "numerator": "79"
+      },
+      "structure_gain": {
+        "decimal": 0.10580802500878335,
+        "denominator": "764029184509927111054595935343172832224038971764775273982974557432565820157",
+        "numerator": "80840419062066718546084966306042629411755854672079176750672823459212868164"
+      },
+      "success_periods": 266
+    },
+    {
+      "K": 14,
+      "actual_success_rate": {
+        "decimal": 0.9087837837837838,
+        "denominator": "296",
+        "numerator": "269"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.7978533105266117,
+          "exact_fraction_sha256": "128fa72c76213c3eac2ab802b6a50f11e01e36d8573b7b32a8a5131248f1cc56"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.264895517903485,
+          "exact_fraction_sha256": "43b739242a388235b541e8f64034ad482080037ea16fa0702da5c2c337f7dfc3"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.45286842641638386,
+          "exact_fraction_sha256": "87332690a2ab4c1fcbe9bb6e1a2873557131aed4612c746bf70043c83ac604e4"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8162385367573665,
+        "denominator": "439895151185882103679460991945379160362816006266371717422615482263701798916133849",
+        "numerator": "359059374530624907855619969586116602443094587142979723457125264996106277709878233"
+      },
+      "p_layout": {
+        "decimal": 0.9200791306054464,
+        "denominator": "575757",
+        "numerator": "529742"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": -0.01129534682166261,
+        "denominator": "4606056",
+        "numerator": "-52027"
+      },
+      "structure_gain": {
+        "decimal": 0.10384059384807993,
+        "denominator": "439895151185882103679460991945379160362816006266371717422615482263701798916133849",
+        "numerator": "45678973730032899808663790394446460044932265837635859733163643007336004991731261"
+      },
+      "success_periods": 269
+    },
+    {
+      "K": 15,
+      "actual_success_rate": {
+        "decimal": 0.9358108108108109,
+        "denominator": "296",
+        "numerator": "277"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.611843598127513,
+          "exact_fraction_sha256": "f4f6d378f1dbb6371c967bcfde0c1ebd416d0afa2dd31e5318c392ea8259a800"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.4815514135401222,
+          "exact_fraction_sha256": "c612df367c67b2cf7374adf2a309856bc60ded14204dcaf5d4bc8fdae31724fa"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.9040006297685597,
+          "exact_fraction_sha256": "c910cf82aa193796fcad8527232105253d9b309b00d711ff59e70e7c2492d275"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8371824609813792,
+        "denominator": "253272712561329922368175422339495669233013855319907380908092822221702156638556476498693",
+        "numerator": "212035472801523637519384458557230904986078849453976682674513504745680047832482061574917"
+      },
+      "p_layout": {
+        "decimal": 0.9376542534437271,
+        "denominator": "82251",
+        "numerator": "77123"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": -0.001843442632916317,
+        "denominator": "658008",
+        "numerator": "-1213"
+      },
+      "structure_gain": {
+        "decimal": 0.10047179246234801,
+        "denominator": "253272712561329922368175422339495669233013855319907380908092822221702156638556476498693",
+        "numerator": "25446763412837860855113032015393433906551362504993019064977112124684269032180874280072"
+      },
+      "success_periods": 277
+    },
+    {
+      "K": 16,
+      "actual_success_rate": {
+        "decimal": 0.956081081081081,
+        "denominator": "296",
+        "numerator": "283"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.4182011041013915,
+          "exact_fraction_sha256": "e999ca564efc698a79d38e771e8ba84609792630e3fa759aa831e22ca22969b6"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.6861353534477592,
+          "exact_fraction_sha256": "c7d45024494eca3776795d8ae3bdc6e4126fd3b8bd725eba5fe3d8f51c1d9815"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.8920793450772665,
+          "exact_fraction_sha256": "8e12e5e1440f801c4af6119794da6fb840ee3c776af28d4b71cb5bd427de3078"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8557393343288867,
+        "denominator": "145823537166173632112933576639921008030592358297423913909500799043900568599745361239457985601",
+        "numerator": "124786936624065093185310749539891590256717922145001491235415580343952554101849783507902592065"
+      },
+      "p_layout": {
+        "decimal": 0.9513214776372672,
+        "denominator": "575757",
+        "numerator": "547730"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.00475960344381397,
+        "denominator": "4606056",
+        "numerator": "21923"
+      },
+      "structure_gain": {
+        "decimal": 0.09558214330838041,
+        "denominator": "145823537166173632112933576639921008030592358297423913909500799043900568599745361239457985601",
+        "numerator": "13938126227152145193409974538120372652280756829371378509374101171540368153786755364726524825"
+      },
+      "success_periods": 283
+    },
+    {
+      "K": 17,
+      "actual_success_rate": {
+        "decimal": 0.9898648648648649,
+        "denominator": "296",
+        "numerator": "293"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.0015643783150533293,
+          "exact_fraction_sha256": "c5e9a8f7eac566d1b08fe89589eae21d4c870e670aaaac482c70b7db40ba944d"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.9996623833442488,
+          "exact_fraction_sha256": "0f94e9580f81f81faae8d6b3df7ff263069bb3600971d58d245c8f2e10d5df05"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.00313896219304408,
+          "exact_fraction_sha256": "d295557abe254a5506b4b545eb5614b216efe63f50fb1170ebe91cef9d397493"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8721812171753031,
+        "denominator": "83958922288184631904446297285470999820669764436249900400792451555119059675283589951146611415674957",
+        "numerator": "73227395034035550290064498759970392755176555075197735387525314428402379351385131509481869178794061"
+      },
+      "p_layout": {
+        "decimal": 0.9584685900475374,
+        "denominator": "82251",
+        "numerator": "78835"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.03139627481732745,
+        "denominator": "658008",
+        "numerator": "20659"
+      },
+      "structure_gain": {
+        "decimal": 0.08628737287223438,
+        "denominator": "83958922288184631904446297285470999820669764436249900400792451555119059675283589951146611415674957",
+        "numerator": "7244594833431537723297330840886815921465684889444164383863154019978929927541347363706822885189784"
+      },
+      "success_periods": 293
+    },
+    {
+      "K": 18,
+      "actual_success_rate": {
+        "decimal": 0.972972972972973,
+        "denominator": "37",
+        "numerator": "36"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.32271152996292707,
+          "exact_fraction_sha256": "624e46f1978f351fafc7d604e7bd3e66846b8f9166beb5329a61024e3a891a9b"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.7893516415550699,
+          "exact_fraction_sha256": "bb0ade163a47ff6c902f972514676ae48aad9e9f8c05f98062e1bcd154ac0206"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.6302990119930278,
+          "exact_fraction_sha256": "3854eedc3382d764054026786cefe6fec7c506d1a393735189f5cbe053bcf26c"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8867491622419534,
+        "denominator": "48339937219878319111408286786190926443749361562521933905059059530020684441462253899502319548854766217449",
+        "numerator": "42865398832555723212974013613586148757786917711912226653851015264745944007749989903905234603101293455593"
+      },
+      "p_layout": {
+        "decimal": 0.9660308081360713,
+        "denominator": "82251",
+        "numerator": "79457"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": 0.006942164836901679,
+        "denominator": "82251",
+        "numerator": "571"
+      },
+      "structure_gain": {
+        "decimal": 0.07928164589411786,
+        "denominator": "48339937219878319111408286786190926443749361562521933905059059530020684441462253899502319548854766217449",
+        "numerator": "3832469785210280867647112490295535871469784597765531699169345497759721864583067543332559519685701952850"
+      },
+      "success_periods": 288
+    },
+    {
+      "K": 19,
+      "actual_success_rate": {
+        "decimal": 0.9493243243243243,
+        "denominator": "296",
+        "numerator": "281"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.992179481310363,
+          "exact_fraction_sha256": "e8a79e23f63c4511826950b871497c2cf635bba9284baec60c2378fec4fab9f4"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.016714153559491653,
+          "exact_fraction_sha256": "40665c890d1e69db962efd9eafc3d3eb8869bcd786ca73c84d526a45e4b4bf3d"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.01936066896016334,
+          "exact_fraction_sha256": "ec2b83ae12d2361fc7d26020936378b70cfc78484ab765be9112f472cc37c6b9"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.8996567486447601,
+        "denominator": "27832057233905481376627100975156929236473801165152941099375088937826119211962982918415756996489973633059783893",
+        "numerator": "25039298119150281595383434595977018366867663908978307481072822068515924226070743412757842470603080052217611477"
+      },
+      "p_layout": {
+        "decimal": 0.9728027622764465,
+        "denominator": "82251",
+        "numerator": "80014"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": -0.023478437952122164,
+        "denominator": "658008",
+        "numerator": "-15449"
+      },
+      "structure_gain": {
+        "decimal": 0.07314601363168635,
+        "denominator": "27832057233905481376627100975156929236473801165152941099375088937826119211962982918415756996489973633059783893",
+        "numerator": "2035804037829125182278124016394947152423466003467102655282947056129601088223382071845607704071376796643138525"
+      },
+      "success_periods": 281
+    },
+    {
+      "K": 20,
+      "actual_success_rate": {
+        "decimal": 0.9763513513513513,
+        "denominator": "296",
+        "numerator": "289"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.7030110024639598,
+          "exact_fraction_sha256": "27adb0484aa3b187704ef1e5ebacf041be74baa9c02c8d09d9e44f9f07558164"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.442088669157946,
+          "exact_fraction_sha256": "246496fe987a7ef3060b4be9f0d0352527933f19e3bb82bb71473725b2a262c2"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.6861553768957195,
+          "exact_fraction_sha256": "9e30fe0810ecb366220c04eebf34b6a89b7dea95febfe82fa0e57170bf9e42e0"
+        }
+      },
+      "evaluation_periods": 296,
+      "lottery_type": "DAILY_539",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.9110932131552779,
+        "denominator": "16024501776821718240962689776153428106404446337444961908552903081575952919122171156158301001028077749049601994882001",
+        "numerator": "14599814813056959645358170784144105095027049902129059013046657869933527289799047663699995116450241405293099527273425"
+      },
+      "p_layout": {
+        "decimal": 0.9787201892465051,
+        "denominator": "191919",
+        "numerator": "187835"
+      },
+      "p_single": {
+        "decimal": 0.11397342976290345,
+        "denominator": "575757",
+        "numerator": "65621"
+      },
+      "prediction_gain": {
+        "decimal": -0.0023688378951536846,
+        "denominator": "1535352",
+        "numerator": "-3637"
+      },
+      "structure_gain": {
+        "decimal": 0.0676269760912271,
+        "denominator": "16024501776821718240962689776153428106404446337444961908552903081575952919122171156158301001028077749049601994882001",
+        "numerator": "1083688598534948637778083750861700314372119423440449061156701621976180016738153025741876029856841186804253995351540"
+      },
+      "success_periods": 289
+    },
+    {
+      "K": 8,
+      "actual_success_rate": {
+        "decimal": 0.7040816326530612,
+        "denominator": "98",
+        "numerator": "69"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.9825279922479527,
+          "exact_fraction_sha256": "66e2055ad6c3b76422d5e11981dcc20595afc913879acce369c45904f8eb9804"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.030023735645102342,
+          "exact_fraction_sha256": "ef19233bd506421b32b039f565090f2f36e2b84428ed9fac2a372730e2e98f70"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.04698893823082888,
+          "exact_fraction_sha256": "5c33769b407914c5d4f42bdb48856bdf95865c76a9392246e06a22f21ac5b3f1"
+        }
+      },
+      "evaluation_periods": 98,
+      "lottery_type": "POWER_LOTTO",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.6332080768675574,
+        "denominator": "89202176771329136665834072721469245952481",
+        "numerator": "56483538805773222868440445268071686291520"
+      },
+      "p_layout": {
+        "decimal": 0.788922733195179,
+        "denominator": "920227",
+        "numerator": "725988"
+      },
+      "p_single": {
+        "decimal": 0.11782962247358532,
+        "denominator": "131461",
+        "numerator": "15490"
+      },
+      "power_zone2": {
+        "distinct_values_covered": 8,
+        "iid_main_zone_only_expected_probability": {
+          "decimal": 0.2707464553545136,
+          "denominator": "514232797853534978380336928258798630536108421281",
+          "numerator": "139226707245878728715849494110157784186618753185"
+        },
+        "iid_zone2_increment_probability": {
+          "decimal": 0.3624616215130438,
+          "denominator": "817540219163012684229470474179330096241825789",
+          "numerator": "296326953489954773051444917665607537390178115"
+        },
+        "layout_main_zone_only_expected_probability": {
+          "decimal": 0.28373433946189364,
+          "denominator": "131461",
+          "numerator": "37300"
+        },
+        "layout_zone2_increment_probability": {
+          "decimal": 0.5051883937332854,
+          "denominator": "920227",
+          "numerator": "464888"
+        },
+        "selected_values": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "structure_gain_main_zone_contribution": {
+          "decimal": 0.012987884107380034,
+          "denominator": "514232797853534978380336928258798630536108421281",
+          "numerator": "6678795982735496747113418267301606195295610115"
+        },
+        "structure_gain_zone2_contribution": {
+          "decimal": 0.14272677222024158,
+          "denominator": "817540219163012684229470474179330096241825789",
+          "numerator": "116684876641365695426517660915851613212520901"
+        }
+      },
+      "prediction_gain": {
+        "decimal": -0.0848411005421178,
+        "denominator": "12883178",
+        "numerator": "-1093023"
+      },
+      "structure_gain": {
+        "decimal": 0.15571465632762163,
+        "denominator": "624415237399303956660838509050284721667367",
+        "numerator": "97230604097362881076510913192598651079508"
+      },
+      "success_periods": 69
+    },
+    {
+      "K": 9,
+      "actual_success_rate": {
+        "decimal": 0.7551020408163265,
+        "denominator": "49",
+        "numerator": "37"
+      },
+      "binomial_p_values": {
+        "one_sided_greater_or_equal": {
+          "decimal": 0.9583905686950835,
+          "exact_fraction_sha256": "ec642c20b046ac67aa31041e5079109911773b267c3cb64766b3e939c6404033"
+        },
+        "one_sided_less_or_equal": {
+          "decimal": 0.06817228726155877,
+          "exact_fraction_sha256": "89af6770702ffbd3d2d047be2e778caffe636b703c27af446495b9cc613432af"
+        },
+        "two_sided_probability_ordering": {
+          "decimal": 0.11383694612999098,
+          "exact_fraction_sha256": "e90a0d605e15cdd0526d3ca05f6a61cc1aaccf3c3ff629109db1df01e1580764"
+        }
+      },
+      "evaluation_periods": 98,
+      "lottery_type": "POWER_LOTTO",
+      "missing_draws": 0,
+      "p_iid": {
+        "decimal": 0.6764270306966135,
+        "denominator": "11726607360535699635227213034037068542159104741",
+        "numerator": "7932194197032214756229676664639100150717796610"
+      },
+      "p_layout": {
+        "decimal": 0.8192789659507925,
+        "denominator": "7361816",
+        "numerator": "6031381"
+      },
+      "p_single": {
+        "decimal": 0.11782962247358532,
+        "denominator": "131461",
+        "numerator": "15490"
+      },
+      "power_zone2": {
+        "distinct_values_covered": 8,
+        "iid_main_zone_only_expected_probability": {
+          "decimal": 0.2989671530501587,
+          "denominator": "473210904870364932550002310480809487382351444190150787",
+          "numerator": "141474517021382491596802094433975416448051291957739651"
+        },
+        "iid_zone2_increment_probability": {
+          "decimal": 0.3774598776464547,
+          "denominator": "24905837098440259607894858446358394072755339167902673",
+          "numerator": "9400954223859793106089004180417980414087128439375401"
+        },
+        "layout_main_zone_only_expected_probability": {
+          "decimal": 0.31773138584284094,
+          "denominator": "920227",
+          "numerator": "292385"
+        },
+        "layout_zone2_increment_probability": {
+          "decimal": 0.5015475801079516,
+          "denominator": "7361816",
+          "numerator": "3692301"
+        },
+        "selected_values": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "structure_gain_main_zone_contribution": {
+          "decimal": 0.01876423279268223,
+          "denominator": "473210904870364932550002310480809487382351444190150787",
+          "numerator": "8879439579023333056932718334973421141248768798505534"
+        },
+        "structure_gain_zone2_contribution": {
+          "decimal": 0.1240877024614969,
+          "denominator": "199246696787522076863158867570867152582042713343221384",
+          "numerator": "24724064827406131688587778164387232599255796695747191"
+        }
+      },
+      "prediction_gain": {
+        "decimal": -0.06417692513446605,
+        "denominator": "51532712",
+        "numerator": "-3307211"
+      },
+      "structure_gain": {
+        "decimal": 0.14285193525417914,
+        "denominator": "656690012189999179572723929906075838360909865496",
+        "numerator": "93809439103431873283853082145098293681924196101"
+      },
+      "success_periods": 74
+    }
+  ],
+  "schema_version": 1,
+  "write_counts": {
+    "formal_db_writes": 0,
+    "scratch_db_copies": 0
+  }
+}

@@ -33,3 +33,9 @@ def test_certificate_is_collected_separately_from_other_research_tests() -> None
     assert "1 passed" in result.stdout
     assert "deselected" in result.stdout
     assert result.stdout.count("MSA_PYTEST_PROCESS=") == 2
+    kept_lines = [
+        line for line in result.stdout.splitlines() if line.startswith("MSA_PYTEST_BASETEMP_KEPT=")
+    ]
+    assert len(kept_lines) == 1
+    kept_basetemp = Path(kept_lines[0].partition("=")[2])
+    assert kept_basetemp.is_dir()

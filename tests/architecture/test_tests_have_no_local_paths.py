@@ -32,7 +32,6 @@ FROZEN_LOCAL_PATH_FILES = frozenset(
         "tests/unit/test_msa_delete.py",
         "tests/unit/test_msa_guard_hook.py",
         "tests/unit/test_protected_paths_coverage.py",
-        "tests/unit/test_run_focused_pytest.py",
     }
 )
 

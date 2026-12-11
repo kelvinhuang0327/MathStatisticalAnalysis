@@ -1,13 +1,18 @@
 # MSA v2 process spec, 2026-12-09, section 2 G2: scheduled production job.
 com.lottolab.b649-goalc-r1
+# Reserved: formal scheduled worktree is provisioned only on the production workstation.
 /Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: launchd-owned database and notices.
+# Reserved: LottoLab runtime support directory is provisioned only on the owner workstation.
 /Users/kelvin/Library/Application Support/LottoLab/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: operational prediction folders.
+# Reserved path: operational prediction folders may be absent in CI; keep B649 protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/
+# 預留目錄：tools/t539_forward_auto_cycle_adapter.py 指定的輸出根目錄，目前尚不存在。
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/T539_OPERATIONAL_PREDICTION_LOOP_R1/
+# Reserved path: operational prediction folders may be absent in CI; keep P638 protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/P638_OPERATIONAL_PREDICTION_LOOP_R1/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: product-referenced external task data.
@@ -15,26 +20,43 @@ com.lottolab.b649-goalc-r1
 #           database-locations.json source_to_target_map.
 # 20261103: research_backtest_events BASE_EVENTS_PATH and VARIANT_EVENTS_PATH.
 # HISTORY_CONTRACT: research_backtests PINNED_SOURCE_RECEIPTS["history_contract"].
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/20261103/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_D_STANDARD_HISTORY_CONTRACT_READ_1030_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/
-/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.worktrees/MathStatisticalAnalysis/
+# Reserved: the external worktree container may not be provisioned in CI; keep it protected when present.
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/
 
 # Research artifacts replay_backfill._KNOWN_RESEARCH_ARTIFACTS reads by name under
 # /Users/kelvin/VibeCoding-WorkSpace/.task-data/ (result.json and backtest_rows.csv).
 # The product path scan only sees the .task-data container, so each folder is listed here.
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H12_TEMPORAL_TRIPLE_MOTIF_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H13_TEMPORAL_PAIR_GRAPH_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H10_DIRECT_TICKET_INTERACTION_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H09_DISPERSION_RELIABILITY_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H06_CONDITIONAL_MINORITY_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H05_REGIME_CONSENSUS_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H02_ERROR_GRAPH_PAIR_K5_REPLAY_R1/
+# Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_A_H21_CONDITIONAL_SUPPRESSION_K5_REPLAY_R1/
 
 # In-project 20261103 holds the pre-v2 dispatch ledger, kept as read-only history (AGENTS.md).
+# Reserved: ignored task data may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/20261103/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: formal database and every backup.
+# Reserved container: keep the main checkout's _scratch root protected; evaluate children separately.
+/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/
+# Reserved path: the canonical data directory is not provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/data/

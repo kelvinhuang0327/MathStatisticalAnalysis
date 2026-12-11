@@ -325,6 +325,11 @@ def _validate_tickets(tickets: Sequence[Sequence[int]]) -> Tickets:
     return normalized
 
 
+def validate_big_lotto_tickets(tickets: Sequence[Sequence[int]]) -> Tickets:
+    """Public form of the ticket check: six distinct integers in 1-49 per ticket."""
+    return _validate_tickets(tickets)
+
+
 def remap_to_best_layout(tickets: Sequence[Sequence[int]]) -> Tickets:
     """Preserve a portfolio's number preference while applying its best layout."""
     normalized = _validate_tickets(tickets)
@@ -333,6 +338,25 @@ def remap_to_best_layout(tickets: Sequence[Sequence[int]]) -> Tickets:
         supported = ", ".join(str(value) for value in _SUPPORTED_TICKET_COUNTS)
         raise ValueError(
             f"unsupported ticket count {ticket_count}; supported counts are {supported}"
+        )
+    return remap_onto_layout(normalized, BEST_LAYOUT_TICKETS[ticket_count])
+
+
+def remap_onto_layout(
+    tickets: Sequence[Sequence[int]], layout: Sequence[Sequence[int]]
+) -> Tickets:
+    """Give the layout's most-used positions to the portfolio's most-used numbers.
+
+    The result has exactly the layout's overlap geometry, so its exact win
+    probability equals the layout's, while the strategy's preferred numbers
+    stay in the portfolio wherever the layout has room for them.
+    """
+    normalized = _validate_tickets(tickets)
+    best_layout = _validate_tickets(layout)
+    ticket_count = len(normalized)
+    if len(best_layout) != ticket_count:
+        raise ValueError(
+            f"layout has {len(best_layout)} tickets but the portfolio has {ticket_count}"
         )
 
     frequencies = [0] * 50
@@ -351,7 +375,6 @@ def remap_to_best_layout(tickets: Sequence[Sequence[int]]) -> Tickets:
         ),
     )
 
-    best_layout = BEST_LAYOUT_TICKETS[ticket_count]
     layout_frequencies = [0] * 50
     for ticket in best_layout:
         for number in ticket:

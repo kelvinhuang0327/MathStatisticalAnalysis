@@ -259,9 +259,10 @@ fi
 pytest_basetemp=$(mktemp -d "$tmp_parent_real/msa-pytest.XXXXXX") || exit 70
 
 printf 'MSA_PYTEST_BASETEMP=%s\n' "$pytest_basetemp"
+export MSA_PYTEST_CREATED_BASETEMP="$pytest_basetemp"
 
 cd -- "$repo_root" || exit 70
 export PYTHONPATH="$repo_root/src"
 export PYTHONDONTWRITEBYTECODE=1
 
-exec "$PYTHON" -B tools/run_focused_pytest_dispatch.py "$pytest_basetemp" "$@"
+exec "$PYTHON" -B tools/run_focused_pytest_dispatch.py "$pytest_basetemp" "$tmp_parent_real" "$@"

@@ -25,6 +25,7 @@ import { P638HistoricalRequestError } from '../../api/p638Historical'
 import { T539HistoricalRequestError } from '../../api/t539Historical'
 import { queryStrategyMatrixStructural, type StructuralMatrixCell, type StructuralLottery } from '../../api/strategyMatrixStructural'
 import StructuralExpectedMax from './components/StructuralExpectedMax.vue'
+import LayoutWinProbabilityGap from './components/LayoutWinProbabilityGap.vue'
 import CrossWindowChart from './components/CrossWindowChart.vue'
 import MultiTicketMatrix from './components/MultiTicketMatrix.vue'
 import Sealed084ResearchPanel from './Sealed084ResearchPanel.vue'
@@ -516,6 +517,8 @@ onBeforeUnmount(() => {
       :ticket-count="selectedTicketCount"
       @retry="loadStructuralData"
     />
+
+    <LayoutWinProbabilityGap :lottery="selectedLottery" :ticket-count="selectedTicketCount" />
 
     <section class="historical-section" aria-labelledby="historical-heading" data-testid="historical-section">
       <h2 id="historical-heading">歷史表現 (Historical performance)</h2>

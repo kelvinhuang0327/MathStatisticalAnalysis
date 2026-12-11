@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import ssl
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -354,10 +355,21 @@ def _fixture(
     return paths, service, state
 
 
-def _native_caller(paths: dict[str, Path], service: Any) -> Any:
+def _native_caller(
+    paths: dict[str, Path],
+    service: Any,
+    *,
+    canonical_repository: Path = PROJECT_ROOT,
+    expected_dependency_hashes: Mapping[str, str] | None = None,
+) -> Any:
+    if (
+        expected_dependency_hashes is None
+        and canonical_repository.resolve() == PROJECT_ROOT.resolve()
+    ):
+        expected_dependency_hashes = _current_dependency_hashes(canonical_repository)
     return scheduler.NativeV6CandidateCaller(
         scheduler.NativeV6CandidateInputs(
-            canonical_repository=PROJECT_ROOT,
+            canonical_repository=canonical_repository,
             evidence_root=paths["root"],
             schedule_binding_path=paths["schedule"],
             ranking_evidence_path=paths["ranking"],
@@ -367,7 +379,71 @@ def _native_caller(paths: dict[str, Path], service: Any) -> Any:
             task_id=TASK_ID,
         ),
         service,
+        expected_dependency_hashes=expected_dependency_hashes,
     )
+
+
+def _isolated_git_environment() -> dict[str, str]:
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    return environment
+
+
+def _run_test_git(repository: Path, *arguments: str) -> bytes:
+    completed = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "user.name=Native v6 test",
+            "-c",
+            "user.email=native-v6-test@example.invalid",
+            *arguments,
+        ],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        env=_isolated_git_environment(),
+    )
+    return completed.stdout
+
+
+def _create_dependency_repository(
+    repository: Path,
+    *,
+    external_dependency: Path | None = None,
+) -> Path:
+    for relative in scheduler.NativeV6CandidateCaller.VERIFIED_DEPENDENCY_PATHS:
+        path = repository / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if relative == scheduler.NativeV6CandidateCaller.VERIFIED_DEPENDENCY_PATHS[0]:
+            if external_dependency is None:
+                path.write_bytes(f"test dependency: {relative}\n".encode())
+            else:
+                external_dependency.write_bytes(b"outside dependency\n")
+                path.symlink_to(external_dependency)
+        else:
+            path.write_bytes(f"test dependency: {relative}\n".encode())
+    _run_test_git(repository, "init", "--initial-branch=main")
+    _run_test_git(repository, "add", "--all")
+    _run_test_git(repository, "commit", "-m", "synthetic Native v6 dependencies")
+    return repository
+
+
+def _current_dependency_hashes(repository: Path) -> dict[str, str]:
+    hashes = {
+        relative: hashlib.sha256((repository / relative).read_bytes()).hexdigest()
+        for relative in scheduler.NativeV6CandidateCaller.VERIFIED_DEPENDENCY_PATHS
+    }
+    round_tripped = json.loads(json.dumps(hashes))
+    if not isinstance(round_tripped, dict):
+        raise AssertionError("expected dependency hashes to round-trip as a JSON object")
+    return cast(dict[str, str], round_tripped)
 
 
 def _target(
@@ -581,16 +657,74 @@ def _noop_commit(*_args: object) -> None:
     return None
 
 
+def test_clean_git_source_binding_records_dynamic_hashes_and_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
+) -> None:
+    paths, service, _state = _fixture("clean-git-source", monkeypatch, scheduler_fixture_root)
+    repository = _create_dependency_repository(tmp_path / "clean-source-repository")
+    expected_hashes = _current_dependency_hashes(repository)
+    caller = _native_caller(paths, service, canonical_repository=repository)
+
+    binding = caller._verify_dependency_source()
+
+    assert binding["validation_mode"] == "CLEAN_GIT_HEAD"
+    assert binding["working_tree_clean"] is True
+    assert binding["git_head"] == _run_test_git(repository, "rev-parse", "HEAD").decode().strip()
+    assert binding["git_tree"] == _run_test_git(
+        repository, "rev-parse", "HEAD^{tree}"
+    ).decode().strip()
+    assert binding["dependency_sha256"] == expected_hashes
+
+
+def test_dirty_dependency_fails_closed_before_output_or_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
+) -> None:
+    paths, service, state = _fixture("dirty-git-source", monkeypatch, scheduler_fixture_root)
+    repository = _create_dependency_repository(tmp_path / "dirty-source-repository")
+    first_dependency = repository / scheduler.NativeV6CandidateCaller.VERIFIED_DEPENDENCY_PATHS[0]
+    first_dependency.write_bytes(b"uncommitted dependency change\n")
+    caller = _native_caller(paths, service, canonical_repository=repository)
+
+    with pytest.raises(scheduler.NativeV6CandidateRejected, match="uncommitted changes"):
+        caller(_target(), state["clock"])
+
+    assert not paths["output"].exists()
+    assert _read_pointer_rows(service.repository.paths.database) == (0, 0)
+
+
+def test_dependency_outside_repository_fails_closed_before_output_or_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scheduler_fixture_root: Path,
+) -> None:
+    paths, service, state = _fixture("outside-git-source", monkeypatch, scheduler_fixture_root)
+    repository = _create_dependency_repository(
+        tmp_path / "outside-source-repository",
+        external_dependency=tmp_path / "external-native-dependency.py",
+    )
+    caller = _native_caller(paths, service, canonical_repository=repository)
+
+    with pytest.raises(
+        scheduler.NativeV6CandidateRejected,
+        match="outside the expected repository root",
+    ):
+        caller(_target(), state["clock"])
+
+    assert not paths["output"].exists()
+    assert _read_pointer_rows(service.repository.paths.database) == (0, 0)
+
+
 def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     monkeypatch: pytest.MonkeyPatch,
     scheduler_fixture_root: Path,
 ) -> None:
     paths, service, state = _fixture("positive", monkeypatch, scheduler_fixture_root)
-    caller = _native_caller(paths, service)
-    producer_path = PROJECT_ROOT / "tools/b649_k235_predict.py"
-    assert scheduler.NativeV6CandidateCaller.PINNED_DEPENDENCIES[
-        "tools/b649_k235_predict.py"
-    ] == hashlib.sha256(producer_path.read_bytes()).hexdigest()
+    expected_hashes = _current_dependency_hashes(PROJECT_ROOT)
+    caller = _native_caller(paths, service, expected_dependency_hashes=expected_hashes)
     backend = _SchedulerBackend(_target())
     config = _scheduler_config(paths["root"])
     fixed_now = state["clock"]
@@ -609,6 +743,16 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     output_path = Path(str(first["native_v6"]["output_path"]))
     before_sha = hashlib.sha256(output_path.read_bytes()).hexdigest()
     producer_output = json.loads(output_path.read_text(encoding="utf-8"))
+    source_binding = producer_output["provenance"]["scheduler_source_binding"]
+    assert source_binding["validation_mode"] == "EXPLICIT_SHA256_MAP"
+    assert source_binding["repository_root"] == str(PROJECT_ROOT.resolve())
+    assert source_binding["working_tree_clean"] is False
+    assert source_binding["dependency_sha256"] == expected_hashes
+    expected_head = _run_test_git(PROJECT_ROOT, "rev-parse", "HEAD").decode().strip()
+    assert source_binding["git_head"] == expected_head
+    assert source_binding["git_tree"] == _run_test_git(
+        PROJECT_ROOT, "rev-parse", "HEAD^{tree}"
+    ).decode().strip()
     verified_records = producer_output["provenance"]["history_snapshot"]["verified_canonical"]
     assert verified_records["history_ref"]["last_draw_number"] == CUTOFF
     assert len(verified_records["normalized_records"]) == 505
@@ -658,23 +802,18 @@ def test_scheduler_opt_in_executes_real_chain_and_repeat_is_idempotent(
     assert _read_pointer_rows(service.repository.paths.database) == (1, 1)
 
 
-def test_scheduler_rejects_incorrect_producer_pin_before_output_or_commit(
+def test_scheduler_rejects_incorrect_explicit_dependency_hash_before_output_or_commit(
     monkeypatch: pytest.MonkeyPatch,
     scheduler_fixture_root: Path,
 ) -> None:
-    paths, service, state = _fixture("incorrect-producer-pin", monkeypatch, scheduler_fixture_root)
-    incorrect_pins = dict(scheduler.NativeV6CandidateCaller.PINNED_DEPENDENCIES)
-    incorrect_pins["tools/b649_k235_predict.py"] = "0" * 64
-    monkeypatch.setattr(
-        scheduler.NativeV6CandidateCaller,
-        "PINNED_DEPENDENCIES",
-        incorrect_pins,
-    )
-    caller = _native_caller(paths, service)
+    paths, service, state = _fixture("incorrect-explicit-hash", monkeypatch, scheduler_fixture_root)
+    incorrect_hashes = _current_dependency_hashes(PROJECT_ROOT)
+    incorrect_hashes[scheduler.NativeV6CandidateCaller.VERIFIED_DEPENDENCY_PATHS[0]] = "0" * 64
+    caller = _native_caller(paths, service, expected_dependency_hashes=incorrect_hashes)
 
     with pytest.raises(
         scheduler.NativeV6CandidateRejected,
-        match=r"pinned Native v6 dependency changed: tools/b649_k235_predict\.py",
+        match=r"Native v6 dependency SHA-256 mismatch: tools/b649_k235_predict\.py",
     ):
         caller(_target(), state["clock"])
 

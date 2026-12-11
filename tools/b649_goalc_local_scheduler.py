@@ -517,29 +517,37 @@ class NativeV6CandidateCaller:
     supplied task-local ``evidence_root``.
     """
 
-    PINNED_DEPENDENCIES: ClassVar[dict[str, str]] = {
-        "tools/b649_k235_predict.py": (
-            "0de9f117d27b9a26be91447592b504f497b22b0422d8ae847d7f0fbacede2665"
-        ),
-        "src/lottolab/infrastructure/pre_outcome_target_operational.py": (
-            "595ce1d34a433b87205a9a51043447ec522c1db66359d36d0982f41f32a6248f"
-        ),
-        "src/lottolab/infrastructure/b649_v6_native_input_adapter_candidate.py": (
-            "df5810511943908806ba12406cb591d5abea865f3a7f01fb07615f5f679d051b"
-        ),
-        "src/lottolab/infrastructure/b649_live_forecast.py": (
-            "c9f9920ead3d179f1261453bc335370036e35807f04a6a2f0e4b4a2ea4f96cd4"
-        ),
-    }
+    VERIFIED_DEPENDENCY_PATHS: ClassVar[tuple[str, ...]] = (
+        "tools/b649_k235_predict.py",
+        "src/lottolab/infrastructure/pre_outcome_target_operational.py",
+        "src/lottolab/infrastructure/b649_v6_native_input_adapter_candidate.py",
+        "src/lottolab/infrastructure/b649_live_forecast.py",
+    )
 
     def __init__(
         self,
         inputs: NativeV6CandidateInputs,
         service: NativeV6CommitService,
+        expected_dependency_hashes: Mapping[str, str] | None = None,
     ) -> None:
         self._inputs = inputs
         self._service = service
         self._root = inputs.evidence_root.resolve(strict=True)
+        self._expected_dependency_hashes = (
+            None if expected_dependency_hashes is None else dict(expected_dependency_hashes)
+        )
+        if self._expected_dependency_hashes is not None:
+            if set(self._expected_dependency_hashes) != set(self.VERIFIED_DEPENDENCY_PATHS):
+                raise NativeV6CandidateRejected(
+                    "expected dependency hashes must cover exactly the verified dependency paths"
+                )
+            if any(
+                re.fullmatch(r"[0-9a-f]{64}", value) is None
+                for value in self._expected_dependency_hashes.values()
+            ):
+                raise NativeV6CandidateRejected(
+                    "expected dependency hashes must be lowercase SHA-256 values"
+                )
         if not callable(getattr(service, "commit_native_input", None)):
             raise NativeV6CandidateRejected("validated Native v6 service is required")
         repository = getattr(service, "repository", None)
@@ -558,7 +566,7 @@ class NativeV6CandidateCaller:
         if target.lottery_type != LOTTERY_TYPE:
             raise NativeV6CandidateRejected("only the B649 target is supported")
 
-        self._verify_pinned_dependencies()
+        source_binding = self._verify_dependency_source()
         schedule = self._read_object(self._inputs.schedule_binding_path, "schedule evidence")
         self._validate_schedule_binding(schedule, target, scheduled_at)
         ranking = self._read_object(self._inputs.ranking_evidence_path, "ranking evidence")
@@ -619,6 +627,9 @@ class NativeV6CandidateCaller:
             raise NativeV6CandidateRejected("Producer output is missing native v6 provenance")
         native_result = cast(dict[str, object], native_result)
         provenance = cast(dict[str, object], provenance)
+        provenance["scheduler_source_binding"] = source_binding
+        output["provenance"] = provenance
+        self._persist_provenance(output_path, output)
         target_binding_value = provenance.get("target")
         strategies_value = native_result.get("strategies")
         if not isinstance(target_binding_value, dict) or not isinstance(strategies_value, list):
@@ -686,14 +697,151 @@ class NativeV6CandidateCaller:
                 raise NativeV6CandidateRejected(f"{label} is unavailable")
         self._require_task_local(self._inputs.output_directory, "Producer output directory")
 
-    def _verify_pinned_dependencies(self) -> None:
-        for relative, expected_sha256 in self.PINNED_DEPENDENCIES.items():
-            path = self._inputs.canonical_repository / relative
-            actual_sha256 = (
-                hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    def _verify_dependency_source(self) -> dict[str, object]:
+        try:
+            root = self._inputs.canonical_repository.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise NativeV6CandidateRejected("Native v6 repository root is unavailable") from exc
+        if not root.is_dir():
+            raise NativeV6CandidateRejected("Native v6 repository root is not a directory")
+
+        repository = self._git_output(root, ("rev-parse", "--show-toplevel")).decode().strip()
+        if not repository:
+            raise NativeV6CandidateRejected("Native v6 repository root is unavailable")
+        try:
+            resolved_repository = Path(repository).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise NativeV6CandidateRejected("Native v6 repository root is unavailable") from exc
+        if resolved_repository != root:
+            raise NativeV6CandidateRejected(
+                "Native v6 repository path must be the Git worktree root"
             )
-            if actual_sha256 != expected_sha256:
-                raise NativeV6CandidateRejected(f"pinned Native v6 dependency changed: {relative}")
+
+        head = self._git_output(root, ("rev-parse", "--verify", "HEAD")).decode().strip()
+        tree = self._git_output(root, ("rev-parse", "--verify", "HEAD^{tree}")).decode().strip()
+        dirty_before = bool(
+            self._git_output(
+                root,
+                ("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"),
+            ).strip()
+        )
+        if self._expected_dependency_hashes is None and dirty_before:
+            raise NativeV6CandidateRejected("Native v6 Git worktree has uncommitted changes")
+
+        measured_hashes: dict[str, str] = {}
+        for relative in self.VERIFIED_DEPENDENCY_PATHS:
+            path = root / relative
+            try:
+                resolved_path = path.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise NativeV6CandidateRejected(
+                    f"Native v6 dependency is missing or unreadable: {relative}"
+                ) from exc
+            if not resolved_path.is_relative_to(root):
+                raise NativeV6CandidateRejected(
+                    f"Native v6 dependency is outside the expected repository root: {relative}"
+                )
+            if not resolved_path.is_file():
+                raise NativeV6CandidateRejected(
+                    f"Native v6 dependency is not a file: {relative}"
+                )
+            try:
+                dependency_bytes = resolved_path.read_bytes()
+            except OSError as exc:
+                raise NativeV6CandidateRejected(
+                    f"Native v6 dependency is missing or unreadable: {relative}"
+                ) from exc
+
+            actual_sha256 = hashlib.sha256(dependency_bytes).hexdigest()
+            measured_hashes[relative] = actual_sha256
+            if self._expected_dependency_hashes is not None:
+                if actual_sha256 != self._expected_dependency_hashes[relative]:
+                    raise NativeV6CandidateRejected(
+                        f"Native v6 dependency SHA-256 mismatch: {relative}"
+                    )
+            else:
+                committed_bytes = self._git_output(root, ("cat-file", "blob", f"{head}:{relative}"))
+                if dependency_bytes != committed_bytes:
+                    raise NativeV6CandidateRejected(
+                        f"Native v6 dependency differs from Git HEAD: {relative}"
+                    )
+
+        head_after = self._git_output(root, ("rev-parse", "--verify", "HEAD")).decode().strip()
+        tree_after = self._git_output(
+            root,
+            ("rev-parse", "--verify", "HEAD^{tree}"),
+        ).decode().strip()
+        dirty_after = bool(
+            self._git_output(
+                root,
+                ("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"),
+            ).strip()
+        )
+        if head != head_after or tree != tree_after:
+            raise NativeV6CandidateRejected("Native v6 Git HEAD changed during source verification")
+        if self._expected_dependency_hashes is None and dirty_after:
+            raise NativeV6CandidateRejected("Native v6 Git worktree has uncommitted changes")
+
+        return {
+            "schema": "NATIVE_V6_SCHEDULER_SOURCE_BINDING_V1",
+            "repository_root": str(root),
+            "git_head": head,
+            "git_tree": tree,
+            "working_tree_clean": not dirty_after,
+            "validation_mode": (
+                "EXPLICIT_SHA256_MAP"
+                if self._expected_dependency_hashes is not None
+                else "CLEAN_GIT_HEAD"
+            ),
+            "dependency_sha256": measured_hashes,
+        }
+
+    @staticmethod
+    def _git_output(repository: Path, arguments: Sequence[str]) -> bytes:
+        environment = {
+            key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+        }
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = os.devnull
+        try:
+            completed = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.excludesFile=/dev/null",
+                    *arguments,
+                ],
+                cwd=repository,
+                check=False,
+                capture_output=True,
+                env=environment,
+            )
+        except OSError as exc:
+            raise NativeV6CandidateRejected("unable to verify Native v6 Git source") from exc
+        if completed.returncode != 0:
+            raise NativeV6CandidateRejected("unable to verify Native v6 Git source")
+        return completed.stdout
+
+    @staticmethod
+    def _persist_provenance(path: Path, output: dict[str, object]) -> None:
+        temporary_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            serialized = json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+            with temporary_path.open("x", encoding="utf-8") as stream:
+                stream.write(serialized)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary_path, path)
+        except (OSError, TypeError, ValueError) as exc:
+            raise NativeV6CandidateRejected(
+                "unable to persist Native v6 source provenance"
+            ) from exc
+        finally:
+            with suppress(OSError):
+                temporary_path.unlink()
 
     @staticmethod
     def _read_object(path: Path, label: str) -> dict[str, object]:

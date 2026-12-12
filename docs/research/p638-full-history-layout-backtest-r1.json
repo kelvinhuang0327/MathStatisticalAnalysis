@@ -1,0 +1,1500 @@
+{
+  "baseline": "K independent uniform tickets with replacement",
+  "dataset_summary": {
+    "draw_data_sha256": "56cac8a14bc28aee827950e90293353d99962c248d34b848ab49a2912badd676",
+    "evaluation_periods": 1833,
+    "expected_periods": 1833,
+    "first_draw_date": "2008-01-24",
+    "first_draw_number": "97000001",
+    "formal_db_writes": 0,
+    "last_draw_date": "2025-08-14",
+    "last_draw_number": "114000065",
+    "lottery_type": "POWER_LOTTO",
+    "missing_draws": 0,
+    "read_mode": "experiment",
+    "rows_above_selection_end": 0,
+    "selection_end": "114000065"
+  },
+  "holm_family": "13 two-sided tests vs p_layout per window, full_selection primary",
+  "prize_rule": "power-lotto-prize-rule-2026-08-04.1",
+  "results": [
+    {
+      "K": 8,
+      "iid_main": {
+        "decimal": 0.2707464553545136,
+        "exact": "139226707245878728715849494110157784186618753185/514232797853534978380336928258798630536108421281"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3624616215130438,
+        "exact": "296326953489954773051444917665607537390178115/817540219163012684229470474179330096241825789"
+      },
+      "layout_main": {
+        "decimal": 0.28373433946189364,
+        "exact": "37300/131461"
+      },
+      "layout_sha256": "9638df19901004e10008067b35d25e188e35ff6f067cc9d68ca6952f6dcafd5f",
+      "layout_zone2_increment": {
+        "decimal": 0.5051883937332854,
+        "exact": "464888/920227"
+      },
+      "p_iid": {
+        "decimal": 0.6332080768675574,
+        "exact": "56483538805773222868440445268071686291520/89202176771329136665834072721469245952481"
+      },
+      "p_layout": {
+        "decimal": 0.788922733195179,
+        "exact": "725988/920227"
+      },
+      "structure_gain": {
+        "decimal": 0.15571465632762163,
+        "exact": "97230604097362881076510913192598651079508/624415237399303956660838509050284721667367"
+      },
+      "structure_gain_main": {
+        "decimal": 0.012987884107380034,
+        "exact": "6678795982735496747113418267301606195295610115/514232797853534978380336928258798630536108421281"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.14272677222024158,
+        "exact": "116684876641365695426517660915851613212520901/817540219163012684229470474179330096241825789"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.7975995635570103,
+            "exact": "1462/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.8259641788337703,
+            "two_sided_probability_ordering": 0.37501106521197525,
+            "upper_inclusive": 0.18929129163198966
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 532,
+          "prediction_gain": {
+            "decimal": 0.00867683036183135,
+            "exact": "14635870/1686776091"
+          },
+          "success_periods": 1462,
+          "zone2_increment_periods": 930
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.794,
+            "exact": "397/500"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.66497589469405,
+            "two_sided_probability_ordering": 0.7273070034064963,
+            "upper_inclusive": 0.36386878123444666
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 292,
+          "prediction_gain": {
+            "decimal": 0.005077266804820985,
+            "exact": "2336119/460113500"
+          },
+          "success_periods": 794,
+          "zone2_increment_periods": 502
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.7933333333333333,
+            "exact": "119/150"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.5968057311656639,
+            "two_sided_probability_ordering": 0.887697997407885,
+            "upper_inclusive": 0.45900552050256965
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 93,
+          "prediction_gain": {
+            "decimal": 0.004410600138154318,
+            "exact": "608813/138034050"
+          },
+          "success_periods": 238,
+          "zone2_increment_periods": 145
+        }
+      },
+      "zone2_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "K": 9,
+      "iid_main": {
+        "decimal": 0.2989671530501587,
+        "exact": "141474517021382491596802094433975416448051291957739651/473210904870364932550002310480809487382351444190150787"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3774598776464547,
+        "exact": "9400954223859793106089004180417980414087128439375401/24905837098440259607894858446358394072755339167902673"
+      },
+      "layout_main": {
+        "decimal": 0.31773138584284094,
+        "exact": "292385/920227"
+      },
+      "layout_sha256": "0bbc8edf51a9aab77b0f55ba5c562482e2f527f3acf7829961f21b916413dae6",
+      "layout_zone2_increment": {
+        "decimal": 0.5015475801079516,
+        "exact": "3692301/7361816"
+      },
+      "p_iid": {
+        "decimal": 0.6764270306966135,
+        "exact": "7932194197032214756229676664639100150717796610/11726607360535699635227213034037068542159104741"
+      },
+      "p_layout": {
+        "decimal": 0.8192789659507925,
+        "exact": "6031381/7361816"
+      },
+      "structure_gain": {
+        "decimal": 0.14285193525417914,
+        "exact": "93809439103431873283853082145098293681924196101/656690012189999179572723929906075838360909865496"
+      },
+      "structure_gain_main": {
+        "decimal": 0.01876423279268223,
+        "exact": "8879439579023333056932718334973421141248768798505534/473210904870364932550002310480809487382351444190150787"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.1240877024614969,
+        "exact": "24724064827406131688587778164387232599255796695747191/199246696787522076863158867570867152582042713343221384"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.8079650845608293,
+            "exact": "1481/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.11021747460603629,
+            "two_sided_probability_ordering": 0.21328652425773872,
+            "upper_inclusive": 0.9006253039280651
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 545,
+          "prediction_gain": {
+            "decimal": -0.011313881389963334,
+            "exact": "-152671877/13494208728"
+          },
+          "success_periods": 1481,
+          "zone2_increment_periods": 936
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.805,
+            "exact": "161/200"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.12920972147022985,
+            "two_sided_probability_ordering": 0.24977223552253638,
+            "upper_inclusive": 0.8869959720129019
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 281,
+          "prediction_gain": {
+            "decimal": -0.014278965950792576,
+            "exact": "-1313989/92022700"
+          },
+          "success_periods": 805,
+          "zone2_increment_periods": 524
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.8233333333333334,
+            "exact": "247/300"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.5957829259897869,
+            "two_sided_probability_ordering": 0.9401752904842974,
+            "upper_inclusive": 0.4635096757173152
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 88,
+          "prediction_gain": {
+            "decimal": 0.0040543673825407574,
+            "exact": "2238563/552136200"
+          },
+          "success_periods": 247,
+          "zone2_increment_periods": 159
+        }
+      },
+      "zone2_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ]
+    },
+    {
+      "K": 10,
+      "iid_main": {
+        "decimal": 0.32609576448269745,
+        "exact": "142002134882725859799434813848337703651782258965543278784873/435461451356141310785690976166823872145399122432769888268649"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.38845774702959107,
+        "exact": "24448384782778221301705746168330559313404232735034681633/62937050347758536029150307293947661821852742077290054671"
+      },
+      "layout_main": {
+        "decimal": 0.3434456932908945,
+        "exact": "316048/920227"
+      },
+      "layout_sha256": "dcdd476e7661b77b48cac0d47c76f0b54945d400b2fdefa4d47e7342e79e147c",
+      "layout_zone2_increment": {
+        "decimal": 0.5049985402152585,
+        "exact": "11153119/22085448"
+      },
+      "p_iid": {
+        "decimal": 0.7145535115122885,
+        "exact": "1101549641238720964844381362372095275296938123096400/1541591530223383609746604652667547067620778068356601"
+      },
+      "p_layout": {
+        "decimal": 0.8484442335061531,
+        "exact": "18738271/22085448"
+      },
+      "structure_gain": {
+        "decimal": 0.13389072199386454,
+        "exact": "34676006904207522845632595528006808138666625074047611/258987377077528446437429581648147907360290715483908968"
+      },
+      "structure_gain_main": {
+        "decimal": 0.0173499288081971,
+        "exact": "7555225179743236403128316374501173216435150267865497144903/435461451356141310785690976166823872145399122432769888268649"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.11654079318566743,
+        "exact": "176033610439057573302659319748390818291329799945901324195/1510489208346204864699607375054743883724465809854961312104"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.845608292416803,
+            "exact": "1550/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.3771928788879256,
+            "two_sided_probability_ordering": 0.7202460276123509,
+            "upper_inclusive": 0.6471589661444475
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 604,
+          "prediction_gain": {
+            "decimal": -0.0028359410893499556,
+            "exact": "-38268781/13494208728"
+          },
+          "success_periods": 1550,
+          "zone2_increment_periods": 946
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.84,
+            "exact": "21/25"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.24016106868618836,
+            "two_sided_probability_ordering": 0.4534957296648897,
+            "upper_inclusive": 0.7860116128243256
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 329,
+          "prediction_gain": {
+            "decimal": -0.00844423350615301,
+            "exact": "-4662367/552136200"
+          },
+          "success_periods": 840,
+          "zone2_increment_periods": 511
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.8566666666666667,
+            "exact": "257/300"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.6783135850704465,
+            "two_sided_probability_ordering": 0.7476792458965815,
+            "upper_inclusive": 0.382239031081465
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 108,
+          "prediction_gain": {
+            "decimal": 0.008222433160513656,
+            "exact": "1513301/184045400"
+          },
+          "success_periods": 257,
+          "zone2_increment_periods": 149
+        }
+      },
+      "zone2_counts": [
+        1,
+        1,
+        2,
+        1,
+        1,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 11,
+      "iid_main": {
+        "decimal": 0.35217455127226854,
+        "exact": "141124578295660967410726068639537870964594822946016401596694073307/400723384997107850000384049925067831392744198238940535971794063323"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3960130122149376,
+        "exact": "158691674757670815802630998449956354028367564942390781690275006963/400723384997107850000384049925067831392744198238940535971794063323"
+      },
+      "layout_main": {
+        "decimal": 0.37671465844840457,
+        "exact": "346663/920227"
+      },
+      "layout_sha256": "47c61f6c786aff70090e32815b2ae7d6e38a558f3e3da7bf96ff7cd608055d65",
+      "layout_zone2_increment": {
+        "decimal": 0.4978317849834878,
+        "exact": "1832473/3680908"
+      },
+      "p_iid": {
+        "decimal": 0.7481875634872062,
+        "exact": "151627066247255921128942657045474565248907063352456353890/202659164154696232720898394244328405056495105644227124061"
+      },
+      "p_layout": {
+        "decimal": 0.8745464434318924,
+        "exact": "459875/525844"
+      },
+      "structure_gain": {
+        "decimal": 0.1263588799446862,
+        "exact": "102431139972454853016449186463589946726477060775666469315/810636656618784930883593576977313620225980422576908496244"
+      },
+      "structure_gain_main": {
+        "decimal": 0.02454010717613603,
+        "exact": "9833794815813047810173922231381793024945673033894906180180594980/400723384997107850000384049925067831392744198238940535971794063323"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.10181877276855017,
+        "exact": "163204653120259072988863506369522825348425706312182008704216011125/1602893539988431400001536199700271325570976792955762143887176253292"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.8750681942171303,
+            "exact": "1604/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.5374328832735575,
+            "two_sided_probability_ordering": 0.9718810967240098,
+            "upper_inclusive": 0.4906745863473713
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 715,
+          "prediction_gain": {
+            "decimal": 0.0005217507852380391,
+            "exact": "502901/963872052"
+          },
+          "success_periods": 1604,
+          "zone2_increment_periods": 889
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.878,
+            "exact": "439/500"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.6432462962778871,
+            "two_sided_probability_ordering": 0.7746550393417205,
+            "upper_inclusive": 0.3932196140470721
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 388,
+          "prediction_gain": {
+            "decimal": 0.0034535565681076516,
+            "exact": "56751/16432625"
+          },
+          "success_periods": 878,
+          "zone2_increment_periods": 490
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.8933333333333333,
+            "exact": "67/75"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.8585168679312478,
+            "two_sided_probability_ordering": 0.38289301152264354,
+            "upper_inclusive": 0.1863992134374603
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 117,
+          "prediction_gain": {
+            "decimal": 0.018786889901440985,
+            "exact": "740923/39438300"
+          },
+          "success_periods": 268,
+          "zone2_increment_periods": 151
+        }
+      },
+      "zone2_counts": [
+        2,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 12,
+      "iid_main": {
+        "decimal": 0.37724413959628345,
+        "exact": "139111220416726429993370528337515023804943027538700156541352682741540465/368756478405733565482303413110395395279050815312825532595716135509534321"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.4006143882193789,
+        "exact": "12361237636887754648098463826283175007914326288761898748630289180865/30855700644777304450029571844230223017241303264398421269828142875871"
+      },
+      "layout_main": {
+        "decimal": 0.40059210028250275,
+        "exact": "100537/250971"
+      },
+      "layout_sha256": "1c8ad334fdd7630cb6b20e5b215cbce785861a897d7e3be7be91ae1fbd51a3e1",
+      "layout_zone2_increment": {
+        "decimal": 0.4983937387188161,
+        "exact": "333553/669256"
+      },
+      "p_iid": {
+        "decimal": 0.7778585278156623,
+        "exact": "20723532952516761074091325007065377800806110230476793968682080/26641776378940521449722023805753656457131903083095741956183121"
+      },
+      "p_layout": {
+        "decimal": 0.8989858390013189,
+        "exact": "1804955/2007768"
+      },
+      "structure_gain": {
+        "decimal": 0.12112731118565655,
+        "exact": "542143851982421265590898171829006069300780838768734269066155365/4475818431662007603553299999366614284798159717960084648638764328"
+      },
+      "structure_gain_main": {
+        "decimal": 0.02334796068621933,
+        "exact": "25829135281817261090263138487936918797226475425731541690900808962727566/1106269435217200696446910239331186185837152445938476597787148406528602963"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.09777935049943723,
+        "exact": "24136402946011130048327435490581194699465413211545397287754446425839/246845605158218435600236574753841784137930426115187370158625143006968"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9094380796508456,
+            "exact": "1667/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9380108955497254,
+            "two_sided_probability_ordering": 0.14089062990790066,
+            "upper_inclusive": 0.0723863346566847
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 700,
+          "prediction_gain": {
+            "decimal": 0.01045224064952673,
+            "exact": "12822247/1226746248"
+          },
+          "success_periods": 1667,
+          "zone2_increment_periods": 967
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.911,
+            "exact": "911/1000"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9072987167325667,
+            "two_sided_probability_ordering": 0.22725261787469556,
+            "upper_inclusive": 0.1121084394114998
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 388,
+          "prediction_gain": {
+            "decimal": 0.012014160998681123,
+            "exact": "1507603/125485500"
+          },
+          "success_periods": 911,
+          "zone2_increment_periods": 523
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.91,
+            "exact": "91/100"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.7632693350606037,
+            "two_sided_probability_ordering": 0.631368923612939,
+            "upper_inclusive": 0.3019470364801457
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 120,
+          "prediction_gain": {
+            "decimal": 0.011014160998681122,
+            "exact": "552847/50194200"
+          },
+          "success_periods": 273,
+          "zone2_increment_periods": 153
+        }
+      },
+      "zone2_counts": [
+        1,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 13,
+      "iid_main": {
+        "decimal": 0.4013435834778874,
+        "exact": "136191798312669445595405770140093480719515759833279807720251292097720586691571/339339667853872981763083622936339823411455094622875501383958072231532239610867"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.40268979014098194,
+        "exact": "136648619634586617460474210358398332304697879566206889067400917340574742904219/339339667853872981763083622936339823411455094622875501383958072231532239610867"
+      },
+      "layout_main": {
+        "decimal": 0.4318307692920696,
+        "exact": "108377/250971"
+      },
+      "layout_sha256": "e1019ff7c23ba436a414f65a9746d4c38e409c42006293c7e8745596e42ba8ee",
+      "layout_zone2_increment": {
+        "decimal": 0.4883414182949787,
+        "exact": "10785239/22085448"
+      },
+      "p_iid": {
+        "decimal": 0.8040333736188693,
+        "exact": "2816009956146109975779639201145503067458258588295777316243306043970/3502354564551899890301906971528181431511017111206849333301789269781"
+      },
+      "p_layout": {
+        "decimal": 0.9201721875870482,
+        "exact": "20322415/22085448"
+      },
+      "structure_gain": {
+        "decimal": 0.11613881396817897,
+        "exact": "68335563277480061286673216627960678956276801360760563637589785570255/588395566844719181570720371216734480493850874682750687994700597323208"
+      },
+      "structure_gain_main": {
+        "decimal": 0.03048718581418223,
+        "exact": "31036534523951716102814256609038097137187312822899597046631327506123052102474/1018019003561618945289250868809019470234365283868626504151874216694596718832601"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.08565162815399675,
+        "exact": "697559881174096654997411532309787747271285626704717796729466881452920600986463/8144152028492951562314006950472155761874922270949012033214993733556773750660808"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9323513366066557,
+            "exact": "1709/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9774992212931596,
+            "two_sided_probability_ordering": 0.057767408146099444,
+            "upper_inclusive": 0.027807920289185526
+          },
+          "holm_two_sided_p": 0.7509763058992928,
+          "main_success_periods": 783,
+          "prediction_gain": {
+            "decimal": 0.012179149019607488,
+            "exact": "164347979/13494208728"
+          },
+          "success_periods": 1709,
+          "zone2_increment_periods": 926
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.936,
+            "exact": "117/125"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9745999583113588,
+            "two_sided_probability_ordering": 0.07015859439021785,
+            "upper_inclusive": 0.033741691640345246
+          },
+          "holm_two_sided_p": 0.8419031326826142,
+          "main_success_periods": 437,
+          "prediction_gain": {
+            "decimal": 0.015827812412951732,
+            "exact": "43695541/2760681000"
+          },
+          "success_periods": 936,
+          "zone2_increment_periods": 499
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.93,
+            "exact": "93/100"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.7644883922082554,
+            "two_sided_probability_ordering": 0.594960317488919,
+            "upper_inclusive": 0.3087507919845765
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 130,
+          "prediction_gain": {
+            "decimal": 0.009827812412951732,
+            "exact": "5426291/552136200"
+          },
+          "success_periods": 279,
+          "zone2_increment_periods": 149
+        }
+      },
+      "zone2_counts": [
+        2,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 14,
+      "iid_main": {
+        "decimal": 0.4245104256252803,
+        "exact": "132561668768104665038390641654634931991680480775291869866041947920554289101533356473/312269524530165972388897153083839186678453087359524854012055584935406218260389306809"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.40261362159749975,
+        "exact": "199879116352336109053664095562935696976853982445551069540773174112703633258102523/496453934070216172319391340355865161650958803433266858524730659674731666550698421"
+      },
+      "layout_main": {
+        "decimal": 0.45055911928976944,
+        "exact": "1243850/2760681"
+      },
+      "layout_sha256": "32e1b5e3de8da1d6f20dac8a4596d48627d25ee32d043dd5469051a916957c02",
+      "layout_zone2_increment": {
+        "decimal": 0.48899709890421966,
+        "exact": "1349965/2760681"
+      },
+      "p_iid": {
+        "decimal": 0.8271240472227801,
+        "exact": "380826962829129449301917076785016666610307361795843687314897161014152560/460423033410557311478978992384066259167869820456363620205186519194680041"
+      },
+      "p_layout": {
+        "decimal": 0.939556218193989,
+        "exact": "123515/131461"
+      },
+      "structure_gain": {
+        "decimal": 0.11243217097120903,
+        "exact": "51766361211498465648722962803286662902775916694870308087873340642847655/460423033410557311478978992384066259167869820456363620205186519194680041"
+      },
+      "structure_gain_main": {
+        "decimal": 0.026048693664489142,
+        "exact": "24402639555725913250839639425461493375296977120788082798310404383528508935376848531/936808573590497917166691459251517560035359262078574562036166754806218654781167920427"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.08638347730671989,
+        "exact": "128656251442758985757610548028611016719112101649944766299453067455276095211835626/1489361802210648516958174021067595484952876410299800575574191979024194999652095263"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9487179487179487,
+            "exact": "37/39"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9576811195310905,
+            "two_sided_probability_ordering": 0.10561302906792448,
+            "upper_inclusive": 0.05248021184322599
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 828,
+          "prediction_gain": {
+            "decimal": 0.009161730523959626,
+            "exact": "46972/5126979"
+          },
+          "success_periods": 1739,
+          "zone2_increment_periods": 911
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.954,
+            "exact": "477/500"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9797325841578493,
+            "two_sided_probability_ordering": 0.05427765434150637,
+            "upper_inclusive": 0.028460687636012907
+          },
+          "holm_two_sided_p": 0.7056095064395829,
+          "main_success_periods": 454,
+          "prediction_gain": {
+            "decimal": 0.014443781806010908,
+            "exact": "949397/65730500"
+          },
+          "success_periods": 954,
+          "zone2_increment_periods": 500
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.96,
+            "exact": "24/25"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9533088561131496,
+            "two_sided_probability_ordering": 0.1468101108480215,
+            "upper_inclusive": 0.08028858439031679
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 142,
+          "prediction_gain": {
+            "decimal": 0.02044378180601091,
+            "exact": "67189/3286525"
+          },
+          "success_periods": 288,
+          "zone2_increment_periods": 146
+        }
+      },
+      "zone2_counts": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 15,
+      "iid_main": {
+        "decimal": 0.44678075591667377,
+        "exact": "128386403217009416810341992376425132275558813075475632329641875236823803846312755274494667/287358847749821042273517660490882083239552849221593477832951874758354058011103270636925643"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.4007131995566075,
+        "exact": "550949680874310165675314009229528045029810663686607915114463786895773823540230868554387/1374922716506320776428314165028143938945228943643987932215080740470593579000494117880027"
+      },
+      "layout_main": {
+        "decimal": 0.46569415300065453,
+        "exact": "1285633/2760681"
+      },
+      "layout_sha256": "dbf0dd4d52c523f9018d0d49440db32773486122e66570c6180477caee95a4d8",
+      "layout_zone2_increment": {
+        "decimal": 0.49091510391819987,
+        "exact": "1355260/2760681"
+      },
+      "p_iid": {
+        "decimal": 0.8474939554732812,
+        "exact": "51296836493786504119802009903864354197974258573694860738574277842297880370850/60527672395185274724338057317801734496467334467014017875794024999851832869901"
+      },
+      "p_layout": {
+        "decimal": 0.9566092569188545,
+        "exact": "2640893/2760681"
+      },
+      "structure_gain": {
+        "decimal": 0.10911530144557319,
+        "exact": "138694399603190343467813060152982457215153803706875414544475807547340669728763/1271081120298890769211099203673836424425814023807294375391674524996888490267921"
+      },
+      "structure_gain_main": {
+        "decimal": 0.018913397083980772,
+        "exact": "16304795979262619149229036481360028260303238834861119649155432116789691061820819857291096/862076543249463126820552981472646249718658547664780433498855624275062174033309811910776929"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.09020190436159242,
+        "exact": "372061942136651970628492210054975176574875813604624358237366783042624133970576351016099/4124768149518962329284942495084431816835686830931963796645242221411780737001482353640081"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9639934533551555,
+            "exact": "589/611"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9494844585816163,
+            "two_sided_probability_ordering": 0.13562884462810126,
+            "upper_inclusive": 0.0644688321523231
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 867,
+          "prediction_gain": {
+            "decimal": 0.00738419643630104,
+            "exact": "12455486/1686776091"
+          },
+          "success_periods": 1767,
+          "zone2_increment_periods": 900
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.965,
+            "exact": "193/200"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9199408330209923,
+            "two_sided_probability_ordering": 0.21396027748244392,
+            "upper_inclusive": 0.1077352786632659
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 477,
+          "prediction_gain": {
+            "decimal": 0.008390743081145558,
+            "exact": "4632833/552136200"
+          },
+          "success_periods": 965,
+          "zone2_increment_periods": 488
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.97,
+            "exact": "97/100"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9060175977468405,
+            "two_sided_probability_ordering": 0.3197911843834035,
+            "upper_inclusive": 0.15885330934512015
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 150,
+          "prediction_gain": {
+            "decimal": 0.013390743081145557,
+            "exact": "3696757/276068100"
+          },
+          "success_periods": 291,
+          "zone2_increment_periods": 141
+        }
+      },
+      "zone2_counts": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        1,
+        2
+      ]
+    },
+    {
+      "K": 16,
+      "iid_main": {
+        "decimal": 0.4681892676219936,
+        "exact": "123805802395436879397499729335804496679319451501205117308027726316517872423143202890553933415745/264435370388274568268232336160542946813283999780639301325783804853255879741383529428406173680961"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.39727441750281073,
+        "exact": "167016546483532249592416649137172980909061542216252432012617471934148916736693226397050259555/420405994257988184846156337298160487779465818411191258069608592771471986870244084941822215709"
+      },
+      "layout_main": {
+        "decimal": 0.4708758454888486,
+        "exact": "1299938/2760681"
+      },
+      "layout_sha256": "afadfb892aacfb1ec2d08af8930a9a29cb5c40fad176f1f5221c1025cc56413d",
+      "layout_zone2_increment": {
+        "decimal": 0.5047622760471058,
+        "exact": "3715967/7361816"
+      },
+      "p_iid": {
+        "decimal": 0.8654636851248043,
+        "exact": "6886519070422334574757555398413801888043551751944013831609247022896832375642611840/7957028340743451400536205353055533818640092256368129803969758320505521800910055361"
+      },
+      "p_layout": {
+        "decimal": 0.9756381215359543,
+        "exact": "1958855/2007768"
+      },
+      "structure_gain": {
+        "decimal": 0.11017443641115003,
+        "exact": "147279066975424955962306171006368965706536030704615860136620053405264543732110367785/1336780761244899835290082499313329681531535499069845807066919397844927662552889300648"
+      },
+      "structure_gain_main": {
+        "decimal": 0.0026865778668550004,
+        "exact": "2131278639896227858452812535782783484299497207804430463128615220071640193407954753562046262899/793306111164823704804697008481628840439851999341917903977351414559767639224150588285218521042883"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.10748785854429503,
+        "exact": "361508320335810761597704327254478827146317650288131658434005660441238958451995345069837463849/3363247954063905478769250698385283902235726547289530064556868742171775894961952679534577725672"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9787234042553191,
+            "exact": "46/47"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.8238209925471229,
+            "two_sided_probability_ordering": 0.4481678506526702,
+            "upper_inclusive": 0.22010291107565683
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 837,
+          "prediction_gain": {
+            "decimal": 0.0030852827193647956,
+            "exact": "291143/94365096"
+          },
+          "success_periods": 1794,
+          "zone2_increment_periods": 957
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.979,
+            "exact": "979/1000"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.7824035342883281,
+            "two_sided_probability_ordering": 0.6069701996924924,
+            "upper_inclusive": 0.285900782551106
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 457,
+          "prediction_gain": {
+            "decimal": 0.0033618784640456465,
+            "exact": "421867/125485500"
+          },
+          "success_periods": 979,
+          "zone2_increment_periods": 522
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.9866666666666667,
+            "exact": "74/75"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9352578338450406,
+            "two_sided_probability_ordering": 0.26261336009005637,
+            "upper_inclusive": 0.14342325546732795
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 135,
+          "prediction_gain": {
+            "decimal": 0.011028545130712313,
+            "exact": "184523/16731400"
+          },
+          "success_periods": 296,
+          "zone2_increment_periods": 161
+        }
+      },
+      "zone2_counts": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "K": 17,
+      "iid_main": {
+        "decimal": 0.4887693114489115,
+        "exact": "118937401666738636155698642289135125513440712425378412212070742217842069364941656434705230613455381091/243340567586290741133770638008007954317147895266138362341122053388697098446774141135313927987909698147"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.39254673686662456,
+        "exact": "95522545753270734298351789505205076647233193663885648367282933351250560207608176186001528094578104619/243340567586290741133770638008007954317147895266138362341122053388697098446774141135313927987909698147"
+      },
+      "layout_main": {
+        "decimal": 0.49228143345790404,
+        "exact": "71528/145299"
+      },
+      "layout_sha256": "130b7e93c0e8dfdf8845af601639794e2743e7ee62c122bf4d7d8d815201fcd3",
+      "layout_zone2_increment": {
+        "decimal": 0.4879584059150623,
+        "exact": "128295/262922"
+      },
+      "p_iid": {
+        "decimal": 0.881316048315536,
+        "exact": "921890872114064625163514278028277237609033769275841558729047542876999080131746095238530/1046038902702474864565890091918033531332245168114410712159668398571976401469436787812421"
+      },
+      "p_layout": {
+        "decimal": 0.9802398393729663,
+        "exact": "5412259/5521362"
+      },
+      "structure_gain": {
+        "decimal": 0.09892379105743028,
+        "exact": "4346081621653097276747082570735346430159788765773372378083563397146933551138319318052239/43933633913503944311767383860557408315954297060805249910706072740023008861716345088121682"
+      },
+      "structure_gain_main": {
+        "decimal": 0.0035121220089925527,
+        "exact": "2563925289301654595616401409529625553228843513746554323170389223803836661866971462030007189617646479/730021702758872223401311914024023862951443685798415087023366160166091295340322423405941783963729094441"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.09541166904843773,
+        "exact": "46435059401204331555106493963607848235405507935228537410574166003038121224729246984118534177636031227/486681135172581482267541276016015908634295790532276724682244106777394196893548282270627855975819396294"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9814511729405346,
+            "exact": "1799/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.6682206640888368,
+            "two_sided_probability_ordering": 0.8009996107732998,
+            "upper_inclusive": 0.3959588115221781
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 878,
+          "prediction_gain": {
+            "decimal": 0.0012113335675683348,
+            "exact": "4086497/3373552182"
+          },
+          "success_periods": 1799,
+          "zone2_increment_periods": 921
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.982,
+            "exact": "491/500"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.686600718409041,
+            "two_sided_probability_ordering": 0.819773810573123,
+            "upper_inclusive": 0.4003786823918224
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 480,
+          "prediction_gain": {
+            "decimal": 0.001760160627033692,
+            "exact": "2429621/1380340500"
+          },
+          "success_periods": 982,
+          "zone2_increment_periods": 502
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.9833333333333333,
+            "exact": "59/60"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.7078345409615329,
+            "two_sided_probability_ordering": 1.0,
+            "upper_inclusive": 0.455798510389012
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 136,
+          "prediction_gain": {
+            "decimal": 0.0030934939603670256,
+            "exact": "170803/55213620"
+          },
+          "success_periods": 295,
+          "zone2_increment_periods": 159
+        }
+      },
+      "zone2_counts": [
+        3,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "K": 18,
+      "iid_main": {
+        "decimal": 0.5085529474974004,
+        "exact": "113879529465139064944024216337348729452385822961211002718722869141003472406125302288612866573929897659908873/223928560488229569841306352902195135777406056217072706762083723823720564812379627574526530010530177796719369"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3867475860387892,
+        "exact": "7246576036646622627696202185692374372659285270190166220070502123160877197520345938137487008342783910057/18737223704144387067300339126616612482420387935492653900266398110929676580401608867419172455069046757319"
+      },
+      "layout_main": {
+        "decimal": 0.5105707613447551,
+        "exact": "469841/920227"
+      },
+      "layout_sha256": "2e54aa4ad229bc82ed3815e074b02e3290e8eaafb1ea38fde995441a3518f3b6",
+      "layout_zone2_increment": {
+        "decimal": 0.47443126351795084,
+        "exact": "1496861/3155064"
+      },
+      "p_iid": {
+        "decimal": 0.8953005335361897,
+        "exact": "123115748932801524296963551861027678923093732910780843338719636088868374780720302254121963920/137513320188170048170696477373636606062468282045488546631222167344670589713573629562608677081"
+      },
+      "p_layout": {
+        "decimal": 0.9850020248627059,
+        "exact": "21754211/22085448"
+      },
+      "structure_gain": {
+        "decimal": 0.08970149132651632,
+        "exact": "2072305182887452344072919749741646086597025361880181092076793169636986361425827154541144916271/23102237791612568092677008198770949818494671383642075834045324113904659071880369766518257749608"
+      },
+      "structure_gain_main": {
+        "decimal": 0.00201781384735474,
+        "exact": "451846150171363161007713994971735811937261298526711581992257545195361025205506956544164665837582827175754/223928560488229569841306352902195135777406056217072706762083723823720564812379627574526530010530177796719369"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.08768367747916159,
+        "exact": "39430768323098345484338035406752905571601989059890026812865733807105200489112359665072664819049689442551/449693368899465289615208139038798699578089310451823693606393554662312237929638612818060138921657122175656"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9841789416257501,
+            "exact": "1804/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.41149654878305775,
+            "two_sided_probability_ordering": 0.7725134138017403,
+            "upper_inclusive": 0.6599519097942625
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 920,
+          "prediction_gain": {
+            "decimal": -0.0008230832369558409,
+            "exact": "-11106857/13494208728"
+          },
+          "success_periods": 1804,
+          "zone2_increment_periods": 884
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.985,
+            "exact": "197/200"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.5349122259228124,
+            "two_sided_probability_ordering": 1.0,
+            "upper_inclusive": 0.568300516940403
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 506,
+          "prediction_gain": {
+            "decimal": -2.024862705977257e-06,
+            "exact": "-559/276068100"
+          },
+          "success_periods": 985,
+          "zone2_increment_periods": 479
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.9866666666666667,
+            "exact": "74/75"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.6595140188817091,
+            "two_sided_probability_ordering": 1.0,
+            "upper_inclusive": 0.5315033775883475
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 135,
+          "prediction_gain": {
+            "decimal": 0.0016646418039606894,
+            "exact": "919109/552136200"
+          },
+          "success_periods": 296,
+          "zone2_increment_periods": 161
+        }
+      },
+      "zone2_counts": [
+        3,
+        3,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "K": 19,
+      "iid_main": {
+        "decimal": 0.5275709952037491,
+        "exact": "108713973804879802286141686692680154633420944232600808541530313097124440779550591326900023837368560509836921047227/206065107432402032366355821212128323211035042894468165725552018923130904195601667544023825132000153923341674776763"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3800662369390572,
+        "exact": "78318389946275587890510415252936512615910443218853646078207600924856637567026669182195749869224888496731118077203/206065107432402032366355821212128323211035042894468165725552018923130904195601667544023825132000153923341674776763"
+      },
+      "layout_main": {
+        "decimal": 0.535602266252421,
+        "exact": "1478627/2760681"
+      },
+      "layout_sha256": "1b30108058e51984f1ff1a4404136bf3f8296e7afc3cfe8bf76273a804cbee4a",
+      "layout_zone2_increment": {
+        "decimal": 0.4532298371307659,
+        "exact": "1251223/2760681"
+      },
+      "p_iid": {
+        "decimal": 0.9076372321428062,
+        "exact": "16407937849200679620407248507392871980297736988280782770152286289031101726358169694637586685751010/18077638585257022702567929612015641869578142825981969828687097341297740394336102915930099297745341"
+      },
+      "p_layout": {
+        "decimal": 0.9888321033831869,
+        "exact": "909950/920227"
+      },
+      "structure_gain": {
+        "decimal": 0.08119487124038074,
+        "exact": "10274680760820577990074520034390525824458854329326823616014607152065291025359136358032658909598880/126543470096799158917975507284109493087046999781873788800809681389084182760352720411510695084217387"
+      },
+      "structure_gain_main": {
+        "decimal": 0.008031271048672016,
+        "exact": "4964894194390017307316228594673623128875751988279139556908631014923145248182677600939367977774523675519007284682/618195322297206097099067463636384969633105128683404497176656056769392712586805002632071475396000461770025024330289"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.07316360019170873,
+        "exact": "45229395400937303394017613038533766525082008221533425138351880399317203565160067206094558851690935163151244806678/618195322297206097099067463636384969633105128683404497176656056769392712586805002632071475396000461770025024330289"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9901800327332242,
+            "exact": "605/611"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.7388153715298138,
+            "two_sided_probability_ordering": 0.6572598172252252,
+            "upper_inclusive": 0.34156393551638864
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 958,
+          "prediction_gain": {
+            "decimal": 0.001347929350037248,
+            "exact": "757885/562258697"
+          },
+          "success_periods": 1815,
+          "zone2_increment_periods": 857
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.992,
+            "exact": "124/125"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.8687412088031213,
+            "two_sided_probability_ordering": 0.4494137520695545,
+            "upper_inclusive": 0.21591076615240487
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 527,
+          "prediction_gain": {
+            "decimal": 0.0031678966168130255,
+            "exact": "364398/115028375"
+          },
+          "success_periods": 992,
+          "zone2_increment_periods": 465
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.9966666666666667,
+            "exact": "299/300"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9655834504115608,
+            "two_sided_probability_ordering": 0.273141042667163,
+            "upper_inclusive": 0.15102698316843483
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 143,
+          "prediction_gain": {
+            "decimal": 0.007834563283479692,
+            "exact": "2162873/276068100"
+          },
+          "success_periods": 299,
+          "zone2_increment_periods": 156
+        }
+      },
+      "zone2_counts": [
+        3,
+        3,
+        3,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
+    },
+    {
+      "K": 20,
+      "iid_main": {
+        "decimal": 0.54585308135184,
+        "exact": "103508305192152819953755811464517049389066470915781302698427012396597448933952496880147223923693284005334018129589067025/189626675617197025038394518286573210483521144417647756741127557717575982575205935719034412529745105644414939354796285201"
+      },
+      "iid_zone2_increment": {
+        "decimal": 0.3726672208581948,
+        "exact": "10213563550056254472461887069325017823343189929786710855345277121627375121620605908535005238193515653672327521831225/27406659288509470304725324221213066987067660704964266041498418516776410258015021783355168742556020471804442745309479"
+      },
+      "layout_main": {
+        "decimal": 0.550906098893715,
+        "exact": "217268/394383"
+      },
+      "layout_sha256": "09904a60e547bbfc425f0ffbe16d4b4e45183012ef709991a1b8a637345e9e7f",
+      "layout_zone2_increment": {
+        "decimal": 0.44012265451893934,
+        "exact": "1620051/3680908"
+      },
+      "p_iid": {
+        "decimal": 0.9185203022100348,
+        "exact": "2182867581995283297921026246340981048986874288642371371283693931041927897015749531824572803655305712800/2376504446056473461502282594725188295816612234046415735649034503584342249979818425431086783780900273201"
+      },
+      "p_layout": {
+        "decimal": 0.9910287534126544,
+        "exact": "10943657/11042724"
+      },
+      "structure_gain": {
+        "decimal": 0.07250845120261956,
+        "exact": "14474599159414316272750236181399855140604489538598170801670063421252462401336092355374727183420205376837/199626373468743770766191737956915816848595427659898921794518898301084748998304747736211289837595622948884"
+      },
+      "structure_gain_main": {
+        "decimal": 0.005053017541875005,
+        "exact": "2874560754903413515946341548265727524706719149823257920733615141943290247532391087243107300376014082314138579017003313/568880026851591075115183554859719631450563433252943270223382673152727947725617807157103237589235316933244818064388855603"
+      },
+      "structure_gain_zone2": {
+        "decimal": 0.06745543366074455,
+        "exact": "7394912349994716889332552099998628250833127298662962381747417862448028704584013294081303216747830919587840304895027/109626637154037881218901296884852267948270642819857064165993674067105641032060087133420674970224081887217770981237916"
+      },
+      "windows": {
+        "full_selection": {
+          "actual_success_rate": {
+            "decimal": 0.9912711402073104,
+            "exact": "1817/1833"
+          },
+          "evaluation_periods": 1833,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.5772736378099826,
+            "two_sided_probability_ordering": 1.0,
+            "upper_inclusive": 0.52177259810854
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 981,
+          "prediction_gain": {
+            "decimal": 0.00024238679465607863,
+            "exact": "1635409/6747104364"
+          },
+          "success_periods": 1817,
+          "zone2_increment_periods": 836
+        },
+        "last_1000": {
+          "actual_success_rate": {
+            "decimal": 0.994,
+            "exact": "497/500"
+          },
+          "evaluation_periods": 1000,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.8836502901907884,
+            "two_sided_probability_ordering": 0.4015097113263043,
+            "upper_inclusive": 0.20818201843892958
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 537,
+          "prediction_gain": {
+            "decimal": 0.0029712465873456585,
+            "exact": "1025333/345085125"
+          },
+          "success_periods": 994,
+          "zone2_increment_periods": 457
+        },
+        "last_300": {
+          "actual_success_rate": {
+            "decimal": 0.9966666666666667,
+            "exact": "299/300"
+          },
+          "evaluation_periods": 300,
+          "exact_binomial_p_values": {
+            "lower_inclusive": 0.9330305784706181,
+            "two_sided_probability_ordering": 0.5325391332114345,
+            "upper_inclusive": 0.24884079275340523
+          },
+          "holm_two_sided_p": 1.0,
+          "main_success_periods": 147,
+          "prediction_gain": {
+            "decimal": 0.0056379132540123255,
+            "exact": "129704/23005675"
+          },
+          "success_periods": 299,
+          "zone2_increment_periods": 152
+        }
+      },
+      "zone2_counts": [
+        3,
+        3,
+        3,
+        3,
+        2,
+        2,
+        2,
+        2
+      ]
+    }
+  ],
+  "source_sha256": {
+    "docs/research/p638-k10-k20-layout-search-r1.json": "950b8d53d86b2f1d863a67f14ad333fd0add8e4458d469c6440bf8a60802119e",
+    "src/lottolab/application/other_lottery_searched_layouts.py": "4021ce17792fadf434cdee326e10ea3c08ab1d3acfa1ade9e76889be4df72eec"
+  },
+  "success": "any prize on at least one fixed ticket, counted once per draw",
+  "windows": {
+    "full_selection": {
+      "evaluation_periods": 1833,
+      "first_draw_date": "2008-01-24",
+      "first_draw_number": "97000001"
+    },
+    "last_1000": {
+      "evaluation_periods": 1000,
+      "first_draw_date": "2016-01-18",
+      "first_draw_number": "105000005"
+    },
+    "last_300": {
+      "evaluation_periods": 300,
+      "first_draw_date": "2022-10-03",
+      "first_draw_number": "111000079"
+    }
+  }
+}

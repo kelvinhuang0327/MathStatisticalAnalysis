@@ -838,7 +838,10 @@ def test_default_path_is_unchanged_and_due_target_is_due_first(
     paths, service, _state = _fixture("default-and-due", monkeypatch, scheduler_fixture_root)
     caller = _native_caller(paths, service)
     config = _scheduler_config(paths["root"])
-    fixed_now = dt.datetime.now(dt.UTC)
+    # A fixed afternoon in Taipei: "one hour before now" must stay on the same
+    # Taipei date. With the real clock the test failed every day between 00:00
+    # and 01:00 Taipei (16:00-17:00 UTC), when an hour earlier is yesterday.
+    fixed_now = dt.datetime(2026, 12, 11, 6, 0, tzinfo=dt.UTC)
     default_backend = _SchedulerBackend(_target())
     default = scheduler.run_scheduler_cycle(
         config,

@@ -124,3 +124,22 @@ def test_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     empty = _database(tmp_path / "empty.db", strategies={}, periods=0)
     assert sweep.main(["--database", str(empty)]) == 2
     assert sweep.main(["--database", str(tmp_path / "absent.db")]) == 2
+
+
+def test_dominated_lists_originals_never_better_than_their_variant(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _database(tmp_path / "copy.db", strategies={"a": 3, "b": 10}, periods=40)
+    with sweep.open_read_only(db) as connection:
+        rows, _ = sweep.sweep(connection)
+    for row in rows:
+        assert row.periods_structural_lower == 0
+        assert row.dominated == (row.periods_structural_higher > 0)
+    assert sweep.main(["--database", str(db), "--dominated"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["strategies"] == 2
+    assert {r["strategy_id"] for r in payload["dominated"]} == {
+        r.strategy_id for r in rows if r.dominated
+    }
+    assert sweep.main(["--database", str(db), "--dominated", "--table"]) == 0
+    assert capsys.readouterr().out.startswith("被自己結構版完全勝過的今彩 539 原版策略")

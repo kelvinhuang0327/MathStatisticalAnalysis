@@ -172,5 +172,36 @@ def test_short_periods_are_counted(tmp_path: Path) -> None:
     assert (row.periods, row.skipped_short, row.original_won) == (1, 2, 1)
 
 
+def test_dominated_needs_never_lower_and_once_higher() -> None:
+    assert _row(periods_structural_higher=3).dominated
+    assert not _row(periods_structural_higher=3, periods_structural_lower=1).dominated
+    assert not _row().dominated
+
+
+def test_period_by_period_comparison(tmp_path: Path) -> None:
+    run = sweep.StrategyRun("s", "v1", "r", 2)
+    overlapping = ((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 7))
+    periods = [PairedPeriod("1", overlapping, (10, 11, 12, 13, 14, 15), 16)]
+    row = sweep.sweep_row(run, periods, skipped=0)
+    assert row.structural_expected > row.original_expected
+    assert (row.periods_structural_lower, row.periods_structural_higher) == (0, 1)
+    assert row.dominated
+    single = sweep.sweep_row(run, [PairedPeriod("1", overlapping[:1], (1, 2, 3, 7, 8, 9), 10)], 0)
+    assert (single.periods_structural_lower, single.periods_structural_higher) == (0, 0)
+    assert not single.dominated
+
+
+def test_dominated_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    database = _database(tmp_path / "db.sqlite", strategies={"s3": 3, "one": 1}, periods=20)
+    assert sweep.main(["--database", str(database), "--dominated"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["strategies"] == 2
+    names = [row["strategy_id"] for row in payload["dominated"]]
+    assert "one" not in names
+    assert all(row["periods_structural_lower"] == 0 for row in payload["dominated"])
+    assert sweep.main(["--database", str(database), "--dominated", "--table"]) == 0
+    assert capsys.readouterr().out.startswith("被自己結構版完全勝過的大樂透原版策略(含普獎):")
+
+
 def test_missing_database_is_an_input_error(tmp_path: Path) -> None:
     assert sweep.main(["--database", str(tmp_path / "missing.db")]) == 2

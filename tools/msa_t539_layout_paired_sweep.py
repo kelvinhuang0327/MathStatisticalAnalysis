@@ -22,6 +22,7 @@ McNemar's exact p-value on the discordant periods is reported beside them.
 
 Usage:
     msa_t539_layout_paired_sweep.py --database COPY.db [--strategy-id ID ...] [--table]
+        [--dominated]  (only originals never better than their variant; exit 0)
 
 Exit code 0 when every strategy passes both checks, 1 when any fails, 2 when the
 input is unusable. Nothing is written.
@@ -115,6 +116,14 @@ class SweepRow:
     original_expected: Fraction
     structural_expected: Fraction
     random_probability: Fraction
+    # Periods where the structural variant's exact probability is below / above the original's.
+    periods_structural_lower: int = 0
+    periods_structural_higher: int = 0
+
+    @property
+    def dominated(self) -> bool:
+        """Never better than its structural variant and at least once worse (T35)."""
+        return self.periods_structural_lower == 0 and self.periods_structural_higher > 0
 
     @property
     def original_rate(self) -> float:
@@ -227,6 +236,7 @@ def sweep_row(run: StrategyRun, periods: Sequence[T539Period], skipped: int) -> 
     original_won = structural_won = only_original = only_structural = 0
     original_expected = Fraction()
     structural_expected = Fraction()
+    lower = higher = 0
     for period in periods:
         variant = t539_structural_variant(run.strategy_id, period.tickets)
         structural = variant.tickets
@@ -236,8 +246,12 @@ def sweep_row(run: StrategyRun, periods: Sequence[T539Period], skipped: int) -> 
         structural_won += structural_win
         only_original += original_win and not structural_win
         only_structural += structural_win and not original_win
-        original_expected += exact_any_prize(_portfolio(period.tickets))
-        structural_expected += exact_any_prize(_portfolio(structural))
+        original_exact = exact_any_prize(_portfolio(period.tickets))
+        structural_exact = exact_any_prize(_portfolio(structural))
+        original_expected += original_exact
+        structural_expected += structural_exact
+        lower += structural_exact < original_exact
+        higher += structural_exact > original_exact
     count = len(periods)
     return SweepRow(
         strategy_id=run.strategy_id,
@@ -253,6 +267,8 @@ def sweep_row(run: StrategyRun, periods: Sequence[T539Period], skipped: int) -> 
         original_expected=original_expected / count,
         structural_expected=structural_expected / count,
         random_probability=random_t539_probability(ticket_count),
+        periods_structural_lower=lower,
+        periods_structural_higher=higher,
     )
 
 
@@ -284,6 +300,9 @@ def row_json(row: SweepRow) -> dict[str, object]:
         "structural_ok": row.structural_ok,
         "consistent": row.consistent,
         "passed": row.passed,
+        "periods_structural_lower": row.periods_structural_lower,
+        "periods_structural_higher": row.periods_structural_higher,
+        "dominated": row.dominated,
     }
 
 
@@ -328,11 +347,31 @@ def sweep(
     return rows, skipped
 
 
+def format_dominated(rows: Sequence[SweepRow]) -> str:
+    dominated = [row for row in rows if row.dominated]
+    lines = [
+        f"被自己結構版完全勝過的今彩 539 原版策略(中二以上):{len(dominated)} / {len(rows)}",
+        "策略 | 注數 | 期數 | 結構版較高期數 | 原版精確/結構版精確 | 精確增益(百分點)",
+        "--- | --- | --- | --- | --- | ---",
+    ]
+    lines.extend(
+        f"{row.strategy_id} | {row.ticket_count} | {row.periods} | "
+        f"{row.periods_structural_higher} | "
+        f"{_percent(row.original_expected)}%/{_percent(row.structural_expected)}% | "
+        f"{_percent(row.structural_expected - row.original_expected):+}"
+        for row in sorted(
+            dominated, key=lambda r: (-(r.structural_expected - r.original_expected), r.strategy_id)
+        )
+    )
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Paired structural-variant acceptance")
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--strategy-id", action="append")
     parser.add_argument("--table", action="store_true")
+    parser.add_argument("--dominated", action="store_true")
     args = parser.parse_args(argv)
     requested = cast(list[str] | None, args.strategy_id)
     try:
@@ -344,6 +383,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not rows and not skipped:
         print("error: no COMPLETE DAILY_539 cells", file=sys.stderr)
         return 2
+    if args.dominated:
+        if args.table:
+            print(format_dominated(rows))
+        else:
+            payload = {
+                "definition": "DAILY_539_ANY_PRIZE",
+                "strategies": len(rows),
+                "dominated": [row_json(row) for row in rows if row.dominated],
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
     if args.table:
         print(format_table(rows, skipped))
     else:

@@ -10,10 +10,13 @@ from typing import TextIO, cast
 import pytest
 import tools.msa_merge as merge_module
 from tools.msa_merge_lineage_decisions import (
+    plan_explicit_run_activations,
     plan_single_version_activations,
+    record_explicit_run_activations,
     record_single_version_activations,
 )
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     install_cell_lineage_schema,
     install_execution_lineage_schema,
@@ -56,6 +59,9 @@ def _seed_run(
     manifest = {
         "run_id": run_id,
         "lottery_type": lottery_type,
+        "execution_version": execution_version,
+        "target_draw_ids": ["115000001"],
+        "expected_cells": 1,
         "strategies": [
             {
                 "strategy_id": strategy_id,
@@ -82,7 +88,7 @@ def _seed_run(
             strategy_version,
             execution_version,
             f"dataset:{run_id}",
-            run_id,
+            "115000001",
             "2026-01-01",
             "COMPLETE",
             f"result:{run_id}",
@@ -92,6 +98,12 @@ def _seed_run(
     connection.execute(
         "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
         (run_id, cell_identity),
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_strategy_inventory "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run_id, lottery_type, strategy_id, strategy_version, strategy_id, "ONLINE",
+         "REBUILDABLE", "NATIVE_REPLAY", 1, 1, "UNKNOWN", "synthetic"),
     )
 
 
@@ -200,6 +212,111 @@ def test_single_version_without_matching_manifest_is_not_activated(tmp_path: Pat
         connection.close()
 
 
+def test_experiment_plan_does_not_read_manifests_with_reserved_outcomes(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        for name in ("safe", "reserved-target", "reserved-history"):
+            _seed_run(
+                connection,
+                run_id=name,
+                strategy_id=name,
+                strategy_version="v1",
+                execution_version="v1",
+            )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=json_set(manifest_json, "
+            "'$.target_draw_ids',json('[\"115000103\"]')) WHERE run_id='reserved-target'"
+        )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=json_set(manifest_json, "
+            "'$.source_targets',json('[{\"draw_number\":\"115000103\","
+            "\"main_numbers\":[1,2,3,4,5]}]')) WHERE run_id='reserved-history'"
+        )
+        connection.commit()
+        plan = plan_single_version_activations(
+            connection, tmp_path / "evidence", selection_bounds={"DAILY_539": 115000102}
+        )
+        assert [candidate.cohort_key[1] for candidate in plan.candidates] == ["safe"]
+        assert {item.cohort_key[1] for item in plan.skipped} == {
+            "reserved-target", "reserved-history"
+        }
+    finally:
+        connection.close()
+
+
+def test_explicit_run_refuses_to_invent_a_multi_version_lineage(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        for run_id, execution in (("old", "old-exec"), ("new", "new-exec")):
+            _seed_run(
+                connection, run_id=run_id, strategy_id="multi", strategy_version="v1",
+                execution_version=execution,
+            )
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="requires an explicit supersession chain"):
+            record_explicit_run_activations(
+                connection, tmp_path / "evidence", run_id="new", lottery_type="DAILY_539",
+                selection_end=115000102,
+            )
+        assert connection.execute(
+            "SELECT COUNT(*) FROM replay_backfill_execution_lineage"
+        ).fetchone() == (0,)
+        assert not (tmp_path / "evidence").exists()
+        connection.rollback()
+    finally:
+        connection.close()
+
+
+def test_explicit_run_rejects_unverified_matrix_and_reserved_targets(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_run(
+            connection, run_id="run", strategy_id="strategy", strategy_version="v1",
+            execution_version="exec",
+        )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET expected_cells=2 WHERE run_id='run'"
+        )
+        with pytest.raises(ValueError, match="expected cell count"):
+            plan_explicit_run_activations(
+                connection, tmp_path, run_id="run", lottery_type="DAILY_539",
+                selection_end=115000102,
+            )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET expected_cells=1, "
+            "manifest_json=json_set(manifest_json,'$.target_draw_ids',"
+            "json('[\"115000103\"]')) WHERE run_id='run'"
+        )
+        with pytest.raises(ValueError, match="selection boundary"):
+            plan_explicit_run_activations(
+                connection, tmp_path, run_id="run", lottery_type="DAILY_539",
+                selection_end=115000102,
+            )
+    finally:
+        connection.close()
+
+
+def test_explicit_run_activates_its_only_observed_version(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_run(
+            connection, run_id="run", strategy_id="strategy", strategy_version="v1",
+            execution_version="exec",
+        )
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_explicit_run_activations(
+            connection, tmp_path / "evidence", run_id="run", lottery_type="DAILY_539",
+            selection_end=115000102,
+        )
+        connection.commit()
+        assert len(recorded) == 1
+        assert resolve_execution_lineage_groups(connection)[0].effective_execution_version == "exec"
+    finally:
+        connection.close()
+
+
 def test_msa_merge_clone_option_defaults_to_read_only_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -235,7 +352,11 @@ def test_msa_merge_clone_option_defaults_to_read_only_preview(
     def scratch_target(_path: Path, _root: Path) -> bool:
         return True
 
+    def selection_end(_lottery: str, _mode: DrawReadMode) -> int:
+        return 115000102
+
     monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "draw_upper_bound", selection_end)
     monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
     monkeypatch.setattr(
         merge_module,

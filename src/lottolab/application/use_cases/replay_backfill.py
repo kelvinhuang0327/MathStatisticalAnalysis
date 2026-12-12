@@ -98,6 +98,25 @@ def ranking_scoring_metadata(
     return metadata
 
 
+def _complete_payload_prize_version(payload: JsonObject) -> str | None:
+    if payload.get("execution_status") != "COMPLETE":
+        return None
+    details = payload.get("hit_details")
+    if not isinstance(details, list) or not details:
+        raise ValueError("COMPLETE replay cell has no scored ticket evidence")
+    versions: set[str] = set()
+    for detail in cast(list[object], details):
+        if not isinstance(detail, dict):
+            raise ValueError("invalid scored ticket evidence")
+        version = cast(dict[str, object], detail).get("prize_rule_version")
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("scored ticket is missing prize_rule_version")
+        versions.add(version)
+    if len(versions) != 1:
+        raise ValueError("run contains multiple prize_rule_version values")
+    return next(iter(versions))
+
+
 def _require_compatible_historical_scoring_identity(
     lottery_type: LotteryType,
     target_draw_id: str,
@@ -391,6 +410,7 @@ class ReplayBackfill:
             for strategy in self.strategies
         )
         complete_by_logical_key = self.store.lookup_complete_by_logical_keys(logical_keys)
+        observed_prize_rule_version: str | None = None
         strategies_by_id = {s.strategy_id: s for s in self.strategies}
         targets_by_id = {d.draw_number: d for d in selected}
         draw_positions = {draw.draw_number: index for index, draw in enumerate(self.draws)}
@@ -444,12 +464,18 @@ class ReplayBackfill:
                 _require_compatible_historical_scoring_identity(
                     self.lottery_type, target_draw_id, previous
                 )
+                prior_version = _complete_payload_prize_version(previous)
+                if prior_version is None:
+                    raise ValueError("stored COMPLETE replay has no scoring version")
+                if observed_prize_rule_version is None:
+                    observed_prize_rule_version = prior_version
+                elif observed_prize_rule_version != prior_version:
+                    raise ValueError("run contains multiple prize_rule_version values")
 
         # Defer prepare until a real ticket has been evaluated. The manifest's
         # prize-rule version must come from the run, not a guessed contract.
         # The cross-version guard above still runs before any persistence.
         prepared = False
-        observed_prize_rule_version: str | None = None
         buffered: list[JsonObject] = []
         executed = 0
         existing_skipped = 0
@@ -547,21 +573,13 @@ class ReplayBackfill:
                 if max_cells is not None and executed >= max_cells:
                     break
             for payload in committed:
-                if payload.get("execution_status") != "COMPLETE":
+                version = _complete_payload_prize_version(payload)
+                if version is None:
                     continue
-                details = payload.get("hit_details")
-                if not isinstance(details, list) or not details:
-                    raise ValueError("COMPLETE replay cell has no scored ticket evidence")
-                for detail in cast(list[object], details):
-                    if not isinstance(detail, dict):
-                        raise ValueError("invalid scored ticket evidence")
-                    version = cast(dict[str, object], detail).get("prize_rule_version")
-                    if not isinstance(version, str) or not version.strip():
-                        raise ValueError("scored ticket is missing prize_rule_version")
-                    if observed_prize_rule_version is None:
-                        observed_prize_rule_version = version
-                    elif version != observed_prize_rule_version:
-                        raise ValueError("run contains multiple prize_rule_version values")
+                if observed_prize_rule_version is None:
+                    observed_prize_rule_version = version
+                elif version != observed_prize_rule_version:
+                    raise ValueError("run contains multiple prize_rule_version values")
             buffered.extend(committed)
             if not prepared and observed_prize_rule_version is not None:
                 manifest.update(

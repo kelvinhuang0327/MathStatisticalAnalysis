@@ -19,6 +19,8 @@ from typer.testing import CliRunner
 import lottolab.infrastructure.persistence.project_database_paths as project_database_paths
 from lottolab.application.historical_replay_adapters import (
     BigLottoReplayAdapter,
+    Daily539ReplayAdapter,
+    PowerLottoReplayAdapter,
     ReplayStrategyBinding,
 )
 from lottolab.application.use_cases.replay_backfill import (
@@ -264,13 +266,16 @@ def test_resume_after_interruption_and_idempotence(tmp_path: Path) -> None:
         tmp_path, store=SQLiteBackfillStore(_test_database_path(tmp_path, "resume.sqlite3"))
     )
     selection = BackfillSelection(latest=8)
+    interrupted_run_ids: list[str] = []
 
     def interrupt(summary: dict[str, Any]) -> None:
+        interrupted_run_ids.append(summary["run_id"])
         raise KeyboardInterrupt("simulate worker loss after durable commit")
 
     with pytest.raises(KeyboardInterrupt):
         engine.execute(selection, batch_size=3, progress=interrupt)
-    run_id = engine.manifest(selection)["run_id"]
+    assert len(interrupted_run_ids) == 1
+    run_id = interrupted_run_ids[0]
     assert store.summary(run_id)["valid_result_cells"] == 3
     before = store.query()["items"]
     resumed, _, _ = worker(tmp_path, producer=producer, store=store)
@@ -289,6 +294,141 @@ def test_resume_after_interruption_and_idempotence(tmp_path: Path) -> None:
     assert producer.calls == 8
     assert store.query()["total_count"] == 8
     assert json.loads(json.dumps(store.query()["items"])) == completed_payloads
+
+
+def test_run_manifest_uses_ticket_evidence_and_complete_inventory(tmp_path: Path) -> None:
+    engine, _, store = worker(tmp_path)
+    result = engine.execute(BackfillSelection(latest=3))
+    manifest = store.run_manifest(result["run_id"])
+    assert manifest["rule"] == "RULE_O"
+    assert manifest["rule_boundary_exclusive"] == 103000081
+    assert manifest["scorer_version"] == "rule-o-era-scorer-v1"
+    assert len(manifest["scorer_sha256"]) == 64
+    cells = store.query(run_id=result["run_id"])["items"]
+    versions = {
+        detail["prize_rule_version"] for cell in cells for detail in cell["hit_details"]
+    }
+    assert versions == {manifest["prize_rule_version"]}
+    with sqlite3.connect(store.database) as connection:
+        inventory = connection.execute(
+            "SELECT COUNT(*) FROM replay_backfill_strategy_inventory WHERE run_id=?",
+            (result["run_id"],),
+        ).fetchone()[0]
+        actual = connection.execute(
+            "SELECT COUNT(*) FROM replay_backfill_run_cells WHERE run_id=?", (result["run_id"],)
+        ).fetchone()[0]
+    assert inventory == len(manifest["strategies"]) == 1
+    assert actual == manifest["expected_cells"] == 3
+
+
+def test_run_fails_when_ticket_prize_versions_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _, store = worker(tmp_path)
+    original = BigLottoReplayAdapter.evaluate
+    seen = 0
+
+    def evaluate(adapter: BigLottoReplayAdapter, *args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        seen += 1
+        result = original(adapter, *args, **kwargs)
+        return replace(result, prize_rule_version=f"observed-version-{seen}")
+
+    monkeypatch.setattr(BigLottoReplayAdapter, "evaluate", evaluate)
+    with pytest.raises(ValueError, match="multiple prize_rule_version"):
+        engine.execute(BackfillSelection(latest=1))
+    assert seen == 2
+    assert not store.database.exists()
+
+
+def test_inventory_uses_source_identity_when_fingerprint_is_null(tmp_path: Path) -> None:
+    engine, _, store = worker(tmp_path)
+    engine.sources = {"two-tickets": {"fingerprint": None, "source_identity": "actual-source"}}
+    result = engine.execute(BackfillSelection(latest=1))
+    with sqlite3.connect(store.database) as connection:
+        rows = connection.execute(
+            "SELECT strategy_id,source_identity FROM replay_backfill_strategy_inventory "
+            "WHERE run_id=?",
+            (result["run_id"],),
+        ).fetchall()
+    assert rows == [("two-tickets", "actual-source")]
+
+
+def test_retry_with_different_prize_version_does_not_modify_prior_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FirstTargetFails(Producer):
+        def get_bets(
+            self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
+        ) -> tuple[tuple[int, ...], ...]:
+            self.calls += 1
+            if self.fail and len(history) == 9:
+                raise RuntimeError("synthetic first-target failure")
+            return ((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 7))
+
+    producer = FirstTargetFails()
+    producer.fail = True
+    engine, _, store = worker(tmp_path, producer=producer)
+    selection = BackfillSelection(latest=3)
+    first = engine.execute(selection, batch_size=3)
+    assert first["failed_count"] == 1
+    before = json.loads(json.dumps(store.query()["items"]))
+    run_count = len(store.list_runs())
+    producer.fail = False
+    original = BigLottoReplayAdapter.evaluate
+
+    def changed_version(adapter: BigLottoReplayAdapter, *args: Any, **kwargs: Any) -> Any:
+        return replace(original(adapter, *args, **kwargs), prize_rule_version="different-version")
+
+    monkeypatch.setattr(BigLottoReplayAdapter, "evaluate", changed_version)
+    with pytest.raises(ValueError, match="multiple prize_rule_version"):
+        engine.execute(selection, batch_size=1, retry_failed=True)
+    assert json.loads(json.dumps(store.query()["items"])) == before
+    assert len(store.list_runs()) == run_count
+
+
+@pytest.mark.parametrize("lottery", [LotteryType.DAILY_539, LotteryType.POWER_LOTTO])
+def test_non_biglotto_run_persists_observed_scoring_identity(
+    tmp_path: Path, lottery: LotteryType
+) -> None:
+    class FixtureProducer:
+        strategy_id = "synthetic-non-biglotto"
+
+        def get_one_bet(
+            self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
+        ) -> tuple[tuple[int, ...], int | None]:
+            if lottery_type is LotteryType.DAILY_539:
+                return (1, 2, 3, 4, 5), None
+            return (1, 2, 3, 4, 5, 6), 2
+
+    strategy = ReplayStrategy(
+        "synthetic-non-biglotto", "synthetic", "v1", ReplayBehavior.DETERMINISTIC, 1, 1
+    )
+    binding = ReplayStrategyBinding(strategy, FixtureProducer())
+    adapter = (
+        Daily539ReplayAdapter((binding,))
+        if lottery is LotteryType.DAILY_539
+        else PowerLottoReplayAdapter((binding,))
+    )
+    main = (1, 2, 3, 4, 5) if lottery is LotteryType.DAILY_539 else (1, 2, 3, 4, 5, 6)
+    special = None if lottery is LotteryType.DAILY_539 else 2
+    draws = (
+        ReplayDraw(lottery, "114000001", date(2025, 1, 1), main, special),
+        ReplayDraw(lottery, "114000002", date(2025, 1, 2), main, special),
+    )
+    store = SQLiteBackfillStore(_test_database_path(tmp_path, "non-biglotto.sqlite3"))
+    engine = ReplayBackfill(
+        adapter=adapter, strategies=(strategy,), draws=draws, source_identity="synthetic",
+        store=store, execution_version="synthetic", source_history_provenance_status="VERIFIED",
+    )
+    result = engine.execute(BackfillSelection(latest=1))
+    manifest = store.run_manifest(result["run_id"])
+    cell = store.query(run_id=result["run_id"])["items"][0]
+    assert manifest["rule"] == f"{lottery.value}_RULE_CURRENT_ALL_DRAWS"
+    assert manifest["rule_boundary_exclusive"] == 114000001
+    assert len(manifest["scorer_sha256"]) == 64
+    assert manifest["prize_rule_version"] == cell["hit_details"][0]["prize_rule_version"]
+    assert result["valid_result_cells"] == 1
 
 
 def test_skip_completed_cells_by_six_column_key_across_runs(tmp_path: Path) -> None:

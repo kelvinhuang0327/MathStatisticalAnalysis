@@ -9,6 +9,8 @@ from typing import Any, cast
 import pytest
 
 import lottolab.infrastructure.persistence.replay_backfill_lineage as lineage_module
+import lottolab.infrastructure.persistence.replay_backfill_store as store_module
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     EXECUTION_LINEAGE_SCHEMA_CHECKSUM,
     EXECUTION_LINEAGE_SCHEMA_VERSION,
@@ -922,6 +924,87 @@ def test_official_ranking_snapshot_reads_rows_and_lineage_in_one_transaction(
             assert ambiguous.lineage_status == "AMBIGUOUS"
             assert ambiguous.effective_execution_version is None
         assert connection.in_transaction is False
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("read_mode", [DrawReadMode.EXPERIMENT, cast(DrawReadMode, "experiment")])
+def test_experiment_ranking_does_not_fetch_holdout_outcomes(
+    monkeypatch: pytest.MonkeyPatch, read_mode: DrawReadMode,
+) -> None:
+    def selection_end(lottery: str, mode: DrawReadMode) -> int:
+        assert lottery == "BIG_LOTTO" and mode is DrawReadMode.EXPERIMENT
+        return 115000011
+
+    monkeypatch.setattr(store_module, "draw_upper_bound", selection_end)
+    connection = _execution_connection()
+    try:
+        target = {
+            "draw_number": "115000011",
+            "draw_date": "2026-02-06",
+            "main_numbers": [1, 2, 3, 4, 5, 6],
+            "special_numbers": [7],
+            "source_identity": "synthetic",
+        }
+        for run_id, target_id, history_id in (
+            ("safe", "115000011", "115000010"),
+            ("holdout-target", "115000012", "115000010"),
+            ("holdout-history", "115000011", "115000012"),
+        ):
+            run_target = {**target, "draw_number": target_id}
+            manifest = {
+                "lottery_type": "BIG_LOTTO",
+                "execution_version": run_id,
+                "dataset_identity": run_id,
+                "strategies": [{"strategy_id": "strategy-a", "strategy_version": "v1"}],
+                "target_draw_ids": [target_id],
+                "targets": [run_target],
+                "source_targets": [{**target, "draw_number": history_id}],
+                "expected_cells": 1,
+            }
+            connection.execute(
+                "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) "
+                "VALUES(?,?,1)",
+                (run_id, json.dumps(manifest)),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "BIG_LOTTO",
+                    target_id,
+                    target["draw_date"],
+                    json.dumps(target["main_numbers"]),
+                    json.dumps(target["special_numbers"]),
+                    target["source_identity"],
+                ),
+            )
+            _cell(connection, run_id, target_draw_id=target_id, execution_version=run_id)
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                (run_id, run_id),
+            )
+        _cell(connection, "unlinked-holdout", target_draw_id="115000012")
+        connection.commit()
+        connection.execute("PRAGMA query_only=ON")
+        statements: list[str] = []
+        connection.set_trace_callback(statements.append)
+        store = SQLiteBackfillStore(
+            Path("/unused/synthetic.sqlite3"), ranking_read_mode=read_mode
+        )
+        monkeypatch.setattr(store, "_connect", lambda: nullcontext(connection))
+        with store.official_ranking_data("BIG_LOTTO") as (targets, cells):
+            rows = list(cells)
+        assert {row["run_id"] for row in targets} == {"safe"}
+        assert not any(row.get("target_draw_id") == "115000012" for row in rows)
+        assert not any(row.get("run_id") in {"holdout-target", "holdout-history"} for row in rows)
+        target_reads = [s for s in statements if "actual_main_numbers_json" in s]
+        assert target_reads and all(
+            "CAST(target_draw_id AS INTEGER)<=115000011" in s for s in target_reads
+        )
+        payload_reads = [s for s in statements if "c.payload_json" in s]
+        assert payload_reads
+        assert all("CAST(c.target_draw_id AS INTEGER)<=115000011" in s for s in payload_reads)
     finally:
         connection.close()
 

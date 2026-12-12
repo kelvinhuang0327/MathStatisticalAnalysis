@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   fetchOfficialRanking,
+  type OfficialRankingFamilyVerdict,
   type OfficialRankingRow,
   type OfficialRankingRunDiagnostic,
   type LotteryType,
@@ -13,6 +14,7 @@ const windowSize = ref<RankingWindow>('RECENT_300')
 const ticketFilter = ref('ALL')
 const rows = ref<OfficialRankingRow[]>([])
 const runDiagnostics = ref<OfficialRankingRunDiagnostic[]>([])
+const familyVerdict = ref<OfficialRankingFamilyVerdict | null>(null)
 const error = ref('')
 const loading = ref(false)
 let generation = 0
@@ -23,11 +25,13 @@ watch([lottery, windowSize], async () => {
   error.value = ''
   rows.value = []
   runDiagnostics.value = []
+  familyVerdict.value = null
   try {
     const result = await fetchOfficialRanking(lottery.value, windowSize.value)
     if (current === generation) {
       rows.value = result.items
       runDiagnostics.value = result.run_diagnostics ?? []
+      familyVerdict.value = result.family_verdict ?? null
     }
   } catch (e) {
     if (current === generation) error.value = e instanceof Error ? e.message : '載入失敗'
@@ -51,6 +55,26 @@ function pValue(n: number | null | undefined): string {
   if (n === null || n === undefined) return 'UNKNOWN'
   return n < 0.0001 ? n.toExponential(2) : n.toFixed(4)
 }
+const verdictText = computed(() => {
+  const v = familyVerdict.value
+  if (v === null) return ''
+  const family = `全頁 ${v.ranked} 組已排名，${v.tested} 組可檢定（Holm 校正，α = ${v.alpha}）`
+  switch (v.verdict) {
+    case 'PREDICTION_SIGNIFICANT':
+      return `${family}：有 ${v.holm_significant} 組的中獎率顯著高於自己票組排法的精確期望，勝過隨機票不只靠排法。`
+    case 'LAYOUT_ONLY':
+      return `${family}：沒有策略的預測增益在校正後顯著大於 0；勝過隨機票的 ${v.layout_above_random} 組全部來自票組排法（精確計算，不靠運氣）。`
+    case 'NO_EDGE':
+      return `${family}：沒有策略勝過隨機票，排法與預測都沒有。`
+    default:
+      return '資料不足，無法判斷是否有策略勝過隨機票。'
+  }
+})
+function bestText(v: OfficialRankingFamilyVerdict): string {
+  if (v.best === null) return ''
+  const tickets = v.best.ticket_count === null ? '' : `（${v.best.ticket_count} 注）`
+  return `最接近的是 ${v.best.strategy_name}${tickets}：p 值 ${pValue(v.best.p_value)}，Holm 校正後 ${pValue(v.best.p_holm)}；較寬鬆的 BH 校正有 ${v.bh_significant} 組。`
+}
 </script>
 
 <template>
@@ -59,6 +83,7 @@ function pValue(n: number | null | undefined): string {
     <p>同彩種、相同注數、執行版本、Run、資料身份及目標期別才可比較。基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。差值 = 排法增益 + 預測增益；排法增益是票組排法的精確期望減基準，預測增益是實際成功率減精確期望。</p>
     <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；成功從柒獎起：中 4 個主號以上（不論特別號），或中 2–3 個主號且特別號在同一張票；不含普獎（中 3 個主號但未中特別號）；歷史獎規變更未追溯。</p>
     <p v-if="lottery === 'POWER_LOTTO'">威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。</p>
+    <p v-if="familyVerdict" data-testid="family-verdict" role="status"><strong>{{ verdictText }}</strong><br v-if="familyVerdict.best">{{ bestText(familyVerdict) }}</p>
     <aside v-if="runDiagnostics.length" data-testid="ranking-run-diagnostics" aria-label="無法排名的 Run 診斷">
       <h3>無有效策略身分的 Run</h3>
       <ul><li v-for="diagnostic in runDiagnostics" :key="diagnostic.run_id">Run {{ diagnostic.run_id }}：manifest 無可用的策略/version 身分；矩陣原因：{{ diagnostic.matrix_reason }}。此診斷不代表策略列；成功、可評估與分母皆為 0，成功率、基準、差值與排名皆為 UNKNOWN。</li></ul>

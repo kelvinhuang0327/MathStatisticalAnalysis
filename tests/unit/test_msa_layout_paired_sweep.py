@@ -3,17 +3,23 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from tools import msa_layout_paired_sweep as sweep
+from tools import msa_t539_layout_paired_sweep as sweep_539
 
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
     exact_win_probability,
     random_win_probability,
 )
+from lottolab.application.holdout import promotion
 from lottolab.application.layout_paired_backtest import PairedPeriod
 
 _TABLES = """
@@ -31,6 +37,18 @@ CREATE TABLE replay_backfill_tickets (
     cell_identity TEXT, ticket_position INTEGER, main_numbers_json TEXT
 );
 """
+
+
+@pytest.fixture(autouse=True)
+def synthetic_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion,
+        "load_boundaries",
+        lambda: {
+            "BIG_LOTTO": {"selection_end": "100000002"},
+            "DAILY_539": {"selection_end": "100000003"},
+        },
+    )
 
 
 def _draw(rng: random.Random) -> tuple[list[int], int]:
@@ -60,7 +78,7 @@ def _database(
             main, special = draws[number]
             connection.execute(
                 "INSERT INTO replay_backfill_targets VALUES (?, ?, ?, ?)",
-                (run, str(number), json.dumps(main), json.dumps([special])),
+                (run, str(99_000_001 + number), json.dumps(main), json.dumps([special])),
             )
     for strategy, ticket_count in strategies.items():
         for run, run_periods in runs.items():
@@ -69,7 +87,7 @@ def _database(
                 connection.execute(
                     "INSERT INTO replay_backfill_cells VALUES (?, 'BIG_LOTTO', ?, 'v1', ?, ?, "
                     "'COMPLETE')",
-                    (cell, strategy, str(number), f"2025-{number:05d}"),
+                    (cell, strategy, str(99_000_001 + number), f"2025-{number:05d}"),
                 )
                 connection.execute(
                     "INSERT INTO replay_backfill_run_cells VALUES (?, ?)", (run, cell)
@@ -121,6 +139,178 @@ def test_run_with_most_cells_is_used(tmp_path: Path) -> None:
     with sweep.open_read_only(database) as connection:
         (run,) = sweep.strategy_runs(connection)
     assert (run.run_id, run.cells) == ("long", 12)
+
+
+@dataclass
+class PairedCase:
+    db: sqlite3.Connection
+    tool: ModuleType
+    lottery: str
+    end: int
+
+    def add(self, run: str, draw: str | bytes | None, *, corrupt: bool = False) -> None:
+        cell = f"{run}-{draw!r}"
+        self.db.execute(
+            "INSERT INTO replay_backfill_cells VALUES (?, ?, 's', 'v1', ?, '', 'COMPLETE')",
+            (cell, self.lottery, draw),
+        )
+        self.db.execute("INSERT INTO replay_backfill_run_cells VALUES (?, ?)", (run, cell))
+        size = 6 if self.lottery == "BIG_LOTTO" else 5
+        numbers = sorted(random.Random(7).sample(range(13, 39), size + 1))
+        for position, ticket in enumerate((numbers[:-1], numbers[1:])):
+            self.db.execute(
+                "INSERT INTO replay_backfill_tickets VALUES (?, ?, ?)",
+                (cell, position, "broken" if corrupt else json.dumps(ticket)),
+            )
+        # One win for both, one only for the remapped tickets, then a loss for both.
+        main = numbers[:-1] if draw == "99000100" else list(range(1, size + 1))
+        if draw == str(self.end):
+            main = list(range(7, 7 + size))
+        main_json = "broken" if corrupt else json.dumps(main)
+        special = "[39]" if size == 6 else "[]"
+        self.db.execute(
+            "INSERT INTO replay_backfill_targets VALUES (?, ?, ?, ?)",
+            (run, draw, main_json, "broken" if corrupt else special),
+        )
+
+    def add_future(self) -> None:
+        # First holdout draw and first gap draw after the 100-draw holdout.
+        for run in ("A", "B"):
+            for offset in (1, 101):
+                self.add(run, str(self.end + offset), corrupt=True)
+        for offset in (2, 3):
+            self.add("B", str(self.end + offset), corrupt=True)
+
+
+@pytest.fixture(params=["BIG_LOTTO", "DAILY_539"])
+def paired(request: pytest.FixtureRequest) -> Iterator[PairedCase]:
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(_TABLES)
+        db.executemany(
+            "INSERT INTO replay_backfill_runs VALUES (?, ?)",
+            [("A", "2026-01-01"), ("B", "2026-01-02")],
+        )
+        if request.param == "BIG_LOTTO":
+            yield PairedCase(db, sweep, request.param, 100_000_002)
+        else:
+            yield PairedCase(db, sweep_539, request.param, 100_000_003)
+
+
+def test_selection_precedes_run_count_and_paired_scoring(paired: PairedCase) -> None:
+    tool, db = paired.tool, paired.db
+    draws = ["99000100", "100000001", str(paired.end)]
+    for draw in reversed(draws):
+        paired.add("A", draw)
+    for draw in draws[:2]:
+        paired.add("B", draw)
+    (run,) = tool.strategy_runs(db)
+    assert run == tool.StrategyRun("s", "v1", "A", 3)
+    periods, count, skipped = tool.load_periods(db, run)
+    assert [period.target_draw_id for period in periods] == draws
+    assert (count, skipped) == (2, 0)
+    (row,), omitted = tool.sweep(db)
+    assert omitted == []
+    assert row.periods == len(periods) == 3
+    assert (row.original_rate, row.structural_rate) == (1 / 3, 2 / 3)
+    baseline = json.loads(json.dumps(tool.row_json(row)))
+
+    paired.add_future()
+    # The old unbounded count prefers B (6) over A (5).
+    assert db.execute(
+        "SELECT run_id, COUNT(*) FROM replay_backfill_run_cells GROUP BY run_id ORDER BY 2 DESC"
+    ).fetchall() == [("B", 6), ("A", 5)]
+    assert tool.strategy_runs(db) == [run]
+    assert tool.load_periods(db, run) == (periods, count, skipped)
+    (after,), omitted = tool.sweep(db)
+    assert omitted == []
+    assert json.loads(json.dumps(tool.row_json(after))) == baseline
+
+
+def test_selection_ties_prefer_newest_then_larger_run_id(paired: PairedCase) -> None:
+    for run in ("A", "B"):
+        paired.add(run, str(paired.end))
+    paired.add("A", str(paired.end + 1), corrupt=True)
+    for created, expected in (("2026-01-03", "A"), ("2026-01-02", "B")):
+        paired.db.execute(
+            "UPDATE replay_backfill_runs SET created_at = ? WHERE run_id = 'A'", (created,)
+        )
+        (selected,) = paired.tool.strategy_runs(paired.db)
+        assert (selected.run_id, selected.cells) == (expected, 1)
+
+
+def test_invalid_draws_never_reach_python(paired: PairedCase) -> None:
+    def decode(raw: bytes) -> str:
+        assert raw != b"broken", "SQL returned excluded draw or ticket JSON"
+        return raw.decode()
+
+    paired.add("A", str(paired.end))
+    paired.add_future()
+    for invalid in (
+        None,
+        "",
+        "00000000",
+        "1234567",
+        "0099000001",
+        "abcdefgh",
+        "99x00001",
+        "9900001x",
+        " 9900001",
+        "+9900001",
+        "99000.01",
+        "990000e1",
+        "\uff19" * 8,  # Fullwidth digits
+        "99000001\x00x",
+        b"99000001",
+    ):
+        paired.add("A", invalid, corrupt=True)
+    paired.db.text_factory = decode
+    run = paired.tool.StrategyRun("s", "v1", "A", 1)
+    periods, _, _ = paired.tool.load_periods(paired.db, run)
+    assert [period.target_draw_id for period in periods] == [str(paired.end)]
+    assert paired.tool.strategy_runs(paired.db) == [run]
+
+
+@pytest.mark.parametrize("only_future", [True, False], ids=["only-future", "no-tickets"])
+def test_insufficient_data(
+    paired: PairedCase,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    only_future: bool,
+) -> None:
+    def open_synthetic(_: Path) -> sqlite3.Connection:
+        return paired.db
+
+    paired.add_future()
+    assert paired.tool.strategy_runs(paired.db) == []
+    monkeypatch.setattr(paired.tool, "open_read_only", open_synthetic)
+    args = ["--database", "synthetic"]
+    if only_future:
+        args.append("--dominated")
+    else:
+        paired.add("A", str(paired.end))
+        paired.db.execute("UPDATE replay_backfill_tickets SET cell_identity = 'unrelated'")
+    assert paired.tool.main(args) == 2
+    output = capsys.readouterr()
+    assert "資料不足" in output.err
+    if not only_future:
+        assert json.loads(output.out)["skipped"][0]["reason"] == "沒有含票的完整期"
+
+
+@pytest.mark.parametrize("unbounded", [True, False], ids=["unbounded", "missing"])
+def test_missing_selection_end_stops_both_queries(
+    paired: PairedCase, monkeypatch: pytest.MonkeyPatch, unbounded: bool
+) -> None:
+    def no_bound(lottery: str, mode: promotion.DrawReadMode) -> None:
+        assert (lottery, mode) == (paired.lottery, promotion.DrawReadMode.EXPERIMENT)
+
+    if unbounded:
+        monkeypatch.setattr(paired.tool, "draw_upper_bound", no_bound)
+    else:
+        monkeypatch.setattr(promotion, "load_boundaries", lambda: {paired.lottery: None})
+    with pytest.raises(ValueError, match="no selection end"):
+        paired.tool.strategy_runs(paired.db)
+    with pytest.raises(ValueError, match="no selection end"):
+        paired.tool.load_periods(paired.db, paired.tool.StrategyRun("s", "v1", "A", 1))
 
 
 def _row(**changes: object) -> sweep.SweepRow:

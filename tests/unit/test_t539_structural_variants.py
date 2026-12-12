@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from tools import msa_t539_layout_paired_sweep as sweep
 
+from lottolab.application.holdout import promotion
 from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_structural_variants import (
@@ -72,6 +73,13 @@ def test_invalid_tickets_are_refused() -> None:
         t539_structural_variant("s", [])
 
 
+@pytest.fixture(autouse=True)
+def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "100000003"}}
+    )
+
+
 def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
     rng = random.Random(5)
     connection = sqlite3.connect(path)
@@ -80,7 +88,7 @@ def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
     for number in range(periods):
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES ('run-a', ?, ?, '[]')",
-            (str(number), json.dumps(sorted(rng.sample(range(1, 40), 5)))),
+            (str(99_000_001 + number), json.dumps(sorted(rng.sample(range(1, 40), 5)))),
         )
     for strategy, ticket_count in strategies.items():
         for number in range(periods):
@@ -88,7 +96,7 @@ def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
             connection.execute(
                 "INSERT INTO replay_backfill_cells VALUES (?, 'DAILY_539', ?, 'v1', ?, ?, "
                 "'COMPLETE')",
-                (cell, strategy, str(number), f"2025-{number:05d}"),
+                (cell, strategy, str(99_000_001 + number), f"2025-{number:05d}"),
             )
             connection.execute("INSERT INTO replay_backfill_run_cells VALUES ('run-a', ?)", (cell,))
             for position in range(ticket_count):

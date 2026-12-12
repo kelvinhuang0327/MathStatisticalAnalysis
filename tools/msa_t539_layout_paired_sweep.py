@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired full-history acceptance of every 今彩539 strategy's structural variant.
+"""Paired selection-period acceptance of every 今彩539 strategy's structural variant.
 
 Plan task N5, the 539 twin of ``msa_layout_paired_sweep.py``. Reads a replay
 backfill database (pass a copy of the official database, opened read-only). For
@@ -47,6 +47,7 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.layout_paired_backtest import mcnemar_exact_p_value
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_structural_variants import (
@@ -58,23 +59,33 @@ from lottolab.application.t539_structural_variants import (
 MAX_TICKETS = 10
 Z_LIMIT = 3.0
 
-RUNS_SQL = """
+LOTTERY = "DAILY_539"
+# SQLite casts numeric prefixes, and both length() and GLOB stop at an embedded NUL.
+_ELIGIBLE_CELL = """
+c.lottery_type = ? AND c.execution_status = 'COMPLETE'
+  AND typeof(c.target_draw_id) IN ('text', 'integer')
+  AND length(c.target_draw_id) IN (8, 9)
+  AND instr(c.target_draw_id, char(0)) = 0
+  AND c.target_draw_id NOT GLOB '*[^0-9]*'
+  AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ?
+"""
+RUNS_SQL = f"""
 SELECT c.strategy_id, c.strategy_version, rc.run_id, COUNT(*) AS cells, r.created_at
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
-WHERE c.lottery_type = 'DAILY_539' AND c.execution_status = 'COMPLETE'
+WHERE {_ELIGIBLE_CELL}
 GROUP BY c.strategy_id, c.strategy_version, rc.run_id
 """
-CELLS_SQL = """
+CELLS_SQL = f"""
 SELECT c.cell_identity, c.target_draw_id, t.actual_main_numbers_json
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_targets AS t
   ON t.run_id = rc.run_id AND t.target_draw_id = c.target_draw_id
-WHERE rc.run_id = ? AND c.lottery_type = 'DAILY_539' AND c.strategy_id = ?
-  AND c.strategy_version = ? AND c.execution_status = 'COMPLETE'
-ORDER BY c.target_draw_date, c.target_draw_id
+WHERE rc.run_id = ? AND c.strategy_id = ? AND c.strategy_version = ?
+  AND {_ELIGIBLE_CELL}
+ORDER BY CAST(c.target_draw_id AS INTEGER)
 """
 TICKETS_SQL = (
     "SELECT main_numbers_json FROM replay_backfill_tickets "
@@ -182,12 +193,21 @@ def open_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _selection_parameters() -> tuple[str, int]:
+    selection_end = draw_upper_bound(LOTTERY, DrawReadMode.EXPERIMENT)
+    if selection_end is None:
+        raise InputError(f"no selection end configured for {LOTTERY}")
+    return LOTTERY, selection_end
+
+
 def strategy_runs(
     connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
 ) -> list[StrategyRun]:
-    """Each strategy version's run with the most COMPLETE cells (newest on ties)."""
+    """Most COMPLETE cells in the selection period per strategy version (newest on ties)."""
     best: dict[tuple[str, str], tuple[int, str, str]] = {}
-    for strategy_id, version, run_id, cells, created in connection.execute(RUNS_SQL):
+    for strategy_id, version, run_id, cells, created in connection.execute(
+        RUNS_SQL, _selection_parameters()
+    ):
         key = (str(strategy_id), str(version))
         if strategy_ids is not None and key[0] not in strategy_ids:
             continue
@@ -206,7 +226,7 @@ def load_periods(
     """Periods at the strategy's usual ticket count, that count, and periods skipped."""
     raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...]]] = []
     for cell_identity, draw_id, main_raw in connection.execute(
-        CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version)
+        CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version, *_selection_parameters())
     ):
         tickets = tuple(
             _numbers(ticket_raw, "ticket main_numbers_json")
@@ -380,9 +400,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if not rows and not skipped:
-        print("error: no COMPLETE DAILY_539 cells", file=sys.stderr)
-        return 2
+    if not rows:
+        print(f"error: {LOTTERY} 挑選期資料不足 (沒有可配對的完整期)", file=sys.stderr)
+        if not skipped:
+            return 2
     if args.dominated:
         if args.table:
             print(format_dominated(rows))
@@ -393,8 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "dominated": [row_json(row) for row in rows if row.dominated],
             }
             print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return 0
-    if args.table:
+    elif args.table:
         print(format_table(rows, skipped))
     else:
         payload = {
@@ -410,7 +430,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ],
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-    return 0 if all(row.passed for row in rows) else 1
+    if not rows:
+        return 2
+    return 0 if args.dominated or all(row.passed for row in rows) else 1
 
 
 if __name__ == "__main__":

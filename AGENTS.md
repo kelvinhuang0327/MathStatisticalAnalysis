@@ -23,9 +23,31 @@
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。驗收未過時保持 Draft，標題加上「[驗收未完成]」。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
-- 任務 prompt 第一步執行 `tools/msa_run_guard.py <代號>`；改既有 PR 的任務必須加 `--pr <號碼>`；同一個目標可能有多份 prompt 時加 `--goal`。
+- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，同目標加相同 `--goal <目標>`。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須在正式庫 APFS 複本（用 `cp -c` 複製至 `_scratch`）唯讀執行一次真實資料驗收。
+
+### 共用啟動（bash / zsh）
+
+從主庫的本機 `origin/main` 取出已合併的防重工具，避免舊 checkout 缺檔。沿用既有防重目錄，不依賴任務工作樹。若找不到 Git 物件，先由一個對話核對並同步主線，勿自行換代號或略過防重。
+
+```bash
+msa_start() (
+    cd -P /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/tools || exit 1
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE
+    local guard common
+    common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+    if [[ "$common" != "${PWD%/tools}/.git" || -n "${MSA_RUN_GUARD_ROOT+x}" ]]; then
+        echo 'Wrong main checkout or guard root override' >&2
+        exit 1
+    fi
+    guard=$(git --no-replace-objects cat-file blob refs/remotes/origin/main:tools/msa_run_guard.py) || exit 1
+    [[ -n "$guard" ]] || { echo 'Empty guard in origin/main' >&2; exit 1; }
+    ../.venv/bin/python -IB - "$@" <<< "$guard"
+)
+```
+
+派送前可加 `--check-only` 驗證參數與衝突，不占名額。真正開工必須移除該選項再執行一次。
 
 ## 不可逆的動作（四道護欄）
 

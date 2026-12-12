@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+# The shared launcher feeds the origin/main blob on stdin from the primary
+# checkout's tools directory, even when no guard file exists there.
+REPOSITORY_ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
 
 
 def _positive_integer(value: str) -> int:
@@ -37,11 +39,16 @@ def _single_component(value: str, label: str) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="msa_run_guard.py", description=__doc__, allow_abbrev=False
+    )
     parser.add_argument("identifier", help="unique task code")
     parser.add_argument("--pr", type=_positive_integer, help="pull request number")
     parser.add_argument("--branch", help="shared Git branch")
     parser.add_argument("--goal", help="shared task target")
+    parser.add_argument(
+        "--check-only", action="store_true", help="check conflicts without claiming any guard"
+    )
     return parser
 
 
@@ -110,18 +117,24 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1
 
-    for component in components:
-        legacy_path = legacy_root / component
-        if os.path.lexists(legacy_path):
-            _print_existing(legacy_path)
-            return 3
+    for directory in (legacy_root, root):
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            print(f"ERROR=invalid guard directory: {directory}", file=sys.stderr)
+            return 1
+        for component in components:
+            target = directory / component
+            if os.path.lexists(target):
+                _print_existing(target)
+                return 3
+
+    # A preview is never a reservation. Retain exclusive mkdir and rollback
+    # below so two prompts that both passed preview cannot both proceed.
+    if args.check_only:
+        print(f"CHECK_ONLY={root} (not claimed)")
+        return 0
 
     try:
-        os.mkdir(root)
-    except FileExistsError:
-        if not root.is_dir():
-            print(f"ERROR=guard root is not a directory: {root}", file=sys.stderr)
-            return 1
+        root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(f"ERROR=cannot create guard root {root}: {exc}", file=sys.stderr)
         return 1

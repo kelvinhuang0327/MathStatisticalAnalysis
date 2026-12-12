@@ -20,11 +20,24 @@ def test_title_without_incomplete_acceptance_marker_passes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PR_TITLE", "Feature is ready")
+    monkeypatch.setenv("PR_DRAFT", "false")
 
     assert main() == 0
 
 
+def test_title_with_incomplete_marker_passes_for_draft(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PR_TITLE", "Feature [驗收未完成]")
+    monkeypatch.setenv("PR_DRAFT", "true")
+
+    assert main() == 0
+    assert "Draft PR" in capsys.readouterr().out
+
+
 def test_empty_title_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PR_TITLE", "")
+    monkeypatch.setenv("PR_DRAFT", "false")
 
     assert main() == 0

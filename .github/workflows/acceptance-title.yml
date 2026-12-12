@@ -17,4 +17,5 @@ jobs:
       - name: Reject titles marked as incomplete
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 -B tools/ci_acceptance_title.py

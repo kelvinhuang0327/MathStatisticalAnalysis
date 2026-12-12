@@ -19,11 +19,15 @@ _ROOT = Path(__file__).resolve().parents[2]
 # query or adding a cap is always OK. Another query in the same function is not.
 _PENDING = (
     "src/lottolab/research/p638_k10_k20_layout_search_r1.py:load_power_draws:draws",
-    "tools/msa_extend_p638_replay.py:read_draws:draws",
-    "tools/msa_extend_p638_replay.py:extend_draws:draws",
-    "tools/msa_extend_t539_historical.py:source_extension:source_draws",
-    "tools/msa_extend_t539_historical.py:source_extension:draws",
-    "tools/msa_extend_t539_historical.py:extend:source_draws",
+    # The selection_end guard moved these reads into private helpers; the
+    # optional cap is composed at run time, which this scan cannot follow.
+    "tools/msa_extend_p638_replay.py:_read_draws:draws",
+    "tools/msa_extend_p638_replay.py:_read_draws:draws",
+    "tools/msa_extend_p638_replay.py:_extend_draws:draws",
+    "tools/msa_extend_t539_historical.py:_source_extension:source_draws",
+    "tools/msa_extend_t539_historical.py:_source_extension:source_draws",
+    "tools/msa_extend_t539_historical.py:_source_extension:draws",
+    "tools/msa_extend_t539_historical.py:_extend:source_draws",
     "tools/msa_layout_paired_sweep.py:strategy_runs:run-count",
     "tools/msa_layout_paired_sweep.py:load_periods:replay_backfill_targets",
     "tools/msa_t539_layout_paired_sweep.py:strategy_runs:run-count",
@@ -398,17 +402,17 @@ def choose(db):
 def test_pending_sites_can_shrink_but_cannot_hide_another_read() -> None:
     name = "tools/msa_extend_t539_historical.py"
     read = '    db.execute("SELECT draw_id FROM source_draws")\n'
-    existing = "def source_extension(db):\n" + read
+    existing = "def _source_extension(db):\n" + read + read
     assert _unexpected(_ReaderScan(name).scan(existing)) == []
     fixed = """
-def source_extension(db):
+def _source_extension(db):
     cutoff = draw_upper_bound(game, DrawReadMode.EXPERIMENT)
     sql = "SELECT draw_id FROM source_draws s WHERE CAST(s.draw_id AS INTEGER) <= ?"
     db.execute(sql, (cutoff,))
 """
     assert _ReaderScan(name).scan(fixed) == []
     assert _unexpected(_ReaderScan(name).scan(existing + read)) == [
-        f"{name}:source_extension:source_draws"
+        f"{name}:_source_extension:source_draws"
     ]
     assert _unexpected(_ReaderScan(name).scan(existing + "def new(db):\n" + read)) == [
         f"{name}:new:source_draws"

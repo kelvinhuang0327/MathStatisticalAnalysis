@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
+import tools.msa_fetch_official_draws as fetcher
 from tools.msa_fetch_official_draws import (
     EXPECTED_DRAW_COLUMNS,
     GAP_STARTS,
@@ -56,9 +58,11 @@ class FakeProvider:
         baseline: dict[LotteryType, tuple[Draw, ...]],
         gaps: dict[LotteryType, tuple[Draw, ...]],
         clock: FakeClock,
+        historical: dict[LotteryType, tuple[Draw, ...]] | None = None,
     ) -> None:
         self.baseline = baseline
         self.gaps = gaps
+        self.historical = historical or {}
         self.clock = clock
         self.calls: list[tuple[LotteryType, date, date]] = []
         self.request_times: list[float] = []
@@ -72,8 +76,11 @@ class FakeProvider:
     ) -> ProviderFetchResult:
         self.calls.append((lottery_type, date_from, date_to))
         self.request_times.append(self.clock.monotonic())
-        if date_from < GAP_STARTS[lottery_type]:
+        baseline_dates = tuple(row.draw_date for row in self.baseline[lottery_type])
+        if min(baseline_dates) <= date_from and date_to <= max(baseline_dates):
             source = self.baseline[lottery_type]
+        elif date_to < GAP_STARTS[lottery_type]:
+            source = self.historical.get(lottery_type, ())
         else:
             source = self.gaps[lottery_type]
         records = tuple(
@@ -202,6 +209,7 @@ def _run(
     snapshot: DatabaseSnapshot,
     output_dir: Path,
     clock: FakeClock,
+    history_start_dates: dict[LotteryType, date] | None = None,
 ) -> dict[str, object]:
     return run_staging(
         provider,
@@ -209,6 +217,7 @@ def _run(
         database_path=Path("/unused/lottolab.db"),
         output_dir=output_dir,
         today=AS_OF,
+        history_start_dates=history_start_dates,
         end_hash_reader=lambda _path: snapshot.source_sha256,
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
@@ -228,7 +237,16 @@ def test_baseline_mismatch_stops_before_gap_requests(tmp_path: Path) -> None:
     output_dir = tmp_path / "scratch" / "official-draws-stage"
 
     with pytest.raises(StageValidationError, match="last-30 baseline") as exc_info:
-        _run(provider, snapshot, output_dir, clock)
+        _run(
+            provider,
+            snapshot,
+            output_dir,
+            clock,
+            history_start_dates={
+                LotteryType.DAILY_539: date(2007, 1, 1),
+                LotteryType.POWER_LOTTO: date(2008, 1, 1),
+            },
+        )
 
     assert len(provider.calls) == 1
     assert any(
@@ -236,6 +254,106 @@ def test_baseline_mismatch_stops_before_gap_requests(tmp_path: Path) -> None:
         for anomaly in exc_info.value.anomalies
     )
     assert not (output_dir / "staged_draws.sqlite3").exists()
+
+
+def test_historical_options_fetch_from_each_requested_start_date(tmp_path: Path) -> None:
+    snapshot, baseline, gaps = _test_data()
+    historical = {
+        LotteryType.DAILY_539: (
+            _make_draw(LotteryType.DAILY_539, "114000315", date(2025, 12, 28)),
+            _make_draw(LotteryType.DAILY_539, "114000316", date(2025, 12, 30)),
+        ),
+        LotteryType.POWER_LOTTO: (
+            _make_draw(LotteryType.POWER_LOTTO, "114000103", date(2025, 12, 25)),
+            _make_draw(LotteryType.POWER_LOTTO, "114000104", date(2025, 12, 29)),
+        ),
+    }
+    clock = FakeClock()
+    provider = FakeProvider(baseline, gaps, clock, historical)
+    start_dates = {
+        LotteryType.DAILY_539: date(2025, 12, 1),
+        LotteryType.POWER_LOTTO: date(2025, 12, 1),
+    }
+
+    summary = _run(
+        provider,
+        snapshot,
+        tmp_path / "scratch" / "official-draws-stage",
+        clock,
+        history_start_dates=start_dates,
+    )
+
+    historical_calls = [
+        call
+        for call in provider.calls
+        if call[1] < min(row.draw_date for row in baseline[call[0]])
+    ]
+    assert historical_calls == [
+        (LotteryType.DAILY_539, date(2025, 12, 1), date(2025, 12, 31)),
+        (LotteryType.POWER_LOTTO, date(2025, 12, 1), date(2025, 12, 31)),
+    ]
+    lotteries = cast(dict[str, dict[str, object]], summary["lotteries"])
+    assert lotteries[LotteryType.DAILY_539.value]["fetched_count"] == 2
+    assert lotteries[LotteryType.POWER_LOTTO.value]["fetched_count"] == 2
+    assert lotteries[LotteryType.POWER_LOTTO.value]["draw_date_range"] is None
+    assert all(
+        later - earlier >= 1.0
+        for earlier, later in zip(
+            provider.request_times, provider.request_times[1:], strict=False
+        )
+    )
+
+
+def test_cli_passes_historical_start_dates_to_staging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot, baseline, gaps = _test_data()
+    provider = FakeProvider(baseline, gaps, FakeClock())
+    captured: dict[str, object] = {}
+
+    def fake_run_staging(
+        _provider: fetcher.DrawProvider,
+        _snapshot: DatabaseSnapshot,
+        *,
+        database_path: Path,
+        output_dir: Path,
+        today: date,
+        history_start_dates: Mapping[LotteryType, date] | None = None,
+    ) -> dict[str, object]:
+        captured["history_start_dates"] = history_start_dates
+        return {"staged": True}
+
+    def fake_validate_cli_paths(_database: Path, _output: Path) -> None:
+        return None
+
+    def fake_load_snapshot(_database: Path) -> DatabaseSnapshot:
+        return snapshot
+
+    monkeypatch.setattr(fetcher, "_validate_cli_paths", fake_validate_cli_paths)
+    monkeypatch.setattr(fetcher, "load_database_snapshot", fake_load_snapshot)
+    monkeypatch.setattr(fetcher, "TaiwanLotteryDrawProvider", lambda: provider)
+    monkeypatch.setattr(fetcher, "run_staging", fake_run_staging)
+
+    result = fetcher.main(
+        [
+            "--database",
+            str(tmp_path / "lottolab.db"),
+            "--output-dir",
+            str(tmp_path / ".task-data" / "_scratch" / "official-draws-stage"),
+            "--as-of",
+            AS_OF.isoformat(),
+            "--daily-539-start-date",
+            "2007-01-01",
+            "--power-lotto-start-date",
+            "2008-01-01",
+        ]
+    )
+
+    assert result == 0
+    assert captured["history_start_dates"] == {
+        LotteryType.DAILY_539: date(2007, 1, 1),
+        LotteryType.POWER_LOTTO: date(2008, 1, 1),
+    }
 
 
 def test_missing_issue_number_stops_before_staging(tmp_path: Path) -> None:

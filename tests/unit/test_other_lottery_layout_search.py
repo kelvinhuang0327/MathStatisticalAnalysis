@@ -8,6 +8,7 @@ from fractions import Fraction
 import pytest
 from tools import msa_other_lottery_layout_search as tool
 
+from lottolab.application.layout_win_probability import layout_win_probability
 from lottolab.application.other_lottery_layout_search import (
     best_known_power,
     best_known_t539,
@@ -64,7 +65,7 @@ def test_searched_539_layout_probability_is_exact_and_beats_baselines(ticket_cou
     tickets, recorded = SEARCHED_T539_LAYOUTS[ticket_count]
     assert len(tickets) == ticket_count
     for ticket in tickets:
-        assert len(set(ticket)) == 5
+        assert len(ticket) == len(set(ticket)) == 5
         assert all(1 <= number <= 39 for number in ticket)
     assert exact_t539_success_probability(tickets) == recorded
     assert recorded > _random(T539_SINGLE, ticket_count)
@@ -78,12 +79,28 @@ def test_searched_power_layout_probability_is_exact_and_beats_baselines(
     tickets, recorded = SEARCHED_POWER_LAYOUTS[ticket_count]
     assert len(tickets) == ticket_count
     for numbers, zone in tickets:
-        assert len(set(numbers)) == 6
+        assert len(numbers) == len(set(numbers)) == 6
         assert all(1 <= number <= 38 for number in numbers)
         assert 1 <= zone <= 8
     assert exact_power_success(tickets) == recorded
     assert recorded > _random(POWER_SINGLE, ticket_count)
     assert recorded >= exact_power_success(disjoint_power(6))
+
+
+def test_539_k9_improves_on_the_previous_layout() -> None:
+    tickets, recorded = SEARCHED_T539_LAYOUTS[9]
+    assert len(tickets) == len(set(tickets)) == 9
+    assert exact_t539_success_probability(tickets) == recorded == Fraction(150244, 191919)
+    assert recorded > Fraction(50080, 63973)
+    assert layout_win_probability("DAILY_539", 9).best_known == recorded
+
+
+def test_power_k9_improves_on_the_previous_layout() -> None:
+    tickets, recorded = SEARCHED_POWER_LAYOUTS[9]
+    assert len(tickets) == len(set(tickets)) == 9
+    assert exact_power_success(tickets) == recorded == Fraction(1292633, 1577532)
+    assert recorded > Fraction(6031381, 7361816)
+    assert layout_win_probability("POWER_LOTTO", 9).best_known == recorded
 
 
 def test_best_known_tables_rise_with_ticket_count_and_beat_random() -> None:

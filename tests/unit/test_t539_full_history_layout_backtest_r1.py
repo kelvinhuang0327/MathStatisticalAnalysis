@@ -12,7 +12,7 @@ from random import Random
 import pytest
 
 from lottolab.application.holdout import promotion
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_T539_LAYOUTS
+from lottolab.application.other_lottery_searched_layouts_r1 import SEARCHED_T539_LAYOUTS
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.research import t539_full_history_layout_backtest_r1 as replay
 from lottolab.research.other_lottery_layout_historical_backtest_r1 import DrawRecord

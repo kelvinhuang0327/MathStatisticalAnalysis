@@ -24,7 +24,7 @@ from lottolab.application.holdout.promotion import (
     draw_upper_bound,
     visible_history,
 )
-from lottolab.application.other_lottery_searched_layouts import (
+from lottolab.application.other_lottery_searched_layouts_r1 import (
     SEARCHED_T539_LAYOUTS,
     T539Layout,
 )

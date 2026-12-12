@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound, visible_history
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS, PowerLayout
+from lottolab.application.other_lottery_searched_layouts_r1 import (
+    SEARCHED_POWER_LAYOUTS,
+    PowerLayout,
+)
 from lottolab.domain.draws import Draw, LotteryType
 from lottolab.domain.prize_evaluation import POWER_LOTTO_PRIZE_RULE_CONTRACT, evaluate_lottery_prize
 from lottolab.research.exact_statistics import holm_bonferroni_adjusted
@@ -30,7 +33,9 @@ from lottolab.research.p638_k10_k20_layout_search_r1 import layout_probability_p
 _GAME = LotteryType.POWER_LOTTO
 _ROOT = Path(__file__).resolve().parents[3]
 _SEARCH = "docs/research/p638-k10-k20-layout-search-r1.json"
-_CATALOG = "src/lottolab/application/other_lottery_searched_layouts.py"
+# The R1 report identifies the catalog by its original path and content digest.
+_ORIGINAL_CATALOG = "src/lottolab/application/other_lottery_searched_layouts.py"
+_FROZEN_CATALOG = "src/lottolab/application/other_lottery_searched_layouts_r1.py"
 _R1_END = 114000065
 _WINDOWS = {"last_300": 300, "last_1000": 1000, "full_selection": None}
 
@@ -145,7 +150,7 @@ def fixed_layouts() -> tuple[dict[int, tuple[PowerLayout, Fraction]], dict[str, 
     raw = (_ROOT / _SEARCH).read_bytes()
     sources = {
         _SEARCH: hashlib.sha256(raw).hexdigest(),
-        _CATALOG: hashlib.sha256((_ROOT / _CATALOG).read_bytes()).hexdigest(),
+        _ORIGINAL_CATALOG: hashlib.sha256((_ROOT / _FROZEN_CATALOG).read_bytes()).hexdigest(),
     }
     layouts = {k: SEARCHED_POWER_LAYOUTS[k] for k in (8, 9)}
     for row in json.loads(raw)["results"]:

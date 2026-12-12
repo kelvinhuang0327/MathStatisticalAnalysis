@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from lottolab.application.holdout import promotion
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS
+from lottolab.application.other_lottery_searched_layouts_r1 import SEARCHED_POWER_LAYOUTS
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.research import p638_k10_k20_layout_search_r1 as layout
 from lottolab.research.p638_k10_k20_layout_search_r1 import (

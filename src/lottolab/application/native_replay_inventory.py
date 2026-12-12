@@ -13,6 +13,7 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES, BigLottoLayoutAdapter
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
@@ -95,6 +96,14 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
     "weighted_subset": (
         "src/lottolab/strategies/adapters/biglotto_causal_weighted_subset_odds.py",
+    ),
+    "layout": (
+        "src/lottolab/application/biglotto_layout_replay.py",
+        "src/lottolab/application/biglotto_structural_variants.py",
+        "src/lottolab/application/biglotto_layout_catalog.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/application/biglotto_searched_layouts.py",
+        "src/lottolab/application/b649_sealed_geometry_portfolio.py",
     ),
     "disjoint_repair": (
         "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
@@ -200,7 +209,9 @@ _NATIVE_LEGACY_FINGERPRINT_ALIASES: dict[tuple[str, str, str], str] = {
 def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
-    algorithm: Literal["renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"],
+    algorithm: Literal[
+        "renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair", "layout"
+    ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
 
@@ -210,6 +221,11 @@ def _native_implementation_fingerprint(
         raise ValueError(f"unsupported native fingerprint algorithm: {algorithm}") from exc
 
     project_root = Path(__file__).resolve().parents[3]
+    if isinstance(implementation, BigLottoLayoutAdapter):
+        parent_file = inspect.getsourcefile(implementation.parent_adapter_type)
+        if parent_file is None:
+            raise ValueError("layout parent adapter source is unavailable")
+        algorithm_sources = (*algorithm_sources, str(Path(parent_file).relative_to(project_root)))
     source_hashes: dict[str, str] = {}
     for relative_path in algorithm_sources:
         source_path = project_root / relative_path
@@ -342,6 +358,18 @@ def native_strategy_inventory(
             fingerprint_dependencies_by_strategy[te_binding.strategy.strategy_id] = (
                 runtime_dependencies
             )
+        for layout_type in LAYOUT_ADAPTER_TYPES:
+            layout = layout_type()
+            fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
+                layout, algorithm="layout"
+            )
+            layout_binding = binding_from_implementation(layout, fingerprint=fingerprint)
+            layout_id = layout_binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native BIG_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = layout_binding
+            fingerprint_sources_by_strategy[layout_id] = source_hashes
+            fingerprint_dependencies_by_strategy[layout_id] = runtime_dependencies
         for repair_adapter_type in DISJOINT_REPAIR_ADAPTER_TYPES:
             repair_implementation = _REPLAY_DISJOINT_OVERRIDES.get(
                 repair_adapter_type, repair_adapter_type

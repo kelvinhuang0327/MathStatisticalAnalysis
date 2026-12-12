@@ -3,8 +3,9 @@
 
 Reads a replay backfill database (pass a copy of the official database; it is
 opened read-only). For each strategy of the chosen lottery it takes the run
-holding the most COMPLETE periods and scores every period at the strategy's
-usual ticket count (1 to 10) with the official ranking's rule (Big Lotto counts
+holding the most COMPLETE periods through the lottery's experiment cutoff
+and scores each eligible period at the strategy's usual ticket count (1 to 10)
+with the official ranking's rule (Big Lotto counts
 普獎; 539 counts two or more matches). Losses against the exact random-ticket
 probability are aligned on the shared draws, then Hansen's SPA and the
 Romano-Wolf StepM run through the ``arch`` package.
@@ -25,7 +26,7 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
@@ -33,6 +34,7 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
+from lottolab.application.holdout import promotion
 from lottolab.application.replay_official_ranking import iid_period_probability, score_period
 from lottolab.application.spa_stepm import (
     DEFAULT_REPS,
@@ -47,24 +49,34 @@ from lottolab.application.spa_stepm import (
 LOTTERIES = ("BIG_LOTTO", "DAILY_539")
 MAX_TICKETS = 10
 
-RUNS_SQL = """
+# SQLite CAST accepts numeric prefixes, and both length and GLOB stop at NUL.
+# Apply the same predicate before counting runs and before projecting draw JSON.
+EXPERIMENT_CELLS = """
+    c.lottery_type = ? AND c.execution_status = 'COMPLETE'
+    AND typeof(c.target_draw_id) = 'text'
+    AND length(c.target_draw_id) IN (8, 9)
+    AND instr(c.target_draw_id, char(0)) = 0
+    AND c.target_draw_id NOT GLOB '*[^0-9]*'
+    AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ?
+"""
+RUNS_SQL = f"""
 SELECT c.strategy_id, c.strategy_version, rc.run_id, COUNT(*) AS cells, r.created_at
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
-WHERE c.lottery_type = ? AND c.execution_status = 'COMPLETE'
+WHERE {EXPERIMENT_CELLS}
 GROUP BY c.strategy_id, c.strategy_version, rc.run_id
 """
-CELLS_SQL = """
+CELLS_SQL = f"""
 SELECT c.cell_identity, c.target_draw_id,
        t.actual_main_numbers_json, t.actual_special_numbers_json
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_targets AS t
   ON t.run_id = rc.run_id AND t.target_draw_id = c.target_draw_id
-WHERE rc.run_id = ? AND c.lottery_type = ? AND c.strategy_id = ?
-  AND c.strategy_version = ? AND c.execution_status = 'COMPLETE'
-ORDER BY c.target_draw_date, c.target_draw_id
+WHERE rc.run_id = ? AND c.strategy_id = ? AND c.strategy_version = ?
+  AND {EXPERIMENT_CELLS}
+ORDER BY CAST(c.target_draw_id AS INTEGER)
 """
 TICKETS_SQL = (
     "SELECT main_numbers_json FROM replay_backfill_tickets "
@@ -77,10 +89,31 @@ class InputError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class ExperimentSelection:
+    """One lottery and its configured cutoff for the whole sweep."""
+
+    lottery: str
+    end: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        bound = promotion.draw_upper_bound(self.lottery, promotion.DrawReadMode.EXPERIMENT)
+        if bound is None:
+            raise InputError(f"no experiment selection_end for {self.lottery}")
+        object.__setattr__(self, "end", bound)
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyRun:
     strategy_id: str
     strategy_version: str
     run_id: str
+    selection: ExperimentSelection | None = field(default=None, repr=False, compare=False)
+
+    def cell_parameters(self, lottery: str) -> tuple[str, str, str, str, int]:
+        selection = self.selection or ExperimentSelection(lottery)
+        if lottery != selection.lottery:
+            raise InputError("run selected for a different lottery")
+        return self.run_id, self.strategy_id, self.strategy_version, lottery, selection.end
 
 
 def _numbers(raw: object, label: str) -> tuple[int, ...]:
@@ -107,13 +140,16 @@ def refuse_protected_output(path: Path) -> None:
 
 def strategy_runs(connection: sqlite3.Connection, lottery: str) -> list[StrategyRun]:
     best: dict[tuple[str, str], tuple[int, str, str]] = {}
-    for sid, version, run_id, cells, created in connection.execute(RUNS_SQL, (lottery,)):
+    selection = ExperimentSelection(lottery)
+    for sid, version, run_id, cells, created in connection.execute(
+        RUNS_SQL, (lottery, selection.end)
+    ):
         key = (str(sid), str(version))
         candidate = (int(cells), str(created), str(run_id))
         if key not in best or candidate > best[key]:
             best[key] = candidate
     return [
-        StrategyRun(strategy_id=sid, strategy_version=version, run_id=run_id)
+        StrategyRun(sid, version, run_id, selection)
         for (sid, version), (_, _, run_id) in sorted(best.items())
     ]
 
@@ -124,7 +160,7 @@ def strategy_series(
     """The strategy's wins per draw, or the reason it is left out."""
     raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...]]] = []
     for cell_identity, draw_id, main_raw, special_raw in connection.execute(
-        CELLS_SQL, (run.run_id, lottery, run.strategy_id, run.strategy_version)
+        CELLS_SQL, run.cell_parameters(lottery)
     ):
         tickets = tuple(
             _numbers(ticket_raw, "ticket main_numbers_json")
@@ -172,6 +208,22 @@ def collect(
         else:
             series.append(item)
     return series, skipped
+
+
+def aligned_sample(series: Sequence[StrategySeries]) -> AlignedLosses:
+    aligned = align(series)
+    if len(aligned.draw_ids) < 2 or not aligned.names:
+        raise InputError(
+            f"資料不足:共同期數 {len(aligned.draw_ids)},至少需要兩期與一個有變化的策略"
+        )
+    # align sorts text keys. Keep each loss row with its draw across ROC years 99/100.
+    order = sorted(range(len(aligned.draw_ids)), key=lambda i: int(aligned.draw_ids[i]))
+    return AlignedLosses(
+        tuple(aligned.draw_ids[i] for i in order),
+        aligned.names,
+        tuple(aligned.losses[i] for i in order),
+        aligned.skipped,
+    )
 
 
 def result_json(
@@ -230,7 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             refuse_protected_output(out)
         with open_read_only(cast(Path, args.database)) as connection:
             series, skipped = collect(connection, lottery)
-        aligned = align(series)
+        aligned = aligned_sample(series)
         skipped.extend(aligned.skipped)
         result = run_spa_stepm(aligned, reps=cast(int, args.reps), seed=cast(int, args.seed))
     except (OSError, sqlite3.Error, ValueError) as exc:

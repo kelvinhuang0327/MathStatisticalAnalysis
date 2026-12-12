@@ -3,8 +3,9 @@
 
 Reads a replay backfill database (pass a copy of the official database; it is
 opened read-only). For each strategy of the chosen lottery it takes the run
-holding the most COMPLETE periods, turns each period's tickets (the strategy's
-usual count, 1 to 10) into per-number probabilities and scores them against
+holding the most COMPLETE periods through the lottery's experiment cutoff,
+turns each eligible period's tickets (the strategy's usual count, 1 to 10)
+into per-number probabilities and scores them against
 the real draw. It reports the mean log-score difference from the uniform
 forecast with a 95% Newey-West interval, the one-sided Diebold-Mariano
 p-value, the Holm-adjusted p-value across all strategies, and how many remain
@@ -25,7 +26,6 @@ import sqlite3
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -43,43 +43,32 @@ from lottolab.application.per_number_log_score import (
     score_difference,
     with_holm,
 )
+from tools.msa_spa_stepm import (
+    EXPERIMENT_CELLS,
+    TICKETS_SQL,
+    StrategyRun,
+)
+from tools.msa_spa_stepm import (
+    strategy_runs as lottery_runs,
+)
 
 MAX_TICKETS = 10
 MIN_PERIODS = 30
 
-RUNS_SQL = """
-SELECT c.strategy_id, c.strategy_version, rc.run_id, COUNT(*) AS cells, r.created_at
-FROM replay_backfill_cells AS c
-JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
-JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
-WHERE c.lottery_type = ? AND c.execution_status = 'COMPLETE'
-GROUP BY c.strategy_id, c.strategy_version, rc.run_id
-"""
-CELLS_SQL = """
+CELLS_SQL = f"""
 SELECT c.cell_identity, c.target_draw_id, t.actual_main_numbers_json
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_targets AS t
   ON t.run_id = rc.run_id AND t.target_draw_id = c.target_draw_id
-WHERE rc.run_id = ? AND c.lottery_type = ? AND c.strategy_id = ?
-  AND c.strategy_version = ? AND c.execution_status = 'COMPLETE'
-ORDER BY c.target_draw_date, c.target_draw_id
+WHERE rc.run_id = ? AND c.strategy_id = ? AND c.strategy_version = ?
+  AND {EXPERIMENT_CELLS}
+ORDER BY CAST(c.target_draw_id AS INTEGER)
 """
-TICKETS_SQL = (
-    "SELECT main_numbers_json FROM replay_backfill_tickets "
-    "WHERE cell_identity = ? ORDER BY ticket_position"
-)
 
 
 class InputError(ValueError):
     pass
-
-
-@dataclass(frozen=True, slots=True)
-class StrategyRun:
-    strategy_id: str
-    strategy_version: str
-    run_id: str
 
 
 def _numbers(raw: object, label: str) -> tuple[int, ...]:
@@ -101,17 +90,10 @@ def strategy_runs(
     connection: sqlite3.Connection, game: NumberGame, strategy_ids: frozenset[str] | None
 ) -> list[StrategyRun]:
     """Each strategy version's run with the most COMPLETE cells (newest on ties)."""
-    best: dict[tuple[str, str], tuple[int, str, str]] = {}
-    for sid, version, run_id, cells, created in connection.execute(RUNS_SQL, (game.lottery_type,)):
-        key = (str(sid), str(version))
-        if strategy_ids is not None and key[0] not in strategy_ids:
-            continue
-        candidate = (int(cells), str(created), str(run_id))
-        if key not in best or candidate > best[key]:
-            best[key] = candidate
     return [
-        StrategyRun(strategy_id=sid, strategy_version=version, run_id=run_id)
-        for (sid, version), (_, _, run_id) in sorted(best.items())
+        run
+        for run in lottery_runs(connection, game.lottery_type)
+        if strategy_ids is None or run.strategy_id in strategy_ids
     ]
 
 
@@ -121,7 +103,7 @@ def load_periods(
     """(tickets, drawn) per period at the strategy's usual ticket count, and that count."""
     raw: list[tuple[tuple[tuple[int, ...], ...], tuple[int, ...]]] = []
     for cell_identity, _draw_id, main_raw in connection.execute(
-        CELLS_SQL, (run.run_id, game.lottery_type, run.strategy_id, run.strategy_version)
+        CELLS_SQL, run.cell_parameters(game.lottery_type)
     ):
         tickets = tuple(
             _numbers(ticket_raw, "ticket main_numbers_json")
@@ -221,8 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if not results and not skipped:
-        print(f"error: no COMPLETE {game.lottery_type} cells", file=sys.stderr)
+    if not results:
+        reasons = ", ".join(f"{run.strategy_id}: {reason}" for run, reason in skipped)
+        detail = reasons or f"no COMPLETE {game.lottery_type} cells in selection"
+        print(f"error: 資料不足: {detail}", file=sys.stderr)
         return 2
     if args.table:
         print(format_table(game, results, skipped))

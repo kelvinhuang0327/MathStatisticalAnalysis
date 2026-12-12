@@ -5,13 +5,19 @@ import math
 import random
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from tests.unit.test_spa_stepm import experiment_boundaries as experiment_boundaries
+from tests.unit.test_spa_stepm import selection_database, selection_ids
 from tools import msa_per_number_log_score as tool
 
+from lottolab.application.holdout import promotion
 from lottolab.application.per_number_log_score import (
     BIG_LOTTO,
     DAILY_539,
+    LogScoreResult,
+    NumberGame,
     evaluate,
     forecast,
     holm_adjust,
@@ -111,14 +117,14 @@ def _database(path: Path, lottery: str, pool: int, drawn: int, periods: int) -> 
     for number, main in enumerate(draws):
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES ('run-a', ?, ?, '[]')",
-            (str(number), json.dumps(main)),
+            (str(99_000_001 + number), json.dumps(main)),
         )
     for strategy, ticket_count in {"oracle": 1, "random": 3, "short": 2}.items():
         for number in range(periods if strategy != "short" else 5):
             cell = f"{strategy}-{number}"
             connection.execute(
                 "INSERT INTO replay_backfill_cells VALUES (?, ?, ?, 'v1', ?, ?, 'COMPLETE')",
-                (cell, lottery, strategy, str(number), f"2025-{number:05d}"),
+                (cell, lottery, strategy, str(99_000_001 + number), f"2025-{number:05d}"),
             )
             connection.execute("INSERT INTO replay_backfill_run_cells VALUES ('run-a', ?)", (cell,))
             for position in range(ticket_count):
@@ -163,3 +169,59 @@ def test_tool_never_writes(tmp_path: Path) -> None:
     before = database.read_bytes()
     tool.main(["--database", str(database)])
     assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("game", [BIG_LOTTO, DAILY_539])
+def test_selection_keeps_period_scores_and_dm_holm_inputs(tmp_path: Path, game: NumberGame) -> None:
+    lottery = game.lottery_type
+    ids = selection_ids(lottery)
+    main = tuple(range(1, game.drawn + 1))
+    miss = tuple(range(11, 11 + game.drawn))
+    expected = [
+        log_score(forecast([main if i % 3 == 0 else miss], game), main) - uniform_log_score(game)
+        for i in range(len(ids))
+    ]
+
+    def sample(database: Path) -> list[LogScoreResult]:
+        with tool.open_read_only(database) as connection:
+            runs = tool.strategy_runs(connection, game, frozenset({"candidate"}))
+            assert [(r.strategy_id, r.run_id) for r in runs] == [("candidate", "A")]
+            periods, count = tool.load_periods(connection, game, runs[0])
+            assert count == 1
+            assert [score_difference(t, d, game) for t, d in periods] == expected
+            with patch.object(tool, "evaluate", wraps=evaluate) as dm:
+                results, skipped = tool.score_all(connection, game)
+            assert not skipped
+            assert dm.call_args_list[0].args == ("candidate", "v1", 1, expected)
+            peer = [
+                score_difference([main if i % 4 == 0 else miss], main, game)
+                for i in range(2, len(ids))
+            ]
+            assert dm.call_args_list[1].args == ("peer", "v1", 1, peer)
+            assert {r.strategy_id: r.periods for r in results} == {
+                "candidate": len(ids),
+                "peer": len(ids) - 2,
+            }
+            return results
+
+    clean = sample(selection_database(tmp_path / "clean.db", lottery, future=False))
+    assert sample(selection_database(tmp_path / "later.db", lottery, future=True)) == clean
+    assert (
+        sample(selection_database(tmp_path / "bad.db", lottery, future=True, corrupt=True)) == clean
+    )
+
+
+def test_log_score_does_not_report_zero_significance_for_insufficient_data(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = _database(tmp_path / "short.db", "BIG_LOTTO", 49, 6, periods=29)
+    assert tool.main(["--database", str(database)]) == 2
+    captured = capsys.readouterr()
+    assert "資料不足" in captured.err and "29" in captured.err
+    assert not captured.out
+
+
+def test_missing_selection_end_stops_log_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(promotion, "load_boundaries", lambda: dict[str, object]())
+    with sqlite3.connect(":memory:") as connection, pytest.raises(ValueError, match="BIG_LOTTO"):
+        tool.score_all(connection, BIG_LOTTO)

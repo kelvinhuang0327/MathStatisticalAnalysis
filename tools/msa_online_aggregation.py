@@ -70,7 +70,7 @@ def strategy_periods(
     """The strategy's tickets per draw at its usual ticket count, or why it is left out."""
     raw: list[Period] = []
     for cell_identity, draw_id, main_raw, special_raw in connection.execute(
-        CELLS_SQL, (run.run_id, lottery, run.strategy_id, run.strategy_version)
+        CELLS_SQL, run.cell_parameters(lottery)
     ):
         tickets = tuple(
             _numbers(ticket_raw, "ticket main_numbers_json")

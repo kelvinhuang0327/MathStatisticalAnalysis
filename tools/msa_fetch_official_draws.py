@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -21,6 +21,7 @@ from lottolab.application.draw_automation import ProviderDrawRecord, ProviderFet
 from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash
 from lottolab.infrastructure.taiwan_lottery_draw_provider import (
+    MAX_PAGE_SIZE,
     PROVIDER_ID,
     TaiwanLotteryDrawProvider,
 )
@@ -155,6 +156,7 @@ class StageValidationError(RuntimeError):
 class StagePlan:
     records_by_lottery: dict[LotteryType, tuple[Draw, ...]]
     checks_by_lottery: dict[LotteryType, dict[str, object]]
+    requested_date_ranges: dict[LotteryType, tuple[date, date] | None]
     baseline_counts: dict[LotteryType, int]
     request_count: int
     provider_version: str
@@ -424,18 +426,30 @@ def _baseline_mismatches(
     return anomalies
 
 
-def _next_draw_number(draw_number: str) -> str | None:
-    match = re.fullmatch(r"(?P<year>\d{3})(?P<sequence>\d{6})", draw_number)
+def _next_draw_number(
+    draw_number: str,
+    *,
+    previous_draw_date: date | None = None,
+    next_draw_date: date | None = None,
+) -> str | None:
+    match = re.fullmatch(r"(?P<year>\d{2,4})(?P<sequence>\d{6})", draw_number)
     if match is None:
         return None
-    year = int(match.group("year"))
+    year_text = match.group("year")
+    year = int(year_text)
     sequence = int(match.group("sequence"))
+    if (
+        previous_draw_date is not None
+        and next_draw_date is not None
+        and previous_draw_date.year != next_draw_date.year
+    ):
+        next_year = next_draw_date.year - 1911
+        return f"{next_year:0{max(len(year_text), len(str(next_year)))}d}000001"
     if sequence < 999_999:
-        sequence += 1
-    else:
-        year += 1
-        sequence = 1
-    return f"{year:03d}{sequence:06d}"
+        return f"{year_text}{sequence + 1:06d}"
+    next_year = year + 1
+    year_width = max(len(year_text), len(str(next_year)))
+    return f"{next_year:0{year_width}d}000001"
 
 
 def _record_number_errors(record: Draw) -> list[str]:
@@ -675,14 +689,159 @@ def _validate_gap_records(
     return checks, anomalies
 
 
+def _history_date_ranges(start: date, end: date) -> tuple[tuple[date, date], ...]:
+    """Split historical requests by calendar year so each API page stays bounded."""
+
+    return tuple(
+        (
+            max(start, date(year, 1, 1)),
+            min(end, date(year, 12, 31)),
+        )
+        for year in range(start.year, end.year + 1)
+    )
+
+
+def _validate_history_records(
+    lottery_type: LotteryType,
+    records: tuple[Draw, ...],
+    *,
+    date_from: date,
+    date_to: date,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Validate a bounded historical range without assuming every scheduled day ran."""
+
+    anomalies: list[dict[str, object]] = []
+    sorted_records = tuple(
+        sorted(records, key=lambda record: (record.draw_date, record.draw_number))
+    )
+    if not sorted_records:
+        return (
+            {
+                "periods_continuous": False,
+                "duplicate_draw_numbers": 0,
+                "duplicate_draw_dates": 0,
+                "draw_dates_reasonable": False,
+                "number_range_errors": 0,
+                "database_overlaps": 0,
+            },
+            [{"lottery": lottery_type.value, "kind": "empty_history_result"}],
+        )
+
+    number_counts = Counter(record.draw_number for record in sorted_records)
+    duplicate_numbers = sorted(number for number, count in number_counts.items() if count > 1)
+    for draw_number in duplicate_numbers:
+        anomalies.append(
+            {
+                "lottery": lottery_type.value,
+                "kind": "duplicate_draw_number",
+                "draw_number": draw_number,
+                "count": number_counts[draw_number],
+            }
+        )
+
+    date_counts = Counter(record.draw_date.isoformat() for record in sorted_records)
+    duplicate_dates = sorted(day for day, count in date_counts.items() if count > 1)
+    for draw_day in duplicate_dates:
+        anomalies.append(
+            {
+                "lottery": lottery_type.value,
+                "kind": "duplicate_draw_date",
+                "draw_date": draw_day,
+                "count": date_counts[draw_day],
+            }
+        )
+
+    number_range_errors = 0
+    date_errors = 0
+    period_errors = 0
+    previous: Draw | None = None
+    for record in sorted_records:
+        number_errors = _record_number_errors(record)
+        if number_errors:
+            number_range_errors += len(number_errors)
+            anomalies.append(
+                {
+                    "lottery": lottery_type.value,
+                    "kind": "invalid_numbers",
+                    "draw_number": record.draw_number,
+                    "fields": number_errors,
+                }
+            )
+
+        if not date_from <= record.draw_date <= date_to:
+            date_errors += 1
+            anomalies.append(
+                {
+                    "lottery": lottery_type.value,
+                    "kind": "draw_date_out_of_range",
+                    "draw_number": record.draw_number,
+                    "draw_date": record.draw_date.isoformat(),
+                }
+            )
+        # Historical official results include special draws outside today's
+        # weekday schedule. This path retains date bounds and ordering checks.
+
+        if previous is not None:
+            if record.draw_date <= previous.draw_date:
+                period_errors += 1
+                anomalies.append(
+                    {
+                        "lottery": lottery_type.value,
+                        "kind": "draw_dates_not_increasing",
+                        "previous_draw_number": previous.draw_number,
+                        "draw_number": record.draw_number,
+                    }
+                )
+            expected_next = _next_draw_number(
+                previous.draw_number,
+                previous_draw_date=previous.draw_date,
+                next_draw_date=record.draw_date,
+            )
+            if expected_next is None or record.draw_number != expected_next:
+                period_errors += 1
+                anomalies.append(
+                    {
+                        "lottery": lottery_type.value,
+                        "kind": "non_continuous_period",
+                        "previous_draw_number": previous.draw_number,
+                        "expected_draw_number": expected_next,
+                        "observed_draw_number": record.draw_number,
+                    }
+                )
+        previous = record
+
+    return (
+        {
+            "periods_continuous": period_errors == 0,
+            "duplicate_draw_numbers": len(duplicate_numbers),
+            "duplicate_draw_dates": len(duplicate_dates),
+            "draw_dates_reasonable": date_errors == 0,
+            "number_range_errors": number_range_errors,
+            "database_overlaps": 0,
+        },
+        anomalies,
+    )
+
+
 def collect_and_validate(
     provider: DrawProvider,
     snapshot: DatabaseSnapshot,
     *,
     today: date,
+    history_start_dates: Mapping[LotteryType, date] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> StagePlan:
+    history_starts = dict(history_start_dates or {})
+    supported_history_types = {
+        LotteryType.DAILY_539,
+        LotteryType.POWER_LOTTO,
+    }
+    unsupported_history_types = history_starts.keys() - supported_history_types
+    if unsupported_history_types:
+        names = sorted(lottery_type.value for lottery_type in unsupported_history_types)
+        raise ValueError(f"historical start dates are unsupported for: {', '.join(names)}")
+
     throttled = _ThrottledProvider(
         provider,
         sleep_fn=sleep_fn,
@@ -690,6 +849,7 @@ def collect_and_validate(
     )
     baseline_counts: dict[LotteryType, int] = {}
     baseline_anomalies: list[dict[str, object]] = []
+    provider_version: str | None = None
 
     for lottery_type in LOTTERY_ORDER:
         expected = snapshot.known_last_30[lottery_type]
@@ -699,6 +859,8 @@ def collect_and_validate(
             date_from=expected_ordered[0].draw_date,
             date_to=expected_ordered[-1].draw_date,
         )
+        if provider_version is None:
+            provider_version = response.provider_version
         observed = _provider_draws(response, lottery_type)
         baseline_counts[lottery_type] = len(observed)
         baseline_anomalies.extend(
@@ -709,11 +871,120 @@ def collect_and_validate(
 
     records_by_lottery: dict[LotteryType, tuple[Draw, ...]] = {}
     checks_by_lottery: dict[LotteryType, dict[str, object]] = {}
+    requested_date_ranges: dict[LotteryType, tuple[date, date] | None] = {}
     gap_anomalies: list[dict[str, object]] = []
-    provider_version: str | None = None
 
     for lottery_type in LOTTERY_ORDER:
+        history_start = history_starts.get(lottery_type)
+        if history_start is not None:
+            history_end = min(
+                today,
+                date(GAP_STARTS[lottery_type].year - 1, 12, 31),
+            )
+            if history_start > history_end:
+                raise ValueError(
+                    f"{lottery_type.value} history start must not be after "
+                    f"{history_end.isoformat()}"
+                )
+            requested_date_ranges[lottery_type] = (history_start, history_end)
+            history_records: list[Draw] = []
+            history_anomalies: list[dict[str, object]] = []
+            history_started = False
+            for window_start, window_end in _history_date_ranges(
+                history_start, history_end
+            ):
+                response = throttled.fetch(
+                    lottery_type=lottery_type,
+                    date_from=window_start,
+                    date_to=window_end,
+                )
+                window_records = _provider_draws(response, lottery_type)
+                if len(window_records) >= MAX_PAGE_SIZE:
+                    history_anomalies.append(
+                        {
+                            "lottery": lottery_type.value,
+                            "kind": "history_page_limit_reached",
+                            "date_from": window_start.isoformat(),
+                            "date_to": window_end.isoformat(),
+                        }
+                    )
+                if not window_records and history_started:
+                    history_anomalies.append(
+                        {
+                            "lottery": lottery_type.value,
+                            "kind": "empty_history_window",
+                            "date_from": window_start.isoformat(),
+                            "date_to": window_end.isoformat(),
+                        }
+                    )
+                if window_records:
+                    history_started = True
+                history_records.extend(window_records)
+
+            if history_anomalies:
+                raise StageValidationError("historical data", history_anomalies)
+
+            records = tuple(
+                sorted(history_records, key=lambda row: (row.draw_date, row.draw_number))
+            )
+            records_by_lottery[lottery_type] = records
+            checks, anomalies = _validate_history_records(
+                lottery_type,
+                records,
+                date_from=history_start,
+                date_to=history_end,
+            )
+            checks_by_lottery[lottery_type] = checks
+            gap_anomalies.extend(anomalies)
+            continue
+
+        if history_starts and (
+            lottery_type in history_starts
+            or snapshot.existing_gap_draw_numbers[lottery_type]
+        ):
+            records_by_lottery[lottery_type] = ()
+            checks_by_lottery[lottery_type] = {
+                "periods_continuous": True,
+                "duplicate_draw_numbers": 0,
+                "duplicate_draw_dates": 0,
+                "draw_dates_reasonable": True,
+                "number_range_errors": 0,
+                "database_overlaps": 0,
+                "current_gap_not_requested_in_history_stage": True,
+            }
+            if lottery_type is LotteryType.BIG_LOTTO:
+                baseline_by_number = {
+                    record.draw_number: record
+                    for record in snapshot.known_last_30[lottery_type]
+                }
+                if set(PR511_BIG_LOTTO).issubset(baseline_by_number):
+                    matches = 0
+                    for draw_number, expected in PR511_BIG_LOTTO.items():
+                        expected_date, expected_main, expected_special = expected
+                        actual = baseline_by_number[draw_number]
+                        if (
+                            actual.draw_date == expected_date
+                            and actual.main_numbers == expected_main
+                            and actual.special_numbers == expected_special
+                        ):
+                            matches += 1
+                        else:
+                            gap_anomalies.append(
+                                {
+                                    "lottery": lottery_type.value,
+                                    "kind": "pr511_draw_mismatch",
+                                    "draw_number": draw_number,
+                                }
+                            )
+                    checks_by_lottery[lottery_type]["pr511_expected_draws"] = len(
+                        PR511_BIG_LOTTO
+                    )
+                    checks_by_lottery[lottery_type]["pr511_matched_draws"] = matches
+            requested_date_ranges[lottery_type] = None
+            continue
+
         date_from = GAP_STARTS[lottery_type]
+        requested_date_ranges[lottery_type] = (date_from, today)
         if date_from > today:
             records_by_lottery[lottery_type] = ()
             checks_by_lottery[lottery_type] = {
@@ -757,6 +1028,7 @@ def collect_and_validate(
     return StagePlan(
         records_by_lottery=records_by_lottery,
         checks_by_lottery=checks_by_lottery,
+        requested_date_ranges=requested_date_ranges,
         baseline_counts=baseline_counts,
         request_count=throttled.request_count,
         provider_version=provider_version or "not-requested",
@@ -797,7 +1069,13 @@ def _write_staged_database(
             raise ValueError("staged draws table columns differ from the source schema")
 
         for lottery_type in LOTTERY_ORDER:
-            records = snapshot.known_last_30[lottery_type] + plan.records_by_lottery[lottery_type]
+            records = tuple(
+                sorted(
+                    snapshot.known_last_30[lottery_type]
+                    + plan.records_by_lottery[lottery_type],
+                    key=lambda record: (record.draw_date, record.draw_number),
+                )
+            )
             run_id = f"official-draws-stage-{lottery_type.value}-{today.isoformat()}"
             record_digest = _records_digest(records)
             first_number = records[0].draw_number if records else None
@@ -892,6 +1170,11 @@ def _build_summary(
                 key=lambda record: (record.draw_date, record.draw_number),
             )
         )
+        requested_range = plan.requested_date_ranges[lottery_type]
+        is_historical_range = (
+            requested_range is not None
+            and requested_range[0] < GAP_STARTS[lottery_type]
+        )
         lottery_summaries[lottery_type.value] = {
             "fetched_count": len(records),
             "draw_number_range": (
@@ -899,13 +1182,14 @@ def _build_summary(
             ),
             "draw_date_range": (
                 [records[0].draw_date.isoformat(), records[-1].draw_date.isoformat()]
-                if records
+                if records and not is_historical_range
                 else None
             ),
-            "requested_date_range": [
-                GAP_STARTS[lottery_type].isoformat(),
-                today.isoformat(),
-            ],
+            "requested_date_range": (
+                [value.isoformat() for value in requested_range]
+                if requested_range is not None
+                else None
+            ),
             "checks": plan.checks_by_lottery[lottery_type],
             "anomalies": [],
         }
@@ -969,6 +1253,7 @@ def run_staging(
     database_path: Path,
     output_dir: Path,
     today: date,
+    history_start_dates: Mapping[LotteryType, date] | None = None,
     end_hash_reader: Callable[[Path], str] = hash_readonly_database,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
@@ -977,6 +1262,7 @@ def run_staging(
         provider,
         snapshot,
         today=today,
+        history_start_dates=history_start_dates,
         sleep_fn=sleep_fn,
         monotonic_fn=monotonic_fn,
     )
@@ -1022,8 +1308,12 @@ def run_staging(
         lotteries = cast(dict[str, object], summary["lotteries"])
         lottery_summary = cast(dict[str, object], lotteries[lottery_type.value])
         lottery_summary["staged_count"] = BASELINE_SIZE + len(plan.records_by_lottery[lottery_type])
-        staged_records = (
-            snapshot.known_last_30[lottery_type] + plan.records_by_lottery[lottery_type]
+        staged_records = tuple(
+            sorted(
+                snapshot.known_last_30[lottery_type]
+                + plan.records_by_lottery[lottery_type],
+                key=lambda record: (record.draw_date, record.draw_number),
+            )
         )
         lottery_summary["staged_draw_number_range"] = [
             staged_records[0].draw_number, staged_records[-1].draw_number
@@ -1054,6 +1344,26 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=date.fromisoformat,
         help="optional YYYY-MM-DD date; defaults to the current Asia/Taipei date",
     )
+    parser.add_argument(
+        "--daily-539-start-date",
+        type=date.fromisoformat,
+        help=(
+            "optional YYYY-MM-DD start for DAILY_539 history; fetches through "
+            "the end of the calendar year before its current gap window; selected "
+            "games use history mode, while other games with populated current gaps "
+            "skip duplicate gap requests"
+        ),
+    )
+    parser.add_argument(
+        "--power-lotto-start-date",
+        type=date.fromisoformat,
+        help=(
+            "optional YYYY-MM-DD start for POWER_LOTTO history; fetches through "
+            "the end of the calendar year before its current gap window; selected "
+            "games use history mode, while other games with populated current gaps "
+            "skip duplicate gap requests"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1063,12 +1373,21 @@ def main(argv: list[str] | None = None) -> int:
         _validate_cli_paths(args.database, args.output_dir)
         today = args.as_of or datetime.now(ZoneInfo("Asia/Taipei")).date()
         snapshot = load_database_snapshot(args.database)
+        history_start_dates = {
+            lottery_type: start_date
+            for lottery_type, start_date in (
+                (LotteryType.DAILY_539, args.daily_539_start_date),
+                (LotteryType.POWER_LOTTO, args.power_lotto_start_date),
+            )
+            if start_date is not None
+        }
         summary = run_staging(
             TaiwanLotteryDrawProvider(),
             snapshot,
             database_path=args.database,
             output_dir=args.output_dir,
             today=today,
+            history_start_dates=history_start_dates,
         )
     except StageValidationError as exc:
         print(f"STOP: {exc}", file=sys.stderr)

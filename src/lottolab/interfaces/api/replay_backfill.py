@@ -22,6 +22,7 @@ from fastapi import APIRouter, FastAPI, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from lottolab.application.ranking_family_verdict import family_verdict
 from lottolab.application.replay_main_three_reference import (
     MAIN_THREE_EVENT,
     main_three_baseline,
@@ -123,6 +124,14 @@ class OfficialRankingRow(BaseModel):
             "Display only."
         ),
     )
+    merged_into: str | None = Field(
+        default=None,
+        description="Target strategy when this row is a duplicate alias; such rows are not ranked.",
+    )
+    zero_predictive_gain: bool = Field(
+        default=False,
+        description="True when the shrunk predictive gain is zero. Display only.",
+    )
     unknown_reason: str | None
     rank: int | None
 
@@ -142,6 +151,36 @@ class OfficialRankingRunDiagnostic(BaseModel):
     rank: None = None
 
 
+class OfficialRankingBestTested(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    strategy_id: str
+    strategy_name: str
+    ticket_count: int | None
+    predictive_gain: float | None
+    p_value: float
+    p_holm: float
+
+
+class OfficialRankingFamilyVerdict(BaseModel):
+    """Does any ranked strategy beat random tickets? Display only; ranks are unchanged."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    verdict: Literal["PREDICTION_SIGNIFICANT", "LAYOUT_ONLY", "NO_EDGE", "NOT_ENOUGH_DATA"]
+    alpha: float
+    ranked: int = Field(description="Ranked rows on this page (the tested family).")
+    layout_above_random: int = Field(
+        description="Ranked rows whose exact expectation is above the random baseline."
+    )
+    tested: int = Field(description="Ranked rows with a predictive-gain p-value.")
+    holm_significant: int = Field(
+        description="Rows whose wins beat their exact expectation after Holm over the page."
+    )
+    bh_significant: int = Field(description="The same after Benjamini-Hochberg (looser).")
+    best: OfficialRankingBestTested | None
+
+
 class OfficialRankingResponse(BaseModel):
     lottery_type: LotteryType
     window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
@@ -150,6 +189,7 @@ class OfficialRankingResponse(BaseModel):
     run_diagnostics: list[OfficialRankingRunDiagnostic] = Field(
         default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
     )
+    family_verdict: OfficialRankingFamilyVerdict | None = None
 
 
 class ReplayBackfillBindingSourceView(BaseModel):
@@ -779,9 +819,11 @@ def create_replay_backfill_router(
                 for item in load_replay_strategy_inventory().items
                 if item.lottery_type == lottery_type
             }
-            with store.official_ranking_snapshot(
-                lottery_type.value, window
-            ) as (targets, cells, lineage_resolutions):
+            with store.official_ranking_snapshot(lottery_type.value, window) as (
+                targets,
+                cells,
+                lineage_resolutions,
+            ):
                 run_diagnostics: list[JsonObject] = []
                 items = aggregate_ranking(
                     lottery_type.value,
@@ -798,6 +840,7 @@ def create_replay_backfill_router(
                 "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
                 "items": items,
                 "run_diagnostics": run_diagnostics,
+                "family_verdict": family_verdict(items),
             }
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")

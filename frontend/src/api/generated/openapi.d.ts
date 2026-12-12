@@ -4416,12 +4416,31 @@ export interface components {
           "portfolio_formula": string
           "hit_state_weights": Array<Record<string, unknown>>
         }
+    "OfficialRankingBestTested": {
+          "strategy_id": string
+          "strategy_name": string
+          "ticket_count": number | null
+          "predictive_gain": number | null
+          "p_value": number
+          "p_holm": number
+        }
+    "OfficialRankingFamilyVerdict": {
+          "verdict": "PREDICTION_SIGNIFICANT" | "LAYOUT_ONLY" | "NO_EDGE" | "NOT_ENOUGH_DATA"
+          "alpha": number
+          "ranked": number
+          "layout_above_random": number
+          "tested": number
+          "holm_significant": number
+          "bh_significant": number
+          "best": components['schemas']["OfficialRankingBestTested"] | null
+        }
     "OfficialRankingResponse": {
           "lottery_type": components['schemas']["LotteryType"]
           "window": "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
           "baseline_policy": string
           "items": Array<components['schemas']["OfficialRankingRow"]>
           "run_diagnostics"?: Array<components['schemas']["OfficialRankingRunDiagnostic"]>
+          "family_verdict"?: components['schemas']["OfficialRankingFamilyVerdict"] | null
         }
     "OfficialRankingRow": {
           "strategy_id": string
@@ -4456,6 +4475,8 @@ export interface components {
           "predictive_gain_p_holm"?: number | null
           "predictive_gain_shrunk"?: number | null
           "minimum_detectable_gain"?: number | null
+          "merged_into"?: string | null
+          "zero_predictive_gain"?: boolean
           "unknown_reason": string | null
           "rank": number | null
         }

@@ -17,6 +17,7 @@ from math import comb
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.other_lottery_searched_layouts import (
     SEARCHED_POWER_LAYOUTS,
     SEARCHED_T539_LAYOUTS,
@@ -101,7 +102,7 @@ def open_readonly_database(database: Path) -> sqlite3.Connection:
 
 
 def load_draws(database: Path) -> dict[LotteryType, tuple[DrawRecord, ...]]:
-    """Read both supported draw histories without modifying the database."""
+    """Read each lottery through its inclusive experiment selection end."""
     connection = open_readonly_database(database)
     grouped: dict[LotteryType, list[DrawRecord]] = {lottery: [] for lottery in _LOTTERIES}
     try:
@@ -120,16 +121,31 @@ def load_draws(database: Path) -> dict[LotteryType, tuple[DrawRecord, ...]]:
             }
             if not required <= columns:
                 raise ValueError("draw database does not have the required draws columns")
-            rows = connection.execute(
-                """
-                SELECT lottery_type, draw_number, draw_date,
-                       main_numbers_json, special_numbers_json
-                FROM draws
-                WHERE lottery_type IN (?, ?)
-                ORDER BY lottery_type, draw_date, CAST(draw_number AS INTEGER)
-                """,
-                tuple(lottery.value for lottery in _LOTTERIES),
-            ).fetchall()
+            rows: list[sqlite3.Row] = []
+            for lottery in _LOTTERIES:
+                end = draw_upper_bound(lottery.value, DrawReadMode.EXPERIMENT)
+                if end is None:
+                    raise ValueError(f"experiment draw limit required for {lottery.value}")
+                # CAST accepts numeric prefixes. SQLite length/GLOB stop at embedded NUL.
+                rows.extend(
+                    connection.execute(
+                        """
+                        SELECT lottery_type, draw_number, draw_date,
+                               main_numbers_json, special_numbers_json
+                        FROM draws
+                        WHERE lottery_type = ?
+                          AND typeof(draw_number) = 'text'
+                          AND length(draw_number) IN (8, 9)
+                          AND instr(draw_number, char(0)) = 0
+                          AND draw_number NOT GLOB '*[^0-9]*'
+                          AND substr(draw_number, 1, 1) <> '0'
+                          AND substr(draw_number, -6) <> '000000'
+                          AND CAST(draw_number AS INTEGER) <= ?
+                        ORDER BY draw_date, CAST(draw_number AS INTEGER)
+                        """,
+                        (lottery.value, end),
+                    )
+                )
             for row in rows:
                 lottery = LotteryType(_text(row["lottery_type"], "lottery_type"))
                 draw_number = _text(row["draw_number"], "draw_number")
@@ -185,11 +201,11 @@ def _missing_issue_count(draws: Sequence[DrawRecord]) -> int:
     by_year: dict[str, list[int]] = {}
     for draw in draws:
         issue = draw.draw_number
-        if len(issue) != 9 or not issue.isascii() or not issue.isdigit():
+        if len(issue) not in (8, 9) or not issue.isascii() or not issue.isdigit():
             raise ValueError(
-                "draw issue numbers must contain a three-digit year and six-digit serial"
+                "draw issue numbers must contain a two- or three-digit year and six-digit serial"
             )
-        by_year.setdefault(issue[:3], []).append(int(issue[3:]))
+        by_year.setdefault(issue[:-6], []).append(int(issue[-6:]))
     missing = 0
     for serials in by_year.values():
         unique = set(serials)

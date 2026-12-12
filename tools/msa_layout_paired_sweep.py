@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired full-history acceptance of every Big Lotto strategy's structural variant.
+"""Paired selection-period acceptance of every Big Lotto strategy's structural variant.
 
 Plan task N2. Reads a replay backfill database (pass a copy of the official
 database, opened read-only). For every Big Lotto strategy with 1 to 10 tickets
@@ -19,11 +19,19 @@ Two checks per strategy:
 
 McNemar's exact p-value on the discordant periods is reported beside them.
 
+Plan task T35 adds a third, stricter view: an original is *dominated* by its
+own structural variant when, period by period, the variant's exact win
+probability is never lower and is higher at least once. ``--dominated`` lists
+only those strategies, i.e. the originals that a bettor never has a reason to
+prefer over their ``_layout`` variant.
+
 Usage:
     msa_layout_paired_sweep.py --database COPY.db [--strategy-id ID ...] [--table]
+        [--dominated]
 
 Exit code 0 when every strategy passes both checks, 1 when any fails, 2 when the
-input is unusable. Nothing is written.
+input is unusable (with ``--dominated``: 0 unless the input is unusable).
+Nothing is written.
 """
 
 from __future__ import annotations
@@ -50,6 +58,7 @@ from lottolab.application.biglotto_layout_catalog import (
     random_win_probability,
     remap_to_best_known_layout,
 )
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.layout_paired_backtest import (
     PairedPeriod,
     mcnemar_exact_p_value,
@@ -61,24 +70,34 @@ MAX_TICKETS = 10
 TOTAL_OUTCOMES = 601_304_088  # C(49,6) main draws x 43 specials
 Z_LIMIT = 3.0
 
-RUNS_SQL = """
+LOTTERY = "BIG_LOTTO"
+# SQLite casts numeric prefixes, and both length() and GLOB stop at an embedded NUL.
+_ELIGIBLE_CELL = """
+c.lottery_type = ? AND c.execution_status = 'COMPLETE'
+  AND typeof(c.target_draw_id) IN ('text', 'integer')
+  AND length(c.target_draw_id) IN (8, 9)
+  AND instr(c.target_draw_id, char(0)) = 0
+  AND c.target_draw_id NOT GLOB '*[^0-9]*'
+  AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ?
+"""
+RUNS_SQL = f"""
 SELECT c.strategy_id, c.strategy_version, rc.run_id, COUNT(*) AS cells, r.created_at
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
-WHERE c.lottery_type = 'BIG_LOTTO' AND c.execution_status = 'COMPLETE'
+WHERE {_ELIGIBLE_CELL}
 GROUP BY c.strategy_id, c.strategy_version, rc.run_id
 """
-CELLS_SQL = """
+CELLS_SQL = f"""
 SELECT c.cell_identity, c.target_draw_id,
        t.actual_main_numbers_json, t.actual_special_numbers_json
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_targets AS t
   ON t.run_id = rc.run_id AND t.target_draw_id = c.target_draw_id
-WHERE rc.run_id = ? AND c.lottery_type = 'BIG_LOTTO' AND c.strategy_id = ?
-  AND c.strategy_version = ? AND c.execution_status = 'COMPLETE'
-ORDER BY c.target_draw_date, c.target_draw_id
+WHERE rc.run_id = ? AND c.strategy_id = ? AND c.strategy_version = ?
+  AND {_ELIGIBLE_CELL}
+ORDER BY CAST(c.target_draw_id AS INTEGER)
 """
 TICKETS_SQL = (
     "SELECT main_numbers_json FROM replay_backfill_tickets "
@@ -113,6 +132,14 @@ class SweepRow:
     original_expected: Fraction
     structural_expected: Fraction
     random_probability: Fraction
+    # Periods where the structural variant's exact probability is below / above the original's.
+    periods_structural_lower: int = 0
+    periods_structural_higher: int = 0
+
+    @property
+    def dominated(self) -> bool:
+        """The original is never better and at least once worse than its structural variant."""
+        return self.periods_structural_lower == 0 and self.periods_structural_higher > 0
 
     @property
     def original_rate(self) -> float:
@@ -171,12 +198,21 @@ def open_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _selection_parameters() -> tuple[str, int]:
+    selection_end = draw_upper_bound(LOTTERY, DrawReadMode.EXPERIMENT)
+    if selection_end is None:
+        raise InputError(f"no selection end configured for {LOTTERY}")
+    return LOTTERY, selection_end
+
+
 def strategy_runs(
     connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
 ) -> list[StrategyRun]:
-    """Each strategy version's run with the most COMPLETE cells (newest on ties)."""
+    """Most COMPLETE cells in the selection period per strategy version (newest on ties)."""
     best: dict[tuple[str, str], tuple[int, str, str]] = {}
-    for strategy_id, version, run_id, cells, created in connection.execute(RUNS_SQL):
+    for strategy_id, version, run_id, cells, created in connection.execute(
+        RUNS_SQL, _selection_parameters()
+    ):
         key = (str(strategy_id), str(version))
         if strategy_ids is not None and key[0] not in strategy_ids:
             continue
@@ -195,7 +231,7 @@ def load_periods(
     """Periods at the strategy's usual ticket count, that count, and periods skipped."""
     raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...]]] = []
     for cell_identity, draw_id, main_raw, special_raw in connection.execute(
-        CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version)
+        CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version, *_selection_parameters())
     ):
         tickets = tuple(
             _numbers(ticket_raw, "ticket main_numbers_json")
@@ -239,6 +275,7 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
     original_won = structural_won = only_original = only_structural = 0
     original_expected = Fraction()
     structural_expected = Fraction()
+    lower = higher = 0
     for period in periods:
         structural = remap_to_best_known_layout(period.tickets, OFFICIAL_ANY_PRIZE)
         original_win = portfolio_wins(
@@ -251,8 +288,12 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
         structural_won += structural_win
         only_original += original_win and not structural_win
         only_structural += structural_win and not original_win
-        original_expected += exact_any_prize(_portfolio(period.tickets))
-        structural_expected += exact_any_prize(_portfolio(structural))
+        original_exact = exact_any_prize(_portfolio(period.tickets))
+        structural_exact = exact_any_prize(_portfolio(structural))
+        original_expected += original_exact
+        structural_expected += structural_exact
+        lower += structural_exact < original_exact
+        higher += structural_exact > original_exact
     count = len(periods)
     return SweepRow(
         strategy_id=run.strategy_id,
@@ -268,6 +309,8 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
         original_expected=original_expected / count,
         structural_expected=structural_expected / count,
         random_probability=random_win_probability(OFFICIAL_ANY_PRIZE, ticket_count),
+        periods_structural_lower=lower,
+        periods_structural_higher=higher,
     )
 
 
@@ -299,6 +342,9 @@ def row_json(row: SweepRow) -> dict[str, object]:
         "structural_ok": row.structural_ok,
         "consistent": row.consistent,
         "passed": row.passed,
+        "periods_structural_lower": row.periods_structural_lower,
+        "periods_structural_higher": row.periods_structural_higher,
+        "dominated": row.dominated,
     }
 
 
@@ -325,6 +371,25 @@ def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, 
     return "\n".join(lines)
 
 
+def format_dominated(rows: Sequence[SweepRow]) -> str:
+    dominated = [row for row in rows if row.dominated]
+    lines = [
+        f"被自己結構版完全勝過的大樂透原版策略(含普獎):{len(dominated)} / {len(rows)}",
+        "策略 | 注數 | 期數 | 結構版較高期數 | 原版精確/結構版精確 | 精確增益(百分點)",
+        "--- | --- | --- | --- | --- | ---",
+    ]
+    lines.extend(
+        f"{row.strategy_id} | {row.ticket_count} | {row.periods} | "
+        f"{row.periods_structural_higher} | "
+        f"{_percent(row.original_expected)}%/{_percent(row.structural_expected)}% | "
+        f"{_percent(row.structural_expected - row.original_expected):+}"
+        for row in sorted(
+            dominated, key=lambda r: (-(r.structural_expected - r.original_expected), r.strategy_id)
+        )
+    )
+    return "\n".join(lines)
+
+
 def sweep(
     connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
 ) -> tuple[list[SweepRow], list[tuple[StrategyRun, str]]]:
@@ -347,6 +412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--strategy-id", action="append")
     parser.add_argument("--table", action="store_true")
+    parser.add_argument("--dominated", action="store_true")
     args = parser.parse_args(argv)
     requested = cast(list[str] | None, args.strategy_id)
     try:
@@ -355,10 +421,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if not rows and not skipped:
-        print("error: no COMPLETE Big Lotto cells", file=sys.stderr)
-        return 2
-    if args.table:
+    if not rows:
+        print(f"error: {LOTTERY} 挑選期資料不足 (沒有可配對的完整期)", file=sys.stderr)
+        if not skipped:
+            return 2
+    if args.dominated:
+        if args.table:
+            print(format_dominated(rows))
+        else:
+            payload = {
+                "definition": OFFICIAL_ANY_PRIZE,
+                "strategies": len(rows),
+                "dominated": [row_json(row) for row in rows if row.dominated],
+            }
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif args.table:
         print(format_table(rows, skipped))
     else:
         payload = {
@@ -374,7 +451,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ],
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-    return 0 if all(row.passed for row in rows) else 1
+    if not rows:
+        return 2
+    return 0 if args.dominated or all(row.passed for row in rows) else 1
 
 
 if __name__ == "__main__":

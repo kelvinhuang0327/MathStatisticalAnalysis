@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from tools import msa_t539_layout_paired_sweep as sweep
 
+from lottolab.application.holdout import promotion
 from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_structural_variants import (
@@ -72,6 +73,13 @@ def test_invalid_tickets_are_refused() -> None:
         t539_structural_variant("s", [])
 
 
+@pytest.fixture(autouse=True)
+def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "100000003"}}
+    )
+
+
 def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
     rng = random.Random(5)
     connection = sqlite3.connect(path)
@@ -80,7 +88,7 @@ def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
     for number in range(periods):
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES ('run-a', ?, ?, '[]')",
-            (str(number), json.dumps(sorted(rng.sample(range(1, 40), 5)))),
+            (str(99_000_001 + number), json.dumps(sorted(rng.sample(range(1, 40), 5)))),
         )
     for strategy, ticket_count in strategies.items():
         for number in range(periods):
@@ -88,7 +96,7 @@ def _database(path: Path, *, strategies: dict[str, int], periods: int) -> Path:
             connection.execute(
                 "INSERT INTO replay_backfill_cells VALUES (?, 'DAILY_539', ?, 'v1', ?, ?, "
                 "'COMPLETE')",
-                (cell, strategy, str(number), f"2025-{number:05d}"),
+                (cell, strategy, str(99_000_001 + number), f"2025-{number:05d}"),
             )
             connection.execute("INSERT INTO replay_backfill_run_cells VALUES ('run-a', ?)", (cell,))
             for position in range(ticket_count):
@@ -124,3 +132,22 @@ def test_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     empty = _database(tmp_path / "empty.db", strategies={}, periods=0)
     assert sweep.main(["--database", str(empty)]) == 2
     assert sweep.main(["--database", str(tmp_path / "absent.db")]) == 2
+
+
+def test_dominated_lists_originals_never_better_than_their_variant(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _database(tmp_path / "copy.db", strategies={"a": 3, "b": 10}, periods=40)
+    with sweep.open_read_only(db) as connection:
+        rows, _ = sweep.sweep(connection)
+    for row in rows:
+        assert row.periods_structural_lower == 0
+        assert row.dominated == (row.periods_structural_higher > 0)
+    assert sweep.main(["--database", str(db), "--dominated"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["strategies"] == 2
+    assert {r["strategy_id"] for r in payload["dominated"]} == {
+        r.strategy_id for r in rows if r.dominated
+    }
+    assert sweep.main(["--database", str(db), "--dominated", "--table"]) == 0
+    assert capsys.readouterr().out.startswith("被自己結構版完全勝過的今彩 539 原版策略")

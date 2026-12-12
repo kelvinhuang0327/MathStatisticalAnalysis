@@ -209,3 +209,56 @@ it('shows read-only reliability columns without changing the server rank order',
   expect(wrapper.get('thead').text()).toContain('最小可偵測增益')
   expect(rows.map(row => row.findAll('td')[22]?.text())).toEqual(['4.25 pp', 'UNKNOWN'])
 })
+
+it('marks zero-gain strategies and merged aliases', async () => {
+  const base = {
+    strategy_name: 's', registered: true, strategy_version: 'v1', execution_version: 'exec-v1',
+    dataset_identity: 'dataset-v1', run_id: 'run', scope_status: 'MANIFEST',
+    missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 1, target_ids: ['1'],
+    start_date: '2026-01-01', end_date: '2026-01-01', evaluated: 100, missing: 0, unknown: 0,
+    failed_count: 0, not_eligible_count: 0, baseline: 0.03, exact_expectation: 0.03,
+    structural_gain: 0, successes: 3, rate: 0.03, delta: 0, predictive_gain: 0,
+    predictive_gain_ci_low: null, predictive_gain_ci_high: null, predictive_gain_p_value: null,
+    predictive_gain_p_holm: null,
+  }
+  const items = [
+    { ...base, strategy_id: 'kept', rank: 1, predictive_gain_shrunk: 0, zero_predictive_gain: true,
+      merged_into: null, unknown_reason: null },
+    { ...base, strategy_id: 'alias', rank: null, predictive_gain_shrunk: null, zero_predictive_gain: false,
+      merged_into: 'kept', unknown_reason: '重複別名, 已合併到 kept, 不另排名' },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  const rows = wrapper.findAll('tbody tr')
+  expect(rows[0]?.find('[data-testid="zero-gain"]').text()).toBe('零增益')
+  expect(rows[0]?.find('[data-testid="merged-alias"]').exists()).toBe(false)
+  expect(rows[1]?.find('[data-testid="merged-alias"]').text()).toBe('別名，已合併到 kept')
+  expect(rows[1]?.find('[data-testid="zero-gain"]').exists()).toBe(false)
+})
+
+it('shows the family verdict line above the table', async () => {
+  const item = { strategy_id: 's', strategy_name: 's', registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', ticket_count: 5, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 1, missing: 0, unknown: 0, rate: 1, baseline: .1, delta: .9, rank: 1, unknown_reason: null }
+  const family_verdict = {
+    verdict: 'LAYOUT_ONLY', alpha: 0.05, ranked: 12, layout_above_random: 3, tested: 10,
+    holm_significant: 0, bh_significant: 1,
+    best: { strategy_id: 'x', strategy_name: '結構版五注', ticket_count: 5, predictive_gain: 0.01, p_value: 0.03, p_holm: 0.3 },
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [item], family_verdict }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const line = wrapper.get('[data-testid="family-verdict"]').text()
+  expect(line).toContain('全頁 12 組已排名，10 組可檢定')
+  expect(line).toContain('勝過隨機票的 3 組全部來自票組排法')
+  expect(line).toContain('結構版五注（5 注）：p 值 0.0300，Holm 校正後 0.3000')
+  expect(line).toContain('BH 校正有 1 組')
+})
+
+it('omits the family verdict when an older server sends none', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [] }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+})

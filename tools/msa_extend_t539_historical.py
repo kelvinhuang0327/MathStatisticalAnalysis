@@ -1,4 +1,8 @@
-"""Extend a T539 database from a verified archived producer, without modifying inputs."""
+"""T539 research extensions and the verified historical reconstruction CLI.
+
+The CLI reproduces the standard archive. Python research reads and extensions
+must use the current worktree's selection boundary.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +23,27 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch")
 FIELDS = ("strategy_id", "strategy_version", "min_history", "native_ticket_count")
 VERIFIED_COMMIT = "c159da43ba79694d91c983f623d567560fe617a6"
+
+# GLOB stops at NUL and CAST accepts numeric prefixes. Check the entire ID first.
+_VISIBLE_ID = """
+    typeof({column}) IN ('text', 'integer')
+    AND length({column}) IN (8, 9)
+    AND instr({column}, char(0)) = 0
+    AND {column} NOT GLOB '*[^0-9]*'
+    AND CAST({column} AS INTEGER) <= ?
+"""
+
+
+def _selection_end() -> int:
+    # Import only on the research path. The CLI loads a pinned lottolab instead.
+    from lottolab.application.holdout import promotion
+
+    if promotion.ROOT != ROOT:
+        raise ValueError("DAILY_539 experiment requires the current worktree's holdout policy")
+    end = promotion.draw_upper_bound("DAILY_539", promotion.DrawReadMode.EXPERIMENT)
+    if type(end) is not int or end <= 0:
+        raise ValueError("DAILY_539 experiment requires selection_end")
+    return end
 
 
 def sha256_file(path: Path) -> str:
@@ -102,20 +127,45 @@ def consecutive(before: str, after: str) -> bool:
 def source_extension(
     old: sqlite3.Connection, source: sqlite3.Connection
 ) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Read a complete experimental prefix and only eligible additions."""
+    return _source_extension(old, source, selection_end=_selection_end())
+
+
+def _source_extension(
+    old: sqlite3.Connection, source: sqlite3.Connection, *, selection_end: int | None
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    history_filter = source_filter = ""
+    params: tuple[int, ...] = ()
+    if selection_end is not None:
+        params = (selection_end,)
+        eligible = _VISIBLE_ID.format(column="draw_id")
+        if old.execute(
+            f"SELECT 1 FROM source_draws WHERE NOT ({eligible}) LIMIT 1", params
+        ).fetchone():
+            raise ValueError("historical source_draws violates the DAILY_539 experiment boundary")
+        history_filter = " WHERE " + eligible
+        source_filter = " AND " + _VISIBLE_ID.format(column="draw_number")
     history = [
         (str(a), str(b), str(c))
         for a, b, c in old.execute(
-            "SELECT draw_id, draw_date, main_numbers_json FROM source_draws ORDER BY draw_date"
+            "SELECT draw_id, draw_date, main_numbers_json FROM source_draws"
+            f"{history_filter} ORDER BY draw_date",
+            params,
         )
     ]
     if not history:
         raise ValueError("historical source_draws is empty")
+    if selection_end is not None:
+        for before, after in itertools.pairwise(history):
+            if not consecutive(before[0], after[0]) or after[1] <= before[1]:
+                raise ValueError(f"gap or duplicate in history between {before[0]} and {after[0]}")
     existing = {draw_id: (date, json.loads(numbers)) for draw_id, date, numbers in history}
     rows = [
         (str(a), str(b), str(c))
         for a, b, c in source.execute(
             "SELECT draw_number, draw_date, main_numbers_json FROM draws "
-            "WHERE lottery_type = 'DAILY_539' ORDER BY draw_date"
+            f"WHERE lottery_type = 'DAILY_539'{source_filter} ORDER BY draw_date",
+            params,
         )
     ]
     added: list[tuple[str, str, str]] = []
@@ -147,6 +197,19 @@ def source_extension(
 def extend(
     historical: Path, draws_path: Path, output: Path, runner: ModuleType, commit: str
 ) -> None:
+    """Build a scratch research extension, never truncating an ineligible parent."""
+    _extend(historical, draws_path, output, runner, commit, selection_end=_selection_end())
+
+
+def _extend(
+    historical: Path,
+    draws_path: Path,
+    output: Path,
+    runner: ModuleType,
+    commit: str,
+    *,
+    selection_end: int | None,
+) -> None:
     output = output.resolve()
     if not output.is_relative_to(SCRATCH.resolve()) or output in (
         historical.resolve(),
@@ -173,7 +236,7 @@ def extend(
         payload = runner._strategy_set_payload(specs)
         if strategy_keys(json.loads(strategy_json)) != strategy_keys(payload):
             raise ValueError("producer strategy set differs from historical metadata")
-        history, added = source_extension(old, source)
+        history, added = _source_extension(old, source, selection_end=selection_end)
         if sha256_file(draws_path) != before_hash:
             raise ValueError("source database changed while being read")
         run_id = f"T539_EXTEND_{added[-1][0]}_{commit[:8]}"
@@ -265,7 +328,8 @@ def main() -> None:
     args = parser.parse_args()
     commit = verify_producer(args.producer, args.commit)
     runner = load_producer(args.producer)
-    extend(args.historical, args.draws, args.output, runner, commit)
+    # The verified historical CLI must reproduce the full archive (PR #531).
+    _extend(args.historical, args.draws, args.output, runner, commit, selection_end=None)
 
 
 if __name__ == "__main__":

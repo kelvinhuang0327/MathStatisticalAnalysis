@@ -18108,6 +18108,126 @@
         ],
         "title": "NullContractView"
       },
+      "OfficialRankingBestTested": {
+        "properties": {
+          "strategy_id": {
+            "type": "string",
+            "title": "Strategy Id"
+          },
+          "strategy_name": {
+            "type": "string",
+            "title": "Strategy Name"
+          },
+          "ticket_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Count"
+          },
+          "predictive_gain": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain"
+          },
+          "p_value": {
+            "type": "number",
+            "title": "P Value"
+          },
+          "p_holm": {
+            "type": "number",
+            "title": "P Holm"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "strategy_id",
+          "strategy_name",
+          "ticket_count",
+          "predictive_gain",
+          "p_value",
+          "p_holm"
+        ],
+        "title": "OfficialRankingBestTested"
+      },
+      "OfficialRankingFamilyVerdict": {
+        "properties": {
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "PREDICTION_SIGNIFICANT",
+              "LAYOUT_ONLY",
+              "NO_EDGE",
+              "NOT_ENOUGH_DATA"
+            ],
+            "title": "Verdict"
+          },
+          "alpha": {
+            "type": "number",
+            "title": "Alpha"
+          },
+          "ranked": {
+            "type": "integer",
+            "title": "Ranked",
+            "description": "Ranked rows on this page (the tested family)."
+          },
+          "layout_above_random": {
+            "type": "integer",
+            "title": "Layout Above Random",
+            "description": "Ranked rows whose exact expectation is above the random baseline."
+          },
+          "tested": {
+            "type": "integer",
+            "title": "Tested",
+            "description": "Ranked rows with a predictive-gain p-value."
+          },
+          "holm_significant": {
+            "type": "integer",
+            "title": "Holm Significant",
+            "description": "Rows whose wins beat their exact expectation after Holm over the page."
+          },
+          "bh_significant": {
+            "type": "integer",
+            "title": "Bh Significant",
+            "description": "The same after Benjamini-Hochberg (looser)."
+          },
+          "best": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OfficialRankingBestTested"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "verdict",
+          "alpha",
+          "ranked",
+          "layout_above_random",
+          "tested",
+          "holm_significant",
+          "bh_significant",
+          "best"
+        ],
+        "title": "OfficialRankingFamilyVerdict",
+        "description": "Does any ranked strategy beat random tickets? Display only; ranks are unchanged."
+      },
       "OfficialRankingResponse": {
         "properties": {
           "lottery_type": {
@@ -18141,6 +18261,16 @@
             },
             "type": "array",
             "title": "Run Diagnostics"
+          },
+          "family_verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OfficialRankingFamilyVerdict"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -18405,6 +18535,24 @@
             ],
             "title": "Minimum Detectable Gain",
             "description": "Smallest predictive gain these periods detect with 80% power at one-sided 5%. Display only."
+          },
+          "merged_into": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merged Into",
+            "description": "Target strategy when this row is a duplicate alias; such rows are not ranked."
+          },
+          "zero_predictive_gain": {
+            "type": "boolean",
+            "title": "Zero Predictive Gain",
+            "description": "True when the shrunk predictive gain is zero. Display only.",
+            "default": false
           },
           "unknown_reason": {
             "anyOf": [

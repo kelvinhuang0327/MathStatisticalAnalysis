@@ -130,3 +130,15 @@ def test_date_cannot_be_overridden_by_an_argument(isolate_guard_root: Path) -> N
     assert result.returncode == 2
     assert "unrecognized arguments: --date 20000101" in result.stderr
     assert not isolate_guard_root.exists()
+
+
+def test_preview_cannot_be_abbreviated_into_a_silent_non_claim(isolate_guard_root: Path) -> None:
+    assert _run_guard("task-a", "--check").returncode == 2
+    assert not isolate_guard_root.exists()
+
+
+def test_invalid_guard_root_is_not_a_successful_preview(isolate_guard_root: Path) -> None:
+    isolate_guard_root.write_text("existing file")
+    assert _run_guard("task-a", "--check-only").returncode == 1
+    assert _run_guard("task-a").returncode == 1
+    assert isolate_guard_root.read_text() == "existing file"

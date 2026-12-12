@@ -213,23 +213,21 @@ def structural_payload(database: Path) -> dict[str, Any] | None:
     from lottolab.application.biglotto_structural_variants import structural_variants
     from tools import msa_structural_variants as variants_cli
 
+    selection_end = variants_cli.biglotto_selection_end()
     with variants_cli.open_read_only(database) as connection:
-        try:
-            run_id = variants_cli.latest_run_id(connection)
-        except variants_cli.InputError:
-            return None
         portfolios, draws = variants_cli.latest_portfolios(
-            connection, run_id=run_id, strategy_ids=None
+            connection, run_id=None, strategy_ids=None, selection_end=selection_end
         )
     if not portfolios:
         return None
     variants, unsupported = structural_variants(portfolios, OFFICIAL_ANY_PRIZE)
     return variants_cli.payload_json(
-        run_id=run_id,
+        run_id="ALL_RUNS",
         definition=OFFICIAL_ANY_PRIZE,
         variants=variants,
         unsupported=unsupported,
         draws=draws,
+        selection_end=selection_end,
     )
 
 

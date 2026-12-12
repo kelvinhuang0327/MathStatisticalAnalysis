@@ -148,7 +148,7 @@ def test_symlink_scratch_directory_is_rejected_without_touching_target(
 
 @pytest.mark.parametrize(
     ("free_bytes", "expected_code", "expected_allowed"),
-    [(1_000_000, 0, True), (1, 1, False)],
+    [(20 * 1024**3, 0, True), (1, 1, False)],
 )
 def test_cli_check_reports_json_and_exit_status(
     tmp_path: Path,

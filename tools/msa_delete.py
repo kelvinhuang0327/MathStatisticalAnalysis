@@ -41,9 +41,11 @@ from typing import TextIO, TypeGuard, cast
 
 if __package__:
     from .msa_main_freshness import check_main_freshness
+    from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_space_snapshot import private_size_for_path
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 LOG_ROOT = CANONICAL_REPO / ".task-data/_scratch/msa_delete_log"
@@ -192,6 +194,16 @@ class RecentUseAssessment:
         return "; ".join(self.signals)
 
 
+@dataclass(frozen=True)
+class PrivateSize:
+    files: dict[tuple[int, int], int] | None
+    reason: str | None = None
+
+    @property
+    def bytes(self) -> int | None:
+        return sum(self.files.values()) if self.files is not None else None
+
+
 def _default_command_runner(
     argv: list[str], *, cwd: Path | None = None, timeout: int = 30
 ) -> subprocess.CompletedProcess[str]:
@@ -334,6 +346,7 @@ class DeleteManager:
         self._recent_conversation_targets: set[str] = set()
         self.recent_conversation_error: str | None = None
         self.recent_use_assessments: dict[str, RecentUseAssessment] = {}
+        self.private_sizes: dict[str, PrivateSize] = {}
 
     def cache_recent_use_assessment(
         self, target: str, assessment: RecentUseAssessment
@@ -416,6 +429,7 @@ class DeleteManager:
 
         self._print_decision(decision, output_stream)
         if not execute:
+            _write_batch_summary([target], [decision], output_stream, self.private_sizes)
             return self._record(decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED")
         if not decision.allowed:
             return self._record(decision, "BLOCKED")
@@ -1161,6 +1175,9 @@ class DeleteManager:
             "action": decision.action,
             "reason": decision.reason,
             "size_bytes": decision.size_bytes,
+            "private_size_bytes": self.private_sizes.get(
+                decision.target, PrivateSize(None)
+            ).bytes,
         }
         if extra:
             record.update(extra)
@@ -1184,7 +1201,18 @@ class DeleteManager:
 
     def _print_decision(self, decision: Decision, output: TextIO) -> None:
         output.write(f"目標：{decision.target}\n")
-        output.write(f"大小：{_format_size(decision.size_bytes)}\n")
+        output.write(f"邏輯大小：{_format_size(decision.size_bytes)}\n")
+        try:
+            private = (
+                measure_private_size(decision.path)
+                if decision.path is not None and decision.size_bytes is not None
+                else PrivateSize(None, "安全判斷未量測此目標")
+            )
+        except Exception as exc:
+            private = PrivateSize(None, f"量測失敗：{exc}")
+        self.private_sizes[decision.target] = private
+        detail = f"（{private.reason}）" if private.reason else ""
+        output.write(f"APFS 私有大小（刪除後至少可回收）：{_format_size(private.bytes)}{detail}\n")
         output.write(f"動作：{_action_text(decision.action)}\n")
         output.write(f"安全判斷：{'允許' if decision.allowed else '擋下'}；{decision.reason}\n")
         output.write(
@@ -1619,6 +1647,46 @@ def _measure_size(path: Path) -> tuple[int | None, str | None]:
         return None, str(exc)
 
 
+def measure_private_size(path: Path) -> PrivateSize:
+    """Measure distinct non-symlink inodes; an incomplete scan is unknown."""
+    if sys.platform != "darwin":
+        return PrivateSize(None, "僅支援 macOS APFS")
+    files: dict[tuple[int, int], int] = {}
+    devices: set[int] = set()
+    pending = [path]
+    try:
+        while pending:
+            current = pending.pop()
+            info = current.lstat()
+            if info.st_dev not in devices:
+                volume_target = current.parent if stat.S_ISLNK(info.st_mode) else current
+                volume = subprocess.run(
+                    ["df", "-k", str(volume_target)],
+                    capture_output=True, text=True, check=True, timeout=30,
+                ).stdout.splitlines()[-1].split()[0]
+                result = subprocess.run(
+                    ["diskutil", "info", "-plist", volume],
+                    capture_output=True, check=True, timeout=30,
+                )
+                details = plistlib.loads(result.stdout)
+                filesystem = str(details.get("FilesystemType", "")).casefold()
+                if filesystem != "apfs":
+                    return PrivateSize(None, f"檔案系統不是 APFS：{filesystem or '未知'}")
+                devices.add(info.st_dev)
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(current) as entries:
+                    pending.extend(Path(entry.path) for entry in entries)
+            else:
+                inode = (info.st_dev, info.st_ino)
+                if inode not in files:
+                    files[inode] = private_size_for_path(current)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+        return PrivateSize(None, str(exc))
+    return PrivateSize(files)
+
+
 def _format_size(size: int | None) -> str:
     if size is None:
         return "未知"
@@ -1960,17 +2028,31 @@ def _recent_use_block(
 
 
 def _write_batch_summary(
-    targets: list[str], decisions: list[Decision], output: TextIO
+    targets: list[str], decisions: list[Decision], output: TextIO,
+    private_sizes: dict[str, PrivateSize],
 ) -> tuple[int, int]:
     allowed = sum(1 for decision in decisions if decision.allowed)
     blocked = len(decisions) - allowed
     releasable_bytes = sum(
         decision.size_bytes or 0 for decision in decisions if decision.allowed
     )
+    private_files: dict[tuple[int, int], int] = {}
+    private_unknown = False
+    for decision in decisions:
+        if decision.allowed:
+            measurement = private_sizes.get(decision.target, PrivateSize(None))
+            if measurement.files is None:
+                private_unknown = True
+            else:
+                private_files.update(measurement.files)
+    private_total = None if private_unknown else sum(private_files.values())
     output.write(
         f"批次摘要：總數 {len(targets)}，允許 {allowed}，擋下 {blocked}，"
-        f"可釋放總大小 {_format_size(releasable_bytes)}\n"
+        f"邏輯大小合計 {_format_size(releasable_bytes)}，"
+        f"APFS 私有大小合計 {_format_size(private_total)}\n"
     )
+    output.write("複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。\n")
+    output.write("移到 Trash 後空間可能尚未釋放。\n")
     output.flush()
     return allowed, blocked
 
@@ -2264,10 +2346,12 @@ def _run_batch(
             decisions.append(decision)
             if record_status == 2:
                 stdout.write("紀錄失敗；停止批次預覽。\n")
-                _write_batch_summary(targets[: len(decisions)], decisions, stdout)
+                _write_batch_summary(
+                    targets[: len(decisions)], decisions, stdout, manager.private_sizes
+                )
                 return 2
 
-        allowed, blocked = _write_batch_summary(targets, decisions, stdout)
+        allowed, blocked = _write_batch_summary(targets, decisions, stdout, manager.private_sizes)
         if not execute:
             return 0
         if preview_error is not None:
@@ -2291,7 +2375,7 @@ def _run_batch(
             os.environ["GIT_OPTIONAL_LOCKS"] = previous_optional_locks
 
 
-def main(
+def _main(
     argv: list[str] | None = None,
     *,
     runtime: Runtime | None = None,
@@ -2340,6 +2424,47 @@ def main(
         stdin=input_stream,
         stdout=output_stream,
     )
+
+
+def _data_volume_available() -> tuple[int | None, str | None]:
+    try:
+        result = subprocess.run(
+            ["df", "-k", "/System/Volumes/Data"],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        return int(result.stdout.splitlines()[-1].split()[3]) * 1024, None
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    runtime: Runtime | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    action_args = list(sys.argv[1:] if argv is None else argv)
+    if "--execute" not in action_args:
+        return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
+    output = stdout or sys.stdout
+    before, before_error = _data_volume_available()
+    try:
+        return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
+    finally:
+        after, after_error = _data_volume_available()
+        delta = after - before if before is not None and after is not None else None
+        before_detail = f"（{before_error}）" if before_error else ""
+        after_detail = f"（{after_error}）" if after_error else ""
+        output.write(
+            f"df 執行前可用量：{_format_size(before)}{before_detail}\n"
+        )
+        output.write(
+            f"df 執行後可用量：{_format_size(after)}{after_detail}\n"
+        )
+        output.write(
+            f"df 可用量差值：{delta:+d} B\n" if delta is not None else "df 可用量差值：未知\n"
+        )
 
 
 if __name__ == "__main__":

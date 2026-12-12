@@ -25,6 +25,12 @@ def _new_call_log() -> list[list[str]]:
     return []
 
 
+@pytest.fixture(autouse=True)
+def isolate_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 @dataclass
 class FakeExternalCommands:
     gh_rows: list[dict[str, str]] | None = None
@@ -1283,13 +1289,144 @@ def test_batch_preview_reports_allowed_and_blocked_targets(tmp_path: Path) -> No
 
     assert status == 0
     assert "總數 2，允許 1，擋下 1" in output.getvalue()
-    assert "可釋放總大小 7 B" in output.getvalue()
+    assert "邏輯大小合計 7 B" in output.getvalue()
     assert allowed.read_text(encoding="utf-8") == "allowed"
     assert blocked.read_text(encoding="utf-8") == "protected"
     assert [record["result"] for record in _log_records(context)] == [
         "PREVIEW_ONLY",
         "BLOCKED",
     ]
+
+
+def test_private_size_preview_log_and_hardlink_deduplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    first = tmp_path / "first"
+    first.write_bytes(b"1234")
+    second = tmp_path / "second"
+    os.link(first, second)
+    target_list = tmp_path / "targets"
+    target_list.write_text(f"{first}\n{second}\n", encoding="utf-8")
+    def fake_measure(path: Path) -> msa_delete.PrivateSize:
+        return msa_delete.PrivateSize({(path.stat().st_dev, path.stat().st_ino): 4})
+
+    monkeypatch.setattr(msa_delete, "measure_private_size", fake_measure)
+    output = io.StringIO()
+    assert (
+        msa_delete.main(["--from-list", str(target_list)], runtime=context.runtime(), stdout=output)
+        == 0
+    )
+    text = output.getvalue()
+    assert "邏輯大小合計 8 B" in text
+    assert "APFS 私有大小合計 4 B" in text
+    assert "複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。" in text
+    records = _log_records(context)
+    assert len(records) == 2
+    for record in records:
+        assert set(record) == {
+            "timestamp",
+            "target",
+            "result",
+            "action",
+            "reason",
+            "size_bytes",
+            "private_size_bytes",
+        }
+        assert all(
+            isinstance(record[key], str)
+            for key in ("timestamp", "target", "result", "action", "reason")
+        )
+        assert isinstance(record["size_bytes"], int)
+        assert record["private_size_bytes"] == 4
+
+
+def test_private_size_failure_is_unknown_and_does_not_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "ordinary"
+    target.write_bytes(b"abc")
+    def fake_measure(path: Path) -> msa_delete.PrivateSize:
+        return msa_delete.PrivateSize(None, "無法量測")
+
+    monkeypatch.setattr(msa_delete, "measure_private_size", fake_measure)
+    output = io.StringIO()
+    assert context.manager().run(str(target), stdout=output) == 0
+    assert "安全判斷：允許" in output.getvalue()
+    assert "未知（無法量測）" in output.getvalue()
+    assert "APFS 私有大小合計 未知" in output.getvalue()
+    assert _log_records(context)[0]["private_size_bytes"] is None
+
+
+def test_execute_reports_df_difference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "ordinary"
+    target.write_bytes(b"abc")
+    values = iter([(2048, None), (3072, None)])
+    monkeypatch.setattr(msa_delete, "_data_volume_available", lambda: next(values))
+    output = io.StringIO()
+    assert (
+        msa_delete.main(
+            ["--execute", str(target)],
+            runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True),
+            stdout=output,
+        )
+        == 0
+    )
+    assert not target.exists()
+    assert "df 執行前可用量：2.0 KiB" in output.getvalue()
+    assert "df 執行後可用量：3.0 KiB" in output.getvalue()
+    assert "df 可用量差值：+1024 B" in output.getvalue()
+
+
+def test_apfs_clone_private_size_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if msa_delete.sys.platform != "darwin":
+        pytest.skip("APFS private-size check requires macOS")
+    volume = subprocess.run(
+        ["df", "-k", str(tmp_path)], check=True, capture_output=True, text=True, timeout=30
+    ).stdout.splitlines()[-1].split()[0]
+    result = subprocess.run(
+        ["diskutil", "info", "-plist", volume], check=True, capture_output=True, timeout=30
+    )
+    filesystem = plistlib.loads(result.stdout)["FilesystemType"]
+    if str(filesystem).casefold() != "apfs":
+        pytest.skip(f"tmp_path filesystem is {filesystem or 'unknown'}, not APFS")
+    context = _context(tmp_path)
+    source = tmp_path / "source"
+    clone = tmp_path / "clone"
+    source.write_bytes(os.urandom(10 * 1024 * 1024))
+    assert msa_delete.measure_private_size(source).bytes == 10_485_760
+    subprocess.run(
+        ["cp", "-c", str(source), str(clone)], check=True, capture_output=True, timeout=30
+    )
+    assert msa_delete.measure_private_size(source).bytes == 0
+    assert msa_delete.measure_private_size(clone).bytes == 0
+    target_list = tmp_path / "targets"
+    target_list.write_text(f"{source}\n{clone}\n", encoding="utf-8")
+    output = io.StringIO()
+    assert (
+        msa_delete.main(["--from-list", str(target_list)], runtime=context.runtime(), stdout=output)
+        == 0
+    )
+    assert "邏輯大小合計 20.0 MiB" in output.getvalue()
+    assert "APFS 私有大小合計 0 B" in output.getvalue()
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    item = folder / "item"
+    item.write_bytes(b"data")
+    os.link(item, folder / "hardlink")
+    (folder / "symlink").symlink_to(source)
+
+    def fake_private_size(path: str | os.PathLike[str]) -> int:
+        assert not Path(path).is_symlink()
+        return 7
+
+    monkeypatch.setattr(msa_delete, "private_size_for_path", fake_private_size)
+    assert msa_delete.measure_private_size(folder).bytes == 7
+    assert msa_delete.measure_private_size(folder / "symlink").bytes == 0
 
 
 def test_batch_rechecks_target_that_becomes_protected_after_preview(

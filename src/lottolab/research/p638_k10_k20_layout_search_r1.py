@@ -1,7 +1,7 @@
 """Exact seeded Power Lotto layout search and fixed-history evaluation for K=10..20.
 
-Selection uses exact combinatorial success probability only. Historical draws
-are loaded after the search and never influence ticket selection.
+Experiment history is validated before search. Ticket selection uses only
+exact combinatorial success probability and never receives historical draws.
 """
 
 from __future__ import annotations
@@ -17,11 +17,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
-from itertools import combinations
+from itertools import combinations, pairwise
 from math import comb
 from pathlib import Path
 from typing import Any, Final, cast
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS
 from lottolab.application.power_lotto_best_layout import BEST_LAYOUT_TICKETS
 from lottolab.application.power_lotto_exact import (
@@ -405,14 +406,39 @@ def backtest_layout(
     }
 
 
-def _dataset_summary(draws: Sequence[HistoricalDraw]) -> dict[str, Any]:
-    ordered = tuple(sorted(draws, key=lambda draw: int(draw.draw_number)))
-    if not ordered:
-        raise ValueError("no POWER_LOTTO draws were loaded")
-    draw_ids = [int(draw.draw_number) for draw in ordered]
+def _validated_draw_ids(draws: Sequence[HistoricalDraw]) -> list[int]:
+    if not draws:
+        raise ValueError("insufficient POWER_LOTTO experiment history: no eligible draws")
+    draw_ids = [int(draw.draw_number) for draw in draws]
     if len(draw_ids) != len(set(draw_ids)):
         raise ValueError("POWER_LOTTO draw IDs contain duplicates")
-    missing = max(draw_ids) - min(draw_ids) + 1 - len(draw_ids)
+    return draw_ids
+
+
+def _validate_report_history(ordered: Sequence[HistoricalDraw]) -> dict[str, int]:
+    draw_ids = _validated_draw_ids(ordered)
+    if len(draw_ids) != EXPECTED_HISTORY_PERIODS:
+        raise ValueError(
+            f"expected {EXPECTED_HISTORY_PERIODS} official periods, got {len(draw_ids)}"
+        )
+    # Count gaps within each year. A new year's six-digit serial restarts at 1.
+    missing = 0
+    for previous, current in pairwise(draw_ids):
+        previous_year, previous_serial = divmod(previous, 1_000_000)
+        year, serial = divmod(current, 1_000_000)
+        if year == previous_year:
+            missing += serial - previous_serial - 1
+        elif year == previous_year + 1 and serial >= 1:
+            missing += serial - 1
+        else:
+            raise ValueError("POWER_LOTTO history contains missing draw IDs")
+    if missing:
+        raise ValueError("POWER_LOTTO history contains missing draw IDs")
+    return {"evaluation_periods": len(draw_ids), "missing_draws_by_id_span": missing}
+
+
+def _dataset_summary(ordered: Sequence[HistoricalDraw]) -> dict[str, Any]:
+    coverage = _validate_report_history(ordered)
     hash_payload = [
         {
             "draw_number": draw.draw_number,
@@ -424,18 +450,21 @@ def _dataset_summary(draws: Sequence[HistoricalDraw]) -> dict[str, Any]:
     ]
     return {
         "lottery_type": LotteryType.POWER_LOTTO.value,
-        "evaluation_periods": len(ordered),
+        **coverage,
         "first_draw_number": ordered[0].draw_number,
         "last_draw_number": ordered[-1].draw_number,
         "first_draw_date": ordered[0].draw_date,
         "last_draw_date": ordered[-1].draw_date,
-        "missing_draws_by_id_span": missing,
         "draw_data_sha256": _canonical_sha256(hash_payload),
     }
 
 
 def load_power_draws(database_path: Path) -> tuple[HistoricalDraw, ...]:
-    """Load official POWER_LOTTO draws through an immutable, query-only URI."""
+    """Read POWER_LOTTO draws through the inclusive experiment selection end."""
+    lottery = LotteryType.POWER_LOTTO.value
+    selection_end = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+    if selection_end is None:
+        raise ValueError(f"experiment draw limit required for {lottery}")
     uri = f"{database_path.resolve().as_uri()}?mode=ro&immutable=1"
     connection = sqlite3.connect(uri, uri=True)
     try:
@@ -443,14 +472,22 @@ def load_power_draws(database_path: Path) -> tuple[HistoricalDraw, ...]:
         query_only = connection.execute("PRAGMA query_only").fetchone()
         if query_only is None or query_only[0] != 1:
             raise RuntimeError("SQLite query_only could not be enabled")
+        # CAST accepts numeric prefixes, and length/GLOB stop at embedded NULs.
         rows = connection.execute(
             """
             SELECT draw_number, draw_date, main_numbers_json, special_numbers_json
             FROM draws
             WHERE lottery_type = ?
+              AND typeof(draw_number) = 'text'
+              AND length(draw_number) IN (8, 9)
+              AND instr(draw_number, char(0)) = 0
+              AND draw_number NOT GLOB '*[^0-9]*'
+              AND substr(draw_number, 1, 1) <> '0'
+              AND substr(draw_number, -6) <> '000000'
+              AND CAST(draw_number AS INTEGER) <= ?
             ORDER BY CAST(draw_number AS INTEGER)
             """,
-            (LotteryType.POWER_LOTTO.value,),
+            (lottery, selection_end),
         ).fetchall()
     finally:
         connection.close()
@@ -490,6 +527,7 @@ def load_power_draws(database_path: Path) -> tuple[HistoricalDraw, ...]:
                 special_number=special_number,
             )
         )
+    _validated_draw_ids(draws)
     return tuple(draws)
 
 
@@ -597,14 +635,7 @@ def build_report(
     """Score already-selected layouts against history, never searching from draws."""
     ordered_draws = tuple(sorted(draws, key=lambda draw: int(draw.draw_number)))
     dataset = _dataset_summary(ordered_draws)
-    if len(ordered_draws) != EXPECTED_HISTORY_PERIODS:
-        raise ValueError(
-            f"expected {EXPECTED_HISTORY_PERIODS} official periods, got {len(ordered_draws)}"
-        )
-    if dataset["missing_draws_by_id_span"] != 0:
-        raise ValueError("POWER_LOTTO history contains missing draw IDs")
 
-    # Search results were selected before the CLI opened the draw database.
     search_results = tuple(search_results)
     if tuple(result.ticket_count for result in search_results) != K_VALUES:
         raise AssertionError("search did not return every K from 10 through 20")
@@ -727,13 +758,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        draws = load_power_draws(args.database)
+        _validate_report_history(draws)
         search_results = search_power_layouts(
             seed=args.seed,
             max_evaluations_per_k=args.max_evaluations_per_k,
             extension_candidates=args.extension_candidates,
             emit_progress=True,
         )
-        draws = load_power_draws(args.database)
         report = build_report(
             draws,
             seed=args.seed,

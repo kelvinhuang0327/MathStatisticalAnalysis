@@ -69,6 +69,11 @@ from lottolab.interfaces.cli.replay_backfill import (
     import_stage_database,
     source_database_hash,
 )
+from tools.msa_merge_lineage_chain import (
+    ChainPlan,
+    plan_latest_complete_chains,
+    record_latest_complete_chains,
+)
 from tools.msa_merge_lineage_decisions import (
     ActivationPlan,
     plan_explicit_run_activations,
@@ -674,10 +679,7 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
         root / "data" / "databases" / "locks" if clone_target is None else target.parent
     )
     lease = lease_directory / f"{target.name}.lease.json"
-    lease_context = (
-        _lease(lease, "install-lineage-schema") if clone_target is None else nullcontext()
-    )
-    with lease_context, _acquire_writer_lock(target):
+    with _lease(lease, "install-lineage-schema"), _acquire_writer_lock(target):
         if clone_target is None:
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
@@ -870,10 +872,7 @@ def _activate_single_version_cohorts(
     if backup.exists():
         raise FileExistsError(f"backup already exists: {backup}")
 
-    lease_context = (
-        _lease(lease, "activate-single-version-cohorts") if clone_target is None else nullcontext()
-    )
-    with lease_context, _acquire_writer_lock(target):
+    with _lease(lease, "activate-single-version-cohorts"), _acquire_writer_lock(target):
         if clone_target is None:
             verified = verify_registry(root)
             if (
@@ -904,23 +903,24 @@ def _activate_single_version_cohorts(
                 )
             if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
                 raise ValueError("ACTIVATE readback differs from the approved plan")
-            if clone_target is None:
-                _append_log(
-                    root / "data" / "databases" / "MERGE_CHANGELOG.jsonl",
-                    {
-                        "time_utc": datetime.now(UTC).isoformat(),
-                        "task_id": "activate-single-version-cohorts",
-                        "operation": "activate_single_version_cohorts",
-                        "target": str(target),
-                        "backup": str(backup),
-                        "backup_kind": backup_artifact.kind,
-                        "activated_cohorts": len(recorded.candidates),
-                        "multi_version_cohorts_not_activated": len(
-                            recorded.multi_version_cohorts
-                        ),
-                        "authorization": "interactive terminal confirmation",
-                    },
-                )
+            _append_log(
+                root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                if clone_target is None
+                else target.parent / "clone-merge-changelog.jsonl",
+                {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "task_id": "activate-single-version-cohorts",
+                    "operation": "activate_single_version_cohorts",
+                    "target": str(target),
+                    "backup": str(backup),
+                    "backup_kind": backup_artifact.kind,
+                    "activated_cohorts": len(recorded.candidates),
+                    "multi_version_cohorts_not_activated": len(
+                        recorded.multi_version_cohorts
+                    ),
+                    "authorization": "interactive terminal confirmation",
+                },
+            )
         except BaseException:
             _restore(backup, target, backup_artifact.original_sha256)
             raise
@@ -990,10 +990,7 @@ def _activate_explicit_run(
         return 1
     backup_directory.mkdir(parents=True, exist_ok=True)
     backup = backup_directory / f"{target.name}.{uuid.uuid4().hex}.pre-explicit-activation.sqlite3"
-    lease_context = (
-        _lease(lease, "activate-explicit-run") if clone_target is None else nullcontext()
-    )
-    with lease_context, _acquire_writer_lock(target):
+    with _lease(lease, "activate-explicit-run"), _acquire_writer_lock(target):
         if clone_target is None:
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
@@ -1041,6 +1038,175 @@ def _activate_explicit_run(
     return 0
 
 
+def _chain_plan_identity(plan: ChainPlan) -> tuple[object, ...]:
+    return (
+        tuple(
+            (
+                item.cohort_key,
+                tuple(
+                    (link.execution_version, link.run_id, link.source_sha256)
+                    for link in item.links
+                ),
+            )
+            for item in plan.candidates
+        ),
+        tuple((item.cohort_key, item.reason) for item in plan.skipped),
+    )
+
+
+def _print_chain_plan(plan: ChainPlan) -> None:
+    print(f"Multi-version lineage chains: {len(plan.candidates)}")
+    print(f"Skipped multi-version cohorts: {len(plan.skipped)}")
+    for item in plan.skipped:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        print(f"SKIPPED {lottery_type}|{strategy_id}|{strategy_version}|{item.reason}")
+    for item in plan.candidates:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        cohort = f"{lottery_type}|{strategy_id}|{strategy_version}"
+        root = item.links[0]
+        print(
+            f"ACTIVATE {cohort}|{root.execution_version}|run={root.run_id}|"
+            f"sha256={root.source_sha256}"
+        )
+        for prior, replacement in zip(item.links, item.links[1:], strict=False):
+            print(
+                f"SUPERSEDE {cohort}|{prior.execution_version}->"
+                f"{replacement.execution_version}|run={replacement.run_id}|"
+                f"complete={'yes' if replacement.complete else 'no'}|"
+                f"sha256={replacement.source_sha256}"
+            )
+        print(f"EFFECTIVE {cohort}|{item.effective_execution_version}")
+
+
+def _chain_multi_version_cohorts(
+    *, execute: bool, clone_target: Path | None
+) -> int:
+    root = canonical_project_root()
+    registry_sha256: str | None = None
+    if clone_target is None:
+        registry = verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        registry_sha256 = registry.registry_sha256
+        target = _registered_backfill_database()
+        require_project_database_write_ready(target)
+        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-chain-evidence"
+        backup_directory = root / "data" / "databases" / "backups"
+        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    else:
+        target = validate_database_path(clone_target)
+        if not is_project_scratch_database_boundary(target, root):
+            raise ValueError("--clone-target must be inside the ignored project scratch directory")
+        if not target.is_file():
+            raise FileNotFoundError(f"clone target is missing: {target}")
+        if target == _registered_backfill_database():
+            raise ValueError("--clone-target must not name the registered formal database")
+        evidence_directory = target.parent / "lineage-chain-evidence"
+        backup_directory = target.parent
+        lease = target.parent / f"{target.name}.lease.json"
+
+    if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
+        raise PermissionError(f"target is not writable: {target}")
+    with closing(_readonly(target)) as connection:
+        verify_execution_lineage_schema(connection)
+        plan = plan_latest_complete_chains(connection, evidence_directory)
+    print(f"Target: {target}")
+    _print_chain_plan(plan)
+    if not execute:
+        print("Preview only; no database or evidence files were written.")
+        return 0
+    if not plan.candidates:
+        print("No new lineage chains are required.")
+        return 0
+    required_space = clone_space_requirement(0)
+    available_space = shutil.disk_usage(target.parent).free
+    if available_space < required_space:
+        raise ValueError(
+            f"insufficient clone-backup space: available {available_space}, "
+            f"required {required_space} bytes"
+        )
+    if not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    if input("Write latest-complete lineage chains? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+
+    root_backup_directory = backup_directory
+    if clone_target is None:
+        root_backup_directory.mkdir(parents=True, exist_ok=True)
+        backup = root_backup_directory / (
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
+            f"{uuid.uuid4().hex}.sqlite3"
+        )
+    else:
+        backup = root_backup_directory / (
+            f"{target.name}.{uuid.uuid4().hex}.pre-lineage-chain.sqlite3"
+        )
+    if backup.exists():
+        raise FileExistsError(f"backup already exists: {backup}")
+
+    with _lease(lease, "chain-multi-version-cohorts"), _acquire_writer_lock(target):
+        if clone_target is None:
+            verified = verify_registry(root)
+            if (
+                registry_sha256 is None
+                or verified.status != "OK"
+                or verified.registry_sha256 != registry_sha256
+            ):
+                raise ValueError("registry changed after confirmation")
+        with closing(_readonly(target)) as connection:
+            verify_execution_lineage_schema(connection)
+            locked_plan = plan_latest_complete_chains(connection, evidence_directory)
+        if _chain_plan_identity(locked_plan) != _chain_plan_identity(plan):
+            raise ValueError("lineage chain plan changed after confirmation")
+
+        backup_artifact = _backup(
+            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+        )
+        try:
+            store = SQLiteBackfillStore(target)
+            with store._open_connection(target, write=True) as connection:
+                recorded = record_latest_complete_chains(
+                    connection,
+                    evidence_directory,
+                    decision_actor="msa_merge",
+                )
+            if _chain_plan_identity(recorded) != _chain_plan_identity(plan):
+                raise ValueError("lineage chain readback differs from the approved plan")
+            _append_log(
+                root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                if clone_target is None
+                else target.parent / "clone-merge-changelog.jsonl",
+                {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "task_id": "chain-multi-version-cohorts",
+                    "operation": "chain_multi_version_cohorts",
+                    "target": str(target),
+                    "backup": str(backup),
+                    "backup_kind": backup_artifact.kind,
+                    "chained_cohorts": len(recorded.candidates),
+                    "superseded_versions": sum(
+                        len(item.links) - 1 for item in recorded.candidates
+                    ),
+                    "skipped_cohorts": len(recorded.skipped),
+                    "authorization": "interactive terminal confirmation",
+                },
+            )
+        except BaseException:
+            _restore(backup, target, backup_artifact.original_sha256)
+            raise
+
+    print(
+        f"Lineage chains recorded: {len(recorded.candidates)}; "
+        f"skipped cohorts: {len(recorded.skipped)}; "
+        f"backup: {backup} ({backup_artifact.kind})"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -1054,6 +1220,14 @@ def main(argv: list[str] | None = None) -> int:
         "--activate-single-version-cohorts",
         action="store_true",
         help="Preview or record source-backed ACTIVATE decisions for single-version cohorts",
+    )
+    mode.add_argument(
+        "--chain-multi-version-cohorts",
+        action="store_true",
+        help=(
+            "Preview or record lineage chains that keep only each multi-version "
+            "cohort's latest complete execution"
+        ),
     )
     mode.add_argument("--activate-run", help="Explicitly activate the executions in one run")
     parser.add_argument("--lottery-type", choices=("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"))
@@ -1078,7 +1252,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.clone_target is not None and args.check and args.source is not None:
         parser.error("--check --source checks the registered target; omit --clone-target")
-    if args.execute and not (args.activate_single_version_cohorts or args.activate_run):
+    cohort_mode = args.activate_single_version_cohorts or args.chain_multi_version_cohorts
+    clone_target_mode = (
+        args.source is not None
+        or args.install_lineage_schema
+        or cohort_mode
+        or bool(args.activate_run)
+    )
+    if args.clone_target is not None and not clone_target_mode:
+        parser.error("--clone-target requires a database operation")
+    if args.execute and not (
+        args.activate_single_version_cohorts
+        or args.chain_multi_version_cohorts
+        or args.activate_run
+    ):
         parser.error("--execute requires an activation mode")
     if bool(args.activate_run) != bool(args.lottery_type):
         parser.error("--activate-run and --lottery-type must be supplied together")
@@ -1108,6 +1295,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.activate_single_version_cohorts:
         try:
             return _activate_single_version_cohorts(
+                execute=args.execute,
+                clone_target=args.clone_target,
+            )
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
+    if args.chain_multi_version_cohorts:
+        try:
+            return _chain_multi_version_cohorts(
                 execute=args.execute,
                 clone_target=args.clone_target,
             )

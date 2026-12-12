@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
@@ -24,6 +25,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             {(lottery, b.strategy.strategy_id, b.strategy.strategy_version): b for b in bindings}
         )
     expected_new_identities = {
+        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
             "research_causal_renewal_hazard_k2",
@@ -89,11 +91,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
-    assert len(expected_new_identities) == 21
+    assert len(expected_new_identities) == 26
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 21
-    assert len(expected_new_identities & set(engine)) == 21
+    assert len(expected_new_identities & exposed) == 26
+    assert len(expected_new_identities & set(engine)) == 26
     assert len(exposed) == 211 + len(expected_new_identities)
     assert len(exposed - expected_new_identities) == 211
     for identity, binding in engine.items():

@@ -9,7 +9,7 @@ from typing import cast
 import pytest
 
 from lottolab.application.holdout import promotion
-from lottolab.application.other_lottery_searched_layouts import (
+from lottolab.application.other_lottery_searched_layouts_r1 import (
     SEARCHED_POWER_LAYOUTS,
     SEARCHED_T539_LAYOUTS,
 )

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS
+from lottolab.application.other_lottery_searched_layouts_r1 import SEARCHED_POWER_LAYOUTS
 from lottolab.application.power_lotto_best_layout import BEST_LAYOUT_TICKETS
 from lottolab.application.power_lotto_exact import (
     DRAW_COUNT,

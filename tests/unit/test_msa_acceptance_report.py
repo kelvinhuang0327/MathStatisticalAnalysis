@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,30 @@ def test_report_includes_comparison_and_structural_tables() -> None:
     assert "結論:排名順序有變動" in text
     assert "a_layout | 3 | 8.9% | 9.1% | 8.86% | 0.24" in text
     assert "big | 80 | 無已知版面 | - | - | -" in text
+
+
+def test_structural_payload_uses_selection_boundary(tmp_path: Path) -> None:
+    database = tmp_path / "copy.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(replay_backfill_store.SCHEMA_SQL)
+        for draw in ("115000011", "115000012"):
+            connection.execute(
+                "INSERT INTO replay_backfill_cells(cell_identity, lottery_type, strategy_id, "
+                "strategy_version, execution_version, dataset_identity, target_draw_id, "
+                "target_draw_date, execution_status, result_identity, payload_json) "
+                "VALUES (?, 'BIG_LOTTO', 'demo', 'v', 'e', 'd', ?, ?, 'COMPLETE', 'r', '{}')",
+                (draw, draw, draw),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets(cell_identity, ticket_position, "
+                "main_numbers_json, special_numbers_json) VALUES (?, 0, ?, '[]')",
+                (draw, json.dumps([1, 2, 3, 4, 5, 6])),
+            )
+    payload = report.structural_payload(database)
+    assert payload is not None
+    assert payload["run_id"] == "ALL_RUNS"
+    assert payload["selection_end"] == "115000011"
+    assert payload["variants"][0]["target_draw_id"] == "115000011"
 
 
 class _Store:

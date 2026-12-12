@@ -1,12 +1,12 @@
 {
   "backfill_native_binding_counts": {
-    "BOUND": 232,
+    "BOUND": 237,
     "UNBOUND": 1212,
     "UNKNOWN": 94
   },
   "execution_capability_counts": {
     "ARTIFACT_ONLY": 0,
-    "EXECUTABLE": 245,
+    "EXECUTABLE": 250,
     "UNAVAILABLE": 1293
   },
   "lifecycle_status_counts": {
@@ -18,14 +18,14 @@
     "ONLINE": 142,
     "REJECTED": 74,
     "RETIRED": 0,
-    "UNREGISTERED_IDENTIFIED": 1313
+    "UNREGISTERED_IDENTIFIED": 1318
   },
   "replay_data_status_counts": {
     "ARTIFACT_ONLY": 135,
     "CODE_ONLY": 5,
     "HAS_HISTORY": 0,
     "NO_HISTORY": 1079,
-    "REBUILDABLE": 245,
+    "REBUILDABLE": 250,
     "REJECTED": 74
   },
   "source_status_counts": {
@@ -49,7 +49,7 @@
     "RESEARCH_STRATEGY": 1028,
     "STATIC_LOW_RISK_ELIGIBLE": 12,
     "UNKNOWN": 3,
-    "UNREGISTERED_REPLAY_ADAPTER": 112,
+    "UNREGISTERED_REPLAY_ADAPTER": 117,
     "UNREGISTERED_RESEARCH_DERIVATIVE": 1,
     "UNVERIFIED": 5,
     "VERIFIED": 1000,
@@ -67,17 +67,17 @@
     "unsafe_side_effects": 10,
     "unsupported": 21
   },
-  "strategy_count": 1538,
+  "strategy_count": 1543,
   "total_artifact_only": 135,
-  "total_backfill_runnable": 232,
+  "total_backfill_runnable": 237,
   "total_code_only": 5,
-  "total_discovered_strategies": 1799,
-  "total_executable": 245,
+  "total_discovered_strategies": 1804,
+  "total_executable": 250,
   "total_has_history": 0,
   "total_no_history": 1079,
-  "total_reconstructable": 245,
+  "total_reconstructable": 250,
   "total_rejected": 74,
-  "total_unique_strategies": 1538,
-  "total_unregistered_identified": 1313,
+  "total_unique_strategies": 1543,
+  "total_unregistered_identified": 1318,
   "unresolved_source_count": 10
 }

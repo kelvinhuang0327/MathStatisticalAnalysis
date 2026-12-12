@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 import pytest
+from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
@@ -55,6 +56,7 @@ _DISJOINT_REPAIR_IDENTITIES = {
         "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
     )
 }
+_LAYOUT_IDENTITIES = {(LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES}
 _UNIFIED_SUCCESSOR_IDENTITIES = {
     (
         LotteryType.BIG_LOTTO,
@@ -111,6 +113,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         _NATIVE_K235_IDENTITIES
         | _WEIGHTED_SUBSET_IDENTITIES
         | _DISJOINT_REPAIR_IDENTITIES
+        | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
     )
     native_identity_count = len(native_identities)
@@ -130,7 +133,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert native_identity_count == 17
+    assert len(_LAYOUT_IDENTITIES) == 5
+    assert native_identity_count == 22
     assert len(eh5_identities) == 5
     assert len(added_identities) == (
         seed_identity_count
@@ -222,6 +226,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             _NATIVE_K235_IDENTITIES
             | _WEIGHTED_SUBSET_IDENTITIES
             | _DISJOINT_REPAIR_IDENTITIES
+            | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES
         )
         + 4,

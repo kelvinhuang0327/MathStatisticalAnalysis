@@ -1221,6 +1221,37 @@ def test_pinned_product_paths_are_protected(tmp_path: Path) -> None:
         assert _protected_by_snapshot(snapshot, candidate), str(candidate)
 
 
+def test_current_worktree_product_references_exclude_sibling_worktree_root(
+    tmp_path: Path,
+) -> None:
+    current_worktree = Path(msa_delete.__file__).resolve().parents[1]
+    if not current_worktree.is_dir():
+        pytest.skip(f"current branch worktree is unavailable: {current_worktree}")
+
+    runtime = msa_delete.Runtime(
+        repo=current_worktree,
+        protected_file=tmp_path / "protected_paths.txt",
+        home=tmp_path / "fake-home",
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "log",
+        main_checkout=current_worktree,
+        command_runner=FakeExternalCommands().run,
+    )
+    manager = msa_delete.DeleteManager(runtime)
+    references = manager._product_references(None)  # pyright: ignore[reportPrivateUsage]
+    sibling_worktree_root = Path(
+        "/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees"
+    )
+    unsafe_references = [
+        str(reference.path)
+        for reference in references
+        if reference.path == sibling_worktree_root
+        or sibling_worktree_root in reference.path.parents
+    ]
+
+    assert unsafe_references == []
+
+
 def test_database_source_to_target_map_paths_are_protected(tmp_path: Path) -> None:
     locations_path = msa_delete.CANONICAL_REPO / "data/databases/database-locations.json"
     if not locations_path.is_file():

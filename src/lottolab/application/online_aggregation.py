@@ -19,7 +19,7 @@ descriptive; nothing here changes the official ranking.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from lottolab.application.spa_stepm import StrategySeries
@@ -38,6 +38,11 @@ class AggregationResult:
     best_mean_gain_pp: float
     regret_pp: float
     final_top: tuple[tuple[str, float], ...]  # five largest final weights
+    # Per-draw detail, used to pair two Hedge runs on the same draws (task T21).
+    draws: tuple[str, ...] = ()
+    draw_gains: tuple[float, ...] = ()
+    # With ``exact``: the Hedge pick's exact win probability minus random, averaged.
+    exact_gain_pp: float | None = None
 
 
 def _t_stat(values: Sequence[float]) -> float:
@@ -48,9 +53,17 @@ def _t_stat(values: Sequence[float]) -> float:
 
 
 def hedge(
-    series: Sequence[StrategySeries], *, learning_rate: float | None = None
+    series: Sequence[StrategySeries],
+    *,
+    learning_rate: float | None = None,
+    exact: Sequence[Mapping[str, float]] | None = None,
 ) -> AggregationResult:
-    """Hedge over strategies that share one ticket count, on their common draws."""
+    """Hedge over strategies that share one ticket count, on their common draws.
+
+    ``exact``, when given, holds for each strategy (in the same order) its exact
+    win probability per draw; the result then also reports the exact gain of
+    following the weights, which has no luck of the draw in it.
+    """
     if len(series) < 2:
         raise ValueError("need at least two strategies")
     counts = {item.ticket_count for item in series}
@@ -62,6 +75,10 @@ def hedge(
     draws = sorted(common)
     if len(draws) < 2:
         raise ValueError("need at least two shared draws")
+    if exact is not None and (
+        len(exact) != len(series) or any(draw not in item for item in exact for draw in draws)
+    ):
+        raise ValueError("exact must give every strategy a probability on every shared draw")
     names = [item.name for item in series]
     size = len(series)
     rate = math.sqrt(8.0 * math.log(size) / len(draws)) if learning_rate is None else learning_rate
@@ -70,12 +87,21 @@ def hedge(
     cumulative = [0.0] * size
     hedge_gains: list[float] = []
     leader_gains: list[float] = []
+    exact_gains: list[float] = []
     for draw in draws:
         gains = [float(item.wins[draw]) - item.random_probability for item in series]
         top = max(cumulative)
         weights = [math.exp(rate * (value - top)) for value in cumulative]
         total = sum(weights)
         hedge_gains.append(sum(w * g for w, g in zip(weights, gains, strict=True)) / total)
+        if exact is not None:
+            exact_gains.append(
+                sum(
+                    w * (probabilities[draw] - item.random_probability)
+                    for w, probabilities, item in zip(weights, exact, series, strict=True)
+                )
+                / total
+            )
         leader = max(range(size), key=lambda i: (cumulative[i], -i))
         leader_gains.append(gains[leader])
         cumulative = [c + g for c, g in zip(cumulative, gains, strict=True)]
@@ -101,6 +127,9 @@ def hedge(
         best_mean_gain_pp=best_mean * 100,
         regret_pp=(best_mean - hedge_mean) * 100,
         final_top=tuple(ranked[:5]),
+        draws=tuple(draws),
+        draw_gains=tuple(hedge_gains),
+        exact_gain_pp=None if exact is None else sum(exact_gains) / periods * 100,
     )
 
 

@@ -116,7 +116,7 @@ def _database(path: Path, lottery: str, periods: int = 200) -> Path:
         draws.append((main, special))
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES ('run-a', ?, ?, ?)",
-            (f"{number:04d}", json.dumps(main), json.dumps(special)),
+            (str(10000000 + number), json.dumps(main), json.dumps(special)),
         )
     for strategy in ("oracle", "random-1", "random-2", "eleven"):
         ticket_count = 11 if strategy == "eleven" else 2
@@ -124,7 +124,7 @@ def _database(path: Path, lottery: str, periods: int = 200) -> Path:
             cell = f"{strategy}-{number}"
             connection.execute(
                 "INSERT INTO replay_backfill_cells VALUES (?, ?, ?, 'v1', ?, ?, 'COMPLETE')",
-                (cell, lottery, strategy, f"{number:04d}", f"2025-{number:05d}"),
+                (cell, lottery, strategy, str(10000000 + number), f"2025-{number:05d}"),
             )
             connection.execute("INSERT INTO replay_backfill_run_cells VALUES ('run-a', ?)", (cell,))
             for position in range(ticket_count):
@@ -164,3 +164,25 @@ def test_tool_guards(tmp_path: Path) -> None:
     database = tmp_path / "missing.db"
     assert tool.main(["--database", str(database)]) == 2
     assert tool.main(["--database", str(database), "--out", str(tmp_path / "data" / "x.json")]) == 2
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539"])
+def test_structural_mode_compares_hedge_over_layout_variants(
+    tmp_path: Path, lottery: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = _database(tmp_path / "copy.db", lottery, periods=60)
+    out = tmp_path / "structural.json"
+    before = database.read_bytes()
+    argv = ["--database", str(database), "--lottery", lottery, "--structural"]
+    assert tool.main([*argv, "--out", str(out)]) == 0
+    assert database.read_bytes() == before
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload == json.loads(capsys.readouterr().out)
+    assert payload["all_ok"] is True
+    (group,) = payload["groups"]
+    assert group["ticket_count"] == 2 and group["strategies"] == 3 and group["periods"] == 60
+    assert group["structural_exact_gain_pp"] >= group["original_exact_gain_pp"]
+    assert group["structural_ok"] is True
+    assert tool.main([*argv, "--table"]) == 0
+    assert "結構化" in capsys.readouterr().out
+    assert tool.main([*argv, "--out", str(tmp_path / "data" / "x.json")]) == 2

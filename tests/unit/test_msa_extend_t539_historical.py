@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import tools.msa_extend_t539_historical as extension
 import tools.run_daily539_t539_wave1 as runner
 
+from lottolab.application.holdout import promotion
 from lottolab.infrastructure.persistence.multiwindow_success_windows_repositories import (
     SQLiteMultiWindowSuccessSourceReader,
 )
@@ -18,6 +21,13 @@ from lottolab.infrastructure.persistence.t539_historical_repositories import (
     SQLiteT539HistoricalQueryRepository,
     _read_only_connection,
 )
+
+
+@pytest.fixture(autouse=True)
+def selection_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "114000005"}}
+    )
 
 
 def _fixture(
@@ -225,3 +235,144 @@ def test_numeric_order_handles_year_transition() -> None:
     assert extension.consecutive("99000300", "100000001")
     assert extension.consecutive("115000186", "115000187")
     assert not extension.consecutive("115000186", "115000188")
+
+
+def test_selection_sql_filters_before_reading_draw_contents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "100000001"}}
+    )
+    old = sqlite3.connect(":memory:")
+    old.executescript("""
+        CREATE TABLE source_draws(draw_id, draw_date, main_numbers_json);
+        INSERT INTO source_draws VALUES ('99000300','2010-12-31','[1,2,3,4,5]');
+    """)
+    source = sqlite3.connect(":memory:")
+    source.executescript("""
+        CREATE TABLE raw(lottery_type,draw_number,draw_date,numbers);
+        CREATE VIEW draws AS SELECT lottery_type,draw_number,draw_date,
+            payload(numbers) AS main_numbers_json FROM raw;
+        INSERT INTO raw VALUES ('DAILY_539','100000001','2011-01-01','[1,2,3,4,6]');
+        INSERT INTO raw VALUES ('DAILY_539','99000300','2010-12-31','[1,2,3,4,5]');
+    """)
+    seen: list[str] = []
+
+    def payload(value: str) -> str:
+        seen.append(value)
+        return value
+
+    source.create_function("payload", 1, payload)
+    # First reserved, first deferred, future, and malformed SQLite CAST inputs.
+    excluded = (
+        "100000002",
+        "100000102",
+        "101000001",
+        None,
+        "",
+        "text",
+        "1",
+        "9900030x",
+        "99000300\x00x",
+        " 99000300",
+        "99000300 ",
+        "+99000300",
+        "1.00e008",
+        "\uff19" * 8,
+        b"99000300",
+    )
+    source.executemany(
+        "INSERT INTO raw VALUES ('DAILY_539',?,'2011-01-02','broken')",
+        [(value,) for value in excluded],
+    )
+    history, added = extension.source_extension(old, source)
+    assert history == [("99000300", "2010-12-31", "[1,2,3,4,5]")]
+    assert added == [("100000001", "2011-01-01", "[1,2,3,4,6]")]
+    assert "broken" not in seen
+
+
+@pytest.mark.parametrize("invalid", ["114000006", None, "11400000X", "11400001\x00", ""])
+def test_invalid_history_rejected_before_any_payload(invalid: str | None) -> None:
+    old = sqlite3.connect(":memory:")
+    old.execute("CREATE TABLE source_draws(draw_id,draw_date,main_numbers_json)")
+    old.executemany(
+        "INSERT INTO source_draws VALUES (?, '2025-01-01', 'broken')",
+        [("114000001",), (invalid,)],
+    )
+    statements: list[str] = []
+    old.set_trace_callback(statements.append)
+    with pytest.raises(ValueError, match="experiment"):
+        extension.source_extension(old, sqlite3.connect(":memory:"))
+    assert statements and all("main_numbers_json" not in sql.lower() for sql in statements)
+
+
+@pytest.mark.parametrize(
+    ("end", "error"),
+    [("114000002", "experiment"), ("114000003", "no new draws"), (None, "selection_end")],
+)
+def test_no_output_for_ineligible_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str | None, error: str
+) -> None:
+    historical, source, output = _fixture(tmp_path, monkeypatch)
+    bound = Mock(return_value=int(end) if end else None)
+    monkeypatch.setattr(promotion, "draw_upper_bound", bound)
+    before = extension.sha256_file(historical)
+    with pytest.raises(ValueError, match=error):
+        extension.extend(historical, source, output, runner, extension.VERIFIED_COMMIT)
+    bound.assert_called_once_with("DAILY_539", promotion.DrawReadMode.EXPERIMENT)
+    assert not output.exists()
+    assert extension.sha256_file(historical) == before
+
+
+def test_research_rejects_archived_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(promotion, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match="current worktree"):
+        extension.source_extension(sqlite3.connect(":memory:"), sqlite3.connect(":memory:"))
+
+
+def test_duplicate_new_draw_is_not_silently_collapsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    historical, source, output = _fixture(tmp_path, monkeypatch)
+    with sqlite3.connect(source) as source_db:
+        source_db.execute(
+            "INSERT INTO draws VALUES ('DAILY_539','114000004','2025-01-04','[1,2,3,4,30]')"
+        )
+    with pytest.raises(ValueError, match=r"duplicate|gap"):
+        extension.extend(historical, source, output, runner, extension.VERIFIED_COMMIT)
+    assert not output.exists()
+
+
+def test_verified_historical_cli_keeps_full_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    historical, source, output = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "114000004"}}
+    )
+    with extension.readonly(historical) as old, extension.readonly(source) as new:
+        assert [r[0] for r in extension.source_extension(old, new)[1]] == ["114000004"]
+    monkeypatch.setattr(extension, "verify_producer", Mock(return_value=extension.VERIFIED_COMMIT))
+    monkeypatch.setattr(extension, "load_producer", Mock(return_value=runner))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "t539",
+            "--historical",
+            str(historical),
+            "--draws",
+            str(source),
+            "--producer",
+            str(tmp_path),
+            "--commit",
+            extension.VERIFIED_COMMIT,
+            "--output",
+            str(output),
+        ],
+    )
+    extension.main()
+    with extension.readonly(output) as db:
+        assert db.execute(
+            "SELECT draw_id FROM source_draws ORDER BY draw_order DESC LIMIT 2"
+        ).fetchall() == [("114000005",), ("114000004",)]

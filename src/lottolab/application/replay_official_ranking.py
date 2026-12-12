@@ -589,6 +589,12 @@ def _aggregate_ranking_materialized(
     run_diagnostics: list[JsonObject] | None = None,
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
+    from lottolab.application.strategy_dispositions import (
+        alias_targets,
+        is_zero_predictive_gain,
+    )
+
+    aliases = alias_targets(lottery_type)
     target_by_run: dict[str, dict[str, JsonObject]] = {}
     for target in targets:
         target_by_run.setdefault(target["run_id"], {})[target["target_draw_id"]] = target
@@ -911,7 +917,10 @@ def _aggregate_ranking_materialized(
             exact = structural = predictive = None
             reliability = None
         name = names.get((strategy, version)) or names.get((strategy, ""))
+        merged_into = aliases.get(strategy)
         reasons: list[str] = []
+        if merged_into is not None:
+            reasons.append(f"重複別名, 已合併到 {merged_into}, 不另排名")
         if not matrix_valid:
             reasons.append(f"run matrix invalid: {matrix_reason or 'unknown reason'}")
         if lineage_reason is not None:
@@ -960,6 +969,8 @@ def _aggregate_ranking_materialized(
                 "structural_gain": None if structural is None else float(structural),
                 "predictive_gain": None if predictive is None else float(predictive),
                 **reliability_fields(reliability),
+                "merged_into": merged_into,
+                "zero_predictive_gain": False,
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
             }
@@ -974,6 +985,7 @@ def _aggregate_ranking_materialized(
             and not row["unknown"]
             and not row["missing"]
             and row["ticket_count"] is not None
+            and row["merged_into"] is None
         ):
             cohorts.setdefault(
                 (
@@ -996,6 +1008,10 @@ def _aggregate_ranking_materialized(
         for rank, row in enumerate(cohort, 1):
             row["rank"] = rank
         annotate_cohort_reliability(cohort, reliability_by_row)
+        for row in cohort:
+            row["zero_predictive_gain"] = is_zero_predictive_gain(
+                row.get("predictive_gain_shrunk")
+            )
     return rows
 
 

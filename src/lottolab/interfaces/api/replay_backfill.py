@@ -123,6 +123,14 @@ class OfficialRankingRow(BaseModel):
             "Display only."
         ),
     )
+    merged_into: str | None = Field(
+        default=None,
+        description="Target strategy when this row is a duplicate alias; such rows are not ranked.",
+    )
+    zero_predictive_gain: bool = Field(
+        default=False,
+        description="True when the shrunk predictive gain is zero. Display only.",
+    )
     unknown_reason: str | None
     rank: int | None
 

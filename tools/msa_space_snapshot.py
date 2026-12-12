@@ -9,6 +9,7 @@ import datetime as dt
 import errno
 import json
 import os
+import re
 import stat
 import struct
 import subprocess
@@ -17,6 +18,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,7 +35,14 @@ _FSOPT_ATTR_CMN_EXTENDED = 0x00000020
 _BUFFER_SIZE = 256
 _MIN_AVAILABLE_BYTES = 1024**3
 _SPACE_CHECK_INTERVAL = 20_000
-_CONTAINERS_PARTS = ("Library", "Containers")
+_PROTECTED_CONTAINER_PARTS = (
+    ("Library", "Containers"),
+    ("Library", "Group Containers"),
+)
+_SWAP_FIELD_RE = re.compile(
+    r"\b(?P<field>total|used)\s*=\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[MG])\b",
+    re.IGNORECASE,
+)
 
 
 class LowSpaceError(RuntimeError):
@@ -118,7 +127,7 @@ def _absolute_path(raw_path: str | os.PathLike[str]) -> str:
 def _under_containers(path: str) -> bool:
     parts = Path(path).parts
     return any(
-        parts[index : index + 2] == _CONTAINERS_PARTS
+        parts[index : index + 2] in _PROTECTED_CONTAINER_PARTS
         for index in range(max(0, len(parts) - 1))
     )
 
@@ -371,22 +380,33 @@ def scan_root(
     }
 
 
-def _default_roots() -> list[str]:
-    home = Path.home()
+def default_roots(
+    *, home: Path | None = None, temp_root: str | None = None
+) -> list[str]:
+    home = Path.home() if home is None else home
+    temp_root = tempfile.gettempdir() if temp_root is None else temp_root
     return [
         str(home / ".codex/worktrees"),
         str(home / ".codex"),
+        "/System/Volumes/VM",
         "/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees",
         str(MAIN_CHECKOUT / ".task-worktrees"),
         str(MAIN_CHECKOUT / ".task-data/_scratch"),
+        str(home / "Library/Caches"),
+        temp_root,
+        str(home / ".claude"),
+        str(home / "Library/Application Support/Claude"),
+        str(home / "Library/Logs"),
         str(home / ".Trash"),
         "/private/var/vm",
     ]
 
 
-def _pytest_temp_roots() -> tuple[list[str], float, int]:
+def pytest_temp_roots(
+    temp_root: str | None = None,
+) -> tuple[list[str], float, int]:
     started = time.perf_counter()
-    temp_root = tempfile.gettempdir()
+    temp_root = tempfile.gettempdir() if temp_root is None else temp_root
     try:
         with os.scandir(temp_root) as iterator:
             matches = sorted(
@@ -400,6 +420,19 @@ def _pytest_temp_roots() -> tuple[list[str], float, int]:
     return matches, time.perf_counter() - started, 0
 
 
+def parse_swapusage(value: str) -> tuple[int, int]:
+    """Parse vm.swapusage total and used values into bytes (M/G are binary)."""
+    fields: dict[str, int] = {}
+    for match in _SWAP_FIELD_RE.finditer(value):
+        field = match.group("field").casefold()
+        multiplier = 1024**2 if match.group("unit").upper() == "M" else 1024**3
+        byte_count = Decimal(match.group("value")) * multiplier
+        fields[field] = int(byte_count.to_integral_value(rounding=ROUND_HALF_UP))
+    if "total" not in fields or "used" not in fields:
+        raise ValueError("vm.swapusage must contain total and used values with M or G units")
+    return fields["total"], fields["used"]
+
+
 def _capture_metadata() -> dict[str, object]:
     metadata: dict[str, object] = {
         "captured_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -407,6 +440,7 @@ def _capture_metadata() -> dict[str, object]:
         "df_error": None,
         "vm_swapusage": None,
         "vm_swapusage_error": None,
+        "swap": {"total_bytes": None, "used_bytes": None},
         "origin_main_sha": None,
         "origin_main_sha_error": None,
     }
@@ -424,7 +458,17 @@ def _capture_metadata() -> dict[str, object]:
             text=True,
             timeout=30,
         )
-        metadata["vm_swapusage"] = result.stdout.strip()
+        swapusage = result.stdout.strip()
+        metadata["vm_swapusage"] = swapusage
+        try:
+            total_bytes, used_bytes = parse_swapusage(swapusage)
+        except ValueError as exc:
+            metadata["vm_swapusage_error"] = str(exc)
+        else:
+            metadata["swap"] = {
+                "total_bytes": total_bytes,
+                "used_bytes": used_bytes,
+            }
     except (OSError, subprocess.SubprocessError) as exc:
         metadata["vm_swapusage_error"] = str(exc)
 
@@ -456,12 +500,12 @@ def _read_available_bytes() -> int:
 
 
 def create_snapshot(extra_roots: list[str] | None = None) -> dict[str, object]:
-    roots = _default_roots()
+    roots = default_roots()
     if extra_roots:
         roots.extend(extra_roots)
     roots = list(dict.fromkeys(_absolute_path(path) for path in roots))
 
-    pytest_roots, discovery_seconds, discovery_errors = _pytest_temp_roots()
+    pytest_roots, discovery_seconds, discovery_errors = pytest_temp_roots()
     roots.extend(path for path in pytest_roots if path not in roots)
 
     metadata = _capture_metadata()
@@ -504,7 +548,7 @@ def create_snapshot(extra_roots: list[str] | None = None) -> dict[str, object]:
             ) from exc
 
     record: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         **metadata,
         "pytest_temp_root_count": len(pytest_roots),
         "pytest_temp_discovery_seconds": discovery_seconds,
@@ -543,6 +587,32 @@ def _known_absence(snapshot: dict[str, Any], path: str) -> bool:
         return False
     nearest_root = max(covering_roots, key=lambda root: len(root.get("path", "")))
     return nearest_root.get("errors", 1) == 0
+
+
+def _swap_value(snapshot: dict[str, Any], field: str) -> tuple[int | None, bool]:
+    swap = snapshot.get("swap")
+    if not isinstance(swap, dict):
+        return None, True
+    swap_values = cast(dict[str, object], swap)
+    if field not in swap_values:
+        return None, True
+    value = swap_values[field]
+    if type(value) is not int or value < 0:
+        return None, False
+    return value, False
+
+
+def _swap_delta(
+    before: dict[str, Any], after: dict[str, Any], field: str
+) -> tuple[int | None, int | None, int | None, bool]:
+    old_value, old_missing = _swap_value(before, field)
+    new_value, new_missing = _swap_value(after, field)
+    delta = (
+        new_value - old_value
+        if old_value is not None and new_value is not None
+        else None
+    )
+    return old_value, new_value, delta, old_missing or new_missing
 
 
 def compare_snapshots(
@@ -609,6 +679,31 @@ def compare_snapshots(
         available_decrease = int(available_before) - int(available_after)
         unattributed = available_decrease - private_delta_total
 
+    swap_total_before, swap_total_after, swap_total_delta, swap_total_missing = (
+        _swap_delta(before, after, "total_bytes")
+    )
+    swap_used_before, swap_used_after, swap_used_delta, swap_used_missing = (
+        _swap_delta(before, after, "used_bytes")
+    )
+    swap_vm_root_included = any(
+        root.get("path") == "/System/Volumes/VM"
+        for snapshot in (before, after)
+        for root in snapshot.get("roots", [])
+    )
+    if unattributed is None:
+        unattributed_after_swap = None
+        swap_adjustment = None
+    elif swap_vm_root_included:
+        # /System/Volumes/VM is already in the APFS size delta; never subtract it twice.
+        unattributed_after_swap = unattributed
+        swap_adjustment = 0
+    elif swap_total_delta is None:
+        unattributed_after_swap = None
+        swap_adjustment = None
+    else:
+        swap_adjustment = swap_total_delta
+        unattributed_after_swap = unattributed - swap_adjustment
+
     displayed_rows = [
         row
         for row in rows
@@ -622,6 +717,17 @@ def compare_snapshots(
         "available_decrease_bytes": available_decrease,
         "private_delta_total_bytes": private_delta_total,
         "unattributed_bytes": unattributed,
+        "swap_total_before_bytes": swap_total_before,
+        "swap_total_after_bytes": swap_total_after,
+        "swap_total_delta_bytes": swap_total_delta,
+        "swap_total_field_missing": swap_total_missing,
+        "swap_used_before_bytes": swap_used_before,
+        "swap_used_after_bytes": swap_used_after,
+        "swap_used_delta_bytes": swap_used_delta,
+        "swap_used_field_missing": swap_used_missing,
+        "swap_vm_root_included": swap_vm_root_included,
+        "swap_adjustment_bytes": swap_adjustment,
+        "unattributed_after_swap_bytes": unattributed_after_swap,
         "unknown_item_count": sum(
             1 for row in rows if row["delta_private_bytes"] is None
         ),
@@ -646,6 +752,22 @@ def _format_size(value: int | None, *, signed: bool = False) -> str:
 
 
 def format_diff(result: dict[str, Any]) -> str:
+    items = result["items"]
+
+    def format_swap_delta(
+        delta_key: str, missing_key: str
+    ) -> str:
+        if result[missing_key]:
+            return "舊快照無此欄"
+        return _format_size(result[delta_key], signed=True)
+
+    if result["swap_total_field_missing"] and not result["swap_vm_root_included"]:
+        unattributed_after_swap = "舊快照無此欄"
+    else:
+        unattributed_after_swap = _format_size(
+            result["unattributed_after_swap_bytes"], signed=True
+        )
+
     lines = [
         f"快照: {result['before_captured_at']} → {result['after_captured_at']}",
         "可用空間: "
@@ -656,13 +778,21 @@ def format_diff(result: dict[str, Any]) -> str:
         f"{_format_size(result['private_delta_total_bytes'], signed=True)}",
         "未歸因量 (可用空間減少量減合計): "
         f"{_format_size(result['unattributed_bytes'], signed=True)}",
+        "swap 合計變化 (total_bytes): "
+        f"{format_swap_delta('swap_total_delta_bytes', 'swap_total_field_missing')}",
+        "swap 使用量變化 (used_bytes): "
+        f"{format_swap_delta('swap_used_delta_bytes', 'swap_used_field_missing')}",
+        "扣除 swap 後的未歸因量: "
+        f"{unattributed_after_swap}",
+        "扣除算法: 未歸因量減 swap total_bytes 變化; 若任一快照含 /System/Volumes/VM 根目錄, "
+        "視為已計入私有大小變化合計, 調整量為 0, 避免重複扣除.",
         f"未知項目: {result['unknown_item_count']}",
-        "前 30 項 (依私有大小變化絕對值排序):",
+        f"前 {len(items)} 項 (依私有大小變化絕對值排序):",
     ]
-    for row in result["items"]:
+    for row in items:
         delta = row["delta_private_bytes"]
         lines.append(f"  {_format_size(delta, signed=True):>12}  {row['path']}")
-    if not result["items"]:
+    if not items:
         lines.append("  (沒有非零或未知項目變化)")
     return "\n".join(lines)
 

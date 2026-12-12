@@ -10,6 +10,7 @@ from tools import msa_online_aggregation as tool
 
 from lottolab.application.online_aggregation import by_ticket_count, hedge
 from lottolab.application.spa_stepm import StrategySeries
+from lottolab.application.structural_aggregation import StrategyPeriods
 
 _TABLES = """
 CREATE TABLE replay_backfill_runs (run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL);
@@ -186,3 +187,16 @@ def test_structural_mode_compares_hedge_over_layout_variants(
     assert tool.main([*argv, "--table"]) == 0
     assert "結構化" in capsys.readouterr().out
     assert tool.main([*argv, "--out", str(tmp_path / "data" / "x.json")]) == 2
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539"])
+def test_structured_periods_bind_the_lottery_specific_cutoff(
+    tmp_path: Path, lottery: str
+) -> None:
+    database = _database(tmp_path / "copy.db", lottery, periods=1)
+    with tool.open_read_only(database) as connection:
+        result = tool.strategy_periods(
+            connection, lottery, tool.StrategyRun("oracle", "v1", "run-a")
+        )
+    assert isinstance(result, StrategyPeriods)
+    assert len(result.periods) == 1

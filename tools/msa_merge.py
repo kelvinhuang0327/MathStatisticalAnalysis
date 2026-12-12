@@ -15,7 +15,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -30,6 +30,7 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.infrastructure.persistence.database_registry import verify_registry
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
@@ -70,7 +71,9 @@ from lottolab.interfaces.cli.replay_backfill import (
 )
 from tools.msa_merge_lineage_decisions import (
     ActivationPlan,
+    plan_explicit_run_activations,
     plan_single_version_activations,
+    record_explicit_run_activations,
     record_single_version_activations,
 )
 
@@ -246,7 +249,11 @@ def _run_source_preflight(source: Path) -> int:
     return run_source_preflight(source, _source_preflight_hooks())
 
 
-def _backup(target: Path, backup: Path, *, workload_bytes: int = 0) -> BackupArtifact:
+def _backup(
+    target: Path, backup: Path, *, workload_bytes: int = 0, preserve_failed: bool = False
+) -> BackupArtifact:
+    if preserve_failed:
+        return create_backup(target, backup, workload_bytes=workload_bytes, preserve_failed=True)
     return create_backup(target, backup, workload_bytes=workload_bytes)
 
 
@@ -254,7 +261,10 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
     restore_backup(backup, target, original_hash)
 
 
-def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any]) -> None:
+def _readback(
+    source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any],
+    clone_only: bool = False,
+) -> None:
     for table in _MERGE_TABLES:
         if result["added_rows"][table] != result["source_rows"][table]:
             raise ValueError(f"row increment mismatch: {table}")
@@ -266,8 +276,15 @@ def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict
     with closing(_readonly(target)) as connection:
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
         for table in _MERGE_TABLES:
+            columns = [
+                str(row[1]) for row in connection.execute(f'PRAGMA stage.table_info("{table}")')
+            ]
+            if not columns:
+                raise ValueError(f"stage table has no columns: {table}")
+            matches = " AND ".join(f't."{column}" IS s."{column}"' for column in columns)
             if connection.execute(
-                f'SELECT * FROM stage."{table}" EXCEPT SELECT * FROM main."{table}" LIMIT 1'
+                f'SELECT 1 FROM stage."{table}" s WHERE NOT EXISTS '
+                f'(SELECT 1 FROM main."{table}" t WHERE {matches}) LIMIT 1'
             ).fetchone():
                 raise ValueError(f"readback rows differ: {table}")
     before = SQLiteBackfillStore(source, read_only=True)
@@ -278,7 +295,10 @@ def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict
         for route in router.routes
         if isinstance(route, APIRoute) and route.name == "progress"
     )
-    api_runs = {run["run_id"] for run in after.list_runs()}
+    # Keep the full production list check. A scratch clone must never load
+    # unrelated manifests, which may contain draws beyond the selection cutoff.
+    runs = after.list_runs(run_ids=tuple(manifest["run_ids"])) if clone_only else after.list_runs()
+    api_runs = {run["run_id"] for run in runs}
     for run_id in manifest["run_ids"]:
         if run_id not in api_runs or before.summary(run_id) != progress(run_id):
             raise ValueError(f"API readback differs for run {run_id}")
@@ -574,13 +594,29 @@ def _readback_lineage_install(
     return after_rows, after_objects
 
 
-def _install_lineage_schema(*, check_only: bool) -> int:
+def _validated_clone_target(clone_target: Path, root: Path) -> Path:
+    target = validate_database_path(clone_target)
+    if not is_project_scratch_database_boundary(target, root):
+        raise ValueError("--clone-target must be inside the ignored project scratch directory")
+    if not target.is_file():
+        raise FileNotFoundError(f"clone target is missing: {target}")
+    if target == _registered_backfill_database():
+        raise ValueError("--clone-target must not name the registered formal database")
+    return target
+
+
+def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = None) -> int:
     root = canonical_project_root()
+    registry_sha256: str | None = None
     try:
-        registry = verify_registry(root)
-        if registry.status != "OK":
-            raise ValueError(f"registry verification is {registry.status}")
-        target = _registered_backfill_database()
+        if clone_target is None:
+            registry = verify_registry(root)
+            if registry.status != "OK":
+                raise ValueError(f"registry verification is {registry.status}")
+            registry_sha256 = registry.registry_sha256
+            target = _registered_backfill_database()
+        else:
+            target = _validated_clone_target(clone_target, root)
     except Exception as exc:
         if check_only:
             print(f"FAIL registry: {exc}")
@@ -588,7 +624,10 @@ def _install_lineage_schema(*, check_only: bool) -> int:
             print("FAIL space: blocked by registry verification")
             return 1
         raise
-    print(f"PASS registry: registry OK; target {target}")
+    if clone_target is None:
+        print(f"PASS registry: registry OK; target {target}")
+    else:
+        print(f"PASS target: scratch clone; {target}")
     try:
         preflight = _preflight_lineage_target(target)
     except Exception as exc:
@@ -613,12 +652,11 @@ def _install_lineage_schema(*, check_only: bool) -> int:
         print("Preflight: ready")
         return 0
 
-    backup = (
-        root
-        / "data"
-        / "databases"
-        / "backups"
-        / (f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3")
+    backup_directory = (
+        root / "data" / "databases" / "backups" if clone_target is None else target.parent
+    )
+    backup = backup_directory / (
+        f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup path: {backup}")
     print(
@@ -632,11 +670,18 @@ def _install_lineage_schema(*, check_only: bool) -> int:
         print("Cancelled")
         return 1
 
-    lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
-    with _lease(lease, "install-lineage-schema"), _acquire_writer_lock(target):
-        verified = verify_registry(root)
-        if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
-            raise ValueError("registry changed after confirmation")
+    lease_directory = (
+        root / "data" / "databases" / "locks" if clone_target is None else target.parent
+    )
+    lease = lease_directory / f"{target.name}.lease.json"
+    lease_context = (
+        _lease(lease, "install-lineage-schema") if clone_target is None else nullcontext()
+    )
+    with lease_context, _acquire_writer_lock(target):
+        if clone_target is None:
+            verified = verify_registry(root)
+            if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
+                raise ValueError("registry changed after confirmation")
         require_project_database_write_ready(target)
         locked_preflight = _preflight_lineage_target(target, include_basic_rows=True)
         if (
@@ -652,7 +697,9 @@ def _install_lineage_schema(*, check_only: bool) -> int:
         ):
             raise ValueError("insufficient space for clone and full-copy fallback")
 
-        backup_artifact = _backup(target, backup, workload_bytes=0)
+        backup_artifact = _backup(
+            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+        )
         original_hash = backup_artifact.original_sha256
         store = SQLiteBackfillStore(target)
         try:
@@ -687,7 +734,12 @@ def _install_lineage_schema(*, check_only: bool) -> int:
                 "sqlite_master_objects_after": len(after_objects),
                 "authorization": "interactive terminal confirmation",
             }
-            _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
+            log_path = (
+                root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                if clone_target is None
+                else target.parent / "clone-merge-changelog.jsonl"
+            )
+            _append_log(log_path, record)
         except BaseException:
             _restore(backup, target, original_hash)
             raise
@@ -751,7 +803,9 @@ def _activate_single_version_cohorts(
         registry_sha256 = registry.registry_sha256
         target = _registered_backfill_database()
         require_project_database_write_ready(target)
-        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
+        evidence_directory = (
+            root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
+        )
         backup_directory = root / "data" / "databases" / "backups"
         lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
     else:
@@ -770,9 +824,16 @@ def _activate_single_version_cohorts(
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
     if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
         raise PermissionError(f"target is not writable: {target}")
+    bounds = {
+        lottery: cast(int, draw_upper_bound(lottery, DrawReadMode.EXPERIMENT))
+        for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+    }
+    print(f"Planning bounded single-version activations for target: {target}", flush=True)
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_single_version_activations(connection, evidence_directory)
+        plan = plan_single_version_activations(
+            connection, evidence_directory, selection_bounds=bounds
+        )
     print(f"Target: {target}")
     _print_activation_plan(plan)
     if not execute:
@@ -809,7 +870,10 @@ def _activate_single_version_cohorts(
     if backup.exists():
         raise FileExistsError(f"backup already exists: {backup}")
 
-    with _lease(lease, "activate-single-version-cohorts"), _acquire_writer_lock(target):
+    lease_context = (
+        _lease(lease, "activate-single-version-cohorts") if clone_target is None else nullcontext()
+    )
+    with lease_context, _acquire_writer_lock(target):
         if clone_target is None:
             verified = verify_registry(root)
             if (
@@ -820,11 +884,15 @@ def _activate_single_version_cohorts(
                 raise ValueError("registry changed after confirmation")
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            locked_plan = plan_single_version_activations(connection, evidence_directory)
+            locked_plan = plan_single_version_activations(
+                connection, evidence_directory, selection_bounds=bounds
+            )
         if _activation_plan_identity(locked_plan) != _activation_plan_identity(plan):
             raise ValueError("cohort activation plan changed after confirmation")
 
-        backup_artifact = _backup(target, backup, workload_bytes=0)
+        backup_artifact = _backup(
+            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+        )
         try:
             store = SQLiteBackfillStore(target)
             with store._open_connection(target, write=True) as connection:
@@ -832,6 +900,7 @@ def _activate_single_version_cohorts(
                     connection,
                     evidence_directory,
                     decision_actor="msa_merge",
+                    selection_bounds=bounds,
                 )
             if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
                 raise ValueError("ACTIVATE readback differs from the approved plan")
@@ -864,6 +933,114 @@ def _activate_single_version_cohorts(
     return 0
 
 
+def _activate_explicit_run(
+    *, run_id: str, lottery_type: str, execute: bool, clone_target: Path | None
+) -> int:
+    root = canonical_project_root()
+    registry_sha256: str | None = None
+    if clone_target is None:
+        registry = verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        registry_sha256 = registry.registry_sha256
+        target = _registered_backfill_database()
+        backup_directory = root / "data" / "databases" / "backups"
+        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
+        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    else:
+        target = _validated_clone_target(clone_target, root)
+        backup_directory = target.parent
+        evidence_directory = target.parent / "lineage-evidence"
+        lease = target.parent / f"{target.name}.lease.json"
+    require_project_database_write_ready(target)
+    if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+    upper_bound = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+    if upper_bound is None:
+        raise ValueError("experiment selection boundary is missing")
+
+    def plan() -> tuple[Any, ...]:
+        with closing(_readonly(target)) as connection:
+            return plan_explicit_run_activations(
+                connection,
+                evidence_directory,
+                run_id=run_id,
+                lottery_type=lottery_type,
+                selection_end=upper_bound,
+            )
+
+    candidates = plan()
+    print(f"Target: {target}\nRun: {run_id}\nNew ACTIVATE decisions: {len(candidates)}")
+    for candidate in candidates:
+        print(f"ACTIVATE {'|'.join(candidate.cohort_key)}|{candidate.execution_version}")
+    if not execute or not candidates:
+        print("Preview only; no new decisions written.")
+        return 0
+    required = clone_space_requirement(0)
+    available = shutil.disk_usage(target.parent).free
+    if available < required:
+        raise ValueError(
+            f"insufficient clone-backup space: available {available}, required {required}"
+        )
+    if not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    if input("Write ACTIVATE decisions for this run? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+    backup_directory.mkdir(parents=True, exist_ok=True)
+    backup = backup_directory / f"{target.name}.{uuid.uuid4().hex}.pre-explicit-activation.sqlite3"
+    lease_context = (
+        _lease(lease, "activate-explicit-run") if clone_target is None else nullcontext()
+    )
+    with lease_context, _acquire_writer_lock(target):
+        if clone_target is None:
+            verified = verify_registry(root)
+            if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
+                raise ValueError("registry changed after confirmation")
+        if plan() != candidates:
+            raise ValueError("activation plan changed after confirmation")
+        backup_artifact = _backup(
+            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+        )
+        try:
+            store = SQLiteBackfillStore(target)
+            with store._open_connection(target, write=True) as connection:
+                recorded = record_explicit_run_activations(
+                    connection,
+                    evidence_directory,
+                    run_id=run_id,
+                    lottery_type=lottery_type,
+                    selection_end=upper_bound,
+                )
+            if recorded != candidates:
+                raise ValueError("explicit activation readback differs from the approved plan")
+            log_path = (
+                root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                if clone_target is None
+                else target.parent / "clone-merge-changelog.jsonl"
+            )
+            _append_log(
+                log_path,
+                {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "operation": "activate_explicit_run",
+                    "target": str(target),
+                    "run_id": run_id,
+                    "lottery_type": lottery_type,
+                    "backup": str(backup),
+                    "backup_kind": backup_artifact.kind,
+                    "activated_cohorts": len(recorded),
+                    "authorization": "interactive terminal confirmation",
+                },
+            )
+        except BaseException:
+            _restore(backup, target, backup_artifact.original_sha256)
+            raise
+    print(f"ACTIVATE decisions recorded: {len(recorded)}; backup: {backup}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -878,6 +1055,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Preview or record source-backed ACTIVATE decisions for single-version cohorts",
     )
+    mode.add_argument("--activate-run", help="Explicitly activate the executions in one run")
+    parser.add_argument("--lottery-type", choices=("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"))
     parser.add_argument(
         "--check",
         action="store_true",
@@ -897,10 +1076,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
-    if args.clone_target is not None and not args.activate_single_version_cohorts:
-        parser.error("--clone-target requires --activate-single-version-cohorts")
-    if args.execute and not args.activate_single_version_cohorts:
-        parser.error("--execute requires --activate-single-version-cohorts")
+    if args.clone_target is not None and args.check and args.source is not None:
+        parser.error("--check --source checks the registered target; omit --clone-target")
+    if args.execute and not (args.activate_single_version_cohorts or args.activate_run):
+        parser.error("--execute requires an activation mode")
+    if bool(args.activate_run) != bool(args.lottery_type):
+        parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
     plain_merge = args.source is not None and not args.check
@@ -920,13 +1101,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.install_lineage_schema:
         try:
-            return _install_lineage_schema(check_only=args.check)
+            return _install_lineage_schema(check_only=args.check, clone_target=args.clone_target)
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1
     if args.activate_single_version_cohorts:
         try:
             return _activate_single_version_cohorts(
+                execute=args.execute,
+                clone_target=args.clone_target,
+            )
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
+    if args.activate_run:
+        try:
+            return _activate_explicit_run(
+                run_id=args.activate_run,
+                lottery_type=args.lottery_type,
                 execute=args.execute,
                 clone_target=args.clone_target,
             )
@@ -942,7 +1134,11 @@ def main(argv: list[str] | None = None) -> int:
         registry = verify_registry(root)
         if registry.status != "OK":
             raise ValueError(f"registry verification is {registry.status}")
-        target = _registered_backfill_database()
+        target = (
+            _registered_backfill_database()
+            if args.clone_target is None
+            else _validated_clone_target(args.clone_target, root)
+        )
         require_project_database_write_ready(target)
         source = _resolve_stage_source(args.source)
         if source == target:
@@ -954,12 +1150,13 @@ def main(argv: list[str] | None = None) -> int:
         required_space = clone_space_requirement(stage_size)
         fallback_required = full_copy_space_requirement(target.stat().st_size)
         available_space = shutil.disk_usage(target.parent).free
-        backup = (
-            root
-            / "data"
-            / "databases"
-            / "backups"
-            / (f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3")
+        backup_directory = (
+            root / "data" / "databases" / "backups"
+            if args.clone_target is None
+            else target.parent
+        )
+        backup = backup_directory / (
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
         )
         print(
             f"Target: {target}\nStage: {source}\nRows: {json.dumps(manifest['table_rows'])}\n"
@@ -979,8 +1176,16 @@ def main(argv: list[str] | None = None) -> int:
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")
             return 1
-        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
-        with _lease(lease, str(manifest["task_id"])), _acquire_writer_lock(target):
+        lease_directory = (
+            root / "data" / "databases" / "locks"
+            if args.clone_target is None
+            else target.parent
+        )
+        lease = lease_directory / f"{target.name}.lease.json"
+        lease_context = (
+            _lease(lease, str(manifest["task_id"])) if args.clone_target is None else nullcontext()
+        )
+        with lease_context, _acquire_writer_lock(target):
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
                 raise ValueError("registry changed after confirmation")
@@ -1001,7 +1206,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"full copy {locked_fallback_required} bytes"
                 )
             backup_artifact = _backup(
-                target, backup, workload_bytes=source.stat().st_size
+                target, backup, workload_bytes=source.stat().st_size,
+                preserve_failed=args.clone_target is not None,
             )
             original_hash = backup_artifact.original_sha256
             store = SQLiteBackfillStore(target)
@@ -1012,7 +1218,7 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_path=manifest_path,
                     _locked_transaction=lambda: store._open_connection(target, write=True),
                 )
-                _readback(source, target, manifest, result)
+                _readback(source, target, manifest, result, args.clone_target is not None)
                 if (
                     source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
@@ -1036,12 +1242,18 @@ def main(argv: list[str] | None = None) -> int:
                     "counts": result,
                     "authorization": "interactive terminal confirmation",
                 }
-                _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
+                log_path = (
+                    root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                    if args.clone_target is None
+                    else target.parent / "clone-merge-changelog.jsonl"
+                )
+                _append_log(log_path, record)
             except BaseException:
                 _restore(backup, target, original_hash)
                 raise
-            source.unlink()
-            manifest_path.unlink()
+            if args.clone_target is None:
+                source.unlink()
+                manifest_path.unlink()
             print(
                 f"Merged successfully; backup: {backup}; added: {json.dumps(result['added_rows'])}"
             )

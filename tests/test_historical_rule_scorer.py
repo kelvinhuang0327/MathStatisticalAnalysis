@@ -235,6 +235,7 @@ class _PriorResultStore:
             "dataset_identity": "",
             "strategy_fingerprint": None,
             "expected_native_ticket_count": 1,
+            "execution_status": "COMPLETE",
             "hit_details": hit_details,
         }
 
@@ -290,7 +291,12 @@ def test_incompatible_complete_result_is_rejected_before_prepare(hit_details: An
     assert store.prepared is False
 
 
-def test_complete_result_with_same_scorer_identity_is_reused() -> None:
+def test_complete_result_with_same_scorer_identity_is_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scorer = tmp_path / "synthetic_scorer.py"
+    scorer.write_text("# synthetic scorer\n")
+    monkeypatch.setattr(_ERA, "__file__", str(scorer))
     ReplayBackfill = _BACKFILL.ReplayBackfill
     BackfillSelection = _BACKFILL.BackfillSelection
     adapter = _ADAPTERS._PrizeEvaluatingAdapter()
@@ -299,6 +305,7 @@ def test_complete_result_with_same_scorer_identity_is_reused() -> None:
         {
             "historical_rule_id": _PRIZE.HISTORICAL_BIG_LOTTO_RULE_O_ID,
             "scorer_version": _PRIZE.HISTORICAL_BIG_LOTTO_SCORER_VERSION,
+            "prize_rule_version": "synthetic-prize-v1",
         }
     ]
     store = _CompatiblePriorResultStore(hit_details)

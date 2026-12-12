@@ -102,6 +102,7 @@ def create_backup(
     workload_bytes: int,
     disk_usage: DiskUsageFunction | None = None,
     clonefile: Callable[[Path, Path], None] | None = None,
+    preserve_failed: bool = False,
 ) -> BackupArtifact:
     """Create one verified clone, falling back to one exact full copy."""
     if backup.parent.is_symlink():
@@ -122,6 +123,8 @@ def create_backup(
         required_space = clone_required
     except OSError as clone_error:
         if backup.is_file() and not backup.is_symlink():
+            if preserve_failed:
+                raise OSError(f"clone failed; partial backup retained: {backup}") from clone_error
             backup.unlink()
         fallback_required = full_copy_space_requirement(target.stat().st_size)
         fallback_available = usage(target.parent).free
@@ -133,7 +136,7 @@ def create_backup(
         try:
             _full_copy(target, backup)
         except BaseException:
-            if backup.is_file() and not backup.is_symlink():
+            if not preserve_failed and backup.is_file() and not backup.is_symlink():
                 backup.unlink()
             raise
         kind = "full_copy"
@@ -141,7 +144,7 @@ def create_backup(
     else:
         clone_available = usage(target.parent).free
         if clone_available < clone_required:
-            if backup.is_file() and not backup.is_symlink():
+            if not preserve_failed and backup.is_file() and not backup.is_symlink():
                 backup.unlink()
             raise InsufficientBackupSpaceError(
                 "insufficient space for APFS clone estimate: "
@@ -150,7 +153,7 @@ def create_backup(
         try:
             os.chmod(backup, 0o600)
         except BaseException:
-            if backup.is_file() and not backup.is_symlink():
+            if not preserve_failed and backup.is_file() and not backup.is_symlink():
                 backup.unlink()
             raise
 
@@ -159,7 +162,7 @@ def create_backup(
             raise ValueError("backup is not byte-identical to the original target")
         _quick_check(backup)
     except BaseException:
-        if backup.is_file() and not backup.is_symlink():
+        if not preserve_failed and backup.is_file() and not backup.is_symlink():
             backup.unlink()
         raise
 

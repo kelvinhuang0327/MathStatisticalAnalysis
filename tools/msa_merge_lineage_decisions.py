@@ -50,8 +50,36 @@ class ActivationPlan:
     skipped: tuple[SkippedCohort, ...]
 
 
+def _selection_manifest_filter() -> str:
+    """Filter embedded draw identities before returning manifest outcome fields."""
+    return (
+        " AND CASE WHEN json_valid(r.manifest_json) THEN "
+        "json_type(r.manifest_json,'$.target_draw_ids')='array' "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(r.manifest_json,'$.target_draw_ids') "
+        "WHERE typeof(value)!='text' OR value='' OR value GLOB '*[^0-9]*' "
+        "OR CAST(value AS INTEGER)>?) "
+        "AND (json_type(r.manifest_json,'$.targets') IS NULL OR "
+        "json_type(r.manifest_json,'$.targets')='array') "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(r.manifest_json,'$.targets') "
+        "WHERE json_type(value,'$.draw_number') IS NOT 'text' OR "
+        "json_extract(value,'$.draw_number')='' OR "
+        "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+        "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+        "AND (json_type(r.manifest_json,'$.source_targets') IS NULL OR "
+        "json_type(r.manifest_json,'$.source_targets')='array') "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(r.manifest_json,'$.source_targets') "
+        "WHERE json_type(value,'$.draw_number') IS NOT 'text' OR "
+        "json_extract(value,'$.draw_number')='' OR "
+        "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+        "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) ELSE 0 END"
+    )
+
+
 def plan_single_version_activations(
-    connection: sqlite3.Connection, evidence_directory: Path
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    selection_bounds: dict[str, int] | None = None,
 ) -> ActivationPlan:
     """Return decisions only for unambiguous one-version cohorts with a matching run manifest."""
     verify_execution_lineage_schema(connection)
@@ -72,6 +100,22 @@ def plan_single_version_activations(
             "FROM replay_backfill_execution_lineage"
         )
     }
+    safe_runs: dict[str, tuple[str, ...]] = {}
+    if selection_bounds is not None:
+        # Parse each candidate manifest once per lottery, not once per linked
+        # cell or strategy. Only run IDs leave this query; unsafe manifests do
+        # not return their embedded outcomes to the caller.
+        for lottery, bound in selection_bounds.items():
+            safe_runs[lottery] = tuple(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT r.run_id FROM replay_backfill_runs r WHERE "
+                    "CASE WHEN json_valid(r.manifest_json) THEN "
+                    "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+                    + _selection_manifest_filter(),
+                    (lottery, bound, bound, bound),
+                )
+            )
     candidates: list[ActivationCandidate] = []
     multi_version: list[MultiVersionCohort] = []
     skipped: list[SkippedCohort] = []
@@ -87,14 +131,27 @@ def plan_single_version_activations(
             skipped.append(SkippedCohort(key, "NO_EXECUTION_VERSION"))
             continue
         execution_version = versions[0]
+        upper_bound = selection_bounds.get(key[0]) if selection_bounds is not None else None
+        if selection_bounds is not None and upper_bound is None:
+            skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
+            continue
+        safe_manifest = ""
+        safe_parameters: tuple[object, ...] = ()
+        if upper_bound is not None:
+            run_ids = safe_runs.get(key[0], ())
+            if not run_ids:
+                skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
+                continue
+            safe_manifest = " AND r.run_id IN (" + ",".join("?" for _ in run_ids) + ")"
+            safe_parameters = run_ids
         rows = connection.execute(
             "SELECT DISTINCT r.run_id,r.manifest_json "
             "FROM replay_backfill_runs r "
             "JOIN replay_backfill_run_cells rc ON rc.run_id=r.run_id "
             "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
             "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
-            "AND c.execution_version=? ORDER BY r.run_id",
-            (*key, execution_version),
+            "AND c.execution_version=?" + safe_manifest + " ORDER BY r.run_id",
+            (*key, execution_version, *safe_parameters),
         )
         selected: tuple[str, str] | None = None
         for run_id_value, manifest_value in rows:
@@ -130,13 +187,16 @@ def record_single_version_activations(
     evidence_directory: Path,
     *,
     decision_actor: str = "msa_merge",
+    selection_bounds: dict[str, int] | None = None,
 ) -> ActivationPlan:
     """Materialize exact stored manifests and record source-hashed ACTIVATE rows."""
     if not connection.in_transaction:
         raise ValueError("cohort decisions require an active write transaction")
     if not decision_actor.strip():
         raise ValueError("decision actor must not be empty")
-    plan = plan_single_version_activations(connection, evidence_directory)
+    plan = plan_single_version_activations(
+        connection, evidence_directory, selection_bounds=selection_bounds
+    )
     if plan.candidates:
         _prepare_evidence_directory(evidence_directory)
     now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -179,6 +239,166 @@ def record_single_version_activations(
                     f"ACTIVATE readback did not resolve cohort {candidate.cohort_key}"
                 )
     return plan
+
+
+def plan_explicit_run_activations(
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    run_id: str,
+    lottery_type: str,
+    selection_end: int,
+) -> tuple[ActivationCandidate, ...]:
+    """Plan only the exact execution named by a bounded, source-backed run."""
+    verify_execution_lineage_schema(connection)
+    row = connection.execute(
+        "SELECT r.manifest_json,r.expected_cells FROM replay_backfill_runs r WHERE r.run_id=? "
+        "AND json_extract(r.manifest_json,'$.lottery_type')=?"
+        + _selection_manifest_filter(),
+        (run_id, lottery_type, selection_end, selection_end, selection_end),
+    ).fetchone()
+    if row is None or not isinstance(row[0], str):
+        raise ValueError("run is missing or contains draws beyond the selection boundary")
+    manifest_text = row[0]
+    manifest: object = json.loads(manifest_text)
+    if not isinstance(manifest, dict):
+        raise ValueError("run manifest must be an object")
+    value = cast(dict[str, object], manifest)
+    execution = value.get("execution_version")
+    strategies = value.get("strategies")
+    targets = value.get("target_draw_ids")
+    if not isinstance(execution, str) or not execution or not isinstance(strategies, list):
+        raise ValueError("run has no execution version or strategies")
+    if not strategies or not isinstance(targets, list) or not targets:
+        raise ValueError("run has no strategies or targets")
+    strategy_items = cast(list[object], strategies)
+    target_items = cast(list[object], targets)
+    if any(not isinstance(target, str) for target in target_items):
+        raise ValueError("run target identity must be a string")
+    target_ids = set(cast(list[str], targets))
+    if len(target_ids) != len(target_items):
+        raise ValueError("run has duplicate target identities")
+    expected_cells = len(target_ids) * len(strategy_items)
+    if row[1] != expected_cells or value.get("expected_cells") != expected_cells:
+        raise ValueError("run expected cell count does not match its manifest")
+    data = manifest_text.encode("utf-8")
+    source_sha256 = hashlib.sha256(data).hexdigest()
+    run_digest = hashlib.sha256(run_id.encode()).hexdigest()
+    source_path = evidence_directory / f"run-manifest-{run_digest}.json"
+    candidates: list[ActivationCandidate] = []
+    seen: set[ExecutionCohortKey] = set()
+    for raw_strategy in strategy_items:
+        if not isinstance(raw_strategy, dict):
+            raise ValueError("invalid strategy in run manifest")
+        strategy = cast(dict[str, object], raw_strategy)
+        strategy_id = strategy.get("strategy_id")
+        version = strategy.get("strategy_version")
+        if (
+            not isinstance(strategy_id, str)
+            or not strategy_id
+            or not isinstance(version, str)
+            or not version
+        ):
+            raise ValueError("invalid strategy identity in run manifest")
+        key: ExecutionCohortKey = (lottery_type, strategy_id, version)
+        if key in seen:
+            raise ValueError("duplicate strategy identity in run manifest")
+        seen.add(key)
+        run_targets = connection.execute(
+            "SELECT c.target_draw_id FROM replay_backfill_run_cells rc "
+            "JOIN replay_backfill_cells c USING(cell_identity) "
+            "WHERE rc.run_id=? AND c.lottery_type=? AND c.strategy_id=? "
+            "AND c.strategy_version=? AND c.execution_version=?",
+            (run_id, *key, execution),
+        ).fetchall()
+        if len(run_targets) != len(target_ids) or {row[0] for row in run_targets} != target_ids:
+            raise ValueError(f"run has an incomplete execution matrix for {key}")
+        observed_versions = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT execution_version FROM replay_backfill_cells "
+                "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?",
+                key,
+            )
+        }
+        if len(observed_versions) > 1:
+            raise ValueError(
+                f"multi-version cohort {key} requires an explicit supersession chain; "
+                "ACTIVATE of the selected version alone cannot resolve its lineage"
+            )
+        existing = connection.execute(
+            "SELECT decision_type,execution_version FROM replay_backfill_execution_lineage "
+            "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?",
+            key,
+        ).fetchall()
+        if existing:
+            if existing == [("ACTIVATE", execution)]:
+                continue
+            raise ValueError(f"cohort already has a different lineage decision: {key}")
+        candidates.append(
+            ActivationCandidate(key, execution, run_id, data, source_path, source_sha256)
+        )
+    inventory = {
+        (lottery_type, str(strategy_id), str(strategy_version))
+        for strategy_id, strategy_version in connection.execute(
+            "SELECT strategy_id,strategy_version FROM replay_backfill_strategy_inventory "
+            "WHERE run_id=? AND lottery_type=?", (run_id, lottery_type)
+        )
+    }
+    if inventory != seen:
+        raise ValueError("run strategy inventory does not match its manifest")
+    return tuple(candidates)
+
+
+def record_explicit_run_activations(
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    run_id: str,
+    lottery_type: str,
+    selection_end: int,
+) -> tuple[ActivationCandidate, ...]:
+    if not connection.in_transaction:
+        raise ValueError("cohort decisions require an active write transaction")
+    candidates = plan_explicit_run_activations(
+        connection,
+        evidence_directory,
+        run_id=run_id,
+        lottery_type=lottery_type,
+        selection_end=selection_end,
+    )
+    if candidates:
+        _prepare_evidence_directory(evidence_directory)
+    now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    for candidate in candidates:
+        _materialize_manifest(candidate)
+        identity = "\0".join((*candidate.cohort_key, candidate.execution_version))
+        record_execution_lineage_decision(
+            connection,
+            ExecutionLineageDecision(
+                decision_id=str(uuid.uuid5(uuid.NAMESPACE_URL, identity)),
+                decision_type="ACTIVATE",
+                lottery_type=candidate.cohort_key[0],
+                strategy_id=candidate.cohort_key[1],
+                strategy_version=candidate.cohort_key[2],
+                execution_version=candidate.execution_version,
+                replacement_execution_version=None,
+                decision_actor="msa_merge",
+                decision_basis="Explicitly selected execution from the bounded run manifest.",
+                source_locator=str(candidate.source_path),
+                source_sha256=candidate.source_sha256,
+                source_timestamp=now,
+            ),
+        )
+    resolutions = {item.cohort_key: item for item in resolve_execution_lineage_groups(connection)}
+    for candidate in candidates:
+        resolution = resolutions.get(candidate.cohort_key)
+        if (
+            resolution is None
+            or resolution.effective_execution_version != candidate.execution_version
+        ):
+            raise ValueError(f"explicit activation did not resolve cohort {candidate.cohort_key}")
+    return candidates
 
 
 def _manifest_covers_cohort(

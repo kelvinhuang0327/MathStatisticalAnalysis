@@ -99,18 +99,23 @@ def ranking_scoring_metadata(
 
 
 def _complete_payload_prize_version(payload: JsonObject) -> str | None:
+    """An entirely unversioned legacy cell is reusable but cannot qualify for ranking."""
     if payload.get("execution_status") != "COMPLETE":
-        return None
+        raise ValueError("expected a COMPLETE replay cell")
     details = payload.get("hit_details")
     if not isinstance(details, list) or not details:
         raise ValueError("COMPLETE replay cell has no scored ticket evidence")
-    versions: set[str] = set()
+    versions: set[str | None] = set()
     for detail in cast(list[object], details):
         if not isinstance(detail, dict):
             raise ValueError("invalid scored ticket evidence")
-        version = cast(dict[str, object], detail).get("prize_rule_version")
+        fields = cast(dict[str, object], detail)
+        if "prize_rule_version" not in fields:
+            versions.add(None)
+            continue
+        version = fields["prize_rule_version"]
         if not isinstance(version, str) or not version.strip():
-            raise ValueError("scored ticket is missing prize_rule_version")
+            raise ValueError("invalid scored ticket prize_rule_version")
         versions.add(version)
     if len(versions) != 1:
         raise ValueError("run contains multiple prize_rule_version values")
@@ -410,7 +415,15 @@ class ReplayBackfill:
             for strategy in self.strategies
         )
         complete_by_logical_key = self.store.lookup_complete_by_logical_keys(logical_keys)
-        observed_prize_rule_version: str | None = None
+        # No COMPLETE cells yet and an observed legacy cell are distinct states.
+        # Never let a later version qualify an earlier unversioned ticket.
+        observed_versions: set[str | None] = set()
+
+        def observe_complete(payload: JsonObject) -> None:
+            observed_versions.add(_complete_payload_prize_version(payload))
+            if len(observed_versions) > 1:
+                raise ValueError("run contains multiple prize_rule_version values")
+
         strategies_by_id = {s.strategy_id: s for s in self.strategies}
         targets_by_id = {d.draw_number: d for d in selected}
         draw_positions = {draw.draw_number: index for index, draw in enumerate(self.draws)}
@@ -464,13 +477,7 @@ class ReplayBackfill:
                 _require_compatible_historical_scoring_identity(
                     self.lottery_type, target_draw_id, previous
                 )
-                prior_version = _complete_payload_prize_version(previous)
-                if prior_version is None:
-                    raise ValueError("stored COMPLETE replay has no scoring version")
-                if observed_prize_rule_version is None:
-                    observed_prize_rule_version = prior_version
-                elif observed_prize_rule_version != prior_version:
-                    raise ValueError("run contains multiple prize_rule_version values")
+                observe_complete(previous)
 
         # Defer prepare until a real ticket has been evaluated. The manifest's
         # prize-rule version must come from the run, not a guessed contract.
@@ -573,18 +580,13 @@ class ReplayBackfill:
                 if max_cells is not None and executed >= max_cells:
                     break
             for payload in committed:
-                version = _complete_payload_prize_version(payload)
-                if version is None:
-                    continue
-                if observed_prize_rule_version is None:
-                    observed_prize_rule_version = version
-                elif version != observed_prize_rule_version:
-                    raise ValueError("run contains multiple prize_rule_version values")
+                if payload["execution_status"] == "COMPLETE":
+                    observe_complete(payload)
             buffered.extend(committed)
-            if not prepared and observed_prize_rule_version is not None:
+            if not prepared and observed_versions:
                 manifest.update(
                     ranking_scoring_metadata(
-                        self.lottery_type, self.draws, observed_prize_rule_version
+                        self.lottery_type, self.draws, next(iter(observed_versions))
                     )
                 )
                 manifest["run_id"] = identity({k: v for k, v in manifest.items() if k != "run_id"})

@@ -321,8 +321,40 @@ def test_run_manifest_uses_ticket_evidence_and_complete_inventory(tmp_path: Path
     assert actual == manifest["expected_cells"] == 3
 
 
-def test_run_fails_when_ticket_prize_versions_differ(
+def test_unversioned_tickets_remain_unqualified_on_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, producer, store = worker(tmp_path, source_history_provenance_status="VERIFIED")
+    original = BigLottoReplayAdapter.evaluate
+
+    def legacy(adapter: BigLottoReplayAdapter, *args: Any, **kwargs: Any) -> Any:
+        return replace(original(adapter, *args, **kwargs), prize_rule_version=None)
+
+    monkeypatch.setattr(BigLottoReplayAdapter, "evaluate", legacy)
+    first = engine.execute(BackfillSelection(latest=1))
+    last_date = engine.draws[-1].draw_date
+    second = engine.execute(BackfillSelection(start_date=last_date, end_date=last_date))
+    assert first["run_id"] != second["run_id"]
+    assert second["existing_skipped_count"] == producer.calls == 1
+    for result in (first, second):
+        assert store.run_manifest(result["run_id"])["prize_rule_version"] is None
+        (cell,) = store.query(run_id=result["run_id"])["items"]
+        assert cell["execution_status"] == "COMPLETE"
+        assert len(cell["hit_details"]) == 2
+        assert all("prize_rule_version" not in ticket for ticket in cell["hit_details"])
+
+    # The legacy result is the last draw. Catch a conflict before saving the
+    # first, newly versioned draw, even with a batch size of one.
+    monkeypatch.setattr(BigLottoReplayAdapter, "evaluate", original)
+    with pytest.raises(ValueError, match="multiple prize_rule_version"):
+        engine.execute(BackfillSelection(latest=2), batch_size=1)
+    assert len(store.list_runs()) == 2
+    assert store.query()["total_count"] == 1
+
+
+@pytest.mark.parametrize("second_version", ["another-version", None])
+def test_run_fails_when_ticket_prize_versions_differ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_version: str | None
 ) -> None:
     engine, _, store = worker(tmp_path)
     original = BigLottoReplayAdapter.evaluate
@@ -332,7 +364,8 @@ def test_run_fails_when_ticket_prize_versions_differ(
         nonlocal seen
         seen += 1
         result = original(adapter, *args, **kwargs)
-        return replace(result, prize_rule_version=f"observed-version-{seen}")
+        version = "observed-version-1" if seen == 1 else second_version
+        return replace(result, prize_rule_version=version)
 
     monkeypatch.setattr(BigLottoReplayAdapter, "evaluate", evaluate)
     with pytest.raises(ValueError, match="multiple prize_rule_version"):

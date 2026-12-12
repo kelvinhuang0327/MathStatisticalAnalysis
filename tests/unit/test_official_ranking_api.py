@@ -1726,14 +1726,14 @@ def test_only_verified_saved_provenance_can_contribute_to_ranking(
     assert (rows["not-eligible"]["not_eligible_count"], rows["not-eligible"]["rank"]) == (1, None)
 
 
+@pytest.mark.parametrize("rule_field", ["rule", "rule_boundary_exclusive"])
 def test_unqualified_run_metadata_withholds_all_ranking_metrics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule_field: str
 ) -> None:
     database = tmp_path / "unqualified-ranking-metadata.sqlite3"
     scenarios = (
         ("missing-scorer", {"scorer_sha256": None}, None),
-        ("missing-rule", {"rule": None}, None),
-        ("missing-boundary", {"rule_boundary_exclusive": None}, None),
+        ("missing-rule", {rule_field: None}, None),
         ("missing-prize-version", {"prize_rule_version": None}, None),
         ("incomplete-window", {}, None),
         ("unverified-history", {}, "UNVERIFIED"),
@@ -1774,7 +1774,6 @@ def test_unqualified_run_metadata_withholds_all_ranking_metrics(
     reason_codes = {
         "missing-scorer": "RANK_QUALIFICATION_SCORER_IDENTITY_MISSING",
         "missing-rule": "RANK_QUALIFICATION_HISTORICAL_RULE_METADATA_MISSING",
-        "missing-boundary": "RANK_QUALIFICATION_HISTORICAL_RULE_METADATA_MISSING",
         "missing-prize-version": "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING",
         "incomplete-window": "RANK_QUALIFICATION_INCOMPLETE_WINDOW",
         "unverified-history": "RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_UNVERIFIED",
@@ -1786,6 +1785,7 @@ def test_unqualified_run_metadata_withholds_all_ranking_metrics(
         assert (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
         assert expected_code in row["unknown_reason"]
         observed_codes.add(expected_code)
+    assert len(observed_codes) == len(reason_codes)
     assert observed_codes == set(reason_codes.values())
 
 

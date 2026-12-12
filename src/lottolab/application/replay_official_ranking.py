@@ -6,6 +6,7 @@ persisted ticket set and draw are complete before scoring a period.
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from collections import Counter
@@ -1020,6 +1021,7 @@ RELIABILITY_FIELDS = (
     "predictive_gain_p_value",
     "predictive_gain_p_holm",
     "predictive_gain_shrunk",
+    "minimum_detectable_gain",
 )
 
 
@@ -1031,7 +1033,23 @@ def reliability_fields(reliability: Any | None) -> JsonObject:
         fields["predictive_gain_ci_low"] = low - reliability.expected_rate
         fields["predictive_gain_ci_high"] = high - reliability.expected_rate
         fields["predictive_gain_p_value"] = reliability.p_value
+        fields["minimum_detectable_gain"] = minimum_detectable_gain(
+            reliability.variance, reliability.trials
+        )
     return fields
+
+
+def minimum_detectable_gain(variance: float, trials: int) -> float | None:
+    """Smallest win-rate gain over the exact expectation these periods can detect.
+
+    Uses the no-skill variance (sum of p(1-p) over the periods), a one-sided
+    5% test and 80% power. A gain smaller than this is not evidence either way.
+    """
+    from lottolab.application.backtest_protocol_v3 import Z_ALPHA, Z_POWER
+
+    if trials <= 0 or variance <= 0:
+        return None
+    return (Z_ALPHA + Z_POWER) * math.sqrt(variance) / trials
 
 
 def annotate_cohort_reliability(cohort: list[JsonObject], by_row: dict[int, Any]) -> None:

@@ -18394,6 +18394,18 @@
             "title": "Predictive Gain Shrunk",
             "description": "Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only."
           },
+          "minimum_detectable_gain": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minimum Detectable Gain",
+            "description": "Smallest predictive gain these periods detect with 80% power at one-sided 5%. Display only."
+          },
           "merged_into": {
             "anyOf": [
               {

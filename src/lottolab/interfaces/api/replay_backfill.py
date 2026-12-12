@@ -116,6 +116,13 @@ class OfficialRankingRow(BaseModel):
         default=None,
         description="Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only.",
     )
+    minimum_detectable_gain: float | None = Field(
+        default=None,
+        description=(
+            "Smallest predictive gain these periods detect with 80% power at one-sided 5%. "
+            "Display only."
+        ),
+    )
     merged_into: str | None = Field(
         default=None,
         description="Target strategy when this row is a duplicate alias; such rows are not ranked.",

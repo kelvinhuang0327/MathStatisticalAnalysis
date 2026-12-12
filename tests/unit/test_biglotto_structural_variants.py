@@ -135,10 +135,13 @@ def test_unsupported_counts_are_reported_not_dropped() -> None:
 def _database(path: Path) -> None:
     rows = {
         "clustered": [
-            ("d1", "2026-01-01", ((1, 7, 13, 19, 25, 31),)),
-            ("d2", "2026-01-08", CLUSTERED),
+            ("115000010", "2026-01-01", ((1, 7, 13, 19, 25, 31),)),
+            ("115000011", "2026-01-08", CLUSTERED),
+            ("999999999", "2027-01-01", ((8, 9, 10, 11, 12, 13),)),
         ],
-        "big": [("d2", "2026-01-08", tuple(islice(combinations(range(1, 50), 6), 55)))],
+        "big": [
+            ("115000011", "2026-01-08", tuple(islice(combinations(range(1, 50), 6), 55)))
+        ],
     }
     with sqlite3.connect(path) as connection:
         connection.executescript(SCHEMA_SQL)
@@ -176,20 +179,50 @@ def test_cli_lists_variants_from_a_database_copy_read_only(
 
     assert cli.main(["--database", str(database)]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["run_id"] == "run-1"
-    assert payload["definition"] == OFFICIAL_ANY_PRIZE
+    assert payload["run_id"] == "ALL_RUNS"
+    assert payload["definition"] == OFFICIAL_RANKED_PRIZE
+    assert payload["selection_end"] == "115000011"
     [variant] = payload["variants"]
-    expected = structural_variant("clustered", CLUSTERED)
+    expected = structural_variant("clustered", CLUSTERED, OFFICIAL_RANKED_PRIZE)
     assert variant["strategy_id"] == "clustered_layout"
-    assert variant["target_draw_id"] == "d2"
+    assert variant["target_draw_id"] == "115000011"
     assert variant["original_tickets"] == [list(ticket) for ticket in CLUSTERED]
     assert variant["tickets"] == [list(ticket) for ticket in expected.tickets]
     assert variant["gain_percentage_points"] > 0
+    assert Fraction(*variant["original_win_probability_exact"]) == expected.original_probability
+    assert Fraction(*variant["structural_win_probability_exact"]) == expected.structural_probability
     assert payload["unsupported"][0]["source_strategy_id"] == "big"
     assert database.read_bytes() == before
 
+    assert (
+        cli.main(
+            [
+                "--database",
+                str(database),
+                "--strategy-id",
+                "clustered",
+                "--definition",
+                OFFICIAL_ANY_PRIZE,
+            ]
+        )
+        == 0
+    )
+    any_payload = json.loads(capsys.readouterr().out)
+    [any_variant] = any_payload["variants"]
+    any_expected = structural_variant("clustered", CLUSTERED, OFFICIAL_ANY_PRIZE)
+    assert any_payload["definition"] == OFFICIAL_ANY_PRIZE
+    assert (
+        Fraction(*any_variant["original_win_probability_exact"])
+        == any_expected.original_probability
+    )
+    assert (
+        Fraction(*any_variant["structural_win_probability_exact"])
+        == any_expected.structural_probability
+    )
+
     assert cli.main(["--database", str(database), "--strategy-id", "clustered", "--table"]) == 0
     table = capsys.readouterr().out
+    assert "定義: OFFICIAL_RANKED_PRIZE" in table
     assert "clustered_layout | 5 |" in table
     assert "big" not in table
     assert cli.main(["--database", str(database), "--strategy-id", "none"]) == 2

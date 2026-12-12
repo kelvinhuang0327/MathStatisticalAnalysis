@@ -23,7 +23,7 @@
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。驗收未過時保持 Draft，標題加上「[驗收未完成]」。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
-- 任務 prompt 第一步用不加 `-p` 的 `mkdir` 建立 `.task-data/_scratch/run-guard-<日期>/<代號>`；已存在就停止。
+- 任務 prompt 第一步執行 `tools/msa_run_guard.py <代號>`；改既有 PR 的任務必須加 `--pr <號碼>`；同一個目標可能有多份 prompt 時加 `--goal`。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須在正式庫 APFS 複本（用 `cp -c` 複製至 `_scratch`）唯讀執行一次真實資料驗收。
 

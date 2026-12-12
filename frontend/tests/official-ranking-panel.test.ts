@@ -83,8 +83,8 @@ describe('official ranking status counts', () => {
     expect(cells[10]?.text()).toBe('1')
     expect(cells[11]?.text()).toBe('1')
     expect(cells[12]?.text()).toBe('1')
-    expect(cells[22]?.text()).toContain('FAILED')
-    expect(cells[22]?.text()).toContain('NOT_ELIGIBLE')
+    expect(cells[23]?.text()).toContain('FAILED')
+    expect(cells[23]?.text()).toContain('NOT_ELIGIBLE')
   })
 
   it('shows an invalid-manifest run diagnostic without a strategy identity', async () => {

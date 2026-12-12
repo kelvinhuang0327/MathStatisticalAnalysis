@@ -189,10 +189,10 @@ it('shows read-only reliability columns without changing the server rank order',
   const items = [
     { ...base, strategy_id: 'first', successes: 6, rate: 0.06, delta: 0.03, predictive_gain: 0.03, rank: 1,
       predictive_gain_ci_low: -0.0077, predictive_gain_ci_high: 0.096, predictive_gain_p_value: 0.08,
-      predictive_gain_p_holm: 0.16, predictive_gain_shrunk: 0 },
+      predictive_gain_p_holm: 0.16, predictive_gain_shrunk: 0, minimum_detectable_gain: 0.0425 },
     { ...base, strategy_id: 'second', successes: 3, rate: 0.03, delta: 0, predictive_gain: 0, rank: 2,
       predictive_gain_ci_low: null, predictive_gain_ci_high: null, predictive_gain_p_value: null,
-      predictive_gain_p_holm: null, predictive_gain_shrunk: null },
+      predictive_gain_p_holm: null, predictive_gain_shrunk: null, minimum_detectable_gain: null },
   ]
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
 
@@ -206,4 +206,6 @@ it('shows read-only reliability columns without changing the server rank order',
   expect(rows.map(row => row.findAll('td')[0]?.text())).toEqual(['1', '2'])
   expect(rows[0]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['-0.77 pp ~ 9.60 pp', '0.0800 / 0.1600', '0.00 pp'])
   expect(rows[1]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN / UNKNOWN', 'UNKNOWN'])
+  expect(wrapper.get('thead').text()).toContain('最小可偵測增益')
+  expect(rows.map(row => row.findAll('td')[22]?.text())).toEqual(['4.25 pp', 'UNKNOWN'])
 })

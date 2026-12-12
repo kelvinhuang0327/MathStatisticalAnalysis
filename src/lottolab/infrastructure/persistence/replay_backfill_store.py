@@ -1922,14 +1922,20 @@ class SQLiteBackfillStore:
             else ("COMPLETED" if valid == expected else "FINISHED_WITH_GAPS"),
         }
 
-    def list_runs(self, lottery_type: str | None = None) -> list[JsonObject]:
+    def list_runs(
+        self, lottery_type: str | None = None, *, run_ids: tuple[str, ...] | None = None
+    ) -> list[JsonObject]:
         """List persisted run identities without scanning replay cells."""
+        # Filter before fetching manifests, which can include draw outcomes.
+        scope = "" if run_ids is None else "WHERE run_id IN (SELECT value FROM json_each(?)) "
+        parameters = () if run_ids is None else (json.dumps(run_ids),)
         with self._connect() as connection:
             run_rows = cast(
                 list[tuple[str, str, int, str]],
                 connection.execute(
                     "SELECT run_id,manifest_json,expected_cells,created_at "
-                    "FROM replay_backfill_runs ORDER BY created_at DESC,run_id"
+                    "FROM replay_backfill_runs " + scope + "ORDER BY created_at DESC,run_id",
+                    parameters,
                 ).fetchall(),
             )
             source_rows = cast(
@@ -1937,7 +1943,8 @@ class SQLiteBackfillStore:
                 connection.execute(
                     "SELECT run_id,source_identity,source_kind,source_locator,source_hash,"
                     "artifact_only FROM replay_backfill_sources "
-                    "ORDER BY run_id,source_identity"
+                    + scope + "ORDER BY run_id,source_identity",
+                    parameters,
                 ).fetchall(),
             )
 

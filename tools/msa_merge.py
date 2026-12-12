@@ -261,7 +261,10 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
     restore_backup(backup, target, original_hash)
 
 
-def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any]) -> None:
+def _readback(
+    source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any],
+    clone_only: bool = False,
+) -> None:
     for table in _MERGE_TABLES:
         if result["added_rows"][table] != result["source_rows"][table]:
             raise ValueError(f"row increment mismatch: {table}")
@@ -292,8 +295,12 @@ def _readback(source: Path, target: Path, manifest: dict[str, Any], result: dict
         for route in router.routes
         if isinstance(route, APIRoute) and route.name == "progress"
     )
+    # Keep the full production list check. A scratch clone must never load
+    # unrelated manifests, which may contain draws beyond the selection cutoff.
+    runs = after.list_runs(run_ids=tuple(manifest["run_ids"])) if clone_only else after.list_runs()
+    api_runs = {run["run_id"] for run in runs}
     for run_id in manifest["run_ids"]:
-        if before.summary(run_id) != progress(run_id):
+        if run_id not in api_runs or before.summary(run_id) != progress(run_id):
             raise ValueError(f"API readback differs for run {run_id}")
 
 
@@ -1211,7 +1218,7 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_path=manifest_path,
                     _locked_transaction=lambda: store._open_connection(target, write=True),
                 )
-                _readback(source, target, manifest, result)
+                _readback(source, target, manifest, result, args.clone_target is not None)
                 if (
                     source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash

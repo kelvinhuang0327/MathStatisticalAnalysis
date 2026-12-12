@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import sys
 from datetime import date
@@ -54,6 +55,24 @@ def _empty_database(database: Path) -> None:
         )
 
 
+def test_scoped_run_list_does_not_decode_unrelated_manifests(tmp_path: Path) -> None:
+    database = tmp_path / "target.sqlite3"
+    _empty_database(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO replay_backfill_runs VALUES (?,?,1,'2026-01-01')",
+            ("selected", json.dumps({"run_id": "selected", "lottery_type": "BIG_LOTTO"})),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_runs VALUES ('unrelated','invalid',1,'2025-12-01')"
+        )
+    store = SQLiteBackfillStore(database, read_only=True)
+    assert store.list_runs(run_ids=()) == []
+    assert [row["run_id"] for row in store.list_runs(run_ids=("selected",))] == ["selected"]
+    with pytest.raises(json.JSONDecodeError):
+        store.list_runs()
+
+
 def test_clone_merge_and_lineage_leave_formal_and_stage_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -82,7 +101,7 @@ def test_clone_merge_and_lineage_leave_formal_and_stage_untouched(
         execution_version="synthetic-execution",
         source_history_provenance_status="VERIFIED",
     )
-    worker.execute(BackfillSelection(latest=1))
+    run_id = worker.execute(BackfillSelection(latest=1))["run_id"]
     manifest = stage_dir / "MERGE_PENDING.json"
     write_stage_merge_manifest(stage, manifest, task_id="clone-test", store_commit="a" * 40)
     stage_before = stage.read_bytes()
@@ -109,6 +128,28 @@ def test_clone_merge_and_lineage_leave_formal_and_stage_untouched(
     monkeypatch.setattr(msa_merge, "check_main_freshness", freshness)
     monkeypatch.setattr(msa_merge, "_verify_store_commit", verify_commit)
     monkeypatch.setattr(msa_merge, "verify_registry", registry)
+
+    # Matching progress alone is insufficient if the imported run is absent
+    # from the API's run list. Check rollback and the exact clone read scope.
+    scopes: list[tuple[str, ...] | None] = []
+
+    def missing_run(
+        store: SQLiteBackfillStore, *, run_ids: tuple[str, ...] | None = None
+    ) -> list[dict[str, Any]]:
+        assert store.database == clone
+        scopes.append(run_ids)
+        return []
+
+    clone_before = clone.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteBackfillStore, "list_runs", missing_run)
+        patch.setattr(sys, "stdin", _Terminal("y\n"))
+        assert msa_merge.main(["--source", str(stage), "--clone-target", str(clone)]) == 1
+    assert scopes == [(run_id,)]
+    assert clone.read_bytes() == clone_before
+    assert stage.read_bytes() == stage_before and manifest.read_bytes() == manifest_before
+    assert formal.read_bytes() == formal_before
+
     monkeypatch.setattr(sys, "stdin", _Terminal("y\n"))
     assert msa_merge.main(["--source", str(stage), "--clone-target", str(clone)]) == 0
     assert stage.read_bytes() == stage_before and manifest.read_bytes() == manifest_before

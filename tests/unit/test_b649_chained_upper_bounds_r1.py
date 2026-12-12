@@ -57,11 +57,17 @@ def test_every_best_known_is_below_its_bound() -> None:
         assert probability * OFFICIAL_ANY_PRIZE_DENOMINATOR <= bounds[ticket_count]
 
 
-@pytest.mark.parametrize("ticket_count", [11, 12, 13])
-def test_pinned_best_known_matches_catalog(ticket_count: int) -> None:
+@pytest.mark.parametrize("ticket_count", range(11, 21))
+def test_catalog_against_frozen_certificate_incumbents(ticket_count: int) -> None:
     choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
     assert choice is not None
-    assert choice.probability == chain.BEST_KNOWN_PROBABILITY[ticket_count]
+    incumbent = chain.BEST_KNOWN_PROBABILITY[ticket_count]
+    if ticket_count == 20:
+        assert choice.probability == incumbent
+    else:
+        assert choice.probability > incumbent
+    bound = chain.chained_bounds(ticket_count)[-1]
+    assert choice.probability * OFFICIAL_ANY_PRIZE_DENOMINATOR <= bound.bound_outcomes
 
 
 def test_step_bounds_rejects_single_ticket() -> None:

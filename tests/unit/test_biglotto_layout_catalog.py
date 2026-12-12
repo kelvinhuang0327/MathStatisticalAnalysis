@@ -19,7 +19,9 @@ from lottolab.application.biglotto_layout_catalog import (
     remap_to_best_known_layout,
     supported_ticket_counts,
 )
-from lottolab.application.replay_official_ranking import portfolio_geometry_key
+from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKETS
+from lottolab.application.replay_official_ranking import portfolio_geometry_key, ranking_draws
+from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
 # (source, exact probability) per ticket count for (RANKED, ANY). Ranked uses the
 # formal ranking event (普獎 excluded); ANY includes 普獎.
@@ -65,40 +67,40 @@ EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]
         ("sealed_geometry", Fraction(536005, 1827672)),
     ),
     11: (
-        ("searched_swap_climb", Fraction(11807153, 75163011)),
-        ("searched_swap_climb", Fraction(13663175, 42950292)),
+        ("searched_exchange", Fraction(11807225, 75163011)),
+        ("searched_exchange", Fraction(27329833, 85900584)),
     ),
     12: (
-        ("searched_swap_climb", Fraction(12827953, 75163011)),
-        ("searched_swap_climb", Fraction(29448607, 85900584)),
+        ("searched_exchange", Fraction(272939, 1599213)),
+        ("searched_exchange", Fraction(29455477, 85900584)),
     ),
     13: (
-        ("searched_swap_climb", Fraction(4616068, 25054337)),
-        ("searched_swap_climb", Fraction(15764711, 42950292)),
+        ("searched_exchange", Fraction(659452, 3579191)),
+        ("searched_exchange", Fraction(716941, 1952286)),
     ),
     14: (
-        ("searched_ranked", Fraction(14867870, 75163011)),
-        ("searched_any", Fraction(11196617, 28633528)),
+        ("searched_exchange", Fraction(14868842, 75163011)),
+        ("searched_exchange", Fraction(8408849, 21475146)),
     ),
     15: (
-        ("searched_ranked", Fraction(690773, 3267957)),
-        ("searched_any", Fraction(35657185, 85900584)),
+        ("searched_exchange", Fraction(15889075, 75163011)),
+        ("searched_exchange", Fraction(2976525, 7158382)),
     ),
     16: (
-        ("searched_ranked", Fraction(5635785, 25054337)),
-        ("searched_any", Fraction(1795517, 4090504)),
+        ("searched_exchange", Fraction(73197, 325381)),
+        ("searched_exchange", Fraction(1348445, 3067878)),
     ),
     17: (
-        ("searched_ranked", Fraction(126818, 533071)),
-        ("searched_ranked", Fraction(449033, 976143)),
+        ("searched_exchange", Fraction(5960998, 25054337)),
+        ("searched_exchange", Fraction(6597775, 14316764)),
     ),
     18: (
-        ("searched_ranked", Fraction(1712044, 6833001)),
-        ("searched_ranked", Fraction(1248643, 2603048)),
+        ("searched_exchange", Fraction(18835076, 75163011)),
+        ("searched_exchange", Fraction(41316509, 85900584)),
     ),
     19: (
-        ("searched_ranked", Fraction(1798763, 6833001)),
-        ("searched_ranked", Fraction(43000345, 85900584)),
+        ("searched_exchange", Fraction(19787041, 75163011)),
+        ("searched_exchange", Fraction(6148553, 12271512)),
     ),
     20: (
         ("sealed_geometry", Fraction(987573, 3579191)),
@@ -254,6 +256,18 @@ def test_best_known_layouts_match_pinned_exact_probabilities() -> None:
             assert choice.structural_gain >= 0
 
 
+@pytest.mark.parametrize("ticket_count", range(11, 20))
+def test_exchange_layout_exact_any_prize_on_the_stored_tickets(ticket_count: int) -> None:
+    source, expected = EXPECTED_BEST_KNOWN[ticket_count][1]
+    tickets = dict(SEARCHED_LAYOUT_TICKETS[ticket_count])[source]
+    assert len(set(tickets)) == len(tickets) == ticket_count
+    for ticket in tickets:
+        assert len(set(ticket)) == len(ticket) == 6
+        assert all(1 <= n <= 49 for n in ticket)
+    actual = evaluate_portfolio(tickets, draws=ranking_draws()).official_any_prize
+    assert actual == expected
+
+
 def test_sealed_k10_beats_the_previous_table_under_both_definitions() -> None:
     from lottolab.application.biglotto_best_layout import BEST_LAYOUT_TICKETS
 
@@ -314,7 +328,6 @@ def test_unsupported_counts_and_mismatched_layouts_are_rejected() -> None:
 
 def test_searched_layouts_are_valid_and_beat_random_tickets() -> None:
     from lottolab.application.biglotto_best_layout import validate_big_lotto_tickets
-    from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKETS
 
     for ticket_count, entries in SEARCHED_LAYOUT_TICKETS.items():
         for _, tickets in entries:

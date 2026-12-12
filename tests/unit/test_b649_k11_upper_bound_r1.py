@@ -55,10 +55,11 @@ def test_k11_bound_sits_above_best_known_and_below_simple_bounds() -> None:
     assert payload["upper_bound_outcomes"] < min(simple.values())
 
 
-def test_best_known_is_the_catalog_layout() -> None:
+def test_catalog_improves_on_the_k11_certificate_incumbent() -> None:
     choice = best_known_layout(11, "OFFICIAL_ANY_PRIZE")
     assert choice is not None
-    assert choice.probability == K11_BEST_KNOWN_PROBABILITY
+    assert choice.probability > K11_BEST_KNOWN_PROBABILITY
+    assert choice.probability * OFFICIAL_ANY_PRIZE_DENOMINATOR <= k11_bound_outcomes()
     assert (K11_BEST_KNOWN_PROBABILITY * OFFICIAL_ANY_PRIZE_DENOMINATOR).denominator == 1
 
 

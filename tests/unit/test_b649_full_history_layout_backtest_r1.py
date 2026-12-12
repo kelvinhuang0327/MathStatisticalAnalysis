@@ -1,0 +1,229 @@
+"""Synthetic draw inputs only. Verify the checked-in aggregates independently."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, timedelta
+from fractions import Fraction
+from pathlib import Path
+from random import Random
+
+import pytest
+from tests.unit.test_biglotto_layout_catalog import EXPECTED_BEST_KNOWN
+
+from lottolab.application.biglotto_layout_catalog import (
+    OFFICIAL_ANY_PRIZE,
+    best_known_layout,
+    exact_win_probability,
+    layout_candidates,
+    supported_ticket_counts,
+)
+from lottolab.application.holdout.promotion import DrawReadMode, canonical_sha256
+from lottolab.research import b649_full_history_layout_backtest_r1 as replay
+from lottolab.research.exact_statistics import (
+    binomial_lower_tail,
+    binomial_two_sided_exact_p_value,
+    binomial_upper_tail,
+    holm_bonferroni_adjusted,
+)
+from lottolab.research.other_lottery_layout_historical_backtest_r1 import DrawRecord
+
+_REPORT = (
+    Path(__file__).resolve().parents[2] / "docs/research/b649-full-history-layout-backtest-r1.json"
+)
+type Row = tuple[str, str, str, str, str, str]
+
+
+def _row(
+    issue: str, day: str, numbers: tuple[int, ...] = (1, 2, 3, 4, 5, 6), special: int = 7
+) -> Row:
+    record = {
+        "lottery_type": "BIG_LOTTO",
+        "draw_number": issue,
+        "draw_date": day,
+        "main_numbers": numbers,
+        "special_numbers": [special],
+    }
+    digest = canonical_sha256(json.loads(json.dumps(record)))
+    return "BIG_LOTTO", issue, day, json.dumps(numbers), json.dumps([special]), digest
+
+
+@pytest.fixture
+def source(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Row], list[str]]:
+    rows: list[Row] = []
+    trace: list[str] = []
+    memory = sqlite3.connect
+
+    def connect(database: str, *, uri: bool) -> sqlite3.Connection:
+        assert uri and database.endswith("?mode=ro&immutable=1")
+        db = memory(":memory:")
+        db.execute("CREATE TABLE data(game TEXT, issue TEXT, day TEXT, balls, special, digest)")
+        db.executemany("INSERT INTO data VALUES (?,?,?,?,?,?)", rows)
+        # Projecting even one forbidden payload raises integer overflow in SQLite.
+        db.execute("""
+            CREATE VIEW draws AS
+            SELECT game AS lottery_type, issue AS draw_number, day AS draw_date,
+                   CASE WHEN balls = 'trap' THEN abs(-9223372036854775808)
+                        ELSE balls END AS main_numbers_json,
+                   special AS special_numbers_json, digest AS normalized_record_hash
+            FROM data
+        """)
+        db.set_trace_callback(trace.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return rows, trace
+
+
+def test_sql_filters_before_projection_and_numeric_sort(
+    source: tuple[list[Row], list[str]], tmp_path: Path
+) -> None:
+    rows, trace = source
+    rows.extend(
+        [
+            _row("115000011", "2026-02-06"),
+            _row("99000105", "2010-12-31"),
+            _row("100000001", "2011-01-04"),
+            _row("100000003", "2011-01-11"),
+            ("DAILY_539", "100000001", "", "trap", "", ""),
+        ]
+    )
+    for issue in ("115000012", "115000111", "115000112", "116000001", "99x00001", "99000001\0"):
+        rows.append(("BIG_LOTTO", issue, "", "trap", "", ""))
+    draws, summary = replay.load_selection(tmp_path / "fixture.db")
+    assert trace[0] == "PRAGMA query_only = ON"
+    assert any("CAST(draw_number AS INTEGER) <= 115000011" in sql for sql in trace)
+    assert [d.draw_number for d in draws] == ["99000105", "100000001", "100000003", "115000011"]
+    assert summary["missing_draws"] == 1
+    assert summary["sql_rows_returned"] == summary["normalized_hashes_verified"] == 4
+    assert summary["holdout_or_later_rows_read"] == summary["formal_db_writes"] == 0
+
+
+@pytest.mark.parametrize("end", [None, 115000010, 115000012])
+def test_changed_boundary_fails_before_open(
+    end: int | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def bound(game: str, mode: DrawReadMode) -> int | None:
+        assert game == "BIG_LOTTO" and mode is DrawReadMode.EXPERIMENT
+        return end
+
+    monkeypatch.setattr(replay, "draw_upper_bound", bound)
+    with pytest.raises(ValueError, match="selection end"):
+        replay.load_selection(tmp_path / "does-not-exist.db")
+
+
+@pytest.mark.parametrize("issue", ["115000012", "115000111", "115000112", "116000001"])
+def test_out_of_bounds_input_rejected(issue: str) -> None:
+    row = DrawRecord(issue, "2026-02-10", (1, 2, 3, 4, 5, 6), 7)
+    with pytest.raises(ValueError, match=r"selection|holdout"):
+        replay.validate_selection([row])
+
+
+def test_corrupt_and_incomplete_history_rejected(
+    source: tuple[list[Row], list[str]], tmp_path: Path
+) -> None:
+    rows, _ = source
+    db = tmp_path / "fixture.db"
+    rows.append(_row("96000001", "2007-01-02"))
+    with pytest.raises(ValueError, match="incomplete"):
+        replay.build_report(db)
+    rows.append(rows[0])
+    with pytest.raises(ValueError, match="duplicate"):
+        replay.load_selection(db)
+    rows[:] = [_row("96000001", "2007-01-02", special=1)]
+    with pytest.raises(ValueError, match="numbers"):
+        replay.load_selection(db)
+    rows[:] = [("BIG_LOTTO", "96000001", "2007-01-02", "[1,2,3,4,5,6]", "[7]", "wrong")]
+    with pytest.raises(ValueError, match="hash mismatch"):
+        replay.load_selection(db)
+
+
+def test_repeatable_bytes_and_fixed_current_prize_windows(
+    source: tuple[list[Row], list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = best_known_layout(1, OFFICIAL_ANY_PRIZE)
+    assert one is not None
+    monkeypatch.setattr(replay, "fixed_layouts", lambda: ((one,), ()))
+    rows, _ = source
+    # First 1093 wins require two mains + special, next 700 are general prizes.
+    for year in range(96, 116):
+        count = {114: 102, 115: 11}.get(year, 110)
+        for serial in range(1, count + 1):
+            day = date(year + 1911, 1, 1) + timedelta(days=serial - 1)
+            if len(rows) < 1093:
+                main, special = (1, 2, 7, 8, 9, 10), 3
+            elif len(rows) < 1793:
+                main, special = (1, 2, 3, 7, 8, 9), 10
+            else:
+                main, special = (1, 2, 7, 8, 9, 10), 11
+            rows.append(_row(f"{year}{serial:06d}", day.isoformat(), main, special))
+    db = tmp_path / "fixture.db"
+    first = replay.render(replay.build_report(db)).encode()
+    rows.reverse()
+    assert replay.render(replay.build_report(db)).encode() == first
+    report = json.loads(first)
+    assert report["results_table"][0]["success_periods"] == 1793
+    windows = report["descriptive_windows"]
+    assert windows["last_1000"]["results_table"][0]["success_periods"] == 700
+    assert windows["last_300"]["results_table"][0]["success_periods"] == 0
+
+
+def test_all_catalog_pins_and_relabeling() -> None:
+    primary, others = replay.fixed_layouts()
+    assert supported_ticket_counts() == tuple(range(1, 55))
+    assert [(c.source, c.probability) for c in primary] == [
+        EXPECTED_BEST_KNOWN[k][1] for k in supported_ticket_counts()
+    ]
+    assert len(primary + others) == 72
+    assert {(c.ticket_count, c.source, c.tickets) for c in primary + others} == {
+        (k, c.source, c.tickets) for k in supported_ticket_counts() for c in layout_candidates(k)
+    }
+    rng = Random(649)
+    for choice in primary + others:
+        labels = rng.sample(range(1, 50), 49)
+        renamed = [tuple(sorted(labels[i - 1] for i in ticket)) for ticket in choice.tickets]
+        assert exact_win_probability(renamed, OFFICIAL_ANY_PRIZE) == choice.probability
+
+
+def test_committed_report_probabilities_windows_and_both_holm_families() -> None:
+    raw = _REPORT.read_bytes()
+    assert len(raw) < 250_000 and b"/Users/" not in raw
+    report = json.loads(raw)
+    primary, others = replay.fixed_layouts()
+    catalog = [(c.ticket_count, c.source, c.tickets) for c in primary + others]
+    assert report["catalog_sha256"] == canonical_sha256(json.loads(json.dumps(catalog)))
+    summary = report["dataset_summary"]
+    assert summary["first_draw_number"] == "96000001"
+    assert summary["last_draw_number"] == summary["selection_end"] == "115000011"
+    assert summary["holdout_or_later_rows_read"] == summary["formal_db_writes"] == 0
+    assert summary["normalized_hashes_verified"] == summary["sql_rows_returned"] == 2093
+    windows = report["descriptive_windows"]
+    for window, n in ((report, 2093), (windows["last_1000"], 1000), (windows["last_300"], 300)):
+        assert window["dataset_summary"]["evaluation_periods"] == n
+        assert window["dataset_summary"]["missing_draws"] == 0
+        best = window["results_table"]
+        assert [r["K"] for r in best] == list(range(1, 55))
+        rows = best + window["additional_candidates"]
+        for row, choice in zip(rows, primary + others, strict=True):
+            assert (row["K"], row["source"]) == (choice.ticket_count, choice.source)
+            p = choice.probability
+            iid = 1 - (1 - Fraction(7729, 249711)) ** choice.ticket_count
+            hits = row["success_periods"]
+            rate = Fraction(hits, n)
+            assert row["evaluation_periods"] == n
+            assert row["p_iid"] == float(iid)
+            assert Fraction(row["p_layout_exact"]) == p
+            assert row["p_layout"] == float(p)
+            assert row["structure_gain"] == float(p - iid)
+            assert row["actual_success_rate"] == float(rate)
+            assert row["actual_minus_iid"] == float(rate - iid)
+            assert row["prediction_gain"] == float(rate - p)
+            assert row["p_two_sided"] == pytest.approx(
+                binomial_two_sided_exact_p_value(n, hits, float(p)), abs=1e-10, rel=1e-10
+            )
+            assert row["p_upper"] == pytest.approx(binomial_upper_tail(n, hits, float(p)))
+            assert row["p_lower"] == pytest.approx(binomial_lower_tail(n, hits, float(p)))
+        for family, key in ((best, "p_holm"), (rows, "p_holm_all_candidates")):
+            adjusted = holm_bonferroni_adjusted([r["p_two_sided"] for r in family])
+            assert [r[key] for r in family] == pytest.approx(adjusted)

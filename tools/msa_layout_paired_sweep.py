@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Paired full-history acceptance of every Big Lotto strategy's structural variant.
+
+Plan task N2. Reads a replay backfill database (pass a copy of the official
+database, opened read-only). For every Big Lotto strategy with 1 to 10 tickets
+it takes the run holding the most COMPLETE periods of that strategy and scores
+every period twice against the real draw: the tickets as produced, and the
+same numbers remapped onto the best-known layout (the ``_layout`` variant).
+Wins count 普獎 (OFFICIAL_ANY_PRIZE).
+
+Two checks per strategy:
+
+* the structural variant's exact win probability is at least the original's,
+  averaged over the periods (``structural_ok``);
+* the structural variant's observed win rate agrees with its exact win
+  probability, |z| <= 3 with z = (rate - p) / sqrt(p (1 - p) / n)
+  (``consistent``), so its observed gain over random tickets matches the exact
+  structural gain up to sampling error.
+
+McNemar's exact p-value on the discordant periods is reported beside them.
+
+Usage:
+    msa_layout_paired_sweep.py --database COPY.db [--strategy-id ID ...] [--table]
+
+Exit code 0 when every strategy passes both checks, 1 when any fails, 2 when the
+input is unusable. Nothing is written.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sqlite3
+import sys
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import cache
+from pathlib import Path
+from typing import cast
+
+if not __package__:
+    _ROOT = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
+
+from lottolab.application.biglotto_layout_catalog import (
+    OFFICIAL_ANY_PRIZE,
+    random_win_probability,
+    remap_to_best_known_layout,
+)
+from lottolab.application.layout_paired_backtest import (
+    PairedPeriod,
+    mcnemar_exact_p_value,
+    portfolio_wins,
+)
+from lottolab.research.b649_any_prize_fast_dp import covered_outcomes
+
+MAX_TICKETS = 10
+TOTAL_OUTCOMES = 601_304_088  # C(49,6) main draws x 43 specials
+Z_LIMIT = 3.0
+
+RUNS_SQL = """
+SELECT c.strategy_id, c.strategy_version, rc.run_id, COUNT(*) AS cells, r.created_at
+FROM replay_backfill_cells AS c
+JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
+WHERE c.lottery_type = 'BIG_LOTTO' AND c.execution_status = 'COMPLETE'
+GROUP BY c.strategy_id, c.strategy_version, rc.run_id
+"""
+CELLS_SQL = """
+SELECT c.cell_identity, c.target_draw_id,
+       t.actual_main_numbers_json, t.actual_special_numbers_json
+FROM replay_backfill_cells AS c
+JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+JOIN replay_backfill_targets AS t
+  ON t.run_id = rc.run_id AND t.target_draw_id = c.target_draw_id
+WHERE rc.run_id = ? AND c.lottery_type = 'BIG_LOTTO' AND c.strategy_id = ?
+  AND c.strategy_version = ? AND c.execution_status = 'COMPLETE'
+ORDER BY c.target_draw_date, c.target_draw_id
+"""
+TICKETS_SQL = (
+    "SELECT main_numbers_json FROM replay_backfill_tickets "
+    "WHERE cell_identity = ? ORDER BY ticket_position"
+)
+
+
+class InputError(ValueError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyRun:
+    strategy_id: str
+    strategy_version: str
+    run_id: str
+    cells: int
+
+
+@dataclass(frozen=True, slots=True)
+class SweepRow:
+    strategy_id: str
+    strategy_version: str
+    run_id: str
+    ticket_count: int
+    periods: int
+    skipped_short: int
+    original_won: int
+    structural_won: int
+    only_original_won: int
+    only_structural_won: int
+    original_expected: Fraction
+    structural_expected: Fraction
+    random_probability: Fraction
+
+    @property
+    def original_rate(self) -> float:
+        return self.original_won / self.periods
+
+    @property
+    def structural_rate(self) -> float:
+        return self.structural_won / self.periods
+
+    @property
+    def mcnemar_p_value(self) -> float:
+        return mcnemar_exact_p_value(self.only_original_won, self.only_structural_won)
+
+    @property
+    def structural_ok(self) -> bool:
+        return self.structural_expected >= self.original_expected
+
+    @property
+    def consistency_z(self) -> float:
+        p = float(self.structural_expected)
+        if p <= 0.0 or p >= 1.0:
+            return 0.0
+        return (self.structural_rate - p) / math.sqrt(p * (1 - p) / self.periods)
+
+    @property
+    def consistent(self) -> bool:
+        return abs(self.consistency_z) <= Z_LIMIT
+
+    @property
+    def passed(self) -> bool:
+        return self.structural_ok and self.consistent
+
+
+@cache
+def exact_any_prize(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+    """Exact OFFICIAL_ANY_PRIZE win probability (fast dynamic programming)."""
+    return Fraction(covered_outcomes(tickets), TOTAL_OUTCOMES)
+
+
+def _numbers(raw: object, label: str) -> tuple[int, ...]:
+    parsed: object = json.loads(str(raw))
+    if not isinstance(parsed, list) or any(
+        type(number) is not int for number in cast(list[object], parsed)
+    ):
+        raise InputError(f"{label} must be a JSON array of integers")
+    return tuple(cast(list[int], parsed))
+
+
+def _portfolio(tickets: Iterable[Sequence[int]]) -> tuple[tuple[int, ...], ...]:
+    return tuple(sorted(tuple(sorted(ticket)) for ticket in tickets))
+
+
+def open_read_only(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+    connection.execute("PRAGMA query_only = ON")
+    return connection
+
+
+def strategy_runs(
+    connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
+) -> list[StrategyRun]:
+    """Each strategy version's run with the most COMPLETE cells (newest on ties)."""
+    best: dict[tuple[str, str], tuple[int, str, str]] = {}
+    for strategy_id, version, run_id, cells, created in connection.execute(RUNS_SQL):
+        key = (str(strategy_id), str(version))
+        if strategy_ids is not None and key[0] not in strategy_ids:
+            continue
+        candidate = (int(cells), str(created), str(run_id))
+        if key not in best or candidate > best[key]:
+            best[key] = candidate
+    return [
+        StrategyRun(strategy_id=sid, strategy_version=version, run_id=run_id, cells=cells)
+        for (sid, version), (cells, _, run_id) in sorted(best.items())
+    ]
+
+
+def load_periods(
+    connection: sqlite3.Connection, run: StrategyRun
+) -> tuple[list[PairedPeriod], int, int]:
+    """Periods at the strategy's usual ticket count, that count, and periods skipped."""
+    raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...]]] = []
+    for cell_identity, draw_id, main_raw, special_raw in connection.execute(
+        CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version)
+    ):
+        tickets = tuple(
+            _numbers(ticket_raw, "ticket main_numbers_json")
+            for (ticket_raw,) in connection.execute(TICKETS_SQL, (cell_identity,))
+        )
+        raw.append(
+            (
+                str(draw_id),
+                tickets,
+                _numbers(main_raw, "actual_main_numbers_json"),
+                _numbers(special_raw, "actual_special_numbers_json"),
+            )
+        )
+    counts = Counter(len(tickets) for _, tickets, _, _ in raw if tickets)
+    if not counts:
+        return [], 0, len(raw)
+    ticket_count = max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+    periods: list[PairedPeriod] = []
+    skipped = 0
+    for draw_id, tickets, main, specials in raw:
+        if len(tickets) < ticket_count:
+            skipped += 1
+            continue
+        if len(specials) != 1:
+            raise InputError(f"draw {draw_id} must have exactly one special number")
+        periods.append(
+            PairedPeriod(
+                target_draw_id=draw_id,
+                tickets=tickets[:ticket_count],
+                winning_main=main,
+                winning_special=specials[0],
+            )
+        )
+    return periods, ticket_count, skipped
+
+
+def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -> SweepRow:
+    if not periods:
+        raise ValueError("need at least one period")
+    ticket_count = len(periods[0].tickets)
+    original_won = structural_won = only_original = only_structural = 0
+    original_expected = Fraction()
+    structural_expected = Fraction()
+    for period in periods:
+        structural = remap_to_best_known_layout(period.tickets, OFFICIAL_ANY_PRIZE)
+        original_win = portfolio_wins(
+            period.tickets, period.winning_main, period.winning_special, OFFICIAL_ANY_PRIZE
+        )
+        structural_win = portfolio_wins(
+            structural, period.winning_main, period.winning_special, OFFICIAL_ANY_PRIZE
+        )
+        original_won += original_win
+        structural_won += structural_win
+        only_original += original_win and not structural_win
+        only_structural += structural_win and not original_win
+        original_expected += exact_any_prize(_portfolio(period.tickets))
+        structural_expected += exact_any_prize(_portfolio(structural))
+    count = len(periods)
+    return SweepRow(
+        strategy_id=run.strategy_id,
+        strategy_version=run.strategy_version,
+        run_id=run.run_id,
+        ticket_count=ticket_count,
+        periods=count,
+        skipped_short=skipped,
+        original_won=original_won,
+        structural_won=structural_won,
+        only_original_won=only_original,
+        only_structural_won=only_structural,
+        original_expected=original_expected / count,
+        structural_expected=structural_expected / count,
+        random_probability=random_win_probability(OFFICIAL_ANY_PRIZE, ticket_count),
+    )
+
+
+def _percent(value: float | Fraction) -> float:
+    return round(float(value) * 100, 4)
+
+
+def row_json(row: SweepRow) -> dict[str, object]:
+    return {
+        "strategy_id": row.strategy_id,
+        "strategy_version": row.strategy_version,
+        "run_id": row.run_id,
+        "ticket_count": row.ticket_count,
+        "periods": row.periods,
+        "skipped_short_periods": row.skipped_short,
+        "original_won": row.original_won,
+        "structural_won": row.structural_won,
+        "only_original_won": row.only_original_won,
+        "only_structural_won": row.only_structural_won,
+        "original_rate_percent": _percent(row.original_rate),
+        "structural_rate_percent": _percent(row.structural_rate),
+        "original_expected_percent": _percent(row.original_expected),
+        "structural_expected_percent": _percent(row.structural_expected),
+        "random_percent": _percent(row.random_probability),
+        "observed_gain_vs_random_points": _percent(row.structural_rate - row.random_probability),
+        "exact_gain_vs_random_points": _percent(row.structural_expected - row.random_probability),
+        "mcnemar_p_value": row.mcnemar_p_value,
+        "consistency_z": round(row.consistency_z, 3),
+        "structural_ok": row.structural_ok,
+        "consistent": row.consistent,
+        "passed": row.passed,
+    }
+
+
+def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, str]]) -> str:
+    failed = sum(not row.passed for row in rows)
+    lines = [
+        f"大樂透結構版成對驗收(含普獎):策略 {len(rows)},未通過 {failed},略過 {len(skipped)}",
+        "策略 | 注數 | 期數 | 原版中/期望 | 結構版中/期望 | 隨機 | 實際增益/精確增益(百分點) | "
+        "McNemar p | z | 結果",
+        "--- | --- | --- | --- | --- | --- | --- | --- | --- | ---",
+    ]
+    for row in rows:
+        lines.append(
+            f"{row.strategy_id} | {row.ticket_count} | {row.periods} | "
+            f"{_percent(row.original_rate)}%/{_percent(row.original_expected)}% | "
+            f"{_percent(row.structural_rate)}%/{_percent(row.structural_expected)}% | "
+            f"{_percent(row.random_probability)}% | "
+            f"{_percent(row.structural_rate - row.random_probability):+}/"
+            f"{_percent(row.structural_expected - row.random_probability):+} | "
+            f"{row.mcnemar_p_value:.3g} | {row.consistency_z:+.2f} | "
+            f"{'通過' if row.passed else '未通過'}"
+        )
+    lines.extend(f"{run.strategy_id} | 略過:{reason}" for run, reason in skipped)
+    return "\n".join(lines)
+
+
+def sweep(
+    connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
+) -> tuple[list[SweepRow], list[tuple[StrategyRun, str]]]:
+    rows: list[SweepRow] = []
+    skipped: list[tuple[StrategyRun, str]] = []
+    for run in strategy_runs(connection, strategy_ids):
+        periods, ticket_count, short = load_periods(connection, run)
+        if not periods:
+            skipped.append((run, "沒有含票的完整期"))
+        elif not 1 <= ticket_count <= MAX_TICKETS:
+            skipped.append((run, f"{ticket_count} 注,超出 1 到 {MAX_TICKETS} 注"))
+        else:
+            rows.append(sweep_row(run, periods, short))
+    rows.sort(key=lambda row: (row.ticket_count, -row.structural_won, row.strategy_id))
+    return rows, skipped
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Paired structural-variant acceptance")
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--strategy-id", action="append")
+    parser.add_argument("--table", action="store_true")
+    args = parser.parse_args(argv)
+    requested = cast(list[str] | None, args.strategy_id)
+    try:
+        with open_read_only(cast(Path, args.database)) as connection:
+            rows, skipped = sweep(connection, frozenset(requested) if requested else None)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not rows and not skipped:
+        print("error: no COMPLETE Big Lotto cells", file=sys.stderr)
+        return 2
+    if args.table:
+        print(format_table(rows, skipped))
+    else:
+        payload = {
+            "definition": OFFICIAL_ANY_PRIZE,
+            "rows": [row_json(row) for row in rows],
+            "skipped": [
+                {
+                    "strategy_id": run.strategy_id,
+                    "strategy_version": run.strategy_version,
+                    "reason": reason,
+                }
+                for run, reason in skipped
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if all(row.passed for row in rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

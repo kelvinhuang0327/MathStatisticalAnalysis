@@ -87,6 +87,7 @@ class _PrizeEvaluatingAdapter:
             prize_tier=outcome.prize_tier,
             historical_rule_id=outcome.historical_rule_id,
             scorer_version=outcome.scorer_version,
+            prize_rule_version=outcome.prize_rule_version,
         )
 
 

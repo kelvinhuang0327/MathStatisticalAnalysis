@@ -31,10 +31,28 @@ class FakeExternalCommands:
     gh_error: str | None = None
     crontab_text: str = ""
     crontab_error: str | None = None
+    getconf_temp_directory: str | None = None
+    getconf_error: str | None = None
+    lsof_stdout: str = ""
+    lsof_stderr: str = ""
+    lsof_returncode: int = 1
     calls: list[list[str]] = field(default_factory=_new_call_log)
 
     def run(self, argv: list[str], *, cwd: Path | None = None, timeout: int = 30):
         self.calls.append(argv)
+        if argv == ["getconf", "DARWIN_USER_TEMP_DIR"] and self.getconf_temp_directory:
+            if self.getconf_error:
+                return subprocess.CompletedProcess(argv, 1, "", self.getconf_error)
+            return subprocess.CompletedProcess(
+                argv, 0, f"{self.getconf_temp_directory}\n", ""
+            )
+        if Path(argv[0]).name == "lsof":
+            return subprocess.CompletedProcess(
+                argv,
+                self.lsof_returncode,
+                self.lsof_stdout,
+                self.lsof_stderr,
+            )
         if argv[0] == "gh":
             if self.gh_error:
                 return subprocess.CompletedProcess(argv, 1, "", self.gh_error)
@@ -1778,6 +1796,171 @@ def _merge_pending_fixture(
     stage_db = stage_folder / "stage.sqlite"
     stage_db.write_bytes(b"synthetic stage database")
     return stage_folder, marker, stage_db
+
+
+def _pytest_temp_fixture(
+    context: Context,
+    tmp_path: Path,
+    *,
+    name: str = "msa-pytest.A1b2C3",
+    temp_root: Path | None = None,
+    target_parent: Path | None = None,
+    marker_directories: tuple[str, ...] = (
+        "11/test_explicit_root_controls_sc0/canonical-project/.task-data/_scratch/canonical",
+    ),
+) -> Path:
+    system_temp = temp_root or tmp_path / "darwin-system-temp"
+    system_temp.mkdir(parents=True, exist_ok=True)
+    context.external.getconf_temp_directory = str(system_temp)
+    parent = target_parent or system_temp
+    folder = parent / name
+    folder.mkdir(parents=True)
+    for marker_directory in marker_directories:
+        marker_parent = folder / marker_directory
+        marker_parent.mkdir(parents=True)
+        (marker_parent / "MERGE_PENDING.json").write_text(
+            '{"status":"MERGE_PENDING"}\n', encoding="utf-8"
+        )
+    return folder
+
+
+def _configure_pytest_temp_lsof(
+    context: Context,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 1,
+) -> None:
+    context.external.lsof_stdout = stdout
+    context.external.lsof_stderr = stderr
+    context.external.lsof_returncode = returncode
+
+    def fake_which(command: str) -> str | None:
+        return "/fake/bin/lsof" if command == "lsof" else None
+
+    monkeypatch.setattr(
+        msa_delete.shutil,
+        "which",
+        fake_which,
+    )
+
+
+def test_pytest_temp_merge_pending_all_safe_conditions_allow_and_report_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    folder = _pytest_temp_fixture(context, tmp_path)
+    _age_merge_pending_folder(folder)
+    _configure_pytest_temp_lsof(context, monkeypatch)
+    output = io.StringIO()
+
+    status = context.manager().run(str(folder), stdout=output)
+
+    expected_size = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+    assert status == 0, output.getvalue()
+    assert "安全判斷：允許" in output.getvalue()
+    assert f"大小：{expected_size} B" in output.getvalue()
+
+
+def test_pytest_temp_merge_pending_keeps_real_scratch_stage_blocked(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    target, marker, _stage_db = _merge_pending_fixture(context)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+    assert not any(Path(call[0]).name == "lsof" for call in context.external.calls)
+
+
+def test_pytest_temp_merge_pending_same_name_outside_system_temp_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    system_temp = tmp_path / "darwin-system-temp"
+    outside = tmp_path / "outside"
+    folder = _pytest_temp_fixture(
+        context, tmp_path, temp_root=system_temp, target_parent=outside
+    )
+    _configure_pytest_temp_lsof(context, monkeypatch)
+
+    decision = context.manager().evaluate(str(folder))
+
+    assert not decision.allowed
+    assert "不是 DARWIN_USER_TEMP_DIR 的直接子資料夾" in decision.reason
+
+
+def test_pytest_temp_merge_pending_requires_every_marker_under_test_subfolder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    folder = _pytest_temp_fixture(
+        context,
+        tmp_path,
+        marker_directories=(
+            "11/test_explicit_root_controls_sc0/canonical-project/.task-data/_scratch/canonical",
+            "11/fixture_data/canonical-project/.task-data/_scratch/canonical",
+        ),
+    )
+    _configure_pytest_temp_lsof(context, monkeypatch)
+
+    decision = context.manager().evaluate(str(folder))
+
+    assert not decision.allowed
+    assert "待合併標記不在 test_ 子資料夾內" in decision.reason
+    assert "fixture_data" in decision.reason
+
+
+def test_pytest_temp_merge_pending_open_file_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    folder = _pytest_temp_fixture(context, tmp_path)
+    _configure_pytest_temp_lsof(
+        context,
+        monkeypatch,
+        stdout=(
+            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "python 123 user 3r REG 1 4 5 /tmp/file\n"
+        ),
+        returncode=0,
+    )
+
+    decision = context.manager().evaluate(str(folder))
+
+    assert not decision.allowed
+    assert "lsof 發現資料夾內有開啟中的檔案" in decision.reason
+
+
+def test_pytest_temp_merge_pending_name_must_match_six_alphanumeric_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    folder = _pytest_temp_fixture(context, tmp_path, name="msa-pytest.bad")
+    _configure_pytest_temp_lsof(context, monkeypatch)
+
+    decision = context.manager().evaluate(str(folder))
+
+    assert not decision.allowed
+    assert "資料夾名稱不符合" in decision.reason
+
+
+def test_pytest_temp_merge_pending_lsof_failure_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    folder = _pytest_temp_fixture(context, tmp_path)
+    _configure_pytest_temp_lsof(
+        context, monkeypatch, stderr="lsof: permission denied", returncode=2
+    )
+
+    decision = context.manager().evaluate(str(folder))
+
+    assert not decision.allowed
+    assert "lsof 無法完整檢查資料夾" in decision.reason
 
 
 def _age_merge_pending_folder(folder: Path) -> None:

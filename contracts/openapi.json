@@ -1391,6 +1391,64 @@
         }
       }
     },
+    "/api/v1/layout-win-probability": {
+      "get": {
+        "tags": [
+          "layout-win-probability"
+        ],
+        "summary": "Query Layout Win Probability",
+        "operationId": "queryLayoutWinProbability",
+        "parameters": [
+          {
+            "name": "lottery",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "BIG_LOTTO",
+                "DAILY_539",
+                "POWER_LOTTO"
+              ],
+              "type": "string",
+              "title": "Lottery"
+            }
+          },
+          {
+            "name": "ticket_count",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Ticket Count"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LayoutWinProbabilityResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      }
+    },
     "/api/v1/draw-imports/preview": {
       "post": {
         "tags": [
@@ -17314,6 +17372,126 @@
         "title": "K3ComparisonRowView",
         "description": "One candidate draw paired to its saved original, or an explicit gap."
       },
+      "LayoutCeilingKind": {
+        "type": "string",
+        "enum": [
+          "PROVEN_OPTIMUM",
+          "UPPER_BOUND"
+        ]
+      },
+      "LayoutLottery": {
+        "type": "string",
+        "enum": [
+          "BIG_LOTTO",
+          "DAILY_539",
+          "POWER_LOTTO"
+        ]
+      },
+      "LayoutWinProbabilityResponse": {
+        "properties": {
+          "lottery": {
+            "$ref": "#/components/schemas/LayoutLottery"
+          },
+          "ticket_count": {
+            "type": "integer",
+            "title": "Ticket Count"
+          },
+          "win_definition": {
+            "type": "string",
+            "title": "Win Definition"
+          },
+          "best_known_probability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Probability"
+          },
+          "best_known_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Value"
+          },
+          "best_known_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best Known Source"
+          },
+          "ceiling_probability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Probability"
+          },
+          "ceiling_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Value"
+          },
+          "ceiling_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LayoutCeilingKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gap_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gap Value"
+          }
+        },
+        "type": "object",
+        "required": [
+          "lottery",
+          "ticket_count",
+          "win_definition",
+          "best_known_probability",
+          "best_known_value",
+          "best_known_source",
+          "ceiling_probability",
+          "ceiling_value",
+          "ceiling_kind",
+          "gap_value"
+        ],
+        "title": "LayoutWinProbabilityResponse"
+      },
       "LifecycleStatus": {
         "type": "string",
         "enum": [
@@ -18155,6 +18333,66 @@
               }
             ],
             "title": "Predictive Gain"
+          },
+          "predictive_gain_ci_low": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Ci Low",
+            "description": "95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only."
+          },
+          "predictive_gain_ci_high": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Ci High",
+            "description": "95% exact (Clopper-Pearson) upper bound of the predictive gain. Display only."
+          },
+          "predictive_gain_p_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain P Value",
+            "description": "Exact one-sided Poisson-binomial p-value of wins above the exact expectation."
+          },
+          "predictive_gain_p_holm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain P Holm",
+            "description": "Holm-adjusted p-value within the ranked cohort. Does not change rank."
+          },
+          "predictive_gain_shrunk": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predictive Gain Shrunk",
+            "description": "Empirical-Bayes shrunk predictive gain in the ranked cohort. Display only."
           },
           "unknown_reason": {
             "anyOf": [

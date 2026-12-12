@@ -444,6 +444,11 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "exact_expectation",
         "structural_gain",
         "predictive_gain",
+        "predictive_gain_ci_low",
+        "predictive_gain_ci_high",
+        "predictive_gain_p_value",
+        "predictive_gain_p_holm",
+        "predictive_gain_shrunk",
         "unknown_reason",
         "rank",
     }

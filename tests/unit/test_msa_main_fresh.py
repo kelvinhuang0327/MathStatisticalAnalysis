@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -88,6 +89,33 @@ def update_script(repo: Path) -> Path:
 def run_update(script: Path, *, cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(script)], cwd=cwd, capture_output=True, text=True, check=False
+    )
+
+
+def run_update_with_args(
+    script: Path,
+    *,
+    cwd: Path,
+    args: Sequence[str],
+    fake_git_dir: Path,
+    git_calls: Path,
+) -> subprocess.CompletedProcess[str]:
+    fake_git_dir.mkdir()
+    fake_git = fake_git_dir / "git"
+    fake_git.write_text(
+        '#!/bin/sh\nprintf "called\\n" >> "$MSA_TEST_GIT_LOG"\n', encoding="utf-8"
+    )
+    fake_git.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_git_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["MSA_TEST_GIT_LOG"] = str(git_calls)
+    return subprocess.run(
+        [sys.executable, str(script), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
     )
 
 
@@ -259,6 +287,50 @@ def test_dirty_primary_checkout_is_not_changed(tmp_path: Path) -> None:
     assert git("rev-parse", "refs/remotes/origin/main", cwd=primary) == before_ref
     assert git_status(primary) == before_status
     assert dirty_file.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_cli_help_prints_usage_without_running_git(tmp_path: Path) -> None:
+    git_calls = tmp_path / "git-calls.txt"
+    result = run_update_with_args(
+        UPDATE_MAIN_SOURCE,
+        cwd=tmp_path,
+        args=["--help"],
+        fake_git_dir=tmp_path / "fake-bin",
+        git_calls=git_calls,
+    )
+
+    assert result.returncode == 0
+    assert "usage:" in result.stdout.lower()
+    assert not git_calls.exists()
+
+    short_git_calls = tmp_path / "short-git-calls.txt"
+    short_result = run_update_with_args(
+        UPDATE_MAIN_SOURCE,
+        cwd=tmp_path,
+        args=["-h"],
+        fake_git_dir=tmp_path / "fake-bin-short",
+        git_calls=short_git_calls,
+    )
+
+    assert short_result.returncode == 0
+    assert "usage:" in short_result.stdout.lower()
+    assert not short_git_calls.exists()
+
+
+def test_cli_unknown_argument_errors_without_running_git(tmp_path: Path) -> None:
+    git_calls = tmp_path / "git-calls.txt"
+    result = run_update_with_args(
+        UPDATE_MAIN_SOURCE,
+        cwd=tmp_path,
+        args=["--unknown-option"],
+        fake_git_dir=tmp_path / "fake-bin",
+        git_calls=git_calls,
+    )
+
+    assert result.returncode == 2
+    assert "error:" in result.stderr.lower()
+    assert "usage:" in result.stderr.lower()
+    assert not git_calls.exists()
 
 
 def test_noninteractive_terminal_refuses_when_process_is_using_checkout(

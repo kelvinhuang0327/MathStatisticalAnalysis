@@ -122,11 +122,11 @@ def test_original_already_best_is_kept() -> None:
 
 
 def test_unsupported_counts_are_reported_not_dropped() -> None:
-    twenty_six = tuple(islice(combinations(range(1, 50), 6), 26))
-    variants, unsupported = structural_variants({"ok": CLUSTERED, "big": twenty_six})
+    fifty_five = tuple(islice(combinations(range(1, 50), 6), 55))
+    variants, unsupported = structural_variants({"ok": CLUSTERED, "big": fifty_five})
     assert [variant.strategy_id for variant in variants] == ["ok_layout"]
     assert [(item.source_strategy_id, item.ticket_count) for item in unsupported] == [
-        ("big", 26)
+        ("big", 55)
     ]
     with pytest.raises(ValueError, match="exactly 6 numbers"):
         structural_variant("bad", ((1, 2, 3),))
@@ -140,7 +140,7 @@ def _database(path: Path) -> None:
             ("999999999", "2027-01-01", ((8, 9, 10, 11, 12, 13),)),
         ],
         "big": [
-            ("115000011", "2026-01-08", tuple(islice(combinations(range(1, 50), 6), 26)))
+            ("115000011", "2026-01-08", tuple(islice(combinations(range(1, 50), 6), 55)))
         ],
     }
     with sqlite3.connect(path) as connection:

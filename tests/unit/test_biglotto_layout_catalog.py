@@ -65,16 +65,16 @@ EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]
         ("sealed_geometry", Fraction(536005, 1827672)),
     ),
     11: (
-        ("biglotto_best_layout", Fraction(11806757, 75163011)),
-        ("biglotto_best_layout", Fraction(580841, 1827672)),
+        ("searched_swap_climb", Fraction(11807153, 75163011)),
+        ("searched_swap_climb", Fraction(13663175, 42950292)),
     ),
     12: (
-        ("biglotto_best_layout", Fraction(12827341, 75163011)),
-        ("biglotto_best_layout", Fraction(2100685, 6135756)),
+        ("searched_swap_climb", Fraction(12827953, 75163011)),
+        ("searched_swap_climb", Fraction(29448607, 85900584)),
     ),
     13: (
-        ("biglotto_best_layout", Fraction(659416, 3579191)),
-        ("biglotto_best_layout", Fraction(2864279, 7809144)),
+        ("searched_swap_climb", Fraction(4616068, 25054337)),
+        ("searched_swap_climb", Fraction(15764711, 42950292)),
     ),
     14: (
         ("searched_ranked", Fraction(14867870, 75163011)),
@@ -124,13 +124,117 @@ EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]
         ("biglotto_best_layout", Fraction(3635917, 10737573)),
         ("biglotto_best_layout", Fraction(52568843, 85900584)),
     ),
+    26: (
+        ("searched_removal_chain", Fraction(8768344, 25054337)),
+        ("searched_removal_chain", Fraction(7699177, 12271512)),
+    ),
+    27: (
+        ("searched_removal_chain", Fraction(27210149, 75163011)),
+        ("searched_removal_chain", Fraction(7899803, 12271512)),
+    ),
+    28: (
+        ("searched_removal_chain", Fraction(597956, 1599213)),
+        ("searched_removal_chain", Fraction(14162419, 21475146)),
+    ),
+    29: (
+        ("searched_removal_chain", Fraction(9662211, 25054337)),
+        ("searched_removal_chain", Fraction(19318139, 28633528)),
+    ),
     30: (
         ("biglotto_best_layout", Fraction(29868893, 75163011)),
         ("biglotto_best_layout", Fraction(1795113, 2603048)),
     ),
+    31: (
+        ("searched_removal_chain", Fraction(714256, 1747977)),
+        ("searched_removal_chain", Fraction(60199859, 85900584)),
+    ),
+    32: (
+        ("searched_removal_chain", Fraction(734254, 1747977)),
+        ("searched_removal_chain", Fraction(7672568, 10737573)),
+    ),
+    33: (
+        ("searched_removal_chain", Fraction(4633225, 10737573)),
+        ("searched_removal_chain", Fraction(82405, 113176)),
+    ),
+    34: (
+        ("searched_removal_chain", Fraction(33270323, 75163011)),
+        ("searched_removal_chain", Fraction(9089329, 12271512)),
+    ),
+    35: (
+        ("searched_removal_chain", Fraction(11369282, 25054337)),
+        ("searched_removal_chain", Fraction(5391173, 7158382)),
+    ),
+    36: (
+        ("searched_removal_chain", Fraction(11644840, 25054337)),
+        ("searched_removal_chain", Fraction(65724563, 85900584)),
+    ),
+    37: (
+        ("searched_removal_chain", Fraction(35750237, 75163011)),
+        ("searched_removal_chain", Fraction(22236979, 28633528)),
+    ),
+    38: (
+        ("searched_removal_chain", Fraction(36565549, 75163011)),
+        ("searched_removal_chain", Fraction(5640153, 7158382)),
+    ),
+    39: (
+        ("searched_removal_chain", Fraction(12460176, 25054337)),
+        ("searched_removal_chain", Fraction(1040009, 1301524)),
+    ),
     40: (
         ("biglotto_best_layout", Fraction(38195282, 75163011)),
         ("biglotto_best_layout", Fraction(6326275, 7809144)),
+    ),
+    41: (
+        ("searched_removal_chain", Fraction(38934626, 75163011)),
+        ("searched_removal_chain", Fraction(2129749, 2603048)),
+    ),
+    42: (
+        ("searched_removal_chain", Fraction(5672378, 10737573)),
+        ("searched_removal_chain", Fraction(441553, 533544)),
+    ),
+    43: (
+        ("searched_removal_chain", Fraction(13489338, 25054337)),
+        ("searched_removal_chain", Fraction(23955273, 28633528)),
+    ),
+    44: (
+        ("searched_removal_chain", Fraction(41229121, 75163011)),
+        ("searched_removal_chain", Fraction(3458669, 4090504)),
+    ),
+    45: (
+        ("searched_removal_chain", Fraction(41989967, 75163011)),
+        ("searched_removal_chain", Fraction(36694115, 42950292)),
+    ),
+    46: (
+        ("searched_removal_chain", Fraction(14250184, 25054337)),
+        ("searched_removal_chain", Fraction(6177905, 7158382)),
+    ),
+    47: (
+        ("searched_removal_chain", Fraction(43500377, 75163011)),
+        ("searched_removal_chain", Fraction(74844845, 85900584)),
+    ),
+    48: (
+        ("searched_removal_chain", Fraction(44249833, 75163011)),
+        ("searched_removal_chain", Fraction(75543449, 85900584)),
+    ),
+    49: (
+        ("searched_removal_chain", Fraction(14992760, 25054337)),
+        ("searched_removal_chain", Fraction(76181647, 85900584)),
+    ),
+    50: (
+        ("searched_removal_chain", Fraction(45675956, 75163011)),
+        ("searched_removal_chain", Fraction(76751707, 85900584)),
+    ),
+    51: (
+        ("searched_removal_chain", Fraction(46373191, 75163011)),
+        ("searched_removal_chain", Fraction(19326893, 21475146)),
+    ),
+    52: (
+        ("searched_removal_chain", Fraction(15686645, 25054337)),
+        ("searched_removal_chain", Fraction(3243125, 3579191)),
+    ),
+    53: (
+        ("searched_removal_chain", Fraction(47746382, 75163011)),
+        ("searched_removal_chain", Fraction(7123135, 7809144)),
     ),
     54: (
         ("biglotto_best_layout", Fraction(48432532, 75163011)),
@@ -197,11 +301,11 @@ def test_remap_gives_the_most_used_numbers_the_most_used_positions() -> None:
 
 
 def test_unsupported_counts_and_mismatched_layouts_are_rejected() -> None:
-    twenty_six = tuple(
-        tuple(random.Random(index).sample(range(1, 50), 6)) for index in range(26)
+    fifty_five = tuple(
+        tuple(random.Random(index).sample(range(1, 50), 6)) for index in range(55)
     )
-    with pytest.raises(ValueError, match="no known layout for 26 tickets"):
-        remap_to_best_known_layout(twenty_six, OFFICIAL_RANKED_PRIZE)
+    with pytest.raises(ValueError, match="no known layout for 55 tickets"):
+        remap_to_best_known_layout(fifty_five, OFFICIAL_RANKED_PRIZE)
     with pytest.raises(ValueError, match="layout has 2 tickets"):
         remap_onto_layout(disjoint_layout(3), disjoint_layout(2))
     with pytest.raises(ValueError, match=r"1\.\.8"):
@@ -221,7 +325,7 @@ def test_searched_layouts_are_valid_and_beat_random_tickets() -> None:
 def test_win_probability_rises_with_every_added_ticket() -> None:
     for definition in WIN_DEFINITIONS:
         previous = Fraction(0)
-        for ticket_count in range(1, 26):
+        for ticket_count in supported_ticket_counts():
             choice = best_known_layout(ticket_count, definition)
             assert choice is not None
             assert choice.probability > previous

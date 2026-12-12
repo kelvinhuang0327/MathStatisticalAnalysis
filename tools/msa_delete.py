@@ -55,6 +55,7 @@ _HOME_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_])~/(?!/)[^\s\t\r\n'"`<>|,;()\[\]{
 _QUOTED_PATH_RE = re.compile(r"""["']((?:/|~/)[^"'\r\n]+)["']""")
 _RECENT_USE_WINDOW_NS = 24 * 60 * 60 * 1_000_000_000
 _RECENT_CONVERSATION_WINDOW_NS = 48 * 60 * 60 * 1_000_000_000
+_MSA_PYTEST_TEMP_NAME_RE = re.compile(r"^msa-pytest\.[A-Za-z0-9]{6}$")
 _REGENERABLE_CACHE_DIRECTORIES = frozenset(
     {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules"}
 )
@@ -542,6 +543,7 @@ class DeleteManager:
             path,
             scratch_root,
             scratch_root / "merge_pending_audit" / "merged_verified.json",
+            runtime=self.runtime,
         )
         if merge_pending_reason:
             return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
@@ -1452,25 +1454,120 @@ def _merge_pending_entry_matches(
 
 
 def _merge_pending_guard(
-    target: Path, scratch_root: Path, audit_path: Path
+    target: Path,
+    scratch_root: Path,
+    audit_path: Path,
+    *,
+    runtime: Runtime | None = None,
 ) -> tuple[str | None, str | None]:
+    pytest_temp_candidate = target.name.startswith("msa-pytest")
     markers, scan_error = _find_merge_pending_markers(
         target,
         scratch_root,
-        stop_after_first=not audit_path.is_file(),
+        stop_after_first=not audit_path.is_file() and not pytest_temp_candidate,
     )
     if not markers:
         return (None, scan_error)
     if not audit_path.is_file():
-        return f"含待合併暫存庫：{markers[0]}", None
+        blocked_marker = markers[0]
+    else:
+        entries, _ = _load_merged_verified_entries(audit_path)
+        if entries is None:
+            blocked_marker = markers[0]
+        else:
+            blocked_marker = next(
+                (
+                    marker
+                    for marker in markers
+                    if not any(
+                        _merge_pending_entry_matches(marker, entry)
+                        for entry in entries
+                    )
+                ),
+                None,
+            )
 
-    entries, _ = _load_merged_verified_entries(audit_path)
-    if entries is None:
-        return f"含待合併暫存庫：{markers[0]}", None
-    for marker in markers:
-        if not any(_merge_pending_entry_matches(marker, entry) for entry in entries):
-            return f"含待合併暫存庫：{marker}", None
+    if blocked_marker is not None:
+        if runtime is not None and pytest_temp_candidate:
+            exception_error = _pytest_temp_merge_pending_exception_error(
+                target,
+                scratch_root,
+                markers,
+                scan_error,
+                runtime,
+            )
+            if exception_error is None:
+                return None, None
+            return (
+                f"含待合併暫存庫：{blocked_marker}；"
+                f"msa-pytest 暫存資料夾例外條件不符：{exception_error}",
+                None,
+            )
+        return f"含待合併暫存庫：{blocked_marker}", None
     return None, scan_error
+
+
+def _pytest_temp_merge_pending_exception_error(
+    target: Path,
+    scratch_root: Path,
+    markers: list[Path],
+    scan_error: str | None,
+    runtime: Runtime,
+) -> str | None:
+    if target.is_symlink() or not target.is_dir():
+        return "目標不是一般資料夾。"
+
+    runner = runtime.command_runner or _default_command_runner
+    temp_result = runner(
+        ["getconf", "DARWIN_USER_TEMP_DIR"], cwd=runtime.repo, timeout=30
+    )
+    temp_values = temp_result.stdout.strip().splitlines()
+    if temp_result.returncode != 0 or temp_result.stderr.strip() or len(temp_values) != 1:
+        detail = temp_result.stderr.strip() or "getconf 沒有回傳單一暫存根目錄。"
+        return f"無法讀取 DARWIN_USER_TEMP_DIR：{detail}"
+
+    temp_root = Path(temp_values[0])
+    if not temp_root.is_absolute():
+        return "DARWIN_USER_TEMP_DIR 不是絕對路徑。"
+    try:
+        temp_root_real = temp_root.resolve(strict=True)
+        target_real = target.resolve(strict=True)
+    except OSError as exc:
+        return f"無法取得系統暫存根目錄或目標的 realpath：{exc}"
+    if not temp_root_real.is_dir():
+        return "DARWIN_USER_TEMP_DIR realpath 不是資料夾。"
+    if target_real.parent != temp_root_real:
+        return "目標 realpath 不是 DARWIN_USER_TEMP_DIR 的直接子資料夾。"
+    if _MSA_PYTEST_TEMP_NAME_RE.fullmatch(target_real.name) is None:
+        return "資料夾名稱不符合 ^msa-pytest\\.[A-Za-z0-9]{6}$。"
+
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return "找不到 lsof，無法確認資料夾內沒有開啟中的檔案。"
+    lsof_result = runner(
+        [lsof, "-nP", "+D", str(target_real)], cwd=runtime.repo, timeout=60
+    )
+    if lsof_result.stdout.strip():
+        return "lsof 發現資料夾內有開啟中的檔案。"
+    if lsof_result.returncode not in {0, 1} or lsof_result.stderr.strip():
+        detail = lsof_result.stderr.strip() or f"lsof 結束碼為 {lsof_result.returncode}。"
+        return f"lsof 無法完整檢查資料夾：{detail}"
+
+    if scan_error:
+        return f"無法完整掃描 MERGE_PENDING.json：{scan_error}"
+    if not markers:
+        return "掃描期間待合併標記消失，無法核對目錄內容。"
+    for marker in markers:
+        try:
+            marker_real = marker.resolve(strict=True)
+            relative_marker = marker_real.relative_to(target_real)
+        except (OSError, ValueError) as exc:
+            return f"待合併標記不在目標資料夾內或無法解析：{marker}（{exc}）"
+        if marker_real.name != _MERGE_PENDING_NAME:
+            return f"待合併標記名稱不符：{marker}"
+        if not any(part.startswith("test_") for part in relative_marker.parts[:-1]):
+            return f"待合併標記不在 test_ 子資料夾內：{marker}"
+    return None
 
 
 def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> bool:

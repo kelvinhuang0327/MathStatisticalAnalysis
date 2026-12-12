@@ -427,6 +427,28 @@ export interface paths {
                 }
         }
     }
+  "/api/v1/layout-win-probability": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
+              "ticket_count": number
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["LayoutWinProbabilityResponse"]
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/draw-imports/preview": {
       post: {
           parameters: Record<string, never>
@@ -4289,6 +4311,20 @@ export interface components {
           "old": components['schemas']["ReplayBackfillPredictionItemView"] | null
           "new": components['schemas']["ReplayBackfillPredictionItemView"]
         }
+    "LayoutCeilingKind": "PROVEN_OPTIMUM" | "UPPER_BOUND"
+    "LayoutLottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
+    "LayoutWinProbabilityResponse": {
+          "lottery": components['schemas']["LayoutLottery"]
+          "ticket_count": number
+          "win_definition": string
+          "best_known_probability": string | null
+          "best_known_value": number | null
+          "best_known_source": string | null
+          "ceiling_probability": string | null
+          "ceiling_value": number | null
+          "ceiling_kind": components['schemas']["LayoutCeilingKind"] | null
+          "gap_value": number | null
+        }
     "LifecycleStatus": "IDEA" | "OBSERVATION" | "ONLINE" | "REJECTED" | "RETIRED"
     "LiveZoneSplitRequest": {
           "num_bets": number
@@ -4414,6 +4450,11 @@ export interface components {
           "exact_expectation": number | null
           "structural_gain": number | null
           "predictive_gain": number | null
+          "predictive_gain_ci_low"?: number | null
+          "predictive_gain_ci_high"?: number | null
+          "predictive_gain_p_value"?: number | null
+          "predictive_gain_p_holm"?: number | null
+          "predictive_gain_shrunk"?: number | null
           "unknown_reason": string | null
           "rank": number | null
         }

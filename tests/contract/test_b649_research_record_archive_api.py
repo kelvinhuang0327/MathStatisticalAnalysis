@@ -8,6 +8,7 @@ from typing import Protocol, cast
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.fixtures.owner_workspace import owner_workspace
 
 from lottolab.infrastructure.b649_research_record_archive_reader import (
     B649_RESEARCH_RECORD_ARCHIVE_ROOT_ENV,
@@ -23,9 +24,11 @@ class JsonTestClient(Protocol):
     def get(self, url: str, **kwargs: object) -> httpx.Response: ...
 
 
-ARCHIVE_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/"
-    "NUMBER2_C_BACKTEST_RECOVERY_BUNDLE_20261102_R1"
+ARCHIVE_ROOT = (
+    owner_workspace()
+    / ".task-data"
+    / "20261102"
+    / "NUMBER2_C_BACKTEST_RECOVERY_BUNDLE_20261102_R1"
 )
 BASE_PATH = "/api/v1/b649-research-backtests"
 EXPECTED_COUNTS = {

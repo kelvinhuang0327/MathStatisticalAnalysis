@@ -198,6 +198,11 @@ def main() -> int:
             log.flush()
             os.fsync(log.fileno())
         print(f"{result['status']}: {result['successes']}/100, p={result['p_value']:.8g}")
+        shadow = result["shadow_sequential_e_value"]
+        print(
+            f"序貫 e 值({shadow['label']}): {shadow['e_value']:.4g}, "
+            f"最高 {shadow['running_max']:.4g} / 門檻 {shadow['threshold']:.0f}"
+        )
         return 0
     except (
         OSError,

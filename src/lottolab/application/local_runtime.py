@@ -44,6 +44,7 @@ _ALLOWED_OPENAPI_OPERATIONS = {
     "/api/v1/strategy-overview": frozenset({"get"}),
     "/api/v1/strategy-evidence": frozenset({"get"}),
     "/api/v1/strategy-matrix/structural": frozenset({"get"}),
+    "/api/v1/layout-win-probability": frozenset({"get"}),
     "/api/v1/b649-research-backtests/record-sources": frozenset({"get"}),
     "/api/v1/b649-research-backtests/records": frozenset({"get"}),
     "/api/v1/b649-research-backtests/summary": frozenset({"get"}),

@@ -103,6 +103,9 @@ from lottolab.interfaces.api.historical_prefix_success_windows import (
     create_historical_prefix_success_windows_router,
 )
 from lottolab.interfaces.api.historical_results import create_historical_results_router
+from lottolab.interfaces.api.layout_win_probability import (
+    create_layout_win_probability_router,
+)
 from lottolab.interfaces.api.live_zone_split import create_live_zone_split_router
 from lottolab.interfaces.api.multiwindow_success_windows import (
     create_multiwindow_success_windows_router,
@@ -309,6 +312,7 @@ def create_app(
     app.include_router(
         create_strategy_matrix_structural_router(resolved_strategy_matrix_structural_reader_factory)
     )
+    app.include_router(create_layout_win_probability_router())
     app.include_router(
         create_draw_data_router(
             repository_factory,

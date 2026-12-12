@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from tests.fixtures.owner_workspace import owner_workspace
 
 from lottolab.research.exact_statistics import (
     binomial_exact_minimum_detectable_lift,
@@ -28,7 +29,7 @@ from lottolab.research.retrospective_decision_gate import (
 )
 
 _P0 = 7729 / 249711
-_WORKSPACE_TASK_DATA = Path("/Users/kelvin/VibeCoding-WorkSpace/.task-data")
+_WORKSPACE_TASK_DATA = owner_workspace() / ".task-data"
 _SEVEN_CANDIDATE_ROOT = (
     _WORKSPACE_TASK_DATA / "BIGLOTTO_L2_PAIRWISE_SEVEN_CANDIDATE_CLEAN_EMPIRICAL_COMPARISON_R1"
 )

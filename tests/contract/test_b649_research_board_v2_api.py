@@ -7,6 +7,7 @@ from typing import Protocol, cast
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.fixtures.owner_workspace import owner_workspace
 
 from lottolab.infrastructure.b649_research_board_v2_reader import (
     B649_RESEARCH_BOARD_V2_ROOT_ENV,
@@ -18,9 +19,11 @@ class JsonTestClient(Protocol):
     def get(self, url: str, **kwargs: object) -> httpx.Response: ...
 
 
-V2_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/"
-    "NUMBER2_D_LMS_HUMAN_BOARD_V2_INTEGRATION_20261102_R1"
+V2_ROOT = (
+    owner_workspace()
+    / ".task-data"
+    / "20261102"
+    / "NUMBER2_D_LMS_HUMAN_BOARD_V2_INTEGRATION_20261102_R1"
 )
 BASE_PATH = "/api/v1/b649-research-backtests"
 RANK_QUERY = {

@@ -26,7 +26,8 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
         row["structural_gain"],
         row["predictive_gain"],
     ) == (float(exact), 0.0, float(1 - exact))
-    for key in ("exact_expectation", "structural_gain", "predictive_gain"):
+    gain_keys = ("exact_expectation", "structural_gain", "predictive_gain")
+    for key in (*gain_keys, *ranking.RELIABILITY_FIELDS):
         row.pop(key)
     assert rows == fixture["rows"]
 

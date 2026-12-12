@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from tests.fixtures.owner_workspace import owner_workspace
 
 from lottolab.infrastructure.b649_research_board_v2_reader import (
     B649_RESEARCH_BOARD_V2_ROOT_ENV,
@@ -11,9 +12,11 @@ from lottolab.infrastructure.b649_research_board_v2_reader import (
     B649ResearchBoardV2Reader,
 )
 
-V2_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/"
-    "NUMBER2_D_LMS_HUMAN_BOARD_V2_INTEGRATION_20261102_R1"
+V2_ROOT = (
+    owner_workspace()
+    / ".task-data"
+    / "20261102"
+    / "NUMBER2_D_LMS_HUMAN_BOARD_V2_INTEGRATION_20261102_R1"
 )
 _HAS_V2_SOURCE = all(
     (V2_ROOT / filename).is_file()

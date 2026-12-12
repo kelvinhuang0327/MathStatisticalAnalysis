@@ -188,3 +188,63 @@ def test_main_refuses_the_official_database(
     monkeypatch.setattr(project_database_paths, "project_database_environment", registered)
     with pytest.raises(SystemExit, match="refusing the registered official database"):
         report.main(["--db", str(official), "--out-dir", str(tmp_path / "o")])
+
+
+def _structural_database(path: Path, selection_end: str) -> None:
+    import sqlite3
+
+    from lottolab.infrastructure.persistence.replay_backfill_store import SCHEMA_SQL
+
+    tickets = ((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 7), (1, 2, 3, 4, 6, 7))
+    with sqlite3.connect(path) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id, manifest_json, expected_cells) "
+            "VALUES ('run-1', '{}', 1)"
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_cells(cell_identity, lottery_type, strategy_id, "
+            "strategy_version, execution_version, dataset_identity, target_draw_id, "
+            "target_draw_date, execution_status, result_identity, payload_json) "
+            "VALUES ('c1', 'BIG_LOTTO', 'clustered', 'v1', 'e1', 'd1', ?, '2026-01-08', "
+            "'COMPLETE', 'r', '{}')",
+            (selection_end,),
+        )
+        connection.execute("INSERT INTO replay_backfill_run_cells VALUES ('run-1', 'c1')")
+        for position, ticket in enumerate(tickets):
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets(cell_identity, ticket_position, "
+                "main_numbers_json, special_numbers_json) VALUES ('c1', ?, ?, '[]')",
+                (position, json.dumps(list(ticket))),
+            )
+
+
+def test_structural_payload_reads_a_database_copy(tmp_path: Path) -> None:
+    from tools import msa_structural_variants as variants_cli
+
+    from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE
+
+    selection_end = variants_cli.biglotto_selection_end()
+    database = tmp_path / "copy.db"
+    _structural_database(database, selection_end)
+    before = database.read_bytes()
+
+    payload = report.structural_payload(database)
+
+    assert payload is not None
+    assert payload["definition"] == OFFICIAL_ANY_PRIZE
+    assert payload["selection_end"] == selection_end
+    assert [item["strategy_id"] for item in payload["variants"]] == ["clustered_layout"]
+    assert database.read_bytes() == before
+
+
+def test_structural_payload_is_none_without_cells(tmp_path: Path) -> None:
+    import sqlite3
+
+    from lottolab.infrastructure.persistence.replay_backfill_store import SCHEMA_SQL
+
+    database = tmp_path / "empty.db"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+
+    assert report.structural_payload(database) is None

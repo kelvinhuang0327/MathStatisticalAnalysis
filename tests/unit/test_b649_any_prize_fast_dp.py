@@ -73,13 +73,13 @@ def test_big_lotto_single_and_disjoint_pair() -> None:
     assert two == 2 * OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES - 107_800
 
 
-def test_big_lotto_k10_sealed_optimum() -> None:
+def test_big_lotto_k10_and_k11_catalog_coverage() -> None:
     from lottolab.application.biglotto_layout_catalog import (
         OFFICIAL_ANY_PRIZE,
         best_known_layout,
     )
 
-    for ticket_count, expected in ((10, 176_345_645), (11, 191_284_450)):
+    for ticket_count, expected in ((10, 176_345_645), (11, 191_308_831)):
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
         assert choice is not None
         assert covered_outcomes(choice.tickets) == expected

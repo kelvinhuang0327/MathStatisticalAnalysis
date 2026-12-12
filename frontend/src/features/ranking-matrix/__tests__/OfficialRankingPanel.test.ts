@@ -238,3 +238,27 @@ it('marks zero-gain strategies and merged aliases', async () => {
   expect(rows[1]?.find('[data-testid="merged-alias"]').text()).toBe('別名，已合併到 kept')
   expect(rows[1]?.find('[data-testid="zero-gain"]').exists()).toBe(false)
 })
+
+it('shows the family verdict line above the table', async () => {
+  const item = { strategy_id: 's', strategy_name: 's', registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', ticket_count: 5, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 1, missing: 0, unknown: 0, rate: 1, baseline: .1, delta: .9, rank: 1, unknown_reason: null }
+  const family_verdict = {
+    verdict: 'LAYOUT_ONLY', alpha: 0.05, ranked: 12, layout_above_random: 3, tested: 10,
+    holm_significant: 0, bh_significant: 1,
+    best: { strategy_id: 'x', strategy_name: '結構版五注', ticket_count: 5, predictive_gain: 0.01, p_value: 0.03, p_holm: 0.3 },
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [item], family_verdict }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const line = wrapper.get('[data-testid="family-verdict"]').text()
+  expect(line).toContain('全頁 12 組已排名，10 組可檢定')
+  expect(line).toContain('勝過隨機票的 3 組全部來自票組排法')
+  expect(line).toContain('結構版五注（5 注）：p 值 0.0300，Holm 校正後 0.3000')
+  expect(line).toContain('BH 校正有 1 組')
+})
+
+it('omits the family verdict when an older server sends none', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [] }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+})

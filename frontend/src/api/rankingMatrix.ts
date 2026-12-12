@@ -50,6 +50,7 @@ export type OfficialRankingRunDiagnostic = {
   delta: null
   rank: null
 }
+export type OfficialRankingFamilyVerdict = components['schemas']['OfficialRankingFamilyVerdict']
 export type OfficialRankingResponse = Omit<
   components['schemas']['OfficialRankingResponse'],
   'items' | 'run_diagnostics'

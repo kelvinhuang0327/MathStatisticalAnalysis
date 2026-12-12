@@ -403,6 +403,15 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
         )
         assert response.status_code == 200, response.text
         row = response.json()["items"][0]
+        payload = response.json()
+        verdict = payload["family_verdict"]
+        assert verdict["ranked"] == sum(item["rank"] is not None for item in payload["items"])
+        assert verdict["verdict"] in {
+            "PREDICTION_SIGNIFICANT",
+            "LAYOUT_ONLY",
+            "NO_EDGE",
+            "NOT_ENOUGH_DATA",
+        }
         assert row["registered"] is False
         assert row["ticket_count"] == 1
         assert (row["successes"], row["evaluated"], row["rank"]) == (1, 1, 1)
@@ -1006,9 +1015,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     else ([1, 2, 7, 8, 9, 10] if draw_id == "31" else [1, 8, 9, 10, 11, 12])
                 )
                 ident = lottery + draw_id
-                ticket_special = (
-                    7 if draw_id == "31" else 8
-                ) if lottery == "POWER_LOTTO" else None
+                ticket_special = (7 if draw_id == "31" else 8) if lottery == "POWER_LOTTO" else None
                 payload = {
                     "source_history_provenance_status": "VERIFIED",
                     "expected_native_ticket_count": 1,
@@ -1912,9 +1919,7 @@ def test_artifact_only_run_cells_are_not_evaluated_ranking_periods(
     assert (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
 
 
-def _one_ticket_ranking_client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> TestClient:
+def _one_ticket_ranking_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     database = tmp_path / "exact-expectation-ranking.sqlite3"
     with sqlite3.connect(database) as connection:
         connection.executescript(SCHEMA_SQL)
@@ -1922,9 +1927,7 @@ def _one_ticket_ranking_client(
             "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
         )
         _insert_ranking_run(connection, "cache-run", [("cache-strategy", "v1")], ["1"])
-        _insert_ranking_cell(
-            connection, "cache-run", "cache-strategy", "v1", "1"
-        )
+        _insert_ranking_cell(connection, "cache-run", "cache-strategy", "v1", "1")
     return _ranking_client(database, monkeypatch)
 
 

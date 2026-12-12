@@ -4,6 +4,8 @@
 All database inputs are read-only; all outputs must be new files under the
 project's task scratch directory. The producer is checked against its Git tree
 and against both historical replay and ranking records before new work starts.
+The CLI reconstructs standard history. Python research reads and extensions
+use the current worktree's POWER_LOTTO selection boundary.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import sqlite3
@@ -23,8 +26,29 @@ from typing import Any, cast
 
 SCRATCH_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch"
-).resolve()
+)
 PROJECT_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
+
+# GLOB stops at NUL and CAST accepts numeric prefixes. Check the entire ID first.
+_VISIBLE_NUMBER = """
+    typeof(draw_number) IN ('text', 'integer')
+    AND length(draw_number) IN (8, 9)
+    AND instr(draw_number, char(0)) = 0
+    AND draw_number NOT GLOB '*[^0-9]*'
+    AND CAST(draw_number AS INTEGER) <= ?
+"""
+
+
+def _selection_end() -> int:
+    # Importing the worktree package in the CLI would shadow the pinned producer.
+    from lottolab.application.holdout import promotion
+
+    if Path(__file__).resolve().parents[1] != promotion.ROOT:
+        raise ValueError("POWER_LOTTO experiment requires the current worktree's holdout policy")
+    end = promotion.draw_upper_bound("POWER_LOTTO", promotion.DrawReadMode.EXPERIMENT)
+    if type(end) is not int or end <= 0:
+        raise ValueError("POWER_LOTTO experiment requires selection_end")
+    return end
 
 
 def readonly(path: Path) -> sqlite3.Connection:
@@ -43,7 +67,8 @@ def digest_file(path: Path) -> str:
 
 def output_path(path: Path) -> Path:
     resolved = path.resolve()
-    if not resolved.is_relative_to(SCRATCH_ROOT) or resolved == SCRATCH_ROOT:
+    root = SCRATCH_ROOT.resolve()
+    if not resolved.is_relative_to(root) or resolved == root:
         raise ValueError(f"output outside task scratch: {path}")
     if resolved.exists():
         raise FileExistsError(f"output already exists: {resolved}")
@@ -93,30 +118,94 @@ def verify_producer(producer: Path, commit: str) -> str:
 
 
 def read_draws(connection: sqlite3.Connection, run_id: str, wave: Any) -> tuple[Any, ...]:
-    return wave.normalize_draws(
-        wave.PowerLottoDrawRecord(str(n), str(date), tuple(json.loads(main)), int(second), str(ref))
-        for n, date, main, second, ref in connection.execute(
-            "SELECT draw_number, draw_date, main_numbers_json, second_number, source_reference "
-            "FROM draws WHERE run_id=?",
-            (run_id,),
+    """Reject the entire selected replay run if it cannot be used for research."""
+    return _read_draws(connection, run_id, wave, selection_end=_selection_end())
+
+
+def _read_draws(
+    connection: sqlite3.Connection, run_id: str, wave: Any, *, selection_end: int | None
+) -> tuple[Any, ...]:
+    clause = ""
+    params: tuple[object, ...] = (run_id,)
+    if selection_end is not None:
+        params = (run_id, selection_end)
+        if connection.execute(
+            f"SELECT 1 FROM draws WHERE run_id=? AND NOT ({_VISIBLE_NUMBER}) LIMIT 1", params
+        ).fetchone():
+            raise ValueError("historical replay violates the POWER_LOTTO experiment boundary")
+        clause = " AND " + _VISIBLE_NUMBER
+    records: list[Any] = []
+    for n, date, main, second, ref in connection.execute(
+        "SELECT draw_number, draw_date, main_numbers_json, second_number, source_reference "
+        f"FROM draws WHERE run_id=?{clause}",
+        params,
+    ):
+        if selection_end is not None and (type(second) is not int or not 1 <= second <= 8):
+            raise ValueError(f"invalid second zone for {n}")
+        records.append(
+            wave.PowerLottoDrawRecord(
+                str(n), str(date), tuple(json.loads(main)), int(second), str(ref)
+            )
         )
-    )
+    draws = wave.normalize_draws(records)
+    if selection_end is not None:
+        _validate_history(draws, selection_end)
+    return draws
+
+
+def _validate_history(draws: tuple[Any, ...], selection_end: int) -> None:
+    if not draws:
+        raise ValueError("historical replay is empty")
+    for draw in draws:
+        number = str(draw.draw_number)
+        if (
+            len(number) not in (8, 9)
+            or not number.isascii()
+            or not number.isdecimal()
+            or int(number) > selection_end
+        ):
+            raise ValueError("historical replay violates the POWER_LOTTO experiment boundary")
+    for before, after in itertools.pairwise(draws):
+        a, b = int(before.draw_number), int(after.draw_number)
+        if b == a:
+            raise ValueError(f"duplicate draw number: {b}")
+        if after.draw_date < before.draw_date or not (
+            b == a + 1 or (b // 1000000 == a // 1000000 + 1 and b % 1000000 == 1)
+        ):
+            raise ValueError(f"gap or incorrect order between {a} and {b}")
 
 
 def extend_draws(
     old: tuple[Any, ...], db: sqlite3.Connection, wave: Any
 ) -> tuple[tuple[Any, ...], int]:
+    """Append only eligible research draws, including the selection endpoint."""
+    return _extend_draws(old, db, wave, selection_end=_selection_end())
+
+
+def _extend_draws(
+    old: tuple[Any, ...], db: sqlite3.Connection, wave: Any, *, selection_end: int | None
+) -> tuple[tuple[Any, ...], int]:
+    clause = ""
+    params: tuple[int, ...] = ()
+    if selection_end is not None:
+        _validate_history(old, selection_end)
+        clause = " AND " + _VISIBLE_NUMBER
+        params = (selection_end,)
     by_id = {d.draw_number: d for d in old}
     additions: list[Any] = []
     for number, date, main_json, special_json, ref in db.execute(
         "SELECT draw_number,draw_date,main_numbers_json,special_numbers_json,source_reference "
-        "FROM draws WHERE lottery_type='POWER_LOTTO'"
+        f"FROM draws WHERE lottery_type='POWER_LOTTO'{clause}",
+        params,
     ):
         special: Any = json.loads(special_json)
         if not isinstance(special, list):
             raise ValueError(f"invalid second zone for {number}")
         special_values = cast(list[Any], special)
-        if len(special_values) != 1:
+        if len(special_values) != 1 or (
+            selection_end is not None
+            and (type(special_values[0]) is not int or not 1 <= special_values[0] <= 8)
+        ):
             raise ValueError(f"invalid second zone for {number}")
         record = wave.PowerLottoDrawRecord(
             str(number),
@@ -145,6 +234,8 @@ def extend_draws(
         raise ValueError("new draws did not append chronologically")
     if not additions:
         raise ValueError("no new draws")
+    if selection_end is not None:
+        _validate_history(result, selection_end)
     return result, len(additions)
 
 
@@ -560,12 +651,13 @@ def main() -> int:
         raise ValueError("formal ranking has no run")
     old_run = str(rows[0][0])
     draw_hash = digest_file(draw_db)
+    # Reproduce the verified standard replay and ranking together (PR #532).
     with readonly(replay) as db:
-        old_draws = read_draws(db, old_run, wave)
+        old_draws = _read_draws(db, old_run, wave, selection_end=None)
         strategies = selected(wave, ranking)
         verify_sample(db, old_run, old_draws, strategies, wave)
     with readonly(draw_db) as db:
-        draws, added = extend_draws(old_draws, db, wave)
+        draws, added = _extend_draws(old_draws, db, wave, selection_end=None)
     verify_projection(replay, formal_ranking, verification, old_run, old_draws, ranking)
     if digest_file(draw_db) != draw_hash:
         raise ValueError("draw source changed during validation")

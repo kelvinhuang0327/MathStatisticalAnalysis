@@ -18,11 +18,11 @@ from tests.unit.test_biglotto_layout_catalog import EXPECTED_BEST_KNOWN
 from lottolab.application import biglotto_layout_catalog as live_catalog
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
+    LayoutChoice,
     exact_win_probability,
 )
 from lottolab.application.holdout.promotion import DrawReadMode, canonical_sha256
 from lottolab.research import b649_full_history_layout_backtest_r1 as replay
-from lottolab.research import biglotto_full_history_layout_backtest_r1 as biglotto_replay
 from lottolab.research import biglotto_layout_catalog_r1 as r1_catalog
 from lottolab.research.biglotto_layout_catalog_r1 import (
     best_known_layout,
@@ -271,9 +271,7 @@ def test_live_search_update_does_not_change_either_r1_replay(
     original_ticket = candidate.tickets[0]
     updated_ticket = tuple(sorted(number % 49 + 1 for number in original_ticket))
     assert updated_ticket != original_ticket
-    updated_candidate = replace(
-        candidate, tickets=(updated_ticket, *candidate.tickets[1:])
-    )
+    updated_candidate = replace(candidate, tickets=(updated_ticket, *candidate.tickets[1:]))
     updated_search = dict(live_catalog.SEARCHED_LAYOUTS)
     updated_search[11] = (updated_candidate, *entries[1:])
 
@@ -281,7 +279,7 @@ def test_live_search_update_does_not_change_either_r1_replay(
         with monkeypatch.context() as patch:
             patch.setattr(live_catalog, "SEARCHED_LAYOUTS", updated_search)
             r1_catalog.best_known_layout.cache_clear()
-            assert len(biglotto_replay.fixed_layouts()) == 20
+            assert len(_r1_k1_to_k20()) == 20
             primary, others = replay.fixed_layouts()
             assert len(primary) == 54
             assert len(others) == 18
@@ -289,14 +287,27 @@ def test_live_search_update_does_not_change_either_r1_replay(
         r1_catalog.best_known_layout.cache_clear()
 
 
+def _r1_k1_to_k20() -> tuple[LayoutChoice, ...]:
+    """K1-K20 straight from the frozen R1 catalog.
+
+    The duplicate K1-K20 replay module was removed in favour of this study; it
+    read exactly these entries, so the checks below keep its expectations.
+    """
+    layouts: list[LayoutChoice] = []
+    for k in range(1, 21):
+        choice = best_known_layout(k, OFFICIAL_ANY_PRIZE)
+        assert choice is not None
+        assert choice.ticket_count == k
+        layouts.append(choice)
+    return tuple(layouts)
+
+
 def test_two_r1_studies_share_exact_k1_to_k20_expectations() -> None:
-    biglotto_layouts = biglotto_replay.fixed_layouts()
+    biglotto_layouts = _r1_k1_to_k20()
     b649_primary, _ = replay.fixed_layouts()
     assert len(biglotto_layouts) == 20
     assert [choice.ticket_count for choice in b649_primary[:20]] == list(range(1, 21))
-    for biglotto_choice, b649_choice in zip(
-        biglotto_layouts, b649_primary[:20], strict=True
-    ):
+    for biglotto_choice, b649_choice in zip(biglotto_layouts, b649_primary[:20], strict=True):
         assert (
             biglotto_choice.ticket_count,
             biglotto_choice.source,

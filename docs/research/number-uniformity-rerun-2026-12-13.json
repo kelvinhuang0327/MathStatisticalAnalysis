@@ -1,0 +1,974 @@
+{
+  "significance": 0.05,
+  "reports": [
+    {
+      "lottery_type": "BIG_LOTTO",
+      "first_date": "2007-01-02",
+      "last_date": "2026-12-08",
+      "full": {
+        "label": "全期",
+        "draws": 2094,
+        "statistic": 41.6277,
+        "degrees_of_freedom": 48,
+        "p_value": 0.7299691242413406,
+        "most_frequent": {
+          "number": 8,
+          "count": 287
+        },
+        "least_frequent": {
+          "number": 6,
+          "count": 222
+        },
+        "deviates": false
+      },
+      "segments": {
+        "tests": [
+          {
+            "label": "第 1 段",
+            "draws": 209,
+            "statistic": 41.9539,
+            "degrees_of_freedom": 48,
+            "p_value": 0.7177676336234744,
+            "most_frequent": {
+              "number": 1,
+              "count": 37
+            },
+            "least_frequent": {
+              "number": 14,
+              "count": 17
+            }
+          },
+          {
+            "label": "第 2 段",
+            "draws": 209,
+            "statistic": 54.1671,
+            "degrees_of_freedom": 48,
+            "p_value": 0.2508747548916447,
+            "most_frequent": {
+              "number": 23,
+              "count": 35
+            },
+            "least_frequent": {
+              "number": 17,
+              "count": 12
+            }
+          },
+          {
+            "label": "第 3 段",
+            "draws": 210,
+            "statistic": 40.7194,
+            "degrees_of_freedom": 48,
+            "p_value": 0.7628061747361788,
+            "most_frequent": {
+              "number": 31,
+              "count": 35
+            },
+            "least_frequent": {
+              "number": 16,
+              "count": 15
+            }
+          },
+          {
+            "label": "第 4 段",
+            "draws": 209,
+            "statistic": 39.9475,
+            "degrees_of_freedom": 48,
+            "p_value": 0.7892456684259237,
+            "most_frequent": {
+              "number": 35,
+              "count": 36
+            },
+            "least_frequent": {
+              "number": 38,
+              "count": 17
+            }
+          },
+          {
+            "label": "第 5 段",
+            "draws": 210,
+            "statistic": 51.8326,
+            "degrees_of_freedom": 48,
+            "p_value": 0.3267605396004987,
+            "most_frequent": {
+              "number": 44,
+              "count": 35
+            },
+            "least_frequent": {
+              "number": 26,
+              "count": 16
+            }
+          },
+          {
+            "label": "第 6 段",
+            "draws": 209,
+            "statistic": 46.0541,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5529088319374843,
+            "most_frequent": {
+              "number": 41,
+              "count": 34
+            },
+            "least_frequent": {
+              "number": 45,
+              "count": 16
+            }
+          },
+          {
+            "label": "第 7 段",
+            "draws": 209,
+            "statistic": 36.7197,
+            "degrees_of_freedom": 48,
+            "p_value": 0.8823394673910238,
+            "most_frequent": {
+              "number": 45,
+              "count": 36
+            },
+            "least_frequent": {
+              "number": 25,
+              "count": 15
+            }
+          },
+          {
+            "label": "第 8 段",
+            "draws": 210,
+            "statistic": 46.5364,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5329304469023752,
+            "most_frequent": {
+              "number": 18,
+              "count": 35
+            },
+            "least_frequent": {
+              "number": 12,
+              "count": 15
+            }
+          },
+          {
+            "label": "第 9 段",
+            "draws": 209,
+            "statistic": 45.8796,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5601392838924839,
+            "most_frequent": {
+              "number": 34,
+              "count": 39
+            },
+            "least_frequent": {
+              "number": 17,
+              "count": 18
+            }
+          },
+          {
+            "label": "第 10 段",
+            "draws": 210,
+            "statistic": 49.4884,
+            "degrees_of_freedom": 48,
+            "p_value": 0.41359808206906035,
+            "most_frequent": {
+              "number": 7,
+              "count": 36
+            },
+            "least_frequent": {
+              "number": 44,
+              "count": 15
+            }
+          }
+        ],
+        "ks_statistic": 0.2509,
+        "ks_p_value": 0.4928000044255251,
+        "below_significance": 0,
+        "expected_below": 0.5,
+        "holm_min_p": 1.0,
+        "deviates": false
+      },
+      "years": {
+        "tests": [
+          {
+            "label": "2007",
+            "draws": 104,
+            "statistic": 49.9249,
+            "degrees_of_freedom": 48,
+            "p_value": 0.3967477537146391,
+            "most_frequent": {
+              "number": 28,
+              "count": 19
+            },
+            "least_frequent": {
+              "number": 14,
+              "count": 4
+            }
+          },
+          {
+            "label": "2008",
+            "draws": 105,
+            "statistic": 46.5364,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5329304469023752,
+            "most_frequent": {
+              "number": 7,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 48,
+              "count": 7
+            }
+          },
+          {
+            "label": "2009",
+            "draws": 104,
+            "statistic": 49.0483,
+            "degrees_of_freedom": 48,
+            "p_value": 0.43085081765965283,
+            "most_frequent": {
+              "number": 26,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 17,
+              "count": 5
+            }
+          },
+          {
+            "label": "2010",
+            "draws": 105,
+            "statistic": 49.3147,
+            "degrees_of_freedom": 48,
+            "p_value": 0.42037547139797804,
+            "most_frequent": {
+              "number": 23,
+              "count": 20
+            },
+            "least_frequent": {
+              "number": 10,
+              "count": 6
+            }
+          },
+          {
+            "label": "2011",
+            "draws": 104,
+            "statistic": 45.3667,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5813749996369979,
+            "most_frequent": {
+              "number": 23,
+              "count": 20
+            },
+            "least_frequent": {
+              "number": 9,
+              "count": 7
+            }
+          },
+          {
+            "label": "2012",
+            "draws": 104,
+            "statistic": 48.347,
+            "degrees_of_freedom": 48,
+            "p_value": 0.45882155525915935,
+            "most_frequent": {
+              "number": 31,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 16,
+              "count": 5
+            }
+          },
+          {
+            "label": "2013",
+            "draws": 108,
+            "statistic": 49.3402,
+            "degrees_of_freedom": 48,
+            "p_value": 0.4193778533237411,
+            "most_frequent": {
+              "number": 1,
+              "count": 19
+            },
+            "least_frequent": {
+              "number": 41,
+              "count": 5
+            }
+          },
+          {
+            "label": "2014",
+            "draws": 108,
+            "statistic": 56.9371,
+            "degrees_of_freedom": 48,
+            "p_value": 0.1766792209884415,
+            "most_frequent": {
+              "number": 32,
+              "count": 28
+            },
+            "least_frequent": {
+              "number": 4,
+              "count": 6
+            }
+          },
+          {
+            "label": "2015",
+            "draws": 109,
+            "statistic": 51.6117,
+            "degrees_of_freedom": 48,
+            "p_value": 0.3345256856015417,
+            "most_frequent": {
+              "number": 29,
+              "count": 22
+            },
+            "least_frequent": {
+              "number": 34,
+              "count": 8
+            }
+          },
+          {
+            "label": "2016",
+            "draws": 111,
+            "statistic": 35.4662,
+            "degrees_of_freedom": 48,
+            "p_value": 0.9101486010546326,
+            "most_frequent": {
+              "number": 33,
+              "count": 19
+            },
+            "least_frequent": {
+              "number": 18,
+              "count": 7
+            }
+          },
+          {
+            "label": "2017",
+            "draws": 108,
+            "statistic": 49.0026,
+            "degrees_of_freedom": 48,
+            "p_value": 0.4326572192564416,
+            "most_frequent": {
+              "number": 19,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 45,
+              "count": 8
+            }
+          },
+          {
+            "label": "2018",
+            "draws": 108,
+            "statistic": 39.0422,
+            "degrees_of_freedom": 48,
+            "p_value": 0.8183314538760657,
+            "most_frequent": {
+              "number": 7,
+              "count": 24
+            },
+            "least_frequent": {
+              "number": 18,
+              "count": 8
+            }
+          },
+          {
+            "label": "2019",
+            "draws": 112,
+            "statistic": 46.8837,
+            "degrees_of_freedom": 48,
+            "p_value": 0.5185778606377748,
+            "most_frequent": {
+              "number": 12,
+              "count": 22
+            },
+            "least_frequent": {
+              "number": 44,
+              "count": 6
+            }
+          },
+          {
+            "label": "2020",
+            "draws": 112,
+            "statistic": 51.2791,
+            "degrees_of_freedom": 48,
+            "p_value": 0.3463961969678723,
+            "most_frequent": {
+              "number": 1,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 21,
+              "count": 7
+            }
+          },
+          {
+            "label": "2021",
+            "draws": 114,
+            "statistic": 42.696,
+            "degrees_of_freedom": 48,
+            "p_value": 0.6893153426970564,
+            "most_frequent": {
+              "number": 1,
+              "count": 20
+            },
+            "least_frequent": {
+              "number": 10,
+              "count": 8
+            }
+          },
+          {
+            "label": "2022",
+            "draws": 114,
+            "statistic": 37.2583,
+            "degrees_of_freedom": 48,
+            "p_value": 0.8689237044745503,
+            "most_frequent": {
+              "number": 18,
+              "count": 23
+            },
+            "least_frequent": {
+              "number": 6,
+              "count": 7
+            }
+          },
+          {
+            "label": "2023",
+            "draws": 116,
+            "statistic": 60.51,
+            "degrees_of_freedom": 48,
+            "p_value": 0.10621167490693138,
+            "most_frequent": {
+              "number": 34,
+              "count": 24
+            },
+            "least_frequent": {
+              "number": 17,
+              "count": 5
+            }
+          },
+          {
+            "label": "2024",
+            "draws": 118,
+            "statistic": 46.0544,
+            "degrees_of_freedom": 48,
+            "p_value": 0.552895701526757,
+            "most_frequent": {
+              "number": 38,
+              "count": 23
+            },
+            "least_frequent": {
+              "number": 23,
+              "count": 8
+            }
+          },
+          {
+            "label": "2025",
+            "draws": 118,
+            "statistic": 39.1013,
+            "degrees_of_freedom": 48,
+            "p_value": 0.8164997099887287,
+            "most_frequent": {
+              "number": 25,
+              "count": 21
+            },
+            "least_frequent": {
+              "number": 44,
+              "count": 7
+            }
+          }
+        ],
+        "ks_statistic": 0.2293,
+        "ks_p_value": 0.23665173361589129,
+        "below_significance": 0,
+        "expected_below": 0.95,
+        "holm_min_p": 1.0,
+        "deviates": false
+      },
+      "deviates": false
+    },
+    {
+      "lottery_type": "DAILY_539",
+      "first_date": "2007-01-01",
+      "last_date": "2026-12-08",
+      "full": {
+        "label": "全期",
+        "draws": 5940,
+        "statistic": 33.5581,
+        "degrees_of_freedom": 38,
+        "p_value": 0.674911031339004,
+        "most_frequent": {
+          "number": 37,
+          "count": 815
+        },
+        "least_frequent": {
+          "number": 33,
+          "count": 714
+        },
+        "deviates": false
+      },
+      "segments": {
+        "tests": [
+          {
+            "label": "第 1 段",
+            "draws": 594,
+            "statistic": 28.9866,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8533838354765511,
+            "most_frequent": {
+              "number": 1,
+              "count": 92
+            },
+            "least_frequent": {
+              "number": 14,
+              "count": 62
+            }
+          },
+          {
+            "label": "第 2 段",
+            "draws": 594,
+            "statistic": 30.19,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8126995216923284,
+            "most_frequent": {
+              "number": 28,
+              "count": 91
+            },
+            "least_frequent": {
+              "number": 20,
+              "count": 60
+            }
+          },
+          {
+            "label": "第 3 段",
+            "draws": 594,
+            "statistic": 36.0311,
+            "degrees_of_freedom": 38,
+            "p_value": 0.5607879187881237,
+            "most_frequent": {
+              "number": 37,
+              "count": 93
+            },
+            "least_frequent": {
+              "number": 11,
+              "count": 56
+            }
+          },
+          {
+            "label": "第 4 段",
+            "draws": 594,
+            "statistic": 30.3955,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8052362147741776,
+            "most_frequent": {
+              "number": 5,
+              "count": 93
+            },
+            "least_frequent": {
+              "number": 28,
+              "count": 62
+            }
+          },
+          {
+            "label": "第 5 段",
+            "draws": 594,
+            "statistic": 26.1687,
+            "degrees_of_freedom": 38,
+            "p_value": 0.9267625732743898,
+            "most_frequent": {
+              "number": 17,
+              "count": 90
+            },
+            "least_frequent": {
+              "number": 19,
+              "count": 60
+            }
+          },
+          {
+            "label": "第 6 段",
+            "draws": 594,
+            "statistic": 29.4269,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8391169954814792,
+            "most_frequent": {
+              "number": 4,
+              "count": 89
+            },
+            "least_frequent": {
+              "number": 3,
+              "count": 59
+            }
+          },
+          {
+            "label": "第 7 段",
+            "draws": 594,
+            "statistic": 46.5686,
+            "degrees_of_freedom": 38,
+            "p_value": 0.1604389957354476,
+            "most_frequent": {
+              "number": 1,
+              "count": 97
+            },
+            "least_frequent": {
+              "number": 15,
+              "count": 60
+            }
+          },
+          {
+            "label": "第 8 段",
+            "draws": 594,
+            "statistic": 44.3378,
+            "degrees_of_freedom": 38,
+            "p_value": 0.22193601089587245,
+            "most_frequent": {
+              "number": 17,
+              "count": 101
+            },
+            "least_frequent": {
+              "number": 30,
+              "count": 61
+            }
+          },
+          {
+            "label": "第 9 段",
+            "draws": 594,
+            "statistic": 35.4147,
+            "degrees_of_freedom": 38,
+            "p_value": 0.589612695284601,
+            "most_frequent": {
+              "number": 37,
+              "count": 100
+            },
+            "least_frequent": {
+              "number": 7,
+              "count": 63
+            }
+          },
+          {
+            "label": "第 10 段",
+            "draws": 594,
+            "statistic": 37.1759,
+            "degrees_of_freedom": 38,
+            "p_value": 0.5073883685707629,
+            "most_frequent": {
+              "number": 7,
+              "count": 93
+            },
+            "least_frequent": {
+              "number": 16,
+              "count": 61
+            }
+          }
+        ],
+        "ks_statistic": 0.3074,
+        "ks_p_value": 0.24955270390940587,
+        "below_significance": 0,
+        "expected_below": 0.5,
+        "holm_min_p": 1.0,
+        "deviates": false
+      },
+      "years": {
+        "tests": [
+          {
+            "label": "2007",
+            "draws": 261,
+            "statistic": 34.9939,
+            "degrees_of_freedom": 38,
+            "p_value": 0.6092167749861356,
+            "most_frequent": {
+              "number": 1,
+              "count": 44
+            },
+            "least_frequent": {
+              "number": 16,
+              "count": 23
+            }
+          },
+          {
+            "label": "2008",
+            "draws": 262,
+            "statistic": 40.3752,
+            "degrees_of_freedom": 38,
+            "p_value": 0.36574085162460895,
+            "most_frequent": {
+              "number": 4,
+              "count": 44
+            },
+            "least_frequent": {
+              "number": 7,
+              "count": 21
+            }
+          },
+          {
+            "label": "2009",
+            "draws": 261,
+            "statistic": 26.7773,
+            "degrees_of_freedom": 38,
+            "p_value": 0.9135697122057227,
+            "most_frequent": {
+              "number": 31,
+              "count": 44
+            },
+            "least_frequent": {
+              "number": 4,
+              "count": 23
+            }
+          },
+          {
+            "label": "2010",
+            "draws": 261,
+            "statistic": 31.3866,
+            "degrees_of_freedom": 38,
+            "p_value": 0.7672971156015709,
+            "most_frequent": {
+              "number": 28,
+              "count": 47
+            },
+            "least_frequent": {
+              "number": 10,
+              "count": 22
+            }
+          },
+          {
+            "label": "2011",
+            "draws": 313,
+            "statistic": 40.6181,
+            "degrees_of_freedom": 38,
+            "p_value": 0.35575798115096036,
+            "most_frequent": {
+              "number": 2,
+              "count": 54
+            },
+            "least_frequent": {
+              "number": 31,
+              "count": 30
+            }
+          },
+          {
+            "label": "2012",
+            "draws": 313,
+            "statistic": 39.1141,
+            "degrees_of_freedom": 38,
+            "p_value": 0.4195879634958525,
+            "most_frequent": {
+              "number": 32,
+              "count": 56
+            },
+            "least_frequent": {
+              "number": 11,
+              "count": 28
+            }
+          },
+          {
+            "label": "2013",
+            "draws": 313,
+            "statistic": 64.3479,
+            "degrees_of_freedom": 38,
+            "p_value": 0.004807641515888072,
+            "most_frequent": {
+              "number": 39,
+              "count": 60
+            },
+            "least_frequent": {
+              "number": 23,
+              "count": 26
+            }
+          },
+          {
+            "label": "2014",
+            "draws": 313,
+            "statistic": 50.8119,
+            "degrees_of_freedom": 38,
+            "p_value": 0.07993770006276753,
+            "most_frequent": {
+              "number": 5,
+              "count": 58
+            },
+            "least_frequent": {
+              "number": 1,
+              "count": 28
+            }
+          },
+          {
+            "label": "2015",
+            "draws": 313,
+            "statistic": 28.4189,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8706828015174016,
+            "most_frequent": {
+              "number": 10,
+              "count": 53
+            },
+            "least_frequent": {
+              "number": 19,
+              "count": 31
+            }
+          },
+          {
+            "label": "2016",
+            "draws": 314,
+            "statistic": 41.407,
+            "degrees_of_freedom": 38,
+            "p_value": 0.3242944413236425,
+            "most_frequent": {
+              "number": 17,
+              "count": 54
+            },
+            "least_frequent": {
+              "number": 24,
+              "count": 28
+            }
+          },
+          {
+            "label": "2017",
+            "draws": 312,
+            "statistic": 32.0765,
+            "degrees_of_freedom": 38,
+            "p_value": 0.7391678636499998,
+            "most_frequent": {
+              "number": 8,
+              "count": 51
+            },
+            "least_frequent": {
+              "number": 1,
+              "count": 26
+            }
+          },
+          {
+            "label": "2018",
+            "draws": 313,
+            "statistic": 33.6551,
+            "degrees_of_freedom": 38,
+            "p_value": 0.6705560098420862,
+            "most_frequent": {
+              "number": 14,
+              "count": 51
+            },
+            "least_frequent": {
+              "number": 11,
+              "count": 26
+            }
+          },
+          {
+            "label": "2019",
+            "draws": 313,
+            "statistic": 40.1724,
+            "degrees_of_freedom": 38,
+            "p_value": 0.3741768507043279,
+            "most_frequent": {
+              "number": 1,
+              "count": 54
+            },
+            "least_frequent": {
+              "number": 10,
+              "count": 30
+            }
+          },
+          {
+            "label": "2020",
+            "draws": 314,
+            "statistic": 50.0136,
+            "degrees_of_freedom": 38,
+            "p_value": 0.09182581622073258,
+            "most_frequent": {
+              "number": 27,
+              "count": 56
+            },
+            "least_frequent": {
+              "number": 12,
+              "count": 29
+            }
+          },
+          {
+            "label": "2021",
+            "draws": 313,
+            "statistic": 36.6074,
+            "degrees_of_freedom": 38,
+            "p_value": 0.5338433199941288,
+            "most_frequent": {
+              "number": 17,
+              "count": 57
+            },
+            "least_frequent": {
+              "number": 2,
+              "count": 30
+            }
+          },
+          {
+            "label": "2022",
+            "draws": 313,
+            "statistic": 33.0424,
+            "degrees_of_freedom": 38,
+            "p_value": 0.6977899313171965,
+            "most_frequent": {
+              "number": 35,
+              "count": 48
+            },
+            "least_frequent": {
+              "number": 32,
+              "count": 21
+            }
+          },
+          {
+            "label": "2023",
+            "draws": 312,
+            "statistic": 23.9735,
+            "degrees_of_freedom": 38,
+            "p_value": 0.9629205518746579,
+            "most_frequent": {
+              "number": 37,
+              "count": 53
+            },
+            "least_frequent": {
+              "number": 28,
+              "count": 30
+            }
+          },
+          {
+            "label": "2024",
+            "draws": 314,
+            "statistic": 28.636,
+            "degrees_of_freedom": 38,
+            "p_value": 0.8642162836974477,
+            "most_frequent": {
+              "number": 37,
+              "count": 51
+            },
+            "least_frequent": {
+              "number": 25,
+              "count": 31
+            }
+          },
+          {
+            "label": "2025",
+            "draws": 316,
+            "statistic": 45.3468,
+            "degrees_of_freedom": 38,
+            "p_value": 0.1923588634261281,
+            "most_frequent": {
+              "number": 7,
+              "count": 56
+            },
+            "least_frequent": {
+              "number": 17,
+              "count": 27
+            }
+          },
+          {
+            "label": "2026",
+            "draws": 196,
+            "statistic": 33.908,
+            "degrees_of_freedom": 38,
+            "p_value": 0.6591337199771689,
+            "most_frequent": {
+              "number": 8,
+              "count": 35
+            },
+            "least_frequent": {
+              "number": 37,
+              "count": 16
+            }
+          }
+        ],
+        "ks_statistic": 0.1243,
+        "ks_p_value": 0.8969192764152194,
+        "below_significance": 1,
+        "expected_below": 1.0,
+        "holm_min_p": 0.09615283031776145,
+        "deviates": false
+      },
+      "deviates": false
+    }
+  ]
+}

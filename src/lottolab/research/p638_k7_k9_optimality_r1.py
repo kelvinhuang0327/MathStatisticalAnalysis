@@ -42,9 +42,11 @@ is removed by multiplying with the inverse power series of its polynomial.
 Every optimum is rebuilt as real tickets and checked with
 ``exact_power_success``.
 
-K=7 and K=8 are settled by exhaustive enumeration. K=9 has too many classes
-(the K=8 tree already holds hundreds of thousands); it gets an upper bound
-and a seeded search instead.
+K=7 and K=8 are settled by exhaustive enumeration (22 and 14,301 classes).
+K=9 was not enumerated in full: even the pairs-only family with seven tickets
+touched by shared numbers did not finish in ten minutes. It gets a rigorous
+upper bound (``k9_overlap_union_bound``), the exhaustive pairs-only family
+with at most six touched tickets, and a seeded local search instead.
 """
 
 from __future__ import annotations

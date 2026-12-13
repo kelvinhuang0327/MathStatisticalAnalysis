@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import date, timedelta
 from fractions import Fraction
+from hashlib import sha256
+from importlib.resources import files
 from pathlib import Path
 from random import Random
 
 import pytest
 from tests.unit.test_biglotto_layout_catalog import EXPECTED_BEST_KNOWN
 
+from lottolab.application import biglotto_layout_catalog as live_catalog
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
     exact_win_probability,
 )
 from lottolab.application.holdout.promotion import DrawReadMode, canonical_sha256
 from lottolab.research import b649_full_history_layout_backtest_r1 as replay
+from lottolab.research import biglotto_full_history_layout_backtest_r1 as biglotto_replay
+from lottolab.research import biglotto_layout_catalog_r1 as r1_catalog
 from lottolab.research.biglotto_layout_catalog_r1 import (
     best_known_layout,
     layout_candidates,
@@ -49,6 +55,13 @@ def _row(
     }
     digest = canonical_sha256(json.loads(json.dumps(record)))
     return "BIG_LOTTO", issue, day, json.dumps(numbers), json.dumps([special]), digest
+
+
+def test_frozen_r1_searched_source_matches_original_sha256() -> None:
+    frozen = files("lottolab.application").joinpath("biglotto_searched_layouts_r1.py")
+    assert sha256(frozen.read_bytes()).hexdigest() == (
+        "3880d4aefaa0ec11383435f2c5de6c6ab3793768607b143254ca6cc67119e5f8"
+    )
 
 
 @pytest.fixture
@@ -188,6 +201,8 @@ _R1_ANY_BEFORE_EXCHANGE: dict[int, tuple[str, Fraction]] = {
 def test_all_catalog_pins_and_relabeling() -> None:
     primary, others = replay.fixed_layouts()
     assert supported_ticket_counts() == tuple(range(1, 55))
+    assert len(primary) == 54
+    assert len(others) == 18
     assert [(c.source, c.probability) for c in primary] == [
         _R1_ANY_BEFORE_EXCHANGE.get(k, EXPECTED_BEST_KNOWN[k][1]) for k in supported_ticket_counts()
     ]
@@ -204,6 +219,9 @@ def test_all_catalog_pins_and_relabeling() -> None:
 
 def test_committed_report_probabilities_windows_and_both_holm_families() -> None:
     raw = _REPORT.read_bytes()
+    assert sha256(raw).hexdigest() == (
+        "d2afbb3b30a8b6833ae5c19c36fad49c99d434cae0ec06f2e1ee711a13e73387"
+    )
     assert len(raw) < 250_000 and b"/Users/" not in raw
     report = json.loads(raw)
     primary, others = replay.fixed_layouts()
@@ -243,3 +261,50 @@ def test_committed_report_probabilities_windows_and_both_holm_families() -> None
         for family, key in ((best, "p_holm"), (rows, "p_holm_all_candidates")):
             adjusted = holm_bonferroni_adjusted([r["p_two_sided"] for r in family])
             assert [r[key] for r in family] == pytest.approx(adjusted)
+
+
+def test_live_search_update_does_not_change_either_r1_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entries = live_catalog.SEARCHED_LAYOUTS[11]
+    candidate = entries[0]
+    original_ticket = candidate.tickets[0]
+    updated_ticket = tuple(sorted(number % 49 + 1 for number in original_ticket))
+    assert updated_ticket != original_ticket
+    updated_candidate = replace(
+        candidate, tickets=(updated_ticket, *candidate.tickets[1:])
+    )
+    updated_search = dict(live_catalog.SEARCHED_LAYOUTS)
+    updated_search[11] = (updated_candidate, *entries[1:])
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(live_catalog, "SEARCHED_LAYOUTS", updated_search)
+            r1_catalog.best_known_layout.cache_clear()
+            assert len(biglotto_replay.fixed_layouts()) == 20
+            primary, others = replay.fixed_layouts()
+            assert len(primary) == 54
+            assert len(others) == 18
+    finally:
+        r1_catalog.best_known_layout.cache_clear()
+
+
+def test_two_r1_studies_share_exact_k1_to_k20_expectations() -> None:
+    biglotto_layouts = biglotto_replay.fixed_layouts()
+    b649_primary, _ = replay.fixed_layouts()
+    assert len(biglotto_layouts) == 20
+    assert [choice.ticket_count for choice in b649_primary[:20]] == list(range(1, 21))
+    for biglotto_choice, b649_choice in zip(
+        biglotto_layouts, b649_primary[:20], strict=True
+    ):
+        assert (
+            biglotto_choice.ticket_count,
+            biglotto_choice.source,
+            biglotto_choice.tickets,
+            biglotto_choice.probability,
+        ) == (
+            b649_choice.ticket_count,
+            b649_choice.source,
+            b649_choice.tickets,
+            b649_choice.probability,
+        )

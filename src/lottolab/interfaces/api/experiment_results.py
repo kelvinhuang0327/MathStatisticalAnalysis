@@ -8,12 +8,13 @@ from typing import Any
 from fastapi import APIRouter
 
 from lottolab.infrastructure.persistence.experiment_results_store import ExperimentResultsStore
+from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 
 
 def create_experiment_results_router() -> APIRouter:
     router = APIRouter()
 
-    @router.get("/api/experiment-results")
+    @router.get("/api/experiment-results", responses={422: {"model": ApiValidationErrorResponse}})
     def list_results(lottery_type: str | None = None, window: str | None = None) -> dict[str, Any]:
         rows = ExperimentResultsStore().list(lottery_type, window)
         for row in rows:

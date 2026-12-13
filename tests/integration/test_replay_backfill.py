@@ -2313,3 +2313,65 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
     assert all(
         row["source_history_provenance_status"] == "UNKNOWN" for row in results_resp.json()["items"]
     )
+
+
+def test_biglotto_layout_pairs_survive_selection_replay_and_sqlite_readback(
+    tmp_path: Path, test_only_external_database_root: Path
+) -> None:
+    from contextlib import closing
+    from fractions import Fraction
+    from math import comb
+
+    from lottolab.application.biglotto_layout_catalog import (
+        OFFICIAL_ANY_PRIZE,
+        best_known_layout,
+        remap_to_best_known_layout,
+    )
+    from lottolab.research.b649_any_prize_fast_dp import covered_outcomes
+
+    parents = {
+        "biglotto_social_wisdom_anti_popularity": 1,
+        "legacy_biglotto__biglotto_2bet_final__7eaedb330a07": 2,
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": 3,
+        "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d": 5,
+        "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e": 7,
+    }
+    source = _source_database_for_provenance(tmp_path)
+    output = test_only_external_database_root / "layout-pairs.sqlite3"
+    args = [
+        "--lottery-type",
+        "BIG_LOTTO",
+        "--source-database",
+        str(source),
+        "--database",
+        str(output),
+        "--read-mode",
+        "experiment",
+        "--latest",
+        "11",
+    ]
+    for sid in parents:
+        args.extend(["--strategy-id", sid, "--strategy-id", sid + "_layout"])
+    assert main(args, test_only_external_database_root=test_only_external_database_root) == 0
+
+    with closing(sqlite3.connect(output.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT strategy_id, target_draw_id, payload_json FROM replay_backfill_cells "
+            "WHERE execution_status = 'COMPLETE'"
+        ).fetchall()
+        tickets = {
+            (sid, draw): tuple(
+                tuple(t["main_numbers"]) for t in json.loads(raw)["predicted_tickets"]
+            )
+            for sid, draw, raw in rows
+        }
+        assert len(tickets) == len(rows) == 110
+        for sid, k in parents.items():
+            choice = best_known_layout(k, OFFICIAL_ANY_PRIZE)
+            assert choice is not None
+            for number in range(100000002, 100000013):
+                original = tickets[sid, str(number)]
+                layout = tickets[sid + "_layout", str(number)]
+                assert len(original) == len(layout) == k
+                assert layout == remap_to_best_known_layout(original, OFFICIAL_ANY_PRIZE)
+                assert Fraction(covered_outcomes(layout), comb(49, 6) * 43) == choice.probability

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -1327,6 +1328,93 @@ def test_batch_preview_reports_allowed_and_blocked_targets(tmp_path: Path) -> No
         "PREVIEW_ONLY",
         "BLOCKED",
     ]
+
+
+def test_execute_lock_blocks_preview_and_releases_for_next_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "target"
+    target.write_text("keep", encoding="utf-8")
+    context.log_root.mkdir()
+    removed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        removed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    with (context.log_root / "msa_delete.execute.lock").open("w+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.write("pid=123，開始時間=synthetic")
+        lock.flush()
+        rc = msa_delete.main(
+            ["--execute", str(target)], runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True), stdout=output,
+        )
+        assert rc == 3
+        assert "pid=123，開始時間=synthetic" in output.getvalue()
+        assert "預覽" not in output.getvalue()
+        assert context.external.calls == []
+        assert removed == []
+
+    rc = msa_delete.main(
+        ["--execute", str(target)], runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True), stdout=io.StringIO(),
+    )
+    assert rc == 0
+    assert removed == [str(target)]
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_confirmation_summary_precedes_batch_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    first = tmp_path / "first"
+    first.write_text("1234", encoding="utf-8")
+    second = tmp_path / "second"
+    os.link(first, second)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("blocked", encoding="utf-8")
+    _write_fixed_path(context, blocked)
+    target_list = tmp_path / "targets"
+    target_list.write_text(f"{first}\n{second}\n{blocked}\n", encoding="utf-8")
+
+    def fake_measure(path: Path) -> msa_delete.PrivateSize:
+        return msa_delete.PrivateSize({(path.stat().st_dev, path.stat().st_ino): 4})
+
+    monkeypatch.setattr(msa_delete, "measure_private_size", fake_measure)
+    output = io.StringIO()
+    msa_delete.main(
+        ["--execute", "--from-list", str(target_list)], runtime=context.runtime(),
+        stdin=FakeInput("n\n", interactive=True), stdout=output,
+    )
+    before_prompt = output.getvalue().split("請輸入一次小寫 y 確認執行整批：", 1)[0]
+    summary = before_prompt.split("========== 執行確認摘要 ==========", 1)[1]
+    assert "允許 2，擋下 1" in summary
+    assert "APFS 私有大小合計 4 B" in summary
+    assert "確認逾時：1800 秒" in summary
+    assert "等待截止台北時間：" in summary
+    assert "+0800" in summary
+    assert "確認期間不要合併 PR 或執行 msa_update_main，否則會整批取消" in summary
+
+
+def test_preview_does_not_acquire_execute_lock(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "target"
+    target.write_text("keep", encoding="utf-8")
+    context.log_root.mkdir()
+    with (context.log_root / "msa_delete.execute.lock").open("w+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        output = io.StringIO()
+        rc = msa_delete.main([str(target)], runtime=context.runtime(), stdout=output)
+    assert rc == 0
+    assert "批次摘要" in output.getvalue()
+    assert "另一份" not in output.getvalue()
 
 
 def test_private_size_preview_log_and_hardlink_deduplication(

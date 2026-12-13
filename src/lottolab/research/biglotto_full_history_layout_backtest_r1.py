@@ -24,6 +24,7 @@ from lottolab.application.holdout.promotion import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_lottery_prize
+from lottolab.research import biglotto_layout_catalog_r1 as r1_catalog
 from lottolab.research.b649_official_any_prize_exact import evaluate_single_ticket_closed_form
 from lottolab.research.other_lottery_layout_historical_backtest_r1 import (
     DrawRecord,
@@ -51,7 +52,7 @@ def fixed_layouts() -> tuple[catalog.LayoutChoice, ...]:
         raise ValueError("R1 catalog source changed")
     layouts: list[catalog.LayoutChoice] = []
     for k in range(1, 21):
-        choice = catalog.best_known_layout(k, catalog.OFFICIAL_ANY_PRIZE)
+        choice = r1_catalog.best_known_layout(k, catalog.OFFICIAL_ANY_PRIZE)
         if choice is None or choice.ticket_count != k or len(choice.tickets) != k:
             raise ValueError(f"missing or invalid R1 layout at K={k}")
         layouts.append(choice)

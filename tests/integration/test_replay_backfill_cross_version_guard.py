@@ -71,6 +71,7 @@ class SyntheticAdapter:
             None,
             historical_rule_id=HISTORICAL_BIG_LOTTO_RULE_O_ID,
             scorer_version=HISTORICAL_BIG_LOTTO_SCORER_VERSION,
+            prize_rule_version="synthetic-prize-v1",
         )
 
 

@@ -19,10 +19,7 @@ from pathlib import Path
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
     LayoutChoice,
-    best_known_layout,
     exact_win_probability,
-    layout_candidates,
-    supported_ticket_counts,
 )
 from lottolab.application.holdout.promotion import (
     DrawReadMode,
@@ -34,6 +31,11 @@ from lottolab.domain.draws import Draw, LotteryType
 from lottolab.domain.era_scorer import BOUNDARY
 from lottolab.domain.prize_evaluation import evaluate_lottery_prize
 from lottolab.research.b649_official_any_prize_exact import evaluate_single_ticket_closed_form
+from lottolab.research.biglotto_layout_catalog_r1 import (
+    best_known_layout,
+    layout_candidates,
+    supported_ticket_counts,
+)
 from lottolab.research.other_lottery_layout_historical_backtest_r1 import (
     DrawRecord,
     open_readonly_database,

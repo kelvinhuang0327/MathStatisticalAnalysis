@@ -15,6 +15,7 @@ import pytest
 from lottolab.application import biglotto_layout_catalog as catalog
 from lottolab.application.holdout import promotion
 from lottolab.research import biglotto_full_history_layout_backtest_r1 as replay
+from lottolab.research import biglotto_layout_catalog_r1 as r1_catalog
 from lottolab.research.other_lottery_layout_historical_backtest_r1 import DrawRecord
 
 _TICKET = (1, 2, 3, 4, 5, 6)
@@ -154,14 +155,14 @@ def test_full_family_against_direct_masses_and_independent_holm() -> None:
 
 
 def test_catalog_rejects_changed_tickets(monkeypatch: pytest.MonkeyPatch) -> None:
-    original = catalog.best_known_layout
+    original = r1_catalog.best_known_layout
 
-    def changed(k: int, definition: str) -> catalog.LayoutChoice | None:
+    def changed(k: int, definition: catalog.WinDefinition) -> catalog.LayoutChoice | None:
         choice = original(k, definition)
         if k == 1 and choice is not None:
             return replace(choice, tickets=(_OTHER,))
         return choice
 
-    monkeypatch.setattr(catalog, "best_known_layout", changed)
+    monkeypatch.setattr(r1_catalog, "best_known_layout", changed)
     with pytest.raises(ValueError, match="catalog tickets"):
         replay.fixed_layouts()

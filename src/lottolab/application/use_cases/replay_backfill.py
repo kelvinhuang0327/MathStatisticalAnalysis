@@ -13,13 +13,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, Protocol, cast
 
 from lottolab.application.use_cases.historical_replay_controller import (
     HistoricalReplayAdapter,
     HistoricalReplayController,
 )
-from lottolab.domain import era_scorer
+from lottolab.domain import era_scorer, prize_evaluation
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     HistoricalReplayMode,
@@ -66,6 +67,59 @@ def _evaluation_payload(evaluation: ReplayEvaluation) -> JsonObject:
     if evaluation.prize_rule_version is None:
         payload.pop("prize_rule_version", None)
     return payload
+
+
+def ranking_scoring_metadata(
+    lottery_type: LotteryType,
+    draws: tuple[ReplayDraw, ...],
+    prize_rule_version: str | None,
+) -> JsonObject:
+    """Build run identity from the scorer in use and an observed ticket evaluation."""
+    if prize_rule_version is not None and not prize_rule_version.strip():
+        raise ValueError("an observed prize_rule_version must be non-empty")
+    if not draws:
+        raise ValueError("a source draw history is required")
+    if lottery_type is LotteryType.BIG_LOTTO:
+        rule = "RULE_O"
+        boundary = era_scorer.BOUNDARY
+        scorer_path = Path(era_scorer.__file__)
+    else:
+        rule = f"{lottery_type.value}_RULE_CURRENT_ALL_DRAWS"
+        boundary = min(int(draw.draw_number) for draw in draws)
+        scorer_path = Path(prize_evaluation.__file__)
+    metadata: JsonObject = {
+        "rule": rule,
+        "rule_boundary_exclusive": boundary,
+        "scorer_sha256": hashlib.sha256(scorer_path.read_bytes()).hexdigest(),
+        "prize_rule_version": prize_rule_version,
+    }
+    if lottery_type is LotteryType.BIG_LOTTO:
+        metadata["scorer_version"] = HISTORICAL_BIG_LOTTO_SCORER_VERSION
+    return metadata
+
+
+def _complete_payload_prize_version(payload: JsonObject) -> str | None:
+    """An entirely unversioned legacy cell is reusable but cannot qualify for ranking."""
+    if payload.get("execution_status") != "COMPLETE":
+        raise ValueError("expected a COMPLETE replay cell")
+    details = payload.get("hit_details")
+    if not isinstance(details, list) or not details:
+        raise ValueError("COMPLETE replay cell has no scored ticket evidence")
+    versions: set[str | None] = set()
+    for detail in cast(list[object], details):
+        if not isinstance(detail, dict):
+            raise ValueError("invalid scored ticket evidence")
+        fields = cast(dict[str, object], detail)
+        if "prize_rule_version" not in fields:
+            versions.add(None)
+            continue
+        version = fields["prize_rule_version"]
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("invalid scored ticket prize_rule_version")
+        versions.add(version)
+    if len(versions) != 1:
+        raise ValueError("run contains multiple prize_rule_version values")
+    return next(iter(versions))
 
 
 def _require_compatible_historical_scoring_identity(
@@ -361,6 +415,15 @@ class ReplayBackfill:
             for strategy in self.strategies
         )
         complete_by_logical_key = self.store.lookup_complete_by_logical_keys(logical_keys)
+        # No COMPLETE cells yet and an observed legacy cell are distinct states.
+        # Never let a later version qualify an earlier unversioned ticket.
+        observed_versions: set[str | None] = set()
+
+        def observe_complete(payload: JsonObject) -> None:
+            observed_versions.add(_complete_payload_prize_version(payload))
+            if len(observed_versions) > 1:
+                raise ValueError("run contains multiple prize_rule_version values")
+
         strategies_by_id = {s.strategy_id: s for s in self.strategies}
         targets_by_id = {d.draw_number: d for d in selected}
         draw_positions = {draw.draw_number: index for index, draw in enumerate(self.draws)}
@@ -414,10 +477,13 @@ class ReplayBackfill:
                 _require_compatible_historical_scoring_identity(
                     self.lottery_type, target_draw_id, previous
                 )
+                observe_complete(previous)
 
-        # The cross-version guard runs before prepare, because prepare writes a
-        # run manifest and target inventory even when no prediction is saved.
-        self.store.prepare(manifest)
+        # Defer prepare until a real ticket has been evaluated. The manifest's
+        # prize-rule version must come from the run, not a guessed contract.
+        # The cross-version guard above still runs before any persistence.
+        prepared = False
+        buffered: list[JsonObject] = []
         executed = 0
         existing_skipped = 0
         for batch_start in range(0, len(selected), batch_size):
@@ -513,12 +579,36 @@ class ReplayBackfill:
                     executed += len(pending)
                 if max_cells is not None and executed >= max_cells:
                     break
-            if committed:
-                self.store.save_many(run_id, tuple(committed))
-            if progress is not None and executed:
+            for payload in committed:
+                if payload["execution_status"] == "COMPLETE":
+                    observe_complete(payload)
+            buffered.extend(committed)
+            if not prepared and observed_versions:
+                manifest.update(
+                    ranking_scoring_metadata(
+                        self.lottery_type, self.draws, next(iter(observed_versions))
+                    )
+                )
+                manifest["run_id"] = identity({k: v for k, v in manifest.items() if k != "run_id"})
+                run_id = manifest["run_id"]
+                self.store.prepare(manifest)
+                prepared = True
+            if prepared and buffered:
+                self.store.save_many(run_id, tuple(buffered))
+                buffered.clear()
+            if progress is not None and executed and prepared:
                 progress(self.store.summary(run_id))
             if max_cells is not None and executed >= max_cells:
                 break
+        if not prepared:
+            # Preserve failed and ineligible cells without claiming an unseen
+            # scoring version. Ranking correctly treats this manifest as unknown.
+            manifest.update(ranking_scoring_metadata(self.lottery_type, self.draws, None))
+            manifest["run_id"] = identity({k: v for k, v in manifest.items() if k != "run_id"})
+            run_id = manifest["run_id"]
+            self.store.prepare(manifest)
+            if buffered:
+                self.store.save_many(run_id, tuple(buffered))
         summary = self.store.summary(run_id)
         summary["existing_skipped_count"] = existing_skipped
         summary["newly_calculated_count"] = executed

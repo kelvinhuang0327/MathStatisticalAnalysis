@@ -389,7 +389,7 @@ def default_roots(
         str(home / ".codex/worktrees"),
         str(home / ".codex"),
         "/System/Volumes/VM",
-        "/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees",
+        str(MAIN_CHECKOUT.parent / ".task-worktrees"),
         str(MAIN_CHECKOUT / ".task-worktrees"),
         str(MAIN_CHECKOUT / ".task-data/_scratch"),
         str(home / "Library/Caches"),

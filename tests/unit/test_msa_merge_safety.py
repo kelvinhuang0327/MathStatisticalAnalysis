@@ -137,3 +137,39 @@ def test_backup_rejects_copy_fallback_when_legacy_space_gate_fails(tmp_path: Pat
         )
 
     assert not backup.exists()
+
+
+def test_clone_mode_retains_partial_backup_on_failure(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "partial.sqlite3"
+    create_database(target)
+
+    def partial(_source: Path, destination: Path) -> None:
+        destination.write_bytes(b"partial")
+        raise OSError("synthetic failure")
+
+    with pytest.raises(OSError, match="partial backup retained"):
+        msa_merge_safety.create_backup(
+            target, backup, workload_bytes=0, clonefile=partial, preserve_failed=True
+        )
+    assert backup.read_bytes() == b"partial"
+
+
+def test_clone_mode_retains_backup_when_space_check_fails(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "snapshot.sqlite3"
+    create_database(target)
+
+    def clone(source: Path, destination: Path) -> None:
+        shutil.copyfile(source, destination)
+
+    with pytest.raises(msa_merge_safety.InsufficientBackupSpaceError):
+        msa_merge_safety.create_backup(
+            target,
+            backup,
+            workload_bytes=0,
+            disk_usage=disk_space(0),
+            clonefile=clone,
+            preserve_failed=True,
+        )
+    assert backup.read_bytes() == target.read_bytes()

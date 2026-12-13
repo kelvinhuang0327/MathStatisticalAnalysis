@@ -332,6 +332,47 @@ def test_msa_merge_chain_mode_defaults_to_read_only_preview(
         readback.close()
 
 
+def test_install_lineage_schema_then_chain_mode_preview_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    target.parent.mkdir(parents=True)
+    connection = sqlite3.connect(target)
+    connection.executescript(SCHEMA_SQL)
+    connection.execute(
+        "INSERT INTO replay_backfill_schema(version,checksum) VALUES(?,?)",
+        (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+    )
+    connection.commit()
+    connection.close()
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", _freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", _scratch_target)
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    def approve_input(_prompt: object = "") -> str:
+        return "y"
+
+    monkeypatch.setattr("builtins.input", approve_input)
+
+    installed = merge_module.main(["--install-lineage-schema", "--clone-target", str(target)])
+    assert installed == 0
+    assert "Lineage schema installed" in capsys.readouterr().out
+
+    preview = merge_module.main(
+        ["--chain-multi-version-cohorts", "--clone-target", str(target)]
+    )
+
+    assert preview == 0
+    output = capsys.readouterr().out
+    assert "Multi-version lineage chains: 0" in output
+    assert "Preview only; no database or evidence files were written." in output
+
+
 def test_msa_merge_chain_mode_refuses_execute_without_a_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

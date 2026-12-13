@@ -14,13 +14,15 @@ from tests.unit.test_biglotto_layout_catalog import EXPECTED_BEST_KNOWN
 
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
-    best_known_layout,
     exact_win_probability,
-    layout_candidates,
-    supported_ticket_counts,
 )
 from lottolab.application.holdout.promotion import DrawReadMode, canonical_sha256
 from lottolab.research import b649_full_history_layout_backtest_r1 as replay
+from lottolab.research.biglotto_layout_catalog_r1 import (
+    best_known_layout,
+    layout_candidates,
+    supported_ticket_counts,
+)
 from lottolab.research.exact_statistics import (
     binomial_lower_tail,
     binomial_two_sided_exact_p_value,
@@ -169,11 +171,25 @@ def test_repeatable_bytes_and_fixed_current_prize_windows(
     assert windows["last_300"]["results_table"][0]["success_periods"] == 0
 
 
+# The R1 study ran before the K11-K19 exchange search replaced these entries.
+_R1_ANY_BEFORE_EXCHANGE: dict[int, tuple[str, Fraction]] = {
+    11: ("searched_swap_climb", Fraction(13663175, 42950292)),
+    12: ("searched_swap_climb", Fraction(29448607, 85900584)),
+    13: ("searched_swap_climb", Fraction(15764711, 42950292)),
+    14: ("searched_any", Fraction(11196617, 28633528)),
+    15: ("searched_any", Fraction(35657185, 85900584)),
+    16: ("searched_any", Fraction(1795517, 4090504)),
+    17: ("searched_ranked", Fraction(449033, 976143)),
+    18: ("searched_ranked", Fraction(1248643, 2603048)),
+    19: ("searched_ranked", Fraction(43000345, 85900584)),
+}
+
+
 def test_all_catalog_pins_and_relabeling() -> None:
     primary, others = replay.fixed_layouts()
     assert supported_ticket_counts() == tuple(range(1, 55))
     assert [(c.source, c.probability) for c in primary] == [
-        EXPECTED_BEST_KNOWN[k][1] for k in supported_ticket_counts()
+        _R1_ANY_BEFORE_EXCHANGE.get(k, EXPECTED_BEST_KNOWN[k][1]) for k in supported_ticket_counts()
     ]
     assert len(primary + others) == 72
     assert {(c.ticket_count, c.source, c.tickets) for c in primary + others} == {

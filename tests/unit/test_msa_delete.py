@@ -1417,6 +1417,20 @@ def test_preview_does_not_acquire_execute_lock(tmp_path: Path) -> None:
     assert "另一份" not in output.getvalue()
 
 
+def test_abbreviated_execute_cannot_bypass_lock(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "target"
+    target.write_text("keep", encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        msa_delete.main(
+            ["--exec", str(target)], runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True), stdout=io.StringIO(),
+        )
+    assert error.value.code == 2
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+
+
 def test_private_size_preview_log_and_hardlink_deduplication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2416,7 +2416,9 @@ def _main(
     )
     if freshness_status:
         return freshness_status
-    parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
+    parser = argparse.ArgumentParser(
+        description="預覽或安全移到 Trash／移除乾淨的 worktree", allow_abbrev=False
+    )
     parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
     parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
     parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")

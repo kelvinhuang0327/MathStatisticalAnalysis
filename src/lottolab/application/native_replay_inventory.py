@@ -21,6 +21,10 @@ from lottolab.application.historical_replay_adapters import (
     binding_from_p638_spec,
     t539_replay_bindings,
 )
+from lottolab.application.other_lottery_layout_replay import (
+    power_layout_bindings,
+    t539_layout_bindings,
+)
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
@@ -392,10 +396,20 @@ def native_strategy_inventory(
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding
+        for binding in t539_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native DAILY_539 strategy id: {layout_id}")
+            bindings[layout_id] = binding
     elif lottery_type is LotteryType.POWER_LOTTO:
         for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
+        for binding in power_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
     for descriptor in strategy_descriptors():
         if descriptor.lottery_type is not lottery_type:
             continue

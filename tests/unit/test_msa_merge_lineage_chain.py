@@ -1,23 +1,40 @@
+# pyright: reportPrivateUsage=false
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
-from collections.abc import Sequence
+import statistics
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from contextlib import redirect_stdout
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TextIO, TypedDict, cast
 
 import pytest
 import tools.msa_merge as merge_module
 from tools.msa_merge_lineage_chain import (
+    _RUN_CELL_STREAM_SQL,
+    ChainCandidate,
+    ChainLink,
+    ChainPlan,
+    _RunEvidence,
+    chain_decisions,
     plan_latest_complete_chains,
     record_latest_complete_chains,
+)
+from tools.msa_merge_lineage_decisions import (
+    SkippedCohort,
+    _manifest_covers_cohort,
 )
 
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     install_cell_lineage_schema,
     install_execution_lineage_schema,
     resolve_execution_lineage_groups,
+    verify_execution_lineage_schema,
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
@@ -28,12 +45,27 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 COHORT = ("DAILY_539", "multi", "v1")
 
 
+class SyntheticChainBenchmark(TypedDict):
+    cohorts: int
+    cells: int
+    database_bytes: int
+    candidates: int
+    skipped: int
+    legacy_aggregate_queries: int
+    ordered_stream_queries: int
+    legacy_seconds: float
+    optimized_seconds: float
+    speedup: float
+    legacy_query_plan: list[str]
+    optimized_query_plan: list[str]
+
+
 def _at(month: int) -> str:
     return f"2026-{month:02d}-01T00:00:00Z"
 
 
-def _connection() -> sqlite3.Connection:
-    connection = sqlite3.connect(":memory:")
+def _connection(database: str | Path = ":memory:") -> sqlite3.Connection:
+    connection = sqlite3.connect(database)
     connection.execute("PRAGMA foreign_keys=ON")
     connection.executescript(SCHEMA_SQL)
     connection.execute(
@@ -116,6 +148,341 @@ def _seed_run(
             "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
             (run_id, cell_identity),
         )
+
+
+def _legacy_version_runs(
+    connection: sqlite3.Connection, key: tuple[str, str, str], execution_version: str
+) -> list[_RunEvidence]:
+    """The pre-optimization per-version aggregate, retained as a test oracle."""
+    rows = connection.execute(
+        "SELECT r.run_id,r.created_at,r.manifest_json,"
+        "SUM(CASE WHEN c.execution_status='COMPLETE' THEN 0 ELSE 1 END) "
+        "FROM replay_backfill_runs r "
+        "JOIN replay_backfill_run_cells rc ON rc.run_id=r.run_id "
+        "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+        "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+        "AND c.execution_version=? GROUP BY r.run_id,r.created_at,r.manifest_json",
+        (*key, execution_version),
+    )
+    runs: list[_RunEvidence] = []
+    for run_id, created_at, manifest, incomplete_cells in rows:
+        if not isinstance(run_id, str) or not isinstance(manifest, str):
+            continue
+        if not _manifest_covers_cohort(manifest, run_id, key, execution_version):
+            continue
+        runs.append(
+            _RunEvidence(
+                run_id=run_id,
+                created_at=str(created_at),
+                complete=int(incomplete_cells) == 0,
+                manifest_text=manifest,
+            )
+        )
+    return runs
+
+
+def _legacy_chain_plan(
+    connection: sqlite3.Connection, evidence_directory: Path
+) -> tuple[ChainPlan, int]:
+    """Run the original algorithm so the synthetic benchmark has an oracle."""
+    verify_execution_lineage_schema(connection)
+    versions_by_cohort: dict[tuple[str, str, str], set[str]] = {}
+    for lottery, strategy, strategy_version, execution in connection.execute(
+        "SELECT DISTINCT lottery_type,strategy_id,strategy_version,execution_version "
+        "FROM replay_backfill_cells"
+    ):
+        key = cast(tuple[str, str, str], (lottery, strategy, strategy_version))
+        versions_by_cohort.setdefault(key, set()).add(cast(str, execution))
+    existing = {
+        cast(tuple[str, str, str], tuple(row))
+        for row in connection.execute(
+            "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
+            "FROM replay_backfill_execution_lineage"
+        )
+    }
+    candidates: list[ChainCandidate] = []
+    skipped: list[SkippedCohort] = []
+    aggregate_queries = 0
+    for key, versions in sorted(versions_by_cohort.items()):
+        if len(versions) < 2:
+            continue
+        if key in existing:
+            skipped.append(SkippedCohort(key, "EXISTING_LINEAGE_DECISION"))
+            continue
+        chosen: dict[str, _RunEvidence] = {}
+        for version in sorted(versions):
+            aggregate_queries += 1
+            runs = _legacy_version_runs(connection, key, version)
+            if not runs:
+                break
+            chosen[version] = max(
+                runs, key=lambda run: (run.complete, run.created_at, run.run_id)
+            )
+        if len(chosen) != len(versions):
+            skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
+            continue
+        order = sorted(
+            versions,
+            key=lambda version: (
+                chosen[version].complete,
+                chosen[version].created_at,
+                chosen[version].run_id,
+                version,
+            ),
+        )
+        if not chosen[order[-1]].complete:
+            skipped.append(SkippedCohort(key, "NO_COMPLETE_EXECUTION"))
+            continue
+        last, before = chosen[order[-1]], chosen[order[-2]]
+        if before.complete and (before.created_at, before.run_id) == (
+            last.created_at,
+            last.run_id,
+        ):
+            skipped.append(SkippedCohort(key, "LATEST_COMPLETE_RUN_TIED"))
+            continue
+        links: list[ChainLink] = []
+        for version in order:
+            run = chosen[version]
+            manifest_bytes = run.manifest_text.encode("utf-8")
+            run_digest = hashlib.sha256(run.run_id.encode("utf-8")).hexdigest()
+            links.append(
+                ChainLink(
+                    execution_version=version,
+                    run_id=run.run_id,
+                    run_created_at=run.created_at,
+                    complete=run.complete,
+                    manifest_bytes=manifest_bytes,
+                    source_path=evidence_directory
+                    / f"run-manifest-{run_digest}.json",
+                    source_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                )
+            )
+        candidates.append(ChainCandidate(key, tuple(links)))
+    return ChainPlan(tuple(candidates), tuple(skipped)), aggregate_queries
+
+
+def _seed_benchmark_database(
+    connection: sqlite3.Connection, *, cohort_count: int = 108, cells_per_run: int = 100
+) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    for cohort_index in range(cohort_count):
+        strategy_id = f"strategy-{cohort_index:03d}"
+        for version_index, execution_version in enumerate(("exec-a", "exec-b")):
+            run_id = f"bench-{cohort_index:03d}-{execution_version}"
+            manifest_strategy = (
+                "missing-strategy"
+                if cohort_index == 1 and version_index == 1
+                else strategy_id
+            )
+            manifest = json.dumps(
+                {
+                    "run_id": run_id,
+                    "lottery_type": "DAILY_539",
+                    "strategies": [
+                        {
+                            "strategy_id": manifest_strategy,
+                            "strategy_version": "v1",
+                            "execution_version": execution_version,
+                        }
+                    ],
+                },
+                separators=(",", ":"),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_runs"
+                "(run_id,manifest_json,expected_cells,created_at) VALUES(?,?,?,?)",
+                (
+                    run_id,
+                    manifest,
+                    cells_per_run,
+                    f"2026-01-{version_index + 1:02d}T00:00:00Z",
+                ),
+            )
+            status = (
+                "FAILED"
+                if cohort_index == 2 or (cohort_index == 0 and version_index == 1)
+                else "COMPLETE"
+            )
+            cell_rows = [
+                (
+                    f"bench-cell-{cohort_index:03d}-{version_index}-{cell_index:03d}",
+                    "DAILY_539",
+                    strategy_id,
+                    "v1",
+                    execution_version,
+                    f"dataset-{cohort_index:03d}-{version_index}",
+                    f"draw-{cell_index:04d}",
+                    "2026-01-01",
+                    status,
+                    f"result-{cohort_index:03d}-{version_index}-{cell_index:03d}",
+                    "{}",
+                )
+                for cell_index in range(cells_per_run)
+            ]
+            connection.executemany(
+                "INSERT INTO replay_backfill_cells("
+                "cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+                "dataset_identity,target_draw_id,target_draw_date,execution_status,"
+                "result_identity,payload_json,attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                cell_rows,
+            )
+            connection.executemany(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                ((run_id, row[0]) for row in cell_rows),
+            )
+    connection.commit()
+
+
+def _synthetic_chain_benchmark(repeats: int = 1) -> SyntheticChainBenchmark:
+    with tempfile.TemporaryDirectory(prefix="msa-lineage-chain-benchmark-") as directory:
+        database_path = Path(directory) / "synthetic-lineage.sqlite3"
+        connection = _connection(database_path)
+        try:
+            connection.execute("PRAGMA temp_store=MEMORY")
+            _seed_benchmark_database(connection)
+            database_bytes = database_path.stat().st_size
+            if database_bytes >= 30 * 1024 * 1024:
+                raise AssertionError(f"synthetic SQLite file too large: {database_bytes} bytes")
+
+            legacy_sql = (
+                "SELECT r.run_id,r.created_at,r.manifest_json,"
+                "SUM(CASE WHEN c.execution_status='COMPLETE' THEN 0 ELSE 1 END) "
+                "FROM replay_backfill_runs r "
+                "JOIN replay_backfill_run_cells rc ON rc.run_id=r.run_id "
+                "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+                "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+                "AND c.execution_version=? GROUP BY r.run_id,r.created_at,r.manifest_json"
+            )
+            legacy_plan_rows = [
+                str(row[3])
+                for row in connection.execute(
+                    "EXPLAIN QUERY PLAN " + legacy_sql,
+                    ("DAILY_539", "__plan_probe__", "v1", "exec-a"),
+                )
+            ]
+            stream_plan_rows = [
+                str(row[3])
+                for row in connection.execute(
+                    "EXPLAIN QUERY PLAN " + _RUN_CELL_STREAM_SQL
+                )
+            ]
+            if not any("USE TEMP B-TREE FOR GROUP BY" in row for row in legacy_plan_rows):
+                raise AssertionError(
+                    "legacy query plan lost its GROUP BY temp tree: "
+                    f"{legacy_plan_rows}"
+                )
+            if any("USE TEMP B-TREE" in row for row in stream_plan_rows):
+                raise AssertionError(
+                    f"stream query plan still uses a temp B-tree: {stream_plan_rows}"
+                )
+            if not any("SEARCH rc USING COVERING INDEX" in row for row in stream_plan_rows):
+                raise AssertionError(
+                    "stream query plan did not use the run_id index: "
+                    f"{stream_plan_rows}"
+                )
+
+            evidence_directory = Path(directory) / "evidence"
+            before_seconds: list[float] = []
+            after_seconds: list[float] = []
+            expected_aggregate_queries = 0
+            observed_stream_queries = 0
+            legacy_plan: ChainPlan | None = None
+            optimized_plan: ChainPlan | None = None
+
+            def trace(statement: str) -> None:
+                nonlocal observed_stream_queries
+                if "CROSS JOIN replay_backfill_run_cells AS rc" in statement:
+                    observed_stream_queries += 1
+
+            for _ in range(repeats):
+                legacy_started = time.perf_counter()
+                legacy_plan, aggregate_queries = _legacy_chain_plan(
+                    connection, evidence_directory
+                )
+                before_seconds.append(time.perf_counter() - legacy_started)
+                expected_aggregate_queries = aggregate_queries
+
+                connection.set_trace_callback(trace)
+                optimized_started = time.perf_counter()
+                optimized_plan = plan_latest_complete_chains(connection, evidence_directory)
+                after_seconds.append(time.perf_counter() - optimized_started)
+                connection.set_trace_callback(None)
+                if optimized_plan != legacy_plan:
+                    raise AssertionError("optimized plan differs from the legacy plan")
+                fixed_timestamp = "2026-12-13T00:00:00Z"
+                legacy_decisions = tuple(
+                    decision
+                    for candidate in legacy_plan.candidates
+                    for decision in chain_decisions(
+                        candidate,
+                        decision_actor="benchmark",
+                        timestamp=fixed_timestamp,
+                    )
+                )
+                optimized_decisions = tuple(
+                    decision
+                    for candidate in optimized_plan.candidates
+                    for decision in chain_decisions(
+                        candidate,
+                        decision_actor="benchmark",
+                        timestamp=fixed_timestamp,
+                    )
+                )
+                if optimized_decisions != legacy_decisions:
+                    raise AssertionError("optimized lineage decisions differ from legacy decisions")
+
+            if expected_aggregate_queries != 216:
+                raise AssertionError(
+                    "unexpected legacy aggregate query count: "
+                    f"{expected_aggregate_queries}"
+                )
+            if observed_stream_queries != repeats:
+                raise AssertionError(
+                    "unexpected ordered stream query count: "
+                    f"{observed_stream_queries}"
+                )
+            if legacy_plan is None or optimized_plan is None:
+                raise AssertionError("benchmark did not execute any plan comparisons")
+
+            output_before = io.StringIO()
+            output_after = io.StringIO()
+            with redirect_stdout(output_before):
+                merge_module._print_chain_plan(legacy_plan)
+            with redirect_stdout(output_after):
+                merge_module._print_chain_plan(optimized_plan)
+            if output_before.getvalue() != output_after.getvalue():
+                raise AssertionError("preview text output differs from the legacy plan")
+
+            median_before = statistics.median(before_seconds)
+            median_after = statistics.median(after_seconds)
+            return {
+                "cohorts": 108,
+                "cells": 21_600,
+                "database_bytes": database_bytes,
+                "candidates": len(optimized_plan.candidates),
+                "skipped": len(optimized_plan.skipped),
+                "legacy_aggregate_queries": expected_aggregate_queries,
+                "ordered_stream_queries": observed_stream_queries // repeats,
+                "legacy_seconds": median_before,
+                "optimized_seconds": median_after,
+                "speedup": median_before / median_after,
+                "legacy_query_plan": legacy_plan_rows,
+                "optimized_query_plan": stream_plan_rows,
+            }
+        finally:
+            connection.close()
+
+
+def test_108_cohort_chain_preview_is_equivalent_and_linear(
+    record_property: Callable[[str, object], None],
+) -> None:
+    metrics = _synthetic_chain_benchmark(repeats=1)
+    record_property("lineage_benchmark", json.dumps(metrics, sort_keys=True))
+    assert metrics["cohorts"] == 108
+    assert metrics["cells"] == 21_600
+    assert metrics["database_bytes"] < 30 * 1024 * 1024
+    assert metrics["legacy_aggregate_queries"] == 216
+    assert metrics["ordered_stream_queries"] == 1
 
 
 def test_latest_complete_execution_becomes_effective_and_others_are_superseded(

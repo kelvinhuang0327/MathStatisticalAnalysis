@@ -16,6 +16,10 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.other_lottery_layout_replay import (
+    power_layout_bindings,
+    t539_layout_bindings,
+)
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
@@ -81,6 +85,15 @@ _REGISTERED_SUCCESSOR_IDS = {
 _QUICK_ML_V2_IDENTITIES = {
     (LotteryType.BIG_LOTTO, "research_biglotto__quick_ml_corrected_successor_v2", "v2")
 }
+# 539 and Power Lotto structural ("_layout") variants of deterministic parents.
+_OTHER_LOTTERY_LAYOUT_IDENTITIES = {
+    (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
+    for lottery, bindings in (
+        (LotteryType.DAILY_539, t539_layout_bindings()),
+        (LotteryType.POWER_LOTTO, power_layout_bindings()),
+    )
+    for binding in bindings
+}
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -123,6 +136,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | native_identities
         | eh5_identities
         | _UNIFIED_SUCCESSOR_IDENTITIES
+        | _OTHER_LOTTERY_LAYOUT_IDENTITIES
     )
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
@@ -135,6 +149,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
     assert len(_LAYOUT_IDENTITIES) == 5
     assert native_identity_count == 22
+    assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(eh5_identities) == 5
     assert len(added_identities) == (
         seed_identity_count
@@ -142,6 +157,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + native_identity_count
         + len(eh5_identities)
         + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+        + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
     )
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
@@ -153,7 +169,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert _identity_set_sha256(preserved_main_identities) == (
         "d57aff547491e137fa31bdd509177ad64abdaa18311a07914cf9c46780653809"
     )
-    assert len(inventory.executable_items) == 224 + native_identity_count + 4
+    assert len(inventory.executable_items) == (
+        224 + native_identity_count + 4 + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
+    )
     assert inventory.unresolved_source_count == 10
     assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
     assert source_counts["B649_RESEARCH_CATALOG"].source_identity_count == 221
@@ -161,7 +179,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
     assert source_counts["P638_REPLAY_ADAPTER"].source_identity_count == 23
     assert (
-        source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count == 10 + native_identity_count
+        source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count
+        == 10 + native_identity_count + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
     )
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
@@ -187,13 +206,13 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             + len(eh5_identities)
             + len(_UNIFIED_SUCCESSOR_IDENTITIES)
         ),
-        LotteryType.DAILY_539: 62,
-        LotteryType.POWER_LOTTO: 34,
+        LotteryType.DAILY_539: 62 + 35,
+        LotteryType.POWER_LOTTO: 34 + 16,
     }
     assert executable_by_lottery == {
         LotteryType.BIG_LOTTO: 139 + native_identity_count + 4,
-        LotteryType.DAILY_539: 62,
-        LotteryType.POWER_LOTTO: 23,
+        LotteryType.DAILY_539: 62 + 35,
+        LotteryType.POWER_LOTTO: 23 + 16,
     }
 
     research_sources = [
@@ -228,6 +247,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES
+            | _OTHER_LOTTERY_LAYOUT_IDENTITIES
         )
         + 4,
         ReplayDataStatus.ARTIFACT_ONLY: 135,

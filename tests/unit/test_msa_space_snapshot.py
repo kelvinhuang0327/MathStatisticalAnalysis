@@ -195,6 +195,17 @@ def test_default_roots_include_requested_paths_without_host_home_reads(
     assert str(home / "Library/Group Containers") not in roots
 
 
+def test_default_roots_derives_sibling_worktree_root_from_main_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    monkeypatch.setattr(msa_space_snapshot, "MAIN_CHECKOUT", main_checkout)
+
+    roots = default_roots(home=tmp_path / "fake-home", temp_root=str(tmp_path / "temp"))
+
+    assert str(main_checkout.parent / ".task-worktrees") in roots
+
+
 def test_pytest_temp_roots_only_lists_direct_children_and_skips_symlinks(
     tmp_path: Path,
 ) -> None:

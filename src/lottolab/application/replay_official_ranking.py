@@ -1,5 +1,9 @@
 """Rule-bound primitives for the formal replay ranking.
 
+A period counts as a win when any ticket wins any official prize. For Big Lotto
+that includes 普獎 (three main numbers without the special), the project's one
+success definition (OFFICIAL_ANY_PRIZE); 539 and Power Lotto count every tier.
+
 These functions do not access a database. A caller must establish that the
 persisted ticket set and draw are complete before scoring a period.
 """
@@ -27,7 +31,6 @@ from lottolab.domain.lottery_rules import (
     DAILY_539_RULE_CONTRACT,
     POWER_LOTTO_RULE_CONTRACT,
     BigLottoPrizeTier,
-    BigLottoPrizeTierId,
     resolve_big_lotto_prize_tier,
     score_big_lotto_ticket,
 )
@@ -35,10 +38,16 @@ from lottolab.domain.prize_evaluation import (
     DAILY_FIVE39_PRIZE_RULE_CONTRACT,
     POWER_LOTTO_PRIZE_RULE_CONTRACT,
 )
-from lottolab.research.b649_official_any_prize_exact import DrawMasks
-from lottolab.research.b649_official_ranked_prize_exact import (
+from lottolab.research.b649_official_any_prize_exact import (
+    DrawMasks,
     all_main_draw_masks,
     evaluate_portfolio,
+)
+from lottolab.research.b649_official_ranked_prize_exact import (
+    evaluate_portfolio as evaluate_ranked_portfolio,
+)
+from lottolab.research.b649_official_ranked_prize_exact import (
+    independent_random_official_ranked_prize,
 )
 
 JsonObject = dict[str, Any]
@@ -48,6 +57,13 @@ _exact_expectation_cache_lock = Lock()
 _exact_expectation_cache_path: str | None = None
 _exact_expectation_cache_connection: sqlite3.Connection | None = None
 _logger = logging.getLogger(__name__)
+
+# Win definition shared by every lottery in the ranking.
+RANKING_WIN_DEFINITION = "OFFICIAL_ANY_PRIZE"
+# Any-prize values live in their own table, so a cache built for the old
+# ranked-prize event (普獎 excluded) is never read as any-prize values.
+EXACT_EXPECTATION_CACHE_TABLE = "exact_any_prize_expectation"
+_ONE_TICKET_SENTINEL = Fraction(7729, 249711)
 
 
 def _fraction_from_cache_row(numerator: object, denominator: object) -> Fraction:
@@ -61,7 +77,9 @@ def validate_exact_expectation_cache(
 ) -> None:
     if query_only:
         connection.execute("PRAGMA query_only=ON")
-    columns = connection.execute("PRAGMA table_info(exact_expectation)").fetchall()
+    columns = connection.execute(
+        f"PRAGMA table_info({EXACT_EXPECTATION_CACHE_TABLE})"
+    ).fetchall()
     expected = (
         ("ticket_count", "INTEGER", 1, 1),
         ("geometry_key", "TEXT", 1, 2),
@@ -70,13 +88,15 @@ def validate_exact_expectation_cache(
     )
     actual = tuple((row[1], str(row[2]).upper(), row[3], row[5]) for row in columns)
     if actual != expected:
-        raise ValueError("exact_expectation table is missing or has an incompatible schema")
+        raise ValueError(
+            f"{EXACT_EXPECTATION_CACHE_TABLE} table is missing or has an incompatible schema"
+        )
 
     row = connection.execute(
-        "SELECT numerator,denominator FROM exact_expectation "
+        f"SELECT numerator,denominator FROM {EXACT_EXPECTATION_CACHE_TABLE} "
         "WHERE ticket_count=1 AND geometry_key='[[0,43],[1,6]]'"
     ).fetchone()
-    if row is not None and _fraction_from_cache_row(row[0], row[1]) != Fraction(3629, 249711):
+    if row is not None and _fraction_from_cache_row(row[0], row[1]) != _ONE_TICKET_SENTINEL:
         raise ValueError("exact expectation cache has an invalid one-ticket sentinel")
 
 
@@ -141,7 +161,7 @@ def _persistent_exact_expectation(
             return None
         try:
             row = connection.execute(
-                "SELECT numerator,denominator FROM exact_expectation "
+                f"SELECT numerator,denominator FROM {EXACT_EXPECTATION_CACHE_TABLE} "
                 "WHERE ticket_count=? AND geometry_key=?",
                 (ticket_count, geometry_key),
             ).fetchone()
@@ -224,11 +244,30 @@ def _geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -
     if cached is not None:
         return cached
     tickets = representative_tickets_from_geometry_key(key, ticket_count)
-    return evaluate_portfolio(tickets, draws=ranking_draws()).official_ranked_prize
+    return evaluate_portfolio(tickets, draws=ranking_draws()).official_any_prize
 
 
 def exact_portfolio_probability(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+    """Exact chance that some ticket wins any official prize (普獎 included)."""
     return _geometry_probability(portfolio_geometry_key(tickets), len(tickets))
+
+
+@cache
+def _ranked_geometry_probability(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> Fraction:
+    tickets = representative_tickets_from_geometry_key(key, ticket_count)
+    return evaluate_ranked_portfolio(tickets, draws=ranking_draws()).official_ranked_prize
+
+
+def exact_ranked_portfolio_probability(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+    """Exact chance of a prize above 普獎, for the OFFICIAL_RANKED_PRIZE research tables."""
+    return _ranked_geometry_probability(portfolio_geometry_key(tickets), len(tickets))
+
+
+def iid_ranked_period_probability(ticket_count: int) -> Fraction:
+    """Independent random tickets under OFFICIAL_RANKED_PRIZE (普獎 excluded)."""
+    return independent_random_official_ranked_prize(ticket_count)
 
 
 def _membership_geometry_key(
@@ -327,8 +366,7 @@ def single_ticket_probability(lottery_type: str) -> Fraction | None:
             comb(size, tier.main_hits)
             * comb(total - size - 1, size - tier.main_hits - int(tier.special_hit))
             for tier in prize_rule.tiers
-            if tier.tier_id != BigLottoPrizeTierId.GENERAL
-            and 0 <= size - tier.main_hits - int(tier.special_hit) <= total - size - 1
+            if 0 <= size - tier.main_hits - int(tier.special_hit) <= total - size - 1
         )
         return Fraction(wins, comb(total, size))
     if lottery_type == "DAILY_539":
@@ -446,10 +484,7 @@ def score_period(
         tiers = (
             resolve_big_lotto_prize_tier(score.main_hits, score.special_hit) for score in scores
         )
-        return any(
-            isinstance(tier, BigLottoPrizeTier) and tier.tier_id != BigLottoPrizeTierId.GENERAL
-            for tier in tiers
-        )
+        return any(isinstance(tier, BigLottoPrizeTier) for tier in tiers)
     rule = DAILY_539_RULE_CONTRACT
 
     def valid(numbers: tuple[int, ...]) -> bool:

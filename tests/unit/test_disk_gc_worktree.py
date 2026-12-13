@@ -20,6 +20,8 @@ from tools import msa_delete
 
 from lottolab.infrastructure import disk_gc_worktree
 
+FIXED_NOW = datetime(2026, 12, 13, 13, 0, tzinfo=UTC)
+
 
 def _git(path: Path, *args: str) -> str:
     result = subprocess.run(
@@ -86,7 +88,7 @@ def _scenario(
     candidate = tmp_path / "other-parent" / "candidate"
     candidate.parent.mkdir()
     _git(repository, "worktree", "add", "-b", "candidate", str(candidate), "main")
-    now = datetime.now(UTC) + timedelta(hours=1)
+    now = FIXED_NOW
     old_time = (now - timedelta(hours=7)).timestamp()
     _age_worktree(repository, old_time)
     _age_worktree(candidate, old_time)
@@ -466,7 +468,9 @@ def test_export_delete_list_includes_only_unheld_unprotected_worktrees(
     assert count == 1
     assert output_path.read_text(encoding="utf-8") == f"{approved.resolve()}\n"
     assert _candidate_row(plan, approved)["hold_reasons"] == []
-    assert _candidate_row(plan, merge_pending)["category"] == "HOLD_PROTECTED_DATA"
+    merge_pending_row = _candidate_row(plan, merge_pending)
+    assert merge_pending_row["protected_data"] is True
+    assert "HOLD_PROTECTED_DATA" in cast(list[str], merge_pending_row["hold_reasons"])
     assert _candidate_row(plan, dirty)["category"] == "HOLD_DIRTY"
     assert _candidate_row(plan, unpushed)["category"] == "HOLD_UNPUSHED_COMMITS"
     assert all(

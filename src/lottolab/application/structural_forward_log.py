@@ -1,6 +1,6 @@
-"""Pre-draw forward log of Big Lotto structural ("_layout") tickets (plan task N3).
+"""Pre-draw forward log of structural ("_layout") tickets (plan tasks N3 and D1).
 
-Before each draw, every Big Lotto strategy's next tickets are written twice:
+Before each draw, every strategy's next tickets are written twice:
 the structural variant (the strategy's preferred numbers on the best-known
 layout, the default) and the original tickets beside it. Each line of the log
 is one strategy for one target draw. Lines are hash-chained, so a later edit or
@@ -11,6 +11,12 @@ The log is plain JSON Lines in a file the caller chooses (a ``_scratch`` copy,
 never the formal database). Scoring reports descriptive statistics only: the
 success rate of each version, the mean exact win probability (the exact
 expectation) and the random-ticket probability. It runs no validity test.
+
+Big Lotto, 539 and Power Lotto lines share the format; ``lottery_type`` tells
+them apart. A Power Lotto ticket lists its six first-zone numbers and then its
+second-zone number. Each lottery is best kept in its own log file, because
+draw ids of different lotteries can be equal; scoring only reads the lines of
+the lottery it is asked for.
 """
 
 from __future__ import annotations
@@ -23,21 +29,48 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, Protocol, cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE
 from lottolab.application.biglotto_structural_variants import StructuralVariant
 from lottolab.application.layout_paired_backtest import portfolio_wins
+from lottolab.application.other_lottery_forward_variants import power_portfolio_wins, t539_wins
 
 FORWARD_LOG_VERSION: Final = "structural-forward-log-v1"
+LOTTERY_TYPES: Final = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 GENESIS_HASH: Final = "0" * 64
 TAIPEI: Final = timezone(timedelta(hours=8))
-# Big Lotto is drawn at about 20:30 Taipei time; a line must be written earlier.
+# All three lotteries are drawn at about 20:30 Taipei time; a line must be written earlier.
 DRAW_CUTOFF_LOCAL: Final = time(20, 0)
 
 
 class ForwardLogError(ValueError):
     """The log is malformed, its chain is broken, or a write is not allowed."""
+
+
+class LoggedVariant(Protocol):
+    """What a line needs from a structural variant, for any of the lotteries."""
+
+    @property
+    def source_strategy_id(self) -> str: ...
+    @property
+    def definition(self) -> str: ...
+    @property
+    def tickets(self) -> tuple[tuple[int, ...], ...]: ...
+    @property
+    def original_tickets(self) -> tuple[tuple[int, ...], ...]: ...
+    @property
+    def structural_probability(self) -> Fraction: ...
+    @property
+    def original_probability(self) -> Fraction: ...
+    @property
+    def random_probability(self) -> Fraction: ...
+
+
+def _check_lottery(lottery_type: str) -> str:
+    if lottery_type not in LOTTERY_TYPES:
+        raise ForwardLogError(f"unknown lottery type {lottery_type!r}")
+    return lottery_type
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +123,7 @@ def _parse_utc(text: str) -> datetime:
 
 
 def build_records(
-    variants: Sequence[tuple[StructuralVariant, str]],
+    variants: Sequence[tuple[LoggedVariant, str]] | Sequence[tuple[StructuralVariant, str]],
     *,
     target_draw_id: str,
     target_draw_date: str,
@@ -98,6 +131,7 @@ def build_records(
     source_commit: str,
     recorded_at: datetime,
     previous_hash: str,
+    lottery_type: str = "BIG_LOTTO",
 ) -> tuple[ForwardRecord, ...]:
     """Chain one record per ``(variant, strategy_version)`` after ``previous_hash``.
 
@@ -111,13 +145,15 @@ def build_records(
         )
     if int(history_last_draw_id) >= int(target_draw_id):
         raise ForwardLogError("history must end before the target draw")
+    lottery = _check_lottery(lottery_type)
     stamp = _utc_text(recorded_at)
     records: list[ForwardRecord] = []
     link = previous_hash
-    for variant, strategy_version in sorted(variants, key=lambda item: item[0].source_strategy_id):
+    rows = cast(Sequence[tuple[LoggedVariant, str]], variants)
+    for variant, strategy_version in sorted(rows, key=lambda item: item[0].source_strategy_id):
         unsigned = ForwardRecord(
             version=FORWARD_LOG_VERSION,
-            lottery_type="BIG_LOTTO",
+            lottery_type=lottery,
             target_draw_id=target_draw_id,
             target_draw_date=target_draw_date,
             recorded_at=stamp,
@@ -220,13 +256,18 @@ def last_hash(records: Sequence[ForwardRecord]) -> str:
     return records[-1].record_hash if records else GENESIS_HASH
 
 
-def new_variants(
+def new_variants[V: LoggedVariant | StructuralVariant](
     existing: Iterable[ForwardRecord],
-    variants: Sequence[tuple[StructuralVariant, str]],
+    variants: Sequence[tuple[V, str]],
     target_draw_id: str,
-) -> tuple[tuple[StructuralVariant, str], ...]:
+    lottery_type: str = "BIG_LOTTO",
+) -> tuple[tuple[V, str], ...]:
     """Drop strategies already logged for this draw; the first line counts."""
-    logged = {r.strategy_id for r in existing if r.target_draw_id == target_draw_id}
+    logged = {
+        r.strategy_id
+        for r in existing
+        if r.target_draw_id == target_draw_id and r.lottery_type == lottery_type
+    }
     return tuple(item for item in variants if item[0].source_strategy_id not in logged)
 
 
@@ -245,7 +286,7 @@ def append_records(path: Path, records: Sequence[ForwardRecord]) -> None:
 class DrawOutcome:
     draw_id: str
     main_numbers: tuple[int, ...]
-    special_number: int
+    special_number: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,18 +304,43 @@ class StrategyForwardScore:
     structural_z: float | None
 
 
+def portfolio_won(
+    lottery_type: str, tickets: Sequence[Sequence[int]], outcome: DrawOutcome
+) -> bool:
+    """Whether any ticket wins any official prize of its lottery."""
+    if lottery_type == "BIG_LOTTO":
+        if outcome.special_number is None:
+            raise ForwardLogError(f"Big Lotto draw {outcome.draw_id} has no special number")
+        return portfolio_wins(
+            tickets, outcome.main_numbers, outcome.special_number, OFFICIAL_ANY_PRIZE
+        )
+    if lottery_type == "DAILY_539":
+        return t539_wins(tickets, outcome.main_numbers)
+    if lottery_type == "POWER_LOTTO":
+        if outcome.special_number is None:
+            raise ForwardLogError(f"Power Lotto draw {outcome.draw_id} has no second zone")
+        return power_portfolio_wins(tickets, outcome.main_numbers, outcome.special_number)
+    raise ForwardLogError(f"unknown lottery type {lottery_type!r}")
+
+
 def score_log(
     records: Iterable[ForwardRecord],
     outcomes: Mapping[str, DrawOutcome],
+    lottery_type: str = "BIG_LOTTO",
 ) -> tuple[tuple[StrategyForwardScore, ...], int]:
     """Score lines written before their draw against the drawn numbers.
 
-    Returns per-strategy scores and the number of lines left out because they
-    were written at or after their draw's cutoff (they never count).
+    Only lines of ``lottery_type`` are read, and ``outcomes`` must be that
+    lottery's draws. Returns per-strategy scores and the number of lines left
+    out because they were written at or after their draw's cutoff (they never
+    count).
     """
+    lottery = _check_lottery(lottery_type)
     late = 0
     groups: dict[str, list[tuple[ForwardRecord, DrawOutcome]]] = {}
     for record in records:
+        if record.lottery_type != lottery:
+            continue
         outcome = outcomes.get(record.target_draw_id)
         if outcome is None:
             continue
@@ -288,18 +354,8 @@ def score_log(
         structural = original = 0
         structural_p = original_p = random_p = Fraction()
         for record, outcome in rows:
-            structural += portfolio_wins(
-                record.structural_tickets,
-                outcome.main_numbers,
-                outcome.special_number,
-                OFFICIAL_ANY_PRIZE,
-            )
-            original += portfolio_wins(
-                record.original_tickets,
-                outcome.main_numbers,
-                outcome.special_number,
-                OFFICIAL_ANY_PRIZE,
-            )
+            structural += portfolio_won(lottery, record.structural_tickets, outcome)
+            original += portfolio_won(lottery, record.original_tickets, outcome)
             structural_p += Fraction(record.structural_probability)
             original_p += Fraction(record.original_probability)
             random_p += Fraction(record.random_probability)

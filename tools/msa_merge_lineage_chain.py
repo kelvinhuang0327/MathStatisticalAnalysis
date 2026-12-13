@@ -26,6 +26,7 @@ Owner types ``y``.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import uuid
@@ -101,64 +102,120 @@ class _RunEvidence:
     manifest_text: str
 
 
-def _version_runs(
-    connection: sqlite3.Connection, key: ExecutionCohortKey, execution_version: str
-) -> list[_RunEvidence]:
-    end = draw_upper_bound(key[0], DrawReadMode.EXPERIMENT)
-    if end is None:
-        raise ValueError(f"missing selection end for {key[0]}")
-    # Group cells before fetching manifests. A single out-of-window cell
-    # invalidates its entire run, even if all of its other cells are complete.
-    # Grouping on manifest_json would copy a full draw history per cell.
-    rows = connection.execute(
-        """
-        WITH eligible AS (
-            SELECT rc.run_id,
-                   SUM(CASE WHEN c.execution_status='COMPLETE' THEN 0 ELSE 1 END) AS incomplete
-            FROM replay_backfill_run_cells rc
-            JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity
-            WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=?
-              AND c.execution_version=?
-            GROUP BY rc.run_id
-            HAVING MIN(CASE WHEN typeof(c.target_draw_id)='text'
-                AND instr(c.target_draw_id, char(0))=0
-                AND c.target_draw_id NOT GLOB '*[^0-9]*'
-                AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ? THEN 1 ELSE 0 END)=1
-        )
-        SELECT r.run_id,r.created_at,r.manifest_json,e.incomplete
-        FROM eligible e JOIN replay_backfill_runs r ON r.run_id=e.run_id
-        WHERE json_valid(r.manifest_json)
-        """
-        + selection_manifest_filter(),
-        (*key, execution_version, end, end, end, end),
+_RUN_CELL_STREAM_SQL = (
+    "SELECT r.run_id,c.lottery_type,c.strategy_id,c.strategy_version,"
+    "c.execution_version,c.execution_status, "
+    "CASE WHEN typeof(c.target_draw_id)='text' AND length(c.target_draw_id) IN (8,9) "
+    "AND instr(c.target_draw_id,char(0))=0 AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+    "AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND json_extract(?, '$.' || c.lottery_type) "
+    "THEN 1 ELSE 0 END "
+    "FROM replay_backfill_runs AS r "
+    "CROSS JOIN replay_backfill_run_cells AS rc "
+    "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
+    "WHERE rc.run_id=r.run_id ORDER BY r.run_id"
+)
+
+
+def _latest_run_by_cohort(
+    connection: sqlite3.Connection,
+    eligible_cohorts: set[ExecutionCohortKey],
+) -> dict[tuple[ExecutionCohortKey, str], _RunEvidence]:
+    """Select each cohort/version's best run from one ordered cell pass.
+
+    The two cursors are ordered by the run primary key, so metadata is read once
+    per run and cell rows are consumed as a stream. CROSS JOIN keeps SQLite on
+    the ``runs -> run_cells -> cells`` index path and avoids a temporary sort.
+    Only the best evidence row per cohort/version is retained in memory.
+    """
+    if not eligible_cohorts:
+        return {}
+
+    latest_by_version: dict[tuple[ExecutionCohortKey, str], _RunEvidence] = {}
+    bounds = {
+        game: draw_upper_bound(game, DrawReadMode.EXPERIMENT)
+        for game in {key[0] for key in eligible_cohorts}
+    }
+    run_rows = connection.execute(
+        "SELECT run_id,created_at FROM replay_backfill_runs ORDER BY run_id"
     )
-    runs: list[_RunEvidence] = []
-    # The join yields at least one cell per run, so no incomplete cell means complete.
-    for run_id, created_at, manifest, incomplete_cells in rows:
-        if not isinstance(run_id, str) or not isinstance(manifest, str):
+    cell_rows = iter(connection.execute(_RUN_CELL_STREAM_SQL, (json.dumps(bounds),)))
+    cell_row = next(cell_rows, None)
+
+    for run_id, created_at in run_rows:
+        in_window = True
+        complete_by_version: dict[tuple[ExecutionCohortKey, str], bool] = {}
+        while cell_row is not None and cell_row[0] == run_id:
+            key = cast(
+                ExecutionCohortKey,
+                tuple(cast(str, value) for value in cell_row[1:4]),
+            )
+            in_window = in_window and bool(cell_row[6])
+            if key in eligible_cohorts:
+                execution_version = cast(str, cell_row[4])
+                version_key = (key, execution_version)
+                complete_by_version[version_key] = (
+                    complete_by_version.get(version_key, True)
+                    and cell_row[5] == "COMPLETE"
+                )
+            cell_row = next(cell_rows, None)
+
+        # Dropping individual cells could turn an incomplete run into a complete one.
+        # Reject the run as a whole and check embedded history before returning JSON.
+        if not in_window or not complete_by_version or not isinstance(run_id, str):
             continue
-        if not manifest_covers_cohort(manifest, run_id, key, execution_version):
+        lottery = next(iter(complete_by_version))[0][0]
+        end = bounds[lottery]
+        row = connection.execute(
+            "SELECT r.manifest_json FROM replay_backfill_runs r WHERE r.run_id=? AND "
+            "CASE WHEN json_valid(r.manifest_json) THEN "
+            "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+            + selection_manifest_filter(),
+            (run_id, lottery, end, end, end),
+        ).fetchone()
+        if row is None or not isinstance(row[0], str):
             continue
-        runs.append(
-            _RunEvidence(
+        manifest = row[0]
+        for (key, execution_version), complete in complete_by_version.items():
+            if not manifest_covers_cohort(manifest, run_id, key, execution_version):
+                continue
+            evidence = _RunEvidence(
                 run_id=run_id,
                 created_at=str(created_at),
-                complete=int(incomplete_cells) == 0,
+                complete=complete,
                 manifest_text=manifest,
             )
-        )
-    return runs
-
-
-def _best_run(runs: list[_RunEvidence]) -> _RunEvidence:
-    """Newest complete run, or the newest run when none is complete."""
-    return max(runs, key=lambda run: (run.complete, run.created_at, run.run_id))
+            version_key = (key, execution_version)
+            previous = latest_by_version.get(version_key)
+            if previous is None or (
+                evidence.complete,
+                evidence.created_at,
+                evidence.run_id,
+            ) > (previous.complete, previous.created_at, previous.run_id):
+                latest_by_version[version_key] = evidence
+    return latest_by_version
 
 
 def plan_latest_complete_chains(
     connection: sqlite3.Connection, evidence_directory: Path
 ) -> ChainPlan:
     """Plan an ACTIVATE root and SUPERSEDE chain for each undecided multi-version cohort."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        plan = _plan_latest_complete_chains_in_snapshot(connection, evidence_directory)
+    except BaseException:
+        if owns_snapshot and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    if owns_snapshot:
+        connection.execute("COMMIT")
+    return plan
+
+
+def _plan_latest_complete_chains_in_snapshot(
+    connection: sqlite3.Connection, evidence_directory: Path
+) -> ChainPlan:
     verify_execution_lineage_schema(connection)
     versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
     for lottery_type, strategy_id, strategy_version, execution_version in connection.execute(
@@ -176,6 +233,12 @@ def plan_latest_complete_chains(
     }
     candidates: list[ChainCandidate] = []
     skipped: list[SkippedCohort] = []
+    eligible_cohorts = {
+        key
+        for key, versions in versions_by_cohort.items()
+        if len(versions) >= 2 and key not in existing
+    }
+    latest_by_version = _latest_run_by_cohort(connection, eligible_cohorts)
     for key, versions in sorted(versions_by_cohort.items()):
         if len(versions) < 2:
             continue
@@ -184,10 +247,10 @@ def plan_latest_complete_chains(
             continue
         chosen: dict[str, _RunEvidence] = {}
         for version in sorted(versions):
-            runs = _version_runs(connection, key, version)
-            if not runs:
+            latest_run = latest_by_version.get((key, version))
+            if latest_run is None:
                 break
-            chosen[version] = _best_run(runs)
+            chosen[version] = latest_run
         if len(chosen) != len(versions):
             skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
             continue

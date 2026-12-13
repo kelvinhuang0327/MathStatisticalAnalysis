@@ -1034,6 +1034,7 @@ def _aggregate_ranking_materialized(
                 **reliability_fields(reliability),
                 "merged_into": merged_into,
                 "zero_predictive_gain": False,
+                **dict.fromkeys(STRUCTURAL_PAIRING_FIELDS),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
             }

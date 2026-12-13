@@ -1006,6 +1006,7 @@ def _aggregate_ranking_materialized(
                 **reliability_fields(reliability),
                 "merged_into": merged_into,
                 "zero_predictive_gain": False,
+                **dict.fromkeys(STRUCTURAL_PAIRING_FIELDS),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
             }
@@ -1172,4 +1173,66 @@ def aggregate_ranking(
                 run_diagnostics,
             )
         )
+    link_structural_variants(rows)
     return rows
+
+
+STRUCTURAL_SUFFIX = "_layout"
+STRUCTURAL_PAIRING_FIELDS = (
+    "structural_parent_id",
+    "structural_variant_id",
+    "original_rate",
+    "original_evaluated",
+)
+
+
+def _comparable(row: JsonObject) -> bool:
+    return (
+        row.get("scope_status") == "MANIFEST"
+        and row.get("rate") is not None
+        and row.get("ticket_count") is not None
+    )
+
+
+def link_structural_variants(rows: list[JsonObject]) -> None:
+    """Pair each structural ("<parent>_layout") row with its original strategy.
+
+    A structural row gets ``structural_parent_id`` and the original's win rate
+    and evaluated periods in the same window, so the two can be read side by
+    side. The original gets ``structural_variant_id`` so a view can show the
+    structural version by default and the original only on request. Display
+    only: no rank, rate or gain changes here.
+
+    When the original has several comparable rows (versions or runs), the one
+    that covers the same draws is used, then the one with the most evaluated
+    periods.
+    """
+    for row in rows:
+        for key in STRUCTURAL_PAIRING_FIELDS:
+            row.setdefault(key, None)
+    originals: dict[tuple[str, object], list[JsonObject]] = {}
+    for row in rows:
+        if not str(row["strategy_id"]).endswith(STRUCTURAL_SUFFIX) and _comparable(row):
+            originals.setdefault((str(row["strategy_id"]), row["ticket_count"]), []).append(row)
+    for row in rows:
+        strategy_id = str(row["strategy_id"])
+        if not strategy_id.endswith(STRUCTURAL_SUFFIX):
+            continue
+        parent_id = strategy_id.removesuffix(STRUCTURAL_SUFFIX)
+        candidates = originals.get((parent_id, row["ticket_count"]), [])
+        if not candidates:
+            continue
+        target_ids = row.get("target_ids")
+        original = max(
+            candidates,
+            key=lambda candidate: (
+                candidate.get("target_ids") == target_ids,
+                int(candidate.get("evaluated") or 0),
+                str(candidate.get("strategy_version") or ""),
+            ),
+        )
+        row["structural_parent_id"] = parent_id
+        row["original_rate"] = original["rate"]
+        row["original_evaluated"] = original["evaluated"]
+        for candidate in candidates:
+            candidate["structural_variant_id"] = strategy_id

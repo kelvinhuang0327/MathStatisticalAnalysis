@@ -1,9 +1,8 @@
 """The Big Lotto layout catalog as the R1 full-history studies froze it.
 
 Later searches replace entries in ``biglotto_searched_layouts``. The R1
-replays (``b649_full_history_layout_backtest_r1`` and
-``biglotto_full_history_layout_backtest_r1``) pin the layouts they were run
-with, so they read the searched tickets from the byte-for-byte frozen copy
+replay ``b649_full_history_layout_backtest_r1`` pins the layouts it was run
+with, so it reads the searched tickets from the byte-for-byte frozen copy
 ``biglotto_searched_layouts_r1`` and every other candidate from the live
 catalog, whose other sources are unchanged.
 """

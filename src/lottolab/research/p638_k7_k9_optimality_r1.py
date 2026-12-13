@@ -661,7 +661,7 @@ def _k9_section(run_search: bool) -> dict[str, Any]:
     ticket_count = ZONES + 1
     catalog, catalog_probability, source = _catalog(ticket_count)
     _, catalog_structure = structure_of(catalog)
-    catalog_lost, catalog_pair = best_zone_split(ticket_count, catalog_structure)
+    catalog_lost, _ = best_zone_split(ticket_count, catalog_structure)
     if Fraction(OUTCOMES - catalog_lost, OUTCOMES) != catalog_probability:
         raise AssertionError("catalog structure count differs from its probability")
     bound_lost, bound_pair_overlap = k9_overlap_union_bound()
@@ -679,7 +679,6 @@ def _k9_section(run_search: bool) -> dict[str, Any]:
         "catalog_percent": _percent(catalog_probability),
         "catalog_layout_sha256": layout_sha256(catalog),
         "catalog_lost_outcomes": catalog_lost,
-        "catalog_zone_pair_tickets": list(catalog_pair or ()),
         "catalog_factorized_wins": factorized_wins(catalog),
         "upper_bound_lost_outcomes_floor": bound_lost,
         "upper_bound_probability": str(bound),

@@ -46,6 +46,10 @@ CLIMB_PASSES = 8
 ITERATIONS = 60
 KICKS = (2, 3, 4, 6)
 ZONE_KICK_RATE = 0.3
+WIDE_SEED = 2
+WIDE_KICKS = (4, 6, 9, 12)
+# About 0.05 percentage points of the 22,085,448 outcomes.
+WIDE_SLACK = 11_000
 
 
 def chained_bound(count: int) -> Fraction:
@@ -107,13 +111,19 @@ def random_start(rng: random.Random) -> Layout:
     return canonical(tuple(tickets))
 
 
-def run_start(index: int) -> tuple[int, Layout]:
-    """One iterated local search, fully determined by its start index."""
-    rng = random.Random(SEED * 100_000 + index)
+def run_start(index: int, slack: int = 0, seed: int = SEED) -> tuple[int, Layout]:
+    """One iterated local search, fully determined by its start index and seed.
+
+    With ``slack`` > 0 the walk also accepts a local optimum that loses up to
+    that many outcomes (threshold accepting); the best one seen is returned.
+    """
+    rng = random.Random(seed * 100_000 + index)
     start = random_start(rng) if index % 2 == 0 else clustered_start(K, rng)
     wins, layout = climb(start, rng, CLIMB_PASSES)
+    best_wins, best = wins, layout
+    kicks = KICKS if slack == 0 else WIDE_KICKS
     for _ in range(ITERATIONS):
-        candidate = perturb(layout, rng, rng.choice(KICKS))
+        candidate = perturb(layout, rng, rng.choice(kicks))
         if rng.random() < ZONE_KICK_RATE:
             changed = list(candidate)
             i = rng.randrange(K)
@@ -123,9 +133,11 @@ def run_start(index: int) -> tuple[int, Layout]:
             except ValueError:
                 continue
         score, found = climb(candidate, rng, CLIMB_PASSES)
-        if score >= wins:
+        if score >= wins - slack:
             wins, layout = score, found
-    return wins, layout
+        if wins > best_wins:
+            best_wins, best = wins, layout
+    return best_wins, best
 
 
 def audit_small_counts() -> list[str]:
@@ -149,7 +161,8 @@ def audit_small_counts() -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--starts", type=int, required=True)
-    starts = parser.parse_args().starts
+    parser.add_argument("--wide-starts", type=int, default=0)
+    args = parser.parse_args()
     for line in audit_small_counts():
         print(line)
     known = best_known_power(K)
@@ -164,9 +177,14 @@ def main() -> None:
     print(f"K=9 baseline {Fraction(base_wins, OUTCOMES)} wins={base_wins}")
     best_wins, best = base_wins, baseline
     began = time.monotonic()
-    for index in range(starts):
-        wins, layout = run_start(index)
-        print(f"start={index} wins={wins} elapsed={time.monotonic() - began:.0f}s", flush=True)
+    plan = [(index, 0, SEED) for index in range(args.starts)]
+    plan += [(index, WIDE_SLACK, WIDE_SEED) for index in range(args.wide_starts)]
+    for index, slack, seed in plan:
+        wins, layout = run_start(index, slack, seed)
+        print(
+            f"start={index} slack={slack} wins={wins} elapsed={time.monotonic() - began:.0f}s",
+            flush=True,
+        )
         if wins > best_wins:
             best_wins, best = wins, layout
     probability = Fraction(best_wins, OUTCOMES)

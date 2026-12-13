@@ -7,8 +7,8 @@ ACTIVATE root and a SUPERSEDE chain covering every observed version. This
 module writes that chain by one fixed rule: **each strategy counts only its
 latest complete execution**, and every other version is marked as superseded.
 
-* A run is *complete* for a version when every cell of that cohort version in
-  the run is ``COMPLETE``.
+* A run must fit the experiment selection, including embedded history. It
+  is *complete* when every cell of that cohort version is ``COMPLETE``.
 * Versions are ordered by their newest complete run (``created_at``, then
   ``run_id``); a version with no complete run sorts before every version that
   has one, by its newest run. The last version in the order is the effective
@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionCohortKey,
     ExecutionLineageDecision,
@@ -49,6 +50,9 @@ from tools.msa_merge_lineage_decisions import (
 )
 from tools.msa_merge_lineage_decisions import (
     _prepare_evidence_directory as prepare_evidence_directory,
+)
+from tools.msa_merge_lineage_decisions import (
+    _selection_manifest_filter as selection_manifest_filter,
 )
 
 DECISION_BASIS_ROOT = (
@@ -100,15 +104,33 @@ class _RunEvidence:
 def _version_runs(
     connection: sqlite3.Connection, key: ExecutionCohortKey, execution_version: str
 ) -> list[_RunEvidence]:
+    end = draw_upper_bound(key[0], DrawReadMode.EXPERIMENT)
+    if end is None:
+        raise ValueError(f"missing selection end for {key[0]}")
+    # Group cells before fetching manifests. A single out-of-window cell
+    # invalidates its entire run, even if all of its other cells are complete.
+    # Grouping on manifest_json would copy a full draw history per cell.
     rows = connection.execute(
-        "SELECT r.run_id,r.created_at,r.manifest_json,"
-        "SUM(CASE WHEN c.execution_status='COMPLETE' THEN 0 ELSE 1 END) "
-        "FROM replay_backfill_runs r "
-        "JOIN replay_backfill_run_cells rc ON rc.run_id=r.run_id "
-        "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-        "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
-        "AND c.execution_version=? GROUP BY r.run_id,r.created_at,r.manifest_json",
-        (*key, execution_version),
+        """
+        WITH eligible AS (
+            SELECT rc.run_id,
+                   SUM(CASE WHEN c.execution_status='COMPLETE' THEN 0 ELSE 1 END) AS incomplete
+            FROM replay_backfill_run_cells rc
+            JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity
+            WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=?
+              AND c.execution_version=?
+            GROUP BY rc.run_id
+            HAVING MIN(CASE WHEN typeof(c.target_draw_id)='text'
+                AND instr(c.target_draw_id, char(0))=0
+                AND c.target_draw_id NOT GLOB '*[^0-9]*'
+                AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ? THEN 1 ELSE 0 END)=1
+        )
+        SELECT r.run_id,r.created_at,r.manifest_json,e.incomplete
+        FROM eligible e JOIN replay_backfill_runs r ON r.run_id=e.run_id
+        WHERE json_valid(r.manifest_json)
+        """
+        + selection_manifest_filter(),
+        (*key, execution_version, end, end, end, end),
     )
     runs: list[_RunEvidence] = []
     # The join yields at least one cell per run, so no incomplete cell means complete.

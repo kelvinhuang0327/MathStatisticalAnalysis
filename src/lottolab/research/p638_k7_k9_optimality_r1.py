@@ -53,6 +53,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import random
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
@@ -202,13 +203,17 @@ def _extensions(ticket_count: int, structure: Structure, room: int) -> Iterator[
 
 @cache
 def enumerate_structures(
-    ticket_count: int, target: int | None = None, max_touched: int | None = None
+    ticket_count: int,
+    target: int | None = None,
+    max_touched: int | None = None,
+    max_shared: int | None = None,
 ) -> tuple[Structure, ...]:
     """One representative per isomorphism class of compressed structures.
 
     ``target`` defaults to ``6K - 38`` (all 38 numbers used). ``max_touched``
-    limits how many tickets hold a shared number (a restricted family for the
-    K=9 search; ``None`` means no limit, as the proofs need).
+    limits how many tickets hold a shared number and ``max_shared`` how many
+    tickets share one number (restricted families for the K=9 search; ``None``
+    means no limit, as the proofs need).
     """
     target = extra_copies(ticket_count) if target is None else target
     touched_cap = ticket_count if max_touched is None else max_touched
@@ -222,7 +227,9 @@ def enumerate_structures(
             for mask in structure:
                 touched |= mask
             for mask in _extensions(ticket_count, structure, target - weight):
-                if (touched | mask).bit_count() > touched_cap:
+                if (touched | mask).bit_count() > touched_cap or (
+                    max_shared is not None and mask.bit_count() > max_shared
+                ):
                     continue
                 grown = tuple(sorted((*structure, mask)))
                 grown_weight = weight + mask.bit_count() - 1
@@ -401,8 +408,6 @@ def local_search(
     Deterministic for a given seed. Returns the fewest lost outcomes seen, its
     structure and zone pair. A heuristic: it never proves optimality.
     """
-    import random
-
     rng = random.Random(seed)
     memo: dict[Structure, tuple[int, tuple[int, int] | None]] = {}
 
@@ -489,3 +494,263 @@ def factorized_wins(layout: Sequence[PowerTicket]) -> int:
     covered = int(any_three.sum()) * ZONES
     covered += int((zone_hit & ~any_three).sum())
     return covered
+
+
+def _three_plus(universe: int, block: int) -> int:
+    """Six-sets of a ``universe`` holding three or more of a fixed ``block``."""
+    return sum(
+        comb(block, j) * comb(universe - block, PICK - j) for j in range(3, min(block, PICK) + 1)
+    )
+
+
+def k9_overlap_union_bound() -> tuple[int, int]:
+    """Fewest lost outcomes any K=9 layout can have, and the pair overlap that attains it.
+
+    After the lemmas, all 38 numbers are used, seven zones hold one ticket and
+    one zone holds a pair ``(a, b)``. Write ``o_ik = |S_i & S_k|``; then
+    ``sum_{i<k} o_ik = sum_x C(|E_x|, 2) >= sum_x (|E_x| - 1) = 16``.
+
+    * A single zone ``i`` loses every six-set of the 32 numbers outside
+      ``S_i`` with at most two hits on each other ticket. Inside those 32
+      numbers ticket ``k`` keeps ``6 - o_ik`` numbers, so by the union bound
+      ``N_i >= C(32, 6) - sum_k g32(6 - o_ik)``.
+    * The pair zone loses the six-sets of the ``26 + o_ab`` numbers outside
+      ``S_a | S_b`` with at most two hits everywhere; ticket ``k`` keeps at most
+      ``6 - (o_ak + o_bk - min(o_ak, o_bk, o_ab))`` of them, and
+      ``o_ak + o_bk <= 6 + o_ab``.
+
+    The sum of these floors is separable over ticket pairs, so its minimum over
+    every overlap pattern with total 16 is an exact knapsack (dynamic
+    programming over the 21 single-single pairs and the 7 single tickets, for
+    each ``o_ab``). Dropping the ``max(0, .)`` on each zone only lowers it.
+    """
+    total = extra_copies(ZONES + 1)
+    full32 = _three_plus(32, PICK)
+    best: tuple[int, int] | None = None
+    for pair_overlap in range(PICK + 1):
+        universe = 26 + pair_overlap
+        room = total - pair_overlap
+        infinity = OUTCOMES * 10
+        reduction = [0] + [infinity] * room
+        single_pair = [2 * (full32 - _three_plus(32, PICK - o)) for o in range(PICK + 1)]
+        for _ in range(comb(ZONES - 1, 2)):
+            following = [infinity] * (room + 1)
+            for used, value in enumerate(reduction):
+                for o in range(min(PICK, room - used) + 1):
+                    following[used + o] = min(following[used + o], value + single_pair[o])
+            reduction = following
+        for _ in range(ZONES - 1):
+            following = [infinity] * (room + 1)
+            for used, value in enumerate(reduction):
+                for p in range(PICK + 1):
+                    for q in range(PICK + 1):
+                        if used + p + q > room or p + q > PICK + pair_overlap:
+                            continue
+                        kept = PICK - (p + q - min(p, q, pair_overlap))
+                        cost = (
+                            (full32 - _three_plus(32, PICK - p))
+                            + (full32 - _three_plus(32, PICK - q))
+                            + (_three_plus(universe, PICK) - _three_plus(universe, kept))
+                        )
+                        following[used + p + q] = min(following[used + p + q], value + cost)
+            reduction = following
+        floor = (
+            (ZONES - 1) * (comb(32, PICK) - (ZONES) * full32)
+            + comb(universe, PICK)
+            - (ZONES - 1) * _three_plus(universe, PICK)
+            + reduction[room]
+        )
+        if best is None or floor < best[0]:
+            best = floor, pair_overlap
+    if best is None:
+        raise AssertionError("no overlap pattern")
+    return best
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CERTIFICATE_PATH = REPO_ROOT / "docs/research/matrix-native-results/p638-k7-k9-optimality-r1.json"
+CHECK_COMMAND: Final = "PYTHONPATH=src python -m lottolab.research.p638_k7_k9_optimality_r1 --check"
+PREVIOUS_K9_BOUND: Final = Fraction(2698009, 3155064)
+K9_FAMILY: Final = {"max_touched": 6, "max_shared": 2}
+K9_SEARCH_SEEDS: Final = (1,)
+K9_SEARCH_ROUNDS: Final = 8
+WORKERS: Final = 2
+
+
+def _percent(value: Fraction) -> str:
+    return f"{float(value) * 100:.4f}"
+
+
+def _gap_pp(upper: Fraction, value: Fraction) -> str:
+    return f"{float(upper - value) * 100:.4f}"
+
+
+def _ticket_lists(ticket_count: int, structure: Structure) -> list[list[int]]:
+    return [[t for t in range(ticket_count) if mask >> t & 1] for mask in structure]
+
+
+def _layout_json(layout: Iterable[PowerTicket]) -> list[list[Any]]:
+    return [[list(numbers), zone] for numbers, zone in sorted(layout)]
+
+
+def _evaluate_all(
+    ticket_count: int, structures: Sequence[Structure]
+) -> list[tuple[int, tuple[int, int] | None]]:
+    from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(max_workers=WORKERS) as pool:
+        return list(
+            pool.map(best_zone_split, [ticket_count] * len(structures), structures, chunksize=64)
+        )
+
+
+def _catalog(ticket_count: int) -> tuple[PowerLayout, Fraction, str]:
+    from lottolab.application.other_lottery_layout_search import best_known_power
+
+    known = best_known_power(ticket_count)
+    if known is None:
+        raise ValueError(f"no catalog layout at K={ticket_count}")
+    layout = tuple(sorted((tuple(sorted(n)), z) for n, z in known.tickets))
+    return layout, known.probability, known.source
+
+
+def _exhaustive_section(ticket_count: int) -> dict[str, Any]:
+    from lottolab.application.power_lotto_exact import exact_power_success
+
+    structures = enumerate_structures(ticket_count)
+    scored = _evaluate_all(ticket_count, structures)
+    lost = min(score for score, _ in scored)
+    optimal = [s for (score, _), s in zip(scored, structures, strict=True) if score == lost]
+    best = optimal[0]
+    layout = realize(ticket_count, best)
+    probability = Fraction(OUTCOMES - lost, OUTCOMES)
+    if exact_power_success(layout) != probability:
+        raise AssertionError("structure count and exact evaluator differ")
+    catalog, catalog_probability, source = _catalog(ticket_count)
+    _, catalog_structure = structure_of(catalog)
+    catalog_lost = best_zone_split(ticket_count, catalog_structure)[0]
+    if Fraction(OUTCOMES - catalog_lost, OUTCOMES) != catalog_probability:
+        raise AssertionError("catalog structure count differs from its probability")
+    return {
+        "ticket_count": ticket_count,
+        "method": "exhaustive over compressed structures (zone and compression lemmas)",
+        "classes": len(structures),
+        "classes_with_a_3plus_shared_number": sum(
+            1 for s in structures if max(m.bit_count() for m in s) >= 3
+        ),
+        "optimum_lost_outcomes": lost,
+        "optimum_probability": str(probability),
+        "optimum_percent": _percent(probability),
+        "optimal_classes": len(optimal),
+        "optimum_structure_tickets": _ticket_lists(ticket_count, best),
+        "optimum_layout": _layout_json(layout),
+        "optimum_layout_sha256": layout_sha256(layout),
+        "optimum_factorized_wins": factorized_wins(layout),
+        "catalog_source": source,
+        "catalog_probability": str(catalog_probability),
+        "catalog_percent": _percent(catalog_probability),
+        "catalog_layout_sha256": layout_sha256(catalog),
+        "catalog_lost_outcomes": catalog_lost,
+        "catalog_factorized_wins": factorized_wins(catalog),
+        "catalog_is_optimal": catalog_probability == probability,
+        "gap_pp": _gap_pp(probability, catalog_probability),
+    }
+
+
+def _k9_section(run_search: bool) -> dict[str, Any]:
+    ticket_count = ZONES + 1
+    catalog, catalog_probability, source = _catalog(ticket_count)
+    _, catalog_structure = structure_of(catalog)
+    catalog_lost, catalog_pair = best_zone_split(ticket_count, catalog_structure)
+    if Fraction(OUTCOMES - catalog_lost, OUTCOMES) != catalog_probability:
+        raise AssertionError("catalog structure count differs from its probability")
+    bound_lost, bound_pair_overlap = k9_overlap_union_bound()
+    bound = Fraction(OUTCOMES - bound_lost, OUTCOMES)
+    family = enumerate_structures(
+        ticket_count, None, K9_FAMILY["max_touched"], K9_FAMILY["max_shared"]
+    )
+    family_scores = _evaluate_all(ticket_count, family)
+    family_lost = min(score for score, _ in family_scores)
+    section: dict[str, Any] = {
+        "ticket_count": ticket_count,
+        "method": "rigorous upper bound + exhaustive restricted family + seeded local search",
+        "catalog_source": source,
+        "catalog_probability": str(catalog_probability),
+        "catalog_percent": _percent(catalog_probability),
+        "catalog_layout_sha256": layout_sha256(catalog),
+        "catalog_lost_outcomes": catalog_lost,
+        "catalog_zone_pair_tickets": list(catalog_pair or ()),
+        "catalog_factorized_wins": factorized_wins(catalog),
+        "upper_bound_lost_outcomes_floor": bound_lost,
+        "upper_bound_probability": str(bound),
+        "upper_bound_percent": _percent(bound),
+        "upper_bound_argmin_pair_overlap": bound_pair_overlap,
+        "previous_upper_bound_probability": str(PREVIOUS_K9_BOUND),
+        "previous_upper_bound_percent": _percent(PREVIOUS_K9_BOUND),
+        "gap_pp": _gap_pp(bound, catalog_probability),
+        "previous_gap_pp": _gap_pp(PREVIOUS_K9_BOUND, catalog_probability),
+        "restricted_family": {
+            **K9_FAMILY,
+            "classes": len(family),
+            "best_lost_outcomes": family_lost,
+            "classes_at_best": sum(1 for score, _ in family_scores if score == family_lost),
+            "best_equals_catalog": family_lost == catalog_lost,
+        },
+    }
+    if run_search:
+        runs: list[dict[str, Any]] = []
+        for seed in K9_SEARCH_SEEDS:
+            lost, structure, _ = local_search(
+                ticket_count, catalog_structure, seed, K9_SEARCH_ROUNDS
+            )
+            runs.append({"seed": seed, "rounds": K9_SEARCH_ROUNDS, "best_lost_outcomes": lost})
+            if lost < catalog_lost:
+                raise AssertionError(f"search improved K=9: {structure}")
+        section["local_search_from_catalog"] = runs
+    return section
+
+
+def certificate_payload(run_search: bool = True) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema": "p638-k7-k9-optimality-r1",
+        "check_command": CHECK_COMMAND,
+        "draws": DRAWS,
+        "outcomes": OUTCOMES,
+        "win_rule_cases": prize_rule_cases(),
+        "k7": _exhaustive_section(7),
+        "k8": _exhaustive_section(8),
+        "k9": _k9_section(run_search),
+    }
+    return json.loads(json.dumps(payload))
+
+
+def check_certificate(run_search: bool = True) -> list[str]:
+    stored: Any = json.loads(CERTIFICATE_PATH.read_text(encoding="utf-8"))
+    fresh = certificate_payload(run_search)
+    if not run_search:
+        stored["k9"].pop("local_search_from_catalog", None)
+    return [key for key in sorted(set(stored) | set(fresh)) if stored.get(key) != fresh.get(key)]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--write", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    parser.add_argument("--skip-search", action="store_true", help="skip the K=9 local search")
+    args = parser.parse_args(argv)
+    if args.write:
+        payload = certificate_payload(not args.skip_search)
+        CERTIFICATE_PATH.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"wrote {CERTIFICATE_PATH.relative_to(REPO_ROOT)}")
+        return 0
+    mismatches = check_certificate(not args.skip_search)
+    for key in mismatches:
+        print(f"mismatch: {key}")
+    return 1 if mismatches else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

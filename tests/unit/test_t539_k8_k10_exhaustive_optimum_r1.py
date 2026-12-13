@@ -37,10 +37,10 @@ def test_canonical_form_separates_exactly_the_isomorphism_classes() -> None:
             sorted(sum(1 << perm[u] for u in range(6) if mask >> u & 1) for mask in structure)
         )
         assert ex.canonical_form(moved, 6) == ex.canonical_form(structure, 6)
-    for left, right in itertools.combinations(structures[:60], 2):
-        fast = ex.canonical_form(left, 6) == ex.canonical_form(right, 6)
-        slow = ex.brute_canonical_form(left, 6) == ex.brute_canonical_form(right, 6)
-        assert fast == slow
+    fast = [ex.canonical_form(s, 6) for s in structures]
+    slow = [ex.brute_canonical_form(s, 6) for s in structures]
+    for i, j in itertools.combinations(range(len(structures)), 2):
+        assert (fast[i] == fast[j]) == (slow[i] == slow[j])
 
 
 def test_small_enumeration_is_complete_against_brute_force() -> None:
@@ -94,3 +94,12 @@ def test_pinned_optima_and_catalog_layouts_agree_with_the_exact_evaluator() -> N
 
 def test_certificate_k8_and_k9_recompute_and_digest_holds() -> None:
     assert ex.check_certificate(counts=(8, 9)) == []
+
+
+def test_k10_optimum_checks_by_walking_every_draw() -> None:
+    entry = _stored_counts()["10"]
+    assert entry["isomorphism_classes"] == 2397207
+    assert entry["optimal_classes"] == 1
+    assert entry["catalog"]["is_optimal"] is True
+    lost = ex.losing_draws_by_enumeration(entry["optimum"]["tickets"])
+    assert lost == entry["optimum"]["losing_draws"] == 105666

@@ -32,7 +32,6 @@ from pathlib import Path
 from typing import Final, Protocol, cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE
-from lottolab.application.biglotto_structural_variants import StructuralVariant
 from lottolab.application.layout_paired_backtest import portfolio_wins
 from lottolab.application.other_lottery_forward_variants import power_portfolio_wins, t539_wins
 
@@ -123,7 +122,7 @@ def _parse_utc(text: str) -> datetime:
 
 
 def build_records(
-    variants: Sequence[tuple[LoggedVariant, str]] | Sequence[tuple[StructuralVariant, str]],
+    variants: Sequence[tuple[LoggedVariant, str]],
     *,
     target_draw_id: str,
     target_draw_date: str,
@@ -149,8 +148,9 @@ def build_records(
     stamp = _utc_text(recorded_at)
     records: list[ForwardRecord] = []
     link = previous_hash
-    rows = cast(Sequence[tuple[LoggedVariant, str]], variants)
-    for variant, strategy_version in sorted(rows, key=lambda item: item[0].source_strategy_id):
+    for variant, strategy_version in sorted(
+        variants, key=lambda item: item[0].source_strategy_id
+    ):
         unsigned = ForwardRecord(
             version=FORWARD_LOG_VERSION,
             lottery_type=lottery,
@@ -256,12 +256,12 @@ def last_hash(records: Sequence[ForwardRecord]) -> str:
     return records[-1].record_hash if records else GENESIS_HASH
 
 
-def new_variants[V: LoggedVariant | StructuralVariant](
+def new_variants(
     existing: Iterable[ForwardRecord],
-    variants: Sequence[tuple[V, str]],
+    variants: Sequence[tuple[LoggedVariant, str]],
     target_draw_id: str,
     lottery_type: str = "BIG_LOTTO",
-) -> tuple[tuple[V, str], ...]:
+) -> tuple[tuple[LoggedVariant, str], ...]:
     """Drop strategies already logged for this draw; the first line counts."""
     logged = {
         r.strategy_id

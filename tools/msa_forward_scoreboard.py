@@ -26,6 +26,7 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(_ROOT / "src")]
 
+from lottolab.application.holdout.promotion import draw_upper_bound
 from lottolab.application.holdout.sequential_e_value import sequential_e_value
 from lottolab.application.live_forecast_settlement import (
     ForecastSettlementError,
@@ -199,7 +200,21 @@ def _read_database_keys(
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only = ON")
         connection.execute("BEGIN")
-        draw_rows = connection.execute("SELECT lottery_type, draw_number FROM draws").fetchall()
+        draw_rows: list[sqlite3.Row] = []
+        for lottery_type in sorted(LOTTERY_TYPES):
+            upper_bound = draw_upper_bound(lottery_type)
+            if upper_bound is None:
+                raise ScoreboardInputError(f"--db has no experiment draw bound for {lottery_type}")
+            draw_rows.extend(
+                connection.execute(
+                    """
+                    SELECT lottery_type, draw_number
+                    FROM draws
+                    WHERE lottery_type = ? AND CAST(draw_number AS INTEGER) <= ?
+                    """,
+                    (lottery_type, upper_bound),
+                ).fetchall()
+            )
         latest_draw_by_type: dict[str, int] = {}
         for row in draw_rows:
             lottery_value = row["lottery_type"]

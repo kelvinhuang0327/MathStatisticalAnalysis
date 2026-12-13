@@ -18,6 +18,9 @@ from lottolab.domain.lottery_rules import (
 from lottolab.research.b649_official_any_prize_exact import (
     evaluate_portfolio as evaluate_any_prize_portfolio,
 )
+from lottolab.research.b649_official_any_prize_exact import (
+    independent_random_official_any_prize,
+)
 from lottolab.research.b649_official_ranked_prize_exact import (
     ExactRankedPrizeProbability,
     all_main_draw_masks,
@@ -95,10 +98,11 @@ def test_303_portfolios_against_enumerated_outcomes() -> None:
     assert unequal == 0
 
 
-def test_three_real_single_tickets_match_official_ranking() -> None:
+def test_three_real_single_tickets_match_ranked_closed_form() -> None:
     expected = Fraction(3629, 249711)
     assert evaluate_single_ticket_closed_form() == expected
-    assert single_ticket_probability("BIG_LOTTO") == expected
+    # The formal ranking counts 普獎 too, so it uses the any-prize value.
+    assert single_ticket_probability("BIG_LOTTO") == Fraction(7729, 249711)
     draws = all_main_draw_masks(49, 6)
     for ticket in (
         (1, 2, 3, 4, 5, 6),
@@ -123,10 +127,11 @@ def test_two_non_overlapping_tickets_match_independent_oracle() -> None:
 
 
 @pytest.mark.parametrize("count", range(1, 21))
-def test_ranked_independent_random_matches_ranking(count: int) -> None:
-    assert independent_random_official_ranked_prize(count) == iid_period_probability(
-        "BIG_LOTTO", count
-    )
+def test_ranking_baseline_is_the_any_prize_independent_random(count: int) -> None:
+    ranking_baseline = iid_period_probability("BIG_LOTTO", count)
+    assert ranking_baseline is not None
+    assert independent_random_official_any_prize(count) == ranking_baseline
+    assert independent_random_official_ranked_prize(count) < ranking_baseline
 
 
 @pytest.mark.parametrize("count", [0, -1, True, 1.5])

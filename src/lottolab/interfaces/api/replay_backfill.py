@@ -97,6 +97,22 @@ class OfficialRankingRow(BaseModel):
     exact_expectation: float | None
     structural_gain: float | None
     predictive_gain: float | None
+    structural_parent_id: str | None = Field(
+        default=None,
+        description="For a structural (_layout) row, the original strategy it rearranges.",
+    )
+    structural_variant_id: str | None = Field(
+        default=None,
+        description="For an original row, its structural (_layout) version in this ranking.",
+    )
+    original_rate: float | None = Field(
+        default=None,
+        description="For a structural row, the original strategy's win rate in this window.",
+    )
+    original_evaluated: int | None = Field(
+        default=None,
+        description="For a structural row, the original strategy's evaluated periods.",
+    )
     predictive_gain_ci_low: float | None = Field(
         default=None,
         description="95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only.",

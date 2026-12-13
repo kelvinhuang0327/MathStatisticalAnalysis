@@ -63,11 +63,12 @@ def test_disjoint_layouts_are_disjoint_and_bounded() -> None:
 @pytest.mark.parametrize("ticket_count", sorted(SEARCHED_T539_LAYOUTS))
 def test_searched_539_layout_probability_is_exact_and_beats_baselines(ticket_count: int) -> None:
     tickets, recorded = SEARCHED_T539_LAYOUTS[ticket_count]
-    assert len(tickets) == ticket_count
+    assert len(tickets) == len({frozenset(ticket) for ticket in tickets}) == ticket_count
     for ticket in tickets:
         assert len(ticket) == len(set(ticket)) == 5
         assert all(1 <= number <= 39 for number in ticket)
     assert exact_t539_success_probability(tickets) == recorded
+    assert layout_win_probability("DAILY_539", ticket_count).best_known == recorded
     assert recorded > _random(T539_SINGLE, ticket_count)
     assert recorded >= exact_t539_success_probability(disjoint_t539(7))
 
@@ -92,7 +93,6 @@ def test_539_k9_improves_on_the_previous_layout() -> None:
     assert len(tickets) == len(set(tickets)) == 9
     assert exact_t539_success_probability(tickets) == recorded == Fraction(150244, 191919)
     assert recorded > Fraction(50080, 63973)
-    assert layout_win_probability("DAILY_539", 9).best_known == recorded
 
 
 def test_power_k9_improves_on_the_previous_layout() -> None:
@@ -104,12 +104,12 @@ def test_power_k9_improves_on_the_previous_layout() -> None:
 
 
 def test_best_known_tables_rise_with_ticket_count_and_beat_random() -> None:
+    assert set(SEARCHED_T539_LAYOUTS) == set(range(8, 21))
     previous = Fraction(0)
     for ticket_count in range(1, max(SEARCHED_T539_LAYOUTS) + 1):
         best = best_known_t539(ticket_count)
-        if best is None:
-            continue
-        assert best.probability >= previous
+        assert best is not None
+        assert best.probability > previous
         assert best.probability >= _random(T539_SINGLE, ticket_count)
         previous = best.probability
     previous = Fraction(0)

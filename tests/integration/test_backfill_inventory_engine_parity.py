@@ -7,6 +7,10 @@ from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.other_lottery_layout_replay import (
+    power_layout_bindings,
+    t539_layout_bindings,
+)
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
@@ -89,15 +93,25 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "v1.0",
         ),
     }
+    other_lottery_layouts = {
+        (lottery, b.strategy.strategy_id, b.strategy.strategy_version)
+        for lottery, bindings in (
+            (LotteryType.DAILY_539, t539_layout_bindings()),
+            (LotteryType.POWER_LOTTO, power_layout_bindings()),
+        )
+        for b in bindings
+    }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
+    assert len(other_lottery_layouts) == 51
+    assert other_lottery_layouts <= exposed
     assert len(expected_new_identities) == 26
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
     assert len(expected_new_identities & exposed) == 26
     assert len(expected_new_identities & set(engine)) == 26
-    assert len(exposed) == 211 + len(expected_new_identities)
-    assert len(exposed - expected_new_identities) == 211
+    assert len(exposed) == 211 + len(expected_new_identities) + len(other_lottery_layouts)
+    assert len(exposed - expected_new_identities - other_lottery_layouts) == 211
     for identity, binding in engine.items():
         row = rows[identity]
         assert row.backfill_native_binding is True

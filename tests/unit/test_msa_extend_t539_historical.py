@@ -6,12 +6,14 @@ import sqlite3
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import tools.msa_extend_t539_historical as extension
 import tools.run_daily539_t539_wave1 as runner
+from tools import msa_scratch_clone_guard as guard
 
 from lottolab.application.holdout import promotion
 from lottolab.infrastructure.persistence.multiwindow_success_windows_repositories import (
@@ -46,6 +48,7 @@ def _fixture(
         spec = replace(spec, adapter_factory=broken)
     monkeypatch.setattr(runner, "BIGLOTTO68_TO_T539_CROSS_LOTTERY_R2_STRATEGY_SPECS", (spec,))
     monkeypatch.setattr(extension, "SCRATCH", tmp_path)
+    monkeypatch.setattr(extension, "assert_clone_headroom", Mock())
     historical = tmp_path / "old.sqlite"
     source = tmp_path / "draws.sqlite"
     output = tmp_path / "new.sqlite"
@@ -80,6 +83,19 @@ def _fixture(
             [("DAILY_539", draw, date, json.dumps(numbers)) for draw, date, numbers in rows],
         )
     return historical, source, output
+
+
+def test_extension_rejects_insufficient_space_before_output_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    historical, source, output = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(extension, "assert_clone_headroom", guard.assert_clone_headroom)
+    monkeypatch.setattr(guard.shutil, "disk_usage", Mock(return_value=SimpleNamespace(free=0)))
+
+    with pytest.raises(guard.InsufficientScratchSpaceError):
+        extension.extend(historical, source, output, runner, extension.VERIFIED_COMMIT)
+
+    assert not output.exists()
 
 
 def test_extension_preserves_rows_and_combines_history_for_reader(

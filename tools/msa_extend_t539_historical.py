@@ -19,6 +19,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+try:
+    from tools.msa_scratch_clone_guard import assert_clone_headroom
+except ModuleNotFoundError:
+    from msa_scratch_clone_guard import assert_clone_headroom
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch")
 FIELDS = ("strategy_id", "strategy_version", "min_history", "native_ticket_count")
@@ -241,6 +246,7 @@ def _extend(
             raise ValueError("source database changed while being read")
         run_id = f"T539_EXTEND_{added[-1][0]}_{commit[:8]}"
         output.parent.mkdir(parents=True, exist_ok=True)
+        assert_clone_headroom(historical, output.parent)
         fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
         with sqlite3.connect(output) as out:

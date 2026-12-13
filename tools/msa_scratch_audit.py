@@ -188,9 +188,7 @@ def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str]]:
     return files, errors
 
 
-def _worktree_for(
-    directory: Path, worktrees: list[WorktreeState]
-) -> WorktreeState | None:
+def _worktree_for(directory: Path, worktrees: list[WorktreeState]) -> WorktreeState | None:
     matches = [tree for tree in worktrees if directory.is_relative_to(tree.path)]
     return max(matches, key=lambda tree: len(tree.path.parts)) if matches else None
 
@@ -272,8 +270,7 @@ def inspect_scratch(
                     worktree_status = "merged"
                     unmerged_worktree = False
                 scan_complete = not any(
-                    error == f"{directory}" or error.startswith(f"{directory}/")
-                    for error in errors
+                    error == f"{directory}" or error.startswith(f"{directory}/") for error in errors
                 )
                 candidate = (
                     scan_complete
@@ -324,9 +321,7 @@ def inspect_scratch(
 
     oversized_files.sort(key=lambda item: (-item["size_bytes"], item["path"]))
     oversized_directories.sort(key=lambda item: (-item["total_bytes"], item["path"]))
-    candidates = [
-        item["path"] for item in oversized_directories if item["cleanup_candidate"]
-    ]
+    candidates = [item["path"] for item in oversized_directories if item["cleanup_candidate"]]
     return {
         "scratch_root": str(scratch_root),
         "threshold_bytes": threshold_bytes,
@@ -355,7 +350,7 @@ def _copy_imports(tree: ast.Module) -> tuple[set[str], dict[str, str]]:
                     shutil_aliases.add(alias.asname or "shutil")
         elif isinstance(node, ast.ImportFrom) and node.module == "shutil":
             for alias in node.names:
-                if alias.name in {"copy", "copy2"}:
+                if alias.name in {"copy", "copy2", "copyfile", "copytree", "copyfileobj"}:
                     function_aliases[alias.asname or alias.name] = alias.name
     return shutil_aliases, function_aliases
 
@@ -367,7 +362,7 @@ def _copy_kind(
         return function_aliases.get(function.id)
     if (
         isinstance(function, ast.Attribute)
-        and function.attr in {"copy", "copy2"}
+        and function.attr in {"copy", "copy2", "copyfile", "copytree", "copyfileobj"}
         and isinstance(function.value, ast.Name)
         and function.value.id in shutil_aliases
     ):
@@ -375,18 +370,59 @@ def _copy_kind(
     return None
 
 
-def _formal_database_literals(node: ast.AST) -> set[str]:
-    found: set[str] = set()
-    for child in ast.walk(node):
-        if isinstance(child, ast.Constant) and isinstance(child.value, str):
-            filename = PurePosixPath(child.value.replace("\\", "/")).name
-            if filename in FORMAL_DATABASE_NAMES:
-                found.add(filename)
-    return found
+def _resolved_literals(node: ast.AST, bindings: dict[str, ast.AST]) -> set[str]:
+    """Follow simple local assignments; this is intentionally not full data flow."""
+    result: set[str] = set()
+    seen: set[str] = set()
+    pending = [node]
+    while pending:
+        for child in ast.walk(pending.pop()):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                result.add(child.value)
+            elif isinstance(child, ast.Name) and child.id in bindings and child.id not in seen:
+                seen.add(child.id)
+                pending.append(bindings[child.id])
+    return result
+
+
+def _local_bindings(scope: ast.AST) -> dict[str, ast.AST]:
+    bindings: dict[str, ast.AST] = {}
+    for item in ast.walk(scope):
+        if isinstance(item, ast.Assign):
+            for target in item.targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = item.value
+        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            if item.value is not None:
+                bindings[item.target.id] = item.value
+        elif isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name):
+            bindings[item.optional_vars.id] = item.context_expr
+    return bindings
+
+
+def _subprocess_copy_kind(
+    node: ast.Call, literals: set[str], modules: set[str], functions: set[str]
+) -> str | None:
+    method_names = {"run", "call", "check_call", "check_output", "Popen", "system"}
+    is_module_call = (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in method_names
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in modules
+    )
+    is_imported_call = isinstance(node.func, ast.Name) and node.func.id in functions
+    if not is_module_call and not is_imported_call:
+        return None
+    words = {word for value in literals for word in value.split()}
+    if any(PurePosixPath(word).name == "cp" for word in words):
+        return "subprocess.cp"
+    if "sqlite3" in words and any(".backup" in value for value in literals):
+        return "subprocess.sqlite3.backup"
+    return None
 
 
 def scan_code_copies(project_root: Path) -> tuple[list[dict[str, Any]], list[str], int]:
-    """AST-scan tools/ and src/lottolab/ for copies naming a formal DB file."""
+    """Find common literal/locally assigned formal DB and scratch copy patterns."""
     violations: list[dict[str, Any]] = []
     errors: list[str] = []
     scanned = 0
@@ -406,19 +442,55 @@ def scan_code_copies(project_root: Path) -> tuple[list[dict[str, Any]], list[str
                 errors.append(f"{relative}: {type(exc).__name__}")
                 continue
             shutil_aliases, function_aliases = _copy_imports(tree)
+            command_modules: set[str] = set()
+            command_functions: set[str] = set()
+            for imported in ast.walk(tree):
+                if isinstance(imported, ast.Import):
+                    command_modules.update(
+                        alias.asname or alias.name
+                        for alias in imported.names
+                        if alias.name in {"os", "subprocess"}
+                    )
+                elif isinstance(imported, ast.ImportFrom) and imported.module in {
+                    "os",
+                    "subprocess",
+                }:
+                    command_functions.update(alias.asname or alias.name for alias in imported.names)
+            parents = {
+                child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+            }
+            scope_bindings: dict[ast.AST, dict[str, ast.AST]] = {}
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
                 kind = _copy_kind(node.func, shutil_aliases, function_aliases)
+                scope: ast.AST = node
+                while scope in parents and not isinstance(
+                    scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)
+                ):
+                    scope = parents[scope]
+                if scope not in scope_bindings:
+                    scope_bindings[scope] = _local_bindings(scope)
+                bindings = scope_bindings[scope]
+                literals = _resolved_literals(node, bindings)
+                if kind is not None:
+                    kind = f"shutil.{kind}"
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "backup":
+                    kind = "sqlite3.backup"
+                else:
+                    kind = _subprocess_copy_kind(node, literals, command_modules, command_functions)
                 if kind is None:
                     continue
-                literals = _formal_database_literals(node)
-                for database_name in sorted(literals):
+                databases = {PurePosixPath(value.replace("\\", "/")).name for value in literals}
+                databases &= FORMAL_DATABASE_NAMES
+                if not databases and any("_scratch" in value for value in literals):
+                    databases.add("_scratch")
+                for database_name in sorted(databases):
                     violations.append(
                         {
                             "path": relative,
                             "line": node.lineno,
-                            "copy_function": f"shutil.{kind}",
+                            "copy_function": kind,
                             "database": database_name,
                         }
                     )

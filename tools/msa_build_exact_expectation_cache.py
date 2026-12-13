@@ -35,7 +35,7 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 REPLAY_BACKFILL_DB_ENV = "LOTTOLAB_REPLAY_BACKFILL_DB"
 PROJECT_ROOT = canonical_project_root()
 EXACT_EXPECTATION_SCHEMA = """
-CREATE TABLE exact_expectation (
+CREATE TABLE exact_any_prize_expectation (
     ticket_count INTEGER NOT NULL,
     geometry_key TEXT NOT NULL,
     numerator TEXT NOT NULL,
@@ -101,7 +101,7 @@ def _read_cache_rows(database: Path) -> dict[CacheKey, CacheValue]:
     try:
         for ticket_count, geometry_text, numerator, denominator in connection.execute(
             "SELECT ticket_count,geometry_key,numerator,denominator "
-            "FROM exact_expectation ORDER BY ticket_count,geometry_key"
+            "FROM exact_any_prize_expectation ORDER BY ticket_count,geometry_key"
         ):
             if type(ticket_count) is not int or ticket_count < 1:
                 raise ValueError("cache ticket_count must be a positive integer")
@@ -315,7 +315,7 @@ def _open_output_database(database: Path) -> sqlite3.Connection:
     else:
         connection = sqlite3.connect(database, timeout=30)
     table = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_expectation'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_any_prize_expectation'"
     ).fetchone()
     if table is None:
         other_tables = connection.execute(
@@ -323,7 +323,7 @@ def _open_output_database(database: Path) -> sqlite3.Connection:
         ).fetchone()
         if other_tables is not None:
             connection.close()
-            raise ValueError("existing output database has no exact_expectation table")
+            raise ValueError("existing output database has no exact_any_prize_expectation table")
         connection.execute(EXACT_EXPECTATION_SCHEMA)
         connection.commit()
     try:
@@ -355,7 +355,7 @@ def execute_plan(plan: CachePlan) -> int:
             else:
                 numerator, denominator = seed_value
             connection.execute(
-                "INSERT INTO exact_expectation "
+                "INSERT INTO exact_any_prize_expectation "
                 "(ticket_count,geometry_key,numerator,denominator) VALUES (?,?,?,?)",
                 (ticket_count, geometry_text, numerator, denominator),
             )

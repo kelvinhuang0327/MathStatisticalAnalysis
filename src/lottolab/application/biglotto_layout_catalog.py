@@ -8,10 +8,11 @@ probability. Nothing here reads historical draws or predicts numbers.
 
 Win definitions:
 
-* ``OFFICIAL_RANKED_PRIZE``: the formal ranking's event (頭獎 to 柒獎; 普獎, three
-  main numbers without the special number, is excluded). Computed by
-  ``replay_official_ranking.exact_portfolio_probability``.
-* ``OFFICIAL_ANY_PRIZE``: any official prize including 普獎. Computed by
+* ``OFFICIAL_RANKED_PRIZE``: 頭獎 to 柒獎; 普獎, three main numbers without the
+  special number, is excluded. Computed by
+  ``replay_official_ranking.exact_ranked_portfolio_probability``.
+* ``OFFICIAL_ANY_PRIZE``: any official prize including 普獎, the project's one
+  success definition and the formal ranking's event. Computed by
   ``research.b649_official_any_prize_exact``.
 
 "Best known" is not "proven optimal": K1-K10 under ``OFFICIAL_ANY_PRIZE`` are
@@ -37,8 +38,8 @@ from lottolab.application.biglotto_best_layout import (
 )
 from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKETS
 from lottolab.application.replay_official_ranking import (
-    exact_portfolio_probability,
-    iid_period_probability,
+    exact_ranked_portfolio_probability,
+    iid_ranked_period_probability,
     portfolio_geometry_key,
     ranking_draws,
     representative_tickets_from_geometry_key,
@@ -106,7 +107,7 @@ def exact_win_probability(tickets: Sequence[Sequence[int]], definition: str) -> 
     checked = _check_definition(definition)
     normalized = tuple(tuple(ticket) for ticket in tickets)
     if checked == OFFICIAL_RANKED_PRIZE:
-        return exact_portfolio_probability(normalized)
+        return exact_ranked_portfolio_probability(normalized)
     return _any_prize_geometry_probability(portfolio_geometry_key(normalized), len(normalized))
 
 
@@ -116,9 +117,7 @@ def random_win_probability(definition: str, ticket_count: int) -> Fraction:
     if type(ticket_count) is not int or ticket_count < 1:
         raise ValueError("ticket_count must be a positive integer")
     if checked == OFFICIAL_RANKED_PRIZE:
-        probability = iid_period_probability("BIG_LOTTO", ticket_count)
-        assert probability is not None
-        return probability
+        return iid_ranked_period_probability(ticket_count)
     return independent_random_official_any_prize(ticket_count)
 
 

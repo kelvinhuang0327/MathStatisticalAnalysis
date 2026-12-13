@@ -10,6 +10,7 @@ from typing import TypedDict, cast
 
 import pytest
 
+from lottolab.application import other_lottery_searched_layouts_r1 as r1
 from lottolab.application.other_lottery_searched_layouts import SEARCHED_T539_LAYOUTS
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.research.t539_k10_k20_layout_search_r2 import (
@@ -66,6 +67,7 @@ def test_results_exact_invariants_and_bounds() -> None:
         tickets = canonical(row["tickets"])
         assert len(tickets) == k
         p = Fraction(row["probability"])
+        assert SEARCHED_T539_LAYOUTS[k] == (tickets, p)
         assert p == Fraction(score(tickets), OUTCOMES)
         assert p == exact_t539_success_probability(tickets)
         assert p == independent_probability(tickets)
@@ -78,16 +80,18 @@ def test_results_exact_invariants_and_bounds() -> None:
         previous = p
         assert row["tickets_sha256"] == digest(tickets)
         if k < 13:
+            assert k not in r1.SEARCHED_T539_LAYOUTS
             assert row["status"] == "NEW_GAP_FILLED"
             assert row["old_probability"] is None
+            assert row["old_difference"] is None
         else:
-            old = SEARCHED_T539_LAYOUTS[k][1]
+            old = r1.SEARCHED_T539_LAYOUTS[k][1]
             old_probability = row["old_probability"]
             old_difference = row["old_difference"]
             assert old_probability is not None and old_difference is not None
             assert Fraction(old_probability) == old
-            assert Fraction(old_difference) == p - old
-            assert row["status"] == ("IMPROVED" if p > old else "UNCHANGED")
+            assert Fraction(old_difference) == p - old > 0
+            assert row["status"] == "IMPROVED"
         if k == 10:
             assert p <= Fraction(551155, 575757)
 

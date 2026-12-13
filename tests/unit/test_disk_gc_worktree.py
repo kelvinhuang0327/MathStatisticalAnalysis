@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -12,9 +13,10 @@ import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 import pytest
+from tools import msa_delete
 
 from lottolab.infrastructure import disk_gc_worktree
 
@@ -425,3 +427,191 @@ def test_plan_writer_hashes_canonical_json(tmp_path: Path, monkeypatch: pytest.M
     comparison_markdown = disk_gc_worktree._render_markdown(plan)
     assert "## R1 vs R2" in comparison_markdown
     assert "HOLD_UNPUSHED_COMMITS hits" in comparison_markdown
+
+
+def test_export_delete_list_includes_only_unheld_unprotected_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, approved, home, now = _scenario(tmp_path, monkeypatch)
+
+    merge_pending = tmp_path / "merge-pending-parent" / "merge-pending"
+    merge_pending.parent.mkdir()
+    _git(repository, "worktree", "add", "-b", "merge-pending", str(merge_pending), "main")
+    marker = merge_pending / ".task-data" / "_scratch" / "stage" / "MERGE_PENDING.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"status":"MERGE_PENDING"}\n', encoding="utf-8")
+
+    dirty = tmp_path / "dirty-parent" / "dirty"
+    dirty.parent.mkdir()
+    _git(repository, "worktree", "add", "-b", "dirty", str(dirty), "main")
+    (dirty / "code.txt").write_text("dirty\n", encoding="utf-8")
+
+    _git(repository, "switch", "-c", "unpublished")
+    (repository / "unpublished.txt").write_text("not pushed\n", encoding="utf-8")
+    _git(repository, "add", "unpublished.txt")
+    _git(repository, "commit", "-m", "unpublished")
+    unpushed = tmp_path / "unpushed-parent" / "unpushed"
+    unpushed.parent.mkdir()
+    _git(repository, "worktree", "add", "--detach", str(unpushed), "unpublished")
+
+    old_time = (now - timedelta(hours=7)).timestamp()
+    for worktree in (repository, approved, merge_pending, dirty, unpushed):
+        _age_worktree(worktree, old_time)
+
+    plan = _scan(repository, home, now)
+    output_path = tmp_path / "delete-list.txt"
+    count = disk_gc_worktree.export_delete_list(plan, output_path)
+    rows = cast(list[dict[str, object]], plan["classifications"])
+
+    assert count == 1
+    assert output_path.read_text(encoding="utf-8") == f"{approved.resolve()}\n"
+    assert _candidate_row(plan, approved)["hold_reasons"] == []
+    assert _candidate_row(plan, merge_pending)["category"] == "HOLD_PROTECTED_DATA"
+    assert _candidate_row(plan, dirty)["category"] == "HOLD_DIRTY"
+    assert _candidate_row(plan, unpushed)["category"] == "HOLD_UNPUSHED_COMMITS"
+    assert all(
+        row["realpath"] not in output_path.read_text(encoding="utf-8").splitlines()
+        for row in rows
+        if row["hold_reasons"]
+    )
+
+
+def test_export_delete_list_writes_empty_file_for_no_eligible_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output_path = tmp_path / "empty-delete-list.txt"
+
+    def empty_plan(
+        _repository: Path, _output_directory: Path, *, date_label: str
+    ) -> tuple[Path, Path, dict[str, object]]:
+        assert date_label == "20261213"
+        return (
+            tmp_path / "plan.json",
+            tmp_path / "plan.md",
+            {
+                "classifications": [],
+                "total_registered_worktrees": 0,
+                "classified_count": 0,
+                "plan_sha256": "empty-plan",
+            },
+        )
+
+    monkeypatch.setattr(disk_gc_worktree, "write_worktree_plan", empty_plan)
+
+    status = disk_gc_worktree.main(
+        [
+            "--repo",
+            str(tmp_path / "repo"),
+            "--output-dir",
+            str(tmp_path / "output"),
+            "--date-label",
+            "20261213",
+            "--export-delete-list",
+            str(output_path),
+        ]
+    )
+
+    assert status == 0
+    assert output_path.is_file()
+    assert output_path.read_bytes() == b""
+    assert '"delete_list_count": 0' in capsys.readouterr().out
+
+
+def test_exported_delete_list_is_accepted_by_msa_delete_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets = [tmp_path / "z-approved-worktree", tmp_path / "a-approved-worktree"]
+    for target in targets:
+        target.mkdir()
+    output_path = tmp_path / "delete-list.txt"
+    approved_row: dict[str, object] = {
+        "category": "APPROVE_CANDIDATE",
+        "hold_reasons": [],
+        "protected_data": False,
+        "dirty": False,
+        "locked": False,
+        "remote_state": "HEAD_AND_BRANCH_TIP_REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS",
+        "schedule_reference": [],
+        "active_process_open": False,
+        "preserve_receipt": False,
+        "active_workspace_metadata": False,
+    }
+    plan: dict[str, object] = {
+        "classifications": [
+            {**approved_row, "realpath": str(targets[0].resolve())},
+            {**approved_row, "realpath": str(targets[1].resolve())},
+            {**approved_row, "realpath": str(targets[0].resolve())},
+        ]
+    }
+    assert disk_gc_worktree.export_delete_list(plan, output_path) == 2
+    assert output_path.read_text(encoding="utf-8") == "".join(
+        f"{target.resolve()}\n" for target in sorted(targets, key=lambda item: str(item.resolve()))
+    )
+    repository = tmp_path / "preview-repository"
+    repository.mkdir()
+    tools_directory = repository / "tools"
+    tools_directory.mkdir()
+    (tools_directory / "msa_delete.py").write_text("# synthetic tool\n", encoding="utf-8")
+    protected_file = tools_directory / "protected_paths.txt"
+    protected_file.write_text("# synthetic protected paths\n", encoding="utf-8")
+    home = tmp_path / "preview-home"
+    home.mkdir()
+    runtime = msa_delete.Runtime(
+        repo=repository,
+        protected_file=protected_file,
+        home=home,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "delete-log",
+        main_checkout=repository,
+    )
+    def freshness_success(
+        _tool_name: str,
+        _args: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        return 0
+
+    monkeypatch.setattr(msa_delete, "check_main_freshness", freshness_success)
+
+    def no_recent_use(
+        _manager: msa_delete.DeleteManager,
+        _target: str,
+        *,
+        now_ns: int | None = None,
+        refresh_conversations: bool = False,
+    ) -> msa_delete.RecentUseAssessment:
+        del now_ns, refresh_conversations
+        return msa_delete.RecentUseAssessment(applicable=False)
+
+    def preview_decision(
+        _manager: msa_delete.DeleteManager, raw_target: str
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(
+            True,
+            raw_target,
+            Path(raw_target),
+            "worktree_remove",
+            0,
+            "synthetic preview only",
+        )
+
+    monkeypatch.setattr(msa_delete, "assess_recent_use", no_recent_use)
+    monkeypatch.setattr(msa_delete.DeleteManager, "evaluate", preview_decision)
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--from-list", str(output_path)],
+        runtime=runtime,
+        stdin=io.StringIO(""),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert "批次預覽" in output.getvalue()
+    assert "2 個唯一項目" in output.getvalue()
+    assert "允許 2" in output.getvalue()
+    assert "擋下 0" in output.getvalue()
+    assert all(target.is_dir() for target in targets)

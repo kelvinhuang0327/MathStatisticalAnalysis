@@ -182,6 +182,8 @@ def _measure_tree(
                 # Linked worktrees point here to shared metadata; it is not freed
                 # with the working tree and must not be traversed.
                 continue
+            if entry.name == "MERGE_PENDING.json":
+                has_protected_data = True
             try:
                 stat_result = entry.stat(follow_symlinks=False)
             except OSError:
@@ -801,6 +803,7 @@ def scan_registered_worktrees(
                 "latest_mtime": latest_mtime,
                 "category": category,
                 "hold_reasons": [f"HOLD_{reason}" for reason in ordered_reasons],
+                "protected_data": protected_data,
                 "locked": entry.locked,
                 "dirty": "DIRTY" in reasons,
                 "remote_state": remote_state,
@@ -892,6 +895,41 @@ def write_worktree_plan(
     )
     markdown_path.write_text(_render_markdown(plan), encoding="utf-8")
     return json_path, markdown_path, plan
+
+
+def export_delete_list(plan: dict[str, object], output_path: Path) -> int:
+    """Write only fully verified, unheld worktree paths for msa_delete preview."""
+    classifications_value = plan.get("classifications")
+    if not isinstance(classifications_value, list):
+        raise ValueError("worktree plan has no classifications list")
+
+    approved_paths: set[str] = set()
+    for row_value in cast(list[object], classifications_value):
+        if not isinstance(row_value, dict):
+            continue
+        row = cast(dict[str, object], row_value)
+        if (
+            row.get("category") not in {"APPROVE_CANDIDATE", "APPROVED_FOR_DELETE"}
+            or row.get("hold_reasons") != []
+            or row.get("protected_data") is not False
+            or row.get("dirty") is not False
+            or row.get("locked") is not False
+            or row.get("remote_state")
+            != "HEAD_AND_BRANCH_TIP_REACHABLE_FROM_ADVERTISED_ORIGIN_HEADS"
+            or row.get("schedule_reference") != []
+            or row.get("active_process_open") is not False
+            or row.get("preserve_receipt") is not False
+            or row.get("active_workspace_metadata") is not False
+        ):
+            continue
+        realpath = row.get("realpath")
+        if not isinstance(realpath, str) or not Path(realpath).is_absolute():
+            continue
+        approved_paths.add(os.path.normpath(realpath))
+
+    paths = sorted(approved_paths)
+    output_path.write_text("".join(f"{path}\n" for path in paths), encoding="utf-8")
+    return len(paths)
 
 
 def _render_markdown(plan: dict[str, object]) -> str:
@@ -1005,25 +1043,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--date-label", required=True)
+    parser.add_argument(
+        "--export-delete-list",
+        type=Path,
+        help="輸出無 hold 且未受保護的 worktree 絕對路徑清單供 msa_delete.py --from-list 預覽",
+    )
     args = parser.parse_args(argv)
     json_path, markdown_path, plan = write_worktree_plan(
         args.repo,
         args.output_dir,
         date_label=args.date_label,
     )
-    print(
-        json.dumps(
-            {
-                "json_path": str(json_path),
-                "markdown_path": str(markdown_path),
-                "total_registered_worktrees": plan["total_registered_worktrees"],
-                "classified_count": plan["classified_count"],
-                "plan_sha256": plan["plan_sha256"],
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-    )
+    result: dict[str, object] = {
+        "json_path": str(json_path),
+        "markdown_path": str(markdown_path),
+        "total_registered_worktrees": plan["total_registered_worktrees"],
+        "classified_count": plan["classified_count"],
+        "plan_sha256": plan["plan_sha256"],
+    }
+    if args.export_delete_list is not None:
+        result["delete_list_path"] = str(args.export_delete_list)
+        result["delete_list_count"] = export_delete_list(plan, args.export_delete_list)
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 
 

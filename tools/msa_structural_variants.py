@@ -40,6 +40,7 @@ from lottolab.application.biglotto_structural_variants import (
     structural_strategy_id,
     structural_variants,
 )
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_win_probability,
 )
@@ -86,19 +87,19 @@ def biglotto_selection_end() -> str:
 
 
 def selection_end_for(lottery: str) -> str:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "holdout_boundaries.json"
-    parsed: object = json.loads(config_path.read_text(encoding="utf-8"))
-    if not isinstance(parsed, dict):
-        raise InputError("holdout boundary configuration must be a JSON object")
-    payload = cast(dict[str, object], parsed)
-    boundary: object = payload.get(lottery)
-    if not isinstance(boundary, dict):
-        raise InputError(f"{lottery} holdout boundary is missing")
-    biglotto = cast(dict[str, object], boundary)
-    selection_end: object = biglotto.get("selection_end")
-    if not isinstance(selection_end, str) or not selection_end.isdigit():
-        raise InputError(f"{lottery} selection_end must be a numeric draw id")
-    return selection_end
+    """Last draw id an experiment may read, from the shared read-mode gate.
+
+    The holdout file is never opened here; ``draw_upper_bound`` is the one
+    place that turns it into an experiment cap.
+    """
+
+    try:
+        bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+    except ValueError as exc:
+        raise InputError(str(exc)) from exc
+    if bound is None:
+        raise InputError(f"{lottery} has no experiment read cap")
+    return str(bound)
 
 
 def _ticket(raw: object) -> tuple[int, ...]:

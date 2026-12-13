@@ -55,19 +55,19 @@ def _write_source_database(
 def _write_cache(database: Path, rows: list[tuple[int, str, str, str]]) -> None:
     with sqlite3.connect(database) as connection:
         connection.execute(
-            "CREATE TABLE exact_expectation ("
+            "CREATE TABLE exact_any_prize_expectation ("
             "ticket_count INTEGER NOT NULL,geometry_key TEXT NOT NULL,"
             "numerator TEXT NOT NULL,denominator TEXT NOT NULL,"
             "PRIMARY KEY(ticket_count,geometry_key)) WITHOUT ROWID"
         )
-        connection.executemany("INSERT INTO exact_expectation VALUES (?,?,?,?)", rows)
+        connection.executemany("INSERT INTO exact_any_prize_expectation VALUES (?,?,?,?)", rows)
 
 
 def _install_fast_probability(monkeypatch: pytest.MonkeyPatch) -> None:
     def evaluate(tickets: object, **_kwargs: object) -> object:
         ticket_count = len(tickets)  # type: ignore[arg-type]
-        value = Fraction(3629, 249711) if ticket_count == 1 else Fraction(1, 3)
-        return SimpleNamespace(official_ranked_prize=value)
+        value = Fraction(7729, 249711) if ticket_count == 1 else Fraction(1, 3)
+        return SimpleNamespace(official_any_prize=value)
 
     monkeypatch.setattr(ranking, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking, "evaluate_portfolio", evaluate)
@@ -92,7 +92,7 @@ def test_missing_geometry_cache_key_falls_back_to_exact_calculation(
     cache_path = tmp_path / "one-ticket-only.sqlite3"
     _write_cache(
         cache_path,
-        [(1, portfolio_geometry_key_json(sentinel_key), "3629", "249711")],
+        [(1, portfolio_geometry_key_json(sentinel_key), "7729", "249711")],
     )
     configure_exact_expectation_cache(cache_path)
     ranking._geometry_probability.cache_clear()
@@ -109,13 +109,13 @@ def test_missing_geometry_cache_key_falls_back_to_exact_calculation(
 def test_cache_connection_is_read_only_and_sets_query_only(tmp_path: Path) -> None:
     key = portfolio_geometry_key(((1, 2, 3, 4, 5, 6),))
     database = tmp_path / "readonly.sqlite3"
-    _write_cache(database, [(1, portfolio_geometry_key_json(key), "3629", "249711")])
+    _write_cache(database, [(1, portfolio_geometry_key_json(key), "7729", "249711")])
 
     connection = open_exact_expectation_cache_read_only(database)
     try:
         assert connection.execute("PRAGMA query_only").fetchone()[0] == 1
         with pytest.raises(sqlite3.OperationalError):
-            connection.execute("DELETE FROM exact_expectation")
+            connection.execute("DELETE FROM exact_any_prize_expectation")
     finally:
         connection.close()
 
@@ -134,7 +134,7 @@ def test_builder_preview_counts_cells_keys_and_copies_seed_values(
     one_key = portfolio_geometry_key(one_ticket)
     _write_cache(
         seed,
-        [(1, portfolio_geometry_key_json(one_key), "3629", "249711")],
+        [(1, portfolio_geometry_key_json(one_key), "7729", "249711")],
     )
 
     plan = builder.prepare_plan(source, output, seed_cache=seed, project_root=root)
@@ -150,7 +150,7 @@ def test_builder_preview_counts_cells_keys_and_copies_seed_values(
 
     assert builder.execute_plan(plan) == 2
     written = builder._read_cache_rows(output)
-    assert written[(1, portfolio_geometry_key_json(one_key))] == ("3629", "249711")
+    assert written[(1, portfolio_geometry_key_json(one_key))] == ("7729", "249711")
     assert len(written) == 2
 
 
@@ -181,7 +181,7 @@ def test_builder_resumes_from_the_last_committed_batch(
         calls += 1
         if calls > 100:
             raise RuntimeError("simulated interruption")
-        return SimpleNamespace(official_ranked_prize=Fraction(1, 3))
+        return SimpleNamespace(official_any_prize=Fraction(1, 3))
 
     monkeypatch.setattr(ranking, "evaluate_portfolio", stop_after_one_batch)
     ranking._geometry_probability.cache_clear()
@@ -198,7 +198,7 @@ def test_builder_resumes_from_the_last_committed_batch(
     def count_resumed_calculations(tickets: object, **_kwargs: object) -> object:
         nonlocal resumed_calls
         resumed_calls += 1
-        return SimpleNamespace(official_ranked_prize=Fraction(1, 3))
+        return SimpleNamespace(official_any_prize=Fraction(1, 3))
 
     monkeypatch.setattr(ranking, "evaluate_portfolio", count_resumed_calculations)
     ranking._geometry_probability.cache_clear()
@@ -240,3 +240,26 @@ def test_builder_rejects_a_seed_cache_with_a_sampled_wrong_value(
     with pytest.raises(ValueError, match="seed cache verification failed"):
         builder.prepare_plan(source, output, seed_cache=seed, project_root=root)
     assert not output.exists()
+
+
+def test_ranked_prize_cache_from_before_the_any_prize_switch_is_rejected(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "ranked-prize.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE exact_expectation ("
+            "ticket_count INTEGER NOT NULL,geometry_key TEXT NOT NULL,"
+            "numerator TEXT NOT NULL,denominator TEXT NOT NULL,"
+            "PRIMARY KEY(ticket_count,geometry_key)) WITHOUT ROWID"
+        )
+    with pytest.raises(ValueError, match="exact_any_prize_expectation"):
+        open_exact_expectation_cache_read_only(database)
+
+
+def test_one_ticket_sentinel_is_the_any_prize_probability(tmp_path: Path) -> None:
+    key = portfolio_geometry_key(((1, 2, 3, 4, 5, 6),))
+    database = tmp_path / "ranked-values.sqlite3"
+    _write_cache(database, [(1, portfolio_geometry_key_json(key), "3629", "249711")])
+    with pytest.raises(ValueError, match="sentinel"):
+        open_exact_expectation_cache_read_only(database)

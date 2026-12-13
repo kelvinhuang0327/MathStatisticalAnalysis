@@ -8,7 +8,7 @@ from typing import Annotated
 import typer
 
 from lottolab.application.biglotto_best_layout import remap_to_best_layout
-from lottolab.application.replay_official_ranking import exact_portfolio_probability
+from lottolab.application.replay_official_ranking import exact_ranked_portfolio_probability
 
 
 def _parse_tickets(values: list[str]) -> tuple[tuple[int, ...], ...]:
@@ -39,8 +39,8 @@ def biglotto_best_layout_command(
     try:
         original = _parse_tickets(ticket)
         rearranged = remap_to_best_layout(original)
-        before_probability = exact_portfolio_probability(original)
-        after_probability = exact_portfolio_probability(rearranged)
+        before_probability = exact_ranked_portfolio_probability(original)
+        after_probability = exact_ranked_portfolio_probability(rearranged)
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--ticket") from exc
 

@@ -13,7 +13,7 @@ from lottolab.application.biglotto_best_layout import (
     remap_to_best_layout,
 )
 from lottolab.application.replay_official_ranking import (
-    exact_portfolio_probability,
+    exact_ranked_portfolio_probability,
     portfolio_geometry_key,
 )
 from lottolab.interfaces.cli.main import app
@@ -26,7 +26,7 @@ def test_best_layout_probabilities_match_exact_probability() -> None:
     assert set(BEST_LAYOUT_TICKETS) == set(BEST_LAYOUT_SUCCESS_PROBABILITIES)
     for ticket_count, tickets in BEST_LAYOUT_TICKETS.items():
         assert len(tickets) == ticket_count
-        assert exact_portfolio_probability(tickets) == (
+        assert exact_ranked_portfolio_probability(tickets) == (
             BEST_LAYOUT_SUCCESS_PROBABILITIES[ticket_count]
         )
 

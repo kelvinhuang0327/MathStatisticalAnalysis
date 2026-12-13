@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from lottolab.application import replay_official_ranking as ranking
-from lottolab.research.b649_official_ranked_prize_exact import evaluate_portfolio
+from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
 ORACLE = Path(__file__).parents[1] / "fixtures/ranking_two_columns/oracle.json"
 
@@ -115,12 +115,8 @@ def test_oracle_through_aggregate(monkeypatch: pytest.MonkeyPatch) -> None:
         for period in periods:
             ref = expected_cell[(row["strategy_id"], period.target_draw_id)]
             assert period.exact_expectation == Fraction(ref["exact_expectation"])
-            if (
-                row["strategy_id"] == "research_conditional_transfer_entropy_k2"
-                and ref["date"] == "2026-11-03"
-            ):
-                assert ref["stored_combination_success"] is True
-                assert period.success is False
+            # The stored per-cell result already counted 普獎; the ranking now agrees.
+            assert period.success is ref["stored_combination_success"]
 
 
 def test_geometry_cache_random_and_renumbering() -> None:
@@ -134,7 +130,7 @@ def test_geometry_cache_random_and_renumbering() -> None:
             else:
                 tickets.append(tuple(sorted(rng.sample(range(1, 50), 6))))
         portfolio = tuple(tickets)
-        exact = evaluate_portfolio(portfolio, draws=draws).official_ranked_prize
+        exact = evaluate_portfolio(portfolio, draws=draws).official_any_prize
         assert ranking.exact_portfolio_probability(portfolio) == exact
         permutation = list(range(1, 50))
         rng.shuffle(permutation)
@@ -275,7 +271,7 @@ def test_all_two_ticket_overlaps() -> None:
         tickets = (first, second)
         assert (
             ranking.exact_portfolio_probability(tickets)
-            == evaluate_portfolio(tickets, draws=draws).official_ranked_prize
+            == evaluate_portfolio(tickets, draws=draws).official_any_prize
         )
 
 

@@ -86,9 +86,14 @@ def count_sets_within_caps(
     return sum(ways for (_, drawn), ways in states.items() if drawn == pick)
 
 
-def independent_win_probability(lottery: str, tickets: Sequence[Ticket]) -> Fraction:
-    """Exact chance that at least one ticket wins any official prize."""
-    rules = RULES[lottery]
+def independent_win_probability(
+    lottery: str, tickets: Sequence[Ticket], rules: Rules | None = None
+) -> Fraction:
+    """Exact chance that at least one ticket wins any official prize.
+
+    ``rules`` may shrink the number pool, so tests can compare with brute force.
+    """
+    rules = rules or RULES[lottery]
     mains = [main for main, _ in tickets]
     if lottery == "BIG_LOTTO":
         losing = count_sets_within_caps(rules.numbers, mains, 7, [2] * len(mains))
@@ -145,7 +150,8 @@ def percent_text(value: Fraction) -> str:
     return f"{whole // 10**4}.{whole % 10**4:04d}%"
 
 
-def _catalog_probability(lottery: str, ticket_count: int) -> Fraction:
+def catalog_probability(lottery: str, ticket_count: int) -> Fraction:
+    """Best-known exact probability the catalog stores for one ticket count."""
     from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
     from lottolab.application.other_lottery_layout_search import (
         best_known_power,
@@ -193,7 +199,7 @@ def verify_function(runs: int, max_k: int) -> dict[str, dict[int, Cell]]:
     for lottery in RULES:
         report[lottery] = {}
         for ticket_count in range(1, max_k + 1):
-            catalog = _catalog_probability(lottery, ticket_count)
+            catalog = catalog_probability(lottery, ticket_count)
             expected_random = independent_random_probability(lottery, ticket_count)
             cell = Cell()
             for seed in range(runs):
@@ -222,7 +228,7 @@ def verify_cli(counts: Sequence[int], seeds: Sequence[int]) -> list[dict[str, ob
     script = str(ROOT / "tools" / "msa_next_tickets.py")
     for lottery in RULES:
         for ticket_count in counts:
-            catalog = _catalog_probability(lottery, ticket_count)
+            catalog = catalog_probability(lottery, ticket_count)
             for seed in [*seeds, None]:
                 base = [
                     sys.executable,

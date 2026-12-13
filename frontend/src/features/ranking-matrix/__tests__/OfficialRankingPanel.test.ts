@@ -75,9 +75,8 @@ it('switches lottery and window and displays Power Lotto success-rate results', 
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.text()).toContain('依現行獎規計算')
-  expect(wrapper.text()).toContain('成功從柒獎起：中 4 個主號以上（不論特別號），或中 2–3 個主號且特別號在同一張票')
-  expect(wrapper.text()).toContain('中 4 個主號以上')
-  expect(wrapper.text()).toContain('不含普獎（中 3 個主號但未中特別號）')
+  expect(wrapper.text()).toContain('一期中任一注中任何一個獎（含普獎）就算成功：中 3 個主號以上（不論特別號），或中 2 個主號且特別號在同一張票')
+  expect(wrapper.text()).not.toContain('不含普獎')
   expect(wrapper.text()).toContain('歷史獎規變更未追溯')
   expect(wrapper.text()).toContain('未登記')
   expect(wrapper.text()).toContain('100.00%')
@@ -261,4 +260,38 @@ it('omits the family verdict when an older server sends none', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+})
+
+it('shows structural versions by default and the replaced originals on request', async () => {
+  const base = { registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 3, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 2, missing: 0, unknown: 0, baseline: .1, delta: .4, unknown_reason: null }
+  const items = [
+    { ...base, strategy_id: 'p_layout', strategy_name: 'P 結構版', rate: .5, rank: 1,
+      structural_parent_id: 'p', structural_variant_id: null, original_rate: .25, original_evaluated: 2 },
+    { ...base, strategy_id: 'p', strategy_name: 'P', rate: .25, rank: 2,
+      structural_parent_id: null, structural_variant_id: 'p_layout', original_rate: null, original_evaluated: null },
+    { ...base, strategy_id: 'q', strategy_name: 'Q', rate: .2, rank: 3 },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  let rows = wrapper.findAll('tbody tr')
+  expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'Q'])
+  expect(rows[0]?.get('[data-testid="structural-original"]').text()).toBe('結構版；原版 p 同窗口成功率 25.00%（2 期）')
+  const toggle = wrapper.get('[data-testid="show-replaced-originals"]')
+  expect(toggle.element.parentElement?.textContent).toContain('也顯示有結構版的原版（1 列）')
+
+  await toggle.setValue(true)
+  rows = wrapper.findAll('tbody tr')
+  expect(rows).toHaveLength(3)
+  expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
+})
+
+it('hides the original toggle when no row has a structural version', async () => {
+  const item = { strategy_id: 's', strategy_name: 's', registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', ticket_count: 5, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 1, missing: 0, unknown: 0, rate: 1, baseline: .1, delta: .9, rank: 1, unknown_reason: null }
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [item] }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('[data-testid="show-replaced-originals"]').exists()).toBe(false)
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
 })

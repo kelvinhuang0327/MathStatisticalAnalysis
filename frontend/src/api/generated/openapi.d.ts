@@ -4469,6 +4469,10 @@ export interface components {
           "exact_expectation": number | null
           "structural_gain": number | null
           "predictive_gain": number | null
+          "structural_parent_id"?: string | null
+          "structural_variant_id"?: string | null
+          "original_rate"?: number | null
+          "original_evaluated"?: number | null
           "predictive_gain_ci_low"?: number | null
           "predictive_gain_ci_high"?: number | null
           "predictive_gain_p_value"?: number | null

@@ -52,7 +52,7 @@ def test_closed_draw_date_is_read_from_cli_parameter(tmp_path: Path) -> None:
             "2026-12-25",
         ],
         now=datetime(2026, 12, 23, 12, tzinfo=TAIPEI),
-        draw_loader=lambda _database: draws,
+        draw_loader=lambda _database, _lottery: draws,
         record_runner=command.extend,
     )
 
@@ -80,7 +80,7 @@ def test_draw_date_at_or_after_2000_refuses_to_write(
             str(tmp_path / "forward.jsonl"),
         ],
         now=datetime(2026, 1, 9, hour, minute, tzinfo=TAIPEI),
-        draw_loader=lambda _database: (_draw("115000099", date(2026, 1, 6)),),
+        draw_loader=lambda _database, _lottery: (_draw("115000099", date(2026, 1, 6)),),
         record_runner=record_runner,
     )
 

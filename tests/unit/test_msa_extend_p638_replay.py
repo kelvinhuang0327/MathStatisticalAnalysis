@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from tools import msa_extend_p638_replay as extension
+from tools import msa_scratch_clone_guard as guard
 
 from lottolab.application.holdout import promotion
 from lottolab.research import powerlotto_wave1
@@ -24,6 +25,25 @@ class Draw:
     main_numbers: tuple[int, ...]
     second_number: int
     source_reference: str = "test"
+
+
+def test_copy_replay_gates_space_before_creating_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, output = tmp_path / "source.sqlite3", tmp_path / "output.sqlite3"
+    with sqlite3.connect(source) as db:
+        db.execute("CREATE TABLE example (value INTEGER)")
+        db.execute("INSERT INTO example VALUES (42)")
+    monkeypatch.setattr(guard.shutil, "disk_usage", Mock(return_value=SimpleNamespace(free=0)))
+    with pytest.raises(guard.InsufficientScratchSpaceError):
+        extension.copy_replay(source, output)
+    assert not output.exists()
+    monkeypatch.setattr(
+        guard.shutil, "disk_usage", Mock(return_value=SimpleNamespace(free=20 * 1024**3))
+    )
+    extension.copy_replay(source, output)
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT value FROM example").fetchone() == (42,)
 
 
 class Wave:

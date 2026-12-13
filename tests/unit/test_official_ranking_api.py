@@ -428,7 +428,7 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
                 0.0,
                 float(1 - Fraction(15490, 131461)),
             )
-    # General Prize (three main hits without special) is outside the event.
+    # General Prize (three main hits without special) counts as a win.
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE replay_backfill_tickets SET main_numbers_json=? WHERE cell_identity='b'",
@@ -445,7 +445,7 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
     )
     assert general_response.status_code == 200
     general = general_response.json()["items"][0]
-    assert (general["successes"], general["evaluated"]) == (0, 1)
+    assert (general["successes"], general["evaluated"]) == (1, 1)
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE replay_backfill_tickets SET main_numbers_json=? WHERE cell_identity='b'",
@@ -1085,8 +1085,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     app.include_router(api_module.create_replay_backfill_router(store))
     client = TestClient(app)
     single_ticket_probability = Fraction(
-        sum(comb(6, matches) * comb(43, 6 - matches) * 43 for matches in (4, 5, 6))
-        + comb(6, 3) * comb(43, 3) * 3
+        sum(comb(6, matches) * comb(43, 6 - matches) * 43 for matches in (3, 4, 5, 6))
         + comb(6, 2) * comb(43, 4) * 4,
         comb(49, 6) * 43,
     )
@@ -1143,6 +1142,8 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     "rate",
                     "delta",
                     "predictive_gain",
+                    # Follows the shrunk predictive gain, which moves with one more win.
+                    "zero_predictive_gain",
                     *RELIABILITY_FIELDS,
                 }
                 assert {k: v for k, v in old.items() if k not in allowed} == {
@@ -1934,17 +1935,17 @@ def _one_ticket_ranking_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def _write_one_ticket_expectation_cache(
-    database: Path, numerator: str = "3629", denominator: str = "249711"
+    database: Path, numerator: str = "7729", denominator: str = "249711"
 ) -> None:
     with sqlite3.connect(database) as connection:
         connection.execute(
-            "CREATE TABLE exact_expectation ("
+            "CREATE TABLE exact_any_prize_expectation ("
             "ticket_count INTEGER NOT NULL,geometry_key TEXT NOT NULL,"
             "numerator TEXT NOT NULL,denominator TEXT NOT NULL,"
             "PRIMARY KEY(ticket_count,geometry_key)) WITHOUT ROWID"
         )
         connection.execute(
-            "INSERT INTO exact_expectation VALUES (1,'[[0,43],[1,6]]',?,?)",
+            "INSERT INTO exact_any_prize_expectation VALUES (1,'[[0,43],[1,6]]',?,?)",
             (numerator, denominator),
         )
 
@@ -1963,7 +1964,7 @@ def test_official_ranking_response_is_identical_with_persistent_expectation_cach
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2005,7 +2006,7 @@ def test_official_ranking_ignores_wrong_one_ticket_cache_value(
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2017,7 +2018,7 @@ def test_official_ranking_ignores_wrong_one_ticket_cache_value(
         )
         assert response.status_code == 200, response.text
         row = response.json()["items"][0]
-        assert row["exact_expectation"] == pytest.approx(float(Fraction(3629, 249711)))
+        assert row["exact_expectation"] == pytest.approx(float(Fraction(7729, 249711)))
         assert calls == 1
     finally:
         ranking_module.configure_exact_expectation_cache(None)
@@ -2035,7 +2036,7 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
     with sqlite3.connect(path) as connection:
         if bad_schema == "wrong_columns":
             connection.execute(
-                "CREATE TABLE exact_expectation(ticket_count INTEGER,geometry_key TEXT)"
+                "CREATE TABLE exact_any_prize_expectation(ticket_count INTEGER,geometry_key TEXT)"
             )
     ranking_module._geometry_probability.cache_clear()
     calls = 0
@@ -2043,7 +2044,7 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_ranked_prize=Fraction(3629, 249711))
+        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2055,7 +2056,7 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
         )
         assert response.status_code == 200, response.text
         assert response.json()["items"][0]["exact_expectation"] == pytest.approx(
-            float(Fraction(3629, 249711))
+            float(Fraction(7729, 249711))
         )
         assert calls == 1
     finally:

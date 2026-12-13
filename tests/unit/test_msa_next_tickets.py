@@ -1,0 +1,92 @@
+"""The next-tickets tool keeps the best-known exact win probability."""
+
+from __future__ import annotations
+
+import json
+import random
+
+import pytest
+from tools import msa_next_tickets as tool
+
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.other_lottery_layout_search import best_known_power, best_known_t539
+
+
+@pytest.mark.parametrize("ticket_count", [1, 2, 3, 5])
+@pytest.mark.parametrize("lottery", tool.LOTTERIES)
+def test_relabeled_tickets_keep_the_best_known_probability(lottery: str, ticket_count: int) -> None:
+    result = tool.next_tickets(lottery, ticket_count, random.Random(7))
+    assert len(result.tickets) == ticket_count
+    assert tool.exact_probability(lottery, result.tickets) == result.probability
+    if lottery == "BIG_LOTTO":
+        choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+    elif lottery == "DAILY_539":
+        choice = best_known_t539(ticket_count)
+    else:
+        choice = best_known_power(ticket_count)
+    assert choice is not None
+    assert result.probability == choice.probability
+    assert result.probability >= result.random_probability
+    size = {"BIG_LOTTO": 6, "DAILY_539": 5, "POWER_LOTTO": 6}[lottery]
+    for main, zone in result.tickets:
+        assert len(set(main)) == len(main) == size
+        assert all(1 <= number <= tool.MAIN_NUMBERS[lottery] for number in main)
+        assert (zone is None) is (lottery != "POWER_LOTTO")
+        if zone is not None:
+            assert 1 <= zone <= 8
+
+
+def test_the_seed_repeats_and_different_seeds_change_the_numbers() -> None:
+    first = tool.next_tickets("DAILY_539", 4, random.Random(1))
+    again = tool.next_tickets("DAILY_539", 4, random.Random(1))
+    other = tool.next_tickets("DAILY_539", 4, random.Random(2))
+    assert first.tickets == again.tickets
+    assert first.tickets != other.tickets
+    assert first.probability == other.probability
+
+
+def test_relabeling_preserves_the_layout_shape() -> None:
+    choice = best_known_power(5)
+    assert choice is not None
+    tickets = tuple((main, zone) for main, zone in choice.tickets)
+    relabeled = tool.relabel("POWER_LOTTO", tickets, random.Random(3))
+
+    def overlaps(rows: tuple[tool.Ticket, ...]) -> list[int]:
+        return sorted(
+            len(set(a[0]) & set(b[0])) for i, a in enumerate(rows) for b in rows[i + 1 :]
+        )
+
+    assert overlaps(relabeled) == overlaps(tickets)
+    assert len({zone for _, zone in relabeled}) == len({zone for _, zone in tickets})
+
+
+def test_rejects_unknown_counts_and_lotteries() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        tool.next_tickets("BIG_LOTTO", 0, random.Random(0))
+    with pytest.raises(ValueError, match="unknown lottery"):
+        tool.next_tickets("LOTTO_X", 2, random.Random(0))
+    with pytest.raises(ValueError, match="no known layout"):
+        tool.next_tickets("POWER_LOTTO", 13, random.Random(0))
+
+
+def test_cli_json_and_list(capsys: pytest.CaptureFixture[str]) -> None:
+    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "2", "--seed", "5", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ticket_count"] == 2
+    assert len(payload["tickets"]) == 2
+    assert payload["win_percent"] > payload["random_percent"]
+
+    assert tool.main(["--lottery", "DAILY_539", "--list"]) == 0
+    counts = json.loads(capsys.readouterr().out)["ticket_counts"]
+    assert counts[:3] == [1, 2, 3]
+
+    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "13"]) == 2
+    assert "no known layout" in capsys.readouterr().err
+
+
+def test_cli_text_names_the_win_chance(capsys: pytest.CaptureFixture[str]) -> None:
+    assert tool.main(["--lottery", "BIG_LOTTO", "--k", "2", "--seed", "9"]) == 0
+    text = capsys.readouterr().out
+    assert "大樂透 2 注" in text
+    assert "一期至少中一個獎的機率" in text
+    assert len([line for line in text.splitlines() if line.strip()[:2].rstrip(".").isdigit()]) == 2

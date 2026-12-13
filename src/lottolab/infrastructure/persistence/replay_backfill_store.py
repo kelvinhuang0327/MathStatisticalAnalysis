@@ -550,10 +550,20 @@ def load_draw_snapshot(
 
 
 class SQLiteBackfillStore:
-    def __init__(self, database: Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        database: Path,
+        *,
+        read_only: bool = False,
+        ranking_read_mode: DrawReadMode = DrawReadMode.STANDARD,
+    ) -> None:
         # Construction and OpenAPI generation do not touch the database.
         self.database = database
         self.read_only = read_only
+        resolved_mode = DrawReadMode(ranking_read_mode)
+        if resolved_mode not in (DrawReadMode.STANDARD, DrawReadMode.EXPERIMENT):
+            raise ValueError("ranking cannot use promotion read mode")
+        self.ranking_read_mode = resolved_mode
 
     @contextmanager
     def official_ranking_data(
@@ -615,6 +625,44 @@ class SQLiteBackfillStore:
             connection.execute("PRAGMA temp_store=MEMORY")
             connection.execute("BEGIN")
             try:
+                upper_bound = (
+                    draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+                    if self.ranking_read_mode is DrawReadMode.EXPERIMENT
+                    else None
+                )
+                safe_run_ids: set[str] | None = None
+                if upper_bound is not None:
+                    # Check identities inside SQLite before fetching a manifest:
+                    # manifests can embed both target and history outcomes.
+                    safe_run_ids = {
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT run_id FROM replay_backfill_runs WHERE "
+                            "CASE WHEN json_valid(manifest_json) THEN "
+                            "json_extract(manifest_json,'$.lottery_type')=? "
+                            "AND json_type(manifest_json,'$.target_draw_ids')='array' "
+                            "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,"
+                            "'$.target_draw_ids') WHERE typeof(value)!='text' OR value='' "
+                            "OR value GLOB '*[^0-9]*' OR CAST(value AS INTEGER)>?) "
+                            "AND (json_type(manifest_json,'$.targets') IS NULL OR "
+                            "json_type(manifest_json,'$.targets')='array') "
+                            "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,'$.targets') "
+                            "WHERE json_type(value,'$.draw_number') IS NOT 'text' OR "
+                            "json_extract(value,'$.draw_number')='' OR "
+                            "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+                            "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+                            "AND (json_type(manifest_json,'$.source_targets') IS NULL OR "
+                            "json_type(manifest_json,'$.source_targets')='array') "
+                            "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,"
+                            "'$.source_targets') WHERE "
+                            "json_type(value,'$.draw_number') IS NOT 'text' "
+                            "OR json_extract(value,'$.draw_number')='' OR "
+                            "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+                            "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+                            "ELSE 0 END",
+                            (lottery_type, upper_bound, upper_bound, upper_bound),
+                        )
+                    }
                 # A run can store source history in targets; its manifest defines
                 # the actual evaluation IDs. Never treat source history as missing.
                 manifest_ids: dict[str, set[str]] = {}
@@ -640,9 +688,21 @@ class SQLiteBackfillStore:
                     if reason not in errors:
                         errors.append(reason)
 
-                for run_id, raw_manifest, stored_expected_cells in connection.execute(
-                    "SELECT run_id,manifest_json,expected_cells FROM replay_backfill_runs"
-                ):
+                if safe_run_ids is None:
+                    manifest_rows = connection.execute(
+                        "SELECT run_id,manifest_json,expected_cells FROM replay_backfill_runs"
+                    )
+                else:
+                    manifest_rows = (
+                        row
+                        for safe_id in sorted(safe_run_ids)
+                        for row in connection.execute(
+                            "SELECT run_id,manifest_json,expected_cells "
+                            "FROM replay_backfill_runs WHERE run_id=?",
+                            (safe_id,),
+                        )
+                    )
+                for run_id, raw_manifest, stored_expected_cells in manifest_rows:
                     try:
                         manifest: JsonObject = json.loads(raw_manifest)
                         if manifest.get("lottery_type") != lottery_type:
@@ -771,11 +831,17 @@ class SQLiteBackfillStore:
                         matrix_error(run_id, "invalid_manifest_json")
                         continue
                 source: dict[tuple[str, str], JsonObject] = {}
+                target_bound = (
+                    " AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
+                    "AND CAST(target_draw_id AS INTEGER)<=?"
+                    if upper_bound is not None
+                    else ""
+                )
                 for row in connection.execute(
                     "SELECT run_id,target_draw_id,target_draw_date,actual_main_numbers_json,"
                     "actual_special_numbers_json,source_identity FROM replay_backfill_targets "
-                    "WHERE lottery_type=?",
-                    (lottery_type,),
+                    "WHERE lottery_type=?" + target_bound,
+                    (lottery_type,) if upper_bound is None else (lottery_type, upper_bound),
                 ):
                     run_id, draw_id, draw_date, main, special, source_identity = row
                     if draw_id in manifest_ids.get(run_id, set()):
@@ -1032,15 +1098,26 @@ class SQLiteBackfillStore:
                         "SELECT run_id,cell_identity FROM replay_backfill_run_cells"
                     ):
                         linked_ids.add(cell_id)
-                        run_ids.add(run_id)
+                        if safe_run_ids is None or run_id in safe_run_ids:
+                            run_ids.add(run_id)
                     run_ids.update(manifest_ids)
+                    cell_bound = (
+                        " AND c.target_draw_id<>'' "
+                        "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                        "AND CAST(c.target_draw_id AS INTEGER)<=?"
+                        if upper_bound is not None
+                        else ""
+                    )
+                    cell_parameters = (
+                        (lottery_type,) if upper_bound is None else (lottery_type, upper_bound)
+                    )
                     for row in connection.execute(
                         "SELECT c.cell_identity,NULL,c.strategy_id,c.strategy_version,"
                         "c.execution_version,c.dataset_identity,c.target_draw_id,"
                         "c.target_draw_date,c.execution_status,c.payload_json "
                         "FROM replay_backfill_cells c "
-                        "NOT INDEXED WHERE c.lottery_type=?",
-                        (lottery_type,),
+                        "NOT INDEXED WHERE c.lottery_type=?" + cell_bound,
+                        cell_parameters,
                     ):
                         if row[0] in linked_ids:
                             continue
@@ -1077,8 +1154,9 @@ class SQLiteBackfillStore:
                             "c.target_draw_date,c.execution_status,c.payload_json "
                             "FROM replay_backfill_run_cells rc "
                             "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-                            "WHERE rc.run_id=? AND c.lottery_type=? ORDER BY rc.cell_identity",
-                            (run_id, lottery_type),
+                            "WHERE rc.run_id=? AND c.lottery_type=?" + cell_bound
+                            + " ORDER BY rc.cell_identity",
+                            (run_id, *cell_parameters),
                         )
                         for row in rows:
                             cell_id = row[0]
@@ -1163,8 +1241,13 @@ class SQLiteBackfillStore:
                                 "ON t.cell_identity=c.cell_identity "
                                 "WHERE rc.run_id=? AND c.lottery_type=? "
                                 f"AND c.target_draw_id IN ({target_placeholders}) "
-                                "ORDER BY rc.cell_identity,t.ticket_position",
-                                (run_id, lottery_type, *target_chunk),
+                                + cell_bound
+                                + " ORDER BY rc.cell_identity,t.ticket_position",
+                                (
+                                    (run_id, lottery_type, *target_chunk)
+                                    if upper_bound is None
+                                    else (run_id, lottery_type, *target_chunk, upper_bound)
+                                ),
                             )
                             yield from emit_joined_cells(cursor, run_id)
 
@@ -1412,9 +1495,25 @@ class SQLiteBackfillStore:
                             1,
                             len(manifest.get("targets", [])),
                             source.get("training_status", "UNKNOWN"),
-                            source.get("fingerprint", strategy.get("fingerprint") or ""),
+                            source.get("source_identity")
+                            or source.get("fingerprint")
+                            or strategy.get("fingerprint")
+                            or "",
                         ),
                     )
+                expected_inventory = {
+                    (strategy["strategy_id"], strategy["strategy_version"])
+                    for strategy in manifest.get("strategies", [])
+                }
+                actual_inventory = set(
+                    connection.execute(
+                        "SELECT strategy_id,strategy_version FROM "
+                        "replay_backfill_strategy_inventory WHERE run_id=? AND lottery_type=?",
+                        (manifest["run_id"], lottery_type),
+                    )
+                )
+                if actual_inventory != expected_inventory:
+                    raise ValueError("run strategy inventory does not match its manifest")
                 source_identity = manifest["dataset_identity"]
                 connection.execute(
                     "INSERT OR IGNORE INTO replay_backfill_sources VALUES(?,?,?,?,?,0)",
@@ -1457,6 +1556,9 @@ class SQLiteBackfillStore:
     ) -> dict[tuple[str, str, str, str, str, str], JsonObject]:
         """Find cells by the database's six-column natural key."""
         if not keys:
+            return {}
+        database = validate_database_path(self.database)
+        if not database.exists() or database.stat().st_size == 0:
             return {}
         columns = (
             "lottery_type",
@@ -1820,14 +1922,20 @@ class SQLiteBackfillStore:
             else ("COMPLETED" if valid == expected else "FINISHED_WITH_GAPS"),
         }
 
-    def list_runs(self, lottery_type: str | None = None) -> list[JsonObject]:
+    def list_runs(
+        self, lottery_type: str | None = None, *, run_ids: tuple[str, ...] | None = None
+    ) -> list[JsonObject]:
         """List persisted run identities without scanning replay cells."""
+        # Filter before fetching manifests, which can include draw outcomes.
+        scope = "" if run_ids is None else "WHERE run_id IN (SELECT value FROM json_each(?)) "
+        parameters = () if run_ids is None else (json.dumps(run_ids),)
         with self._connect() as connection:
             run_rows = cast(
                 list[tuple[str, str, int, str]],
                 connection.execute(
                     "SELECT run_id,manifest_json,expected_cells,created_at "
-                    "FROM replay_backfill_runs ORDER BY created_at DESC,run_id"
+                    "FROM replay_backfill_runs " + scope + "ORDER BY created_at DESC,run_id",
+                    parameters,
                 ).fetchall(),
             )
             source_rows = cast(
@@ -1835,7 +1943,8 @@ class SQLiteBackfillStore:
                 connection.execute(
                     "SELECT run_id,source_identity,source_kind,source_locator,source_hash,"
                     "artifact_only FROM replay_backfill_sources "
-                    "ORDER BY run_id,source_identity"
+                    + scope + "ORDER BY run_id,source_identity",
+                    parameters,
                 ).fetchall(),
             )
 

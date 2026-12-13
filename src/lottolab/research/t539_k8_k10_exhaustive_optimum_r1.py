@@ -229,10 +229,14 @@ def _chunks(items: Sequence[Structure], parts: int) -> list[Sequence[Structure]]
 
 
 def enumerate_classes(
-    ticket_count: int, *, workers: int = 1, log: bool = False
+    ticket_count: int, *, workers: int = 1, log: bool = False, extra: int | None = None
 ) -> dict[CanonKey, FinalClass]:
-    """One representative (with its loss) per isomorphism class of full structures."""
-    extra = extra_copies(ticket_count)
+    """One representative (with its loss) per isomorphism class of full structures.
+
+    ``extra`` overrides the total weight ``5K - 39`` (tests on small cases only).
+    """
+    if extra is None:
+        extra = extra_copies(ticket_count)
     if extra == 0:
         empty: Structure = ()
         return {(): FinalClass(empty, losing_draws(empty, ticket_count))}
@@ -415,6 +419,10 @@ def build_certificate(counts: Sequence[int], *, workers: int, log: bool) -> dict
         "task_id": "T539_K8_K10_EXHAUSTIVE_OPTIMUM_R1",
         "event": "ANY_OFFICIAL_PRIZE",
         "draw_count": DRAWS,
+        "reduction": "exchange lemma: some optimum uses all 39 numbers; classes are "
+        "multi-hypergraphs of shared numbers on the K tickets, sum(size - 1) = 5K - 39, "
+        "at most five numbers per ticket, up to ticket relabelling",
+        "method_credit": "K=9 method of t539_k9_exhaustive_optimum_r1 (PR #686), generalised",
         "counts": entries,
         "check_command": CHECK_COMMAND,
     }

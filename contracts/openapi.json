@@ -18464,6 +18464,54 @@
             ],
             "title": "Predictive Gain"
           },
+          "structural_parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structural Parent Id",
+            "description": "For a structural (_layout) row, the original strategy it rearranges."
+          },
+          "structural_variant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structural Variant Id",
+            "description": "For an original row, its structural (_layout) version in this ranking."
+          },
+          "original_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Rate",
+            "description": "For a structural row, the original strategy's win rate in this window."
+          },
+          "original_evaluated": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Evaluated",
+            "description": "For a structural row, the original strategy's evaluated periods."
+          },
           "predictive_gain_ci_low": {
             "anyOf": [
               {

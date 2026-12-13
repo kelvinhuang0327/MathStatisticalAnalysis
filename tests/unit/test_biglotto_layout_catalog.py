@@ -23,9 +23,11 @@ from lottolab.application.biglotto_searched_layouts import SEARCHED_LAYOUT_TICKE
 from lottolab.application.replay_official_ranking import portfolio_geometry_key, ranking_draws
 from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
-# (source, exact probability) per ticket count for (RANKED, ANY). Ranked uses the
-# formal ranking event (普獎 excluded); ANY includes 普獎.
-EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]] = {
+# (source, exact probability) for RANKED (普獎 excluded) and ANY (普獎 included).
+type LayoutPins = tuple[tuple[str, Fraction], tuple[str, Fraction]]
+
+# The R1 replay test imports these pre-R2 pins and supplies its own K11-19 values.
+EXPECTED_BEST_KNOWN: dict[int, LayoutPins] = {
     1: (
         ("disjoint", Fraction(3629, 249711)),
         ("disjoint", Fraction(7729, 249711)),
@@ -244,10 +246,54 @@ EXPECTED_BEST_KNOWN: dict[int, tuple[tuple[str, Fraction], tuple[str, Fraction]]
     ),
 }
 
+_LIVE_BEST_KNOWN: dict[int, LayoutPins] = {
+    **EXPECTED_BEST_KNOWN,
+    21: (
+        ("searched_exchange_r2", Fraction(3098696, 10737573)),
+        ("searched_exchange_r2", Fraction(46465211, 85900584)),
+    ),
+    22: (
+        ("searched_exchange_r2", Fraction(22639678, 75163011)),
+        ("searched_exchange_r2", Fraction(48042139, 85900584)),
+    ),
+    23: (
+        ("searched_exchange_r2", Fraction(7863497, 25054337)),
+        ("searched_exchange_r2", Fraction(49690339, 85900584)),
+    ),
+    24: (
+        ("searched_exchange_r2", Fraction(2230945, 6833001)),
+        ("searched_exchange_r2", Fraction(2137888, 3579191)),
+    ),
+    25: (
+        ("searched_exchange_r2", Fraction(25457035, 75163011)),
+        ("searched_exchange_r2", Fraction(52780151, 85900584)),
+    ),
+    26: (
+        ("searched_exchange_r2", Fraction(8780161, 25054337)),
+        ("searched_exchange_r2", Fraction(18038311, 28633528)),
+    ),
+    27: (
+        ("searched_exchange_r2", Fraction(27222878, 75163011)),
+        ("searched_exchange_r2", Fraction(55406191, 85900584)),
+    ),
+    28: (
+        ("searched_exchange_r2", Fraction(28106740, 75163011)),
+        ("searched_exchange_r2", Fraction(4054057, 6135756)),
+    ),
+    29: (
+        ("searched_exchange_r2", Fraction(9662979, 25054337)),
+        ("searched_exchange_r2", Fraction(58041455, 85900584)),
+    ),
+    30: (
+        ("searched_exchange_r2", Fraction(2715547, 6833001)),
+        ("searched_exchange_r2", Fraction(2471586, 3579191)),
+    ),
+}
+
 
 def test_best_known_layouts_match_pinned_exact_probabilities() -> None:
-    assert supported_ticket_counts() == tuple(sorted(EXPECTED_BEST_KNOWN))
-    for ticket_count, expected in EXPECTED_BEST_KNOWN.items():
+    assert supported_ticket_counts() == tuple(sorted(_LIVE_BEST_KNOWN))
+    for ticket_count, expected in _LIVE_BEST_KNOWN.items():
         for definition, (source, probability) in zip(WIN_DEFINITIONS, expected, strict=True):
             choice = best_known_layout(ticket_count, definition)
             assert choice is not None
@@ -258,7 +304,7 @@ def test_best_known_layouts_match_pinned_exact_probabilities() -> None:
 
 @pytest.mark.parametrize("ticket_count", range(11, 20))
 def test_exchange_layout_exact_any_prize_on_the_stored_tickets(ticket_count: int) -> None:
-    source, expected = EXPECTED_BEST_KNOWN[ticket_count][1]
+    source, expected = _LIVE_BEST_KNOWN[ticket_count][1]
     tickets = dict(SEARCHED_LAYOUT_TICKETS[ticket_count])[source]
     assert len(set(tickets)) == len(tickets) == ticket_count
     for ticket in tickets:

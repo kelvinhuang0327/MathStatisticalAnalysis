@@ -24,6 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+try:
+    from tools.msa_scratch_clone_guard import assert_clone_headroom
+except ModuleNotFoundError:
+    from msa_scratch_clone_guard import assert_clone_headroom
+
 SCRATCH_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch"
 )
@@ -63,6 +68,13 @@ def digest_file(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def copy_replay(source_path: Path, output: Path) -> None:
+    """Create the writable replay output only when full-copy space is available."""
+    assert_clone_headroom(source_path, output.parent)
+    with readonly(source_path) as source, sqlite3.connect(output) as destination:
+        source.backup(destination)
 
 
 def output_path(path: Path) -> Path:
@@ -673,8 +685,7 @@ def main() -> int:
         f"producer={commit} draw_db_sha256={draw_hash}",
         flush=True,
     )
-    with readonly(replay) as source, sqlite3.connect(out_replay) as dest:
-        source.backup(dest)
+    copy_replay(replay, out_replay)
     with sqlite3.connect(out_replay) as db:
         db.execute("PRAGMA foreign_keys=ON")
         clone_run(db, old_run, new_run, source_digest, len(draws), commit, draw_hash)

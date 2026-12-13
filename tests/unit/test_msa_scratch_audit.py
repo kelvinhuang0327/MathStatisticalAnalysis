@@ -100,9 +100,9 @@ def test_cleanup_candidates_exclude_active_and_unmerged_worktrees(tmp_path: Path
         scratch,
         database,
         1024,
-        process_probe=lambda directory: ([42], "checked")
-        if directory == active.resolve()
-        else ([], "checked"),
+        process_probe=lambda directory: (
+            ([42], "checked") if directory == active.resolve() else ([], "checked")
+        ),
         worktrees=[
             msa_scratch_audit.WorktreeState(unmerged.resolve(), "deadbeef", False),
             msa_scratch_audit.WorktreeState(dirty.resolve(), "deadbeef", True, False),
@@ -135,6 +135,7 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     monkeypatch.setattr(
         msa_scratch_audit, "discover_project_roots", lambda: (fake_project, fake_main)
     )
+
     def no_active_processes(_directory: Path) -> tuple[list[int], str]:
         return [], "checked"
 
@@ -172,7 +173,7 @@ def test_check_code_copies_flags_shutil_copy2_and_honors_backup_whitelist(
     tools = tmp_path / "tools"
     _sparse_file(tools / "unsafe_copy.py", 0)
     (tools / "unsafe_copy.py").write_text(
-        'import shutil\nfrom shutil import copy as copy_file\n'
+        "import shutil\nfrom shutil import copy as copy_file\n"
         'shutil.copy2("source", "replay-backfill.sqlite3")\n'
         'copy_file("lottolab.db", "scratch-copy.db")\n',
         encoding="utf-8",
@@ -218,6 +219,71 @@ def test_check_code_copies_clean_call_is_not_flagged(tmp_path: Path) -> None:
     assert violations == []
     assert errors == []
     assert scanned == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [
+        ('import shutil as s\ns.copyfile("lottolab.db", "copy.db")', "shutil.copyfile"),
+        ('from shutil import copy2 as cp\np = "_scratch/copy.db"\ncp("src", p)', "shutil.copy2"),
+        (
+            'import subprocess\np = "_scratch/copy.db"\nsubprocess.run(["cp", "-c", "src", p])',
+            "subprocess.cp",
+        ),
+        (
+            'import subprocess\nsubprocess.run(["sqlite3", "src", ".backup _scratch/copy.db"])',
+            "subprocess.sqlite3.backup",
+        ),
+        (
+            "from subprocess import run as launch\n"
+            'launch(["cp", "replay-backfill.sqlite3", "out.db"])',
+            "subprocess.cp",
+        ),
+        (
+            'import sqlite3\np = "_scratch/copy.db"\n'
+            "with sqlite3.connect(p) as dst:\n    src.backup(dst)",
+            "sqlite3.backup",
+        ),
+    ],
+)
+def test_check_code_copies_detects_common_copy_patterns(
+    tmp_path: Path, source: str, kind: str
+) -> None:
+    tool = tmp_path / "tools" / "copy.py"
+    tool.parent.mkdir()
+    tool.write_text(source, encoding="utf-8")
+    violations, errors, _ = msa_scratch_audit.scan_code_copies(tmp_path)
+    assert errors == []
+    assert [item["copy_function"] for item in violations] == [kind]
+
+
+def test_check_code_copies_accepts_guard_context_and_unrelated_commands(tmp_path: Path) -> None:
+    tool = tmp_path / "tools" / "safe.py"
+    tool.parent.mkdir()
+    tool.write_text(
+        "from tools.msa_scratch_clone_guard import TemporaryScratchDbClone\n"
+        "import subprocess\n"
+        'with TemporaryScratchDbClone("lottolab.db", "_scratch/job") as clone:\n'
+        "    print(clone)\n"
+        'subprocess.run(["echo", "_scratch/job"])\n',
+        encoding="utf-8",
+    )
+    violations, errors, _ = msa_scratch_audit.scan_code_copies(tmp_path)
+    assert violations == []
+    assert errors == []
+
+
+def test_importing_guard_alone_does_not_exempt_unsafe_copy(tmp_path: Path) -> None:
+    tool = tmp_path / "tools" / "unsafe.py"
+    tool.parent.mkdir()
+    tool.write_text(
+        "from tools.msa_scratch_clone_guard import assert_clone_headroom\n"
+        'import shutil\nshutil.copy("lottolab.db", "_scratch/out.db")\n',
+        encoding="utf-8",
+    )
+    violations, errors, _ = msa_scratch_audit.scan_code_copies(tmp_path)
+    assert errors == []
+    assert len(violations) == 1
 
 
 def test_real_tools_and_lottolab_scan_has_no_unprotected_named_copies() -> None:

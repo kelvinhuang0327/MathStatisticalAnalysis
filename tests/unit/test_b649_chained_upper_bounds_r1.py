@@ -57,7 +57,7 @@ def test_every_best_known_is_below_its_bound() -> None:
         assert probability * OFFICIAL_ANY_PRIZE_DENOMINATOR <= bounds[ticket_count]
 
 
-@pytest.mark.parametrize("ticket_count", range(11, 21))
+@pytest.mark.parametrize("ticket_count", sorted(chain.BEST_KNOWN_PROBABILITY))
 def test_catalog_against_frozen_certificate_incumbents(ticket_count: int) -> None:
     choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
     assert choice is not None

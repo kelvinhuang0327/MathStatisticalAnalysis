@@ -1,0 +1,1362 @@
+{
+  "payload": {
+    "task_id": "T539_K8_K10_EXHAUSTIVE_OPTIMUM_R1",
+    "event": "ANY_OFFICIAL_PRIZE",
+    "draw_count": 575757,
+    "reduction": "exchange lemma: some optimum uses all 39 numbers; classes are multi-hypergraphs of shared numbers on the K tickets, sum(size - 1) = 5K - 39, at most five numbers per ticket, up to ticket relabelling",
+    "method_credit": "K=9 method of t539_k9_exhaustive_optimum_r1 (PR #686), generalised",
+    "counts": {
+      "8": {
+        "ticket_count": 8,
+        "extra_copies": 1,
+        "isomorphism_classes": 1,
+        "optimal_classes": 1,
+        "optimum": {
+          "shared_ticket_sets": [
+            [
+              1,
+              2
+            ]
+          ],
+          "ticket_loads": [
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "losing_draws": 143125,
+          "winning_draws": 432632,
+          "probability": "432632/575757",
+          "probability_percent": "75.1414",
+          "tickets": [
+            [
+              1,
+              2,
+              3,
+              4,
+              5
+            ],
+            [
+              1,
+              6,
+              7,
+              8,
+              9
+            ],
+            [
+              10,
+              11,
+              12,
+              13,
+              14
+            ],
+            [
+              15,
+              16,
+              17,
+              18,
+              19
+            ],
+            [
+              20,
+              21,
+              22,
+              23,
+              24
+            ],
+            [
+              25,
+              26,
+              27,
+              28,
+              29
+            ],
+            [
+              30,
+              31,
+              32,
+              33,
+              34
+            ],
+            [
+              35,
+              36,
+              37,
+              38,
+              39
+            ]
+          ],
+          "layout_sha256": "d6cc0780982087336f2c5bc3f55a1f06b44c53d595ee1aeaf90f3f191029317b"
+        },
+        "other_optima": [],
+        "runners_up": [],
+        "worst_losing_draws": 143125,
+        "optimum_probability": "432632/575757",
+        "optimum_probability_percent": "75.1414",
+        "catalog": {
+          "source": "search",
+          "tickets": [
+            [
+              1,
+              2,
+              3,
+              4,
+              5
+            ],
+            [
+              1,
+              36,
+              37,
+              38,
+              39
+            ],
+            [
+              6,
+              7,
+              8,
+              9,
+              10
+            ],
+            [
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            [
+              16,
+              17,
+              18,
+              19,
+              20
+            ],
+            [
+              21,
+              22,
+              23,
+              24,
+              25
+            ],
+            [
+              26,
+              27,
+              28,
+              29,
+              30
+            ],
+            [
+              31,
+              32,
+              33,
+              34,
+              35
+            ]
+          ],
+          "layout_sha256": "51a1e0acba7948d8da5502ca7ef88059157bd0fc09a5bc7f1a60cfece081431e",
+          "probability": "432632/575757",
+          "probability_percent": "75.1414",
+          "losing_draws": 143125,
+          "is_optimal": true,
+          "is_in_class_list": true,
+          "gap_to_optimum_pp": "0.0000"
+        },
+        "chained_upper_bound_r1": {
+          "binding": "removal_kmax",
+          "upper_bound_outcomes": 444844,
+          "upper_bound_probability_percent": "77.2625",
+          "slack_over_optimum_pp": "2.1210"
+        }
+      },
+      "9": {
+        "ticket_count": 9,
+        "extra_copies": 6,
+        "isomorphism_classes": 703,
+        "optimal_classes": 1,
+        "optimum": {
+          "shared_ticket_sets": [
+            [
+              1,
+              2
+            ],
+            [
+              1,
+              3
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              1,
+              4
+            ],
+            [
+              2,
+              4
+            ],
+            [
+              3,
+              4
+            ]
+          ],
+          "ticket_loads": [
+            3,
+            3,
+            3,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "losing_draws": 125025,
+          "winning_draws": 450732,
+          "probability": "150244/191919",
+          "probability_percent": "78.2851",
+          "tickets": [
+            [
+              1,
+              2,
+              4,
+              7,
+              8
+            ],
+            [
+              1,
+              3,
+              5,
+              9,
+              10
+            ],
+            [
+              2,
+              3,
+              6,
+              11,
+              12
+            ],
+            [
+              4,
+              5,
+              6,
+              13,
+              14
+            ],
+            [
+              15,
+              16,
+              17,
+              18,
+              19
+            ],
+            [
+              20,
+              21,
+              22,
+              23,
+              24
+            ],
+            [
+              25,
+              26,
+              27,
+              28,
+              29
+            ],
+            [
+              30,
+              31,
+              32,
+              33,
+              34
+            ],
+            [
+              35,
+              36,
+              37,
+              38,
+              39
+            ]
+          ],
+          "layout_sha256": "081e0a18387ef7bfb40be1a56ac5a93d1acb2b0200a968b931f580f3b85e7aa1"
+        },
+        "other_optima": [],
+        "runners_up": [
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                1,
+                4
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ],
+              [
+                1,
+                6
+              ]
+            ],
+            "ticket_loads": [
+              5,
+              1,
+              2,
+              2,
+              1,
+              1,
+              0,
+              0,
+              0
+            ],
+            "losing_draws": 125037,
+            "winning_draws": 450720,
+            "probability": "50080/63973",
+            "probability_percent": "78.2830",
+            "tickets": [
+              [
+                1,
+                2,
+                3,
+                5,
+                6
+              ],
+              [
+                1,
+                7,
+                8,
+                9,
+                10
+              ],
+              [
+                2,
+                4,
+                11,
+                12,
+                13
+              ],
+              [
+                3,
+                4,
+                14,
+                15,
+                16
+              ],
+              [
+                5,
+                17,
+                18,
+                19,
+                20
+              ],
+              [
+                6,
+                21,
+                22,
+                23,
+                24
+              ],
+              [
+                25,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "3dc22c49c292229fd6ecefd9324fa705bde50191e0f66e49f5ae3de235aaba0f"
+          },
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ],
+              [
+                1,
+                6
+              ],
+              [
+                1,
+                7
+              ]
+            ],
+            "ticket_loads": [
+              5,
+              1,
+              2,
+              1,
+              1,
+              1,
+              1,
+              0,
+              0
+            ],
+            "losing_draws": 125392,
+            "winning_draws": 450365,
+            "probability": "450365/575757",
+            "probability_percent": "78.2214",
+            "tickets": [
+              [
+                1,
+                2,
+                4,
+                5,
+                6
+              ],
+              [
+                1,
+                7,
+                8,
+                9,
+                10
+              ],
+              [
+                2,
+                3,
+                11,
+                12,
+                13
+              ],
+              [
+                3,
+                14,
+                15,
+                16,
+                17
+              ],
+              [
+                4,
+                18,
+                19,
+                20,
+                21
+              ],
+              [
+                5,
+                22,
+                23,
+                24,
+                25
+              ],
+              [
+                6,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "c85948dcb650c2c26ff9735bece2cb22b35ff700eb35abed4c71e71401d3e1cf"
+          },
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                1,
+                4
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ]
+            ],
+            "ticket_loads": [
+              4,
+              2,
+              3,
+              2,
+              1,
+              0,
+              0,
+              0,
+              0
+            ],
+            "losing_draws": 125397,
+            "winning_draws": 450360,
+            "probability": "50040/63973",
+            "probability_percent": "78.2205",
+            "tickets": [
+              [
+                1,
+                2,
+                4,
+                6,
+                7
+              ],
+              [
+                1,
+                3,
+                8,
+                9,
+                10
+              ],
+              [
+                2,
+                3,
+                5,
+                11,
+                12
+              ],
+              [
+                4,
+                5,
+                13,
+                14,
+                15
+              ],
+              [
+                6,
+                16,
+                17,
+                18,
+                19
+              ],
+              [
+                20,
+                21,
+                22,
+                23,
+                24
+              ],
+              [
+                25,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "f55a4ebf4f4e82203bbfdbd1434894627e19beb8360b39a969095f591ef802f4"
+          }
+        ],
+        "worst_losing_draws": 167104,
+        "optimum_probability": "150244/191919",
+        "optimum_probability_percent": "78.2851",
+        "catalog": {
+          "source": "search",
+          "tickets": [
+            [
+              1,
+              2,
+              4,
+              7,
+              8
+            ],
+            [
+              1,
+              3,
+              5,
+              9,
+              10
+            ],
+            [
+              2,
+              3,
+              6,
+              11,
+              12
+            ],
+            [
+              4,
+              5,
+              6,
+              13,
+              14
+            ],
+            [
+              15,
+              16,
+              17,
+              18,
+              19
+            ],
+            [
+              20,
+              21,
+              22,
+              23,
+              24
+            ],
+            [
+              25,
+              26,
+              27,
+              28,
+              29
+            ],
+            [
+              30,
+              31,
+              32,
+              33,
+              34
+            ],
+            [
+              35,
+              36,
+              37,
+              38,
+              39
+            ]
+          ],
+          "layout_sha256": "081e0a18387ef7bfb40be1a56ac5a93d1acb2b0200a968b931f580f3b85e7aa1",
+          "probability": "150244/191919",
+          "probability_percent": "78.2851",
+          "losing_draws": 125025,
+          "is_optimal": true,
+          "is_in_class_list": true,
+          "gap_to_optimum_pp": "0.0000"
+        },
+        "chained_upper_bound_r1": {
+          "binding": "removal_kmax",
+          "upper_bound_outcomes": 497541,
+          "upper_bound_probability_percent": "86.4151",
+          "slack_over_optimum_pp": "8.1300"
+        }
+      },
+      "10": {
+        "ticket_count": 10,
+        "extra_copies": 11,
+        "isomorphism_classes": 2397207,
+        "optimal_classes": 1,
+        "optimum": {
+          "shared_ticket_sets": [
+            [
+              1,
+              2
+            ],
+            [
+              1,
+              3
+            ],
+            [
+              1,
+              4
+            ],
+            [
+              3,
+              4
+            ],
+            [
+              1,
+              5
+            ],
+            [
+              3,
+              5
+            ],
+            [
+              4,
+              5
+            ],
+            [
+              1,
+              6
+            ],
+            [
+              3,
+              6
+            ],
+            [
+              4,
+              6
+            ],
+            [
+              5,
+              6
+            ]
+          ],
+          "ticket_loads": [
+            5,
+            1,
+            4,
+            4,
+            4,
+            4,
+            0,
+            0,
+            0,
+            0
+          ],
+          "losing_draws": 105666,
+          "winning_draws": 470091,
+          "probability": "156697/191919",
+          "probability_percent": "81.6475",
+          "tickets": [
+            [
+              1,
+              2,
+              3,
+              5,
+              8
+            ],
+            [
+              1,
+              12,
+              13,
+              14,
+              15
+            ],
+            [
+              2,
+              4,
+              6,
+              9,
+              16
+            ],
+            [
+              3,
+              4,
+              7,
+              10,
+              17
+            ],
+            [
+              5,
+              6,
+              7,
+              11,
+              18
+            ],
+            [
+              8,
+              9,
+              10,
+              11,
+              19
+            ],
+            [
+              20,
+              21,
+              22,
+              23,
+              24
+            ],
+            [
+              25,
+              26,
+              27,
+              28,
+              29
+            ],
+            [
+              30,
+              31,
+              32,
+              33,
+              34
+            ],
+            [
+              35,
+              36,
+              37,
+              38,
+              39
+            ]
+          ],
+          "layout_sha256": "8a9af697fa646dabdd45666776f6c0ae0a3e3a63dd0ad2fcf889145871f9e039"
+        },
+        "other_optima": [],
+        "runners_up": [
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                1,
+                4
+              ],
+              [
+                2,
+                4
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ],
+              [
+                2,
+                5
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                4,
+                5
+              ]
+            ],
+            "ticket_loads": [
+              5,
+              5,
+              4,
+              4,
+              4,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "losing_draws": 105675,
+            "winning_draws": 470082,
+            "probability": "156694/191919",
+            "probability_percent": "81.6459",
+            "tickets": [
+              [
+                1,
+                2,
+                3,
+                5,
+                8
+              ],
+              [
+                1,
+                2,
+                4,
+                6,
+                9
+              ],
+              [
+                3,
+                4,
+                7,
+                10,
+                12
+              ],
+              [
+                5,
+                6,
+                7,
+                11,
+                13
+              ],
+              [
+                8,
+                9,
+                10,
+                11,
+                14
+              ],
+              [
+                15,
+                16,
+                17,
+                18,
+                19
+              ],
+              [
+                20,
+                21,
+                22,
+                23,
+                24
+              ],
+              [
+                25,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "fdd347a30238a254778afee1ccde2dfd504b235ad28fbbfcc14e02caf35814c1"
+          },
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                1,
+                4
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ],
+              [
+                2,
+                5
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                1,
+                6
+              ],
+              [
+                3,
+                6
+              ],
+              [
+                5,
+                6
+              ]
+            ],
+            "ticket_loads": [
+              5,
+              3,
+              5,
+              2,
+              4,
+              3,
+              0,
+              0,
+              0,
+              0
+            ],
+            "losing_draws": 106017,
+            "winning_draws": 469740,
+            "probability": "156580/191919",
+            "probability_percent": "81.5865",
+            "tickets": [
+              [
+                1,
+                2,
+                4,
+                6,
+                9
+              ],
+              [
+                1,
+                3,
+                7,
+                12,
+                13
+              ],
+              [
+                2,
+                3,
+                5,
+                8,
+                10
+              ],
+              [
+                4,
+                5,
+                14,
+                15,
+                16
+              ],
+              [
+                6,
+                7,
+                8,
+                11,
+                17
+              ],
+              [
+                9,
+                10,
+                11,
+                18,
+                19
+              ],
+              [
+                20,
+                21,
+                22,
+                23,
+                24
+              ],
+              [
+                25,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "84cb5958a5b0fcf980b9a4ad3ab58db98daac46de9337387762548e00ce747d8"
+          },
+          {
+            "shared_ticket_sets": [
+              [
+                1,
+                2
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                1,
+                3
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                1,
+                4
+              ],
+              [
+                3,
+                4
+              ],
+              [
+                1,
+                5
+              ],
+              [
+                2,
+                5
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                4,
+                5
+              ],
+              [
+                5,
+                6
+              ]
+            ],
+            "ticket_loads": [
+              5,
+              3,
+              5,
+              3,
+              5,
+              1,
+              0,
+              0,
+              0,
+              0
+            ],
+            "losing_draws": 106295,
+            "winning_draws": 469462,
+            "probability": "67066/82251",
+            "probability_percent": "81.5382",
+            "tickets": [
+              [
+                1,
+                2,
+                3,
+                5,
+                7
+              ],
+              [
+                1,
+                4,
+                8,
+                12,
+                13
+              ],
+              [
+                2,
+                3,
+                4,
+                6,
+                9
+              ],
+              [
+                5,
+                6,
+                10,
+                14,
+                15
+              ],
+              [
+                7,
+                8,
+                9,
+                10,
+                11
+              ],
+              [
+                11,
+                16,
+                17,
+                18,
+                19
+              ],
+              [
+                20,
+                21,
+                22,
+                23,
+                24
+              ],
+              [
+                25,
+                26,
+                27,
+                28,
+                29
+              ],
+              [
+                30,
+                31,
+                32,
+                33,
+                34
+              ],
+              [
+                35,
+                36,
+                37,
+                38,
+                39
+              ]
+            ],
+            "layout_sha256": "abddff8d464ed7a9674b405ad2c116e7598f9cca650dbf2d3f8ff5bdeaebb9b2"
+          }
+        ],
+        "worst_losing_draws": 180656,
+        "optimum_probability": "156697/191919",
+        "optimum_probability_percent": "81.6475",
+        "catalog": {
+          "source": "stored",
+          "tickets": [
+            [
+              5,
+              6,
+              10,
+              25,
+              30
+            ],
+            [
+              5,
+              8,
+              16,
+              26,
+              36
+            ],
+            [
+              3,
+              11,
+              16,
+              30,
+              32
+            ],
+            [
+              9,
+              12,
+              14,
+              23,
+              34
+            ],
+            [
+              4,
+              7,
+              18,
+              19,
+              33
+            ],
+            [
+              8,
+              10,
+              11,
+              21,
+              31
+            ],
+            [
+              21,
+              25,
+              26,
+              28,
+              32
+            ],
+            [
+              13,
+              15,
+              20,
+              24,
+              29
+            ],
+            [
+              22,
+              27,
+              35,
+              38,
+              39
+            ],
+            [
+              1,
+              2,
+              6,
+              17,
+              37
+            ]
+          ],
+          "layout_sha256": "462c40829631e3670c5f7266034b8619500be98a707528aeac7bc6ff8482498d",
+          "probability": "156697/191919",
+          "probability_percent": "81.6475",
+          "losing_draws": 105666,
+          "is_optimal": true,
+          "is_in_class_list": true,
+          "gap_to_optimum_pp": "0.0000"
+        },
+        "chained_upper_bound_r1": {
+          "binding": "removal_kmax",
+          "upper_bound_outcomes": 551155,
+          "upper_bound_probability_percent": "95.7270",
+          "slack_over_optimum_pp": "14.0796"
+        }
+      }
+    },
+    "check_command": "PYTHONPATH=src python -m lottolab.research.t539_k8_k10_exhaustive_optimum_r1 --check"
+  },
+  "payload_sha256": "ebe2112713bfb6c2c97706e6da6ec4fee3564329b67f2297220a4672a678b7b6",
+  "run_seconds": {
+    "8": 0.0,
+    "9": 0.3,
+    "10": 1221.6
+  },
+  "workers": 2
+}

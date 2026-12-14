@@ -8,6 +8,10 @@ every period twice against the real draw: the tickets as produced, and the
 same numbers remapped onto the best-known layout (the ``_layout`` variant).
 Wins count 普獎 (OFFICIAL_ANY_PRIZE).
 
+The default ``legacy-remap`` mode preserves historical unconditional remapping.
+``--mode product`` instead uses the product structural-variant contract and
+excludes periods with a different ticket count rather than truncating them.
+
 Two numerical checks per strategy. A pass also requires VERIFIED source history
 for every evaluated draw. Otherwise both rates are descriptive recounts only.
 
@@ -48,7 +52,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +63,7 @@ from lottolab.application.biglotto_layout_catalog import (
     random_win_probability,
     remap_to_best_known_layout,
 )
+from lottolab.application.biglotto_structural_variants import structural_variant
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.application.layout_paired_backtest import (
     PairedPeriod,
@@ -72,6 +77,7 @@ TOTAL_OUTCOMES = 601_304_088  # C(49,6) main draws x 43 specials
 Z_LIMIT = 3.0
 
 LOTTERY = "BIG_LOTTO"
+SweepMode = Literal["legacy-remap", "product"]
 # SQLite casts numeric prefixes, and both length() and GLOB stop at an embedded NUL.
 _ELIGIBLE_CELL = """
 c.lottery_type = ? AND c.execution_status = 'COMPLETE'
@@ -145,6 +151,7 @@ class SweepRow:
     # Periods where the structural variant's exact probability is below / above the original's.
     periods_structural_lower: int = 0
     periods_structural_higher: int = 0
+    mode: SweepMode = "legacy-remap"
 
     @property
     def dominated(self) -> bool:
@@ -236,7 +243,7 @@ def strategy_runs(
 
 
 def load_periods(
-    connection: sqlite3.Connection, run: StrategyRun
+    connection: sqlite3.Connection, run: StrategyRun, *, mode: SweepMode = "legacy-remap"
 ) -> tuple[list[PairedPeriod], int, int]:
     """Periods at the strategy's usual ticket count, that count, and periods skipped."""
     raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...], bool]] = []
@@ -263,7 +270,7 @@ def load_periods(
     periods: list[PairedPeriod] = []
     skipped = 0
     for draw_id, tickets, main, specials, source_verified in raw:
-        if len(tickets) < ticket_count:
+        if len(tickets) < ticket_count or (mode == "product" and len(tickets) != ticket_count):
             skipped += 1
             continue
         if len(specials) != 1:
@@ -280,7 +287,10 @@ def load_periods(
     return periods, ticket_count, skipped
 
 
-def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -> SweepRow:
+def sweep_row(
+    run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int, *,
+    mode: SweepMode = "legacy-remap",
+) -> SweepRow:
     if not periods:
         raise ValueError("need at least one period")
     ticket_count = len(periods[0].tickets)
@@ -289,7 +299,16 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
     structural_expected = Fraction()
     lower = higher = 0
     for period in periods:
-        structural = remap_to_best_known_layout(period.tickets, OFFICIAL_ANY_PRIZE)
+        if mode == "product" and len(period.tickets) != ticket_count:
+            raise InputError("all periods must retain the same ticket cost")
+        if mode == "product":
+            structural = structural_variant(
+                run.strategy_id, period.tickets, OFFICIAL_ANY_PRIZE
+            ).tickets
+        elif mode == "legacy-remap":
+            structural = remap_to_best_known_layout(period.tickets, OFFICIAL_ANY_PRIZE)
+        else:
+            raise InputError(f"unknown sweep mode: {mode}")
         original_win = portfolio_wins(
             period.tickets, period.winning_main, period.winning_special, OFFICIAL_ANY_PRIZE
         )
@@ -326,6 +345,7 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
         random_probability=random_win_probability(OFFICIAL_ANY_PRIZE, ticket_count),
         periods_structural_lower=lower,
         periods_structural_higher=higher,
+        mode=mode,
     )
 
 
@@ -336,11 +356,13 @@ def _percent(value: float | Fraction) -> float:
 def row_json(row: SweepRow) -> dict[str, object]:
     return {
         "strategy_id": row.strategy_id,
+        "mode": row.mode,
         "strategy_version": row.strategy_version,
         "run_id": row.run_id,
         "ticket_count": row.ticket_count,
         "periods": row.periods,
         "skipped_short_periods": row.skipped_short,
+        "skipped_cost_mismatch_periods": row.skipped_short if row.mode == "product" else None,
         "unverified_periods": row.unverified_periods,
         "original_won": row.original_won,
         "structural_won": row.structural_won,
@@ -353,6 +375,7 @@ def row_json(row: SweepRow) -> dict[str, object]:
         "random_percent": _percent(row.random_probability),
         "observed_gain_vs_random_points": _percent(row.structural_rate - row.random_probability),
         "exact_gain_vs_random_points": _percent(row.structural_expected - row.random_probability),
+        "prediction_gain_points": _percent(row.structural_rate - row.structural_expected),
         "mcnemar_p_value": row.mcnemar_p_value,
         "consistency_z": round(row.consistency_z, 3),
         "structural_ok": row.structural_ok,
@@ -367,7 +390,8 @@ def row_json(row: SweepRow) -> dict[str, object]:
 def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, str]]) -> str:
     failed = sum(not row.passed for row in rows)
     lines = [
-        f"大樂透結構版成對驗收(含普獎):策略 {len(rows)},未通過 {failed},略過 {len(skipped)}",
+        f"大樂透結構版成對驗收(含普獎):策略 {len(rows)},未通過 {failed},略過 {len(skipped)},"
+        f"模式 {rows[0].mode if rows else '無'}",
         "策略 | 注數 | 期數 | 原版中/期望 | 結構版中/期望 | 隨機 | 實際增益/精確增益(百分點) | "
         "McNemar p | z | 結果",
         "--- | --- | --- | --- | --- | --- | --- | --- | --- | ---",
@@ -393,7 +417,8 @@ def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, 
 def format_dominated(rows: Sequence[SweepRow]) -> str:
     dominated = [row for row in rows if row.dominated]
     lines = [
-        f"被自己結構版完全勝過的大樂透原版策略(含普獎):{len(dominated)} / {len(rows)}",
+        f"被自己結構版完全勝過的大樂透原版策略(含普獎):{len(dominated)} / {len(rows)} "
+        f"模式 {rows[0].mode if rows else '無'}",
         "策略 | 注數 | 期數 | 結構版較高期數 | 原版精確/結構版精確 | 精確增益(百分點)",
         "--- | --- | --- | --- | --- | ---",
     ]
@@ -410,18 +435,19 @@ def format_dominated(rows: Sequence[SweepRow]) -> str:
 
 
 def sweep(
-    connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None
+    connection: sqlite3.Connection, strategy_ids: frozenset[str] | None = None, *,
+    mode: SweepMode = "legacy-remap",
 ) -> tuple[list[SweepRow], list[tuple[StrategyRun, str]]]:
     rows: list[SweepRow] = []
     skipped: list[tuple[StrategyRun, str]] = []
     for run in strategy_runs(connection, strategy_ids):
-        periods, ticket_count, short = load_periods(connection, run)
+        periods, ticket_count, short = load_periods(connection, run, mode=mode)
         if not periods:
             skipped.append((run, "沒有含票的完整期"))
         elif not 1 <= ticket_count <= MAX_TICKETS:
             skipped.append((run, f"{ticket_count} 注,超出 1 到 {MAX_TICKETS} 注"))
         else:
-            rows.append(sweep_row(run, periods, short))
+            rows.append(sweep_row(run, periods, short, mode=mode))
     rows.sort(key=lambda row: (row.ticket_count, -row.structural_won, row.strategy_id))
     return rows, skipped
 
@@ -432,11 +458,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--strategy-id", action="append")
     parser.add_argument("--table", action="store_true")
     parser.add_argument("--dominated", action="store_true")
+    parser.add_argument("--mode", choices=("legacy-remap", "product"), default="legacy-remap")
     args = parser.parse_args(argv)
     requested = cast(list[str] | None, args.strategy_id)
     try:
         with open_read_only(cast(Path, args.database)) as connection:
-            rows, skipped = sweep(connection, frozenset(requested) if requested else None)
+            rows, skipped = sweep(
+                connection, frozenset(requested) if requested else None, mode=args.mode
+            )
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -450,6 +479,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             payload = {
                 "definition": OFFICIAL_ANY_PRIZE,
+                "mode": args.mode,
                 "strategies": len(rows),
                 "dominated": [row_json(row) for row in rows if row.dominated],
             }
@@ -459,6 +489,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         payload = {
             "definition": OFFICIAL_ANY_PRIZE,
+            "mode": args.mode,
             "rows": [row_json(row) for row in rows],
             "skipped": [
                 {

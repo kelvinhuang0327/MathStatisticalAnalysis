@@ -5,7 +5,7 @@ import random
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
@@ -14,8 +14,10 @@ import pytest
 from tools import msa_layout_paired_sweep as sweep
 from tools import msa_t539_layout_paired_sweep as sweep_539
 
+from lottolab.application import biglotto_structural_variants as product
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
+    LayoutChoice,
     exact_win_probability,
     random_win_probability,
 )
@@ -262,6 +264,13 @@ def test_selection_precedes_run_count_and_paired_scoring(paired: PairedCase) -> 
     (after,), omitted = tool.sweep(db)
     assert omitted == []
     assert json.loads(json.dumps(tool.row_json(after))) == baseline
+    if paired.lottery == "BIG_LOTTO":
+        product_periods, product_count, product_skipped = sweep.load_periods(
+            db, run, mode="product"
+        )
+        assert (product_periods, product_count, product_skipped) == (periods, count, skipped)
+        (product_row,), _ = sweep.sweep(db, mode="product")
+        assert product_row.periods == 3
 
 
 def test_selection_ties_prefer_newest_then_larger_run_id(paired: PairedCase) -> None:
@@ -450,3 +459,88 @@ def test_unknown_source_cannot_pass_as_verified_backtest(tmp_path: Path) -> None
         assert unknown.structural_won == verified.structural_won
         assert sweep.row_json(unknown)["unverified_periods"] == 1
         assert "來源未核實 1 期" in sweep.format_table([unknown], [])
+
+
+def test_product_period_contract_and_duplicate_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = sweep.StrategyRun("s", "v1", "r", 2)
+    # A tied single ticket and a duplicate two-ticket portfolio exercise both branches.
+    inputs = [
+        ((6, 5, 4, 3, 2, 1),),
+        ((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 6)),
+    ]
+    outputs: list[product.StructuralVariant] = []
+    called: list[product.StructuralVariant] = []
+
+    def product_call(
+        strategy_id: str, tickets: tuple[tuple[int, ...], ...], definition: str
+    ) -> product.StructuralVariant:
+        result = product.structural_variant(strategy_id, tickets, definition)
+        called.append(result)
+        return result
+
+    monkeypatch.setattr(sweep, "structural_variant", product_call)
+    for tickets in inputs:
+        period = PairedPeriod("99000001", tickets, (1, 2, 3, 10, 11, 12), 13)
+        variant = product.structural_variant(run.strategy_id, tickets, OFFICIAL_ANY_PRIZE)
+        row = sweep.sweep_row(run, [period], 0, mode="product")
+        outputs.append(variant)
+        assert called[-1].tickets == variant.tickets
+        assert row.periods == 1 and row.ticket_count == len(tickets)
+        assert row.structural_expected == exact_win_probability(variant.tickets, OFFICIAL_ANY_PRIZE)
+        assert row.original_expected == exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
+        assert row.structural_won == sweep.portfolio_wins(
+            variant.tickets, period.winning_main, period.winning_special, OFFICIAL_ANY_PRIZE
+        )
+        assert row.mode == "product"
+    assert outputs[0].tickets == outputs[0].original_tickets
+    assert outputs[0].original_probability == outputs[0].structural_probability
+    assert outputs[1].structural_probability > outputs[1].original_probability
+    assert len(outputs[1].tickets) == len(inputs[1]) == 2
+
+    # Model a catalog choice below this portfolio to cover the retention branch.
+    real_choice = product.best_known_layout
+
+    def lower_choice(count: int, definition: str) -> LayoutChoice | None:
+        choice = real_choice(count, definition)
+        return replace(choice, probability=Fraction(0)) if choice is not None else None
+
+    monkeypatch.setattr(product, "best_known_layout", lower_choice)
+    tickets = ((7, 6, 5, 4, 3, 2), (49, 48, 47, 46, 45, 44))
+    variant = product.structural_variant("s", tickets, OFFICIAL_ANY_PRIZE)
+    assert variant.original_probability > 0
+    assert variant.tickets == variant.original_tickets
+    period = PairedPeriod("99000002", tickets, (2, 3, 4, 8, 9, 10), 11)
+    row = sweep.sweep_row(run, [period], 0, mode="product")
+    assert row.structural_expected == row.original_expected
+    assert row.structural_won == row.original_won
+
+
+def test_product_rejects_invalid_ticket_and_variable_cost() -> None:
+    run = sweep.StrategyRun("s", "v1", "r", 2)
+    invalid = PairedPeriod("1", ((1, 1, 2, 3, 4, 5),), (1, 2, 3, 7, 8, 9), 10)
+    with pytest.raises(ValueError):
+        sweep.sweep_row(run, [invalid], 0, mode="product")
+    first = PairedPeriod("1", ((1, 2, 3, 4, 5, 6),), (1, 2, 3, 7, 8, 9), 10)
+    second = PairedPeriod("2", first.tickets * 2, first.winning_main, first.winning_special)
+    with pytest.raises(ValueError, match="ticket cost"):
+        sweep.sweep_row(run, [first, second], 0, mode="product")
+
+
+def test_product_selection_and_modes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    database = _database(tmp_path / "db.sqlite", strategies={"s": 2}, periods=4)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(
+            "DELETE FROM replay_backfill_tickets "
+            "WHERE cell_identity='run-a-s-0' AND ticket_position=1"
+        )
+        db.execute(
+            "INSERT INTO replay_backfill_tickets SELECT cell_identity, 2, main_numbers_json "
+            "FROM replay_backfill_tickets WHERE cell_identity='run-a-s-1' AND ticket_position=0"
+        )
+        (run,) = sweep.strategy_runs(db)
+        periods, count, skipped = sweep.load_periods(db, run, mode="product")
+        assert (count, skipped, len(periods)) == (2, 2, 2)
+        assert len(periods[0].tickets) == 2
+    for args, expected in (([], "legacy-remap"), (["--mode", "product"], "product")):
+        sweep.main(["--database", str(database), *args])
+        assert json.loads(capsys.readouterr().out)["mode"] == expected

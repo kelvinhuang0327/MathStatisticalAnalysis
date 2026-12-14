@@ -22,7 +22,7 @@
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，退出 4 就回報 BLOCKED；結束或停下時 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
-- 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。驗收未過時保持 Draft，標題加上「[驗收未完成]」。
+- 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
 - 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，同目標加相同 `--goal <目標>`。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。

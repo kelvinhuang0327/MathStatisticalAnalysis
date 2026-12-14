@@ -10,10 +10,12 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -36,6 +38,80 @@ class Lease(TypedDict):
     pid: int | None
     created_at: str
     expires_at: str
+
+
+@dataclass(frozen=True)
+class ReservationDecision:
+    active_leases: tuple[Lease, ...]
+    reserved_gib: float
+    available_gib: float
+    requested_gib: float
+    remaining_gib: float
+    available_bytes: int
+    reserved_bytes: int | None
+    requested_bytes: int | None
+    remaining_bytes: int | None
+    insufficient_bytes: int | None
+    max_heavy: int
+    allowed: bool
+    reason: str
+
+
+def _now_taipei() -> dt.datetime:
+    return dt.datetime.now(TAIPEI)
+
+
+def _gib_bytes(value: float) -> int | None:
+    byte_count = value * GIB
+    if not math.isfinite(byte_count):
+        return None
+    return math.ceil(byte_count)
+
+
+def _reservation_decision(
+    active_leases: list[Lease], available_bytes: int, need_gib: float, max_heavy: int
+) -> ReservationDecision:
+    """Purely decide capacity from the already-read lease and disk snapshot."""
+    reserved_gib = sum(lease["need_gib"] for lease in active_leases)
+    available_gib = available_bytes / GIB
+    remaining_gib = available_gib - reserved_gib
+    enough_space = not (remaining_gib < need_gib)
+    has_slot = len(active_leases) < max_heavy
+
+    if enough_space and has_slot:
+        reason = "AVAILABLE"
+    elif not enough_space and not has_slot:
+        reason = "INSUFFICIENT_SPACE_AND_MAX_PARALLEL"
+    elif not enough_space:
+        reason = "INSUFFICIENT_SPACE"
+    else:
+        reason = "MAX_PARALLEL"
+
+    reserved_bytes = _gib_bytes(reserved_gib)
+    requested_bytes = _gib_bytes(need_gib)
+    remaining_bytes = (
+        available_bytes - reserved_bytes if reserved_bytes is not None else None
+    )
+    insufficient_bytes = (
+        max(0, requested_bytes - remaining_bytes)
+        if requested_bytes is not None and remaining_bytes is not None
+        else None
+    )
+    return ReservationDecision(
+        active_leases=tuple(active_leases),
+        reserved_gib=reserved_gib,
+        available_gib=available_gib,
+        requested_gib=need_gib,
+        remaining_gib=remaining_gib,
+        available_bytes=available_bytes,
+        reserved_bytes=reserved_bytes,
+        requested_bytes=requested_bytes,
+        remaining_bytes=remaining_bytes,
+        insufficient_bytes=insufficient_bytes,
+        max_heavy=max_heavy,
+        allowed=enough_space and has_slot,
+        reason=reason,
+    )
 
 
 def _code(value: str) -> str:
@@ -94,6 +170,53 @@ def _read_leases(root: Path) -> list[Lease]:
     return leases
 
 
+def _read_preview_snapshot(root: Path) -> list[Lease]:
+    """Read leases without creating a directory or lock; reject a moving root."""
+    try:
+        before = root.stat()
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(before.st_mode):
+        raise NotADirectoryError(root)
+
+    leases = _read_leases(root)
+    after = root.stat()
+    if (
+        before.st_dev != after.st_dev
+        or before.st_ino != after.st_ino
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise RuntimeError("lease directory changed during preview")
+    return leases
+
+
+def _lease_states(leases: list[Lease], now: dt.datetime) -> list[tuple[Lease, str]]:
+    return [(lease, _state(lease, now)) for lease in leases]
+
+
+def _print_preview(
+    code: str, decision: ReservationDecision, states: list[tuple[Lease, str]], duplicate: bool
+) -> None:
+    reason = "DUPLICATE_NAME" if duplicate else decision.reason
+
+    def metric(value: int | None) -> str:
+        return str(value) if value is not None else "OVERFLOW"
+
+    print(
+        "PREVIEW snapshot=INSTANTANEOUS_NOT_RESERVED "
+        f"code={code} available_bytes={decision.available_bytes} "
+        f"reserved_bytes={metric(decision.reserved_bytes)} "
+        f"requested_bytes={metric(decision.requested_bytes)} "
+        f"remaining_bytes={metric(decision.remaining_bytes)} "
+        f"insufficient_bytes={metric(decision.insufficient_bytes)} "
+        f"active_count={len(decision.active_leases)} max_heavy={decision.max_heavy} "
+        f"reason={reason}"
+    )
+    for lease, state in states:
+        if state in {"EXPIRED", "PID_GONE"}:
+            print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state}")
+
+
 def _state(lease: Lease, now: dt.datetime) -> str:
     if dt.datetime.fromisoformat(lease["expires_at"]) <= now:
         return "EXPIRED"
@@ -117,6 +240,10 @@ def _parser() -> argparse.ArgumentParser:
     acquire.add_argument("--max-heavy", type=_positive_int, default=2)
     acquire.add_argument("--hours", type=_positive_float, default=12)
     acquire.add_argument("--pid", type=_positive_int)
+    preview = commands.add_parser("preview")
+    preview.add_argument("--code", required=True, type=_code)
+    preview.add_argument("--need-gib", required=True, type=_positive_float)
+    preview.add_argument("--max-heavy", type=_positive_int, default=2)
     release = commands.add_parser("release")
     release.add_argument("--code", required=True, type=_code)
     commands.add_parser("status")
@@ -127,6 +254,20 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(DEFAULT_ROOT)))
     try:
+        if args.command == "preview":
+            leases = _read_preview_snapshot(root)
+            now = _now_taipei()
+            states = _lease_states(leases, now)
+            active = [lease for lease, state in states if state == "ACTIVE"]
+            decision = _reservation_decision(
+                active, _read_available_bytes(), args.need_gib, args.max_heavy
+            )
+            duplicate = any(lease["code"] == args.code for lease in leases)
+            _print_preview(args.code, decision, states, duplicate)
+            if duplicate:
+                return 3
+            return 0 if decision.allowed else 4
+
         with _locked(root):
             if args.command == "release":
                 target = root / f"{args.code}.json"
@@ -150,12 +291,17 @@ def main(argv: list[str] | None = None) -> int:
             if (root / f"{args.code}.json").exists():
                 print(f"DUPLICATE {args.code}")
                 return 3
-            active = [lease for lease in leases if _state(lease, now) == "ACTIVE"]
-            reserved = sum(lease["need_gib"] for lease in active)
-            available = _read_available_bytes() / GIB
-            if available - reserved < args.need_gib or len(active) >= args.max_heavy:
-                print(f"BLOCKED available_gib={available:.3f} reserved_gib={reserved:.3f}")
-                for lease in active:
+            states = _lease_states(leases, now)
+            active = [lease for lease, state in states if state == "ACTIVE"]
+            decision = _reservation_decision(
+                active, _read_available_bytes(), args.need_gib, args.max_heavy
+            )
+            if not decision.allowed:
+                print(
+                    f"BLOCKED available_gib={decision.available_gib:.3f} "
+                    f"reserved_gib={decision.reserved_gib:.3f}"
+                )
+                for lease in decision.active_leases:
                     print(f"ACTIVE {lease['code']} need_gib={lease['need_gib']}")
                 return 4
             lease: Lease = {

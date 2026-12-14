@@ -93,6 +93,11 @@ def wilson95(successes: int, weeks: int) -> tuple[float, float]:
     if not 0 <= successes <= weeks or weeks == 0:
         raise ValueError("invalid weekly counts")
     z = NormalDist().inv_cdf(0.975)
+    # The closed forms avoid platform-dependent rounding at 0 and 1.
+    if successes == 0:
+        return 0.0, z**2 / (weeks + z**2)
+    if successes == weeks:
+        return weeks / (weeks + z**2), 1.0
     p = successes / weeks
     center = successes + z**2 / 2
     radius = z * sqrt(weeks * p * (1 - p) + z**2 / 4)

@@ -149,8 +149,9 @@ def test_general_prizes_and_power_second_zone_count_on_the_same_week() -> None:
 
 def test_wilson_interval_and_zero_trials() -> None:
     assert wilson95(50, 100) == pytest.approx((0.40383153, 0.59616847))
-    assert wilson95(0, 10)[0] == 0
-    assert wilson95(10, 10)[1] == 1
+    for n in (1, 3, 4, 10, 916, 1008):
+        assert wilson95(0, n)[0] == 0
+        assert wilson95(n, n)[1] == 1
     with pytest.raises(ValueError):
         wilson95(0, 0)
 

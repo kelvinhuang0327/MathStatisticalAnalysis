@@ -64,6 +64,7 @@ _OTHER_CONTRACTS = (
     "tools/msa_sync_draws.py:execute_sync:draws",
     "tools/msa_sync_draws.py:_target_draw_snapshot:draws",
     "tools/msa_sync_draws.py:_plan_source_relabel:draws",
+    "tools/msa_sync_draws.py:_stored_official_draws:draws",
     # Operational scheduling and prospective predictions have their own cutoffs.
     "tools/b649_goalc_local_scheduler.py:_validate_ranking_cutoff:draws",
     "tools/b649_k235_predict.py:_load_causal_draws:draws",

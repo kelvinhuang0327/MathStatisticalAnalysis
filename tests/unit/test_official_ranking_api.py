@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 import lottolab.infrastructure.persistence.replay_backfill_store as store_module
 import lottolab.interfaces.api.replay_backfill as api_module
 from lottolab.application import replay_official_ranking as ranking_module
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.replay_official_ranking import (
     RELIABILITY_FIELDS,
     _aggregate_ranking_materialized,
@@ -202,6 +203,151 @@ def _insert_ranking_cell(
             "INSERT INTO replay_backfill_tickets(cell_identity,ticket_position,"
             "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
             (cell_id, 1, json.dumps(ticket), "[]"),
+        )
+
+
+def _ranking_scope_equivalence_fixture(database: Path) -> None:
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)",
+            (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+        )
+        draw_ids = [str(draw_id) for draw_id in range(100, 162)]
+        _insert_ranking_run(connection, "windowed", [("core", "v1")], draw_ids)
+        for draw_id in draw_ids:
+            if draw_id != "150":
+                _insert_ranking_cell(connection, "windowed", "core", "v1", draw_id)
+        _insert_ranking_cell(connection, "windowed", "core", "v1", "999")
+        _insert_ranking_cell(connection, "windowed", "unexpected", "v1", "120")
+
+        unlinked_above_bound = "windowed:loose:v1:164"
+        _insert_ranking_cell(connection, "windowed", "loose", "v1", "164")
+        connection.execute(
+            "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?",
+            (unlinked_above_bound,),
+        )
+        unlinked_in_window = "windowed:loose:v1:121"
+        _insert_ranking_cell(connection, "windowed", "loose", "v1", "121")
+        connection.execute(
+            "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?",
+            (unlinked_in_window,),
+        )
+
+        _insert_ranking_run(
+            connection, "undetermined", [("uncertain", "v1")], ["110", "111"]
+        )
+        for draw_id in ("110", "111"):
+            _insert_ranking_cell(connection, "undetermined", "uncertain", "v1", draw_id)
+        manifest_row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='undetermined'"
+        ).fetchone()
+        manifest = json.loads(manifest_row[0])
+        manifest["target_draw_ids"].append("112")
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id='undetermined'",
+            (json.dumps(manifest),),
+        )
+
+        _insert_ranking_run(
+            connection,
+            "invalid",
+            [],
+            ["113"],
+            stored_expected_cells=1,
+            manifest_expected_cells=1,
+        )
+        manifest_row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='invalid'"
+        ).fetchone()
+        manifest = json.loads(manifest_row[0])
+        manifest["target_draw_ids"] = ["113", "113"]
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id='invalid'",
+            (json.dumps(manifest),),
+        )
+        _insert_ranking_cell(connection, "invalid", "unregistered", "v1", "113")
+
+        _insert_ranking_run(
+            connection,
+            "windowed-other-execution",
+            [("core", "v1")],
+            ["100", "101", "102"],
+            execution_version="execution-v2",
+        )
+        for draw_id in ("100", "101", "102"):
+            _insert_ranking_cell(
+                connection,
+                "windowed-other-execution",
+                "core",
+                "v1",
+                draw_id,
+                execution_version="execution-v2",
+            )
+
+
+def _ranking_scope_fingerprint(
+    targets: list[dict[str, Any]], cells: list[dict[str, Any]]
+) -> str:
+    payload = json.loads(json.dumps({"targets": targets, "cells": cells}))
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_ranking_scope_rows_match_baseline_for_all_windows_and_read_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "scope-equivalence.sqlite3"
+    _ranking_scope_equivalence_fixture(database)
+    monkeypatch.setattr(store_module, "validate_database_path", lambda path: path)
+    monkeypatch.setattr(store_module, "draw_upper_bound", lambda _lottery, _mode: 163)
+
+    # Frozen outputs were generated with this fixture by the detached baseline
+    # worktree at 12b85e959b40b58149cfe64ec3a282290b193616.
+    expected = {
+        "STANDARD:FULL": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_750": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_300": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_50": "8c47274e4974b1f3538b19df494aacf4d818dec7617c7beee33f91c7950251dc",
+        "EXPERIMENT:FULL": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_750": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_300": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_50": "7ef12359ff5deb46e3934f1f2c15f3c98955428320b396ae0f6f73bf169848dc",
+    }
+    for mode_name, mode in (
+        ("STANDARD", DrawReadMode.STANDARD),
+        ("EXPERIMENT", DrawReadMode.EXPERIMENT),
+    ):
+        for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
+            store = SQLiteBackfillStore(
+                database, read_only=True, ranking_read_mode=mode
+            )
+            with store.official_ranking_data("BIG_LOTTO", window) as (targets, cells):
+                cell_rows = list(cells)
+            key = f"{mode_name}:{window}"
+            assert _ranking_scope_fingerprint(targets, cell_rows) == expected[key]
+            assert any(row.get("scope_status") == "UNLINKED" for row in cell_rows)
+            assert any(row.get("scope_status") == "OUTSIDE_MANIFEST" for row in cell_rows)
+            assert any(row.get("scope_status") == "WINDOW_UNDETERMINED" for row in cell_rows)
+            assert any(row.get("manifest_expected") is True for row in cell_rows)
+            assert any(
+                row.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY"
+                for row in cell_rows
+            )
+            has_above_bound = any(row.get("target_draw_id") == "164" for row in cell_rows)
+            assert has_above_bound is (mode is DrawReadMode.STANDARD)
+
+    client = _ranking_client(database, monkeypatch)
+    for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
+        response = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": window},
+        )
+        assert response.status_code == 200, response.text
+        assert any(
+            "execution lineage withheld" in row.get("unknown_reason", "")
+            for row in response.json()["items"]
         )
 
 

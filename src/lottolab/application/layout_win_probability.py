@@ -61,6 +61,7 @@ BIG_LOTTO_PROVEN_MAX: Final = 10
 
 # Exact results from the frozen exhaustive and tree-bound research certificates.
 # These values are separate from the disjoint-ticket proof and require no search.
+POWER_K9_UPPER_BOUND: Final = Fraction(2610143, 3155064)
 CERTIFIED_OTHER_CEILINGS: Final[
     dict[tuple[LayoutLottery, int], tuple[Fraction, LayoutCeilingKind]]
 ] = {
@@ -69,7 +70,7 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("DAILY_539", 10): (Fraction(156697, 191919), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
-    ("POWER_LOTTO", 9): (Fraction(45799, 55352), "UPPER_BOUND"),
+    ("POWER_LOTTO", 9): (POWER_K9_UPPER_BOUND, "UPPER_BOUND"),
 }
 
 

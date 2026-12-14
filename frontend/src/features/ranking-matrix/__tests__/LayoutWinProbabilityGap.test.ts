@@ -104,7 +104,7 @@ it('accepts the exact 539 K9 proven optimum and labels it as optimal', async () 
 
 it('shows the POWER K9 theoretical upper bound and positive exact gap', async () => {
   const bestFraction = '1292633/1577532'
-  const ceilingFraction = '45799/55352'
+  const ceilingFraction = '2610143/3155064'
   const bestValue = fractionValue(bestFraction)
   const ceilingValue = fractionValue(ceilingFraction)
   const gap = ceilingValue - bestValue
@@ -119,13 +119,13 @@ it('shows the POWER K9 theoretical upper bound and positive exact gap', async ()
     gap_value: gap,
   })
   expect(isLayoutWinProbabilityResponse(response, 'POWER_LOTTO', 9)).toBe(true)
-  expect(gap * 100).toBeCloseTo(0.8012, 3)
+  expect(gap * 100).toBeCloseTo(0.7885, 3)
 
   const wrapper = renderWithResponse('POWER_LOTTO', 9, response)
   await wrapper.get('[data-testid="layout-gap-load"]').trigger('click')
   await flushPromises()
   expect(wrapper.get('[data-testid="layout-gap-facts"]').text()).toContain('理論上限（尚未證明最佳）')
-  expect(wrapper.get('[data-testid="layout-gap-value"]').text()).toBe('到理論上限最多還能提高 0.801 個百分點')
+  expect(wrapper.get('[data-testid="layout-gap-value"]').text()).toBe('到理論上限最多還能提高 0.788 個百分點')
   expect(wrapper.get('[data-testid="layout-gap-value"]').text()).not.toContain('已是最佳版面')
   wrapper.unmount()
 })

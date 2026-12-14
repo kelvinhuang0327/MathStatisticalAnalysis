@@ -31,10 +31,13 @@ from lottolab.domain.historical_replay import (
 
 pytestmark = pytest.mark.synthetic
 
-# Paired layout analysis is the only research module allowed to import the
-# ranked-prize definition; native replay adapters use OFFICIAL_ANY_PRIZE.
+# Ranked-prize imports are limited to the explicit research allowlist;
+# native replay adapters use OFFICIAL_ANY_PRIZE.
 RANKED_PRIZE_RESEARCH_IMPORT_ALLOWLIST = frozenset(
-    {"lottolab.application.layout_paired_backtest"}
+    {
+        "lottolab.application.layout_paired_backtest",
+        "lottolab.research.b649_k31_k40_layout_search_r2",
+    }
 )
 
 

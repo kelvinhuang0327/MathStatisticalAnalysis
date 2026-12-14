@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
+  getLayoutWinProbabilityGapSign,
+  isProvenLayoutOptimum,
   queryLayoutWinProbability,
   type LayoutLottery,
   type LayoutWinProbabilityResponse,
@@ -18,6 +20,23 @@ const result = ref<LayoutWinProbabilityResponse | null>(null)
 const errorMessage = ref('')
 let controller: AbortController | undefined
 let generation = 0
+
+const gapDescription = computed(() => {
+  const response = result.value
+  if (response === null || response.gap_value === null) return '無法比較'
+
+  const gapSign = getLayoutWinProbabilityGapSign(response)
+  if (gapSign === null || gapSign < 0) return '無法比較'
+  if (isProvenLayoutOptimum(response)) return '0，已是最佳版面'
+
+  const amount = points(response.gap_value, gapSign > 0)
+  if (response.ceiling_kind === 'UPPER_BOUND') {
+    if (gapSign === 0) return `與理論上限的差距為 ${amount}（尚未證明最佳）`
+    return `到理論上限最多還能提高 ${amount}`
+  }
+  if (gapSign === 0) return `與已證明最佳值的差距為 ${amount}`
+  return `最多還能提高 ${amount}`
+})
 
 async function load(): Promise<void> {
   controller?.abort()
@@ -50,8 +69,9 @@ function percent(value: number): string {
   return (value * 100).toFixed(3) + '%'
 }
 
-function points(value: number): string {
-  return (value * 100).toFixed(3) + ' 個百分點'
+function points(value: number, isPositiveGap = false): string {
+  const formatted = (value * 100).toFixed(3) + ' 個百分點'
+  return isPositiveGap && formatted === '0.000 個百分點' ? '小於 0.001 個百分點' : formatted
 }
 </script>
 
@@ -84,18 +104,14 @@ function points(value: number): string {
         </dd>
       </div>
       <div>
-        <dt>{{ result.ceiling_kind === 'PROVEN_OPTIMUM' ? '已證明的最佳值' : '已證明的上限' }}</dt>
+        <dt>{{ result.ceiling_kind === 'PROVEN_OPTIMUM' ? '已證明的最佳值' : '理論上限（尚未證明最佳）' }}</dt>
         <dd data-testid="layout-gap-ceiling">
           {{ result.ceiling_value === null ? '尚未證明上限' : percent(result.ceiling_value) }}
         </dd>
       </div>
       <div>
         <dt>差距</dt>
-        <dd data-testid="layout-gap-value">
-          <template v-if="result.gap_value === null">無法比較</template>
-          <template v-else-if="result.gap_value === 0">0，已是最佳版面</template>
-          <template v-else>最多還能提高 {{ points(result.gap_value) }}</template>
-        </dd>
+        <dd data-testid="layout-gap-value">{{ gapDescription }}</dd>
       </div>
     </dl>
   </section>

@@ -1,9 +1,11 @@
 import json
 from fractions import Fraction
+from itertools import permutations
 from math import comb
 
 import pytest
 
+from lottolab.application import replay_official_ranking as ranking
 from lottolab.application.replay_official_ranking import (
     JsonObject,
     RankingPeriod,
@@ -423,8 +425,6 @@ def _ranking_cell(
 def test_aggregate_ranking_orders_float_collision_by_exact_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from lottolab.application import replay_official_ranking as ranking
-
     evaluated = 18_014_398_509_481_984
     synthetic_summaries = iter(
         (
@@ -507,3 +507,122 @@ def test_aggregate_ranking_uses_exact_rate_then_strategy_id_for_real_cohort():
         (0, 1, 0.0),
     ]
     assert json.loads(json.dumps(rows))
+
+
+@pytest.mark.parametrize(
+    ("ticket", "won"),
+    [
+        ((1, 2, 3, 8, 9, 10), True),  # 普獎
+        ((1, 2, 7, 8, 9, 10), True),  # two main plus the special
+        ((1, 2, 8, 9, 10, 11), False),
+    ],
+)
+def test_big_lotto_scores_every_ticket_permutation(ticket: tuple[int, ...], won: bool) -> None:
+    for order in permutations(ticket):
+        assert score_period("BIG_LOTTO", (order,), (1, 2, 3, 4, 5, 6), 7) is won
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        (7, 1, 2, 1, 4, 5),
+        (7, True, 2, 3, 4, 5),
+        (7, 0, 2, 3, 4, 5),
+        (50, 1, 2, 3, 4, 5),
+        (7, 1, 2, 3, 4),
+    ],
+)
+def test_big_lotto_requires_every_ticket_to_be_valid(invalid: tuple[int, ...]) -> None:
+    draw = (1, 2, 3, 4, 5, 6)
+    assert score_period("BIG_LOTTO", (draw, invalid), draw, 7) is None
+
+
+def test_big_lotto_only_normalizes_ticket_order() -> None:
+    tickets = ((7, 1, 2, 3, 4, 5),)
+    assert score_period("BIG_LOTTO", tickets, (2, 1, 3, 4, 5, 6), 7) is None
+    assert score_period("BIG_LOTTO", tickets, (1, 2, 3, 4, 5, 6), None) is None
+    assert score_period("BIG_LOTTO", tickets, (1, 2, 3, 4, 5, 6), 7, (8,)) is None
+
+
+def _big_lotto_target() -> JsonObject:
+    return {
+        "run_id": "r",
+        "target_draw_id": "1",
+        "target_draw_date": "2026-01-01",
+        "main": "[1,2,3,4,5,6]",
+        "special": "[7]",
+    }
+
+
+def test_verified_scoring_copy_preserves_ticket_positions_cost_and_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The caller has verified evidence here. A store rejection must still be respected.
+    first = (11, 12, 13, 14, 15, 16)
+    second = (1, 2, 3, 8, 9, 10)
+    canonical = (first, second, first)
+    unsorted = (first[::-1], (8, 1, 2, 9, 3, 10), first)
+    seen: list[tuple[tuple[int, ...], ...]] = []
+    exact = ranking.exact_portfolio_probability
+
+    def capture(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+        seen.append(tickets)
+        return exact(tickets)
+
+    monkeypatch.setattr(ranking, "exact_portfolio_probability", capture)
+
+    def aggregate(tickets: tuple[tuple[int, ...], ...]) -> JsonObject:
+        cell = _ranking_cell("s", first)
+        cell["ticket_count"] = len(tickets)
+        cell["tickets"] = [(i, json.dumps(t), "[]") for i, t in enumerate(tickets, 1)]
+        target = _big_lotto_target()
+        before = json.loads(json.dumps([cell, target]))
+        row = ranking.aggregate_ranking("BIG_LOTTO", "FULL", [target], [cell], {})[0]
+        assert json.loads(json.dumps([cell, target])) == before
+        return row
+
+    expected = aggregate(canonical)
+    actual = aggregate(unsorted)
+    assert seen == [canonical, canonical]
+    assert json.loads(json.dumps(actual)) == json.loads(json.dumps(expected))
+    assert (actual["ticket_count"], actual["evaluated"], actual["successes"]) == (3, 1, 1)
+    assert (actual["rate"], actual["rank"], actual["unknown"]) == (1.0, 1, 0)
+    assert actual["exact_expectation"] == float(exact((first, second)))
+    baseline = iid_period_probability("BIG_LOTTO", 3)
+    assert baseline is not None and actual["baseline"] == float(baseline)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ticket_evidence_valid": False},
+        {"ticket_evidence_valid": "true"},
+        {"source_history_provenance_status": "UNKNOWN"},
+        {"source_history_provenance_status": "UNVERIFIED"},
+        {"lineage_withheld_reason": "UNRESOLVED"},
+        {"ticket_count": 2},
+        {"ticket_count": True},
+        {"tickets": [(True, "[8,1,2,3,9,10]", "[]")]},
+        {"tickets": [(2, "[8,1,2,3,9,10]", "[]")]},
+        {"tickets": [(1, "[8,1,2,3,9,10]", "{}")]},
+        {"tickets": [(1, "[8,1,2,3,9,10]", "[7]")]},
+        {"tickets": [(1, "[8,1,2,3,9,9]", "[]")]},
+        {"tickets": [(1, "[8,true,2,3,9,10]", "[]")]},
+        {"tickets": [(1, "[8,1,2,3,9,50]", "[]")]},
+    ],
+)
+def test_aggregate_withholds_invalid_big_lotto_evidence(changes: JsonObject) -> None:
+    cell = {**_ranking_cell("s", (8, 1, 2, 3, 9, 10)), **changes}
+    row = ranking.aggregate_ranking("BIG_LOTTO", "FULL", [_big_lotto_target()], [cell], {})[0]
+    assert (row["unknown"], row["evaluated"], row["successes"]) == (1, 0, 0)
+    assert row["rank"] is row["rate"] is row["exact_expectation"] is None
+
+
+@pytest.mark.parametrize(
+    "changes", [{"special": "[]"}, {"target_unverified": True}, {"main": "[2,1,3,4,5,6]"}]
+)
+def test_aggregate_does_not_repair_draw_evidence(changes: JsonObject) -> None:
+    target = {**_big_lotto_target(), **changes}
+    cell = _ranking_cell("s", (8, 1, 2, 3, 9, 10))
+    row = ranking.aggregate_ranking("BIG_LOTTO", "FULL", [target], [cell], {})[0]
+    assert (row["unknown"], row["evaluated"], row["rate"]) == (1, 0, None)

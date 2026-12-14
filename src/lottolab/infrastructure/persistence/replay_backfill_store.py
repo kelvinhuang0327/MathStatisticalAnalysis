@@ -1008,9 +1008,8 @@ class SQLiteBackfillStore:
                         "execution_status",
                     )
 
-                    def source_history_provenance(payload_json: object) -> str:
+                    def source_history_provenance_value(payload_value: object) -> str:
                         try:
-                            payload_value = json.loads(cast(str, payload_json))
                             payload = _as_json_object(payload_value)
                             if payload is None:
                                 return SourceHistoryProvenanceStatus.UNKNOWN.value
@@ -1024,13 +1023,17 @@ class SQLiteBackfillStore:
                         except (ValueError, TypeError, AttributeError):
                             return SourceHistoryProvenanceStatus.UNKNOWN.value
 
+                    def source_history_provenance(payload_json: object) -> str:
+                        try:
+                            return source_history_provenance_value(
+                                json.loads(cast(str, payload_json))
+                            )
+                        except (ValueError, TypeError, AttributeError):
+                            return SourceHistoryProvenanceStatus.UNKNOWN.value
+
                     def emit_joined_cells(
                         cursor: sqlite3.Cursor, run_id: str
                     ) -> Generator[JsonObject]:
-                        current_id: str | None = None
-                        current: JsonObject | None = None
-                        tickets: list[tuple[object, ...]] = []
-
                         def finish(cell: JsonObject, saved: list[tuple[object, ...]]) -> JsonObject:
                             try:
                                 payload_value = json.loads(cell.pop("payload_json"))
@@ -1039,7 +1042,7 @@ class SQLiteBackfillStore:
                                     raise ValueError("invalid persisted cell payload")
                                 payload_fields = cast(dict[str, object], payload)
                                 cell["source_history_provenance_status"] = (
-                                    source_history_provenance(json.dumps(payload_fields))
+                                    source_history_provenance_value(payload_fields)
                                 )
                                 expected: object = payload_fields.get(
                                     "expected_native_ticket_count"
@@ -1073,24 +1076,26 @@ class SQLiteBackfillStore:
 
                         while batch := cursor.fetchmany(1000):
                             for row in batch:
-                                if tuple(row[2:6]) not in expected_identities:
+                                if (
+                                    include_execution_lineage
+                                    and tuple(row[2:6]) not in expected_identities
+                                ):
                                     continue
-                                cell_id = row[0]
-                                if current_id is not None and cell_id != current_id:
-                                    assert current is not None
-                                    yield finish(current, tickets)
-                                    tickets = []
-                                if cell_id != current_id:
-                                    current_id = cell_id
-                                    current = dict(zip(columns, row[:9], strict=True))
-                                    current["run_id"] = run_id
-                                    if run_id in unresolved_runs:
-                                        current["scope_status"] = "WINDOW_UNDETERMINED"
-                                    current["payload_json"] = row[12]
-                                if row[9] is not None:
-                                    tickets.append(row[9:12])
-                        if current is not None:
-                            yield finish(current, tickets)
+                                cell: JsonObject = dict(zip(columns, row[:9], strict=True))
+                                cell["run_id"] = run_id
+                                if run_id in unresolved_runs:
+                                    cell["scope_status"] = "WINDOW_UNDETERMINED"
+                                cell["payload_json"] = row[9]
+                                ticket_value: object = json.loads(cast(str, row[10]))
+                                if not isinstance(ticket_value, list):
+                                    raise ValueError("invalid saved ticket aggregate")
+                                ticket_rows = cast(list[object], ticket_value)
+                                tickets: list[tuple[object, ...]] = []
+                                for ticket in ticket_rows:
+                                    if not isinstance(ticket, list):
+                                        raise ValueError("invalid saved ticket row")
+                                    tickets.append(tuple(cast(list[object], ticket)))
+                                yield finish(cell, tickets)
 
                     # First stream unlinked cells, using only exact IDs during
                     # this pass; discard the membership set before per-run work.
@@ -1113,35 +1118,50 @@ class SQLiteBackfillStore:
                     cell_parameters = (
                         (lottery_type,) if upper_bound is None else (lottery_type, upper_bound)
                     )
-                    for row in connection.execute(
-                        "SELECT c.cell_identity,NULL,c.strategy_id,c.strategy_version,"
-                        "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                        "c.target_draw_date,c.execution_status,c.payload_json "
-                        "FROM replay_backfill_cells c "
-                        "NOT INDEXED WHERE c.lottery_type=?" + cell_bound,
-                        cell_parameters,
-                    ):
-                        if row[0] in linked_ids:
-                            continue
-                        count = connection.execute(
-                            "SELECT COUNT(*) FROM replay_backfill_tickets WHERE cell_identity=?",
-                            (row[0],),
-                        ).fetchone()[0]
-                        item: JsonObject = dict(zip(columns, row[: len(columns)], strict=True))
-                        item.update(
-                            {
-                                "run_id": "UNLINKED",
-                                "scope_status": "UNLINKED",
-                                "tickets": [],
-                                "ticket_count": count,
-                                "ranking_window_included": True,
-                            }
+                    unlinked_cell_ids = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT c.cell_identity FROM replay_backfill_cells c "
+                            "NOT INDEXED WHERE c.lottery_type=?" + cell_bound,
+                            cell_parameters,
                         )
-                        item["source_history_provenance_status"] = source_history_provenance(
-                            row[len(columns)]
-                        )
-                        yield item
+                        if row[0] not in linked_ids
+                    ]
                     del linked_ids
+                    for start in range(0, len(unlinked_cell_ids), 400):
+                        cell_id_chunk = unlinked_cell_ids[start : start + 400]
+                        placeholders = ",".join("?" for _ in cell_id_chunk)
+                        rows_by_cell = {
+                            str(row[0]): row
+                            for row in connection.execute(
+                                "SELECT c.cell_identity,NULL,c.strategy_id,c.strategy_version,"
+                                "c.execution_version,c.dataset_identity,c.target_draw_id,"
+                                "c.target_draw_date,c.execution_status,c.payload_json,"
+                                "(SELECT COUNT(*) FROM replay_backfill_tickets t "
+                                "WHERE t.cell_identity=c.cell_identity) "
+                                "FROM replay_backfill_cells c "
+                                f"WHERE c.cell_identity IN ({placeholders}) " + cell_bound,
+                                (*cell_id_chunk, *cell_parameters[1:]),
+                            )
+                        }
+                        for cell_id in cell_id_chunk:
+                            row = rows_by_cell[cell_id]
+                            item: JsonObject = dict(
+                                zip(columns, row[: len(columns)], strict=True)
+                            )
+                            item.update(
+                                {
+                                    "run_id": "UNLINKED",
+                                    "scope_status": "UNLINKED",
+                                    "tickets": [],
+                                    "ticket_count": row[10],
+                                    "ranking_window_included": True,
+                                }
+                            )
+                            item["source_history_provenance_status"] = (
+                                source_history_provenance(row[len(columns)])
+                            )
+                            yield item
 
                     # Run groups are contiguous, allowing aggregation to release
                     # period objects as soon as each run finishes.
@@ -1151,60 +1171,77 @@ class SQLiteBackfillStore:
                         matrix_valid = not matrix_errors
                         matrix_reason = "; ".join(matrix_errors) or None
                         rows = connection.execute(
-                            "SELECT c.cell_identity,rc.run_id,c.strategy_id,c.strategy_version,"
-                            "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                            "c.target_draw_date,c.execution_status,c.payload_json "
+                            "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                            "c.execution_version,c.dataset_identity,c.target_draw_id "
                             "FROM replay_backfill_run_cells rc "
                             "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
                             "WHERE rc.run_id=? AND c.lottery_type=?" + cell_bound
                             + " ORDER BY rc.cell_identity",
                             (run_id, *cell_parameters),
                         )
+                        scope_status_by_cell: dict[str, str] = {}
                         for row in rows:
                             cell_id = row[0]
-                            cell_identity = tuple(row[2:6])
+                            cell_identity = tuple(row[1:5])
                             if run_id not in manifest_ids or (
                                 run_id in invalid_runs and not manifest_ids[run_id]
                             ):
                                 scope_status = "WINDOW_UNDETERMINED"
                             elif (
-                                row[6] not in manifest_ids.get(run_id, set())
+                                row[5] not in manifest_ids.get(run_id, set())
                                 or cell_identity not in expected_identities
                             ):
                                 scope_status = "OUTSIDE_MANIFEST"
                             else:
                                 continue
-                            count = connection.execute(
-                                "SELECT COUNT(*) FROM replay_backfill_tickets "
-                                "WHERE cell_identity=?",
-                                (cell_id,),
-                            ).fetchone()[0]
-                            item = dict(zip(columns, row[: len(columns)], strict=True))
-                            item.update(
-                                {
-                                    "scope_status": scope_status,
-                                    "tickets": [],
-                                    "ticket_count": count,
-                                    "ranking_window_included": True,
-                                }
-                            )
-                            try:
-                                payload_value = json.loads(row[len(columns)])
-                                payload = _as_json_object(payload_value)
-                                item["payload_winning_present"] = (
-                                    payload is not None and "winning_numbers" in payload
+                            scope_status_by_cell[str(cell_id)] = scope_status
+                        scope_cell_ids = list(scope_status_by_cell)
+                        for start in range(0, len(scope_cell_ids), 400):
+                            cell_id_chunk = scope_cell_ids[start : start + 400]
+                            placeholders = ",".join("?" for _ in cell_id_chunk)
+                            for row in connection.execute(
+                                "SELECT c.cell_identity,?,c.strategy_id,c.strategy_version,"
+                                "c.execution_version,c.dataset_identity,c.target_draw_id,"
+                                "c.target_draw_date,c.execution_status,c.payload_json,"
+                                "(SELECT COUNT(*) FROM replay_backfill_tickets t "
+                                "WHERE t.cell_identity=c.cell_identity) "
+                                "FROM replay_backfill_cells c "
+                                f"WHERE c.cell_identity IN ({placeholders}) "
+                                + cell_bound
+                                + " ORDER BY c.cell_identity",
+                                (run_id, *cell_id_chunk, *cell_parameters[1:]),
+                            ):
+                                item: JsonObject = dict(
+                                    zip(columns, row[: len(columns)], strict=True)
                                 )
-                                item["payload_winning_numbers"] = (
-                                    None if payload is None else payload.get("winning_numbers")
+                                item.update(
+                                    {
+                                        "scope_status": scope_status_by_cell[str(row[0])],
+                                        "tickets": [],
+                                        "ticket_count": row[10],
+                                        "ranking_window_included": True,
+                                    }
                                 )
-                            except (ValueError, TypeError, AttributeError):
-                                item["payload_winning_present"] = False
-                                item["payload_winning_numbers"] = None
-                            item.update(manifest_scoring_metadata.get(run_id, {}))
-                            item["source_history_provenance_status"] = source_history_provenance(
-                                row[len(columns)]
-                            )
-                            yield item
+                                if include_execution_lineage:
+                                    try:
+                                        payload_value = json.loads(row[len(columns)])
+                                        payload = _as_json_object(payload_value)
+                                        item["payload_winning_present"] = (
+                                            payload is not None and "winning_numbers" in payload
+                                        )
+                                        item["payload_winning_numbers"] = (
+                                            None
+                                            if payload is None
+                                            else payload.get("winning_numbers")
+                                        )
+                                    except (ValueError, TypeError, AttributeError):
+                                        item["payload_winning_present"] = False
+                                        item["payload_winning_numbers"] = None
+                                item.update(manifest_scoring_metadata.get(run_id, {}))
+                                item["source_history_provenance_status"] = (
+                                    source_history_provenance(row[len(columns)])
+                                )
+                                yield item
                         for strategy, version, execution, dataset in sorted(expected_identities):
                             yield {
                                 "cell_identity": (
@@ -1247,16 +1284,20 @@ class SQLiteBackfillStore:
                             cursor = connection.execute(
                                 "SELECT c.cell_identity,rc.run_id,c.strategy_id,c.strategy_version,"
                                 "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                                "c.target_draw_date,c.execution_status,t.ticket_position,"
-                                "t.main_numbers_json,t.special_numbers_json,c.payload_json "
+                                "c.target_draw_date,c.execution_status,c.payload_json,"
+                                "COALESCE((SELECT json_group_array(json_array("
+                                "ticket_data.ticket_position,ticket_data.main_numbers_json,"
+                                "ticket_data.special_numbers_json)) FROM (SELECT t.ticket_position,"
+                                "t.main_numbers_json,t.special_numbers_json "
+                                "FROM replay_backfill_tickets t WHERE "
+                                "t.cell_identity=c.cell_identity "
+                                "ORDER BY t.ticket_position) AS ticket_data),'[]') "
                                 "FROM replay_backfill_run_cells rc "
                                 "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-                                "LEFT JOIN replay_backfill_tickets t "
-                                "ON t.cell_identity=c.cell_identity "
                                 "WHERE rc.run_id=? AND c.lottery_type=? "
                                 f"AND c.target_draw_id IN ({target_placeholders}) "
                                 + cell_bound
-                                + " ORDER BY rc.cell_identity,t.ticket_position",
+                                + " ORDER BY rc.cell_identity",
                                 (
                                     (run_id, lottery_type, *target_chunk)
                                     if upper_bound is None

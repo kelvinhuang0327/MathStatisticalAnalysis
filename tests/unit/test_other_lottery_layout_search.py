@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 from fractions import Fraction
+from typing import cast
 
 import pytest
 from tools import msa_other_lottery_layout_search as tool
 
-from lottolab.application.layout_win_probability import layout_win_probability
+from lottolab.application.layout_win_probability import (
+    LayoutLottery,
+    LayoutWinProbability,
+    layout_win_probability,
+)
 from lottolab.application.other_lottery_layout_search import (
+    BestKnown,
+    PowerTicket,
+    SearchResult,
+    T539Ticket,
     best_known_power,
     best_known_t539,
     disjoint_power,
@@ -153,4 +162,290 @@ def test_tool_best_known_rows_and_search_output(capsys: pytest.CaptureFixture[st
     assert tool.main(argv) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ticket_count"] == 2
+    assert payload["stop_reason"] == "PROVEN_OPTIMUM"
+    assert payload["seeds_completed"] == 0
+    assert payload["evaluations"] == 0
     assert tool.main(["--lottery", "POWER_LOTTO"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("lottery", "ticket_count", "search_name"),
+    [
+        ("DAILY_539", 7, "search_t539"),
+        ("POWER_LOTTO", 6, "search_power"),
+    ],
+)
+def test_existing_proven_layouts_skip_search_and_return_exact_tickets(
+    lottery: LayoutLottery,
+    ticket_count: int,
+    search_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, object]] = []
+
+    def search_spy(*args: object, **kwargs: object) -> None:
+        calls.append((args, kwargs))
+        pytest.fail(f"{search_name} must not run for an exactly proven optimum")
+
+    monkeypatch.setattr(tool, search_name, search_spy)
+    result = tool.run(lottery, ticket_count, seeds=4, max_evaluations=50)
+    assert calls == []
+    assert result["stop_reason"] == "PROVEN_OPTIMUM"
+    assert result["seeds"] == result["seeds_requested"] == 4
+    assert result["seeds_completed"] == result["evaluations"] == 0
+    if lottery == "DAILY_539":
+        best = best_known_t539(ticket_count)
+        assert best is not None
+        assert result["tickets"] == [list(ticket) for ticket in best.tickets]
+        exact_probability = exact_t539_success_probability(best.tickets)
+    else:
+        best = best_known_power(ticket_count)
+        assert best is not None
+        assert result["tickets"] == [
+            [list(numbers), zone] for numbers, zone in best.tickets
+        ]
+        exact_probability = exact_power_success(best.tickets)
+    assert Fraction(str(result["probability"])) == exact_probability
+
+
+@pytest.mark.parametrize("ticket_count", [8, 9, 10])
+@pytest.mark.parametrize("lottery", ["DAILY_539", "POWER_LOTTO"])
+def test_synthetic_proven_optimum_counts_use_generic_shortcut(
+    lottery: LayoutLottery, ticket_count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    if lottery == "DAILY_539":
+        tickets_539: tuple[T539Ticket, ...] = tuple(
+            (1, 2, 3, 4, 5) for _ in range(ticket_count)
+        )
+        exact_probability = exact_t539_success_probability(tickets_539)
+        proof = LayoutWinProbability(
+            lottery=lottery,
+            ticket_count=ticket_count,
+            best_known=exact_probability,
+            best_known_source="synthetic",
+            ceiling=exact_probability,
+            ceiling_kind="PROVEN_OPTIMUM",
+        )
+
+        def known_539(_count: int) -> BestKnown[T539Ticket]:
+            return BestKnown(tickets_539, exact_probability, "synthetic")
+
+        def search_spy(*args: object, **kwargs: object) -> None:
+            pytest.fail("synthetic exact proof should bypass hill climb")
+
+        monkeypatch.setattr(tool, "best_known_t539", known_539)
+        monkeypatch.setattr(tool, "search_t539", search_spy)
+    else:
+        tickets_power: tuple[PowerTicket, ...] = tuple(
+            ((1, 2, 3, 4, 5, 6), 1) for _ in range(ticket_count)
+        )
+        exact_probability = exact_power_success(tickets_power)
+        proof = LayoutWinProbability(
+            lottery=lottery,
+            ticket_count=ticket_count,
+            best_known=exact_probability,
+            best_known_source="synthetic",
+            ceiling=exact_probability,
+            ceiling_kind="PROVEN_OPTIMUM",
+        )
+
+        def known_power(_count: int) -> BestKnown[PowerTicket]:
+            return BestKnown(tickets_power, exact_probability, "synthetic")
+
+        def search_spy(*args: object, **kwargs: object) -> None:
+            pytest.fail("synthetic exact proof should bypass hill climb")
+
+        monkeypatch.setattr(tool, "best_known_power", known_power)
+        monkeypatch.setattr(tool, "search_power", search_spy)
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    result = tool.run(lottery, ticket_count, seeds=3, max_evaluations=25)
+    assert result["stop_reason"] == "PROVEN_OPTIMUM"
+    assert result["seeds_completed"] == 0
+    assert result["evaluations"] == 0
+    assert result["probability"] == (
+        f"{exact_probability.numerator}/{exact_probability.denominator}"
+    )
+
+
+def test_power_k9_with_upper_bound_runs_each_requested_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proof = layout_win_probability("POWER_LOTTO", 9)
+    assert proof.ceiling_kind == "UPPER_BOUND"
+    assert proof.best_known is not None and proof.ceiling is not None
+    assert proof.best_known < proof.ceiling
+    calls: list[int] = []
+    tickets = tuple(((1, 2, 3, 4, 5, 6), 1) for _ in range(9))
+    probability = exact_power_success(tickets)
+
+    def search_spy(
+        ticket_count: int, *, seed: int, max_evaluations: int
+    ) -> SearchResult[PowerTicket]:
+        calls.append(seed)
+        assert ticket_count == 9
+        assert max_evaluations == 17
+        return SearchResult(tickets, probability, probability, 5)
+
+    monkeypatch.setattr(tool, "search_power", search_spy)
+    result = tool.run("POWER_LOTTO", 9, seeds=2, max_evaluations=17)
+    assert calls == [0, 1]
+    assert result["stop_reason"] == "SEARCH_COMPLETED"
+    assert result["seeds_completed"] == 2
+    assert result["evaluations"] == 10
+
+
+def test_equal_rounded_percent_with_positive_exact_gap_still_searches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    best = best_known_t539(7)
+    assert best is not None
+    exact_probability = exact_t539_success_probability(best.tickets)
+    ceiling = exact_probability + Fraction(1, 1_000_000_000)
+    proof = LayoutWinProbability(
+        lottery="DAILY_539",
+        ticket_count=7,
+        best_known=exact_probability,
+        best_known_source="synthetic",
+        ceiling=ceiling,
+        ceiling_kind="PROVEN_OPTIMUM",
+    )
+    assert round(float(exact_probability) * 100, 4) == round(float(ceiling) * 100, 4)
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    calls: list[int] = []
+
+    def search_spy(
+        ticket_count: int, *, seed: int, max_evaluations: int
+    ) -> SearchResult[T539Ticket]:
+        calls.append(seed)
+        assert ticket_count == 7 and max_evaluations == 11
+        return SearchResult(best.tickets, exact_probability, exact_probability, 9)
+
+    monkeypatch.setattr(tool, "search_t539", search_spy)
+    result = tool.run("DAILY_539", 7, seeds=1, max_evaluations=11)
+    assert calls == [0]
+    assert result["stop_reason"] == "SEARCH_COMPLETED"
+    assert result["seeds_completed"] == 1
+    assert result["evaluations"] == 9
+
+
+def test_missing_proof_or_layout_does_not_skip_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    proof = LayoutWinProbability(
+        lottery="DAILY_539",
+        ticket_count=8,
+        best_known=None,
+        best_known_source=None,
+        ceiling=None,
+        ceiling_kind=None,
+    )
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    def no_known_layout(_count: int) -> None:
+        return None
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    monkeypatch.setattr(tool, "best_known_t539", no_known_layout)
+    calls: list[int] = []
+
+    def search_spy(
+        ticket_count: int, *, seed: int, max_evaluations: int
+    ) -> SearchResult[T539Ticket]:
+        calls.append(seed)
+        assert ticket_count == 8 and max_evaluations == 13
+        tickets: tuple[T539Ticket, ...] = ((1, 2, 3, 4, 5),) * 8
+        return SearchResult(tickets, Fraction(0), Fraction(0), 4)
+
+    monkeypatch.setattr(tool, "search_t539", search_spy)
+    result = tool.run("DAILY_539", 8, seeds=1, max_evaluations=13)
+    assert calls == [0]
+    assert result["stop_reason"] == "SEARCH_COMPLETED"
+    assert result["seeds_completed"] == 1
+    assert result["evaluations"] == 4
+
+
+def test_empty_certified_ticket_group_is_an_error_not_an_optimum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    score = Fraction(1, 2)
+    proof = LayoutWinProbability(
+        lottery="DAILY_539",
+        ticket_count=2,
+        best_known=score,
+        best_known_source="synthetic",
+        ceiling=score,
+        ceiling_kind="PROVEN_OPTIMUM",
+    )
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    def empty_layout(_count: int) -> BestKnown[T539Ticket]:
+        return BestKnown[T539Ticket]((), score, "broken")
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    monkeypatch.setattr(tool, "best_known_t539", empty_layout)
+    with pytest.raises(ValueError, match="best-known layout has 0 tickets"):
+        tool.run("DAILY_539", 2, seeds=1, max_evaluations=10)
+
+
+def test_invalid_certified_ticket_face_is_an_error_not_an_optimum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claimed = Fraction(1, 2)
+    proof = LayoutWinProbability(
+        lottery="DAILY_539",
+        ticket_count=1,
+        best_known=claimed,
+        best_known_source="synthetic",
+        ceiling=claimed,
+        ceiling_kind="PROVEN_OPTIMUM",
+    )
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    invalid_ticket: T539Ticket = cast(T539Ticket, (1, 2, 3))
+
+    def invalid_layout(_count: int) -> BestKnown[T539Ticket]:
+        return BestKnown((invalid_ticket,), claimed, "broken")
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    monkeypatch.setattr(
+        tool,
+        "best_known_t539",
+        invalid_layout,
+    )
+    with pytest.raises(ValueError, match="invalid best-known ticket layout"):
+        tool.run("DAILY_539", 1, seeds=1, max_evaluations=10)
+
+
+def test_recomputed_probability_mismatch_is_an_explicit_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticket: T539Ticket = (1, 2, 3, 4, 5)
+    actual = exact_t539_success_probability((ticket,))
+    claimed = actual + Fraction(1, 1_000_000)
+    proof = LayoutWinProbability(
+        lottery="DAILY_539",
+        ticket_count=1,
+        best_known=claimed,
+        best_known_source="synthetic",
+        ceiling=claimed,
+        ceiling_kind="PROVEN_OPTIMUM",
+    )
+
+    def proof_lookup(_lottery: LayoutLottery, _count: int) -> LayoutWinProbability:
+        return proof
+
+    def mismatched_layout(_count: int) -> BestKnown[T539Ticket]:
+        return BestKnown((ticket,), claimed, "broken")
+
+    monkeypatch.setattr(tool, "layout_win_probability", proof_lookup)
+    monkeypatch.setattr(tool, "best_known_t539", mismatched_layout)
+    with pytest.raises(ValueError, match="recomputed exact probability"):
+        tool.run("DAILY_539", 1, seeds=1, max_evaluations=10)

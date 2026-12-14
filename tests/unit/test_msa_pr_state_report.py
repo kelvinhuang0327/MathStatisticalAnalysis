@@ -1,0 +1,346 @@
+# ruff: noqa: RUF001  (Traditional Chinese output uses full-width punctuation)
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from tools import msa_pr_state_report as report
+from tools.msa_pr_state_report import ChangedFile, PullRequest, Verdict
+
+REPO = "owner/repo"
+WRITE_FLAGS = frozenset(
+    {"-f", "-F", "--field", "--raw-field", "--input", "-X", "PATCH", "POST", "PUT", "DELETE"}
+)
+
+
+def _files(*paths: str, status: str = "modified") -> list[ChangedFile]:
+    return [ChangedFile(path, status) for path in paths]
+
+
+def _affects(files: Sequence[ChangedFile], *, labels: Sequence[str] = (), title: str = "t") -> bool:
+    return report.classify_impact(files, labels=labels, title=title).affects
+
+
+def _pr(
+    number: int = 1,
+    *,
+    title: str = "Change",
+    draft: bool = False,
+    auto_merge: bool = False,
+    body: str = "",
+) -> PullRequest:
+    return PullRequest(
+        number=number,
+        title=title,
+        draft=draft,
+        auto_merge=auto_merge,
+        labels=(),
+        body=body,
+        url=f"https://example.invalid/pull/{number}",
+    )
+
+
+AFFECTING = report.Impact(True, ("x：成功率／排行計算或顯示",))
+NOT_AFFECTING = report.Impact(False, ("1 個變更檔案都不在成功率／排行路徑",))
+
+
+# --- rule: does this PR change success rates or the ranking -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("paths", "status", "expected"),
+    [
+        (("tests/unit/test_x.py", "docs/research/r.json", "tools/msa_merge.py"), "modified", False),
+        (("AGENTS.md", "src/lottolab/README.md", ".github/workflows/ci.yml"), "modified", False),
+        (("src/lottolab/application/replay_official_ranking.py",), "modified", True),
+        (("src/lottolab/domain/strategy_success_measurement.py",), "modified", True),
+        (("src/lottolab/application/biglotto_layout_replay.py",), "modified", True),
+        (("frontend/src/api/rankingMatrix.ts",), "modified", True),
+        (("frontend/src/features/ranking-matrix/OfficialRankingPanel.vue",), "modified", True),
+        (
+            ("frontend/src/features/ranking-matrix/__tests__/OfficialRankingPanel.test.ts",),
+            "modified",
+            False,
+        ),
+        (
+            ("frontend/src/features/ranking-matrix/components/LayoutWinProbabilityGap.vue",),
+            "modified",
+            False,
+        ),
+        (("src/lottolab/strategies/adapters/new_adapter.py",), "added", True),
+        (("src/lottolab/domain/biglotto_full_strategy_catalog.py",), "modified", True),
+        (("src/lottolab/infrastructure/task_catalog.py",), "modified", False),
+        (("src/lottolab/research/p638_k9_tree_bound_r1.py",), "added", False),
+        (("src/lottolab/research/b649_chained_upper_bounds_r1.py",), "modified", True),
+        (("data/databases/lottolab.db",), "modified", True),
+        (("contracts/openapi.json", "frontend/src/api/generated/openapi.d.ts"), "modified", False),
+        (("src/lottolab/infrastructure/official_draw_sync.py",), "added", False),
+    ],
+)
+def test_changed_paths_decide_impact(paths: tuple[str, ...], status: str, expected: bool) -> None:
+    assert _affects(_files(*paths, status=status)) is expected
+
+
+def test_author_label_marks_impact_even_for_docs_only_change() -> None:
+    impact = report.classify_impact(_files("docs/x.md"), labels=("affects-ranking",), title="Docs")
+    assert impact.affects
+    assert impact.reasons == ("標籤：affects-ranking",)
+
+
+def test_title_alone_does_not_mark_impact_but_is_noted() -> None:
+    impact = report.classify_impact(
+        _files("tools/msa_ranking_trust_audit.py", "tests/unit/test_msa_ranking_trust_audit.py"),
+        labels=(),
+        title="Fix structural ranking audit pair identity",
+    )
+    assert not impact.affects
+    assert "標題提到排行或成功率" in impact.reasons[0]
+    assert impact.reasons[0].startswith("2 個變更檔案")
+
+
+def test_empty_pr_does_not_change_ranking() -> None:
+    assert report.classify_impact([], labels=(), title="[驗收未完成] 回放") == report.Impact(
+        False, ("沒有檔案變更",)
+    )
+
+
+def test_truncated_file_list_is_treated_as_affecting() -> None:
+    impact = report.classify_impact(
+        _files("docs/a.md"), labels=(), title="Big", files_complete=False
+    )
+    assert impact.affects
+    assert "3000" in impact.reasons[0]
+
+
+def test_many_affecting_paths_are_summarised() -> None:
+    files = _files(*(f"src/lottolab/strategies/s{i}.py" for i in range(5)))
+    impact = report.classify_impact(files, labels=(), title="t")
+    assert impact.reasons[-1] == "另有 2 個檔案"
+    assert len(impact.reasons) == 4
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("真實資料驗收：PASS（APFS 複本，唯讀）", True),
+        ("- 正式庫 APFS 複本真實資料驗收已通過", True),
+        ("Real-data acceptance passed on the APFS clone.", True),
+        ("- **NOT RUN** 真實資料驗收由原線另行處理", False),
+        ("真實資料驗收尚未通過", False),
+        ("驗收狀態：A1、A2、A3 PASS。", False),
+        ("真實資料驗收待 Owner 執行後通過", False),
+        ("", False),
+    ],
+)
+def test_real_data_acceptance_claim(body: str, expected: bool) -> None:
+    assert report.claims_real_data_acceptance(body) is expected
+
+
+# --- state comparison -----------------------------------------------------------------------
+
+
+def test_non_affecting_draft_with_tag_should_be_ready() -> None:
+    finding = report.evaluate(_pr(title="[驗收未完成] tool", draft=True), NOT_AFFECTING)
+    assert finding.verdict is Verdict.MISMATCH
+    assert finding.suggested == report.PrState(draft=False, tagged=False, auto_merge=True)
+    assert finding.reasons[0].startswith("不改動成功率或排行")
+
+
+def test_affecting_draft_with_tag_is_consistent() -> None:
+    finding = report.evaluate(_pr(title="[驗收未完成] ranking", draft=True), AFFECTING)
+    assert finding.verdict is Verdict.CONSISTENT
+    assert finding.suggested == finding.current
+
+
+def test_affecting_ready_without_acceptance_record_needs_confirmation() -> None:
+    finding = report.evaluate(_pr(title="Replay fix"), AFFECTING)
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+    assert finding.suggested == report.PrState(draft=True, tagged=True, auto_merge=False)
+
+
+def test_affecting_ready_with_acceptance_record_follows_ready_rule() -> None:
+    body = "真實資料驗收：PASS"
+    waiting = report.evaluate(_pr(title="Replay fix", body=body), AFFECTING)
+    done = report.evaluate(_pr(title="Replay fix", body=body, auto_merge=True), AFFECTING)
+    assert waiting.verdict is Verdict.OWNER_AUTO_MERGE
+    assert done.verdict is Verdict.CONSISTENT
+
+
+def test_ready_pr_with_tag_is_mismatch_and_names_the_ci_gate() -> None:
+    finding = report.evaluate(_pr(title="[驗收未完成] tool"), NOT_AFFECTING)
+    assert finding.verdict is Verdict.MISMATCH
+    assert any("acceptance-title" in reason for reason in finding.reasons)
+
+
+def test_tag_not_at_title_start_is_mismatch() -> None:
+    finding = report.evaluate(_pr(title="排行修正 [驗收未完成]", draft=True), AFFECTING)
+    assert finding.verdict is Verdict.MISMATCH
+    assert any("標題開頭" in reason for reason in finding.reasons)
+
+
+def test_auto_merge_on_a_pending_pr_is_mismatch() -> None:
+    finding = report.evaluate(
+        _pr(title="[驗收未完成] ranking", draft=True, auto_merge=True), AFFECTING
+    )
+    assert finding.verdict is Verdict.MISMATCH
+
+
+def test_non_affecting_ready_without_auto_merge_waits_for_owner() -> None:
+    finding = report.evaluate(_pr(title="Add tool"), NOT_AFFECTING)
+    assert finding.verdict is Verdict.OWNER_AUTO_MERGE
+
+
+# --- read-only GitHub access ----------------------------------------------------------------
+
+
+class RecordingGh:
+    """Stands in for the ``gh`` binary; serves canned JSON and records every argv."""
+
+    def __init__(self, routes: dict[str, object]) -> None:
+        self.routes = routes
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        args = list(argv)
+        self.calls.append(args)
+        path = args[-1]
+        if path not in self.routes:
+            return subprocess.CompletedProcess(args, 1, "", f"unexpected path {path}")
+        return subprocess.CompletedProcess(args, 0, json.dumps(self.routes[path]), "")
+
+
+def _pull_row(number: int, title: str, *, draft: bool, auto_merge: bool) -> dict[str, object]:
+    return {
+        "number": number,
+        "title": title,
+        "draft": draft,
+        "auto_merge": {"merge_method": "merge"} if auto_merge else None,
+        "labels": [],
+        "body": None,
+        "html_url": f"https://example.invalid/pull/{number}",
+    }
+
+
+def _routes() -> dict[str, object]:
+    return {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(3, "[驗收未完成] tool only", draft=True, auto_merge=False),
+            _pull_row(2, "[驗收未完成] 排行", draft=True, auto_merge=False),
+            _pull_row(1, "Docs", draft=False, auto_merge=True),
+        ],
+        f"repos/{REPO}/pulls/3/files?per_page=100&page=1": [
+            {"filename": "tools/msa_delete.py", "status": "modified"}
+        ],
+        f"repos/{REPO}/pulls/2/files?per_page=100&page=1": [
+            {
+                "filename": "src/lottolab/application/replay_official_ranking.py",
+                "status": "modified",
+            }
+        ],
+        f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [
+            {"filename": "docs/a.md", "status": "added"}
+        ],
+    }
+
+
+def test_report_issues_only_get_requests_to_listing_endpoints(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh = RecordingGh(_routes())
+    assert report.main(["--repo", REPO], reader=report.GhApiReader(gh)) == 0
+
+    assert len(gh.calls) == 4
+    for argv in gh.calls:
+        assert argv[:2] == ["gh", "api"]
+        assert argv[argv.index("--method") + 1] == "GET"
+        assert argv.count("--method") == 1
+        assert not WRITE_FLAGS.intersection(argv)
+        assert not any(arg.startswith(("-f", "-F", "--field", "--raw-field")) for arg in argv)
+    out = capsys.readouterr().out
+    assert report.READ_ONLY_NOTICE in out
+    assert "| #3 |" in out
+    assert "一致：#2、#1" in out
+
+
+def test_report_reads_through_an_injected_reader_only() -> None:
+    gh = RecordingGh(_routes())
+
+    class GetOnlyReader:
+        def __init__(self) -> None:
+            self.paths: list[str] = []
+
+        def get(self, path: str) -> object:
+            self.paths.append(path)
+            return json.loads(gh([path]).stdout)
+
+    reader = GetOnlyReader()
+    findings = report.collect_findings(reader, REPO)
+    assert [f.verdict for f in findings] == [
+        Verdict.MISMATCH,
+        Verdict.CONSISTENT,
+        Verdict.CONSISTENT,
+    ]
+    assert all(report.gh_get_argv(path)[3] == "GET" for path in reader.paths)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "repos/o/r/pulls/1/merge",
+        "repos/o/r/pulls/1",
+        "repos/o/r/issues/1/labels",
+        "repos/o/r/pulls/1/requested_reviewers",
+        "graphql",
+        "repos/o/r/pulls?state=open -X PATCH",
+        "repos/o/r/pulls/1/files?x=1 -f title=y",
+    ],
+)
+def test_reader_refuses_paths_outside_the_listing_allow_list(path: str) -> None:
+    gh = RecordingGh({})
+    with pytest.raises(ValueError, match="refusing"):
+        report.GhApiReader(gh).get(path)
+    assert gh.calls == []
+
+
+def test_tool_source_names_no_write_method() -> None:
+    source = Path(report.__file__).read_text(encoding="utf-8")
+    constants = {
+        node.value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not {"POST", "PATCH", "PUT", "DELETE", "-f", "-F", "--field", "--input"} & constants
+    assert "subprocess.run" in source
+    assert source.count("subprocess.run(") == 1
+
+
+def test_pull_list_is_paginated() -> None:
+    first = [_pull_row(n, f"PR {n}", draft=False, auto_merge=True) for n in range(200, 100, -1)]
+    routes: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": first,
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=2": [
+            _pull_row(7, "PR 7", draft=False, auto_merge=True)
+        ],
+    }
+    pulls = report.list_open_pulls(report.GhApiReader(RecordingGh(routes)), REPO)
+    assert len(pulls) == 101
+    assert pulls[-1].number == 7
+
+
+def test_gh_failure_is_reported_without_traceback(capsys: pytest.CaptureFixture[str]) -> None:
+    assert report.main(["--repo", REPO], reader=report.GhApiReader(RecordingGh({}))) == 1
+    assert "錯誤" in capsys.readouterr().err
+
+
+def test_json_output_carries_notice_and_verdicts(capsys: pytest.CaptureFixture[str]) -> None:
+    assert (
+        report.main(["--repo", REPO, "--json"], reader=report.GhApiReader(RecordingGh(_routes())))
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["notice"] == report.READ_ONLY_NOTICE
+    assert [row["verdict"] for row in payload["pulls"]] == ["不一致", "一致", "一致"]

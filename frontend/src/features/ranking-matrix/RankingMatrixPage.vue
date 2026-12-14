@@ -30,6 +30,7 @@ import CrossWindowChart from './components/CrossWindowChart.vue'
 import MultiTicketMatrix from './components/MultiTicketMatrix.vue'
 import Sealed084ResearchPanel from './Sealed084ResearchPanel.vue'
 import OfficialRankingPanel from './OfficialRankingPanel.vue'
+import ExperimentResultsPanel from './ExperimentResultsPanel.vue'
 import RankingTable from './components/RankingTable.vue'
 import type {
   PageLoadState,
@@ -45,6 +46,7 @@ const selectedTicketCount = ref<TicketCount>(5)
 const selectedWindow = ref<RankingWindow>('RECENT_300')
 const activeViewMode = ref<ViewMode>('table')
 const officialView = ref(false)
+const experimentView = ref(false)
 
 // Sorting States
 const sortField = ref<SortField>('officialRank')
@@ -421,27 +423,29 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="toggle-btn"
-            :class="{ 'toggle-btn--active': !officialView && activeViewMode === 'table' }"
+            :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'table' }"
             data-testid="view-table-btn"
-            @click="officialView = false; activeViewMode = 'table'"
+            @click="officialView = false; experimentView = false; activeViewMode = 'table'"
           >
             📋 排名表 (Ranking Table)
           </button>
           <button
             type="button"
             class="toggle-btn"
-            :class="{ 'toggle-btn--active': !officialView && activeViewMode === 'matrix' }"
+            :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'matrix' }"
             data-testid="view-matrix-btn"
-            @click="officialView = false; activeViewMode = 'matrix'"
+            @click="officialView = false; experimentView = false; activeViewMode = 'matrix'"
           >
             ⊞ 多注數矩陣 (Multi-Ticket Matrix)
           </button>
-          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': officialView }" data-testid="view-official-btn" @click="officialView = true">正式庫排行</button>
+          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': officialView }" data-testid="view-official-btn" @click="officialView = true; experimentView = false">正式庫排行</button>
+          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': experimentView }" data-testid="view-experiment-btn" @click="experimentView = true; officialView = false">實驗結果</button>
         </div>
       </template>
     </SectionHeader>
 
-    <OfficialRankingPanel v-if="officialView" />
+    <ExperimentResultsPanel v-if="experimentView" />
+    <OfficialRankingPanel v-else-if="officialView" />
     <template v-else>
 
     <!-- Global Selectors Bar (Lottery, Ticket Count 2/3/5/10/20, Window FULL/750/300/50) -->

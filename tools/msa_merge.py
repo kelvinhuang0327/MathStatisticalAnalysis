@@ -214,7 +214,15 @@ def _lease(path: Path, task_id: str) -> Generator[None]:
             pass
 
 
-def _check_target(target: Path, source: Path) -> None:
+def _check_target(
+    target: Path, source: Path, *, allow_identical_overlap: bool = False
+) -> str:
+    """Refuse unsafe targets; return a summary of any cell-key overlap that is allowed.
+
+    Without ``allow_identical_overlap`` any overlapping six-key cell is refused, as before.
+    With it, overlapping cells are allowed only when every non-key column matches the
+    target exactly; the importer then skips those rows and the readback verifies them.
+    """
     # Byte-for-byte restore is only safe with a single, quiescent database file.
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
@@ -224,14 +232,49 @@ def _check_target(target: Path, source: Path) -> None:
         _verify_stage_schema(connection)
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
         predicates = " AND ".join(f't."{key}" = s."{key}"' for key in _CELL_KEY_COLUMNS)
-        if connection.execute(
-            f"SELECT 1 FROM replay_backfill_cells t JOIN stage.replay_backfill_cells s "
-            f"ON {predicates} LIMIT 1"
-        ).fetchone():
+        join = f"FROM replay_backfill_cells t JOIN stage.replay_backfill_cells s ON {predicates}"
+        overlap = int(connection.execute(f"SELECT COUNT(*) {join}").fetchone()[0])
+        if overlap == 0:
+            return "no overlapping cell keys"
+        if not allow_identical_overlap:
             raise ValueError("stage overlaps target cell keys")
+        columns = [
+            str(row[1])
+            for row in connection.execute('PRAGMA main.table_info("replay_backfill_cells")')
+        ]
+        compared = [c for c in columns if c not in _CELL_KEY_COLUMNS and c != "cell_identity"]
+        if not compared:
+            raise ValueError("cell table has no comparable columns for identical overlap")
+        identical = " AND ".join(f't."{c}" IS s."{c}"' for c in compared)
+        conflicts = int(
+            connection.execute(f"SELECT COUNT(*) {join} WHERE NOT ({identical})").fetchone()[0]
+        )
+        if conflicts:
+            raise ValueError(
+                f"stage overlaps target cell keys with different values: {conflicts} cells"
+            )
+        # Each shared cell must carry the same ticket and training rows on both sides,
+        # so the merge cannot attach extra tickets to a cell the target already holds.
+        pairs = connection.execute(f"SELECT t.cell_identity, s.cell_identity {join}").fetchall()
+        for target_identity, stage_identity in pairs:
+            for table in ("replay_backfill_tickets", "replay_backfill_training"):
+                stage_count = connection.execute(
+                    f'SELECT COUNT(*) FROM stage."{table}" WHERE cell_identity=?',
+                    (stage_identity,),
+                ).fetchone()[0]
+                target_count = connection.execute(
+                    f'SELECT COUNT(*) FROM main."{table}" WHERE cell_identity=?',
+                    (target_identity,),
+                ).fetchone()[0]
+                if stage_count != target_count:
+                    raise ValueError(
+                        f"shared cell has different {table} rows: "
+                        f"stage {stage_count}, target {target_count}"
+                    )
+        return f"{overlap} identical overlapping cell keys allowed"
 
 
-def _source_preflight_hooks() -> SourcePreflightHooks:
+def _source_preflight_hooks(*, allow_identical_overlap: bool = False) -> SourcePreflightHooks:
     return SourcePreflightHooks(
         canonical_root=canonical_project_root,
         verify_registry=verify_registry,
@@ -245,13 +288,17 @@ def _source_preflight_hooks() -> SourcePreflightHooks:
         verify_stage_schema=_verify_stage_schema,
         validate_manifest=validate_stage_merge_manifest,
         verify_store_commit=_verify_store_commit,
-        check_target=_check_target,
+        check_target=lambda target, source: _check_target(
+            target, source, allow_identical_overlap=allow_identical_overlap
+        ),
         manifest_version=STAGE_MANIFEST_VERSION,
     )
 
 
-def _run_source_preflight(source: Path) -> int:
-    return run_source_preflight(source, _source_preflight_hooks())
+def _run_source_preflight(source: Path, *, allow_identical_overlap: bool = False) -> int:
+    return run_source_preflight(
+        source, _source_preflight_hooks(allow_identical_overlap=allow_identical_overlap)
+    )
 
 
 def _backup(
@@ -268,15 +315,17 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 
 def _readback(
     source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any],
-    clone_only: bool = False,
+    clone_only: bool = False, allow_identical_overlap: bool = False,
 ) -> None:
     for table in _MERGE_TABLES:
-        if result["added_rows"][table] != result["source_rows"][table]:
+        added = result["added_rows"][table]
+        skipped = result["skipped_rows"][table]
+        # Strict merges require every stage row to be new; identical-overlap merges may skip
+        # rows that the importer already verified as identical in the target.
+        source_rows = result["source_rows"][table]
+        if (skipped and not allow_identical_overlap) or added + skipped != source_rows:
             raise ValueError(f"row increment mismatch: {table}")
-        if (
-            result["target_after_rows"][table] - result["target_before_rows"][table]
-            != result["source_rows"][table]
-        ):
+        if result["target_after_rows"][table] - result["target_before_rows"][table] != added:
             raise ValueError(f"row count mismatch: {table}")
     with closing(_readonly(target)) as connection:
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
@@ -1249,9 +1298,20 @@ def main(argv: list[str] | None = None) -> int:
             "formal database path"
         ),
     )
+    parser.add_argument(
+        "--allow-identical-overlap",
+        action="store_true",
+        help=(
+            "With --source: allow six-key cells that already exist in the target only when "
+            "every column matches; those rows are skipped and reported. Any differing "
+            "overlap is still refused."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.clone_target is not None and args.check and args.source is not None:
         parser.error("--check --source checks the registered target; omit --clone-target")
+    if args.allow_identical_overlap and args.source is None:
+        parser.error("--allow-identical-overlap applies only to --source merges")
     cohort_mode = args.activate_single_version_cohorts or args.chain_multi_version_cohorts
     clone_target_mode = (
         args.source is not None
@@ -1282,7 +1342,9 @@ def main(argv: list[str] | None = None) -> int:
         return freshness_status
     if args.check and args.source is not None:
         try:
-            return _run_source_preflight(args.source)
+            return _run_source_preflight(
+                args.source, allow_identical_overlap=args.allow_identical_overlap
+            )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1
@@ -1391,7 +1453,9 @@ def main(argv: list[str] | None = None) -> int:
                 or _sha256(manifest_path) != manifest_hash
             ):
                 raise ValueError("stage or manifest changed after confirmation")
-            _check_target(target, source)
+            overlap_summary = _check_target(
+                target, source, allow_identical_overlap=args.allow_identical_overlap
+            )
             locked_available = shutil.disk_usage(target.parent).free
             locked_required = clone_space_requirement(source.stat().st_size)
             locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
@@ -1414,7 +1478,14 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_path=manifest_path,
                     _locked_transaction=lambda: store._open_connection(target, write=True),
                 )
-                _readback(source, target, manifest, result, args.clone_target is not None)
+                _readback(
+                    source,
+                    target,
+                    manifest,
+                    result,
+                    args.clone_target is not None,
+                    args.allow_identical_overlap,
+                )
                 if (
                     source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
@@ -1436,6 +1507,8 @@ def main(argv: list[str] | None = None) -> int:
                     "manifest_size": manifest_path.stat().st_size,
                     "run_ids": manifest["run_ids"],
                     "counts": result,
+                    "identical_overlap_allowed": args.allow_identical_overlap,
+                    "overlap_summary": overlap_summary,
                     "authorization": "interactive terminal confirmation",
                 }
                 log_path = (
@@ -1452,6 +1525,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path.unlink()
             print(
                 f"Merged successfully; backup: {backup}; added: {json.dumps(result['added_rows'])}"
+                f"; skipped identical: {json.dumps(result['skipped_rows'])}"
+                f"; overlap: {overlap_summary}"
             )
             print(
                 "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001

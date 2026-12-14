@@ -140,6 +140,28 @@ export interface paths {
                 }
         }
     }
+  "/api/experiment-results": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery_type"?: string | null
+              "window"?: string | null
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": Record<string, unknown>
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/replay-strategy-inventory": {
       get: {
           parameters: {

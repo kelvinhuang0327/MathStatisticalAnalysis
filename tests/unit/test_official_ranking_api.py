@@ -2062,3 +2062,40 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
     finally:
         ranking_module.configure_exact_expectation_cache(None)
         ranking_module._geometry_probability.cache_clear()
+
+
+def test_experiment_writes_leave_official_ranking_bytes_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.infrastructure.persistence.experiment_results_store import ExperimentResultsStore
+    from lottolab.interfaces.api.experiment_results import create_experiment_results_router
+
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOTTOLAB_EXPERIMENT_RESULTS_DB", str(tmp_path / "experiments.sqlite3"))
+    experiment_app = FastAPI()
+    experiment_app.include_router(create_experiment_results_router())
+    experiment_client = TestClient(experiment_app)
+    params = {"lottery_type": "BIG_LOTTO", "window": "FULL"}
+    before = client.get("/api/v1/replay-backfill/official-ranking", params=params)
+    assert before.status_code == 200, before.text
+    assert before.json()["items"]
+    store = ExperimentResultsStore()
+    common: dict[str, Any] = {
+        "strategy_id": "test", "strategy_version": "v1", "lottery_type": "BIG_LOTTO",
+        "evaluation_window": "50", "success_periods": 1, "evaluated_periods": 2,
+        "missing_periods": 0, "baseline_rate": 0.25, "exact_expectation": 0.3,
+        "ticket_count": 1, "success_definition": "any", "source_commit": "abc",
+        "params_sha256": "abc", "seed": 1, "source_path": "fixture", "recorded_at": "2026-01-01",
+    }
+    store.put(
+        [common, {**common, "strategy_version": "v2"}, {**common, "evaluation_window": "100"}]
+    )
+    after = client.get("/api/v1/replay-backfill/official-ranking", params=params)
+    assert after.status_code == 200, after.text
+    before_sha = hashlib.sha256(before.content).hexdigest()
+    after_sha = hashlib.sha256(after.content).hexdigest()
+    assert before.content == after.content
+    assert before_sha == after_sha
+    rows = experiment_client.get("/api/experiment-results").json()["items"]
+    assert len(rows) == 3
+    assert all(row["result_kind"] == "EXPERIMENT" for row in rows)

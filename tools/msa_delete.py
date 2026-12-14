@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fcntl
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
@@ -434,6 +435,7 @@ class DeleteManager:
         if not decision.allowed:
             return self._record(decision, "BLOCKED")
 
+        _write_confirmation_summary([target], [decision], output_stream, self.private_sizes)
         output_stream.write("請輸入 y 確認執行：")
         output_stream.flush()
         confirmation = _read_confirmation(input_stream)
@@ -2057,6 +2059,23 @@ def _write_batch_summary(
     return allowed, blocked
 
 
+def _write_confirmation_summary(
+    targets: list[str], decisions: list[Decision], output: TextIO,
+    private_sizes: dict[str, PrivateSize],
+) -> None:
+    deadline = datetime.now(timezone(timedelta(hours=8))) + timedelta(
+        seconds=CONFIRMATION_TIMEOUT_SECONDS
+    )
+    output.write("\n========== 執行確認摘要 ==========\n")
+    _write_batch_summary(targets, decisions, output, private_sizes)
+    output.write(
+        f"確認逾時：{CONFIRMATION_TIMEOUT_SECONDS} 秒；"
+        f"等待截止台北時間：{deadline:%Y-%m-%d %H:%M:%S %z}\n"
+    )
+    output.write("確認期間不要合併 PR 或執行 msa_update_main，否則會整批取消。\n")
+    output.write("==================================\n")
+
+
 def _record_batch_block(
     manager: DeleteManager,
     target: str,
@@ -2117,6 +2136,7 @@ def _execute_batch(
         output.flush()
         return 1
 
+    _write_confirmation_summary(targets, decisions, output, manager.private_sizes)
     output.write("請輸入一次小寫 y 確認執行整批：")
     output.flush()
     confirmation = _read_confirmation(input_stream)
@@ -2396,7 +2416,9 @@ def _main(
     )
     if freshness_status:
         return freshness_status
-    parser = argparse.ArgumentParser(description="預覽或安全移到 Trash／移除乾淨的 worktree")
+    parser = argparse.ArgumentParser(
+        description="預覽或安全移到 Trash／移除乾淨的 worktree", allow_abbrev=False
+    )
     parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
     parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
     parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
@@ -2448,9 +2470,40 @@ def main(
     if "--execute" not in action_args:
         return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
     output = stdout or sys.stdout
+    active_runtime = runtime or default_runtime()
+    try:
+        active_runtime.log_root.mkdir(parents=True, exist_ok=True)
+        lock_file = (active_runtime.log_root / "msa_delete.execute.lock").open(
+            "a+", encoding="utf-8", errors="replace"
+        )
+    except OSError as exc:
+        output.write(f"無法開啟執行鎖：{exc}\n")
+        return 2
+    with lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_file.seek(0)
+            owner = lock_file.read().strip() or "pid、開始時間未知"
+            output.write(f"另一份 msa_delete --execute 正在執行（{owner}）；請等它結束。\n")
+            output.flush()
+            return 3
+        except OSError as exc:
+            output.write(f"無法取得執行鎖：{exc}\n")
+            return 2
+        lock_file.seek(0)
+        lock_file.truncate()
+        lock_file.write(f"pid={os.getpid()}，開始時間={datetime.now(UTC).isoformat()}")
+        lock_file.flush()
+        return _run_locked(action_args, active_runtime, stdin, output)
+
+
+def _run_locked(
+    action_args: list[str], runtime: Runtime, stdin: TextIO | None, output: TextIO,
+) -> int:
     before, before_error = _data_volume_available()
     try:
-        return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
+        return _main(action_args, runtime=runtime, stdin=stdin, stdout=output)
     finally:
         after, after_error = _data_volume_available()
         delta = after - before if before is not None and after is not None else None

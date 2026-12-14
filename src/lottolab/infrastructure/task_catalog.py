@@ -55,6 +55,18 @@ def _is_int(val: object) -> bool:
     return type(val) is int
 
 
+def _is_deletion_scope_key(key: str) -> bool:
+    """Return whether a containing key names a deletion result scope.
+
+    Preflight inventories can contain ``delete`` in their name while merely
+    describing targets that might be removed. Those are not deletion records.
+    """
+    tokens = re.findall(r"[a-z0-9]+", key.lower())
+    if tokens and tokens[0] in {"pre", "preflight", "preview", "predelete", "predeleted"}:
+        return False
+    return any(token.startswith("delet") for token in tokens)
+
+
 def _nonnegative_int(val: object) -> bool:
     return _is_int(val) and cast(int, val) >= 0
 
@@ -483,7 +495,7 @@ def extract_tombstones_from_json(
             # Determine if this dict O is considered deleted
             has_deleted_at_key = "deleted_at" in node_dict and node_dict["deleted_at"] is not None
             is_status_deleted = bool(status_str and status_str == "DELETED")
-            has_delet_ancestor = any("delet" in k.lower() for k in ancestor_keys)
+            has_delet_ancestor = any(_is_deletion_scope_key(k) for k in ancestor_keys)
 
             is_deleted = (
                 has_deleted_at_key or is_status_deleted or has_delet_ancestor
@@ -769,6 +781,7 @@ def build_catalog(
                         "reason": skip_reason,
                     }
                     if skip_reason == "TOO_LARGE" and source_size_bytes is not None:
+                        skip_record["file_bytes"] = source_size_bytes
                         skip_record["size_bytes"] = source_size_bytes
                     skipped.append(skip_record)
                 else:
@@ -792,6 +805,7 @@ def build_catalog(
             if skip_reason:
                 skip_record = {"path": str(qm.resolve()), "reason": skip_reason}
                 if skip_reason == "TOO_LARGE" and source_size_bytes is not None:
+                    skip_record["file_bytes"] = source_size_bytes
                     skip_record["size_bytes"] = source_size_bytes
                 skipped.append(skip_record)
             else:

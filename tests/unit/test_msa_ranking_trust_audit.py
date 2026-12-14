@@ -62,12 +62,19 @@ def _create_fixture(path: Path) -> dict[str, str]:
     for lottery, (target_id, cutoff_id, winning_numbers) in _LOTTERY_INFO.items():
         run_id = f"run-{lottery}"
         strategies: list[dict[str, Any]] = [
-            {"strategy_id": "sample", "strategy_version": "v1", "ticket_count": 1}
+            {
+                "strategy_id": "legacy_biglotto__auto_discovery_biglotto__06bcb164db84",
+                "strategy_version": "v0.1",
+                "ticket_count": 1,
+            }
         ]
-        if lottery == "BIG_LOTTO":
-            strategies.append(
-                {"strategy_id": "sample_layout", "strategy_version": "v1", "ticket_count": 1}
-            )
+        strategies.append(
+            {
+                "strategy_id": "legacy_biglotto__auto_discovery_biglotto__06bcb164db84_layout",
+                "strategy_version": "v1" if lottery == "BIG_LOTTO" else "v0.1+layout_v1",
+                "ticket_count": 1,
+            }
+        )
         expected_cells = len(strategies)
         manifest = {
             "lottery_type": lottery,
@@ -75,6 +82,8 @@ def _create_fixture(path: Path) -> dict[str, str]:
             "strategies": strategies,
             "expected_cells": expected_cells,
             "ranking_win_definition": "OFFICIAL_ANY_PRIZE",
+            "execution_version": "execution-v1",
+            "dataset_identity": "dataset-v1",
         }
         connection.execute(
             "INSERT INTO replay_backfill_runs VALUES (?,?,?,?)",
@@ -89,13 +98,9 @@ def _create_fixture(path: Path) -> dict[str, str]:
                 "2026-01-01",
                 json.dumps(winning_numbers),
                 json.dumps(
-                    [7]
-                    if lottery == "BIG_LOTTO"
-                    else [4]
-                    if lottery == "POWER_LOTTO"
-                    else []
+                    [7] if lottery == "BIG_LOTTO" else [4] if lottery == "POWER_LOTTO" else []
                 ),
-                "source-id",
+                "dataset-v1",
             ),
         )
         main_numbers = [1, 2, 3, 4, 5] if lottery == "DAILY_539" else [1, 2, 3, 4, 5, 6]
@@ -129,7 +134,7 @@ def _create_fixture(path: Path) -> dict[str, str]:
                     run_id,
                     lottery,
                     strategy_id,
-                    "v1",
+                    strategy["strategy_version"],
                     strategy_id,
                     "ACTIVE",
                     "READY",
@@ -146,7 +151,7 @@ def _create_fixture(path: Path) -> dict[str, str]:
                     cell_id,
                     lottery,
                     strategy_id,
-                    "v1",
+                    strategy["strategy_version"],
                     "execution-v1",
                     "dataset-v1",
                     target_id,
@@ -245,7 +250,10 @@ def _unsort_ticket(database: Path, cells: dict[str, str]) -> None:
     connection = _open(database)
     connection.execute(
         "UPDATE replay_backfill_tickets SET main_numbers_json=? WHERE cell_identity=?",
-        ("[6,5,4,3,2,1]", cells["DAILY_539:sample"]),
+        (
+            "[6,5,4,3,2,1]",
+            cells["DAILY_539:legacy_biglotto__auto_discovery_biglotto__06bcb164db84"],
+        ),
     )
     connection.commit()
     connection.close()
@@ -253,22 +261,25 @@ def _unsort_ticket(database: Path, cells: dict[str, str]) -> None:
 
 def _break_structural_pair(database: Path, cells: dict[str, str]) -> None:
     connection = _open(database)
-    cell_id = cells["BIG_LOTTO:sample_layout"]
+    cell_id = cells["BIG_LOTTO:legacy_biglotto__auto_discovery_biglotto__06bcb164db84_layout"]
     connection.execute(
         "UPDATE replay_backfill_cells SET strategy_id='orphan_layout' WHERE cell_identity=?",
         (cell_id,),
     )
     connection.execute(
         "UPDATE replay_backfill_strategy_inventory SET strategy_id='orphan_layout' "
-        "WHERE run_id='run-BIG_LOTTO' AND strategy_id='sample_layout'"
+        "WHERE run_id='run-BIG_LOTTO' AND strategy_id="
+        "'legacy_biglotto__auto_discovery_biglotto__06bcb164db84_layout'"
     )
     run_id, raw = connection.execute(
         "SELECT run_id,manifest_json FROM replay_backfill_runs WHERE run_id='run-BIG_LOTTO'"
     ).fetchone()
     manifest = json.loads(raw)
-    next(item for item in manifest["strategies"] if item["strategy_id"] == "sample_layout")[
-        "strategy_id"
-    ] = "orphan_layout"
+    next(
+        item
+        for item in manifest["strategies"]
+        if item["strategy_id"] == "legacy_biglotto__auto_discovery_biglotto__06bcb164db84_layout"
+    )["strategy_id"] = "orphan_layout"
     connection.execute(
         "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
         (json.dumps(manifest), run_id),
@@ -296,7 +307,7 @@ def _remove_numeric_hit(database: Path, cells: dict[str, str]) -> None:
     connection = _open(database)
     connection.execute(
         "UPDATE replay_backfill_tickets SET main_hit_count=NULL WHERE cell_identity=?",
-        (cells["DAILY_539:sample"],),
+        (cells["DAILY_539:legacy_biglotto__auto_discovery_biglotto__06bcb164db84"],),
     )
     connection.commit()
     connection.close()
@@ -304,7 +315,7 @@ def _remove_numeric_hit(database: Path, cells: dict[str, str]) -> None:
 
 def _use_target_as_cutoff(database: Path, cells: dict[str, str]) -> None:
     connection = _open(database)
-    cell_id = cells["DAILY_539:sample"]
+    cell_id = cells["DAILY_539:legacy_biglotto__auto_discovery_biglotto__06bcb164db84"]
     raw = connection.execute(
         "SELECT payload_json FROM replay_backfill_cells WHERE cell_identity=?", (cell_id,)
     ).fetchone()[0]
@@ -361,3 +372,287 @@ def test_synthetic_fixture_fails_each_required_check(
     report = audit.audit_database(database)
 
     assert report.checks[lottery][check].status == "FAIL"
+
+
+_PARENT = "legacy_biglotto__auto_discovery_biglotto__06bcb164db84"
+
+
+def _update_manifest(
+    connection: sqlite3.Connection, lottery: str, mutate: Callable[[Any], None]
+) -> None:
+    run_id = f"run-{lottery}"
+    raw = connection.execute(
+        "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?", (run_id,)
+    ).fetchone()[0]
+    manifest = json.loads(raw)
+    mutate(manifest)
+    connection.execute(
+        "UPDATE replay_backfill_runs SET manifest_json=?, expected_cells=? WHERE run_id=?",
+        (json.dumps(manifest), manifest["expected_cells"], run_id),
+    )
+
+
+def test_no_pairs_is_distinct_from_a_valid_pair_and_preserves_overall_status(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "replay.sqlite3"
+    cells = _create_fixture(database)
+    with _open(database) as connection:
+        cell = cells[f"DAILY_539:{_PARENT}_layout"]
+        connection.execute("DELETE FROM replay_backfill_run_cells WHERE cell_identity=?", (cell,))
+        connection.execute("DELETE FROM replay_backfill_cells WHERE cell_identity=?", (cell,))
+        connection.execute("DELETE FROM replay_backfill_tickets WHERE cell_identity=?", (cell,))
+        connection.execute(
+            "DELETE FROM replay_backfill_strategy_inventory WHERE run_id=? AND strategy_id=?",
+            ("run-DAILY_539", f"{_PARENT}_layout"),
+        )
+
+        def remove_variant(manifest: Any) -> None:
+            manifest["strategies"] = manifest["strategies"][:1]
+            manifest["expected_cells"] = 1
+
+        _update_manifest(connection, "DAILY_539", remove_variant)
+    report = audit.audit_database(database)
+    assert report.status == "PASS"
+    assert report.checks["DAILY_539"]["structural_pairing"].status == "NO_PAIRS"
+    assert report.counts["DAILY_539"]["verified_pairs"] == 0
+    assert "NO_PAIRS 原版/結構版同期配對" in report.render()
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
+def test_product_version_mapping_selects_the_real_parent(tmp_path: Path, lottery: str) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _create_fixture(database)
+    report = audit.audit_database(database)
+    assert report.checks[lottery]["structural_pairing"].status == "PASS"
+    assert report.counts[lottery]["structural_variants"] == 1
+    assert report.counts[lottery]["verified_pairs"] == 1
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
+def test_wrong_parent_version_with_matching_ticket_count_is_not_selected(
+    tmp_path: Path, lottery: str
+) -> None:
+    database = tmp_path / "replay.sqlite3"
+    cells = _create_fixture(database)
+    with _open(database) as connection:
+        original = cells[f"{lottery}:{_PARENT}"]
+        wrong = original + "-wrong-version"
+        connection.execute(
+            "INSERT INTO replay_backfill_cells SELECT ?,lottery_type,strategy_id,'wrong',"
+            "execution_version,dataset_identity,target_draw_id,target_draw_date,execution_status,"
+            "result_identity,payload_json,attempts FROM replay_backfill_cells "
+            "WHERE cell_identity=?",
+            (wrong, original),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells VALUES (?,?)", (f"run-{lottery}", wrong)
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_tickets SELECT ?,ticket_position,main_numbers_json,"
+            "special_numbers_json,main_hit_count,special_hit,prize_tier "
+            "FROM replay_backfill_tickets WHERE cell_identity=?",
+            (wrong, original),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_strategy_inventory SELECT run_id,lottery_type,strategy_id,"
+            "'wrong',display_name,lifecycle_status,data_status,source_kind,executable,"
+            "available_target_count,training_status,source_identity "
+            "FROM replay_backfill_strategy_inventory WHERE run_id=? AND strategy_id=?",
+            (f"run-{lottery}", _PARENT),
+        )
+
+        def add_wrong(manifest: Any) -> None:
+            manifest["strategies"].append(
+                {"strategy_id": _PARENT, "strategy_version": "wrong", "ticket_count": 1}
+            )
+            manifest["expected_cells"] += 1
+
+        _update_manifest(connection, lottery, add_wrong)
+        connection.execute("DELETE FROM replay_backfill_tickets WHERE cell_identity=?", (original,))
+    report = audit.audit_database(database)
+    assert report.checks[lottery]["structural_pairing"].status == "FAIL"
+    assert report.counts[lottery]["verified_pairs"] == 0
+    assert '"tickets": 1' in report.checks[lottery]["structural_pairing"].detail
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("missing_both", "tickets"),
+        ("missing_one", "tickets"),
+        ("unequal_counts", "tickets"),
+        ("zero_declared", "tickets"),
+        ("different_target", "target_set"),
+        ("duplicate_cell", "target_set"),
+        ("duplicate_target", "target_evidence"),
+        ("bad_cutoff", "cutoff"),
+        ("wrong_dataset", "execution_dataset"),
+        ("wrong_execution", "execution_dataset"),
+        ("wrong_lottery", "lottery_or_target"),
+        ("wrong_date", "lottery_or_target"),
+        ("wrong_definition", "success_definition"),
+        ("incomplete", "execution_dataset"),
+    ],
+)
+def test_pair_requires_independent_complete_evidence(
+    tmp_path: Path, damage: str, reason: str
+) -> None:
+    database = tmp_path / "replay.sqlite3"
+    cells = _create_fixture(database)
+    parent = cells[f"BIG_LOTTO:{_PARENT}"]
+    variant = cells[f"BIG_LOTTO:{_PARENT}_layout"]
+    with _open(database) as connection:
+        if damage in {"missing_both", "missing_one"}:
+            connection.execute(
+                "DELETE FROM replay_backfill_tickets WHERE cell_identity=?", (parent,)
+            )
+            if damage == "missing_both":
+                connection.execute(
+                    "DELETE FROM replay_backfill_tickets WHERE cell_identity=?", (variant,)
+                )
+        elif damage == "unequal_counts":
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets SELECT cell_identity,2,main_numbers_json,"
+                "special_numbers_json,main_hit_count,special_hit,prize_tier "
+                "FROM replay_backfill_tickets WHERE cell_identity=?",
+                (variant,),
+            )
+        elif damage in {"zero_declared", "bad_cutoff", "wrong_definition"}:
+            raw = connection.execute(
+                "SELECT payload_json FROM replay_backfill_cells WHERE cell_identity=?", (variant,)
+            ).fetchone()[0]
+            payload = json.loads(raw)
+            if damage == "zero_declared":
+                payload["ticket_count"] = 0
+            elif damage == "bad_cutoff":
+                payload["cutoff_draw_id"] = "100"
+            else:
+                payload["success_definition"] = "OTHER"
+            connection.execute(
+                "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+                (json.dumps(payload), variant),
+            )
+        elif damage == "different_target":
+            connection.execute(
+                "UPDATE replay_backfill_cells SET target_draw_id='101' WHERE cell_identity=?",
+                (variant,),
+            )
+        elif damage == "duplicate_cell":
+            connection.execute(
+                "INSERT INTO replay_backfill_cells SELECT ?,lottery_type,strategy_id,"
+                "strategy_version,"
+                "execution_version,dataset_identity,target_draw_id,target_draw_date,execution_status,"
+                "result_identity,payload_json,attempts FROM replay_backfill_cells "
+                "WHERE cell_identity=?",
+                (variant + "-duplicate", variant),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells VALUES (?,?)",
+                ("run-BIG_LOTTO", variant + "-duplicate"),
+            )
+        elif damage == "duplicate_target":
+            connection.execute(
+                "INSERT INTO replay_backfill_targets SELECT * FROM replay_backfill_targets "
+                "WHERE run_id='run-BIG_LOTTO'"
+            )
+        else:
+            column, value = {
+                "wrong_dataset": ("dataset_identity", "other"),
+                "wrong_execution": ("execution_version", "other"),
+                "wrong_lottery": ("lottery_type", "DAILY_539"),
+                "wrong_date": ("target_draw_date", "2026-01-02"),
+                "incomplete": ("execution_status", "FAILED"),
+            }[damage]
+            connection.execute(
+                f"UPDATE replay_backfill_cells SET {column}=? WHERE cell_identity=?",
+                (value, variant),
+            )
+    report = audit.audit_database(database)
+    assert report.checks["BIG_LOTTO"]["structural_pairing"].status == "FAIL"
+    assert report.counts["BIG_LOTTO"]["verified_pairs"] == 0
+    assert f'"{reason}": 1' in report.checks["BIG_LOTTO"]["structural_pairing"].detail
+
+
+def test_different_ticket_numbers_remain_comparable(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite3"
+    cells = _create_fixture(database)
+    with _open(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_tickets SET main_numbers_json=? WHERE cell_identity=?",
+            ("[7,8,9,10,11,12]", cells[f"BIG_LOTTO:{_PARENT}_layout"]),
+        )
+    assert audit.audit_database(database).checks["BIG_LOTTO"]["structural_pairing"].status == "PASS"
+
+
+@pytest.mark.parametrize(
+    "damage", ["duplicate_manifest_target", "zero_manifest_tickets", "no_definition"]
+)
+def test_manifest_evidence_must_be_valid(tmp_path: Path, damage: str) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _create_fixture(database)
+    with _open(database) as connection:
+
+        def mutate(manifest: Any) -> None:
+            if damage == "duplicate_manifest_target":
+                manifest["target_draw_ids"].append(manifest["target_draw_ids"][0])
+            elif damage == "zero_manifest_tickets":
+                manifest["strategies"][1]["ticket_count"] = 0
+            else:
+                del manifest["ranking_win_definition"]
+
+        _update_manifest(connection, "BIG_LOTTO", mutate)
+    report = audit.audit_database(database)
+    assert report.checks["BIG_LOTTO"]["structural_pairing"].status == "FAIL"
+    assert report.counts["BIG_LOTTO"]["verified_pairs"] == 0
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
+def test_layout_version_must_follow_product_contract(tmp_path: Path, lottery: str) -> None:
+    database = tmp_path / "replay.sqlite3"
+    cells = _create_fixture(database)
+    variant = cells[f"{lottery}:{_PARENT}_layout"]
+    with _open(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET strategy_version='invalid' WHERE cell_identity=?",
+            (variant,),
+        )
+        connection.execute(
+            "UPDATE replay_backfill_strategy_inventory SET strategy_version='invalid' "
+            "WHERE run_id=? AND strategy_id=?",
+            (f"run-{lottery}", f"{_PARENT}_layout"),
+        )
+
+        def mutate(manifest: Any) -> None:
+            manifest["strategies"][1]["strategy_version"] = "invalid"
+
+        _update_manifest(connection, lottery, mutate)
+    report = audit.audit_database(database)
+    assert report.checks[lottery]["structural_pairing"].status == "FAIL"
+    assert '"parent_identity": 1' in report.checks[lottery]["structural_pairing"].detail
+
+
+@pytest.mark.parametrize("damage", ["different_ids", "different_date", "different_source"])
+def test_manifest_target_records_must_match_run_evidence(tmp_path: Path, damage: str) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _create_fixture(database)
+    with _open(database) as connection:
+
+        def mutate(manifest: Any) -> None:
+            target = {
+                "draw_number": "100",
+                "draw_date": "2026-01-01",
+                "source_identity": "dataset-v1",
+            }
+            if damage == "different_ids":
+                target["draw_number"] = "101"
+            elif damage == "different_date":
+                target["draw_date"] = "2026-01-02"
+            else:
+                target["source_identity"] = "other"
+            manifest["targets"] = [target]
+
+        _update_manifest(connection, "BIG_LOTTO", mutate)
+    report = audit.audit_database(database)
+    assert report.checks["BIG_LOTTO"]["structural_pairing"].status == "FAIL"
+    assert '"target_evidence": 1' in report.checks["BIG_LOTTO"]["structural_pairing"].detail

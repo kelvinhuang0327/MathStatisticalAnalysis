@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Full-history replay report for DAILY_539 and POWER_LOTTO original vs structural variants.
 
-Reads replay-backfill stage databases read-only and, per strategy, per actual
-ticket count K and per original/structural (``_layout``) pair, reports:
+Reads replay-backfill stages read-only, or reaggregates a saved B1 report
+without loading any cells. The inventory keeps originals without a layout.
+Only verified original/structural (``_layout``) pairs enter the K>=2 comparison.
 
 * evaluated periods (COMPLETE cells), success periods (any official prize,
   普獎 included, on at least one ticket, recounted from the stored tickets),
@@ -22,12 +23,12 @@ import hashlib
 import json
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cache
-from math import comb, sqrt
+from math import comb, isclose, sqrt
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -42,6 +43,9 @@ LOTTERIES: tuple[Lottery, ...] = ("DAILY_539", "POWER_LOTTO")
 LAYOUT_SUFFIX = "_layout"
 WARMUP_STATUS = "NOT_ELIGIBLE"
 COMPLETE_STATUS = "COMPLETE"
+WIN_RULE = "OFFICIAL_ANY_PRIZE"
+SUCCESS_DEFINITION = f"{WIN_RULE} (普獎 included); a period wins when at least one ticket wins"
+Row = dict[str, Any]
 Ticket = tuple[tuple[int, ...], int | None]
 
 
@@ -75,6 +79,9 @@ class Cell:
     winning_main: tuple[int, ...] = ()
     winning_special: int | None = None
     recorded_success: bool | None = None
+    # Native replay counts one standard stake per ticket, without a cash ledger.
+    stake_units_per_ticket: int | None = 1
+    success_definition: str | None = WIN_RULE
 
 
 @dataclass(slots=True)
@@ -103,12 +110,11 @@ class Tally:
         self.variance += other.variance
         self.iid += other.iid
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, include_z: bool = True) -> Row:
         n = self.evaluated
         if n == 0:
             return {"evaluated": 0, "wins": 0}
-        z = (self.wins - self.expected) / sqrt(self.variance) if self.variance > 0 else 0.0
-        return {
+        result: Row = {
             "evaluated": n,
             "wins": self.wins,
             "win_rate": self.wins / n,
@@ -116,8 +122,12 @@ class Tally:
             "iid_random_rate": self.iid / n,
             "structural_gain_pp": 100.0 * (self.expected - self.iid) / n,
             "predictive_gain_pp": 100.0 * (self.wins - self.expected) / n,
-            "z": z,
         }
+        if include_z:
+            result["z"] = (
+                (self.wins - self.expected) / sqrt(self.variance) if self.variance > 0 else 0.0
+            )
+        return result
 
 
 def iid_single_ticket_probability(lottery: Lottery) -> Fraction:
@@ -215,6 +225,8 @@ def _poisson_binomial_upper_tail_fast(probabilities: Sequence[float], observed: 
 
 
 def _parse_cell(lottery: Lottery, payload: Mapping[str, Any]) -> Cell:
+    if payload.get("lottery_type", lottery) != lottery:
+        raise ValueError("Stage lottery does not match cell payload")
     tickets: list[Ticket] = []
     for raw in cast(list[dict[str, Any]], payload.get("predicted_tickets") or []):
         special = raw.get("special_number")
@@ -237,6 +249,8 @@ def _parse_cell(lottery: Lottery, payload: Mapping[str, Any]) -> Cell:
         winning_main=tuple(int(n) for n in cast(list[int], winning.get("main_numbers") or [])),
         winning_special=int(special_win) if special_win is not None else None,
         recorded_success=recorded if isinstance(recorded, bool) else None,
+        stake_units_per_ticket=payload.get("stake_units_per_ticket", 1),
+        success_definition=payload.get("success_definition", WIN_RULE),
     )
 
 
@@ -257,6 +271,14 @@ def load_cells(databases: Sequence[Path], lotteries: Sequence[Lottery]) -> Itera
             connection.close()
 
 
+@dataclass(frozen=True, slots=True)
+class _Outcome:
+    win: bool
+    probability: float
+    k: int
+    draw: Ticket
+
+
 @dataclass(slots=True)
 class _StrategyState:
     info: StrategyInfo
@@ -269,11 +291,309 @@ class _StrategyState:
     recount_mismatches: int = 0
     first_evaluated: str | None = None
     last_evaluated: str | None = None
-    outcomes: dict[str, tuple[bool, float, int]] = field(default_factory=lambda: {})
+    outcomes: dict[str, _Outcome] = field(default_factory=lambda: {})
+    unavailable: dict[str, str] = field(default_factory=lambda: {})
+
+    def check_comparability(self, cell: Cell) -> None:
+        """Flag unusable draws independently of historical scoring and Holm eligibility."""
+        draw_id = cell.target_draw_id
+        if draw_id in self.outcomes or draw_id in self.unavailable:
+            self.unavailable[draw_id] = "duplicate"
+        elif cell.status != COMPLETE_STATUS:
+            self.unavailable[draw_id] = cell.status
+        elif not cell.tickets:
+            self.unavailable[draw_id] = "missing_tickets"
+        elif (
+            not draw_id.strip()
+            or not cell.winning_main
+            or (cell.lottery == "POWER_LOTTO" and cell.winning_special is None)
+        ):
+            self.unavailable[draw_id] = "missing_draw"
+        elif cell.stake_units_per_ticket != 1:
+            self.unavailable[draw_id] = "unverified_stake"
+        elif cell.success_definition != WIN_RULE:
+            self.unavailable[draw_id] = "unverified_win_rule"
 
 
 def _draw_key(draw_id: str) -> tuple[int, str]:
     return (int(draw_id), draw_id) if draw_id.isdigit() else (0, draw_id)
+
+
+@dataclass(slots=True)
+class _Parent:
+    original: Row
+    layout: Row | None
+    left: Tally = field(default_factory=Tally)
+    right: Tally = field(default_factory=Tally)
+    reason: str | None = None
+    excluded_draws: dict[str, list[str]] = field(default_factory=lambda: {})
+
+    @property
+    def k(self) -> int:
+        return self.original["declared_k"]
+
+    def match_draws(self, a: _StrategyState, b: _StrategyState) -> None:
+        # Include incomplete cells in the audit, never in the intersection.
+        draws = a.outcomes.keys() | b.outcomes.keys() | a.unavailable.keys() | b.unavailable.keys()
+        iid = float(iid_baseline(a.lottery, self.k))
+        for draw_id in sorted(draws, key=_draw_key):
+            left, right = a.outcomes.get(draw_id), b.outcomes.get(draw_id)
+            if draw_id in a.unavailable or draw_id in b.unavailable:
+                issues = [
+                    f"{role}:{state.unavailable[draw_id]}"
+                    for role, state in (("original", a), ("structural", b))
+                    if draw_id in state.unavailable
+                ]
+                reason = ", ".join(issues)
+            elif left is None:
+                reason = "structural_only"
+            elif right is None:
+                reason = "original_only"
+            elif left.k != right.k or left.k != self.k:
+                reason = "ticket_count_mismatch"
+            elif left.draw != right.draw:
+                reason = "winning_numbers_mismatch"
+            else:
+                self.left.add(left.win, left.probability, iid)
+                self.right.add(right.win, right.probability, iid)
+                continue
+            self.excluded_draws.setdefault(reason, []).append(draw_id)
+        if not self.left.evaluated:
+            self.reason = "no_comparable_draws"
+        elif self.excluded_draws:
+            self.reason = "excluded_draws"
+
+    def match_saved(self, lottery: Lottery, pair: Row | None) -> None:
+        """B1 saved the actual draw-ID intersection, not its individual IDs.
+
+        Require full coverage on both sides. Equal row counts or endpoints alone
+        cannot prove overlap, nor can marginal mixed-K counts prove per-draw K.
+        """
+        if (
+            not self.layout
+            or not pair
+            or pair.get("structural_strategy_id") != self.layout["strategy_id"]
+        ):
+            self.reason = "missing_pair_evidence"
+            return
+        n = pair.get("common_periods")
+        iid = float(iid_baseline(lottery, self.k))
+        for role, row in (("original", self.original), ("structural", self.layout)):
+            if type(n) is not int or n <= 0 or n != row["evaluated"]:
+                self.reason = "unverified_intersection"
+                return
+            if pair.get("declared_k") != self.k or row.get("actual_k_counts") != {str(self.k): n}:
+                self.reason = "unverified_ticket_count"
+                return
+            if (
+                row.get("recount_mismatches") != 0
+                or pair.get(f"{role}_wins") != row["wins"]
+                or not isclose(
+                    pair.get(f"{role}_exact_expected", -1), n * row["exact_expected_rate"]
+                )
+                or not isclose(row.get("iid_random_rate", -1), iid)
+            ):
+                self.reason = "inconsistent_saved_totals"
+                return
+        for key in ("first_evaluated_draw", "last_evaluated_draw"):
+            if not self.original.get(key) or self.original[key] != self.layout.get(key):
+                self.reason = "inconsistent_draw_bounds"
+                return
+        for role, tally in (("original", self.left), ("structural", self.right)):
+            tally.evaluated = n
+            tally.wins = pair[f"{role}_wins"]
+            tally.expected = pair[f"{role}_exact_expected"]
+            tally.iid = iid * n
+
+    def pair_evidence(self) -> Row:
+        assert self.layout and self.left.evaluated == self.right.evaluated > 0
+        return {
+            "original_strategy_id": self.original["strategy_id"],
+            "structural_strategy_id": self.layout["strategy_id"],
+            "declared_k": self.k,
+            "common_periods": self.left.evaluated,
+            "original_wins": self.left.wins,
+            "structural_wins": self.right.wins,
+            "original_exact_expected": self.left.expected,
+            "structural_exact_expected": self.right.expected,
+        }
+
+
+def _original_total(row: Row) -> Tally:
+    n = row["evaluated"]
+    return Tally(
+        evaluated=n,
+        wins=row["wins"],
+        expected=n * row["exact_expected_rate"] if n else 0.0,
+        iid=n * row["iid_random_rate"] if n else 0.0,
+    )
+
+
+def _summary(parents: Sequence[_Parent], mode: Literal["paired", "inventory", "k1"]) -> Row:
+    left, right = Tally(), Tally()
+    reasons: Counter[str] = Counter()
+    statuses: dict[str, Counter[str]] = {"original": Counter(), "structural": Counter()}
+    excluded_left = excluded_right = unchanged = included = 0
+    for parent in parents:
+        for role, row in (("original", parent.original), ("structural", parent.layout)):
+            if row:
+                statuses[role].update(row["missing_by_status"])
+                if row["warmup_excluded"]:
+                    statuses[role][WARMUP_STATUS] += row["warmup_excluded"]
+        if mode == "k1" or (mode == "inventory" and parent.reason in ("k1_baseline", "no_layout")):
+            original = _original_total(parent.original)
+            left.merge(original)
+            if mode == "inventory":
+                right.merge(original)
+                unchanged += original.evaluated
+            included += int(original.evaluated > 0)
+            continue
+        left.merge(parent.left)
+        right.merge(parent.right)
+        included += int(parent.left.evaluated > 0)
+        excluded_left += parent.original["evaluated"] - parent.left.evaluated
+        if parent.layout:
+            excluded_right += parent.layout["evaluated"] - parent.right.evaluated
+        if parent.reason:
+            reasons[parent.reason] += 1
+    result: Row = {
+        "included_parents": included,
+        "original": left.summary(include_z=False),
+        "excluded": {
+            "original_evaluated": excluded_left,
+            "structural_evaluated": excluded_right,
+            "parents_by_reason": dict(reasons),
+            "original_statuses": dict(statuses["original"]),
+            "structural_statuses": dict(statuses["structural"]),
+        },
+    }
+    if mode != "k1":
+        result["structural" if mode == "paired" else "as_configured"] = right.summary(
+            include_z=False
+        )
+        result["win_rate_delta_pp"] = (
+            100 * (right.wins - left.wins) / left.evaluated if left.evaluated else None
+        )
+    if mode == "inventory":
+        result["unchanged_periods"] = unchanged
+    return result
+
+
+def _comparisons(
+    lottery: Lottery,
+    rows: list[Row],
+    *,
+    states: Mapping[str, _StrategyState] | None = None,
+    saved: Sequence[Row] = (),
+) -> Row:
+    by_id = {row["strategy_id"]: row for row in rows}
+    evidence = {p["original_strategy_id"]: p for p in saved}
+    if len(by_id) != len(rows) or len(evidence) != len(saved):
+        raise ValueError("Ambiguous B1 strategy or pair evidence")
+    parents: list[_Parent] = []
+    exclusions: list[Row] = []
+    for original in rows:
+        if original["role"] != "original":
+            continue
+        sid = original["strategy_id"]
+        layout = by_id.get(sid + LAYOUT_SUFFIX)
+        parent = _Parent(original, layout)
+        parents.append(parent)
+        if parent.k == 1:
+            parent.reason = "k1_baseline"
+        elif layout is None and evidence.get(sid, {}).get("structural_strategy_id"):
+            parent.reason = "missing_layout_row"
+        elif layout is None:
+            parent.reason = "no_layout"
+        elif (
+            layout["role"] != "structural"
+            or layout["parent_strategy_id"] != sid
+            or layout["declared_k"] != parent.k
+        ):
+            parent.reason = "incompatible_layout"
+        elif states is not None:
+            parent.match_draws(states[sid], states[layout["strategy_id"]])
+        else:
+            parent.match_saved(lottery, evidence.get(sid))
+        if parent.reason:
+            exclusions.append(
+                {
+                    "original_strategy_id": sid,
+                    "structural_strategy_id": layout["strategy_id"] if layout else None,
+                    "declared_k": parent.k,
+                    "reason": parent.reason,
+                    "original_evaluated": original["evaluated"] - parent.left.evaluated,
+                    "structural_evaluated": layout["evaluated"] - parent.right.evaluated
+                    if layout
+                    else 0,
+                    **(
+                        {"draw_ids_by_reason": parent.excluded_draws}
+                        if parent.excluded_draws
+                        else {}
+                    ),
+                }
+            )
+    by_k: dict[int, list[_Parent]] = defaultdict(list)
+    for parent in parents:
+        by_k[parent.k].append(parent)
+    multi = [p for p in parents if p.k >= 2]
+    return {
+        "headline_inventory": {
+            "all_k": _summary(parents, "inventory"),
+            "k_ge_2": _summary(multi, "inventory"),
+        },
+        "inventory_by_k": [
+            {"k": k, **_summary(group, "inventory")} for k, group in sorted(by_k.items())
+        ],
+        "k1_baseline": _summary(by_k.get(1, []), "k1"),
+        "headline_paired": {"k_ge_2": _summary(multi, "paired")},
+        "paired_by_k": [
+            {"k": k, **_summary(group, "paired")} for k, group in sorted(by_k.items()) if k >= 2
+        ],
+        "pairs": [p.pair_evidence() for p in multi if p.left.evaluated],
+        "pair_exclusions": exclusions,
+        "orphan_layouts": [
+            r["strategy_id"]
+            for r in rows
+            if r["role"] == "structural" and r["parent_strategy_id"] not in by_id
+        ],
+    }
+
+
+def _comparison_method(*, saved: bool) -> Row:
+    return {
+        "inventory": "Original vs as configured. Keep the original when no layout exists.",
+        "paired": "K>=2 only. A distinct parent_layout must share lottery, actual draw IDs, "
+        "actual K equal to declared K, and OFFICIAL_ANY_PRIZE. K1 is an original-only baseline.",
+        "cost": "One standard stake per ticket. Same lottery, draw and actual K give equal "
+        "nominal cost. No independent cash ledger is available.",
+        "exclusions": "Evaluated exclusions are counted separately from non-COMPLETE statuses "
+        "on each side. Status counts are cells, not distinct draws.",
+        "evidence": (
+            "Saved B1 draw-ID intersection counts and totals, checked against both complete "
+            "strategy rows with a single actual K. No individual draw IDs, tickets or per-draw "
+            "statuses were re-read. Exact excluded draw IDs cannot be recovered."
+            if saved
+            else "Stage cells joined by lottery, parent and target draw ID."
+        ),
+        "inference": "Strategies share draws. Aggregate z is descriptive only. "
+        "Holm families include all tested strategies within each lottery.",
+    }
+
+
+def reaggregate_report(source: Row) -> Row:
+    """Rebuild comparisons from B1 evidence without re-evaluating tickets or tests."""
+    report: Row = json.loads(json.dumps(source))
+    if report["success_definition"] != SUCCESS_DEFINITION:
+        raise ValueError("Unknown B1 success definition")
+    if report["duplicate_cells"] or report["unknown_cells"]:
+        raise ValueError("Resolve duplicate or unknown cells before reaggregation")
+    report["comparison_method"] = _comparison_method(saved=True)
+    for lottery, section in report["lotteries"].items():
+        if lottery not in LOTTERIES:
+            raise ValueError("Unknown B1 lottery")
+        section.update(_comparisons(lottery, section["strategies"], saved=section["pairs"]))
+    return report
 
 
 def build_report(
@@ -294,6 +614,8 @@ def build_report(
         if state is None or state.info.strategy_version != cell.strategy_version:
             unknown[f"{cell.lottery}:{cell.strategy_id}:{cell.strategy_version}"] += 1
             continue
+        draw_id = cell.target_draw_id
+        state.check_comparability(cell)
         if cell.status == WARMUP_STATUS:
             state.warmup += 1
             continue
@@ -307,12 +629,15 @@ def build_report(
         win = ticket_set_wins(cell.lottery, cell.tickets, cell.winning_main, cell.winning_special)
         if cell.recorded_success is not None and cell.recorded_success != win:
             state.recount_mismatches += 1
+            state.unavailable[draw_id] = "recount_mismatch"
         k = len(cell.tickets)
         probability = exact_ticket_set_probability(cell.lottery, cell.tickets)
         iid = float(iid_baseline(cell.lottery, k))
         state.total.add(win, probability, iid)
         state.by_k.setdefault(k, Tally()).add(win, probability, iid)
-        state.outcomes[cell.target_draw_id] = (win, probability, k)
+        state.outcomes[draw_id] = _Outcome(
+            win, probability, k, (tuple(sorted(cell.winning_main)), cell.winning_special)
+        )
         if state.first_evaluated is None or _draw_key(cell.target_draw_id) < _draw_key(
             state.first_evaluated
         ):
@@ -324,8 +649,8 @@ def build_report(
 
     tail = _poisson_binomial_upper_tail_fast if exact_tail else poisson_binomial_upper_tail
     report: dict[str, Any] = {
-        "success_definition": "OFFICIAL_ANY_PRIZE (普獎 included); a period wins when "
-        "at least one ticket wins",
+        "success_definition": SUCCESS_DEFINITION,
+        "comparison_method": _comparison_method(saved=False),
         "p_value": "one-sided exact Poisson-binomial P(W >= observed) under each period's "
         "exact ticket-set probability; Holm across all strategies of one lottery",
         "unknown_cells": dict(sorted(unknown.items())),
@@ -374,51 +699,6 @@ def build_report(
         ]
 
         by_id = {state.info.strategy_id: state for state in lottery_states}
-        paired_by_k: dict[int, dict[str, Tally]] = {}
-        pair_rows: list[dict[str, Any]] = []
-        for state in lottery_states:
-            if state.info.is_structural:
-                continue
-            layout = by_id.get(state.info.strategy_id + LAYOUT_SUFFIX)
-            partner = layout if layout is not None else state
-            common = sorted(set(state.outcomes) & set(partner.outcomes), key=_draw_key)
-            original_tally, structural_tally = Tally(), Tally()
-            for draw_id in common:
-                for tally, source in ((original_tally, state), (structural_tally, partner)):
-                    win, probability, k = source.outcomes[draw_id]
-                    tally.add(win, probability, float(iid_baseline(lottery, k)))
-            k_key = state.info.declared_ticket_count
-            bucket = paired_by_k.setdefault(k_key, {"original": Tally(), "structural": Tally()})
-            bucket["original"].merge(original_tally)
-            bucket["structural"].merge(structural_tally)
-            pair_rows.append(
-                {
-                    "original_strategy_id": state.info.strategy_id,
-                    "structural_strategy_id": layout.info.strategy_id if layout else None,
-                    "declared_k": k_key,
-                    "common_periods": len(common),
-                    "original_wins": original_tally.wins,
-                    "structural_wins": structural_tally.wins,
-                    "original_exact_expected": original_tally.expected,
-                    "structural_exact_expected": structural_tally.expected,
-                }
-            )
-        paired_rows = [
-            {
-                "k": k,
-                "original": bucket["original"].summary(),
-                "structural": bucket["structural"].summary(),
-            }
-            for k, bucket in sorted(paired_by_k.items())
-        ]
-        headline: dict[str, Any] = {}
-        for scope, min_k in (("all_k", 1), ("k_ge_2", 2)):
-            totals = {"original": Tally(), "structural": Tally()}
-            for k, bucket in paired_by_k.items():
-                if k >= min_k:
-                    for name, tally in totals.items():
-                        tally.merge(bucket[name])
-            headline[scope] = {name: tally.summary() for name, tally in totals.items()}
         holm_values = [row["holm_p"] for row in rows if "holm_p" in row]
         report["lotteries"][lottery] = {
             "strategy_count": {
@@ -429,10 +709,8 @@ def build_report(
             "missing_cells": sum(s.missing for s in lottery_states),
             "recount_mismatches": sum(s.recount_mismatches for s in lottery_states),
             "min_holm_p": min(holm_values) if holm_values else None,
-            "headline_paired": headline,
-            "paired_by_k": paired_rows,
+            **_comparisons(lottery, rows, states=by_id),
             "groups_by_actual_k": group_rows,
-            "pairs": pair_rows,
             "strategies": rows,
         }
     return report
@@ -464,27 +742,34 @@ def _sha256(path: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", type=Path, action="append", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stage", type=Path, action="append")
+    source.add_argument("--from-report", type=Path, help="Saved B1 JSON with draw intersections")
     parser.add_argument("--lottery", choices=LOTTERIES, action="append")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-k", type=int, default=10)
     args = parser.parse_args(argv)
-    lotteries: list[Lottery] = list(args.lottery or LOTTERIES)
-    inventory: dict[Lottery, Mapping[str, StrategyInfo]] = {
-        lottery: native_inventory(lottery, args.max_k) for lottery in lotteries
-    }
-    stages: list[Path] = list(args.stage)
-    report = build_report(load_cells(stages, lotteries), inventory)
-    report["stage_databases"] = [
-        {"path": str(path), "sha256": _sha256(path), "bytes": path.stat().st_size}
-        for path in stages
-    ]
+    if args.from_report:
+        if args.lottery or args.max_k != 10:
+            parser.error("--from-report preserves the entire original testing family")
+        report = reaggregate_report(json.loads(args.from_report.read_text(encoding="utf-8")))
+    else:
+        lotteries: list[Lottery] = list(args.lottery or LOTTERIES)
+        inventory: dict[Lottery, Mapping[str, StrategyInfo]] = {
+            lottery: native_inventory(lottery, args.max_k) for lottery in lotteries
+        }
+        stages: list[Path] = list(args.stage)
+        report = build_report(load_cells(stages, lotteries), inventory)
+        report["stage_databases"] = [
+            {"path": str(path), "sha256": _sha256(path), "bytes": path.stat().st_size}
+            for path in stages
+        ]
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8"
     )
-    for lottery in lotteries:
-        section = report["lotteries"][lottery]
-        print(lottery, json.dumps(section["headline_paired"], ensure_ascii=False))
+    for lottery, section in report["lotteries"].items():
+        for key in ("headline_inventory", "headline_paired", "k1_baseline"):
+            print(lottery, key, json.dumps(section[key], ensure_ascii=False))
     return 0
 
 

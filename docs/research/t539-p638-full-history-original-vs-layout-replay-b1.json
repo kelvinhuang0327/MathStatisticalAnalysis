@@ -1,4 +1,12 @@
 {
+ "comparison_method": {
+  "cost": "One standard stake per ticket. Same lottery, draw and actual K give equal nominal cost. No independent cash ledger is available.",
+  "evidence": "Saved B1 draw-ID intersection counts and totals, checked against both complete strategy rows with a single actual K. No individual draw IDs, tickets or per-draw statuses were re-read. Exact excluded draw IDs cannot be recovered.",
+  "exclusions": "Evaluated exclusions are counted separately from non-COMPLETE statuses on each side. Status counts are cells, not distinct draws.",
+  "inference": "Strategies share draws. Aggregate z is descriptive only. Holm families include all tested strategies within each lottery.",
+  "inventory": "Original vs as configured. Keep the original when no layout exists.",
+  "paired": "K>=2 only. A distinct parent_layout must share lottery, actual draw IDs, actual K equal to declared K, and OFFICIAL_ANY_PRIZE. K1 is an original-only baseline."
+ },
  "duplicate_cells": 0,
  "lotteries": {
   "DAILY_539": {
@@ -160,56 +168,134 @@
      "z": 1.6795535977466096
     }
    ],
-   "headline_paired": {
+   "headline_inventory": {
     "all_k": {
+     "as_configured": {
+      "evaluated": 342778,
+      "exact_expected_rate": 0.25027800220890084,
+      "iid_random_rate": 0.23348037048977038,
+      "predictive_gain_pp": 0.3939012885416757,
+      "structural_gain_pp": 1.679763171913046,
+      "win_rate": 0.2542170150943176,
+      "wins": 87140
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 2136
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 941
+      }
+     },
+     "included_parents": 59,
      "original": {
       "evaluated": 342778,
-      "exact_expected_rate": 0.2179894179026037,
-      "iid_random_rate": 0.23348037048977544,
-      "predictive_gain_pp": 0.49011993482116895,
-      "structural_gain_pp": -1.5490952587171734,
+      "exact_expected_rate": 0.21798941790260368,
+      "iid_random_rate": 0.23348037048977038,
+      "predictive_gain_pp": 0.49011993482117316,
+      "structural_gain_pp": -1.5490952587166724,
       "win_rate": 0.2228906172508154,
-      "wins": 76402,
-      "z": 7.244475572451842
+      "wins": 76402
      },
-     "structural": {
-      "evaluated": 342778,
-      "exact_expected_rate": 0.25027800220890095,
-      "iid_random_rate": 0.23348037048977544,
-      "predictive_gain_pp": 0.3939012885416672,
-      "structural_gain_pp": 1.6797631719125494,
-      "win_rate": 0.2542170150943176,
-      "wins": 87140,
-      "z": 5.778227679565709
-     }
+     "unchanged_periods": 156647,
+     "win_rate_delta_pp": 3.132639784350221
     },
     "k_ge_2": {
+     "as_configured": {
+      "evaluated": 197821,
+      "exact_expected_rate": 0.3501577010682422,
+      "iid_random_rate": 0.3210512937332266,
+      "predictive_gain_pp": 0.5118027999955821,
+      "structural_gain_pp": 2.9106407335015567,
+      "win_rate": 0.35527572906819804,
+      "wins": 70281
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 943
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 941
+      }
+     },
+     "included_parents": 34,
      "original": {
       "evaluated": 197821,
       "exact_expected_rate": 0.29420905885460485,
-      "iid_random_rate": 0.32105129373323527,
+      "iid_random_rate": 0.3210512937332266,
       "predictive_gain_pp": 0.6785274406272429,
-      "structural_gain_pp": -2.684223487863044,
+      "structural_gain_pp": -2.68422348786218,
       "win_rate": 0.30099433326087727,
-      "wins": 59543,
-      "z": 6.784573808265004
+      "wins": 59543
      },
-     "structural": {
-      "evaluated": 197821,
-      "exact_expected_rate": 0.3501577010682422,
-      "iid_random_rate": 0.32105129373323527,
-      "predictive_gain_pp": 0.5118027999955821,
-      "structural_gain_pp": 2.910640733500693,
-      "win_rate": 0.35527572906819804,
-      "wins": 70281,
-      "z": 5.064540764006128
-     }
+     "unchanged_periods": 11690,
+     "win_rate_delta_pp": 5.428139580732076
     }
    },
-   "min_holm_p": 0.09260034622454472,
-   "missing_cells": 0,
-   "paired_by_k": [
+   "headline_paired": {
+    "k_ge_2": {
+     "excluded": {
+      "original_evaluated": 11690,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 943
+      },
+      "parents_by_reason": {
+       "no_layout": 2
+      },
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 941
+      }
+     },
+     "included_parents": 32,
+     "original": {
+      "evaluated": 186131,
+      "exact_expected_rate": 0.2943515297986036,
+      "iid_random_rate": 0.3220951369935597,
+      "predictive_gain_pp": 0.7167292966008453,
+      "structural_gain_pp": -2.7743607194956095,
+      "win_rate": 0.301518822764612,
+      "wins": 56122
+     },
+     "structural": {
+      "evaluated": 186131,
+      "exact_expected_rate": 0.35381403927496136,
+      "iid_random_rate": 0.3220951369935597,
+      "predictive_gain_pp": 0.5395334768051366,
+      "structural_gain_pp": 3.1718902281401684,
+      "win_rate": 0.35920937404301273,
+      "wins": 66860
+     },
+     "win_rate_delta_pp": 5.76905512784007
+    }
+   },
+   "inventory_by_k": [
     {
+     "as_configured": {
+      "evaluated": 144957,
+      "exact_expected_rate": 0.11397342976290836,
+      "iid_random_rate": 0.11397342976290836,
+      "predictive_gain_pp": 0.23300257445869596,
+      "structural_gain_pp": 0.0,
+      "win_rate": 0.11630345550749532,
+      "wins": 16859
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1193
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {}
+     },
+     "included_parents": 25,
      "k": 1,
      "original": {
       "evaluated": 144957,
@@ -218,410 +304,673 @@
       "predictive_gain_pp": 0.23300257445869596,
       "structural_gain_pp": 0.0,
       "win_rate": 0.11630345550749532,
-      "wins": 16859,
-      "z": 2.7916124989391324
+      "wins": 16859
      },
-     "structural": {
-      "evaluated": 144957,
-      "exact_expected_rate": 0.11397342976290836,
-      "iid_random_rate": 0.11397342976290836,
-      "predictive_gain_pp": 0.23300257445869596,
-      "structural_gain_pp": 0.0,
-      "win_rate": 0.11630345550749532,
-      "wins": 16859,
-      "z": 2.7916124989391324
-     }
+     "unchanged_periods": 144957,
+     "win_rate_delta_pp": 0.0
     },
     {
+     "as_configured": {
+      "evaluated": 75540,
+      "exact_expected_rate": 0.22256264361524222,
+      "iid_random_rate": 0.21495691683388746,
+      "predictive_gain_pp": 0.6322715135088723,
+      "structural_gain_pp": 0.7605726781354765,
+      "win_rate": 0.22888535875033095,
+      "wins": 17290
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 458
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 458
+      }
+     },
+     "included_parents": 13,
      "k": 2,
      "original": {
       "evaluated": 75540,
       "exact_expected_rate": 0.21234095191077298,
-      "iid_random_rate": 0.21495691683389714,
+      "iid_random_rate": 0.21495691683388746,
       "predictive_gain_pp": 0.5834848989412337,
-      "structural_gain_pp": -0.2615964923124148,
+      "structural_gain_pp": -0.2615964923114467,
       "win_rate": 0.21817580090018535,
-      "wins": 16481,
-      "z": 3.9229693088754045
+      "wins": 16481
      },
-     "structural": {
-      "evaluated": 75540,
-      "exact_expected_rate": 0.22256264361524222,
-      "iid_random_rate": 0.21495691683389714,
-      "predictive_gain_pp": 0.6322715135088723,
-      "structural_gain_pp": 0.7605726781345085,
-      "win_rate": 0.22888535875033095,
-      "wins": 17290,
-      "z": 4.177661690138644
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 1.070955785014562
     },
     {
+     "as_configured": {
+      "evaluated": 75719,
+      "exact_expected_rate": 0.3205451994875115,
+      "iid_random_rate": 0.30443096953397647,
+      "predictive_gain_pp": 0.6083519856378408,
+      "structural_gain_pp": 1.6114229953535026,
+      "win_rate": 0.32662871934388993,
+      "wins": 24732
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 279
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 277
+      }
+     },
+     "included_parents": 13,
      "k": 3,
      "original": {
       "evaluated": 75719,
       "exact_expected_rate": 0.2954936412456935,
-      "iid_random_rate": 0.30443096953399235,
+      "iid_random_rate": 0.30443096953397647,
       "predictive_gain_pp": 0.6412089152225132,
-      "structural_gain_pp": -0.8937328288298841,
+      "structural_gain_pp": -0.8937328288282986,
       "win_rate": 0.3019057303979186,
-      "wins": 22860,
-      "z": 3.8741409341117863
+      "wins": 22860
      },
-     "structural": {
-      "evaluated": 75719,
-      "exact_expected_rate": 0.3205451994875115,
-      "iid_random_rate": 0.30443096953399235,
-      "predictive_gain_pp": 0.6083519856378408,
-      "structural_gain_pp": 1.6114229953519172,
-      "win_rate": 0.32662871934388993,
-      "wins": 24732,
-      "z": 3.5890932863870075
-     }
+     "unchanged_periods": 11690,
+     "win_rate_delta_pp": 2.4722988945971287
     },
     {
+     "as_configured": {
+      "evaluated": 5845,
+      "exact_expected_rate": 0.42358842358844084,
+      "iid_random_rate": 0.3837073575730441,
+      "predictive_gain_pp": 0.053475861857368044,
+      "structural_gain_pp": 3.9881066015396804,
+      "win_rate": 0.42412318220701456,
+      "wins": 2479
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 1
+      }
+     },
+     "included_parents": 1,
      "k": 4,
      "original": {
       "evaluated": 5845,
       "exact_expected_rate": 0.38183653787634164,
-      "iid_random_rate": 0.3837073575730507,
+      "iid_random_rate": 0.3837073575730441,
       "predictive_gain_pp": 0.39632910372597135,
-      "structural_gain_pp": -0.1870819696709018,
+      "structural_gain_pp": -0.1870819696702405,
       "win_rate": 0.3857998289136014,
-      "wins": 2255,
-      "z": 0.6241059626257113
+      "wins": 2255
      },
-     "structural": {
-      "evaluated": 5845,
-      "exact_expected_rate": 0.42358842358844084,
-      "iid_random_rate": 0.3837073575730507,
-      "predictive_gain_pp": 0.053475861857368044,
-      "structural_gain_pp": 3.9881066015390187,
-      "win_rate": 0.42412318220701456,
-      "wins": 2479,
-      "z": 0.08273926564052853
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 3.8323353293413174
     },
     {
+     "as_configured": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.5160249897092668,
+      "iid_random_rate": 0.4539483437680869,
+      "predictive_gain_pp": 0.6457230983552691,
+      "structural_gain_pp": 6.207664594117987,
+      "win_rate": 0.5224822206928195,
+      "wins": 9110
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 102
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 102
+      }
+     },
+     "included_parents": 3,
      "k": 5,
      "original": {
       "evaluated": 17436,
       "exact_expected_rate": 0.4034456176938382,
-      "iid_random_rate": 0.453948343768075,
+      "iid_random_rate": 0.4539483437680869,
       "predictive_gain_pp": 1.32210489728285,
-      "structural_gain_pp": -5.050272607423689,
+      "structural_gain_pp": -5.050272607424873,
       "win_rate": 0.4166666666666667,
-      "wins": 7265,
-      "z": 3.64331556965363
+      "wins": 7265
      },
-     "structural": {
-      "evaluated": 17436,
-      "exact_expected_rate": 0.5160249897092668,
-      "iid_random_rate": 0.453948343768075,
-      "predictive_gain_pp": 0.6457230983552691,
-      "structural_gain_pp": 6.207664594119172,
-      "win_rate": 0.5224822206928195,
-      "wins": 9110,
-      "z": 1.7061724159276503
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 10.58155540261528
     },
     {
+     "as_configured": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.6847454742191925,
+      "iid_random_rate": 0.5713259242237367,
+      "predictive_gain_pp": -0.5231824299486212,
+      "structural_gain_pp": 11.34195499954558,
+      "win_rate": 0.6795136499197063,
+      "wins": 11848
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 102
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 102
+      }
+     },
+     "included_parents": 3,
      "k": 7,
      "original": {
       "evaluated": 17436,
       "exact_expected_rate": 0.4222234270953854,
-      "iid_random_rate": 0.5713259242237511,
+      "iid_random_rate": 0.5713259242237367,
       "predictive_gain_pp": 0.6028465540540291,
-      "structural_gain_pp": -14.910249712836569,
+      "structural_gain_pp": -14.910249712835137,
       "win_rate": 0.42825189263592567,
-      "wins": 7467,
-      "z": 1.6647297869851059
+      "wins": 7467
      },
-     "structural": {
-      "evaluated": 17436,
-      "exact_expected_rate": 0.6847454742191925,
-      "iid_random_rate": 0.5713259242237511,
-      "predictive_gain_pp": -0.5231824299486212,
-      "structural_gain_pp": 11.341954999544152,
-      "win_rate": 0.6795136499197063,
-      "wins": 11848,
-      "z": -1.4868985247409863
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 25.12617572837807
     },
     {
+     "as_configured": {
+      "evaluated": 5845,
+      "exact_expected_rate": 0.8164746585798822,
+      "iid_random_rate": 0.7018275887263846,
+      "predictive_gain_pp": 0.8503955620288827,
+      "structural_gain_pp": 11.464706985349768,
+      "win_rate": 0.824978614200171,
+      "wins": 4822
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 1
+      }
+     },
+     "included_parents": 1,
      "k": 10,
      "original": {
       "evaluated": 5845,
       "exact_expected_rate": 0.5402586268643634,
-      "iid_random_rate": 0.7018275887263337,
+      "iid_random_rate": 0.7018275887263846,
       "predictive_gain_pp": 0.9784144735294442,
-      "structural_gain_pp": -16.156896186197034,
+      "structural_gain_pp": -16.15689618620212,
       "win_rate": 0.5500427715996579,
-      "wins": 3215,
-      "z": 1.5049638561416914
+      "wins": 3215
+     },
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 27.493584260051325
+    }
+   ],
+   "k1_baseline": {
+    "excluded": {
+     "original_evaluated": 0,
+     "original_statuses": {
+      "NOT_ELIGIBLE": 1193
+     },
+     "parents_by_reason": {},
+     "structural_evaluated": 0,
+     "structural_statuses": {}
+    },
+    "included_parents": 25,
+    "original": {
+     "evaluated": 144957,
+     "exact_expected_rate": 0.11397342976290836,
+     "iid_random_rate": 0.11397342976290836,
+     "predictive_gain_pp": 0.23300257445869596,
+     "structural_gain_pp": 0.0,
+     "win_rate": 0.11630345550749532,
+     "wins": 16859
+    }
+   },
+   "min_holm_p": 0.09260034622454472,
+   "missing_cells": 0,
+   "orphan_layouts": [],
+   "pair_exclusions": [
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "539_3bet_orthogonal",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "acb_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "acb_markov_midfreq",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "acb_single_539",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "daily539_f4cold",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "daily539_markov_cold",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5816,
+     "original_strategy_id": "markov_1bet_539",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "p0b_539_3bet_f_cold_fmid",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "p0c_539_3bet_f_cold_x2",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_attention_replay_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_cold_hunter_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_dms_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5646,
+     "original_strategy_id": "t539_biglotto_dynamic_frequency_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_gap_pressure_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_graph_predictor_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_hot_cooccurrence_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_hpsb_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_moderate_rank_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5796,
+     "original_strategy_id": "t539_biglotto_must_hit_top6_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_optimized_ensemble_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_pure_cold_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_rebound_aware_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_short_window_deviation_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_zone_momentum_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 5746,
+     "original_strategy_id": "zone_gap_3bet_539",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 3,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_random_core_satellite_3bet",
+     "reason": "no_layout",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 3,
+     "original_evaluated": 5845,
+     "original_strategy_id": "t539_biglotto_random_zone_split_3bet",
+     "reason": "no_layout",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    }
+   ],
+   "paired_by_k": [
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 458
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 458
+      }
+     },
+     "included_parents": 13,
+     "k": 2,
+     "original": {
+      "evaluated": 75540,
+      "exact_expected_rate": 0.21234095191077298,
+      "iid_random_rate": 0.21495691683388746,
+      "predictive_gain_pp": 0.5834848989412337,
+      "structural_gain_pp": -0.2615964923114467,
+      "win_rate": 0.21817580090018535,
+      "wins": 16481
+     },
+     "structural": {
+      "evaluated": 75540,
+      "exact_expected_rate": 0.22256264361524222,
+      "iid_random_rate": 0.21495691683388746,
+      "predictive_gain_pp": 0.6322715135088723,
+      "structural_gain_pp": 0.7605726781354765,
+      "win_rate": 0.22888535875033095,
+      "wins": 17290
+     },
+     "win_rate_delta_pp": 1.070955785014562
+    },
+    {
+     "excluded": {
+      "original_evaluated": 11690,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 279
+      },
+      "parents_by_reason": {
+       "no_layout": 2
+      },
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 277
+      }
+     },
+     "included_parents": 11,
+     "k": 3,
+     "original": {
+      "evaluated": 64029,
+      "exact_expected_rate": 0.29614233211122715,
+      "iid_random_rate": 0.30443096953397353,
+      "predictive_gain_pp": 0.7454475585285354,
+      "structural_gain_pp": -0.828863742274636,
+      "win_rate": 0.30359680769651254,
+      "wins": 19439
+     },
+     "structural": {
+      "evaluated": 64029,
+      "exact_expected_rate": 0.32576764155713783,
+      "iid_random_rate": 0.30443096953397353,
+      "predictive_gain_pp": 0.706591823608086,
+      "structural_gain_pp": 2.133667202316431,
+      "win_rate": 0.3328335597932187,
+      "wins": 21311
+     },
+     "win_rate_delta_pp": 2.923675209670618
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 1
+      }
+     },
+     "included_parents": 1,
+     "k": 4,
+     "original": {
+      "evaluated": 5845,
+      "exact_expected_rate": 0.38183653787634164,
+      "iid_random_rate": 0.3837073575730441,
+      "predictive_gain_pp": 0.39632910372597135,
+      "structural_gain_pp": -0.1870819696702405,
+      "win_rate": 0.3857998289136014,
+      "wins": 2255
+     },
+     "structural": {
+      "evaluated": 5845,
+      "exact_expected_rate": 0.42358842358844084,
+      "iid_random_rate": 0.3837073575730441,
+      "predictive_gain_pp": 0.053475861857368044,
+      "structural_gain_pp": 3.9881066015396804,
+      "win_rate": 0.42412318220701456,
+      "wins": 2479
+     },
+     "win_rate_delta_pp": 3.8323353293413174
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 102
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 102
+      }
+     },
+     "included_parents": 3,
+     "k": 5,
+     "original": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.4034456176938382,
+      "iid_random_rate": 0.4539483437680869,
+      "predictive_gain_pp": 1.32210489728285,
+      "structural_gain_pp": -5.050272607424873,
+      "win_rate": 0.4166666666666667,
+      "wins": 7265
+     },
+     "structural": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.5160249897092668,
+      "iid_random_rate": 0.4539483437680869,
+      "predictive_gain_pp": 0.6457230983552691,
+      "structural_gain_pp": 6.207664594117987,
+      "win_rate": 0.5224822206928195,
+      "wins": 9110
+     },
+     "win_rate_delta_pp": 10.58155540261528
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 102
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 102
+      }
+     },
+     "included_parents": 3,
+     "k": 7,
+     "original": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.4222234270953854,
+      "iid_random_rate": 0.5713259242237367,
+      "predictive_gain_pp": 0.6028465540540291,
+      "structural_gain_pp": -14.910249712835137,
+      "win_rate": 0.42825189263592567,
+      "wins": 7467
+     },
+     "structural": {
+      "evaluated": 17436,
+      "exact_expected_rate": 0.6847454742191925,
+      "iid_random_rate": 0.5713259242237367,
+      "predictive_gain_pp": -0.5231824299486212,
+      "structural_gain_pp": 11.34195499954558,
+      "win_rate": 0.6795136499197063,
+      "wins": 11848
+     },
+     "win_rate_delta_pp": 25.12617572837807
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 1
+      }
+     },
+     "included_parents": 1,
+     "k": 10,
+     "original": {
+      "evaluated": 5845,
+      "exact_expected_rate": 0.5402586268643634,
+      "iid_random_rate": 0.7018275887263846,
+      "predictive_gain_pp": 0.9784144735294442,
+      "structural_gain_pp": -16.15689618620212,
+      "win_rate": 0.5500427715996579,
+      "wins": 3215
      },
      "structural": {
       "evaluated": 5845,
       "exact_expected_rate": 0.8164746585798822,
-      "iid_random_rate": 0.7018275887263337,
+      "iid_random_rate": 0.7018275887263846,
       "predictive_gain_pp": 0.8503955620288827,
-      "structural_gain_pp": 11.464706985354855,
+      "structural_gain_pp": 11.464706985349768,
       "win_rate": 0.824978614200171,
-      "wins": 4822,
-      "z": 1.6795535977466096
-     }
+      "wins": 4822
+     },
+     "win_rate_delta_pp": 27.493584260051325
     }
    ],
    "pairs": [
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "539_3bet_orthogonal",
-     "original_wins": 660,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 660
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "acb_1bet",
-     "original_wins": 660,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 660
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "acb_markov_midfreq",
-     "original_wins": 664,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 664
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "acb_single_539",
-     "original_wins": 660,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 660
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "daily539_f4cold",
-     "original_wins": 655,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 655
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "daily539_markov_cold",
-     "original_wins": 689,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 689
-    },
-    {
-     "common_periods": 5816,
-     "declared_k": 1,
-     "original_exact_expected": 662.8694675010761,
-     "original_strategy_id": "markov_1bet_539",
-     "original_wins": 696,
-     "structural_exact_expected": 662.8694675010761,
-     "structural_strategy_id": null,
-     "structural_wins": 696
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "p0b_539_3bet_f_cold_fmid",
-     "original_wins": 664,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 664
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "p0c_539_3bet_f_cold_x2",
-     "original_wins": 664,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 664
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_attention_replay_1bet",
-     "original_wins": 711,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 711
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_cold_hunter_1bet",
-     "original_wins": 686,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 686
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_dms_1bet",
-     "original_wins": 714,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 714
-    },
-    {
-     "common_periods": 5646,
-     "declared_k": 1,
-     "original_exact_expected": 643.4939844413746,
-     "original_strategy_id": "t539_biglotto_dynamic_frequency_1bet",
-     "original_wins": 657,
-     "structural_exact_expected": 643.4939844413746,
-     "structural_strategy_id": null,
-     "structural_wins": 657
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_gap_pressure_1bet",
-     "original_wins": 689,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 689
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_graph_predictor_1bet",
-     "original_wins": 658,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 658
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_hot_cooccurrence_1bet",
-     "original_wins": 697,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 697
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_hpsb_1bet",
-     "original_wins": 714,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 714
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_moderate_rank_1bet",
-     "original_wins": 653,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 653
-    },
-    {
-     "common_periods": 5796,
-     "declared_k": 1,
-     "original_exact_expected": 660.5899989058171,
-     "original_strategy_id": "t539_biglotto_must_hit_top6_1bet",
-     "original_wins": 691,
-     "structural_exact_expected": 660.5899989058171,
-     "structural_strategy_id": null,
-     "structural_wins": 691
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_optimized_ensemble_1bet",
-     "original_wins": 671,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 671
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_pure_cold_1bet",
-     "original_wins": 691,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 691
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_rebound_aware_1bet",
-     "original_wins": 633,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 633
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_short_window_deviation_1bet",
-     "original_wins": 648,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 648
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 1,
-     "original_exact_expected": 666.1746969642016,
-     "original_strategy_id": "t539_biglotto_zone_momentum_1bet",
-     "original_wins": 688,
-     "structural_exact_expected": 666.1746969642016,
-     "structural_strategy_id": null,
-     "structural_wins": 688
-    },
-    {
-     "common_periods": 5746,
-     "declared_k": 1,
-     "original_exact_expected": 654.8913274176696,
-     "original_strategy_id": "zone_gap_3bet_539",
-     "original_wins": 646,
-     "structural_exact_expected": 654.8913274176696,
-     "structural_strategy_id": null,
-     "structural_wins": 646
-    },
     {
      "common_periods": 5746,
      "declared_k": 2,
@@ -831,26 +1180,6 @@
      "structural_exact_expected": 1904.1118649014707,
      "structural_strategy_id": "t539_biglotto_mwsc_3bet_layout",
      "structural_wins": 1910
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 3,
-     "original_exact_expected": 1559.2635955793087,
-     "original_strategy_id": "t539_biglotto_random_core_satellite_3bet",
-     "original_wins": 1554,
-     "structural_exact_expected": 1559.2635955793087,
-     "structural_strategy_id": null,
-     "structural_wins": 1554
-    },
-    {
-     "common_periods": 5845,
-     "declared_k": 3,
-     "original_exact_expected": 1853.5220431535963,
-     "original_strategy_id": "t539_biglotto_random_zone_split_3bet",
-     "original_wins": 1867,
-     "structural_exact_expected": 1853.5220431535963,
-     "structural_strategy_id": null,
-     "structural_wins": 1867
     },
     {
      "common_periods": 5845,
@@ -3449,56 +3778,138 @@
      "z": -0.09276505044528932
     }
    ],
-   "headline_paired": {
+   "headline_inventory": {
     "all_k": {
-     "original": {
-      "evaluated": 40368,
-      "exact_expected_rate": 0.1763170694751811,
-      "iid_random_rate": 0.23020756773325698,
-      "predictive_gain_pp": -0.03360944454546043,
-      "structural_gain_pp": -5.389049825807588,
-      "win_rate": 0.1759809750297265,
-      "wins": 7104,
-      "z": -0.17844845614998606
-     },
-     "structural": {
+     "as_configured": {
       "evaluated": 40368,
       "exact_expected_rate": 0.24564154228922278,
-      "iid_random_rate": 0.23020756773325698,
+      "iid_random_rate": 0.2302075677332546,
       "predictive_gain_pp": 0.07665036877887328,
-      "structural_gain_pp": 1.5433974555965764,
+      "structural_gain_pp": 1.5433974555968153,
       "win_rate": 0.2464080459770115,
-      "wins": 9947,
-      "z": 0.37148012647620454
-     }
+      "wins": 9947
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1790,
+       "TYPED_CLOSURE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 640,
+       "TYPED_CLOSURE": 1
+      }
+     },
+     "included_parents": 23,
+     "original": {
+      "evaluated": 40368,
+      "exact_expected_rate": 0.17631706947518108,
+      "iid_random_rate": 0.2302075677332546,
+      "predictive_gain_pp": -0.03360944454545592,
+      "structural_gain_pp": -5.389049825807354,
+      "win_rate": 0.1759809750297265,
+      "wins": 7104
+     },
+     "unchanged_periods": 11681,
+     "win_rate_delta_pp": 7.042707094728498
     },
     "k_ge_2": {
+     "as_configured": {
+      "evaluated": 28687,
+      "exact_expected_rate": 0.2976850126892824,
+      "iid_random_rate": 0.2759665100617744,
+      "predictive_gain_pp": 0.23115014111812504,
+      "structural_gain_pp": 2.171850262750798,
+      "win_rate": 0.29999651410046363,
+      "wins": 8606
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 640,
+       "TYPED_CLOSURE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 640,
+       "TYPED_CLOSURE": 1
+      }
+     },
+     "included_parents": 16,
      "original": {
       "evaluated": 28687,
-      "exact_expected_rate": 0.20013245164918642,
-      "iid_random_rate": 0.27596651006177775,
-      "predictive_gain_pp": 0.0759938632125684,
-      "structural_gain_pp": -7.583405841259132,
+      "exact_expected_rate": 0.2001324516491864,
+      "iid_random_rate": 0.2759665100617744,
+      "predictive_gain_pp": 0.07599386321257157,
+      "structural_gain_pp": -7.583405841258802,
       "win_rate": 0.2008923902813121,
-      "wins": 5763,
-      "z": 0.3226094740626186
+      "wins": 5763
+     },
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 9.910412381915153
+    }
+   },
+   "headline_paired": {
+    "k_ge_2": {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 640,
+       "TYPED_CLOSURE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 640,
+       "TYPED_CLOSURE": 1
+      }
+     },
+     "included_parents": 16,
+     "original": {
+      "evaluated": 28687,
+      "exact_expected_rate": 0.2001324516491864,
+      "iid_random_rate": 0.2759665100617744,
+      "predictive_gain_pp": 0.07599386321257157,
+      "structural_gain_pp": -7.583405841258802,
+      "win_rate": 0.2008923902813121,
+      "wins": 5763
      },
      "structural": {
       "evaluated": 28687,
       "exact_expected_rate": 0.2976850126892824,
-      "iid_random_rate": 0.27596651006177775,
+      "iid_random_rate": 0.2759665100617744,
       "predictive_gain_pp": 0.23115014111812504,
-      "structural_gain_pp": 2.171850262750465,
+      "structural_gain_pp": 2.171850262750798,
       "win_rate": 0.29999651410046363,
-      "wins": 8606,
-      "z": 0.8764723956843652
-     }
+      "wins": 8606
+     },
+     "win_rate_delta_pp": 9.910412381915153
     }
    },
-   "min_holm_p": 1.0,
-   "missing_cells": 2,
-   "paired_by_k": [
+   "inventory_by_k": [
     {
+     "as_configured": {
+      "evaluated": 11681,
+      "exact_expected_rate": 0.11782962247358116,
+      "iid_random_rate": 0.11782962247358116,
+      "predictive_gain_pp": -0.3027807560474396,
+      "structural_gain_pp": 0.0,
+      "win_rate": 0.11480181491310676,
+      "wins": 1341
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 1150
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {}
+     },
+     "included_parents": 7,
      "k": 1,
      "original": {
       "evaluated": 11681,
@@ -3507,184 +3918,377 @@
       "predictive_gain_pp": -0.3027807560474396,
       "structural_gain_pp": 0.0,
       "win_rate": 0.11480181491310676,
-      "wins": 1341,
-      "z": -1.0149971030487028
+      "wins": 1341
      },
-     "structural": {
-      "evaluated": 11681,
-      "exact_expected_rate": 0.11782962247358116,
-      "iid_random_rate": 0.11782962247358116,
-      "predictive_gain_pp": -0.3027807560474396,
-      "structural_gain_pp": 0.0,
-      "win_rate": 0.11480181491310676,
-      "wins": 1341,
-      "z": -1.0149971030487028
-     }
+     "unchanged_periods": 11681,
+     "win_rate_delta_pp": 0.0
     },
     {
+     "as_configured": {
+      "evaluated": 17890,
+      "exact_expected_rate": 0.231040728718753,
+      "iid_random_rate": 0.221775425014903,
+      "predictive_gain_pp": -0.01855023352985497,
+      "structural_gain_pp": 0.9265303703849997,
+      "win_rate": 0.23085522638345443,
+      "wins": 4130
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 440
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 440
+      }
+     },
+     "included_parents": 10,
      "k": 2,
      "original": {
       "evaluated": 17890,
       "exact_expected_rate": 0.17902835222085126,
-      "iid_random_rate": 0.22177542501490827,
+      "iid_random_rate": 0.221775425014903,
       "predictive_gain_pp": -0.23374634561782662,
-      "structural_gain_pp": -4.274707279405699,
+      "structural_gain_pp": -4.274707279405173,
       "win_rate": 0.176690888764673,
-      "wins": 3161,
-      "z": -0.8156611603563599
+      "wins": 3161
      },
-     "structural": {
-      "evaluated": 17890,
-      "exact_expected_rate": 0.231040728718753,
-      "iid_random_rate": 0.22177542501490827,
-      "predictive_gain_pp": -0.01855023352985497,
-      "structural_gain_pp": 0.9265303703844735,
-      "win_rate": 0.23085522638345443,
-      "wins": 4130,
-      "z": -0.05886519811461983
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 5.416433761878144
     },
     {
+     "as_configured": {
+      "evaluated": 5409,
+      "exact_expected_rate": 0.3396333187354899,
+      "iid_random_rate": 0.31347333288506335,
+      "predictive_gain_pp": 0.8120425024909437,
+      "structural_gain_pp": 2.6159985850426555,
+      "win_rate": 0.34775374376039936,
+      "wins": 1881
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 90
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 90
+      }
+     },
+     "included_parents": 3,
      "k": 3,
      "original": {
       "evaluated": 5409,
       "exact_expected_rate": 0.2178289456271746,
-      "iid_random_rate": 0.31347333288506096,
+      "iid_random_rate": 0.31347333288506335,
       "predictive_gain_pp": 0.3284014254504068,
-      "structural_gain_pp": -9.564438725788634,
+      "structural_gain_pp": -9.564438725788872,
       "win_rate": 0.22111295988167867,
-      "wins": 1196,
-      "z": 0.5852157370869209
+      "wins": 1196
      },
-     "structural": {
-      "evaluated": 5409,
-      "exact_expected_rate": 0.3396333187354899,
-      "iid_random_rate": 0.31347333288506096,
-      "predictive_gain_pp": 0.8120425024909437,
-      "structural_gain_pp": 2.615998585042895,
-      "win_rate": 0.34775374376039936,
-      "wins": 1881,
-      "z": 1.261070977195118
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 12.664078387872065
     },
     {
+     "as_configured": {
+      "evaluated": 3585,
+      "exact_expected_rate": 0.44360739252378173,
+      "iid_random_rate": 0.3943665108892652,
+      "predictive_gain_pp": 0.771757260871477,
+      "structural_gain_pp": 4.9240881634516525,
+      "win_rate": 0.45132496513249654,
+      "wins": 1618
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 80,
+       "TYPED_CLOSURE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 80,
+       "TYPED_CLOSURE": 1
+      }
+     },
+     "included_parents": 2,
      "k": 4,
      "original": {
       "evaluated": 3585,
       "exact_expected_rate": 0.2516504865433571,
-      "iid_random_rate": 0.3943665108892737,
+      "iid_random_rate": 0.3943665108892652,
       "predictive_gain_pp": 0.4137519035443478,
-      "structural_gain_pp": -14.271602434591664,
+      "structural_gain_pp": -14.271602434590813,
       "win_rate": 0.25578800557880055,
-      "wins": 917,
-      "z": 0.5709050214769202
+      "wins": 917
      },
-     "structural": {
-      "evaluated": 3585,
-      "exact_expected_rate": 0.44360739252378173,
-      "iid_random_rate": 0.3943665108892737,
-      "predictive_gain_pp": 0.771757260871477,
-      "structural_gain_pp": 4.924088163450803,
-      "win_rate": 0.45132496513249654,
-      "wins": 1618,
-      "z": 0.9301119862990708
-     }
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 19.553695955369594
     },
     {
+     "as_configured": {
+      "evaluated": 1803,
+      "exact_expected_rate": 0.5429629500837097,
+      "iid_random_rate": 0.4657280762685433,
+      "predictive_gain_pp": -0.1088296728191027,
+      "structural_gain_pp": 7.723487381516633,
+      "win_rate": 0.5418746533555185,
+      "wins": 977
+     },
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 30
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 30
+      }
+     },
+     "included_parents": 1,
      "k": 5,
      "original": {
       "evaluated": 1803,
       "exact_expected_rate": 0.2540092390869987,
-      "iid_random_rate": 0.46572807626853496,
+      "iid_random_rate": 0.4657280762685433,
       "predictive_gain_pp": 1.7205403175896483,
-      "structural_gain_pp": -21.171883718153627,
+      "structural_gain_pp": -21.171883718154458,
       "win_rate": 0.27121464226289516,
-      "wins": 489,
-      "z": 1.6783502168003621
+      "wins": 489
+     },
+     "unchanged_periods": 0,
+     "win_rate_delta_pp": 27.06600110926234
+    }
+   ],
+   "k1_baseline": {
+    "excluded": {
+     "original_evaluated": 0,
+     "original_statuses": {
+      "NOT_ELIGIBLE": 1150
+     },
+     "parents_by_reason": {},
+     "structural_evaluated": 0,
+     "structural_statuses": {}
+    },
+    "included_parents": 7,
+    "original": {
+     "evaluated": 11681,
+     "exact_expected_rate": 0.11782962247358116,
+     "iid_random_rate": 0.11782962247358116,
+     "predictive_gain_pp": -0.3027807560474396,
+     "structural_gain_pp": 0.0,
+     "win_rate": 0.11480181491310676,
+     "wins": 1341
+    }
+   },
+   "min_holm_p": 1.0,
+   "missing_cells": 2,
+   "orphan_layouts": [],
+   "pair_exclusions": [
+    {
+     "declared_k": 1,
+     "original_evaluated": 1803,
+     "original_strategy_id": "power_c01_recency_decay_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1803,
+     "original_strategy_id": "power_c02_gap_overdue_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1803,
+     "original_strategy_id": "power_c03_pair_centrality_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1333,
+     "original_strategy_id": "power_c04_zone_balanced_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1803,
+     "original_strategy_id": "power_c05_dispersion_match_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1803,
+     "original_strategy_id": "power_c06_regime_cusum_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    },
+    {
+     "declared_k": 1,
+     "original_evaluated": 1333,
+     "original_strategy_id": "power_c07_borda_ensemble_1bet",
+     "reason": "k1_baseline",
+     "structural_evaluated": 0,
+     "structural_strategy_id": null
+    }
+   ],
+   "paired_by_k": [
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 440
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 440
+      }
+     },
+     "included_parents": 10,
+     "k": 2,
+     "original": {
+      "evaluated": 17890,
+      "exact_expected_rate": 0.17902835222085126,
+      "iid_random_rate": 0.221775425014903,
+      "predictive_gain_pp": -0.23374634561782662,
+      "structural_gain_pp": -4.274707279405173,
+      "win_rate": 0.176690888764673,
+      "wins": 3161
+     },
+     "structural": {
+      "evaluated": 17890,
+      "exact_expected_rate": 0.231040728718753,
+      "iid_random_rate": 0.221775425014903,
+      "predictive_gain_pp": -0.01855023352985497,
+      "structural_gain_pp": 0.9265303703849997,
+      "win_rate": 0.23085522638345443,
+      "wins": 4130
+     },
+     "win_rate_delta_pp": 5.416433761878144
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 90
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 90
+      }
+     },
+     "included_parents": 3,
+     "k": 3,
+     "original": {
+      "evaluated": 5409,
+      "exact_expected_rate": 0.2178289456271746,
+      "iid_random_rate": 0.31347333288506335,
+      "predictive_gain_pp": 0.3284014254504068,
+      "structural_gain_pp": -9.564438725788872,
+      "win_rate": 0.22111295988167867,
+      "wins": 1196
+     },
+     "structural": {
+      "evaluated": 5409,
+      "exact_expected_rate": 0.3396333187354899,
+      "iid_random_rate": 0.31347333288506335,
+      "predictive_gain_pp": 0.8120425024909437,
+      "structural_gain_pp": 2.6159985850426555,
+      "win_rate": 0.34775374376039936,
+      "wins": 1881
+     },
+     "win_rate_delta_pp": 12.664078387872065
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 80,
+       "TYPED_CLOSURE": 1
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 80,
+       "TYPED_CLOSURE": 1
+      }
+     },
+     "included_parents": 2,
+     "k": 4,
+     "original": {
+      "evaluated": 3585,
+      "exact_expected_rate": 0.2516504865433571,
+      "iid_random_rate": 0.3943665108892652,
+      "predictive_gain_pp": 0.4137519035443478,
+      "structural_gain_pp": -14.271602434590813,
+      "win_rate": 0.25578800557880055,
+      "wins": 917
+     },
+     "structural": {
+      "evaluated": 3585,
+      "exact_expected_rate": 0.44360739252378173,
+      "iid_random_rate": 0.3943665108892652,
+      "predictive_gain_pp": 0.771757260871477,
+      "structural_gain_pp": 4.9240881634516525,
+      "win_rate": 0.45132496513249654,
+      "wins": 1618
+     },
+     "win_rate_delta_pp": 19.553695955369594
+    },
+    {
+     "excluded": {
+      "original_evaluated": 0,
+      "original_statuses": {
+       "NOT_ELIGIBLE": 30
+      },
+      "parents_by_reason": {},
+      "structural_evaluated": 0,
+      "structural_statuses": {
+       "NOT_ELIGIBLE": 30
+      }
+     },
+     "included_parents": 1,
+     "k": 5,
+     "original": {
+      "evaluated": 1803,
+      "exact_expected_rate": 0.2540092390869987,
+      "iid_random_rate": 0.4657280762685433,
+      "predictive_gain_pp": 1.7205403175896483,
+      "structural_gain_pp": -21.171883718154458,
+      "win_rate": 0.27121464226289516,
+      "wins": 489
      },
      "structural": {
       "evaluated": 1803,
       "exact_expected_rate": 0.5429629500837097,
-      "iid_random_rate": 0.46572807626853496,
+      "iid_random_rate": 0.4657280762685433,
       "predictive_gain_pp": -0.1088296728191027,
-      "structural_gain_pp": 7.723487381517466,
+      "structural_gain_pp": 7.723487381516633,
       "win_rate": 0.5418746533555185,
-      "wins": 977,
-      "z": -0.09276505044528932
-     }
+      "wins": 977
+     },
+     "win_rate_delta_pp": 27.06600110926234
     }
    ],
    "pairs": [
-    {
-     "common_periods": 1803,
-     "declared_k": 1,
-     "original_exact_expected": 212.4468093198665,
-     "original_strategy_id": "power_c01_recency_decay_1bet",
-     "original_wins": 209,
-     "structural_exact_expected": 212.4468093198665,
-     "structural_strategy_id": null,
-     "structural_wins": 209
-    },
-    {
-     "common_periods": 1803,
-     "declared_k": 1,
-     "original_exact_expected": 212.4468093198665,
-     "original_strategy_id": "power_c02_gap_overdue_1bet",
-     "original_wins": 197,
-     "structural_exact_expected": 212.4468093198665,
-     "structural_strategy_id": null,
-     "structural_wins": 197
-    },
-    {
-     "common_periods": 1803,
-     "declared_k": 1,
-     "original_exact_expected": 212.4468093198665,
-     "original_strategy_id": "power_c03_pair_centrality_1bet",
-     "original_wins": 209,
-     "structural_exact_expected": 212.4468093198665,
-     "structural_strategy_id": null,
-     "structural_wins": 209
-    },
-    {
-     "common_periods": 1333,
-     "declared_k": 1,
-     "original_exact_expected": 157.06688675728444,
-     "original_strategy_id": "power_c04_zone_balanced_1bet",
-     "original_wins": 160,
-     "structural_exact_expected": 157.06688675728444,
-     "structural_strategy_id": null,
-     "structural_wins": 160
-    },
-    {
-     "common_periods": 1803,
-     "declared_k": 1,
-     "original_exact_expected": 212.4468093198665,
-     "original_strategy_id": "power_c05_dispersion_match_1bet",
-     "original_wins": 191,
-     "structural_exact_expected": 212.4468093198665,
-     "structural_strategy_id": null,
-     "structural_wins": 191
-    },
-    {
-     "common_periods": 1803,
-     "declared_k": 1,
-     "original_exact_expected": 212.4468093198665,
-     "original_strategy_id": "power_c06_regime_cusum_1bet",
-     "original_wins": 209,
-     "structural_exact_expected": 212.4468093198665,
-     "structural_strategy_id": null,
-     "structural_wins": 209
-    },
-    {
-     "common_periods": 1333,
-     "declared_k": 1,
-     "original_exact_expected": 157.06688675728444,
-     "original_strategy_id": "power_c07_borda_ensemble_1bet",
-     "original_wins": 166,
-     "structural_exact_expected": 157.06688675728444,
-     "structural_strategy_id": null,
-     "structural_wins": 166
-    },
     {
      "common_periods": 1803,
      "declared_k": 2,

@@ -516,16 +516,24 @@ def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
     manifest_path = root / f"manifest-{batch_id}.json"
     prepared: list[dict[str, Any]] = []
     saved_bytes = 0
-    reusable = sorted(path.parent for path in root.glob("batch-*/tree-*/meta.json"))
+    reusable: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    for meta_path in sorted(root.glob("batch-*/tree-*/meta.json")):
+        directory = meta_path.parent
+        if directory.is_symlink() or directory.parent.is_symlink():
+            continue
+        try:
+            meta = read_meta(directory)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+        saved_path = meta.get("path")
+        if isinstance(saved_path, str):
+            reusable.setdefault(saved_path, []).append((directory, meta))
     for index, item in enumerate(assessment["candidates"], start=1):
         identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16].replace("b", "g")
         main_head = git(Path(item["path"]), "rev-parse", "origin/main").decode().strip()
         record: dict[str, Any] | None = None
-        for directory in reusable:
-            if directory.is_symlink() or directory.parent.is_symlink():
-                continue
+        for directory, meta in reusable.get(item["path"], []):
             try:
-                meta = read_meta(directory)
                 artifacts = meta.get("artifacts")
                 if (
                     meta.get("path") != item["path"]

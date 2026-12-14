@@ -1,0 +1,394 @@
+{
+  "schema": "p638-k7-k9-optimality-r1",
+  "check_command": "PYTHONPATH=src python -m lottolab.research.p638_k7_k9_optimality_r1 --check",
+  "draws": 2760681,
+  "outcomes": 22085448,
+  "win_rule_cases": [
+    {
+      "zone1_hits": 0,
+      "zone2_hit": false,
+      "is_winner": false,
+      "prize_tier": null
+    },
+    {
+      "zone1_hits": 0,
+      "zone2_hit": true,
+      "is_winner": false,
+      "prize_tier": null
+    },
+    {
+      "zone1_hits": 1,
+      "zone2_hit": false,
+      "is_winner": false,
+      "prize_tier": null
+    },
+    {
+      "zone1_hits": 1,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "GENERAL"
+    },
+    {
+      "zone1_hits": 2,
+      "zone2_hit": false,
+      "is_winner": false,
+      "prize_tier": null
+    },
+    {
+      "zone1_hits": 2,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "EIGHTH"
+    },
+    {
+      "zone1_hits": 3,
+      "zone2_hit": false,
+      "is_winner": true,
+      "prize_tier": "NINTH"
+    },
+    {
+      "zone1_hits": 3,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "SEVENTH"
+    },
+    {
+      "zone1_hits": 4,
+      "zone2_hit": false,
+      "is_winner": true,
+      "prize_tier": "SIXTH"
+    },
+    {
+      "zone1_hits": 4,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "FIFTH"
+    },
+    {
+      "zone1_hits": 5,
+      "zone2_hit": false,
+      "is_winner": true,
+      "prize_tier": "FOURTH"
+    },
+    {
+      "zone1_hits": 5,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "THIRD"
+    },
+    {
+      "zone1_hits": 6,
+      "zone2_hit": false,
+      "is_winner": true,
+      "prize_tier": "SECOND"
+    },
+    {
+      "zone1_hits": 6,
+      "zone2_hit": true,
+      "is_winner": true,
+      "prize_tier": "FIRST"
+    }
+  ],
+  "k7": {
+    "ticket_count": 7,
+    "method": "exhaustive over compressed structures (zone and compression lemmas)",
+    "classes": 22,
+    "classes_with_a_3plus_shared_number": 0,
+    "optimum_lost_outcomes": 6251148,
+    "optimum_probability": "1319525/1840454",
+    "optimum_percent": "71.6956",
+    "optimal_classes": 1,
+    "optimum_structure_tickets": [
+      [
+        4,
+        6
+      ],
+      [
+        5,
+        6
+      ],
+      [
+        5,
+        6
+      ],
+      [
+        5,
+        6
+      ]
+    ],
+    "optimum_layout": [
+      [
+        [
+          1,
+          2,
+          3,
+          4,
+          37,
+          38
+        ],
+        7
+      ],
+      [
+        [
+          1,
+          29,
+          30,
+          31,
+          32,
+          33
+        ],
+        5
+      ],
+      [
+        [
+          2,
+          3,
+          4,
+          34,
+          35,
+          36
+        ],
+        6
+      ],
+      [
+        [
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        1
+      ],
+      [
+        [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16
+        ],
+        2
+      ],
+      [
+        [
+          17,
+          18,
+          19,
+          20,
+          21,
+          22
+        ],
+        3
+      ],
+      [
+        [
+          23,
+          24,
+          25,
+          26,
+          27,
+          28
+        ],
+        4
+      ]
+    ],
+    "optimum_layout_sha256": "08df1f08fa560356ab7dd089e88d80ab1ce8aebccd16877541f321b04fb3d2ee",
+    "optimum_factorized_wins": 15834300,
+    "catalog_source": "stored",
+    "catalog_probability": "1319525/1840454",
+    "catalog_percent": "71.6956",
+    "catalog_layout_sha256": "5bec05f12ea808d702c8d82524bbf63d022f72fb0c3192c8cc89086365ac4169",
+    "catalog_lost_outcomes": 6251148,
+    "catalog_factorized_wins": 15834300,
+    "catalog_is_optimal": true,
+    "gap_pp": "0.0000"
+  },
+  "k8": {
+    "ticket_count": 8,
+    "method": "exhaustive over compressed structures (zone and compression lemmas)",
+    "classes": 14301,
+    "classes_with_a_3plus_shared_number": 2,
+    "optimum_lost_outcomes": 4661736,
+    "optimum_probability": "725988/920227",
+    "optimum_percent": "78.8923",
+    "optimal_classes": 1,
+    "optimum_structure_tickets": [
+      [
+        4,
+        5
+      ],
+      [
+        4,
+        6
+      ],
+      [
+        4,
+        6
+      ],
+      [
+        4,
+        6
+      ],
+      [
+        5,
+        7
+      ],
+      [
+        5,
+        7
+      ],
+      [
+        5,
+        7
+      ],
+      [
+        6,
+        7
+      ],
+      [
+        6,
+        7
+      ],
+      [
+        6,
+        7
+      ]
+    ],
+    "optimum_layout": [
+      [
+        [
+          1,
+          2,
+          3,
+          4,
+          35,
+          36
+        ],
+        5
+      ],
+      [
+        [
+          1,
+          5,
+          6,
+          7,
+          37,
+          38
+        ],
+        6
+      ],
+      [
+        [
+          2,
+          3,
+          4,
+          8,
+          9,
+          10
+        ],
+        7
+      ],
+      [
+        [
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ],
+        8
+      ],
+      [
+        [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16
+        ],
+        1
+      ],
+      [
+        [
+          17,
+          18,
+          19,
+          20,
+          21,
+          22
+        ],
+        2
+      ],
+      [
+        [
+          23,
+          24,
+          25,
+          26,
+          27,
+          28
+        ],
+        3
+      ],
+      [
+        [
+          29,
+          30,
+          31,
+          32,
+          33,
+          34
+        ],
+        4
+      ]
+    ],
+    "optimum_layout_sha256": "0eb2b08f8b67e60585a27629ad42b8bb1ea191400ee3e64f7ed22fa81f9dcb8c",
+    "optimum_factorized_wins": 17423712,
+    "catalog_source": "search",
+    "catalog_probability": "725988/920227",
+    "catalog_percent": "78.8923",
+    "catalog_layout_sha256": "70792b4831d1e283ad68156b6b4ba8dad580eb1076b7d8a78c605ce6ecc84fea",
+    "catalog_lost_outcomes": 4661736,
+    "catalog_factorized_wins": 17423712,
+    "catalog_is_optimal": true,
+    "gap_pp": "0.0000"
+  },
+  "k9": {
+    "ticket_count": 9,
+    "method": "rigorous upper bound + exhaustive restricted family + seeded local search",
+    "catalog_source": "search",
+    "catalog_probability": "1292633/1577532",
+    "catalog_percent": "81.9402",
+    "catalog_layout_sha256": "13866e51c3266a322996d293125c5c06ef1b6444f6c0e0181bad62d4fb62490d",
+    "catalog_lost_outcomes": 3988586,
+    "catalog_factorized_wins": 18096862,
+    "upper_bound_lost_outcomes_floor": 3447794,
+    "upper_bound_probability": "1331261/1577532",
+    "upper_bound_percent": "84.3888",
+    "upper_bound_argmin_pair_overlap": 0,
+    "previous_upper_bound_probability": "2698009/3155064",
+    "previous_upper_bound_percent": "85.5136",
+    "gap_pp": "2.4486",
+    "previous_gap_pp": "3.5734",
+    "restricted_family": {
+      "max_touched": 6,
+      "max_shared": 2,
+      "classes": 2859,
+      "best_lost_outcomes": 3988586,
+      "classes_at_best": 1,
+      "best_equals_catalog": true
+    },
+    "local_search_from_catalog": [
+      {
+        "seed": 1,
+        "rounds": 8,
+        "best_lost_outcomes": 3988586
+      }
+    ]
+  }
+}

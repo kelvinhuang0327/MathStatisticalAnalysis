@@ -529,7 +529,14 @@ def restore(repo: Path, directory: Path, destination: Path) -> None:
     bundle = directory / "commits.bundle"
     if "commits.bundle" in meta["artifacts"]:
         git(repo, "bundle", "verify", str(bundle))
-        git(repo, "bundle", "unbundle", str(bundle))
+        existing = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"{head}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if existing.returncode != 0:
+            git(repo, "bundle", "unbundle", str(bundle))
     git(repo, "worktree", "add", "--detach", str(destination), head)
     index_patch = directory / "index.patch"
     if index_patch.stat().st_size:

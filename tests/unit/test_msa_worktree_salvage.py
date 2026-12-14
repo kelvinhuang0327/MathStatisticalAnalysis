@@ -100,7 +100,8 @@ def test_recent_file_and_fake_lsof(
 def test_prepare_rejects_changed_content(repos: tuple[Path, Path], tmp_path: Path) -> None:
     _, tree = repos
     (tree / "tracked.txt").write_bytes(b"first")
-    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
+    snapshot = salvage.snapshot(tree)
+    item = {"path": str(tree), "snapshot": snapshot, "size": 10, "ignored_count": 0}
     (tree / "tracked.txt").write_bytes(b"second")
     with pytest.raises(RuntimeError, match="changed since preview"):
         salvage.prepare_one(item, tmp_path / "saved", salvage.Budget())
@@ -391,3 +392,24 @@ def test_worktree_status_does_not_refresh_index(repos: tuple[Path, Path], tmp_pa
     assert len(commands) == 1
     assert "--no-optional-locks" in commands[0]
     assert "core.fsmonitor=false" in commands[0]
+
+
+def test_restore_imports_bundle_when_commit_is_absent(
+    repos: tuple[Path, Path], tmp_path: Path
+) -> None:
+    repo, tree = repos
+    (tree / "local.txt").write_bytes(b"only in the bundle")
+    git(tree, "add", "local.txt")
+    git(tree, "commit", "-m", "unpublished")
+    snapshot = salvage.snapshot(tree)
+    item = {"path": str(tree), "snapshot": snapshot, "size": 10, "ignored_count": 0}
+    saved = tmp_path / "saved-bundle"
+    salvage.prepare_one(item, saved, salvage.Budget())
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    git(fresh, "init", "-b", "main")
+    git(fresh, "fetch", str(repo), "refs/heads/main:refs/remotes/origin/main")
+    destination = tmp_path / "fresh-restored"
+    salvage.restore(fresh, saved, destination)
+    assert git(destination, "rev-parse", "HEAD") == snapshot["head"]
+    assert (destination / "local.txt").read_bytes() == b"only in the bundle"

@@ -8,6 +8,14 @@ on:
       - reopened
       - synchronize
       - ready_for_review
+      - converted_to_draft
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-title-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   acceptance-title:

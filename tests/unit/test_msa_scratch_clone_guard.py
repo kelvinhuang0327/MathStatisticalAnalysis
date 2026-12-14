@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import subprocess
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 from tools import msa_scratch_clone_guard as guard
@@ -31,6 +31,11 @@ def _make_database(path: Path) -> None:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    metadata = path.stat()
+    return metadata.st_dev, metadata.st_ino
 
 
 def _copy_clone(source: Path, destination: Path) -> None:
@@ -210,6 +215,271 @@ def test_apfs_readonly_clone_rejects_nonempty_wal_before_cloning(
     assert list(scratch_dir.iterdir()) == []
 
 
+def test_apfs_readonly_clone_accepts_empty_rollback_journal_and_preserves_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    journal = Path(f"{source}-journal")
+    journal.write_bytes(b"")
+    source_bytes = source.read_bytes()
+    journal_bytes = journal.read_bytes()
+    _allow_space(monkeypatch)
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=_copy_clone,
+    )
+    with clone_context as clone_path, sqlite3.connect(clone_context.uri, uri=True) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+    assert not clone_path.exists()
+    assert not clone_path.parent.exists()
+    assert source.read_bytes() == source_bytes
+    assert journal.read_bytes() == journal_bytes
+
+
+def test_apfs_readonly_clone_rejects_nonempty_rollback_journal_before_cloning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    journal = Path(f"{source}-journal")
+    journal.write_bytes(b"pending rollback data")
+    source_bytes = source.read_bytes()
+    journal_bytes = journal.read_bytes()
+    _allow_space(monkeypatch)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(guard.ActiveSQLiteJournalError, match="contains data"),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("a source with a non-empty rollback journal must be rejected")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+    assert source.read_bytes() == source_bytes
+    assert journal.read_bytes() == journal_bytes
+
+
+def test_apfs_readonly_clone_rejects_nonregular_rollback_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    source_bytes = source.read_bytes()
+    journal = Path(f"{source}-journal")
+    journal.mkdir()
+    _allow_space(monkeypatch)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(guard.ActiveSQLiteJournalError, match="not a regular file"),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("a non-regular rollback journal must be rejected")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+    assert source.read_bytes() == source_bytes
+    assert journal.is_dir()
+
+
+def test_apfs_readonly_clone_rejects_unreadable_rollback_journal_and_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    journal = Path(f"{source}-journal")
+    original_lstat = Path.lstat
+
+    def fail_journal_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == journal:
+            raise PermissionError("synthetic stat denial")
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", fail_journal_stat)
+    _allow_space(monkeypatch, 20 * 1024**3)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(guard.ActiveSQLiteJournalError, match="could not be checked"),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("an unreadable rollback journal must fail closed")
+    assert clone_attempts == 0
+
+    exit_code = guard.main(["check", "--source", str(source), "--dest", str(scratch_dir)])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert payload["allowed"] is False
+    assert payload["modes"]["apfs_readonly"]["allowed"] is False
+    assert "could not be checked" in payload["modes"]["apfs_readonly"]["error"]
+    assert list(scratch_dir.iterdir()) == []
+
+
+def test_apfs_readonly_clone_rejects_rollback_journal_created_during_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    source_bytes = source.read_bytes()
+    journal = Path(f"{source}-journal")
+    journal_bytes = b"appeared while cloning"
+    _allow_space(monkeypatch)
+
+    def clone_then_create_journal(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+        journal.write_bytes(journal_bytes)
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=clone_then_create_journal,
+    )
+    with pytest.raises(guard.ActiveSQLiteJournalError, match="contains data"), clone_context:
+        pytest.fail("a journal created during clone must be detected")
+
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+    assert not clone_context.clone_path.parent.exists()
+    assert source.read_bytes() == source_bytes
+    assert journal.read_bytes() == journal_bytes
+
+
+def test_apfs_readonly_clone_rejects_source_replaced_during_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    source_bytes = source.read_bytes()
+    source_identity = _file_identity(source)
+    replaced_source = source.with_name("source-replaced.sqlite3")
+    _allow_space(monkeypatch)
+
+    def clone_then_replace_source(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+        source_path.replace(replaced_source)
+        _make_database(source_path)
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=clone_then_replace_source,
+    )
+    with pytest.raises(ValueError, match="source changed during APFS clone"), clone_context:
+        pytest.fail("a replaced SQLite source must not produce a clone")
+
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+    assert not clone_context.clone_path.parent.exists()
+    assert _file_identity(source) != source_identity
+    assert replaced_source.read_bytes() == source_bytes
+    with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    connection.close()
+
+
+def test_apfs_readonly_clone_rejects_identical_malformed_sqlite_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    source_bytes = b"synthetic malformed SQLite snapshot".ljust(128, b"!")
+    source.write_bytes(source_bytes)
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    _allow_space(monkeypatch)
+
+    def clone_identical_bytes(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+        assert destination.stat().st_size == len(source_bytes)
+        assert _sha256(destination) == source_digest
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=clone_identical_bytes,
+    )
+    with pytest.raises(ValueError, match="quick_check failed"), clone_context:
+        pytest.fail("byte equality must not make a malformed SQLite file acceptable")
+
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+    assert not clone_context.clone_path.parent.exists()
+    assert source.read_bytes() == source_bytes
+
+
+def test_apfs_readonly_clone_rejects_truncated_snapshot_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    source_bytes = source.read_bytes()
+    _allow_space(monkeypatch)
+
+    def truncate_clone(source_path: Path, destination: Path) -> None:
+        destination.write_bytes(source_path.read_bytes()[:-1])
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=truncate_clone,
+    )
+    with pytest.raises(ValueError, match="size mismatch"), clone_context:
+        pytest.fail("a truncated APFS clone must be rejected")
+
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+    assert not clone_context.clone_path.parent.exists()
+    assert source.read_bytes() == source_bytes
+
+
 def test_apfs_readonly_clone_rejects_sha_mismatch_and_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,7 +499,7 @@ def test_apfs_readonly_clone_rejects_sha_mismatch_and_cleans_up(
         min_reserve_bytes=1,
         clone_file=clone_with_corruption,
     )
-    with (pytest.raises(ValueError, match="SHA-256 mismatch"), clone_context):
+    with pytest.raises(ValueError, match="SHA-256 mismatch"), clone_context:
         pytest.fail("a byte-different APFS clone must be rejected")
 
     assert clone_context.clone_path is not None

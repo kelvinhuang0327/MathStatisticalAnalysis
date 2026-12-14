@@ -198,7 +198,7 @@ def _add_cloud(
         ]
     )
     runner.catalogs[batch] = (
-        "drive_file_name,keeper_relpath,raw_bytes,raw_sha256,zst_bytes,"
+        "\ufeffdrive_file_name,keeper_relpath,raw_bytes,raw_sha256,zst_bytes,"
         "zst_sha256,archive_member\n"
         + "\n".join(
             ",".join(row.get(key, "") for key in (

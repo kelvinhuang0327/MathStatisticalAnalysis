@@ -341,7 +341,9 @@ def _load_cloud_batch(
         )
         return CloudBatch(batch, root_id, {}, {}, indexed, detail)
     try:
-        catalog_rows = list(csv.DictReader(io.StringIO(catalog_cp.stdout)))
+        catalog_rows = list(
+            csv.DictReader(io.StringIO(catalog_cp.stdout.lstrip("\ufeff")))
+        )
     except csv.Error as exc:
         return CloudBatch(batch, root_id, {}, {}, indexed, f"CATALOG CSV 無效：{exc}")
     catalog: dict[str, list[dict[str, str]]] = {}

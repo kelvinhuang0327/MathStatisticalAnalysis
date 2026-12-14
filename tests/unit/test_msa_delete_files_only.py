@@ -4,7 +4,6 @@ import io
 import os
 import subprocess
 import sys
-import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -714,7 +713,8 @@ def test_existing_directory_preview_still_blocks_recent_use(
     recent_dir.mkdir()
     recent_file = recent_dir / "recent.txt"
     recent_file.write_text("synthetic recent file\n", encoding="utf-8")
-    now_ns = time.time_ns()
+    now_ns = 1_797_000_000_000_000_000
+    monkeypatch.setattr(msa_delete.time, "time_ns", lambda: now_ns)
     os.utime(recent_file, ns=(now_ns, now_ns))
     list_path = _list_file(context, recent_dir)
 

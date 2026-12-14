@@ -24,6 +24,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, TypeGuard, cast
 
+from lottolab.application.biglotto_best_layout import Tickets, validate_big_lotto_tickets
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.domain.lottery_rules import (
@@ -412,6 +413,31 @@ def iid_period_probability(lottery_type: str, ticket_count: int) -> Fraction | N
     return None if probability is None else 1 - (1 - probability) ** ticket_count
 
 
+def _score_big_lotto_period(
+    tickets: Tickets, winning_main: tuple[int, ...], winning_special: int | None
+) -> tuple[bool, Tickets]:
+    """Validate before sorting, preserving positions and repeated paid tickets."""
+    if (
+        type(tickets) is not tuple
+        or not tickets
+        or any(type(ticket) is not tuple for ticket in tickets)
+        or winning_special is None
+    ):
+        raise ValueError("incomplete Big Lotto evidence")
+    validated = validate_big_lotto_tickets(tickets)
+    scoring = tuple(tuple(sorted(ticket)) for ticket in validated)
+    for ticket in scoring:
+        score = score_big_lotto_ticket(
+            predicted_main_numbers=ticket,
+            winning_main_numbers=winning_main,
+            winning_special_number=winning_special,
+        )
+        tier = resolve_big_lotto_prize_tier(score.main_hits, score.special_hit)
+        if isinstance(tier, BigLottoPrizeTier):
+            return True, scoring
+    return False, scoring
+
+
 def score_period(
     lottery_type: str,
     tickets: tuple[tuple[int, ...], ...],
@@ -468,23 +494,12 @@ def score_period(
     if not tickets:
         return None
     if lottery_type == "BIG_LOTTO":
-        if winning_special is None:
+        if ticket_specials is not None:
             return None
         try:
-            scores = [
-                score_big_lotto_ticket(
-                    predicted_main_numbers=ticket,
-                    winning_main_numbers=winning_main,
-                    winning_special_number=winning_special,
-                )
-                for ticket in tickets
-            ]
+            return _score_big_lotto_period(tickets, winning_main, winning_special)[0]
         except (TypeError, ValueError):
             return None
-        tiers = (
-            resolve_big_lotto_prize_tier(score.main_hits, score.special_hit) for score in scores
-        )
-        return any(isinstance(tier, BigLottoPrizeTier) for tier in tiers)
     rule = DAILY_539_RULE_CONTRACT
 
     def valid(numbers: tuple[int, ...]) -> bool:
@@ -615,6 +630,14 @@ def _predictive_gain_reliability(evaluated: list[RankingPeriod]) -> Any | None:
     return predictive_gain_from_periods(evaluated)
 
 
+def _saved_numbers(encoded: str) -> tuple[int, ...]:
+    """An empty JSON object or string is not an empty ticket zone."""
+    values: object = json.loads(encoded)
+    if not isinstance(values, list):
+        raise ValueError("ticket numbers must be an array")
+    return tuple(cast(list[int], values))
+
+
 def _aggregate_ranking_materialized(
     lottery_type: str,
     window: str,
@@ -636,6 +659,9 @@ def _aggregate_ranking_materialized(
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
+    scoped_cell_ids: set[str] = set()
+    expected_identity_runs: set[str] = set()
+    expected_identities_by_run: dict[str, set[tuple[str, str, str, str]]] = {}
     lineage_status: dict[tuple[Any, ...], str] = {}
     qualification_status: dict[tuple[Any, ...], set[str]] = {}
     qualification_required: set[tuple[Any, ...]] = set()
@@ -643,6 +669,9 @@ def _aggregate_ranking_materialized(
     selected_target_ids = {target["target_draw_id"] for target in targets}
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
+            run_id = cell.get("run_id")
+            if isinstance(run_id, str):
+                expected_identity_runs.add(run_id)
             if run_diagnostics is not None:
                 run_diagnostics.append(
                     {
@@ -659,6 +688,16 @@ def _aggregate_ranking_materialized(
                     }
                 )
             continue
+        cell_identity_value = cell.get("cell_identity")
+        if isinstance(cell_identity_value, str):
+            if cell_identity_value in scoped_cell_ids:
+                continue
+            if cell.get("scope_status") in {
+                "OUTSIDE_MANIFEST",
+                "UNLINKED",
+                "WINDOW_UNDETERMINED",
+            }:
+                scoped_cell_ids.add(cell_identity_value)
         run = cell["run_id"]
         draw_id = cell["target_draw_id"]
         base_key = (
@@ -670,6 +709,31 @@ def _aggregate_ranking_materialized(
             cell.get("scope_status", "MANIFEST"),
         )
         scope = base_key[-1]
+        if cell.get("manifest_expected") is True and isinstance(run, str):
+            expected_identity_runs.add(run)
+            identity_values = (
+                cell.get("strategy_id"),
+                cell.get("strategy_version"),
+                cell.get("execution_version"),
+                cell.get("dataset_identity"),
+            )
+            if all(isinstance(value, str) for value in identity_values):
+                expected_identities_by_run.setdefault(run, set()).add(
+                    cast(tuple[str, str, str, str], identity_values)
+                )
+        if scope == "MANIFEST" and isinstance(run, str) and run in expected_identity_runs:
+            identity_values = (
+                cell.get("strategy_id"),
+                cell.get("strategy_version"),
+                cell.get("execution_version"),
+                cell.get("dataset_identity"),
+            )
+            if (
+                not all(isinstance(value, str) for value in identity_values)
+                or cast(tuple[str, str, str, str], identity_values)
+                not in expected_identities_by_run.get(run, set())
+            ):
+                continue
         if window != "FULL" and scope == "OUTSIDE_MANIFEST" and draw_id not in selected_target_ids:
             continue
         discovered.add(base_key)
@@ -703,11 +767,7 @@ def _aggregate_ranking_materialized(
             continue
         if cell.get("ranking_window_included", True) is False:
             continue
-        target = (
-            target_by_run.get(run, {}).get(draw_id)
-            if base_key[-1] in ("MANIFEST", "WINDOW_UNDETERMINED")
-            else None
-        )
+        target = target_by_run.get(run, {}).get(draw_id)
         if target is not None and target["target_draw_date"] != cell["target_draw_date"]:
             conflicting_draws.add((run, draw_id))
         if (
@@ -743,8 +803,8 @@ def _aggregate_ranking_materialized(
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 conflicting_draws.add((run, draw_id))
         saved = cell["tickets"]
-        persisted_count = cell.get("ticket_count")
-        count = (persisted_count if type(persisted_count) is int else len(saved)) or None
+        persisted_count = cell.get("ticket_count", len(saved))
+        count = persisted_count if type(persisted_count) is int and persisted_count > 0 else None
         provenance_status = cell.get("source_history_provenance_status", "UNKNOWN")
         if provenance_status not in ("VERIFIED", "UNKNOWN", "UNVERIFIED"):
             provenance_status = "UNKNOWN"
@@ -758,16 +818,17 @@ def _aggregate_ranking_materialized(
             if (
                 lineage_reason is None
                 and provenance_status == "VERIFIED"
-                and base_key[-1] != "WINDOW_UNDETERMINED"
+                and base_key[-1] == "MANIFEST"
                 and count is not None
                 and len(saved) == count
                 and cell["execution_status"] == "COMPLETE"
-                and cell.get("ticket_evidence_valid", False)
+                and cell.get("ticket_evidence_valid") is True
                 and target is not None
+                and not target.get("target_unverified")
                 and target["target_draw_date"] == cell["target_draw_date"]
             ):
                 saved_tickets = [
-                    (position, tuple(json.loads(main)), tuple(json.loads(special)))
+                    (position, _saved_numbers(main), _saved_numbers(special))
                     for position, main, special in saved
                 ]
                 winning_main = tuple(json.loads(target["main"]))
@@ -786,24 +847,28 @@ def _aggregate_ranking_materialized(
                     and (lottery_type != "DAILY_539" or not winning_special)
                 )
                 if (
-                    [t[0] for t in saved_tickets] == list(range(1, count + 1))
+                    all(
+                        type(position) is int and position == i
+                        for i, (position, _, _) in enumerate(saved_tickets, 1)
+                    )
                     and special_evidence_valid
                 ):
-                    outcome = score_period(
-                        lottery_type,
-                        tuple(t[1] for t in saved_tickets),
-                        winning_main,
-                        winning_special[0] if winning_special else None,
-                        ticket_specials=ticket_specials,
-                    )
-                    if lottery_type == "BIG_LOTTO" and outcome is not None:
-                        exact_expectation = exact_portfolio_probability(
-                            tuple(t[1] for t in saved_tickets)
+                    tickets = tuple(t[1] for t in saved_tickets)
+                    if lottery_type == "BIG_LOTTO":
+                        outcome, scoring = _score_big_lotto_period(
+                            tickets, winning_main, winning_special[0]
                         )
-                    elif lottery_type == "DAILY_539" and outcome is not None:
-                        exact_expectation = exact_daily_539_portfolio_probability(
-                            tuple(t[1] for t in saved_tickets)
+                        exact_expectation = exact_portfolio_probability(scoring)
+                    else:
+                        outcome = score_period(
+                            lottery_type,
+                            tickets,
+                            winning_main,
+                            winning_special[0] if winning_special else None,
+                            ticket_specials=ticket_specials,
                         )
+                    if lottery_type == "DAILY_539" and outcome is not None:
+                        exact_expectation = exact_daily_539_portfolio_probability(tickets)
                     elif (
                         lottery_type == "POWER_LOTTO"
                         and outcome is not None
@@ -1048,6 +1113,8 @@ def _aggregate_ranking_materialized(
             row["zero_predictive_gain"] = is_zero_predictive_gain(
                 row.get("predictive_gain_shrunk")
             )
+    for row in rows:
+        row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
 
 
@@ -1059,6 +1126,73 @@ RELIABILITY_FIELDS = (
     "predictive_gain_shrunk",
     "minimum_detectable_gain",
 )
+
+RANKING_EXCLUSION_REASONS = (
+    "NO_MANIFEST",
+    "CUTOFF_UNKNOWN",
+    "SOURCE_UNKNOWN",
+)
+
+
+def ranking_exclusion_reason(row: JsonObject) -> str | None:
+    """Return the fail-closed exclusion class for a default-ranking row."""
+    if row.get("rank") is not None:
+        return None
+    scope = row.get("scope_status")
+    if scope in ("OUTSIDE_MANIFEST", "UNLINKED"):
+        return "NO_MANIFEST"
+    if scope == "WINDOW_UNDETERMINED":
+        return "CUTOFF_UNKNOWN"
+    target_ids = row.get("target_ids")
+    if (
+        not isinstance(target_ids, list)
+        or not target_ids
+        or not isinstance(row.get("start_date"), str)
+        or not isinstance(row.get("end_date"), str)
+    ):
+        return "CUTOFF_UNKNOWN"
+    reason = str(row.get("unknown_reason") or "")
+    if any(
+        marker in reason
+        for marker in (
+            "RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_",
+            "NO_EXPLICIT_LINEAGE",
+            "EXECUTION_LINEAGE_WITHHELD",
+        )
+    ):
+        return "SOURCE_UNKNOWN"
+    return None
+
+
+def ranking_eligibility_summary(rows: list[JsonObject]) -> JsonObject:
+    """Count unique strategy versions by default-ranking eligibility."""
+    from collections import Counter
+
+    versions: dict[tuple[str, str], list[JsonObject]] = {}
+    for row in rows:
+        versions.setdefault(
+            (str(row.get("strategy_id", "")), str(row.get("strategy_version", ""))), []
+        ).append(row)
+    counts: Counter[str] = Counter()
+    for version_rows in versions.values():
+        reasons = {ranking_exclusion_reason(row) for row in version_rows}
+        if None in reasons:
+            counts["INCLUDED"] += 1
+            continue
+        if "NO_MANIFEST" in reasons:
+            counts["NO_MANIFEST"] += 1
+        elif "SOURCE_UNKNOWN" in reasons:
+            counts["SOURCE_UNKNOWN"] += 1
+        else:
+            counts["CUTOFF_UNKNOWN"] += 1
+    return {
+        "strategy_versions": len(versions),
+        "included": counts["INCLUDED"],
+        "excluded": len(versions) - counts["INCLUDED"],
+        "excluded_by_reason": {
+            reason: counts[reason] for reason in RANKING_EXCLUSION_REASONS
+        },
+    }
 
 
 def reliability_fields(reliability: Any | None) -> JsonObject:
@@ -1173,7 +1307,7 @@ def aggregate_ranking(
                 run_diagnostics,
             )
         )
-    link_structural_variants(rows)
+    link_structural_variants(rows, lottery_type=lottery_type, window=window)
     return rows
 
 
@@ -1186,53 +1320,143 @@ STRUCTURAL_PAIRING_FIELDS = (
 )
 
 
-def _comparable(row: JsonObject) -> bool:
-    return (
-        row.get("scope_status") == "MANIFEST"
-        and row.get("rate") is not None
-        and row.get("ticket_count") is not None
+type _StrategyKey = tuple[str, str, int]  # strategy id, version, native ticket count
+
+
+@lru_cache(maxsize=3)
+def _layout_parents(lottery_type: str) -> dict[_StrategyKey, _StrategyKey]:
+    """Resolve the registered wrapper, including its parent's actual version."""
+    if lottery_type == "BIG_LOTTO":
+        # The layout catalog imports ranking probabilities, so load adapters lazily.
+        from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES
+
+        return {
+            (adapter.strategy_id, adapter.strategy_version, adapter.native_ticket_count): (
+                adapter.parent_strategy_id,
+                adapter.parent_adapter_type.strategy_version,
+                adapter.native_ticket_count,
+            )
+            for adapter in LAYOUT_ADAPTER_TYPES
+        }
+    if lottery_type not in ("DAILY_539", "POWER_LOTTO"):
+        return {}
+    from lottolab.application.other_lottery_layout_replay import (
+        LAYOUT_VERSION_SUFFIX,
+        power_layout_bindings,
+        t539_layout_bindings,
     )
 
+    bindings = t539_layout_bindings if lottery_type == "DAILY_539" else power_layout_bindings
+    parents: dict[_StrategyKey, _StrategyKey] = {}
+    try:
+        layouts = bindings()
+    except (OSError, ValueError) as exc:
+        _logger.warning("Cannot verify %s layout bindings: %s", lottery_type, exc)
+        return {}
+    for binding in layouts:
+        strategy = binding.strategy
+        parent = getattr(binding.implementation, "parent_strategy_id", None)
+        version, count = strategy.strategy_version, strategy.native_ticket_count
+        if isinstance(parent, str) and version.endswith(LAYOUT_VERSION_SUFFIX):
+            parents[strategy.strategy_id, version, count] = (
+                parent,
+                version.removesuffix(LAYOUT_VERSION_SUFFIX),
+                count,
+            )
+    return parents
 
-def link_structural_variants(rows: list[JsonObject]) -> None:
-    """Pair each structural ("<parent>_layout") row with its original strategy.
 
-    A structural row gets ``structural_parent_id`` and the original's win rate
-    and evaluated periods in the same window, so the two can be read side by
-    side. The original gets ``structural_variant_id`` so a view can show the
-    structural version by default and the original only on request. Display
-    only: no rank, rate or gain changes here.
-
-    When the original has several comparable rows (versions or runs), the one
-    that covers the same draws is used, then the one with the most evaluated
-    periods.
-    """
-    for row in rows:
-        for key in STRUCTURAL_PAIRING_FIELDS:
-            row.setdefault(key, None)
-    originals: dict[tuple[str, object], list[JsonObject]] = {}
-    for row in rows:
-        if not str(row["strategy_id"]).endswith(STRUCTURAL_SUFFIX) and _comparable(row):
-            originals.setdefault((str(row["strategy_id"]), row["ticket_count"]), []).append(row)
-    for row in rows:
-        strategy_id = str(row["strategy_id"])
-        if not strategy_id.endswith(STRUCTURAL_SUFFIX):
-            continue
-        parent_id = strategy_id.removesuffix(STRUCTURAL_SUFFIX)
-        candidates = originals.get((parent_id, row["ticket_count"]), [])
-        if not candidates:
-            continue
-        target_ids = row.get("target_ids")
-        original = max(
-            candidates,
-            key=lambda candidate: (
-                candidate.get("target_ids") == target_ids,
-                int(candidate.get("evaluated") or 0),
-                str(candidate.get("strategy_version") or ""),
-            ),
+def _comparable_targets(row: JsonObject) -> frozenset[str] | None:
+    rate, count = row.get("rate"), row.get("ticket_count")
+    ids, evaluated = row.get("target_ids"), row.get("evaluated")
+    if (
+        row.get("scope_status") != "MANIFEST"
+        or row.get("merged_into") is not None
+        or isinstance(rate, bool)
+        or not isinstance(rate, (int, float))
+        or not 0 <= rate <= 1
+        or type(count) is not int
+        or count <= 0
+        or type(evaluated) is not int
+        or evaluated <= 0
+        or not isinstance(ids, list)
+        or any(
+            row.get(k, 0) != 0
+            for k in (
+                "unknown",
+                "missing",
+                "failed_count",
+                "not_eligible_count",
+                "missing_target_evidence",
+                "conflicting_target_evidence",
+            )
         )
-        row["structural_parent_id"] = parent_id
-        row["original_rate"] = original["rate"]
-        row["original_evaluated"] = original["evaluated"]
-        for candidate in candidates:
-            candidate["structural_variant_id"] = strategy_id
+    ):
+        return None
+    for key in ("strategy_version", "run_id", "dataset_identity", "execution_version"):
+        value = row.get(key)
+        if not isinstance(value, str) or not value.strip() or value == "UNKNOWN":
+            return None
+    targets = cast(list[object], ids)
+    if len(targets) != evaluated or any(
+        not isinstance(draw, str) or not draw.strip() for draw in targets
+    ):
+        return None
+    unique = frozenset(cast(list[str], targets))
+    return unique if len(unique) == evaluated else None
+
+
+def link_structural_variants(
+    rows: list[JsonObject], *, lottery_type: str | None = None, window: str | None = None
+) -> None:
+    """Annotate only one-to-one comparisons within the same evaluated draw set.
+
+    The API supplies lottery and window once per response. A run identifies
+    either row independently. Dataset and execution identities must agree
+    because no compatibility mapping for different sources is available.
+    """
+    originals: dict[tuple[Any, ...], list[JsonObject]] = {}
+    variants: dict[tuple[Any, ...], list[JsonObject]] = {}
+    # Avoid building long draw sets for strategies with no layout in this response.
+    parent_ids = {
+        name.removesuffix(STRUCTURAL_SUFFIX)
+        for row in rows
+        if isinstance(name := row.get("strategy_id"), str) and name.endswith(STRUCTURAL_SUFFIX)
+    }
+    for row in rows:
+        row.update(dict.fromkeys(STRUCTURAL_PAIRING_FIELDS))
+        name = row.get("strategy_id")
+        if not isinstance(name, str) or not (
+            name in parent_ids or name.endswith(STRUCTURAL_SUFFIX)
+        ):
+            continue
+        game = row.get("lottery_type", lottery_type)
+        scope = row.get("window", window)
+        if not isinstance(game, str) or scope not in (
+            "FULL", "RECENT_750", "RECENT_300", "RECENT_50"
+        ):
+            continue
+        targets = _comparable_targets(row)
+        if targets is None:
+            continue
+        strategy = (name, row["strategy_version"], row["ticket_count"])
+        if name.endswith(STRUCTURAL_SUFFIX):
+            parent = _layout_parents(game).get(strategy)
+            if parent is None:
+                continue
+            group = variants
+        else:
+            parent = strategy
+            group = originals
+        key = (game, scope, parent, row["dataset_identity"], row["execution_version"], targets)
+        group.setdefault(key, []).append(row)
+
+    for key, children in variants.items():
+        candidates = originals.get(key, [])
+        if len(children) != 1 or len(candidates) != 1:
+            continue
+        child, original = children[0], candidates[0]
+        child["structural_parent_id"] = original["strategy_id"]
+        child["original_rate"] = original["rate"]
+        child["original_evaluated"] = original["evaluated"]
+        original["structural_variant_id"] = child["strategy_id"]

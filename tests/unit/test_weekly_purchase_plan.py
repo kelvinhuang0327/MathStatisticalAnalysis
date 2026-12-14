@@ -39,7 +39,7 @@ ACCEPTANCE = {
     100: Fraction(2034, 9139),
     300: Fraction(115742, 191919),
     500: Fraction(156697, 191919),
-    1000: Fraction(35592313277, 36832902561),
+    1000: Fraction(1925295865, 1961515521),
 }
 
 
@@ -69,8 +69,13 @@ def test_acceptance_budgets_list_the_whole_week_and_match_the_optimizer(
     assert sum((d.expected_prize for d in week.draws), Fraction()) == week.plan.expected_prize
     assert week.purchases
     for draw in week.purchases:
-        assert draw.status == "PROVEN_OPTIMUM"
-        assert _exact(draw) == draw.probability == proven_optimum(draw.game, len(draw.tickets))
+        assert _exact(draw) == draw.probability
+        optimum = proven_optimum(draw.game, len(draw.tickets))
+        if draw.status == "PROVEN_OPTIMUM":
+            assert draw.probability == optimum
+        else:
+            # 539 K11-K20 and Power Lotto K9 are best known, not proven.
+            assert draw.status == "BEST_KNOWN" and optimum is None
 
 
 def test_every_ticket_is_a_catalog_ticket_for_every_budget() -> None:
@@ -90,7 +95,8 @@ def test_every_ticket_is_a_catalog_ticket_for_every_budget() -> None:
             assert rows == catalog.tickets
             assert draw.probability == catalog.probability
             proven = draw.status == "PROVEN_OPTIMUM"
-            assert proven == ((draw.game, k) != (POWER, 9))
+            assert proven == (proven_optimum(draw.game, k) is not None)
+            assert proven == ((draw.game, k) != (POWER, 9) and not (draw.game == DAILY and k > 10))
 
 
 @pytest.mark.parametrize("game", GAMES)
@@ -100,6 +106,9 @@ def test_catalog_layouts_reach_the_certified_optimum(game: Game) -> None:
         if (game, k) == (POWER, 9):
             assert optimum is None and layout_status(game, k) == "BEST_KNOWN"
             assert layout(game, k).probability < POWER_K9_UPPER_BOUND
+            continue
+        if game == DAILY and k > 10:
+            assert optimum is None and layout_status(game, k) == "BEST_KNOWN"
             continue
         assert optimum == layout(game, k).probability
         assert layout_status(game, k) == "PROVEN_OPTIMUM"
@@ -237,7 +246,7 @@ def test_forward_records_reset_the_sequence_at_the_roc_year(
     monday = date(2026, 12, 28)
     now = datetime(2026, 12, 27, 9, tzinfo=TAIPEI)
     code, records, err = _record_run(
-        tmp_path, capsys, week=monday, now=now, budgets=(3000,), history=_history(monday)
+        tmp_path, capsys, week=monday, now=now, budgets=(5000,), history=_history(monday)
     )
     assert code == 0, err
     by_date = {r["target_draw_date"]: _number(r) for r in records}
@@ -271,9 +280,9 @@ def test_text_and_json_show_both_week_probabilities(capsys: pytest.CaptureFixtur
     assert cli.main(["--budget", "1000"], now=now) == 0
     text = capsys.readouterr().out
     assert "2026-12-21 至 2026-12-27" in text
-    assert "逐期合成 35592313277/36832902561" in text
-    assert "#707 理論值 96.6318%（35592313277/36832902561）　相等" in text
-    assert "05 06 10 25 30" in text and "已證明最佳" in text
+    assert "逐期合成 1925295865/1961515521" in text
+    assert "#707 理論值 98.1535%（1925295865/1961515521）　相等" in text
+    assert "01 02 03 04 05" in text and "已證明最佳" in text and "已知最佳（未證明）" in text
     assert cli.main(["--budget", "100", "300", "500", "1000", "--format", "json"], now=now) == 0
     document = json.loads(capsys.readouterr().out)
     for result, (budget, theory) in zip(document["results"], ACCEPTANCE.items(), strict=True):

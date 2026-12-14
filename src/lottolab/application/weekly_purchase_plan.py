@@ -68,7 +68,8 @@ POWER_K9_UPPER_BOUND: Final = Fraction(45799, 55352)
 _LAYOUT_LOTTERY: Final[Mapping[Game, LayoutLottery]] = {DAILY: "DAILY_539", POWER: "POWER_LOTTO"}
 
 STRATEGY_ID: Final = "weekly_any_prize_budget"
-STRATEGY_VERSION: Final = "weekly-budget-707-catalog-v1"
+# v2: 539 K11-K20 enter the optimizer and the R3 searched catalog applies.
+STRATEGY_VERSION: Final = "weekly-budget-539k20-r3-catalog-v2"
 FORECAST_STREAM_ID: Final = "weekly_any_prize_budget"
 RECORD_STATUS: Final = "OUTCOME_UNAVAILABLE"
 

@@ -1076,6 +1076,11 @@ class SQLiteBackfillStore:
 
                         while batch := cursor.fetchmany(1000):
                             for row in batch:
+                                if (
+                                    include_execution_lineage
+                                    and tuple(row[2:6]) not in expected_identities
+                                ):
+                                    continue
                                 cell: JsonObject = dict(zip(columns, row[:9], strict=True))
                                 cell["run_id"] = run_id
                                 if run_id in unresolved_runs:
@@ -1217,6 +1222,21 @@ class SQLiteBackfillStore:
                                         "ranking_window_included": True,
                                     }
                                 )
+                                if include_execution_lineage:
+                                    try:
+                                        payload_value = json.loads(row[len(columns)])
+                                        payload = _as_json_object(payload_value)
+                                        item["payload_winning_present"] = (
+                                            payload is not None and "winning_numbers" in payload
+                                        )
+                                        item["payload_winning_numbers"] = (
+                                            None
+                                            if payload is None
+                                            else payload.get("winning_numbers")
+                                        )
+                                    except (ValueError, TypeError, AttributeError):
+                                        item["payload_winning_present"] = False
+                                        item["payload_winning_numbers"] = None
                                 item.update(manifest_scoring_metadata.get(run_id, {}))
                                 item["source_history_provenance_status"] = (
                                     source_history_provenance(row[len(columns)])

@@ -94,10 +94,10 @@ def test_every_budget_against_exhaustive_partitions_and_cross_game_spends() -> N
         (100, (2,), Fraction(2034, 9139)),
         (300, (6,), Fraction(115742, 191919)),
         (500, (10,), Fraction(156697, 191919)),
-        (1000, (20,), layout(DAILY, 20).probability),
-        (1500, (15, 15), 1 - (1 - layout(DAILY, 15).probability) ** 2),
-        (2000, (20, 20), 1 - (1 - layout(DAILY, 20).probability) ** 2),
-        (3000, (20, 20, 20), 1 - (1 - layout(DAILY, 20).probability) ** 3),
+        (1000, (19, 1), Fraction(1925295865, 1961515521)),
+        (1500, (19, 11), Fraction(1955342426, 1961515521)),
+        (2000, (19, 19, 2), Fraction(28132240802, 28141743087)),
+        (3000, (19, 19, 19, 3), Fraction(1282506552816446465, 1282514379707967147)),
     ],
 )
 def test_acceptance_budgets(budget: int, counts: tuple[int, ...], chance: Fraction) -> None:
@@ -155,8 +155,9 @@ def test_general_prizes_and_power_second_zone_count_on_the_same_week() -> None:
 def test_wilson_interval_and_zero_trials() -> None:
     assert wilson95(50, 100) == pytest.approx((0.40383153, 0.59616847))
     for n in (1, 3, 4, 10, 916, 1008):
-        assert wilson95(0, n)[0] == 0
-        assert wilson95(n, n)[1] == 1
+        # Floating endpoints may round (0.9999999999999999 on some platforms).
+        assert wilson95(0, n)[0] == pytest.approx(0.0, abs=1e-12)
+        assert wilson95(n, n)[1] == pytest.approx(1.0, abs=1e-12)
     with pytest.raises(ValueError):
         wilson95(0, 0)
 
@@ -215,7 +216,7 @@ def test_cli_archive_is_capped_and_read_only(
     assert data["DAILY_539"]["estimated_gross_prize_twd"] == pytest.approx(55.83953)
     assert data["POWER_LOTTO"]["common_weeks"]["includes_theory"] is False
     assert cli.main(["--budget", "1000"]) == 0
-    assert "97.9481%" in capsys.readouterr().out
+    assert "98.1535%" in capsys.readouterr().out
     assert cli.main(["--budget", "-50"]) == 2
 
 

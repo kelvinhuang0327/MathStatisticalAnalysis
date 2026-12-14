@@ -103,9 +103,13 @@ def test_title_alone_does_not_mark_impact_but_is_noted() -> None:
 
 
 def test_empty_pr_does_not_change_ranking() -> None:
-    assert report.classify_impact([], labels=(), title="[驗收未完成] 回放") == report.Impact(
-        False, ("沒有檔案變更",)
-    )
+    impact = report.classify_impact([], labels=(), title="[驗收未完成] 回放")
+    assert impact.empty
+    finding = report.evaluate(_pr(title="[驗收未完成] 回放", draft=True), impact)
+    assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
+    assert finding.suggested == finding.current
+    assert any("檔案為零" in reason or "檔案清單為空" in reason for reason in finding.reasons)
+    assert not any("自動合併開" in reason for reason in finding.reasons)
 
 
 def test_truncated_file_list_is_treated_as_affecting() -> None:
@@ -113,7 +117,7 @@ def test_truncated_file_list_is_treated_as_affecting() -> None:
         _files("docs/a.md"), labels=(), title="Big", files_complete=False
     )
     assert impact.affects
-    assert "3000" in impact.reasons[0]
+    assert "清單不完整" in impact.reasons[0]
 
 
 def test_many_affecting_paths_are_summarised() -> None:
@@ -131,8 +135,27 @@ def test_many_affecting_paths_are_summarised() -> None:
         ("Real-data acceptance passed on the APFS clone.", True),
         ("- **NOT RUN** 真實資料驗收由原線另行處理", False),
         ("真實資料驗收尚未通過", False),
+        ("CI 通過；真實資料驗收失敗", False),
+        ("CI 通過；真實資料驗收不完整", False),
+        ("真實資料驗收：尚無結果；CI 通過", False),
+        ("真實資料驗收：沒有通過", False),
+        ("Real-data acceptance was unsuccessful; CI passed", False),
+        ("CI 通過；真實資料驗收未知", False),
+        ("CI PASS; real-data acceptance inconclusive", False),
+        ("CI 通過 真實資料驗收", False),
+        ("CI passed real-data acceptance", False),
+        ("real-data acceptance (CI passed)", False),
+        ("CI passed; real-data acceptance: no result", False),
+        ("CI failed; 真實資料驗收 PASS", True),
+        ("CI fail; real-data acceptance passed on the APFS clone", True),
         ("驗收狀態：A1、A2、A3 PASS。", False),
         ("真實資料驗收待 Owner 執行後通過", False),
+        ("CI 通過，真實資料驗收未執行", False),
+        ("真實資料驗收：PASS\n更正：真實資料驗收 FAIL", False),
+        ("> 真實資料驗收：PASS", False),
+        ("範例：真實資料驗收：PASS", False),
+        ("```text\n真實資料驗收：PASS\n```", False),
+        ("真實資料驗收：PASS\n一般 CI PASS", True),
         ("", False),
     ],
 )
@@ -168,6 +191,95 @@ def test_affecting_ready_with_acceptance_record_follows_ready_rule() -> None:
     done = report.evaluate(_pr(title="Replay fix", body=body, auto_merge=True), AFFECTING)
     assert waiting.verdict is Verdict.OWNER_AUTO_MERGE
     assert done.verdict is Verdict.CONSISTENT
+
+
+def test_empty_pr_keeps_existing_state_without_recommending_auto_merge() -> None:
+    impact = report.classify_impact([], labels=(), title="data delivery")
+    pr = _pr(number=685, title="data delivery", draft=True, auto_merge=False)
+    finding = report.evaluate(pr, impact)
+    assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
+    assert finding.suggested == finding.current
+    assert not finding.suggested.auto_merge
+
+
+def test_real_zero_file_prs_are_not_suggested_ready_or_auto_merge() -> None:
+    pulls = [
+        _pull_row(number, "empty", draft=True, auto_merge=False)
+        for number in (685, 694)
+    ]
+    routes: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": pulls,
+        f"repos/{REPO}/pulls/685": {
+            **_pull_row(685, "empty", draft=True, auto_merge=False),
+            "changed_files": 0,
+        },
+        f"repos/{REPO}/pulls/694": {
+            **_pull_row(694, "empty", draft=True, auto_merge=False),
+            "changed_files": 0,
+        },
+        f"repos/{REPO}/pulls/685/files?per_page=100&page=1": [],
+        f"repos/{REPO}/pulls/694/files?per_page=100&page=1": [],
+    }
+    findings = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)
+    assert [finding.number for finding in findings] == [694, 685]
+    assert all(finding.verdict is Verdict.NEEDS_FILE_REVIEW for finding in findings)
+    assert all(finding.suggested == finding.current for finding in findings)
+    assert all(not finding.suggested.auto_merge for finding in findings)
+
+
+def test_incomplete_or_mismatched_changed_file_list_needs_review() -> None:
+    rows = [
+        {"filename": "docs/a.md", "status": "added"},
+        {"filename": "", "status": "modified"},
+    ]
+    routes: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(5, "empty metadata", draft=False, auto_merge=False)
+        ],
+        f"repos/{REPO}/pulls/5": {
+            **_pull_row(5, "empty metadata", draft=False, auto_merge=False),
+            "changed_files": 2,
+        },
+        f"repos/{REPO}/pulls/5/files?per_page=100&page=1": rows,
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
+    assert finding.suggested == finding.current
+    assert any("宣告 2 個檔案" in reason for reason in finding.reasons)
+
+
+def test_missing_detail_count_keeps_zero_file_result_unknown() -> None:
+    routes: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(685, "zero files but count unavailable", draft=True, auto_merge=False)
+        ],
+        # The list endpoint omits changed_files by design; a malformed detail response
+        # must not turn an empty files response into a known zero-file PR.
+        f"repos/{REPO}/pulls/685": _pull_row(
+            685, "zero files but count unavailable", draft=True, auto_merge=False
+        ),
+        f"repos/{REPO}/pulls/685/files?per_page=100&page=1": [],
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
+    assert finding.suggested == finding.current
+    assert not finding.suggested.auto_merge
+    assert any("缺少有效的 changed_files 數量" in reason for reason in finding.reasons)
+
+
+def test_missing_or_blank_file_paths_make_the_file_list_incomplete() -> None:
+    for rows in ([{"status": "added"}], [{"filename": "   ", "status": "added"}]):
+        files, complete = report.list_changed_files(
+            report.GhApiReader(
+                RecordingGh(
+                    {f"repos/{REPO}/pulls/1/files?per_page=100&page=1": rows}
+                )
+            ),
+            REPO,
+            1,
+        )
+        assert files == []
+        assert not complete
 
 
 def test_ready_pr_with_tag_is_mismatch_and_names_the_ci_gate() -> None:
@@ -232,6 +344,18 @@ def _routes() -> dict[str, object]:
             _pull_row(2, "[驗收未完成] 排行", draft=True, auto_merge=False),
             _pull_row(1, "Docs", draft=False, auto_merge=True),
         ],
+        f"repos/{REPO}/pulls/3": {
+            **_pull_row(3, "[驗收未完成] tool only", draft=True, auto_merge=False),
+            "changed_files": 1,
+        },
+        f"repos/{REPO}/pulls/2": {
+            **_pull_row(2, "[驗收未完成] 排行", draft=True, auto_merge=False),
+            "changed_files": 1,
+        },
+        f"repos/{REPO}/pulls/1": {
+            **_pull_row(1, "Docs", draft=False, auto_merge=True),
+            "changed_files": 1,
+        },
         f"repos/{REPO}/pulls/3/files?per_page=100&page=1": [
             {"filename": "tools/msa_delete.py", "status": "modified"}
         ],
@@ -253,7 +377,7 @@ def test_report_issues_only_get_requests_to_listing_endpoints(
     gh = RecordingGh(_routes())
     assert report.main(["--repo", REPO], reader=report.GhApiReader(gh)) == 0
 
-    assert len(gh.calls) == 4
+    assert len(gh.calls) == 7
     for argv in gh.calls:
         assert argv[:2] == ["gh", "api"]
         assert argv[argv.index("--method") + 1] == "GET"
@@ -291,7 +415,6 @@ def test_report_reads_through_an_injected_reader_only() -> None:
     "path",
     [
         "repos/o/r/pulls/1/merge",
-        "repos/o/r/pulls/1",
         "repos/o/r/issues/1/labels",
         "repos/o/r/pulls/1/requested_reviewers",
         "graphql",

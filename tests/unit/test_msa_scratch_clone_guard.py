@@ -3,8 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
+import plistlib
+import shutil
 import sqlite3
 import stat
+import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,6 +31,10 @@ def _make_database(path: Path) -> None:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _copy_clone(source: Path, destination: Path) -> None:
+    shutil.copyfile(source, destination)
 
 
 def _scratch_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
@@ -124,6 +132,152 @@ def test_exception_exit_removes_clone_and_sqlite_sidecars(
     )
 
 
+def test_apfs_readonly_clone_uses_reserve_only_and_removes_its_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    original_hash = _sha256(source)
+    reserve_bytes = 123
+    _allow_space(monkeypatch, reserve_bytes)
+    report = guard.assert_apfs_clone_headroom(
+        source,
+        scratch_dir,
+        min_reserve_bytes=reserve_bytes,
+    )
+    assert report.source_bytes == source.stat().st_size
+    assert report.required_bytes == reserve_bytes
+    assert report.shortfall_bytes == 0
+    _allow_space(monkeypatch, reserve_bytes - 1)
+    with pytest.raises(guard.InsufficientScratchSpaceError) as insufficient:
+        guard.assert_apfs_clone_headroom(
+            source,
+            scratch_dir,
+            min_reserve_bytes=reserve_bytes,
+        )
+    assert insufficient.value.shortfall_bytes == 1
+    _allow_space(monkeypatch, reserve_bytes)
+
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=reserve_bytes,
+        clone_file=_copy_clone,
+    )
+    with clone_context as clone_path:
+        assert clone_path.is_file()
+        assert stat.S_IMODE(clone_path.stat().st_mode) == 0o444
+        assert clone_context.uri == f"{clone_path.as_uri()}?mode=ro&immutable=1"
+        assert _sha256(clone_path) == original_hash
+        with sqlite3.connect(clone_context.uri, uri=True) as connection:
+            assert connection.execute("SELECT value FROM sample").fetchone() == (
+                "synthetic test row",
+            )
+
+    assert not clone_path.exists()
+    assert not clone_path.parent.exists()
+    assert _sha256(source) == original_hash
+
+
+def test_apfs_readonly_clone_rejects_nonempty_wal_before_cloning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    Path(f"{source}-wal").write_bytes(b"pending write")
+    _allow_space(monkeypatch)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(guard.ActiveSQLiteWalError, match="wait until all writers have finished"),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("a source with a non-empty WAL must be rejected")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+
+
+def test_apfs_readonly_clone_rejects_sha_mismatch_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+
+    def clone_with_corruption(source_path: Path, destination: Path) -> None:
+        contents = bytearray(source_path.read_bytes())
+        contents[-1] ^= 1
+        destination.write_bytes(contents)
+
+    _allow_space(monkeypatch)
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=clone_with_corruption,
+    )
+    with (pytest.raises(ValueError, match="SHA-256 mismatch"), clone_context):
+        pytest.fail("a byte-different APFS clone must be rejected")
+
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+    assert not clone_context.clone_path.parent.exists()
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="clonefile integration requires macOS")
+def test_real_clonefile_is_used_only_when_tmp_is_apfs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filesystem = subprocess.run(
+        ["df", "-P", str(tmp_path)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if filesystem.returncode != 0:
+        pytest.skip("df could not identify the pytest temporary filesystem")
+    mountpoint = filesystem.stdout.splitlines()[-1].split()[-1]
+    disk_info = subprocess.run(
+        ["diskutil", "info", "-plist", mountpoint],
+        capture_output=True,
+        check=False,
+    )
+    if disk_info.returncode != 0:
+        pytest.skip(f"diskutil could not identify temporary mount {mountpoint} as APFS")
+    details = plistlib.loads(disk_info.stdout)
+    filesystem_values = " ".join(str(value) for value in details.values()).casefold()
+    if "apfs" not in filesystem_values:
+        pytest.skip("pytest temporary directory is not on an APFS volume")
+
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    original_hash = _sha256(source)
+    _allow_space(monkeypatch)
+    clone_context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+    )
+    with clone_context as clone_path:
+        assert _sha256(clone_path) == original_hash
+    assert clone_context.clone_path is not None
+    assert not clone_context.clone_path.exists()
+
+
 def test_symlink_scratch_directory_is_rejected_without_touching_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -169,10 +323,21 @@ def test_cli_check_reports_json_and_exit_status(
     payload = json.loads(output)
     assert set(payload) == {
         "allowed",
+        "suggested_mode",
         "free_bytes",
         "source_bytes",
         "required_bytes",
         "shortfall_bytes",
+        "modes",
     }
     assert payload["allowed"] is expected_allowed
+    assert payload["suggested_mode"] == "apfs_readonly"
+    assert payload["required_bytes"] == guard.DEFAULT_APFS_MIN_RESERVE_BYTES
+    assert payload["modes"]["apfs_readonly"]["allowed"] is expected_allowed
+    assert payload["modes"]["apfs_readonly"]["required_bytes"] == (
+        guard.DEFAULT_APFS_MIN_RESERVE_BYTES
+    )
+    assert payload["modes"]["backup"]["required_bytes"] == (
+        source.stat().st_size * 2 + guard.DEFAULT_MIN_RESERVE_BYTES
+    )
     assert exit_code == expected_code

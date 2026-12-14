@@ -73,9 +73,9 @@ _ACCEPTANCE_EXAMPLE_PREFIX: Final = re.compile(
     r"^\s*(?:>|(?:範例|模板|example|template)\s*[:：])", re.IGNORECASE
 )
 
-# Only these endpoints may be read; each is a GET-only listing.
+# Only PR listings, individual PR details and their changed-file listings may be read.
 _ALLOWED_PATH: Final = re.compile(
-    r"^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls(?:/[0-9]+/files)?"
+    r"^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls(?:/[0-9]+(?:/files)?)?"
     r"(?:\?[A-Za-z0-9_=&.-]*)?$"
 )
 
@@ -125,8 +125,6 @@ class PullRequest:
     labels: tuple[str, ...]
     body: str
     url: str
-    changed_files: int | None = None
-    changed_files_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -378,7 +376,6 @@ def _parse_pull(value: object) -> PullRequest:
     title = row.get("title")
     body = row.get("body")
     url = row.get("html_url")
-    changed_files = row.get("changed_files")
     return PullRequest(
         number=number,
         title=title if isinstance(title, str) else "",
@@ -387,9 +384,29 @@ def _parse_pull(value: object) -> PullRequest:
         labels=tuple(labels),
         body=body if isinstance(body, str) else "",
         url=url if isinstance(url, str) else "",
-        changed_files=changed_files if type(changed_files) is int else None,
-        changed_files_valid="changed_files" not in row or type(changed_files) is int,
     )
+
+
+def _declared_changed_file_count(
+    reader: GitHubReader, repo: str, pr: PullRequest
+) -> tuple[int | None, str | None]:
+    """Read the authoritative changed_files count from the individual PR endpoint.
+
+    GitHub's list-pulls response omits this field, so absence in that response cannot
+    mean zero files. The detail endpoint supplies the declaration used to verify the
+    separately paginated changed-file list.
+    """
+    try:
+        row = _as_dict(reader.get(f"repos/{repo}/pulls/{pr.number}"), "pull request detail")
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        return None, f"無法讀取 PR 宣告檔案數：{exc}"
+    number = row.get("number")
+    if type(number) is not int or number != pr.number:
+        return None, "PR 詳細回應編號缺漏或不符"
+    changed_files = row.get("changed_files")
+    if type(changed_files) is not int or changed_files < 0:
+        return None, "PR 詳細回應缺少有效的 changed_files 數量"
+    return changed_files, None
 
 
 def _paged(reader: GitHubReader, base: str, what: str, *, limit: int | None = None) -> list[object]:
@@ -435,18 +452,19 @@ def collect_findings(reader: GitHubReader, repo: str = DEFAULT_REPO) -> list[Fin
     findings: list[Finding] = []
     for pr in list_open_pulls(reader, repo):
         file_error: str | None = None
+        declared_count, detail_error = _declared_changed_file_count(reader, repo, pr)
         try:
             files, complete = list_changed_files(reader, repo, pr.number)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             files, complete = [], False
             file_error = f"無法讀取變更檔案清單：{exc}"
-        if not pr.changed_files_valid:
+        if detail_error is not None:
             complete = False
-            file_error = "PR 的 changed_files 宣告欄位格式無效"
-        elif pr.changed_files is not None and pr.changed_files != len(files):
+            file_error = detail_error
+        elif declared_count != len(files):
             complete = False
             file_error = (
-                f"PR 宣告 {pr.changed_files} 個檔案，檔案 API 回傳 {len(files)} 個"
+                f"PR 宣告 {declared_count} 個檔案，檔案 API 回傳 {len(files)} 個"
             )
         impact = classify_impact(files, labels=pr.labels, title=pr.title, files_complete=complete)
         if file_error is not None:

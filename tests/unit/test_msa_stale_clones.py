@@ -48,9 +48,11 @@ def _fake_external_commands(
     monkeypatch: pytest.MonkeyPatch,
     *,
     open_paths: set[str] | None = None,
+    unknown_paths: set[str] | None = None,
     pr_bodies: list[str] | None = None,
 ) -> None:
     opened: set[str] = open_paths if open_paths is not None else set()
+    unknown: set[str] = unknown_paths if unknown_paths is not None else set()
     bodies = pr_bodies or []
 
     def fake_run(
@@ -65,17 +67,87 @@ def _fake_external_commands(
         if args[0] == "gh":
             rows = [{"number": index + 1, "body": body} for index, body in enumerate(bodies)]
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
-        if args[0] == "lsof":
-            if args[-1] in opened:
-                return subprocess.CompletedProcess(args, 0, "413\n", "")
-            return subprocess.CompletedProcess(args, 1, "", "")
         raise AssertionError(f"unexpected external command: {args}")
 
     monkeypatch.setattr(sweep.subprocess, "run", fake_run)
+
+    def fake_process_probe(path: Path) -> tuple[bool | None, str | None]:
+        if str(path) in opened:
+            return True, "413"
+        if str(path) in unknown:
+            return None, "合成探針結果未知"
+        return False, None
+
+    # Test-only injection supplies a complete synthetic no-match result. The
+    # production CLI always uses _lsof_status, which cannot infer no-match from rc=1.
+    monkeypatch.setattr(sweep, "_lsof_status", fake_process_probe)
+
     def fake_private_size(path: str | os.PathLike[str]) -> int:
         return Path(path).stat().st_size
 
     monkeypatch.setattr(sweep, "private_size_for_path", fake_private_size)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected_open", "expected_reason"),
+    [
+        (1, "", "", None, "退出碼 1"),
+        (1, "", "permission warning", None, "退出碼 1"),
+        (0, "", "warning", None, "警告"),
+        (0, "not-a-pid\n", "", None, "格式無效"),
+        (0, "", "", None, "沒有提供"),
+        (0, "413\n", "", True, "413"),
+    ],
+)
+def test_lsof_status_requires_evidence_for_process_clear(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected_open: bool | None,
+    expected_reason: str,
+) -> None:
+    def fake_run(
+        args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, check, timeout
+        assert args[0] == "lsof"
+        return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+    monkeypatch.setattr(sweep.subprocess, "run", fake_run)
+
+    observed_open, detail = sweep._lsof_status(tmp_path / "synthetic.sqlite3")  # pyright: ignore[reportPrivateUsage]
+
+    assert observed_open is expected_open
+    assert detail is not None
+    assert expected_reason in detail
+
+
+def test_lsof_status_timeout_and_missing_tool_are_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def timeout_run(
+        args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        del args, capture_output, text, check, timeout
+        raise subprocess.TimeoutExpired("lsof", 15)
+
+    monkeypatch.setattr(sweep.subprocess, "run", timeout_run)
+    opened, detail = sweep._lsof_status(tmp_path / "synthetic.sqlite3")  # pyright: ignore[reportPrivateUsage]
+    assert opened is None
+    assert detail is not None and "逾時" in detail
+
+    def missing_run(
+        args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        del args, capture_output, text, check, timeout
+        raise FileNotFoundError("lsof")
+
+    monkeypatch.setattr(sweep.subprocess, "run", missing_run)
+    opened, detail = sweep._lsof_status(tmp_path / "synthetic.sqlite3")  # pyright: ignore[reportPrivateUsage]
+    assert opened is None
+    assert detail is not None and "找不到 lsof" in detail
 
 
 def _run(
@@ -192,6 +264,37 @@ def test_all_versions_are_listed_only_when_the_whole_group_is_deletable(
     assert str(first) not in text
     assert str(second) not in text
     assert "整組不列" in summary.report_path.read_text(encoding="utf-8")
+
+
+def test_unknown_sidecar_keeps_every_version_out_of_candidate_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, scratch = _project(tmp_path)
+    first = scratch / "copy-a" / "formal-clone.sqlite3"
+    second = scratch / "copy-b" / "replay-backfill-copy.sqlite3"
+    _make_sqlite(first, counter=16, page_count=8)
+    _make_sqlite(second, counter=16, page_count=8)
+    sidecar = Path(f"{second}-wal")
+    sidecar.write_bytes(b"synthetic sidecar")
+    os.utime(sidecar, ns=(OLD_NS, OLD_NS))
+    _fake_external_commands(monkeypatch, unknown_paths={str(sidecar)})
+
+    out = scratch / "out"
+    assert (
+        sweep.main(["--project-root", str(project), "--out", str(out), "--min-gib", "0.0000001"])
+        == 0
+    )
+
+    cli_output = capsys.readouterr().out
+    assert "版本組 1 個、可刪 0 份" in cli_output
+    candidate_files = list(out.glob("stale_clones_*.txt"))
+    assert len(candidate_files) == 1
+    candidates = candidate_files[0].read_text(encoding="utf-8")
+    assert str(first) not in candidates
+    assert str(second) not in candidates
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert str(sidecar) in report
+    assert "無法確認" in report
 
 
 def test_list_contains_absolute_database_and_sidecar_paths_accepted_by_msa_delete(

@@ -99,15 +99,27 @@ def case(monkeypatch: pytest.MonkeyPatch) -> Generator[MergeCase]:
         shutil.rmtree(root)
 
 
-def run_interactive(monkeypatch: pytest.MonkeyPatch, case: MergeCase, answer: str) -> int:
+def run_interactive(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, answer: str, *extra: str
+) -> int:
     master, slave = os.openpty()
     try:
         os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
             patch.setattr(sys, "stdin", terminal)
-            return merge.main(["--source", str(case.source)])
+            return merge.main(["--source", str(case.source), *extra])
     finally:
         os.close(master)
+
+
+def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, ...]]]) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        with connection:
+            for sql, params in statements:
+                connection.execute(sql, params)
+    finally:
+        connection.close()
 
 
 def run_lineage_install_interactive(
@@ -613,4 +625,104 @@ def test_overlapping_cells_are_rejected_before_backup(
     assert run_interactive(monkeypatch, case, "y") != 0
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+
+
+def test_identical_overlap_flag_requires_source(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        merge.main(["--install-lineage-schema", "--allow-identical-overlap"])
+    assert "applies only to --source merges" in capsys.readouterr().err
+
+
+def test_identical_overlap_preflight_passes_without_writes(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    before = case.target.read_bytes()
+
+    merge.main(["--source", str(case.source), "--check", "--allow-identical-overlap"])
+
+    output = capsys.readouterr().out
+    assert "identical overlapping cell keys allowed" in output
+    assert "FAIL six-column key overlap" not in output
+    assert case.target.read_bytes() == before
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+
+
+def test_identical_overlap_merge_adds_only_missing_cells(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    source_connection = sqlite3.connect(case.source)
+    try:
+        cell_identity = str(
+            source_connection.execute(
+                "SELECT cell_identity FROM replay_backfill_cells ORDER BY cell_identity DESC"
+            ).fetchone()[0]
+        )
+    finally:
+        source_connection.close()
+    execute_database(
+        case.target,
+        [
+            ("DELETE FROM replay_backfill_tickets WHERE cell_identity=?", (cell_identity,)),
+            ("DELETE FROM replay_backfill_training WHERE cell_identity=?", (cell_identity,)),
+            ("DELETE FROM replay_backfill_run_cells WHERE cell_identity=?", (cell_identity,)),
+            ("DELETE FROM replay_backfill_cells WHERE cell_identity=?", (cell_identity,)),
+        ],
+    )
+
+    assert run_interactive(monkeypatch, case, "y", "--allow-identical-overlap") == 0
+
+    log = json.loads((case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()[0])
+    assert log["identical_overlap_allowed"] is True
+    assert log["counts"]["added_rows"]["replay_backfill_cells"] == 1
+    assert log["counts"]["skipped_rows"]["replay_backfill_cells"] == 1
+    assert log["counts"]["skipped_rows"]["replay_backfill_runs"] == 1
+    assert not case.source.exists() and not case.manifest.exists()
+    assert (
+        SQLiteBackfillStore(case.target, read_only=True).summary(log["run_ids"][0])[
+            "processed_cells"
+        ]
+        == 2
+    )
+
+
+def test_identical_overlap_refuses_differing_cell_values(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    execute_database(
+        case.target,
+        [("UPDATE replay_backfill_cells SET payload_json = payload_json || ' '", ())],
+    )
+    before = case.target.read_bytes()
+
+    assert run_interactive(monkeypatch, case, "y", "--allow-identical-overlap") != 0
+
+    assert case.target.read_bytes() == before
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+
+
+def test_identical_overlap_refuses_mismatched_child_rows(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    execute_database(
+        case.target,
+        [
+            (
+                "DELETE FROM replay_backfill_tickets WHERE rowid = "
+                "(SELECT MIN(rowid) FROM replay_backfill_tickets)",
+                (),
+            )
+        ],
+    )
+    before = case.target.read_bytes()
+
+    assert run_interactive(monkeypatch, case, "y", "--allow-identical-overlap") != 0
+
+    assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()

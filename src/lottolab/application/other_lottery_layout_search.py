@@ -17,7 +17,7 @@ Results are "best known", never claimed optimal.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Final
@@ -26,6 +26,7 @@ from lottolab.application import power_lotto_best_layout, t539_best_layout
 from lottolab.application.other_lottery_searched_layouts import (
     SEARCHED_POWER_LAYOUTS,
     SEARCHED_T539_LAYOUTS,
+    T539Layout,
 )
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
@@ -211,8 +212,14 @@ class BestKnown[T]:
     source: str  # "disjoint", "stored" or "search"
 
 
-def best_known_t539(ticket_count: int) -> BestKnown[T539Ticket] | None:
-    """Highest exact probability among disjoint, stored and searched 539 layouts."""
+def best_known_t539(
+    ticket_count: int,
+    searched_layouts: Mapping[int, tuple[T539Layout, Fraction]] = SEARCHED_T539_LAYOUTS,
+) -> BestKnown[T539Ticket] | None:
+    """Highest exact probability among disjoint, stored and searched 539 layouts.
+
+    ``searched_layouts`` lets frozen reports replay an earlier searched catalog.
+    """
     candidates: list[BestKnown[T539Ticket]] = []
     if 1 <= ticket_count <= T539_MAX_DISJOINT:
         tickets = disjoint_t539(ticket_count)
@@ -221,7 +228,7 @@ def best_known_t539(ticket_count: int) -> BestKnown[T539Ticket] | None:
     if stored is not None:
         probability = t539_best_layout.BEST_LAYOUT_SUCCESS_PROBABILITIES[ticket_count]
         candidates.append(BestKnown(tuple(stored), probability, "stored"))
-    searched = SEARCHED_T539_LAYOUTS.get(ticket_count)
+    searched = searched_layouts.get(ticket_count)
     if searched is not None:
         candidates.append(BestKnown(searched[0], searched[1], "search"))
     return max(candidates, key=lambda item: item.probability, default=None)

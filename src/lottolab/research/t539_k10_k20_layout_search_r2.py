@@ -18,7 +18,9 @@ from itertools import combinations
 from math import comb
 from pathlib import Path
 
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_T539_LAYOUTS
+from lottolab.application.other_lottery_searched_layouts import (
+    SEARCHED_T539_LAYOUTS_R2 as SEARCHED_T539_LAYOUTS,
+)
 from lottolab.application.t539_best_layout import (
     BEST_LAYOUT_TICKETS,
     exact_t539_success_probability,

@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Preserve dirty worktrees before an owner-confirmed removal."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+from typing import Any, cast
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import msa_delete
+
+GIB = 1024**3
+TAIPEI = dt.timezone(dt.timedelta(hours=8))
+MAIN = msa_delete.CANONICAL_REPO
+SCRATCH = MAIN / ".task-data/_scratch"
+SALVAGE_ROOT = SCRATCH / "worktree-salvage"
+LOG_ROOT = SCRATCH / "msa_worktree_salvage_log"
+
+
+def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}"
+        )
+    return result.stdout
+
+
+def git_ok(repo: Path, *args: str) -> bool:
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"git {args[0]} failed: {result.returncode}")
+    return result.returncode == 0
+
+
+def names(data: bytes) -> list[str]:
+    return [os.fsdecode(item) for item in data.split(b"\0") if item]
+
+
+def sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def metadata_for_file(repo: Path, name: str) -> dict[str, object]:
+    relative = Path(name)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError("unsafe Git filename")
+    current = repo
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink parent: {name}")
+    target = repo / relative
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return {"kind": "missing"}
+    if stat.S_ISLNK(info.st_mode):
+        return {
+            "kind": "symlink",
+            "sha256": hashlib.sha256(os.fsencode(os.readlink(target))).hexdigest(),
+        }
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"non-regular file: {name}")
+    return {"kind": "file", "mode": stat.S_IMODE(info.st_mode), "sha256": sha(target)}
+
+
+def snapshot(repo: Path) -> dict[str, Any]:
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    flags = git(repo, "ls-files", "-v", "-z").split(b"\0")
+    if any(entry and not entry.startswith(b"H ") for entry in flags):
+        raise ValueError("unsupported index flags")
+    stage = git(repo, "ls-files", "--stage", "-z")
+    if any(entry.startswith(b"160000 ") for entry in stage.split(b"\0")):
+        raise ValueError("submodules are not supported")
+    branch = (
+        git(repo, "symbolic-ref", "--quiet", "--short", "HEAD").decode().strip()
+        if git_ok(repo, "symbolic-ref", "--quiet", "HEAD")
+        else None
+    )
+    changed = set(
+        names(git(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "HEAD"))
+    )
+    changed.update(
+        names(
+            git(
+                repo,
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                "HEAD",
+            )
+        )
+    )
+    changed.update(names(git(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z")))
+    untracked = names(git(repo, "ls-files", "--others", "--exclude-standard", "-z"))
+    for name in untracked:
+        target = repo / name
+        if target.is_symlink():
+            link = Path(os.readlink(target))
+            if link.is_absolute() or not (target.parent / link).resolve().is_relative_to(
+                repo.resolve()
+            ):
+                raise ValueError(f"untracked symlink leaves worktree: {name}")
+    changed.update(untracked)
+    if git(repo, "ls-files", "--unmerged", "-z"):
+        raise ValueError("unmerged index")
+    files = {name: metadata_for_file(repo, name) for name in sorted(changed)}
+    index = hashlib.sha256(stage).hexdigest()
+    return {
+        "head": head,
+        "branch": branch,
+        "files": files,
+        "index_sha256": index,
+        "untracked": untracked,
+    }
+
+
+def recent_file(repo: Path) -> bool:
+    cutoff = time.time() - 72 * 3600
+
+    def onerror(error: OSError) -> None:
+        raise error
+
+    for root, dirs, files in os.walk(repo, followlinks=False, onerror=onerror):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in files:
+            if name != ".git" and (Path(root) / name).lstat().st_mtime >= cutoff:
+                return True
+    return False
+
+
+def is_open(repo: Path) -> bool:
+    result = subprocess.run(
+        ["lsof", "+D", str(repo)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=120,
+    )
+    if result.returncode not in (0, 1) or (result.returncode == 1 and result.stderr.strip()):
+        raise RuntimeError("lsof failed or returned incomplete results")
+    return result.returncode == 0
+
+
+def du_size(repo: Path) -> int:
+    result = subprocess.run(["du", "-sk", str(repo)], capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("du failed")
+    fields = result.stdout.split(maxsplit=1)
+    if not fields:
+        raise RuntimeError("du returned no size")
+    return int(fields[0]) * 1024
+
+
+def busy_branches(root: Path) -> set[str]:
+    branches: set[str] = set()
+    now = dt.datetime.now(TAIPEI).date()
+    for offset in (0, 1):
+        day = now - dt.timedelta(days=offset)
+        for dirname in (f"run-guard-{day:%Y%m%d}", f"run-guard-{day:%Y-%m-%d}"):
+            directory = root / dirname
+            if not directory.exists():
+                continue
+            for owner in directory.glob("*/owner.json"):
+                value: object = json.loads(owner.read_text(encoding="utf-8"))
+                if not isinstance(value, dict):
+                    raise ValueError(f"invalid guard: {owner}")
+                branch: object = cast(dict[str, object], value).get("branch")
+                if isinstance(branch, str):
+                    branches.add(branch)
+    return branches
+
+
+class ReviewManager(msa_delete.DeleteManager):
+    """Reuse all deletion protections while separately checking saved Git state."""
+
+    def __init__(self, runtime: msa_delete.Runtime, protections: msa_delete.ProtectionSnapshot):
+        super().__init__(runtime)
+        self.protections = protections
+        self.current: list[msa_delete.Worktree] = []
+
+    def _collect_protections(self, target: Path | None = None) -> msa_delete.ProtectionSnapshot:
+        return dataclasses.replace(
+            self.protections,
+            worktrees=[dataclasses.replace(w, dirty=False, unpushed=False) for w in self.current],
+        )
+
+
+class ProtectionDiscovery(msa_delete.DeleteManager):
+    """Load shared protections without inspecting any actual worktree contents."""
+
+    def _worktree_states(self, target: Path) -> list[msa_delete.Worktree]:
+        return [msa_delete.Worktree(target, "", None, False, False)]
+
+
+def worktrees(repo: Path) -> list[Path]:
+    result: list[Path] = []
+    for item in git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0"):
+        if item.startswith(b"worktree "):
+            result.append(Path(os.fsdecode(item[9:])))
+    return result
+
+
+def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
+    source = runtime.main_checkout or runtime.repo
+    original = msa_delete.DeleteManager(runtime)
+    trees = worktrees(source)
+    if not trees:
+        raise RuntimeError("no worktrees")
+    # This established check obtains protected paths, open PRs and errors.
+    first = next((tree for tree in trees if tree != source), None)
+    if first is None:
+        raise RuntimeError("no secondary worktrees to inspect")
+    protections = ProtectionDiscovery(runtime)._collect_protections(first)  # pyright: ignore[reportPrivateUsage]
+    if protections.errors or protections.gh_error:
+        raise RuntimeError(f"protection checks failed: {protections.errors} {protections.gh_error}")
+    protected_paths = msa_delete.prepare_protected_paths(protections)
+    reviewer = ReviewManager(runtime, protections)
+    busy = busy_branches((runtime.main_checkout or runtime.repo) / ".task-data/_scratch")
+    kept: dict[str, list[str]] = {}
+    candidates: list[dict[str, Any]] = []
+    secondary = [tree for tree in trees if tree != source]
+    aliases = {tree: msa_delete._path_aliases(tree) for tree in secondary}  # pyright: ignore[reportPrivateUsage]
+    for index, tree in enumerate(trees, start=1):
+        if index == 1 or index % 5 == 0:
+            print(f"preview progress {index}/{len(trees)}", file=sys.stderr, flush=True)
+        if tree == source:
+            continue
+        reasons: list[str] = []
+        try:
+            protected = msa_delete.protected_overlap(tree, protections, protected_paths)
+            if protected is not None:
+                kept[str(tree)] = [f"msa_delete: protected: {protected.source}"]
+                continue
+            if any(
+                msa_delete._paths_overlap(left, right)  # pyright: ignore[reportPrivateUsage]
+                for other in secondary
+                if other != tree
+                for left in aliases[tree]
+                for right in aliases[other]
+            ):
+                kept[str(tree)] = ["overlaps another registered worktree"]
+                continue
+            if not tree.is_dir():
+                kept[str(tree)] = ["worktree unavailable"]
+                continue
+            states = original._worktree_states(tree)  # pyright: ignore[reportPrivateUsage]
+            state = next((item for item in states if item.path == tree), None)
+            if state is None or state.state_error:
+                raise RuntimeError("cannot determine worktree state")
+            not_main = not git_ok(tree, "merge-base", "--is-ancestor", "HEAD", "origin/main")
+            if not (state.dirty or state.unpushed or not_main):
+                continue
+            # A recent file is sufficient to retain the whole worktree. Check
+            # before invoking the more expensive full recent-use assessment.
+            if recent_file(tree):
+                kept[str(tree)] = ["file modified within 72 hours"]
+                continue
+            reviewer.current = states
+            decision = reviewer.evaluate(str(tree))
+            if not decision.allowed:
+                reasons.append(f"msa_delete: {decision.reason}")
+            if state.branch in busy:
+                reasons.append("recent run guard")
+            if is_open(tree):
+                reasons.append("open files")
+            untracked = names(git(tree, "ls-files", "--others", "--exclude-standard", "-z"))
+            total = 0
+            for name in untracked:
+                target = tree / name
+                info = target.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                    if info.st_size > 50 * 1024**2:
+                        reasons.append("untracked file over 50 MiB")
+            if total > 200 * 1024**2:
+                reasons.append("untracked files over 200 MiB")
+            ignored = names(
+                git(
+                    tree,
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                )
+            )
+            if reasons:
+                kept[str(tree)] = sorted(set(reasons))
+                continue
+            snap = snapshot(tree)
+            size = du_size(tree)
+            candidates.append(
+                {"path": str(tree), "snapshot": snap, "size": size, "ignored_count": len(ignored)}
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            kept[str(tree)] = [f"check failed: {exc}"]
+    return {
+        "observed_at": dt.datetime.now(TAIPEI).isoformat(),
+        "candidates": candidates,
+        "kept": kept,
+    }
+
+
+class Budget:
+    def __init__(self, limit: int = GIB - 1024 * 1024):
+        self.limit = limit
+        self.total = 0
+
+    def add(self, amount: int) -> None:
+        if self.total + amount > self.limit:
+            raise RuntimeError("1 GiB save limit reached; no further data written")
+        self.total += amount
+
+
+class BudgetWriter:
+    def __init__(self, target: Path, budget: Budget):
+        self.file = target.open("xb")
+        self.budget = budget
+
+    def write(self, data: bytes) -> int:
+        self.budget.add(len(data))
+        return self.file.write(data)
+
+    def flush(self) -> None:
+        self.file.flush()
+
+    def tell(self) -> int:
+        return self.file.tell()
+
+    def close(self) -> None:
+        self.file.close()
+
+
+def stream_git(repo: Path, args: list[str], target: Path, budget: Budget) -> None:
+    writer = BudgetWriter(target, budget)
+    command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert process.stdout is not None
+        while chunk := process.stdout.read(1024 * 1024):
+            writer.write(chunk)
+        if process.wait() != 0:
+            raise RuntimeError(f"git {args[0]} failed")
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        writer.close()
+
+
+def write_json(target: Path, value: object, budget: Budget) -> None:
+    data = (json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2) + "\n").encode()
+    writer = BudgetWriter(target, budget)
+    try:
+        writer.write(data)
+    finally:
+        writer.close()
+
+
+def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[str, Any]:
+    tree = Path(item["path"])
+    before = snapshot(tree)
+    if before != item["snapshot"]:
+        raise RuntimeError(f"changed since preview: {tree}")
+    directory.mkdir()
+    main_head = git(tree, "rev-parse", "origin/main").decode().strip()
+    merge_base = git(tree, "merge-base", "HEAD", "origin/main").decode().strip()
+    upstream_result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tree),
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    upstream = upstream_result.stdout.decode().strip() if upstream_result.returncode == 0 else None
+    bundle = not git_ok(tree, "merge-base", "--is-ancestor", "HEAD", "origin/main")
+    if bundle:
+        stream_git(
+            tree,
+            ["bundle", "create", "-", "HEAD", "^origin/main"],
+            directory / "commits.bundle",
+            budget,
+        )
+        git(tree, "bundle", "verify", str(directory / "commits.bundle"))
+    diff_args = ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames"]
+    stream_git(tree, [*diff_args, "HEAD"], directory / "tracked.patch", budget)
+    stream_git(tree, [*diff_args, "--cached", "HEAD"], directory / "index.patch", budget)
+    stream_git(tree, diff_args, directory / "unstaged.patch", budget)
+    temporary_index = directory / "verify.index"
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = str(temporary_index)
+    estimated_index_limit = 2 * len(git(tree, "ls-files", "--stage", "-z")) + 8192
+    if budget.total + estimated_index_limit > budget.limit:
+        raise RuntimeError("1 GiB save limit reached before index verification")
+    git(tree, "read-tree", "HEAD", env=env)
+    for filename in ("tracked.patch",):
+        patch = directory / filename
+        if patch.stat().st_size:
+            git(tree, "apply", "--cached", "--check", "--binary", str(patch), env=env)
+    # Independently verify that both index and worktree patches can be replayed in order.
+    for filename in ("index.patch", "unstaged.patch"):
+        patch = directory / filename
+        if patch.stat().st_size:
+            git(tree, "apply", "--cached", "--check", "--binary", str(patch), env=env)
+            git(tree, "apply", "--cached", "--binary", str(patch), env=env)
+        if filename == "index.patch":
+            restored_index = hashlib.sha256(
+                git(tree, "ls-files", "--stage", "-z", env=env)
+            ).hexdigest()
+            if restored_index != before["index_sha256"]:
+                raise RuntimeError("index patch does not preserve the original index")
+    budget.add(temporary_index.stat().st_size)
+    writer = BudgetWriter(directory / "untracked.tar.gz", budget)
+    try:
+        with tarfile.open(fileobj=cast(Any, writer), mode="w|gz", dereference=False) as archive:
+            for name in before["untracked"]:
+                archive.add(tree / name, arcname=name, recursive=False)
+    finally:
+        writer.close()
+    if snapshot(tree) != before:
+        raise RuntimeError(f"changed during save: {tree}")
+    artifacts = {entry.name: sha(entry) for entry in sorted(directory.iterdir()) if entry.is_file()}
+    meta: dict[str, Any] = {
+        "format": 1,
+        "path": str(tree),
+        "snapshot": before,
+        "upstream": upstream,
+        "merge_base": merge_base,
+        "origin_main": main_head,
+        "du_bytes": item["size"],
+        "ignored_count": item["ignored_count"],
+        "created_at": dt.datetime.now(TAIPEI).isoformat(),
+        "artifacts": artifacts,
+    }
+    write_json(directory / "meta.json", meta, budget)
+    return {
+        "path": str(tree),
+        "directory": str(directory),
+        "meta_sha256": sha(directory / "meta.json"),
+    }
+
+
+def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
+    assessment = preview(runtime)
+    root.mkdir(parents=True, exist_ok=True)
+    if (root / "manifest.json").exists():
+        raise RuntimeError("manifest already exists; refusing overwrite")
+    budget = Budget()
+    prepared: list[dict[str, Any]] = []
+    for item in assessment["candidates"]:
+        identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16]
+        basename = "".join(
+            c if c.isascii() and (c.isalnum() or c in "-_") else "_"
+            for c in Path(item["path"]).name
+        )[:60]
+        prepared.append(prepare_one(item, root / f"{basename}-{identifier}", budget))
+    manifest = {
+        "format": 1,
+        "created_at": dt.datetime.now(TAIPEI).isoformat(),
+        "candidates": prepared,
+        "kept": assessment["kept"],
+        "saved_bytes": budget.total,
+    }
+    write_json(root / "manifest.json", manifest, budget)
+    return manifest
+
+
+def read_meta(directory: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+    if meta.get("format") != 1 or not isinstance(meta.get("artifacts"), dict):
+        raise RuntimeError("invalid metadata")
+    for name, expected in meta["artifacts"].items():
+        if not isinstance(name, str) or Path(name).name != name or not isinstance(expected, str):
+            raise RuntimeError("invalid artifact entry")
+        artifact = directory / name
+        if artifact.is_symlink() or sha(artifact) != expected:
+            raise RuntimeError(f"artifact hash mismatch: {artifact}")
+    return meta
+
+
+def restore(repo: Path, directory: Path, destination: Path) -> None:
+    meta = read_meta(directory)
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("restore destination already exists")
+    head = meta["snapshot"]["head"]
+    bundle = directory / "commits.bundle"
+    if "commits.bundle" in meta["artifacts"]:
+        git(repo, "bundle", "verify", str(bundle))
+        git(repo, "bundle", "unbundle", str(bundle))
+    git(repo, "worktree", "add", "--detach", str(destination), head)
+    index_patch = directory / "index.patch"
+    if index_patch.stat().st_size:
+        git(destination, "apply", "--index", "--binary", str(index_patch))
+    unstaged_patch = directory / "unstaged.patch"
+    if unstaged_patch.stat().st_size:
+        git(destination, "apply", "--binary", str(unstaged_patch))
+    with tarfile.open(directory / "untracked.tar.gz", mode="r:gz") as archive:
+        for member in archive.getmembers():
+            relative = Path(member.name)
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                raise RuntimeError("unsafe archive path")
+            if not (member.isfile() or member.issym()):
+                raise RuntimeError("unsupported archive entry")
+            parent = destination
+            for part in relative.parts[:-1]:
+                parent = parent / part
+                if parent.is_symlink():
+                    raise RuntimeError("archive traverses a symlink")
+            if os.path.lexists(destination / relative):
+                raise RuntimeError("archive would overwrite an existing path")
+        # Fully validate all paths and links before extracting.
+        archive.extractall(destination, filter="data")
+    for name, info in meta["snapshot"]["files"].items():
+        if info["kind"] == "file":
+            os.chmod(destination / name, info["mode"])
+    after = snapshot(destination)
+    if (
+        after["head"] != head
+        or after["files"] != meta["snapshot"]["files"]
+        or after["index_sha256"] != meta["snapshot"]["index_sha256"]
+    ):
+        raise RuntimeError("restore verification failed")
+
+
+def verify_batch(runtime: msa_delete.Runtime, root: Path) -> tuple[list[dict[str, Any]], int]:
+    manifest: dict[str, Any] = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("format") != 1 or not isinstance(manifest.get("candidates"), list):
+        raise RuntimeError("invalid manifest")
+    assessed = preview(runtime)
+    current = {item["path"]: item for item in assessed["candidates"]}
+    prepared: list[dict[str, Any]] = manifest["candidates"]
+    if len(prepared) != len(current) or {row["path"] for row in prepared} != set(current):
+        raise RuntimeError("candidate set changed; entire batch invalid")
+    size = 0
+    for row in prepared:
+        directory = Path(row["directory"])
+        if directory.parent.resolve() != root.resolve() or directory.is_symlink():
+            raise RuntimeError("invalid salvage directory")
+        if sha(directory / "meta.json") != row["meta_sha256"]:
+            raise RuntimeError("metadata hash changed")
+        meta = read_meta(directory)
+        if meta["path"] != row["path"] or meta["snapshot"] != current[row["path"]]["snapshot"]:
+            raise RuntimeError("worktree state changed; entire batch invalid")
+        size += int(meta["du_bytes"])
+    return prepared, size
+
+
+def main_is_current(repo: Path) -> None:
+    head = git(repo, "rev-parse", "HEAD").decode().strip()
+    local = git(repo, "rev-parse", "refs/remotes/origin/main").decode().strip()
+    remote = git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/main").decode().split()
+    if not remote or head != local or head != remote[0]:
+        raise RuntimeError("main checkout is not current with remote origin/main")
+
+
+def execute(runtime: msa_delete.Runtime, root: Path) -> int:
+    LOG_ROOT.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        LOG_ROOT / "execute.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another execute is running", file=sys.stderr)
+            return 3
+        if not sys.stdin.isatty():
+            raise RuntimeError("owner confirmation requires an interactive terminal")
+        source = runtime.main_checkout or runtime.repo
+        main_is_current(source)
+        prepared, size = verify_batch(runtime, root)
+        if not prepared:
+            raise RuntimeError("no candidates")
+        save_size = sum(
+            p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+        )
+        deadline = dt.datetime.now(TAIPEI) + dt.timedelta(minutes=30)
+        print(
+            f"候選 {len(prepared)} 個, 預估回收 {size / GIB:.3f} GiB, "
+            f"保存 {save_size / 1024**2:.2f} MiB"
+        )
+        print(f"期限 (台北): {deadline.isoformat(timespec='seconds')}; 輸入 y 才移除:", flush=True)
+        answer = msa_delete._read_confirmation(sys.stdin)  # pyright: ignore[reportPrivateUsage]
+        if answer is None or answer.strip() != "y" or dt.datetime.now(TAIPEI) > deadline:
+            print("未確認, 未移除")
+            return 1
+        main_is_current(source)
+        verified, _ = verify_batch(runtime, root)
+        if verified != prepared:
+            raise RuntimeError("manifest changed during confirmation")
+        # Recheck each source and artifact immediately before removal; fail closed.
+        for row in prepared:
+            directory = Path(row["directory"])
+            if sha(directory / "meta.json") != row["meta_sha256"]:
+                raise RuntimeError("metadata changed")
+            meta = read_meta(directory)
+            tree = Path(row["path"])
+            if snapshot(tree) != meta["snapshot"]:
+                raise RuntimeError("worktree changed before removal")
+            decision = preview(runtime)
+            if str(tree) not in {item["path"] for item in decision["candidates"]}:
+                raise RuntimeError("worktree protection changed before removal")
+            git(source, "worktree", "remove", "--force", str(tree))
+            record = {
+                "timestamp": dt.datetime.now(TAIPEI).isoformat(),
+                "path": str(tree),
+                "head": meta["snapshot"]["head"],
+                "salvage": str(directory),
+                "result": "removed",
+            }
+            log = LOG_ROOT / "salvage.jsonl"
+            log_fd = os.open(
+                log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
+            )
+            with os.fdopen(log_fd, "a", encoding="utf-8") as output:
+                output.write(json.dumps(record, ensure_ascii=True) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+        git(source, "worktree", "prune")
+        return 0
+    finally:
+        os.close(fd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command", choices=["preview", "prepare", "restore"], nargs="?", default="preview"
+    )
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--salvage", type=Path)
+    parser.add_argument("--to", type=Path)
+    args = parser.parse_args(argv)
+    runtime = msa_delete.default_runtime()
+    try:
+        if args.execute:
+            if args.command != "preview" or args.salvage is None or args.to is not None:
+                parser.error("--execute requires --salvage BATCH and no subcommand")
+            return execute(runtime, args.salvage.resolve())
+        if args.command == "restore":
+            if args.salvage is None or args.to is None:
+                parser.error("restore requires --salvage and --to")
+            restore(
+                runtime.main_checkout or runtime.repo, args.salvage.resolve(), args.to.absolute()
+            )
+            print("restore verified")
+        elif args.command == "prepare":
+            if args.salvage is not None or args.to is not None:
+                parser.error("prepare does not accept --salvage or --to")
+            root = SALVAGE_ROOT / dt.datetime.now(TAIPEI).strftime("%Y%m%d")
+            print(json.dumps(prepare(runtime, root), ensure_ascii=True, indent=2))
+        else:
+            if args.salvage is not None or args.to is not None:
+                parser.error("preview does not accept --salvage or --to")
+            print(json.dumps(preview(runtime), ensure_ascii=True, indent=2))
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 DEFAULT_MIN_RESERVE_BYTES = 10 * 1024**3
+DEFAULT_APFS_MIN_RESERVE_BYTES = 3 * 1024**3
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+CloneFile = Callable[[Path, Path], None]
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,14 @@ class InsufficientScratchSpaceError(RuntimeError):
             f"free_bytes={self.free_bytes}, required_bytes={self.required_bytes}, "
             f"shortfall_bytes={self.shortfall_bytes}, source_bytes={self.source_bytes}"
         )
+
+
+class ApfsCloneUnavailableError(RuntimeError):
+    """The source and destination cannot use an APFS clonefile operation."""
+
+
+class ActiveSQLiteWalError(RuntimeError):
+    """The source database has a non-empty WAL sidecar."""
 
 
 def _measure_clone_headroom(
@@ -82,6 +97,44 @@ def assert_clone_headroom(
         source_path,
         dest_dir,
         multiplier=multiplier,
+        min_reserve_bytes=min_reserve_bytes,
+    )
+    if report.free_bytes < report.required_bytes:
+        raise InsufficientScratchSpaceError(report)
+    return report
+
+
+def _measure_apfs_clone_headroom(
+    source_path: str | os.PathLike[str],
+    dest_dir: str | os.PathLike[str],
+    *,
+    min_reserve_bytes: int,
+) -> CloneHeadroom:
+    if min_reserve_bytes < 0:
+        raise ValueError("min_reserve_bytes must not be negative")
+
+    source = Path(source_path)
+    source_metadata = source.lstat()
+    if stat.S_ISLNK(source_metadata.st_mode) or not stat.S_ISREG(source_metadata.st_mode):
+        raise ValueError("source_path must be a regular, non-symlink file")
+    free_bytes = shutil.disk_usage(dest_dir).free
+    return CloneHeadroom(
+        source_bytes=source_metadata.st_size,
+        free_bytes=free_bytes,
+        required_bytes=min_reserve_bytes,
+    )
+
+
+def assert_apfs_clone_headroom(
+    source_path: str | os.PathLike[str],
+    dest_dir: str | os.PathLike[str],
+    *,
+    min_reserve_bytes: int = DEFAULT_APFS_MIN_RESERVE_BYTES,
+) -> CloneHeadroom:
+    """Check only the configured reserve; APFS clones do not copy file blocks."""
+    report = _measure_apfs_clone_headroom(
+        source_path,
+        dest_dir,
         min_reserve_bytes=min_reserve_bytes,
     )
     if report.free_bytes < report.required_bytes:
@@ -166,6 +219,74 @@ def _identity(path: Path) -> tuple[int, int] | None:
     if not stat.S_ISREG(metadata.st_mode):
         return None
     return metadata.st_dev, metadata.st_ino
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(metadata.st_mode):
+        return None
+    return metadata.st_dev, metadata.st_ino
+
+
+def _active_wal_issue(source: Path) -> str | None:
+    wal_path = Path(f"{source}-wal")
+    try:
+        metadata = wal_path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return f"SQLite WAL sidecar is not a regular file: {wal_path}"
+    if metadata.st_size > 0:
+        return (
+            f"SQLite WAL sidecar contains data: {wal_path}; wait until all writers have "
+            "finished and the WAL is checkpointed before creating an APFS read-only clone"
+        )
+    return None
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _clonefile(source: Path, destination: Path) -> None:
+    if sys.platform != "darwin":
+        raise ApfsCloneUnavailableError(
+            "APFS read-only clone mode requires macOS clonefile; use backup mode instead"
+        )
+
+    clonefile = getattr(ctypes.CDLL(None, use_errno=True), "clonefile", None)
+    if clonefile is None:
+        raise ApfsCloneUnavailableError(
+            "macOS clonefile is unavailable; use backup mode instead"
+        )
+    clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    clonefile.restype = ctypes.c_int
+    result = clonefile(os.fsencode(source), os.fsencode(destination), 0)
+    if result == 0:
+        return
+
+    error_number = ctypes.get_errno() or errno.EIO
+    error_name = errno.errorcode.get(error_number, f"errno {error_number}")
+    if error_number == errno.EXDEV:
+        detail = "source and destination are not on the same APFS volume"
+    elif error_number in {
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        getattr(errno, "ENOSYS", errno.ENOTSUP),
+    }:
+        detail = "clonefile is unsupported on this filesystem"
+    else:
+        detail = "clonefile failed"
+    raise ApfsCloneUnavailableError(
+        f"{detail} ({error_name}); use backup mode instead"
+    )
 
 
 class TemporaryScratchDbClone:
@@ -277,6 +398,130 @@ class TemporaryScratchDbClone:
         return False
 
 
+class TemporaryApfsReadonlyScratchDbClone:
+    """Create a byte-verified, read-only APFS clone and remove only its own file.
+
+    Open the database with ``sqlite3.connect(clone.uri, uri=True)``. The URI
+    includes ``mode=ro&immutable=1`` so SQLite will not create sidecars.
+    """
+
+    def __init__(
+        self,
+        source_db: str | os.PathLike[str],
+        scratch_dir: str | os.PathLike[str],
+        *,
+        min_reserve_bytes: int = DEFAULT_APFS_MIN_RESERVE_BYTES,
+        clone_file: CloneFile | None = None,
+    ) -> None:
+        self.source_db = Path(source_db)
+        self.scratch_dir = Path(scratch_dir)
+        self.min_reserve_bytes = min_reserve_bytes
+        self.clone_file = clone_file or _clonefile
+        self.clone_path: Path | None = None
+        self._clone_identity: tuple[int, int] | None = None
+        self._clone_directory: Path | None = None
+        self._clone_directory_identity: tuple[int, int] | None = None
+        self._active = False
+
+    @property
+    def path(self) -> Path:
+        if self.clone_path is None:
+            raise RuntimeError("APFS scratch clone has not been created")
+        return self.clone_path
+
+    @property
+    def uri(self) -> str:
+        return f"{self.path.as_uri()}?mode=ro&immutable=1"
+
+    def __enter__(self) -> Path:
+        if self._active:
+            raise RuntimeError("APFS scratch clone context is already active")
+
+        assert_apfs_clone_headroom(
+            self.source_db,
+            self.scratch_dir,
+            min_reserve_bytes=self.min_reserve_bytes,
+        )
+        _validate_scratch_dir(self.scratch_dir)
+        source_metadata = self.source_db.lstat()
+        destination_metadata = self.scratch_dir.stat()
+        if source_metadata.st_dev != destination_metadata.st_dev:
+            raise ApfsCloneUnavailableError(
+                "source and destination are on different volumes; APFS clone mode requires "
+                "the same APFS volume; use backup mode instead"
+            )
+        wal_issue = _active_wal_issue(self.source_db)
+        if wal_issue is not None:
+            raise ActiveSQLiteWalError(wal_issue)
+
+        directory = Path(tempfile.mkdtemp(prefix=".msa-apfs-clone-", dir=self.scratch_dir))
+        self._clone_directory = directory
+        self._clone_directory_identity = _directory_identity(directory)
+        self.clone_path = directory / "snapshot.sqlite3"
+        self._active = True
+        try:
+            self.clone_file(self.source_db, self.path)
+            self._clone_identity = _identity(self.path)
+            if self._clone_identity is None:
+                raise RuntimeError("APFS clonefile did not create a regular file")
+            os.chmod(self.path, 0o444)
+            self._verify_clone()
+            wal_issue = _active_wal_issue(self.source_db)
+            if wal_issue is not None:
+                raise ActiveSQLiteWalError(wal_issue)
+            return self.path
+        except BaseException as exc:
+            try:
+                self._cleanup_owned_files()
+            except OSError as cleanup_error:
+                raise cleanup_error from exc
+            finally:
+                self._active = False
+            raise
+
+    def _verify_clone(self) -> None:
+        source_size = self.source_db.stat().st_size
+        clone_size = self.path.stat().st_size
+        if clone_size != source_size:
+            raise ValueError(
+                f"APFS clone size mismatch: source_bytes={source_size}, clone_bytes={clone_size}"
+            )
+        source_digest = _sha256_file(self.source_db)
+        clone_digest = _sha256_file(self.path)
+        if clone_digest != source_digest:
+            raise ValueError("APFS clone SHA-256 mismatch")
+
+    def _cleanup_owned_files(self) -> None:
+        if (
+            self.clone_path is not None
+            and self._clone_identity is not None
+            and _identity(self.clone_path) == self._clone_identity
+        ):
+            self.clone_path.unlink()
+        if (
+            self._clone_directory is not None
+            and self._clone_directory_identity is not None
+            and _directory_identity(self._clone_directory) == self._clone_directory_identity
+        ):
+            self._clone_directory.rmdir()
+
+    def __exit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: object,
+    ) -> Literal[False]:
+        try:
+            self._cleanup_owned_files()
+        except OSError as cleanup_error:
+            if exception is not None:
+                raise cleanup_error from exception
+            raise
+        finally:
+            self._active = False
+        return False
+
+
 def _check_cli(source_path: Path, dest_dir: Path) -> int:
     try:
         report = _measure_clone_headroom(
@@ -286,7 +531,17 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
             min_reserve_bytes=DEFAULT_MIN_RESERVE_BYTES,
         )
     except (OSError, ValueError) as exc:
-        print(json.dumps({"allowed": False, "error": str(exc)}, separators=(",", ":")))
+        print(
+            json.dumps(
+                {
+                    "allowed": False,
+                    "suggested_mode": "apfs_readonly",
+                    "error": str(exc),
+                    "modes": {},
+                },
+                separators=(",", ":"),
+            )
+        )
         return 2
 
     try:
@@ -295,22 +550,50 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
     except (OSError, ValueError):
         path_allowed = False
 
-    allowed = path_allowed and report.free_bytes >= report.required_bytes
+    backup_allowed = path_allowed and report.free_bytes >= report.required_bytes
+    apfs_report = _measure_apfs_clone_headroom(
+        source_path,
+        dest_dir,
+        min_reserve_bytes=DEFAULT_APFS_MIN_RESERVE_BYTES,
+    )
+    wal_issue = _active_wal_issue(source_path)
+    apfs_allowed = (
+        path_allowed
+        and apfs_report.free_bytes >= apfs_report.required_bytes
+        and wal_issue is None
+    )
     payload = {
-        "allowed": allowed,
+        # Keep the original top-level fields, now reflecting the recommended mode.
+        "allowed": apfs_allowed,
+        "suggested_mode": "apfs_readonly",
         "free_bytes": report.free_bytes,
         "source_bytes": report.source_bytes,
-        "required_bytes": report.required_bytes,
-        "shortfall_bytes": report.shortfall_bytes,
+        "required_bytes": apfs_report.required_bytes,
+        "shortfall_bytes": apfs_report.shortfall_bytes,
+        "modes": {
+            "backup": {
+                "allowed": backup_allowed,
+                "required_bytes": report.required_bytes,
+                "shortfall_bytes": report.shortfall_bytes,
+            },
+            "apfs_readonly": {
+                "allowed": apfs_allowed,
+                "required_bytes": apfs_report.required_bytes,
+                "shortfall_bytes": apfs_report.shortfall_bytes,
+                **({"error": wal_issue} if wal_issue is not None else {}),
+            },
+        },
     }
     print(json.dumps(payload, separators=(",", ":")))
-    return 0 if allowed else 1
+    return 0 if apfs_allowed else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    check_parser = subparsers.add_parser("check", help="read-only clone headroom preflight")
+    check_parser = subparsers.add_parser(
+        "check", help="compare backup and APFS read-only clone headroom"
+    )
     check_parser.add_argument("--source", type=Path, required=True)
     check_parser.add_argument("--dest", type=Path, required=True)
     args = parser.parse_args(argv)

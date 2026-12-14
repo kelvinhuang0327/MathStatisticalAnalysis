@@ -66,7 +66,11 @@ _TITLE_HINT: Final = re.compile(r"排行|成功率|ranking|success", re.IGNORECA
 _ACCEPTANCE_SUBJECT: Final = re.compile(r"真實資料驗收|real[- ]data acceptance", re.IGNORECASE)
 _ACCEPTANCE_PASSED: Final = re.compile(r"通過|\bpass(?:ed)?\b", re.IGNORECASE)
 _ACCEPTANCE_PENDING: Final = re.compile(
-    r"未通過|未完成|未過|尚未|待|not run|\bfail|\bpending\b|\bnot\b", re.IGNORECASE
+    r"未通過|未完成|未過|未執行|尚未|待|not run|not performed|\bfail|\bpending\b|\bnot\b",
+    re.IGNORECASE,
+)
+_ACCEPTANCE_EXAMPLE_PREFIX: Final = re.compile(
+    r"^\s*(?:>|(?:範例|模板|example|template)\s*[:：])", re.IGNORECASE
 )
 
 # Only these endpoints may be read; each is a GET-only listing.
@@ -121,6 +125,8 @@ class PullRequest:
     labels: tuple[str, ...]
     body: str
     url: str
+    changed_files: int | None = None
+    changed_files_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,8 @@ class ChangedFile:
 class Impact:
     affects: bool
     reasons: tuple[str, ...]
+    files_complete: bool = True
+    empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,6 +162,7 @@ class PrState:
 class Verdict(StrEnum):
     MISMATCH = "不一致"
     NEEDS_CONFIRMATION = "需確認驗收"
+    NEEDS_FILE_REVIEW = "需確認檔案清單"
     OWNER_AUTO_MERGE = "待 Owner 開自動合併"
     CONSISTENT = "一致"
 
@@ -224,12 +233,17 @@ def classify_impact(
         if len(path_hits) > len(shown):
             shown.append(f"另有 {len(path_hits) - len(shown)} 個檔案")
         reasons.extend(shown)
+    empty = not files and files_complete
     if not files_complete:
-        reasons.append(f"變更檔案超過 {FILES_LIST_LIMIT} 個無法全部讀取，保守視為改動成功率或排行")
+        reasons.append("變更檔案清單不完整或與 PR 宣告數不符；無法判斷改動範圍")
     if reasons:
-        return Impact(True, tuple(reasons))
-    if not files:
-        return Impact(False, ("沒有檔案變更",))
+        return Impact(True, tuple(reasons), files_complete=files_complete, empty=empty)
+    if empty:
+        return Impact(
+            False,
+            ("變更檔案為零；請確認資料交付及是否為空 PR，不建議變更狀態或自動合併",),
+            empty=True,
+        )
     note = (
         f"{len(files)} 個變更檔案都不在成功率／排行路徑"
         "（測試、文件、tools、新增研究模組或其他產品程式）"
@@ -240,15 +254,26 @@ def classify_impact(
 
 
 def claims_real_data_acceptance(body: str) -> bool:
-    """True when a line of the PR body reports real-data acceptance as passed."""
+    """Accept only an unquoted, unambiguous positive real-data claim."""
+    positive = False
+    fence: str | None = None
     for line in body.splitlines():
-        if (
-            _ACCEPTANCE_SUBJECT.search(line)
-            and _ACCEPTANCE_PASSED.search(line)
-            and not _ACCEPTANCE_PENDING.search(line)
-        ):
-            return True
-    return False
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            fence = None if fence == marker else (marker if fence is None else fence)
+            continue
+        if fence is not None:
+            continue
+        if _ACCEPTANCE_EXAMPLE_PREFIX.search(line):
+            continue
+        if not _ACCEPTANCE_SUBJECT.search(line):
+            continue
+        if _ACCEPTANCE_PENDING.search(line):
+            return False
+        if _ACCEPTANCE_PASSED.search(line):
+            positive = True
+    return positive
 
 
 def _is_tagged(title: str) -> bool:
@@ -262,6 +287,22 @@ def evaluate(pr: PullRequest, impact: Impact) -> Finding:
     ready = PrState(draft=False, tagged=False, auto_merge=True)
     pending = PrState(draft=True, tagged=True, auto_merge=False)
     reasons = list(impact.reasons)
+
+    if not impact.files_complete or impact.empty:
+        reasons.insert(
+            0,
+            "檔案清單為空或不完整，先人工確認實際變更；不建議工具修改 PR 狀態或自動合併",
+        )
+        return Finding(
+            number=pr.number,
+            title=pr.title,
+            url=pr.url,
+            verdict=Verdict.NEEDS_FILE_REVIEW,
+            current=current,
+            suggested=current,
+            affects=impact.affects,
+            reasons=tuple(reasons),
+        )
 
     needs_confirmation = False
     if not impact.affects:
@@ -337,6 +378,7 @@ def _parse_pull(value: object) -> PullRequest:
     title = row.get("title")
     body = row.get("body")
     url = row.get("html_url")
+    changed_files = row.get("changed_files")
     return PullRequest(
         number=number,
         title=title if isinstance(title, str) else "",
@@ -345,6 +387,8 @@ def _parse_pull(value: object) -> PullRequest:
         labels=tuple(labels),
         body=body if isinstance(body, str) else "",
         url=url if isinstance(url, str) else "",
+        changed_files=changed_files if type(changed_files) is int else None,
+        changed_files_valid="changed_files" not in row or type(changed_files) is int,
     )
 
 
@@ -372,20 +416,45 @@ def list_changed_files(
         reader, f"repos/{repo}/pulls/{number}/files", "changed file list", limit=FILES_LIST_LIMIT
     )
     files: list[ChangedFile] = []
+    valid = True
     for value in rows:
-        row = _as_dict(value, "changed file")
+        if not isinstance(value, dict):
+            valid = False
+            continue
+        row = cast(dict[str, object], value)
         path = row.get("filename")
         status = row.get("status")
-        if isinstance(path, str):
-            files.append(ChangedFile(path, status if isinstance(status, str) else "modified"))
-    return files, len(rows) < FILES_LIST_LIMIT
+        if not isinstance(path, str) or not path.strip() or not isinstance(status, str):
+            valid = False
+            continue
+        files.append(ChangedFile(path, status))
+    return files, len(rows) < FILES_LIST_LIMIT and valid
 
 
 def collect_findings(reader: GitHubReader, repo: str = DEFAULT_REPO) -> list[Finding]:
     findings: list[Finding] = []
     for pr in list_open_pulls(reader, repo):
-        files, complete = list_changed_files(reader, repo, pr.number)
+        file_error: str | None = None
+        try:
+            files, complete = list_changed_files(reader, repo, pr.number)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            files, complete = [], False
+            file_error = f"無法讀取變更檔案清單：{exc}"
+        if not pr.changed_files_valid:
+            complete = False
+            file_error = "PR 的 changed_files 宣告欄位格式無效"
+        elif pr.changed_files is not None and pr.changed_files != len(files):
+            complete = False
+            file_error = (
+                f"PR 宣告 {pr.changed_files} 個檔案，檔案 API 回傳 {len(files)} 個"
+            )
         impact = classify_impact(files, labels=pr.labels, title=pr.title, files_complete=complete)
+        if file_error is not None:
+            impact = Impact(
+                impact.affects,
+                (*impact.reasons, file_error),
+                files_complete=False,
+            )
         findings.append(evaluate(pr, impact))
     return findings
 

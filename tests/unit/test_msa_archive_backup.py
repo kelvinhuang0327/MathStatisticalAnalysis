@@ -75,6 +75,35 @@ def _file_state(root: Path) -> dict[str, tuple[int, bytes]]:
     }
 
 
+def _preview_fixture(tmp_path: Path, candidates: dict[str, int]) -> Path:
+    backups = tmp_path / "data" / "databases" / "backups"
+    backups.mkdir(parents=True)
+    (backups / archive_tool.ARCHIVE_INDEX_NAME).write_text(
+        json.dumps({"entries": []}), encoding="utf-8"
+    )
+    for name, logical_bytes in candidates.items():
+        (backups / name).write_bytes(b"x" * logical_bytes)
+    return backups
+
+
+def _add_preview_ratio_sample(
+    backups: Path, *, original_bytes: int, archive_bytes: int
+) -> None:
+    archive_name = "ratio-sample.sqlite3.gz"
+    (backups / archive_name).write_bytes(b"g" * archive_bytes)
+    index_path = backups / archive_tool.ARCHIVE_INDEX_NAME
+    index = json.loads(index_path.read_text("utf-8"))
+    index["entries"].append(
+        {
+            "original_path": "data/databases/backups/ratio-sample.sqlite3",
+            "original_bytes": original_bytes,
+            "archive_path": f"data/databases/backups/{archive_name}",
+            "archive_bytes": archive_bytes,
+        }
+    )
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+
 def test_y_archives_verifies_indexes_sidecar_and_moves_source_to_trash(
     tmp_path: Path,
 ) -> None:
@@ -222,33 +251,175 @@ def test_insufficient_space_is_rejected_without_changes(tmp_path: Path) -> None:
     assert "insufficient free space" in output.getvalue()
 
 
-def test_preview_lists_only_first_level_and_estimates_using_index_ratio(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_preview_distinguishes_logical_savings_from_shared_private_space(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backups, _trash, _payload = _fixture_dirs(tmp_path)
-    index_path = backups / archive_tool.ARCHIVE_INDEX_NAME
-    index = json.loads(index_path.read_text("utf-8"))
-    index["entries"].append(
-        {
-            "original_path": "data/databases/backups/older.sqlite3",
-            "original_bytes": 1000,
-            "archive_path": "data/databases/backups/older.sqlite3.gz",
-            "archive_bytes": 200,
-        }
+    backups = _preview_fixture(tmp_path, {"source.sqlite3": 1000})
+    _add_preview_ratio_sample(backups, original_bytes=1000, archive_bytes=162)
+
+    def all_shared(_path: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(archive_tool, "private_size_for_path", all_shared)
+    before = _file_state(backups)
+
+    return_code = archive_tool.preview(backups)
+
+    output = capsys.readouterr().out
+    legacy_logical_release_claim = 1000 - int(1000 * 0.162)
+    assert legacy_logical_release_claim == 838
+    assert return_code == 0
+    assert "Estimated logical savings for eligible candidates:" in output
+    assert "838 bytes" in output
+    assert "Estimated new .gz output: approximately 162.00 B (162 bytes)." in output
+    assert "0.00 B (0 bytes) across 1 known file(s)" in output
+    assert "Current candidate APFS private bytes minus estimated new .gz bytes:" in output
+    assert "-162 bytes" in output
+    assert "Estimated space released" not in output
+    assert "APFS shared-block release timing cannot be predicted" in output
+    assert _file_state(backups) == before
+    assert not (backups / "source.sqlite3.gz").exists()
+
+
+@pytest.mark.parametrize(
+    ("private_sizes", "expected_private", "expected_net"),
+    [
+        ({"first.sqlite3": 0, "second.sqlite3": 25}, 25, -35),
+        ({"first.sqlite3": 100, "second.sqlite3": 200}, 300, 240),
+    ],
+    ids=["partially-shared", "fully-private"],
+)
+def test_preview_sums_injected_private_sizes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    private_sizes: dict[str, int],
+    expected_private: int,
+    expected_net: int,
+) -> None:
+    backups = _preview_fixture(
+        tmp_path, {"first.sqlite3": 100, "second.sqlite3": 200}
     )
-    index_path.write_text(json.dumps(index), encoding="utf-8")
-    (backups / "older.sqlite3.gz").write_bytes(b"existing gzip")
-    (backups / "_quarantine_old").mkdir()
-    (backups / "_quarantine_old" / "hidden.sqlite3").write_bytes(b"hidden")
+    _add_preview_ratio_sample(backups, original_bytes=1000, archive_bytes=200)
+    def injected_private_size(path: Path) -> int:
+        return private_sizes[path.name]
+
+    monkeypatch.setattr(archive_tool, "private_size_for_path", injected_private_size)
+    before = _file_state(backups)
 
     return_code = archive_tool.preview(backups)
 
     output = capsys.readouterr().out
     assert return_code == 0
-    assert "sample.sqlite3 |" in output
-    assert "hidden.sqlite3" not in output
-    assert "Estimated space released" in output
-    assert "estimated gzip/original ratio 20.0%" in output
+    assert f"({expected_private} bytes) across 2 known file(s)" in output
+    assert "2 known, 0 unknown of 2 eligible candidate(s)" in output
+    assert "Estimated new .gz output: approximately 60.00 B (60 bytes)." in output
+    assert f"({expected_net} bytes)" in output
+    assert _file_state(backups) == before
+    assert not (backups / "first.sqlite3.gz").exists()
+    assert not (backups / "second.sqlite3.gz").exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "failure_name"),
+    [
+        (OSError("private size is not supported"), "OSError"),
+        (PermissionError("private size is not readable"), "PermissionError"),
+    ],
+    ids=["unsupported-apfs", "permission-error"],
+)
+def test_preview_keeps_private_size_failures_unknown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: OSError,
+    failure_name: str,
+) -> None:
+    backups = _preview_fixture(
+        tmp_path, {"shared.sqlite3": 100, "unreadable.sqlite3": 200}
+    )
+    _add_preview_ratio_sample(backups, original_bytes=1000, archive_bytes=200)
+
+    def injected_private_size(path: Path) -> int:
+        if path.name == "unreadable.sqlite3":
+            raise failure
+        return 0
+
+    monkeypatch.setattr(archive_tool, "private_size_for_path", injected_private_size)
+    before = _file_state(backups)
+
+    return_code = archive_tool.preview(backups)
+
+    output = capsys.readouterr().out
+    assert return_code == 0
+    assert "0.00 B (0 bytes) across 1 known file(s)" in output
+    assert "1 known, 1 unknown of 2 eligible candidate(s)" in output
+    assert (
+        "failures were left unknown, not treated as zero or replaced with logical bytes"
+        in output
+    )
+    assert f"{failure_name}: 1" in output
+    assert "Current candidate APFS private bytes minus estimated new .gz bytes:" not in output
+    assert _file_state(backups) == before
+    assert not (backups / "shared.sqlite3.gz").exists()
+    assert not (backups / "unreadable.sqlite3.gz").exists()
+
+
+def test_preview_reports_gzip_estimates_unavailable_without_ratio_samples(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backups = _preview_fixture(tmp_path, {"shared.sqlite3": 300})
+
+    def all_shared(_path: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(archive_tool, "private_size_for_path", all_shared)
+    before = _file_state(backups)
+
+    return_code = archive_tool.preview(backups)
+
+    output = capsys.readouterr().out
+    assert return_code == 0
+    assert "0.00 B (0 bytes) across 1 known file(s)" in output
+    assert "no existing gzip/original size ratio is available" in output
+    assert "Estimated new .gz output and pre-write free-space requirement are unavailable" in output
+    assert "Current candidate APFS private bytes minus estimated new .gz bytes:" not in output
+    assert _file_state(backups) == before
+    assert not (backups / "shared.sqlite3.gz").exists()
+
+
+def test_preview_excludes_candidates_with_existing_gzip_from_private_totals(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backups = _preview_fixture(
+        tmp_path, {"archived.sqlite3": 1000, "new.sqlite3": 100}
+    )
+    (backups / "archived.sqlite3.gz").write_bytes(b"g" * 200)
+    queried: list[str] = []
+
+    def injected_private_size(path: Path) -> int:
+        queried.append(path.name)
+        return 0
+
+    monkeypatch.setattr(archive_tool, "private_size_for_path", injected_private_size)
+    before = _file_state(backups)
+
+    return_code = archive_tool.preview(backups)
+
+    output = capsys.readouterr().out
+    assert return_code == 0
+    assert queried == ["new.sqlite3"]
+    assert "1 known, 0 unknown of 1 eligible candidate(s)" in output
+    assert "Estimated new .gz output: approximately 20.00 B (20 bytes)." in output
+    assert "archived.sqlite3 |" in output
+    assert _file_state(backups) == before
+    assert not (backups / "new.sqlite3.gz").exists()
 
 
 def _relative_path(name: str) -> str:

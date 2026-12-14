@@ -46,6 +46,7 @@ class WorktreeState:
 
 
 ProcessProbe = Callable[[Path], tuple[list[int] | None, str]]
+TRUSTED_NO_ACTIVE_PROCESSES = "trusted_no_active_processes"
 
 
 def discover_project_roots() -> tuple[Path, Path]:
@@ -141,10 +142,33 @@ def collect_worktrees(project_root: Path) -> tuple[list[WorktreeState], bool]:
 
 
 def probe_active_processes(directory: Path) -> tuple[list[int] | None, str]:
-    """Use lsof read-only; ``None`` means process ownership could not be checked."""
+    """Use lsof read-only; an empty result cannot prove process ownership is clear."""
     lsof = shutil.which("lsof")
     if lsof is None:
         return None, "lsof_unavailable"
+
+    def observed_pids(output: str | bytes | None) -> tuple[list[int], bool]:
+        if output is None:
+            return [], True
+        if isinstance(output, bytes):
+            try:
+                text = output.decode("ascii")
+            except UnicodeDecodeError:
+                return [], False
+        else:
+            text = output
+        if not text:
+            return [], True
+        lines = text.splitlines()
+        complete_output = text.endswith(("\n", "\r"))
+        if not lines or not complete_output or any(not line.isdecimal() for line in lines):
+            valid = [int(line) for line in lines if line.isdecimal()]
+            return sorted({pid for pid in valid if pid > 0}), False
+        pids = [int(line) for line in lines]
+        if any(pid <= 0 for pid in pids):
+            return sorted({pid for pid in pids if pid > 0}), False
+        return sorted(set(pids)), True
+
     try:
         result = subprocess.run(
             [lsof, "-nP", "-t", "+D", str(directory)],
@@ -153,22 +177,28 @@ def probe_active_processes(directory: Path) -> tuple[list[int] | None, str]:
             text=True,
             timeout=5,
         )
-    except subprocess.TimeoutExpired:
-        return None, "lsof_timeout"
+    except subprocess.TimeoutExpired as exc:
+        pids, _ = observed_pids(exc.stdout)
+        return pids or None, "lsof_timeout"
     except OSError:
         return None, "lsof_error"
-    if result.returncode not in (0, 1):
-        return None, "lsof_error"
-    if result.returncode == 1 and result.stderr.strip():
-        return None, "lsof_error"
-    pids = sorted({int(line) for line in result.stdout.splitlines() if line.strip().isdigit()})
-    return pids, "checked"
+    pids, parse_complete = observed_pids(result.stdout)
+    if result.returncode != 0:
+        return pids or None, "lsof_nonzero"
+    if result.stderr.strip():
+        return pids or None, "lsof_warning"
+    if not parse_complete:
+        return pids or None, "lsof_parse_incomplete"
+    if pids:
+        return pids, "active_pid_observed"
+    return None, "empty_result_unverified"
 
 
-def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str]]:
-    """List regular files recursively without following symlinks."""
+def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str], int]:
+    """List regular files and manifests without following symlinks."""
     files: list[tuple[Path, int]] = []
     errors: list[str] = []
+    merge_pending_count = 0
     pending = [root]
     while pending:
         directory = pending.pop()
@@ -176,16 +206,23 @@ def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str]]:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     try:
+                        if entry.name == "MERGE_PENDING.json":
+                            merge_pending_count += 1
+                        if entry.is_symlink():
+                            errors.append(f"{entry.path}: SymlinkNotFollowed")
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(Path(entry.path))
                         elif entry.is_file(follow_symlinks=False):
                             size = entry.stat(follow_symlinks=False).st_size
                             files.append((Path(entry.path), size))
+                        else:
+                            errors.append(f"{entry.path}: UnsupportedEntryType")
                     except OSError as exc:
                         errors.append(f"{entry.path}: {type(exc).__name__}")
         except OSError as exc:
             errors.append(f"{directory}: {type(exc).__name__}")
-    return files, errors
+    return files, errors, merge_pending_count
 
 
 def _worktree_for(directory: Path, worktrees: list[WorktreeState]) -> WorktreeState | None:
@@ -204,6 +241,8 @@ def inspect_scratch(
     worktree_inventory_known: bool = True,
 ) -> dict[str, Any]:
     """Return a JSON-compatible report without writing to any inspected path."""
+    if scratch_root.is_symlink():
+        raise OSError(f"scratch root is a symlink: {scratch_root}")
     scratch_root = scratch_root.resolve()
     if worktrees is None:
         if project_root is None:
@@ -226,6 +265,9 @@ def inspect_scratch(
     oversized_files: list[dict[str, Any]] = []
     oversized_directories: list[dict[str, Any]] = []
     scan_errors: list[str] = []
+    merge_pending_manifest_count = 0
+    merge_pending_top_level_directories: set[str] = set()
+    manifest_scan_complete = True
     try:
         with os.scandir(scratch_root) as entries:
             top_entries = list(entries)
@@ -234,10 +276,21 @@ def inspect_scratch(
 
     for entry in top_entries:
         try:
+            if entry.name == "MERGE_PENDING.json":
+                merge_pending_manifest_count += 1
+            if entry.is_symlink():
+                scan_errors.append(f"{entry.path}: SymlinkNotFollowed")
+                manifest_scan_complete = False
+                continue
             if entry.is_dir(follow_symlinks=False):
                 directory = Path(entry.path).resolve()
-                files, errors = _regular_files(directory)
+                files, errors, merge_pending_count = _regular_files(directory)
                 scan_errors.extend(errors)
+                merge_pending_manifest_count += merge_pending_count
+                if merge_pending_count:
+                    merge_pending_top_level_directories.add(str(directory))
+                if errors:
+                    manifest_scan_complete = False
                 total_bytes = sum(size for _, size in files)
                 largest = max(files, key=lambda item: (item[1], str(item[0])), default=None)
                 over_files = [(path, size) for path, size in files if size > threshold_bytes]
@@ -256,29 +309,34 @@ def inspect_scratch(
                 tree = _worktree_for(directory, worktrees)
                 if tree is None:
                     worktree_status = "unassociated"
-                    unmerged_worktree = False
                 elif tree.merged_into_main is None or tree.working_tree_clean is None:
                     worktree_status = "unknown"
-                    unmerged_worktree = True
                 elif not tree.merged_into_main:
                     worktree_status = "unmerged"
-                    unmerged_worktree = True
                 elif not tree.working_tree_clean:
                     worktree_status = "dirty"
-                    unmerged_worktree = True
                 else:
                     worktree_status = "merged"
-                    unmerged_worktree = False
                 scan_complete = not any(
                     error == f"{directory}" or error.startswith(f"{directory}/") for error in errors
                 )
-                candidate = (
-                    scan_complete
-                    and active_pids == []
-                    and process_status == "checked"
-                    and worktree_inventory_known
-                    and not unmerged_worktree
-                )
+                exclusion_reasons: list[str] = []
+                if merge_pending_count:
+                    exclusion_reasons.append("merge_pending_manifest")
+                if not scan_complete:
+                    exclusion_reasons.append("scan_incomplete")
+                if active_pids:
+                    exclusion_reasons.append("active_process")
+                elif (
+                    active_pids is None
+                    or process_status != TRUSTED_NO_ACTIVE_PROCESSES
+                ):
+                    exclusion_reasons.append("process_status_unknown")
+                if not worktree_inventory_known or worktree_status == "unknown":
+                    exclusion_reasons.append("worktree_status_unknown")
+                elif worktree_status in {"unmerged", "dirty"}:
+                    exclusion_reasons.append(f"worktree_{worktree_status}")
+                candidate = not exclusion_reasons
                 oversized_directories.append(
                     {
                         "path": str(directory),
@@ -298,10 +356,12 @@ def inspect_scratch(
                             path.suffix.lower() in SQLITE_SUFFIXES for path, _ in files
                         ),
                         "scan_complete": scan_complete,
+                        "merge_pending_manifest_count": merge_pending_count,
                         "active_pids": active_pids,
                         "process_check": process_status,
                         "worktree_status": worktree_status,
                         "cleanup_candidate": candidate,
+                        "cleanup_exclusion_reasons": exclusion_reasons,
                     }
                 )
             elif entry.is_file(follow_symlinks=False):
@@ -316,8 +376,12 @@ def inspect_scratch(
                             "suspected_sqlite": path.suffix.lower() in SQLITE_SUFFIXES,
                         }
                     )
+            else:
+                scan_errors.append(f"{entry.path}: UnsupportedEntryType")
+                manifest_scan_complete = False
         except OSError as exc:
             scan_errors.append(f"{entry.path}: {type(exc).__name__}")
+            manifest_scan_complete = False
 
     oversized_files.sort(key=lambda item: (-item["size_bytes"], item["path"]))
     oversized_directories.sort(key=lambda item: (-item["total_bytes"], item["path"]))
@@ -335,6 +399,9 @@ def inspect_scratch(
         "oversized_subdirectory_count": len(oversized_directories),
         "cleanup_candidates": candidates,
         "cleanup_candidate_count": len(candidates),
+        "merge_pending_manifest_count": merge_pending_manifest_count,
+        "merge_pending_top_level_directory_count": len(merge_pending_top_level_directories),
+        "manifest_scan_complete": manifest_scan_complete,
         "worktree_inventory_known": worktree_inventory_known,
         "scan_errors": scan_errors,
     }
@@ -507,13 +574,16 @@ def _format_text(report: dict[str, Any]) -> str:
         f"oversized_files: {report['oversized_file_count']}",
         f"oversized_subdirectories: {report['oversized_subdirectory_count']}",
         f"cleanup_candidates: {report['cleanup_candidate_count']}",
+        f"merge_pending_manifests: {report['merge_pending_manifest_count']}",
+        f"manifest_scan_complete: {report['manifest_scan_complete']}",
     ]
     details = report["oversized_subdirectories"]
     shown = details[:14]
     lines.extend(
         f"- {item['path']} bytes={item['total_bytes']} max={item['maximum_file']} "
         f"sqlite={item['suspected_sqlite']} process={item['process_check']} "
-        f"worktree={item['worktree_status']} candidate={item['cleanup_candidate']}"
+        f"worktree={item['worktree_status']} candidate={item['cleanup_candidate']} "
+        f"excluded={','.join(item['cleanup_exclusion_reasons']) or 'none'}"
         for item in shown
     )
     if len(details) > len(shown):
@@ -567,6 +637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             database,
             threshold_bytes,
             project_root=project_root,
+            process_probe=probe_active_processes,
         )
         if args.write_list is not None:
             _write_candidate_list(args.write_list, report["cleanup_candidates"])

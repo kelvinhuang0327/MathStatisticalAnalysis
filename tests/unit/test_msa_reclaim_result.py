@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import cast
+
+import pytest
+from tools import msa_reclaim_result as report
+
+START = "2026-12-14T00:00:00+00:00"
+UNTIL = "2026-12-15T00:00:00+00:00"
+
+
+def _record(
+    target: str,
+    timestamp: str,
+    result: str,
+    *,
+    action: str = "trash_file",
+    size: int | None = 100,
+    private: int | None = 40,
+) -> dict[str, object]:
+    return {
+        "timestamp": timestamp,
+        "target": target,
+        "result": result,
+        "action": action,
+        "size_bytes": size,
+        "private_size_bytes": private,
+        "reason": "synthetic reason must not appear in output",
+    }
+
+
+def _write_jsonl(path: Path, records: Sequence[dict[str, object] | str]) -> None:
+    lines = [item if isinstance(item, str) else json.dumps(item) for item in records]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _run(
+    targets: list[Path],
+    log: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    start: str = START,
+    until: str = UNTIL,
+) -> tuple[int, dict[str, object], str]:
+    argv: list[str] = []
+    for target_path in targets:
+        argv.extend(["--targets", str(target_path)])
+    argv.extend(["--log", str(log), "--from", start, "--until", until, "--json"])
+    code = report.main(argv)
+    captured = capsys.readouterr()
+    return code, cast(dict[str, object], json.loads(captured.out)), captured.out
+
+
+def _target_row(payload: dict[str, object], index: int = 0) -> dict[str, object]:
+    rows = payload["targets"]
+    assert isinstance(rows, list)
+    typed_rows = cast(list[object], rows)
+    row = typed_rows[index]
+    assert isinstance(row, dict)
+    return cast(dict[str, object], row)
+
+
+def _disposition_counts(payload: dict[str, object]) -> dict[str, int]:
+    counts = payload["disposition_counts"]
+    assert isinstance(counts, dict)
+    typed_counts = cast(dict[str, object], counts)
+    assert all(
+        isinstance(value, int) and not isinstance(value, bool) for value in typed_counts.values()
+    )
+    return cast(dict[str, int], typed_counts)
+
+
+def test_duplicate_targets_across_batches_count_once_and_keep_memberships(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = tmp_path / "first-targets.txt"
+    second = tmp_path / "second-targets.txt"
+    log = tmp_path / "actions.jsonl"
+    first.write_text("/synthetic/shared\n/synthetic/one\n", encoding="utf-8")
+    second.write_text("/synthetic/shared\n/synthetic/two\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [_record("/synthetic/shared", "2026-12-14T08:00:00+00:00", "MOVED_TO_TRASH")],
+    )
+
+    code, payload, _ = _run([first, second], log, capsys)
+
+    assert code == 1
+    assert payload["batch_count"] == 2
+    assert payload["input_target_rows"] == 4
+    assert payload["unique_target_count"] == 3
+    assert payload["duplicate_target_rows"] == 1
+    assert payload["observed_action_count"] == 1
+    assert payload["disposition_counts"] == {
+        "NOT_OBSERVED": 2,
+        "MOVED_TO_TRASH": 1,
+    }
+    assert _target_row(payload)["batch_memberships"] == [1, 2]
+
+
+def test_success_then_later_preview_preserves_history_and_marks_recreation_ambiguous(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    path = "/sensitive/path-do-not-print"
+    targets.write_text(f"{path}\n{path}\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record(path, "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY"),
+            _record(path, "2026-12-14T09:00:00+00:00", "MOVED_TO_TRASH"),
+            _record(path, "2026-12-14T10:00:00+00:00", "PREVIEW_ONLY"),
+        ],
+    )
+
+    code, payload, output = _run([targets], log, capsys)
+
+    assert code == 1
+    assert payload["unique_target_count"] == 1
+    assert payload["duplicate_target_rows"] == 1
+    assert payload["observed_action_count"] == 3
+    assert payload["disposition_counts"] == {"AMBIGUOUS_AFTER_OR_MULTIPLE_SUCCESS": 1}
+    assert payload["physical_reclaimed_bytes"] is None
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+    assert path not in output
+    assert "synthetic reason" not in output
+    row = _target_row(payload)
+    assert row["historical_success_count"] == 1
+    assert row["result_counts"] == {"MOVED_TO_TRASH": 1, "PREVIEW_ONLY": 2}
+    assert row["last_preview_result"] == "PREVIEW_ONLY"
+
+
+def test_failure_then_single_success_keeps_all_events_without_double_counting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/item\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record("/synthetic/item", "2026-12-14T08:00:00+00:00", "EXECUTION_FAILED"),
+            _record(
+                "/synthetic/item",
+                "2026-12-14T09:00:00+00:00",
+                "WORKTREE_REMOVED",
+                action="worktree_remove",
+            ),
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    assert payload["observed_action_count"] == 2
+    assert payload["disposition_counts"] == {"WORKTREE_REMOVED": 1}
+    assert _target_row(payload)["result_counts"] == {
+        "EXECUTION_FAILED": 1,
+        "WORKTREE_REMOVED": 1,
+    }
+
+
+def test_multiple_successes_for_same_exact_target_are_ambiguous(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/rebuilt\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record("/synthetic/rebuilt", "2026-12-14T08:00:00+00:00", "MOVED_TO_TRASH"),
+            _record("/synthetic/rebuilt", "2026-12-14T12:00:00+00:00", "MOVED_TO_TRASH"),
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 1
+    assert _target_row(payload)["historical_success_count"] == 2
+    assert _target_row(payload)["ambiguous"] is True
+    assert payload["disposition_counts"] == {"AMBIGUOUS_AFTER_OR_MULTIPLE_SUCCESS": 1}
+
+
+def test_timezone_half_open_window_and_unsorted_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/boundary\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record("/synthetic/boundary", "2026-12-15T02:00:00+02:00", "EXECUTION_FAILED"),
+            _record("/synthetic/boundary", "2026-12-14T10:00:00+02:00", "PREVIEW_ONLY"),
+            _record("/synthetic/boundary", "2026-12-14T00:00:00+00:00", "BLOCKED"),
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    assert payload["observed_action_count"] == 2
+    assert _target_row(payload)["result_counts"] == {"BLOCKED": 1, "PREVIEW_ONLY": 1}
+    assert _target_row(payload)["last_event_result"] == "PREVIEW_ONLY"
+
+
+def test_bad_rows_unknown_events_and_duplicate_log_rows_are_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/a\n/synthetic/b\n", encoding="utf-8")
+    valid = _record("/synthetic/a", "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY", private=None)
+    unknown = _record("/synthetic/b", "2026-12-14T08:00:00+00:00", "NEW_RESULT")
+    _write_jsonl(log, [valid, valid, unknown, "{broken"])
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 2
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["invalid_log_rows"] == 2
+    assert payload["duplicate_log_rows"] == 1
+    assert payload["observed_action_count"] == 1
+    assert payload["logical_size_known_target_count"] == 1
+    assert payload["logical_size_bytes_known_sum"] == 100
+    assert payload["private_size_known_target_count"] == 0
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("count", "result", "preview", "blocked"),
+    [
+        (25, "MOVED_TO_TRASH", 0, 0),
+        (9, "MOVED_TO_TRASH", 0, 0),
+        (29, "PREVIEW_ONLY", 29, 0),
+    ],
+)
+def test_four_canonical_batch_shapes_preserve_unique_denominators(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    count: int,
+    result: str,
+    preview: int,
+    blocked: int,
+) -> None:
+    targets = tmp_path / f"targets-{count}-{result}.txt"
+    log = tmp_path / f"log-{count}-{result}.jsonl"
+    names = [f"/synthetic/{count}-{index}" for index in range(count + blocked)]
+    targets.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    rows: list[dict[str, object]] = []
+    for index, name in enumerate(names):
+        event_result = "BLOCKED" if index >= count else result
+        rows.append(_record(name, "2026-12-14T08:00:00+00:00", event_result))
+    if preview:
+        rows = [_record(name, "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY") for name in names]
+    _write_jsonl(log, rows)
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    assert payload["unique_target_count"] == count + blocked
+    assert payload["observed_action_count"] == count + blocked
+    assert sum(_disposition_counts(payload).values()) == count + blocked
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+
+
+def test_preview_and_blocked_window_has_exact_10_plus_1_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    names = [f"/synthetic/window/{index}" for index in range(11)]
+    targets.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record(name, "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY" if i < 10 else "BLOCKED")
+            for i, name in enumerate(names)
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    assert payload["unique_target_count"] == 11
+    assert payload["disposition_counts"] == {"BLOCKED": 1, "PREVIEW_ONLY": 10}
+    assert payload["logical_size_known_target_count"] == 11
+    assert payload["private_size_known_target_count"] == 11
+
+
+def test_conflicting_measurements_at_same_timestamp_mark_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/conflict\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record("/synthetic/conflict", "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY", size=100),
+            _record("/synthetic/conflict", "2026-12-14T08:00:00+00:00", "BLOCKED", size=200),
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 1
+    assert payload["status"] == "INCOMPLETE"
+    assert _target_row(payload)["ambiguous"] is True
+
+
+def test_empty_target_list_is_not_reported_complete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("\n", encoding="utf-8")
+    log.write_text("", encoding="utf-8")
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 1
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["unique_target_count"] == 0

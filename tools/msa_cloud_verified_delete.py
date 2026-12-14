@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -743,6 +743,30 @@ def _open_reason(runtime: Runtime, path: Path) -> str | None:
     return None
 
 
+def _open_reasons(
+    runtime: Runtime, paths: Sequence[Path]
+) -> tuple[dict[str, str | None], str | None]:
+    """Query lsof in bounded batches so large previews do not spawn one process per file."""
+    lsof = shutil.which("lsof") or "lsof"
+    results: dict[str, str | None] = {str(path): None for path in paths}
+    for offset in range(0, len(paths), 256):
+        batch = paths[offset : offset + 256]
+        command = [lsof, "-nPw", "-F0n", "--", *[str(path) for path in batch]]
+        result = _runner(runtime)(command, cwd=runtime.repo, timeout=180)
+        if result.returncode not in {0, 1} or result.stderr.strip():
+            detail = result.stderr.strip() or f"lsof 結束碼 {result.returncode}"
+            return results, f"lsof 無法確認檔案狀態：{detail}"
+        opened = {
+            field[1:].strip()
+            for field in result.stdout.split("\0")
+            if field.startswith("n")
+        }
+        for path in batch:
+            if str(path) in opened:
+                results[str(path)] = "lsof 顯示檔案仍被開啟"
+    return results, None
+
+
 def _retained_clone_paths(runtime: Runtime) -> tuple[set[Path], str | None]:
     backup_runtime = msa_backup_retention.Runtime(
         root=runtime.repo,
@@ -878,6 +902,7 @@ def _assess(
     cloud_cache: dict[tuple[str, str | None], CloudBatch],
     environment_errors: tuple[str, ...],
     *,
+    open_reasons: Mapping[str, str | None] | None = None,
     refresh_cloud: bool = False,
 ) -> Decision:
     raw_path = record.get("path")
@@ -1056,7 +1081,12 @@ def _assess(
     wal_reason = _wal_shm_reason(path)
     if wal_reason:
         return Decision(False, target, path, "none", wal_reason, logical_bytes, private_bytes)
-    open_reason = _open_reason(runtime, path)
+    if open_reasons is None:
+        open_reason = _open_reason(runtime, path)
+    elif str(path) not in open_reasons:
+        open_reason = "lsof 未提供此檔案的檢查結果"
+    else:
+        open_reason = open_reasons[str(path)]
     if open_reason:
         return Decision(False, target, path, "none", open_reason, logical_bytes, private_bytes)
     cloud, cloud_error = _cloud_for_record(
@@ -1108,6 +1138,14 @@ def build_plan(runtime: Runtime, evidence_path: Path, category: str) -> Plan:
         cache,
         environment_errors,
     ) = _prepare_environment(runtime, rows)
+    preview_paths = [
+        Path(str(row["path"]))
+        for row in rows
+        if isinstance(row.get("path"), str) and Path(str(row["path"])).is_absolute()
+    ]
+    open_reasons, lsof_error = _open_reasons(runtime, preview_paths)
+    if lsof_error:
+        environment_errors = (*environment_errors, lsof_error)
     decisions = tuple(
         _assess(
             runtime,
@@ -1119,6 +1157,7 @@ def build_plan(runtime: Runtime, evidence_path: Path, category: str) -> Plan:
             references,
             cache,
             environment_errors,
+            open_reasons=open_reasons,
         )
         for row in rows
     )

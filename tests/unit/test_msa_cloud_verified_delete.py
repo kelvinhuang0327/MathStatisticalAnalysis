@@ -57,6 +57,13 @@ class FakeRunner:
                     return CompletedProcess(argv, 1, "", "missing")
                 return CompletedProcess(argv, 0, value, "")
         if argv[0].endswith("lsof") or argv[0] == "lsof":
+            if "-F0n" in argv:
+                paths = argv[argv.index("--") + 1 :]
+                opened = [path for path in paths if path in self.open_paths]
+                lsof_output = "".join(f"p123\0f3\0n{path}\0" for path in opened)
+                if opened:
+                    return CompletedProcess(argv, 0, lsof_output, "")
+                return CompletedProcess(argv, 1, "", "")
             target = argv[-1]
             if target in self.open_paths:
                 return CompletedProcess(argv, 0, f"python {target}\n", "")
@@ -270,6 +277,33 @@ def test_eligible_cloud_verified_file_is_allowed(tmp_path: Path) -> None:
     assert len(decisions) == 1
     assert decisions[0].allowed is True
     assert decisions[0].path == path
+
+
+def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    records: list[dict[str, object]] = []
+    catalog_rows: list[tuple[dict[str, str], str, str, dict[str, object]]] = []
+    for name in ("first.sqlite3", "second.sqlite3"):
+        path = runtime.databases_root / "legacy" / "group" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode("utf-8"))
+        catalog_rows.append(_catalog_row(path, runtime))
+        records.append(_record(path, runtime))
+    _add_cloud(runner, "MSADBBK-20261214", catalog_rows)
+    evidence = tmp_path / "two-candidates.jsonl"
+    _write_evidence(evidence, records)
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    lsof_calls = [call for call in runner.calls if call[0].endswith("lsof") and "-F0n" in call]
+    assert len(decisions) == 2
+    assert all(decision.allowed for decision in decisions)
+    assert len(lsof_calls) == 1
+    assert set(lsof_calls[0][lsof_calls[0].index("--") + 1 :]) == {
+        str(runtime.databases_root / "legacy" / "group" / "first.sqlite3"),
+        str(runtime.databases_root / "legacy" / "group" / "second.sqlite3"),
+    }
 
 
 @pytest.mark.parametrize(

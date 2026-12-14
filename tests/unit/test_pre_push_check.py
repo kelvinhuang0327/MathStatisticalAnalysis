@@ -253,6 +253,62 @@ def test_pre_push_check_reports_all_missing_tool_locations(tmp_path: Path) -> No
     assert "PATH (command -v): missing executable(s): ruff pyright python" in output
 
 
+def test_pre_push_check_hints_pure_data_delivery_for_empty_branch_diff(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repository, "commit", "--allow-empty", "-m", "empty delivery commit")
+
+    result = _run_script(repository, "tools/pre_push_check.sh")
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "No committed file changes relative to origin/main." in output
+    assert "If this is a pure-data task, do not open a PR or push an empty commit." in output
+    assert (
+        "Deliver the task-local _scratch database and verification results to the Owner."
+        in output
+    )
+    assert "tools/msa_merge.py --source <scratch DB>" in output
+    assert "This local hint does not block empty PRs created by other clients." in output
+    assert "Checking " not in output
+    assert "Pyright mode:" not in output
+
+
+def test_pre_push_check_reports_total_diff_query_failure(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_bin = tmp_path / "fake-git"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        "previous=\n"
+        "for argument in \"$@\"; do\n"
+        "    if [ \"$previous\" = diff ] && [ \"$argument\" = --quiet ]; then\n"
+        "        printf 'simulated git diff failure\\n' >&2\n"
+        "        exit 2\n"
+        "    fi\n"
+        "    previous=$argument\n"
+        "done\n"
+        f"exec {real_git} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(Path(sys.executable).parent)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2
+    assert "simulated git diff failure" in output
+    assert "ERROR: could not compare the branch with origin/main." in output
+
+
 def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deletions(
     tmp_path: Path,
 ) -> None:
@@ -309,6 +365,7 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     assert documentation_only.returncode == 0, (
         documentation_only.stdout + documentation_only.stderr
     )
+    assert "No committed file changes relative to origin/main." not in documentation_only.stdout
     assert "No changed .py files relative to origin/main" in documentation_only.stdout
     assert "Checking " not in documentation_only.stdout
     assert "Pyright mode:" not in documentation_only.stdout
@@ -318,5 +375,6 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     _commit(repository, "delete Python file")
     deletion_only = _run_script(repository, "tools/pre_push_check.sh")
     assert deletion_only.returncode == 0, deletion_only.stdout + deletion_only.stderr
+    assert "No committed file changes relative to origin/main." not in deletion_only.stdout
     assert "No changed .py files relative to origin/main" in deletion_only.stdout
     assert "Checking " not in deletion_only.stdout

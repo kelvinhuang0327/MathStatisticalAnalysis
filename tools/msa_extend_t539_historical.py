@@ -2,6 +2,9 @@
 
 The CLI reproduces the standard archive. Python research reads and extensions
 must use the current worktree's selection boundary.
+Writable reconstruction outputs continue to use the full SQLite backup path;
+read-only real-data validation should use the APFS clone mode in
+``msa_scratch_clone_guard``.
 """
 
 from __future__ import annotations

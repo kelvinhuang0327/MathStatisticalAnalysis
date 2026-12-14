@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import msa_delete
 
 GIB = 1024**3
+MAX_BATCH_BYTES = GIB - 1024 * 1024
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 MAIN = msa_delete.CANONICAL_REPO
 SCRATCH = MAIN / ".task-data/_scratch"
@@ -147,7 +148,7 @@ def snapshot(repo: Path) -> dict[str, Any]:
 
 
 def recent_file(repo: Path) -> bool:
-    cutoff = time.time() - 72 * 3600
+    cutoff = time.time() - 48 * 3600
 
     def onerror(error: OSError) -> None:
         raise error
@@ -232,6 +233,16 @@ def worktrees(repo: Path) -> list[Path]:
     return result
 
 
+def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
+    source = runtime.main_checkout or runtime.repo
+    return (
+        runtime.home / ".codex/worktrees",
+        source.parent / ".task-worktrees",
+        source / ".task-worktrees",
+        source / ".worktrees",
+    )
+
+
 def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     source = runtime.main_checkout or runtime.repo
     original = msa_delete.DeleteManager(runtime)
@@ -252,10 +263,13 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     candidates: list[dict[str, Any]] = []
     secondary = [tree for tree in trees if tree != source]
     aliases = {tree: msa_delete._path_aliases(tree) for tree in secondary}  # pyright: ignore[reportPrivateUsage]
+    roots = candidate_roots(runtime)
     for index, tree in enumerate(trees, start=1):
         if index == 1 or index % 5 == 0:
             print(f"preview progress {index}/{len(trees)}", file=sys.stderr, flush=True)
         if tree == source:
+            continue
+        if not any(tree.is_relative_to(root) for root in roots):
             continue
         reasons: list[str] = []
         try:
@@ -285,7 +299,7 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
             # A recent file is sufficient to retain the whole worktree. Check
             # before invoking the more expensive full recent-use assessment.
             if recent_file(tree):
-                kept[str(tree)] = ["file modified within 72 hours"]
+                kept[str(tree)] = ["file modified within 48 hours"]
                 continue
             reviewer.current = states
             decision = reviewer.evaluate(str(tree))
@@ -321,6 +335,9 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
                 continue
             snap = snapshot(tree)
             size = du_size(tree)
+            if size >= GIB:
+                kept[str(tree)] = ["worktree exceeds 1 GiB; not saved"]
+                continue
             candidates.append(
                 {"path": str(tree), "snapshot": snap, "size": size, "ignored_count": len(ignored)}
             )
@@ -334,7 +351,7 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
 
 
 class Budget:
-    def __init__(self, limit: int = GIB - 1024 * 1024):
+    def __init__(self, limit: int = MAX_BATCH_BYTES):
         self.limit = limit
         self.total = 0
 
@@ -489,20 +506,26 @@ def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
         dt.datetime.now(TAIPEI).strftime("%H%M%S") + "-" + secrets.token_hex(4).replace("b", "g")
     )
     manifest_path = root / f"manifest-{batch_id}.json"
-    budget = Budget()
     prepared: list[dict[str, Any]] = []
-    for item in assessment["candidates"]:
+    saved_bytes = 0
+    for index, item in enumerate(assessment["candidates"], start=1):
         identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16].replace("b", "g")
-        prepared.append(prepare_one(item, root / f"tree-{identifier}-{batch_id}", budget))
+        batch_root = root / f"batch-{index:03d}-{batch_id}"
+        batch_root.mkdir()
+        budget = Budget()
+        record = prepare_one(item, batch_root / f"tree-{identifier}", budget)
+        record["saved_bytes"] = budget.total
+        prepared.append(record)
+        saved_bytes += budget.total
     manifest = {
         "format": 1,
         "manifest": str(manifest_path),
         "created_at": dt.datetime.now(TAIPEI).isoformat(),
         "candidates": prepared,
         "kept": assessment["kept"],
-        "saved_bytes": budget.total,
+        "saved_bytes": saved_bytes,
     }
-    write_json(manifest_path, manifest, budget)
+    write_json(manifest_path, manifest, Budget())
     return manifest
 
 
@@ -584,12 +607,23 @@ def verify_batch(
     assessed = preview(runtime)
     current = {item["path"]: item for item in assessed["candidates"]}
     prepared: list[dict[str, Any]] = manifest["candidates"]
-    if len(prepared) != len(current) or {row["path"] for row in prepared} != set(current):
+    prepared_paths = [row.get("path") for row in prepared]
+    if (
+        not prepared
+        or len(prepared_paths) != len(current)
+        or set(prepared_paths) != set(current)
+    ):
         raise RuntimeError("candidate set changed; entire batch invalid")
     size = 0
+    resolved_root = root.resolve()
     for row in prepared:
         directory = Path(row["directory"])
-        if directory.parent.resolve() != root.resolve() or directory.is_symlink():
+        resolved_directory = directory.resolve()
+        if (
+            directory.is_symlink()
+            or not resolved_directory.is_relative_to(resolved_root)
+            or resolved_directory == resolved_root
+        ):
             raise RuntimeError("invalid salvage directory")
         if sha(directory / "meta.json") != row["meta_sha256"]:
             raise RuntimeError("metadata hash changed")

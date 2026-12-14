@@ -64,9 +64,16 @@ _PRODUCT_CODE_PREFIXES: Final = ("src/lottolab/", "frontend/src/")
 _TITLE_HINT: Final = re.compile(r"排行|成功率|ranking|success", re.IGNORECASE)
 
 _ACCEPTANCE_SUBJECT: Final = re.compile(r"真實資料驗收|real[- ]data acceptance", re.IGNORECASE)
-_ACCEPTANCE_PASSED: Final = re.compile(r"通過|\bpass(?:ed)?\b", re.IGNORECASE)
+_ACCEPTANCE_PASSED: Final = re.compile(
+    r"^\s*(?:[:：]\s*)?(?:(?:is|was|has been)\s+)?(?:已?通過|\bpass(?:ed)?\b)",
+    re.IGNORECASE,
+)
 _ACCEPTANCE_PENDING: Final = re.compile(
-    r"未通過|未完成|未過|未執行|尚未|待|not run|not performed|\bfail|\bpending\b|\bnot\b",
+    r"沒有通過|未能通過|不通過|未通過|未完成|不完整|未過|未執行|失敗|尚無結果|尚無|未知|未確認|"
+    r"未核實|未證實|未驗證|不確定|尚不明|尚未|待|"
+    r"not run|not performed|did not pass|didn't pass|not established|not verified|not confirmed|"
+    r"no result|unsuccessful|inconclusive|unverified|unknown|unclear|incomplete|"
+    r"\bfail|\bpending\b|\bnot\b",
     re.IGNORECASE,
 )
 _ACCEPTANCE_EXAMPLE_PREFIX: Final = re.compile(
@@ -265,12 +272,19 @@ def claims_real_data_acceptance(body: str) -> bool:
             continue
         if _ACCEPTANCE_EXAMPLE_PREFIX.search(line):
             continue
-        if not _ACCEPTANCE_SUBJECT.search(line):
-            continue
-        if _ACCEPTANCE_PENDING.search(line):
-            return False
-        if _ACCEPTANCE_PASSED.search(line):
-            positive = True
+        for clause in re.split(r"[;；。.!?！？,，]+", line):
+            subjects = list(_ACCEPTANCE_SUBJECT.finditer(clause))
+            for index, subject in enumerate(subjects):
+                next_start = (
+                    subjects[index + 1].start()
+                    if index + 1 < len(subjects)
+                    else len(clause)
+                )
+                result = clause[subject.end() : next_start]
+                if _ACCEPTANCE_PENDING.search(result):
+                    return False
+                if _ACCEPTANCE_PASSED.search(result):
+                    positive = True
     return positive
 
 

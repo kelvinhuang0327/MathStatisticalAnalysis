@@ -223,6 +223,26 @@ def test_main_checkout_preview_only_warns(
     assert "does not contain origin/main" in captured.out
 
 
+def test_backup_retention_execute_is_refused_on_an_outdated_main_checkout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    preview = msa_main_freshness.check_main_freshness(
+        "msa_backup_retention", [], repo_path=primary
+    )
+    execute = msa_main_freshness.check_main_freshness(
+        "msa_backup_retention", ["--execute"], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert preview == 0
+    assert execute == 2
+    assert "refusing write because the main checkout is outdated" in captured.err
+
+
 def test_fetch_failure_warns_and_uses_local_ref_timestamp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

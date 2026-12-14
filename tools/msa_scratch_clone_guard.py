@@ -59,6 +59,10 @@ class ActiveSQLiteWalError(RuntimeError):
     """The source database has a non-empty WAL sidecar."""
 
 
+class ActiveSQLiteJournalError(RuntimeError):
+    """The source database has an unsafe or unverifiable rollback journal."""
+
+
 def _measure_clone_headroom(
     source_path: str | os.PathLike[str],
     dest_dir: str | os.PathLike[str],
@@ -237,6 +241,8 @@ def _active_wal_issue(source: Path) -> str | None:
         metadata = wal_path.lstat()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        return f"SQLite WAL sidecar could not be checked: {wal_path}: {exc}"
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
         return f"SQLite WAL sidecar is not a regular file: {wal_path}"
     if metadata.st_size > 0:
@@ -245,6 +251,38 @@ def _active_wal_issue(source: Path) -> str | None:
             "finished and the WAL is checkpointed before creating an APFS read-only clone"
         )
     return None
+
+
+def _active_journal_issue(source: Path) -> str | None:
+    journal_path = Path(f"{source}-journal")
+    try:
+        metadata = journal_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"SQLite rollback journal could not be checked: {journal_path}: {exc}"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return f"SQLite rollback journal is not a regular file: {journal_path}"
+    if metadata.st_size > 0:
+        return (
+            f"SQLite rollback journal contains data: {journal_path}; wait until all writers "
+            "have finished before creating an APFS read-only clone"
+        )
+    return None
+
+
+def _sqlite_file_snapshot(path: Path) -> tuple[int, int, int, int, int, int] | None:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        return None
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+        metadata.st_mode,
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -263,9 +301,7 @@ def _clonefile(source: Path, destination: Path) -> None:
 
     clonefile = getattr(ctypes.CDLL(None, use_errno=True), "clonefile", None)
     if clonefile is None:
-        raise ApfsCloneUnavailableError(
-            "macOS clonefile is unavailable; use backup mode instead"
-        )
+        raise ApfsCloneUnavailableError("macOS clonefile is unavailable; use backup mode instead")
     clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
     clonefile.restype = ctypes.c_int
     result = clonefile(os.fsencode(source), os.fsencode(destination), 0)
@@ -284,9 +320,7 @@ def _clonefile(source: Path, destination: Path) -> None:
         detail = "clonefile is unsupported on this filesystem"
     else:
         detail = "clonefile failed"
-    raise ApfsCloneUnavailableError(
-        f"{detail} ({error_name}); use backup mode instead"
-    )
+    raise ApfsCloneUnavailableError(f"{detail} ({error_name}); use backup mode instead")
 
 
 class TemporaryScratchDbClone:
@@ -419,6 +453,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.clone_file = clone_file or _clonefile
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
+        self._source_snapshot: tuple[int, int, int, int, int, int] | None = None
         self._clone_directory: Path | None = None
         self._clone_directory_identity: tuple[int, int] | None = None
         self._active = False
@@ -444,6 +479,8 @@ class TemporaryApfsReadonlyScratchDbClone:
         )
         _validate_scratch_dir(self.scratch_dir)
         source_metadata = self.source_db.lstat()
+        if not stat.S_ISREG(source_metadata.st_mode):
+            raise ValueError("SQLite source must be a regular file")
         destination_metadata = self.scratch_dir.stat()
         if source_metadata.st_dev != destination_metadata.st_dev:
             raise ApfsCloneUnavailableError(
@@ -453,6 +490,13 @@ class TemporaryApfsReadonlyScratchDbClone:
         wal_issue = _active_wal_issue(self.source_db)
         if wal_issue is not None:
             raise ActiveSQLiteWalError(wal_issue)
+        journal_issue = _active_journal_issue(self.source_db)
+        if journal_issue is not None:
+            raise ActiveSQLiteJournalError(journal_issue)
+
+        self._source_snapshot = _sqlite_file_snapshot(self.source_db)
+        if self._source_snapshot is None:
+            raise ValueError("SQLite source changed or is not a regular file")
 
         directory = Path(tempfile.mkdtemp(prefix=".msa-apfs-clone-", dir=self.scratch_dir))
         self._clone_directory = directory
@@ -460,15 +504,22 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.clone_path = directory / "snapshot.sqlite3"
         self._active = True
         try:
+            if _sqlite_file_snapshot(self.source_db) != self._source_snapshot:
+                raise ValueError("SQLite source changed before APFS clone")
             self.clone_file(self.source_db, self.path)
             self._clone_identity = _identity(self.path)
             if self._clone_identity is None:
                 raise RuntimeError("APFS clonefile did not create a regular file")
+            if _sqlite_file_snapshot(self.source_db) != self._source_snapshot:
+                raise ValueError("SQLite source changed during APFS clone")
             os.chmod(self.path, 0o444)
             self._verify_clone()
             wal_issue = _active_wal_issue(self.source_db)
             if wal_issue is not None:
                 raise ActiveSQLiteWalError(wal_issue)
+            journal_issue = _active_journal_issue(self.source_db)
+            if journal_issue is not None:
+                raise ActiveSQLiteJournalError(journal_issue)
             return self.path
         except BaseException as exc:
             try:
@@ -480,8 +531,14 @@ class TemporaryApfsReadonlyScratchDbClone:
             raise
 
     def _verify_clone(self) -> None:
-        source_size = self.source_db.stat().st_size
-        clone_size = self.path.stat().st_size
+        source_before = _sqlite_file_snapshot(self.source_db)
+        clone_before = _sqlite_file_snapshot(self.path)
+        if source_before is None or source_before != self._source_snapshot:
+            raise ValueError("SQLite source changed during APFS clone verification")
+        if clone_before is None:
+            raise ValueError("APFS clone is not a regular SQLite file")
+        source_size = source_before[2]
+        clone_size = clone_before[2]
         if clone_size != source_size:
             raise ValueError(
                 f"APFS clone size mismatch: source_bytes={source_size}, clone_bytes={clone_size}"
@@ -490,6 +547,20 @@ class TemporaryApfsReadonlyScratchDbClone:
         clone_digest = _sha256_file(self.path)
         if clone_digest != source_digest:
             raise ValueError("APFS clone SHA-256 mismatch")
+
+        try:
+            with closing(sqlite3.connect(self.uri, uri=True)) as check:
+                check.execute("PRAGMA query_only=ON")
+                result = check.execute("PRAGMA quick_check").fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("APFS clone SQLite PRAGMA quick_check failed") from exc
+        if result != [("ok",)]:
+            raise ValueError("APFS clone SQLite PRAGMA quick_check failed")
+
+        if _sqlite_file_snapshot(self.source_db) != source_before:
+            raise ValueError("SQLite source changed during APFS clone verification")
+        if _sqlite_file_snapshot(self.path) != clone_before:
+            raise ValueError("APFS clone changed during verification")
 
     def _cleanup_owned_files(self) -> None:
         if (
@@ -557,10 +628,12 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
         min_reserve_bytes=DEFAULT_APFS_MIN_RESERVE_BYTES,
     )
     wal_issue = _active_wal_issue(source_path)
+    journal_issue = _active_journal_issue(source_path)
+    sidecar_issue = wal_issue or journal_issue
     apfs_allowed = (
         path_allowed
         and apfs_report.free_bytes >= apfs_report.required_bytes
-        and wal_issue is None
+        and sidecar_issue is None
     )
     payload = {
         # Keep the original top-level fields, now reflecting the recommended mode.
@@ -580,7 +653,7 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
                 "allowed": apfs_allowed,
                 "required_bytes": apfs_report.required_bytes,
                 "shortfall_bytes": apfs_report.shortfall_bytes,
-                **({"error": wal_issue} if wal_issue is not None else {}),
+                **({"error": sidecar_issue} if sidecar_issue is not None else {}),
             },
         },
     }

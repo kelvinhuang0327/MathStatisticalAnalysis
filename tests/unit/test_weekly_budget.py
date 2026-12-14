@@ -27,6 +27,7 @@ from lottolab.application.weekly_budget import (
     POWER,
     Game,
     Purchase,
+    WeeklyPlan,
     layout,
     optimize,
 )
@@ -64,7 +65,7 @@ def _enumerate_misses(game: Game) -> dict[int, Fraction]:
 def test_every_budget_against_exhaustive_partitions_and_cross_game_spends() -> None:
     assert [(g.price, g.weekdays, g.max_k) for g in GAMES] == [
         (50, (1, 4), 10),
-        (50, (0, 1, 2, 3, 4, 5), 10),
+        (50, (0, 1, 2, 3, 4, 5), 20),
         (100, (0, 3), 9),
     ]
     big, daily, power = map(_enumerate_misses, GAMES)
@@ -72,7 +73,7 @@ def test_every_budget_against_exhaustive_partitions_and_cross_game_spends() -> N
     for a, b, c in product(big, daily, power):
         total = a + b + c
         exact[total] = max(exact.get(total, Fraction()), 1 - big[a] * daily[b] * power[c])
-    for budget in range(0, 5801, 50):
+    for budget in range(0, 8801, 50):
         plan = optimize(budget)
         assert plan.spent == budget
         assert plan.probability == exact[budget]
@@ -93,7 +94,10 @@ def test_every_budget_against_exhaustive_partitions_and_cross_game_spends() -> N
         (100, (2,), Fraction(2034, 9139)),
         (300, (6,), Fraction(115742, 191919)),
         (500, (10,), Fraction(156697, 191919)),
-        (1000, (10, 10), 1 - (1 - Fraction(156697, 191919)) ** 2),
+        (1000, (20,), layout(DAILY, 20).probability),
+        (1500, (15, 15), 1 - (1 - layout(DAILY, 15).probability) ** 2),
+        (2000, (20, 20), 1 - (1 - layout(DAILY, 20).probability) ** 2),
+        (3000, (20, 20, 20), 1 - (1 - layout(DAILY, 20).probability) ** 3),
     ],
 )
 def test_acceptance_budgets(budget: int, counts: tuple[int, ...], chance: Fraction) -> None:
@@ -102,7 +106,7 @@ def test_acceptance_budgets(budget: int, counts: tuple[int, ...], chance: Fracti
     assert best.plan.probability == chance
     assert best.plan.purchases == tuple(Purchase(DAILY, day, k) for day, k in enumerate(counts))
     assert best.plan.random_probability == 1 - (1 - Fraction(65621, 575757)) ** sum(counts)
-    assert best.plan.expected_prize < big.plan.expected_prize
+    assert best.plan.expected_prize / best.plan.spent < big.plan.expected_prize / big.plan.spent
     assert big.gap > power.gap > daily.gap == 0
 
 
@@ -110,7 +114,7 @@ def test_budget_boundaries() -> None:
     assert optimize(49).probability == optimize(0).expected_prize == 0
     assert optimize(99).spent == 50
     assert optimize(99, only=POWER).spent == 0
-    assert optimize(10**10).spent == 5800
+    assert optimize(10**10).spent == 8800
     assert optimize(1000, only=POWER).purchases == (Purchase(POWER, 0, 9), Purchase(POWER, 3, 1))
     with pytest.raises(ValueError, match="budget"):
         optimize(-1)
@@ -129,7 +133,8 @@ def test_week_counts_once_and_drops_incomplete_weeks_before_scoring() -> None:
     )
     rows = {0: win, 1: win, 7: win, 21: miss, 22: miss, 27: win}
     history: History = {DAILY: {monday + timedelta(days=i): d for i, d in rows.items()}}
-    first, second = replay([optimize(1000), optimize(100)], history)
+    two_days = WeeklyPlan(1000, (Purchase(DAILY, 0, 10), Purchase(DAILY, 1, 10)), Fraction())
+    first, second = replay([two_days, optimize(100)], history)
     assert first.missing_mondays == second.missing_mondays == (date(2024, 1, 8), date(2024, 1, 15))
     assert first.weeks == second.weeks == 2
     assert first.successes == second.successes == 1
@@ -210,7 +215,7 @@ def test_cli_archive_is_capped_and_read_only(
     assert data["DAILY_539"]["estimated_gross_prize_twd"] == pytest.approx(55.83953)
     assert data["POWER_LOTTO"]["common_weeks"]["includes_theory"] is False
     assert cli.main(["--budget", "1000"]) == 0
-    assert "96.6318%" in capsys.readouterr().out
+    assert "97.9481%" in capsys.readouterr().out
     assert cli.main(["--budget", "-50"]) == 2
 
 

@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -552,6 +553,106 @@ def test_cli_requires_exactly_one_mode_and_allows_source_preflight(
     assert not (case.database_dir / "backups").exists()
 
 
+def test_source_preflight_prints_quoted_owner_command_only_after_all_gates(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    quoted_source = case.source.with_name("stage 'quoted source.sqlite3")
+    case.source.replace(quoted_source)
+    case.manifest.unlink()
+    write_stage_merge_manifest(
+        quoted_source,
+        case.manifest,
+        task_id="G1_TEST",
+        store_commit="a" * 40,
+    )
+    target_before = case.target.read_bytes()
+
+    def unexpected_write(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("source preflight must not call a write path")
+
+    monkeypatch.setattr(merge, "create_backup", unexpected_write)
+    monkeypatch.setattr(merge, "_acquire_writer_lock", unexpected_write)
+    monkeypatch.setattr(merge, "import_stage_database", unexpected_write)
+
+    assert merge.main(["--source", str(quoted_source), "--check"]) == 0
+
+    output = capsys.readouterr().out
+    assert f"Verified stage path: {quoted_source}" in output
+    assert "Verified stage SHA-256: " in output
+    assert "Verified stage cells: " in output
+    assert "Acceptance: SOURCE_PREFLIGHT_PASS_ONLY" in output
+    command_prefix = (
+        "Owner command (interactive; review it and type y yourself to confirm): "
+    )
+    command_line = next(line for line in output.splitlines() if line.startswith(command_prefix))
+    argv = shlex.split(command_line.removeprefix(command_prefix))
+    assert argv == [
+        str(case.root / ".venv" / "bin" / "python"),
+        str(case.root / "tools" / "msa_merge.py"),
+        "--source",
+        str(quoted_source),
+    ]
+    assert "--allow-identical-overlap" not in argv
+    assert case.target.read_bytes() == target_before
+    assert quoted_source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
+
+
+def test_source_preflight_withholds_command_if_stage_changes_during_recheck(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    original_hash = merge.source_database_hash
+    hash_calls = 0
+
+    def changed_on_recheck(path: Path) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        if hash_calls == 1:
+            return original_hash(path)
+        return "0" * 64
+
+    monkeypatch.setattr(merge, "source_database_hash", changed_on_recheck)
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+
+    output = capsys.readouterr().out
+    assert "FAIL manifest: stage database changed during preflight" in output
+    assert "Preflight: blocked" in output
+    assert "Owner command" not in output
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
+
+
+def test_source_preflight_withholds_command_for_control_character_path(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unsafe_source = case.source.with_name("stage\nunsafe.sqlite3")
+    case.source.replace(unsafe_source)
+    case.manifest.unlink()
+    write_stage_merge_manifest(
+        unsafe_source,
+        case.manifest,
+        task_id="G1_TEST",
+        store_commit="a" * 40,
+    )
+
+    assert merge.main(["--source", str(unsafe_source), "--check"]) == 1
+
+    output = capsys.readouterr().out
+    assert "FAIL manifest: stage path contains control characters" in output
+    assert "Preflight: blocked" in output
+    assert "Owner command" not in output
+    assert unsafe_source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "backups").exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
+
+
 def test_source_preflight_reports_overlap_failure_without_writes(
     case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -564,6 +665,7 @@ def test_source_preflight_reports_overlap_failure_without_writes(
     assert "PASS registry:" in output
     assert "FAIL six-column key overlap: stage overlaps target cell keys" in output
     assert "Preflight: blocked" in output
+    assert "Owner command" not in output
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()
@@ -634,7 +736,7 @@ def test_identical_overlap_flag_requires_source(capsys: pytest.CaptureFixture[st
     assert "applies only to --source merges" in capsys.readouterr().err
 
 
-def test_identical_overlap_preflight_passes_without_writes(
+def test_source_preflight_identical_overlap_passes_without_writes(
     case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
@@ -645,6 +747,7 @@ def test_identical_overlap_preflight_passes_without_writes(
     output = capsys.readouterr().out
     assert "identical overlapping cell keys allowed" in output
     assert "FAIL six-column key overlap" not in output
+    assert "--allow-identical-overlap" in output
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()

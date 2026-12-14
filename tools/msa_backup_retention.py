@@ -1,0 +1,629 @@
+"""Preview or remove old pre-write APFS clone backups, keeping only the newest.
+
+``msa_merge`` makes an APFS clone of the production database before every write and
+records it in ``data/databases/MERGE_CHANGELOG.jsonl``. Clones that stay around keep old
+blocks alive, so this tool keeps the newest ``--keep`` clone(s) and lists the rest.
+
+The default run only previews. ``--execute`` needs an interactive terminal and a lowercase
+``y``; deleted files cannot be recovered. A file is a candidate only when all hold:
+the changelog says ``backup_kind == "apfs_clone"``, it sits directly in
+``data/databases/backups/``, it is a regular file (not a symlink), and its name matches one
+of the two names ``msa_merge`` writes. Everything else is listed with the reason it is kept.
+"""
+
+# ruff: noqa: RUF001
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal, TextIO, cast
+
+if __package__:
+    from .msa_delete import (
+        CONFIRMATION_TIMEOUT_SECONDS,
+        _is_interactive,  # pyright: ignore[reportPrivateUsage]
+        _read_confirmation,  # pyright: ignore[reportPrivateUsage]
+    )
+    from .msa_main_freshness import check_main_freshness
+    from .msa_space_snapshot import private_size_for_path
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_delete import (
+        CONFIRMATION_TIMEOUT_SECONDS,
+        _is_interactive,  # pyright: ignore[reportPrivateUsage]
+        _read_confirmation,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_space_snapshot import private_size_for_path
+
+TOOL_NAME = "msa_backup_retention"
+LOG_RELATIVE_PATH = Path(".task-data/_scratch/msa_backup_retention_log/backup_retention.jsonl")
+CHANGELOG_RELATIVE_PATH = Path("data/databases/MERGE_CHANGELOG.jsonl")
+BACKUPS_RELATIVE_PATH = Path("data/databases/backups")
+GIB = 1024**3
+
+# Names written by tools/msa_merge.py: "<target>.<UTC time>.<uuid hex>.sqlite3" and
+# "<target>.<uuid hex>.pre-explicit-activation.sqlite3".
+_TIMED_BACKUP_NAME = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite3\.\d{8}T\d{6}Z\.[0-9a-f]{32}\.sqlite3$"
+)
+_ACTIVATION_BACKUP_NAME = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*\.[0-9a-f]{32}\.pre-explicit-activation\.sqlite3$"
+)
+
+Action = Literal["KEEP", "DELETE", "SKIP"]
+
+
+class RetentionError(Exception):
+    """The backup set cannot be classified safely, so nothing may be deleted."""
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """Everything that touches the machine, injectable for tests."""
+
+    root: Path
+    private_size: Callable[[Path], int]
+    open_check: Callable[[Path], str | None]
+    freshness: Callable[[Sequence[str]], int]
+    free_bytes: Callable[[Path], int]
+    now: Callable[[], datetime]
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.root / BACKUPS_RELATIVE_PATH
+
+    @property
+    def changelog_path(self) -> Path:
+        return self.root / CHANGELOG_RELATIVE_PATH
+
+    @property
+    def log_path(self) -> Path:
+        return self.root / LOG_RELATIVE_PATH
+
+
+@dataclass(frozen=True)
+class Row:
+    path: Path
+    action: Action
+    reason: str
+    logical_bytes: int | None
+    private_bytes: int | None
+    created_utc: str | None
+    changelog_time_utc: str | None
+    mtime_ns: int | None
+    inode: int | None
+
+    def as_log(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "action": self.action,
+            "reason": self.reason,
+            "logical_bytes": self.logical_bytes,
+            "private_bytes": self.private_bytes,
+            "created_utc": self.created_utc,
+            "changelog_time_utc": self.changelog_time_utc,
+        }
+
+
+@dataclass(frozen=True)
+class Plan:
+    backups_dir: Path
+    keep: int
+    changelog_rows: int
+    rows: tuple[Row, ...]
+
+    @property
+    def kept(self) -> tuple[Row, ...]:
+        return tuple(row for row in self.rows if row.action == "KEEP")
+
+    @property
+    def deletions(self) -> tuple[Row, ...]:
+        return tuple(row for row in self.rows if row.action == "DELETE")
+
+    def signature(self) -> tuple[tuple[str, str, int | None, int | None, int | None], ...]:
+        """Identity of the KEEP/DELETE decisions; unrelated skipped files do not count."""
+        return tuple(
+            (row.action, str(row.path), row.logical_bytes, row.mtime_ns, row.inode)
+            for row in self.rows
+            if row.action != "SKIP"
+        )
+
+    def reclaim_estimate(self) -> tuple[int, int]:
+        """Known private bytes of the deletions and how many sizes were unknown."""
+        known = sum(row.private_bytes or 0 for row in self.deletions)
+        unknown = sum(1 for row in self.deletions if row.private_bytes is None)
+        return known, unknown
+
+
+@dataclass(frozen=True)
+class _ChangelogBackup:
+    path: str
+    kind: str | None
+    time: datetime | None
+    time_text: str | None
+    line: int
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
+    """Return one entry per backup path (the latest) and the number of changelog rows."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RetentionError(f"無法讀取 MERGE_CHANGELOG.jsonl：{exc}") from exc
+    entries: dict[str, _ChangelogBackup] = {}
+    row_count = 0
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            value: object = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RetentionError(
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行不是合法 JSON；"
+                "無法判斷哪一份最新，整批停止。"
+            ) from exc
+        row_count += 1
+        if not isinstance(value, dict):
+            continue
+        record = cast(dict[str, object], value)
+        backup = record.get("backup")
+        if not isinstance(backup, str) or not backup:
+            continue
+        kind_value = record.get("backup_kind")
+        kind = kind_value if isinstance(kind_value, str) else None
+        time_value = record.get("time_utc")
+        parsed = _parse_time(time_value)
+        if kind == "apfs_clone" and parsed is None:
+            raise RetentionError(
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 apfs_clone，但 time_utc 缺少或"
+                "無法解析；無法判斷哪一份最新，整批停止。"
+            )
+        entry = _ChangelogBackup(
+            path=backup,
+            kind=kind,
+            time=parsed,
+            time_text=time_value if isinstance(time_value, str) else None,
+            line=line_number,
+        )
+        previous = entries.get(backup)
+        if previous is None or _order_key(entry) >= _order_key(previous):
+            entries[backup] = entry
+    return list(entries.values()), row_count
+
+
+def _order_key(entry: _ChangelogBackup) -> tuple[datetime, int]:
+    return entry.time or datetime.min.replace(tzinfo=UTC), entry.line
+
+
+def _name_skip_reason(name: str) -> str | None:
+    if name.endswith(".gz"):
+        return ".gz 壓縮檔，這個工具一律不處理"
+    if ".sha256" in name:
+        return ".sha256 雜湊檔，這個工具一律不處理"
+    if name.startswith("ARCHIVE_INDEX"):
+        return "ARCHIVE_INDEX 索引檔，這個工具一律不處理"
+    if name.startswith("_quarantine_"):
+        return "_quarantine_ 隔離項目，這個工具一律不處理"
+    return None
+
+
+def _name_is_backup_shaped(name: str) -> bool:
+    return bool(_TIMED_BACKUP_NAME.fullmatch(name) or _ACTIVATION_BACKUP_NAME.fullmatch(name))
+
+
+def _created_utc(info: os.stat_result) -> str | None:
+    birth = getattr(info, "st_birthtime", None)
+    if not isinstance(birth, (int, float)):
+        return None
+    return datetime.fromtimestamp(birth, UTC).isoformat(timespec="seconds")
+
+
+def _row(
+    path: Path,
+    action: Action,
+    reason: str,
+    runtime: Runtime,
+    *,
+    info: os.stat_result | None,
+    entry: _ChangelogBackup | None = None,
+) -> Row:
+    private: int | None = None
+    logical: int | None = None
+    if info is not None and stat.S_ISREG(info.st_mode):
+        logical = info.st_size
+        try:
+            private = runtime.private_size(path)
+        except OSError:
+            private = None
+    return Row(
+        path=path,
+        action=action,
+        reason=reason,
+        logical_bytes=logical,
+        private_bytes=private,
+        created_utc=_created_utc(info) if info is not None else None,
+        changelog_time_utc=entry.time_text if entry is not None else None,
+        mtime_ns=info.st_mtime_ns if info is not None else None,
+        inode=info.st_ino if info is not None else None,
+    )
+
+
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except OSError:
+        return None
+
+
+def _classify_changelog_entry(
+    entry: _ChangelogBackup, runtime: Runtime
+) -> tuple[Row, bool]:
+    """Return the row and whether it is an eligible candidate (before ranking)."""
+    path = Path(entry.path)
+    backups_dir = runtime.backups_dir
+    if not path.is_absolute() or os.path.normpath(path) != str(path) or path.parent != backups_dir:
+        reason = "不直接位於 data/databases/backups/ 底下，不處理"
+        return _row(path, "SKIP", reason, runtime, info=None, entry=entry), False
+    info = _lstat(path)
+    if info is None:
+        reason = "changelog 指到但檔案已不存在"
+        return _row(path, "SKIP", reason, runtime, info=None, entry=entry), False
+    if stat.S_ISLNK(info.st_mode):
+        return _row(path, "SKIP", "是符號連結，不處理", runtime, info=info, entry=entry), False
+    if not stat.S_ISREG(info.st_mode):
+        return _row(path, "SKIP", "不是一般檔案，不處理", runtime, info=info, entry=entry), False
+    name_reason = _name_skip_reason(path.name)
+    if name_reason is not None:
+        return _row(path, "SKIP", name_reason, runtime, info=info, entry=entry), False
+    if entry.kind != "apfs_clone":
+        reason = (
+            "changelog 標示 full_copy 備份，不處理"
+            if entry.kind == "full_copy"
+            else f"changelog 的 backup_kind={entry.kind!r}，不是 apfs_clone，不處理"
+        )
+        return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
+    if not _name_is_backup_shaped(path.name):
+        reason = "檔名不符合 msa_merge 寫入前備份的兩種格式，不處理"
+        return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
+    open_reason = runtime.open_check(path)
+    if open_reason is not None:
+        return _row(path, "SKIP", open_reason, runtime, info=info, entry=entry), False
+    return _row(path, "SKIP", "eligible", runtime, info=info, entry=entry), True
+
+
+def _classify_unlisted(path: Path, runtime: Runtime) -> Row:
+    info = _lstat(path)
+    name_reason = _name_skip_reason(path.name)
+    if name_reason is not None:
+        reason = name_reason
+    elif info is not None and stat.S_ISLNK(info.st_mode):
+        reason = "是符號連結，不處理"
+    elif info is not None and stat.S_ISDIR(info.st_mode):
+        reason = "是資料夾，不處理"
+    else:
+        reason = "不在 MERGE_CHANGELOG.jsonl 的備份紀錄裡，不處理"
+    return _row(path, "SKIP", reason, runtime, info=info)
+
+
+def build_plan(runtime: Runtime, keep: int) -> Plan:
+    """Classify every file in the backups folder; nothing is changed."""
+    if keep < 1:
+        raise RetentionError("--keep 必須是 1 以上；這個工具不會把備份全部刪光。")
+    backups_dir = runtime.backups_dir
+    if backups_dir.is_symlink() or not backups_dir.is_dir():
+        raise RetentionError(f"備份資料夾不存在或是符號連結：{backups_dir}")
+    entries, changelog_rows = _read_changelog(runtime.changelog_path)
+
+    rows: list[Row] = []
+    eligible: list[tuple[_ChangelogBackup, Row]] = []
+    listed: set[str] = set()
+    for entry in sorted(entries, key=_order_key):
+        listed.add(entry.path)
+        row, is_eligible = _classify_changelog_entry(entry, runtime)
+        if is_eligible:
+            eligible.append((entry, row))
+        else:
+            rows.append(row)
+
+    for name in sorted(os.listdir(backups_dir)):
+        path = backups_dir / name
+        if str(path) in listed:
+            continue
+        rows.append(_classify_unlisted(path, runtime))
+
+    newest_first = sorted(eligible, key=lambda pair: _order_key(pair[0]), reverse=True)
+    ranked: list[Row] = []
+    for rank, (entry, row) in enumerate(newest_first, start=1):
+        if rank <= keep:
+            action: Action = "KEEP"
+            reason = f"保留：changelog 時間排序第 {rank} 新（只留最新 {keep} 份）"
+        else:
+            action = "DELETE"
+            reason = f"可刪：changelog 時間排序第 {rank} 新，比保留的最新 {keep} 份舊"
+        ranked.append(
+            Row(
+                path=row.path,
+                action=action,
+                reason=reason,
+                logical_bytes=row.logical_bytes,
+                private_bytes=row.private_bytes,
+                created_utc=row.created_utc,
+                changelog_time_utc=entry.time_text,
+                mtime_ns=row.mtime_ns,
+                inode=row.inode,
+            )
+        )
+    ranked.reverse()  # oldest first, so the kept (newest) file is listed last
+    skipped = sorted(rows, key=lambda item: str(item.path))
+    return Plan(
+        backups_dir=backups_dir,
+        keep=keep,
+        changelog_rows=changelog_rows,
+        rows=tuple(ranked + skipped),
+    )
+
+
+def _format_bytes(value: int | None, *, missing: str = "未知") -> str:
+    if value is None:
+        return missing
+    if value >= GIB // 100:
+        return f"{value / GIB:.2f} GiB"
+    if value >= 1024**2:
+        return f"{value / 1024**2:.1f} MiB"
+    return f"{value} B"
+
+
+def print_plan(plan: Plan, output: TextIO) -> None:
+    output.write(f"備份資料夾：{plan.backups_dir}\n")
+    output.write(
+        f"MERGE_CHANGELOG.jsonl 共 {plan.changelog_rows} 筆；"
+        f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
+    )
+    for row in plan.rows:
+        label = {"KEEP": "保留", "DELETE": "可刪", "SKIP": "不處理"}[row.action]
+        output.write(f"[{label}] {row.path}\n")
+        missing = "—" if row.action == "SKIP" else "未知"
+        output.write(
+            f"    邏輯大小 {_format_bytes(row.logical_bytes, missing=missing)}；"
+            f"APFS 私有大小 {_format_bytes(row.private_bytes, missing=missing)}；"
+            f"建立時間 {row.created_utc or '未知'}；"
+            f"changelog 時間 {row.changelog_time_utc or '—'}\n"
+        )
+        output.write(f"    原因：{row.reason}\n")
+    known, unknown = plan.reclaim_estimate()
+    note = f"（另有 {unknown} 筆私有大小未知，未計入）" if unknown else ""
+    output.write(
+        f"合計：保留 {len(plan.kept)} 份；可刪 {len(plan.deletions)} 份；"
+        f"預估可回收私有大小 {_format_bytes(known)}{note}\n"
+        "（私有大小只是估計：幾份 clone 彼此共用的區塊，要全部刪掉才會釋放。）\n"
+        "（clone 的建立時間沿用原檔，不是備份時間；排序只看 changelog 時間。）\n"
+    )
+
+
+def _append_log(path: Path, record: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+        stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _lsof_open_reason(path: Path) -> str | None:
+    """None when no process has the file open; otherwise the reason to leave it alone."""
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return "找不到 lsof，無法確認檔案沒有被開啟，不處理"
+    try:
+        result = subprocess.run(
+            [lsof, "-nPw", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"lsof 無法執行（{exc}），無法確認檔案沒有被開啟，不處理"
+    if result.stdout.strip():
+        return "lsof 顯示仍被開啟，不處理"
+    if result.returncode not in {0, 1} or result.stderr.strip():
+        detail = result.stderr.strip() or f"結束碼 {result.returncode}"
+        return f"lsof 無法完整檢查（{detail}），不處理"
+    return None
+
+
+def default_runtime() -> Runtime:
+    """The real machine; the root is the main checkout that owns data/."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from lottolab.infrastructure.persistence.project_database_paths import (
+        canonical_project_root,
+    )
+
+    root = canonical_project_root()
+    return Runtime(
+        root=root,
+        private_size=private_size_for_path,
+        open_check=_lsof_open_reason,
+        freshness=lambda args: check_main_freshness(TOOL_NAME, args, repo_path=root),
+        free_bytes=lambda path: shutil.disk_usage(path).free,
+        now=lambda: datetime.now(UTC),
+    )
+
+
+def _timestamp(runtime: Runtime) -> str:
+    return runtime.now().astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _log_result(
+    runtime: Runtime, event: str, plan: Plan | None, detail: str, **extra: object
+) -> None:
+    record: dict[str, object] = {
+        "time_utc": _timestamp(runtime),
+        "tool": TOOL_NAME,
+        "event": event,
+        "detail": detail,
+        "keep": plan.keep if plan is not None else None,
+    }
+    record.update(extra)
+    _append_log(runtime.log_path, record)
+
+
+def _execute(
+    args: Sequence[str],
+    runtime: Runtime,
+    keep: int,
+    input_stream: TextIO,
+    output: TextIO,
+) -> int:
+    if not _is_interactive(input_stream):
+        output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
+        return 1
+    plan = build_plan(runtime, keep)
+    print_plan(plan, output)
+    if not plan.deletions:
+        output.write("沒有可刪的備份；沒有變更任何檔案。\n")
+        return 0
+
+    output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
+    output.flush()
+    confirmation = _read_confirmation(input_stream)
+    if confirmation is None:
+        output.write(
+            f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n"
+        )
+        _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
+        return 1
+    if confirmation.strip() != "y":
+        output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
+        _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
+        return 1
+
+    # The preview may have sat on screen for a while: re-check freshness and rebuild the list.
+    freshness_status = runtime.freshness(args)
+    if freshness_status != 0:
+        output.write("重新 freshness 檢查未通過；沒有刪除任何檔案。\n")
+        _log_result(runtime, "FRESHNESS_FAILED", plan, "no file deleted")
+        return freshness_status
+    current = build_plan(runtime, keep)
+    if current.signature() != plan.signature():
+        output.write(
+            "候選清單與預覽不同（備份或 changelog 有變動）；整批取消，沒有刪除任何檔案。\n"
+        )
+        _log_result(runtime, "PLAN_CHANGED", plan, "no file deleted")
+        return 1
+
+    free_before = runtime.free_bytes(runtime.backups_dir)
+    _log_result(
+        runtime,
+        "EXECUTE_STARTED",
+        current,
+        "deleting",
+        planned_deletions=[row.as_log() for row in current.deletions],
+        kept=[row.as_log() for row in current.kept],
+        free_bytes_before=free_before,
+    )
+    deleted: list[str] = []
+    failure: str | None = None
+    for row in current.deletions:
+        try:
+            info = row.path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_ino != row.inode
+                or info.st_size != row.logical_bytes
+            ):
+                raise OSError("檔案在刪除前已改變")
+            os.unlink(row.path)
+        except OSError as exc:
+            failure = f"{row.path}: {exc}"
+            _log_result(runtime, "FILE_FAILED", current, failure, path=str(row.path))
+            break
+        deleted.append(str(row.path))
+        _log_result(runtime, "FILE_DELETED", current, "unlinked", **row.as_log())
+        output.write(f"已刪除 {row.path}\n")
+
+    free_after = runtime.free_bytes(runtime.backups_dir)
+    try:
+        _log_result(
+            runtime,
+            "EXECUTE_FINISHED",
+            current,
+            "failed" if failure else "ok",
+            deleted=deleted,
+            failure=failure,
+            free_bytes_before=free_before,
+            free_bytes_after=free_after,
+        )
+    except OSError as exc:
+        output.write(f"警告：檔案已刪除，但最後一筆紀錄寫入失敗：{exc}\n")
+    output.write(
+        f"執行前可用空間 {_format_bytes(free_before)}；執行後 {_format_bytes(free_after)}\n"
+        f"紀錄：{runtime.log_path}\n"
+    )
+    if failure is not None:
+        output.write(f"刪除中斷：{failure}\n")
+        return 1
+    output.write(f"完成：刪除 {len(deleted)} 份。\n")
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runtime: Runtime | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    action_args = list(sys.argv[1:] if argv is None else argv)
+    output = stdout or sys.stdout
+    input_stream = stdin or sys.stdin
+    parser = argparse.ArgumentParser(description="預覽或刪除舊的 msa_merge 寫入前 APFS clone 備份")
+    parser.add_argument("--keep", type=int, default=1, help="保留最新幾份（預設 1，最少 1）")
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="互動確認後才刪除；必須輸入小寫 y；刪除後無法復原",
+    )
+    parsed = parser.parse_args(action_args)
+    try:
+        active = runtime or default_runtime()
+        freshness_status = active.freshness(action_args)
+        if freshness_status != 0:
+            return freshness_status
+        if parsed.execute:
+            return _execute(action_args, active, parsed.keep, input_stream, output)
+        plan = build_plan(active, parsed.keep)
+    except (RetentionError, OSError, ValueError) as exc:
+        output.write(f"{TOOL_NAME}: {exc}\n")
+        return 1
+    output.write("只預覽，沒有刪除任何東西。\n")
+    print_plan(plan, output)
+    output.write("要刪除請加 --execute，由 Owner 在終端機輸入 y 確認。\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

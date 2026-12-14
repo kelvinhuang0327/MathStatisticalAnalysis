@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.ingestion import (
@@ -26,6 +29,14 @@ from lottolab.domain.ingestion import (
     NormalizedDrawInput,
 )
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash
+from lottolab.infrastructure.official_draw_sync import (
+    OFFICIAL_RESULTS_URL,
+    RULES,
+    OfficialDraw,
+    parse_official_result_page,
+    provider_draw_to_official,
+    validate_increment,
+)
 from lottolab.infrastructure.persistence.database_registry import verify_registry
 from lottolab.infrastructure.persistence.draw_schema import (
     LocalDataPaths,
@@ -36,12 +47,22 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     require_project_database_write_ready,
 )
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
+from lottolab.infrastructure.taiwan_lottery_draw_provider import (
+    MAX_RESPONSE_BYTES,
+    TaiwanLotteryDrawProvider,
+)
 
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 SCHEDULER_SOURCE_NAME = "official_scheduler_database"
 OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
 PROJECT_DATABASE_SOURCE_NAME = "project_canonical_database"
 OFFICIAL_STAGE_FILENAME = "taiwan_lottery_official_api"
+OFFICIAL_PAGE_MAX_BYTES = 1_000_000
+OFFICIAL_API_FIXTURES = {
+    "Lotto649Result": "api_big_lotto.json",
+    "SuperLotto638Result": "api_power_lotto.json",
+    "Daily539Result": "api_daily_539.json",
+}
 SOURCE_COLUMNS = {
     "lottery_type",
     "draw_number",
@@ -638,6 +659,223 @@ def _restore_database(target: Path, backup: Path) -> None:
     os.replace(temporary, target)
 
 
+class _OfflineOfficialFixture:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory.resolve(strict=True)
+
+    def page(self) -> bytes:
+        return self._read("result_all.html", OFFICIAL_PAGE_MAX_BYTES)
+
+    def api(self, url: str) -> bytes:
+        endpoint = urlsplit(url).path.rsplit("/", maxsplit=1)[-1]
+        fixture_name = OFFICIAL_API_FIXTURES.get(endpoint)
+        if fixture_name is None:
+            raise ValueError(f"no offline fixture for official API endpoint {endpoint!r}")
+        return self._read(fixture_name, MAX_RESPONSE_BYTES)
+
+    def _read(self, filename: str, maximum_bytes: int) -> bytes:
+        path = self.directory / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"official draw fixture is missing: {path}")
+        if path.stat().st_size > maximum_bytes:
+            raise ValueError(f"official draw fixture exceeds its size limit: {path}")
+        return path.read_bytes()
+
+
+def _official_draws_from_database(
+    database_path: Path,
+) -> dict[LotteryType, tuple[OfficialDraw, ...]]:
+    if not database_path.is_file():
+        raise FileNotFoundError(f"draw database does not exist: {database_path}")
+    database_uri = f"{database_path.resolve(strict=True).as_uri()}?mode=ro"
+    grouped: dict[LotteryType, list[OfficialDraw]] = {game: [] for game in RULES}
+    placeholders = ",".join("?" for _ in RULES)
+    query = (
+        "SELECT lottery_type, draw_number, draw_date, main_numbers_json, "
+        "special_numbers_json FROM draws WHERE lottery_type IN ("
+        + placeholders
+        + ") ORDER BY draw_date, CAST(draw_number AS INTEGER)"
+    )
+    with sqlite3.connect(database_uri, uri=True) as connection:
+        connection.execute("PRAGMA query_only = ON")
+        for raw_game, raw_number, raw_date, raw_main, raw_special in connection.execute(
+            query, tuple(game.value for game in RULES)
+        ):
+            game = LotteryType(str(raw_game))
+            decoded = _decode(str(raw_date), str(raw_main), str(raw_special))
+            if decoded is None:
+                raise ValueError(f"{game.value} {raw_number} has no draw numbers")
+            grouped[game].append(
+                OfficialDraw(
+                    lottery_type=game,
+                    draw_number=str(raw_number),
+                    draw_date=date.fromisoformat(decoded.date),
+                    main_numbers=decoded.main,
+                    special_numbers=decoded.special,
+                )
+            )
+    return {game: tuple(rows) for game, rows in grouped.items()}
+
+
+def _official_sync_plan(
+    database_path: Path,
+    *,
+    as_of: date,
+    fixture: _OfflineOfficialFixture | None,
+) -> tuple[dict[tuple[str, str], Draw], str]:
+    paths = LocalDataPaths(database_path.parent, database_path)
+    if not verify_schema_read_only(paths):
+        raise ValueError("target is not an initialized, current draw database")
+    existing = _official_draws_from_database(database_path)
+    if fixture is None:
+        page_request = Request(
+            OFFICIAL_RESULTS_URL,
+            headers={
+                "Accept": "text/html",
+                "User-Agent": "LottoLab/0.1 (+official-draw-sync)",
+            },
+            method="GET",
+        )
+        with urlopen(page_request, timeout=15) as response:
+            page_bytes = response.read(OFFICIAL_PAGE_MAX_BYTES + 1)
+        if len(page_bytes) > OFFICIAL_PAGE_MAX_BYTES:
+            raise ValueError("official result page exceeds its size limit")
+        provider = TaiwanLotteryDrawProvider()
+    else:
+        page_bytes = fixture.page()
+        provider = TaiwanLotteryDrawProvider(transport=fixture.api)
+
+    page_latest = parse_official_result_page(page_bytes.decode("utf-8-sig"))
+    candidates: dict[LotteryType, tuple[OfficialDraw, ...]] = {}
+    for game in RULES:
+        prior = existing[game]
+        if not prior:
+            raise ValueError(f"{game.value} target has no draw period to anchor the update")
+        anchor = max(prior, key=lambda draw: (draw.draw_date, draw.draw_number))
+        date_from = anchor.draw_date + timedelta(days=1)
+        if date_from > as_of:
+            candidates[game] = ()
+            continue
+        response = provider.fetch_draws(
+            lottery_type=game,
+            date_from=date_from,
+            date_to=as_of,
+        )
+        if response.provider_id != OFFICIAL_API_SOURCE_NAME:
+            raise ValueError("official API provider identity changed")
+        candidates[game] = tuple(
+            provider_draw_to_official(record) for record in response.records
+        )
+
+    updates = validate_increment(existing, candidates, page_latest, as_of=as_of)
+    source: dict[tuple[str, str], Draw] = {}
+    serializable_updates: dict[str, list[dict[str, object]]] = {}
+    for game, records in updates.items():
+        serializable_updates[game.value] = []
+        for record in records:
+            source[(game.value, record.draw_number)] = Draw(
+                record.draw_date.isoformat(),
+                record.main_numbers,
+                record.special_numbers,
+            )
+            serializable_updates[game.value].append(
+                {
+                    "draw_number": record.draw_number,
+                    "draw_date": record.draw_date.isoformat(),
+                    "main_numbers": list(record.main_numbers),
+                    "special_numbers": list(record.special_numbers),
+                }
+            )
+    payload: dict[str, object] = {
+        "page_url": OFFICIAL_RESULTS_URL,
+        "page_sha256": hashlib.sha256(page_bytes).hexdigest(),
+        "page_latest": {
+            game.value: {
+                "draw_number": draw.draw_number,
+                "draw_date": draw.draw_date.isoformat(),
+                "main_numbers": list(draw.main_numbers),
+                "special_numbers": list(draw.special_numbers),
+            }
+            for game, draw in page_latest.items()
+        },
+        "api_updates": serializable_updates,
+    }
+    canonical_payload = json.loads(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    source_sha256 = hashlib.sha256(
+        json.dumps(
+            canonical_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return source, source_sha256
+
+
+def _report_official_sync(
+    database_path: Path,
+    source: dict[tuple[str, str], Draw],
+) -> tuple[list[tuple[tuple[str, str], Draw]], list[str]]:
+    target, unknown = _read(
+        database_path,
+        "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+        "FROM draws WHERE lottery_type IN ('BIG_LOTTO','DAILY_539','POWER_LOTTO')",
+    )
+    if unknown:
+        raise ValueError(f"target has {unknown} draw rows without complete numbers")
+    missing, conflicts = compare(source, target, GAMES)
+    if conflicts:
+        raise ValueError("official records conflict with existing periods: " + "; ".join(conflicts))
+    print(f"SOURCE Taiwan Lottery official page: {OFFICIAL_RESULTS_URL}")
+    print(f"TARGET database: {database_path.resolve()}")
+    for game in GAMES:
+        periods = sorted(number for (kind, number), _draw in missing if kind == game)
+        print(f"{game}: to_append={len(periods)} periods={json.dumps(periods)}")
+    return missing, conflicts
+
+
+def _run_official_sync(
+    database_path: Path,
+    *,
+    as_of: date,
+    apply: bool,
+    fixture_directory: Path | None,
+    project_root: Path,
+) -> int:
+    fixture = _OfflineOfficialFixture(fixture_directory) if fixture_directory else None
+    if apply and fixture is not None:
+        raise ValueError("--apply cannot write results read from an offline fixture")
+    canonical_target = project_database_directory().resolve() / "lottolab.db"
+    if apply and (
+        database_path.is_symlink()
+        or database_path.absolute() != canonical_target
+        or database_path.resolve(strict=True) != canonical_target
+    ):
+        raise ValueError("--apply can write only the canonical project draw database")
+    source, source_sha256 = _official_sync_plan(
+        database_path,
+        as_of=as_of,
+        fixture=fixture,
+    )
+    missing, _conflicts = _report_official_sync(database_path, source)
+    if not apply:
+        print("PREVIEW only; no database was written")
+        return 0
+    count, backup = execute_sync(
+        source,
+        database_path,
+        project_root / ".task-data" / "_scratch" / "draw-sync",
+        confirm=confirm_interactively,
+        source_name=OFFICIAL_API_SOURCE_NAME,
+        source_sha256=source_sha256,
+    )
+    if backup is not None:
+        print(f"Appended {count} draws; backup: {backup}")
+    elif not missing:
+        print("0 new draws; database is already current")
+    return 0
+
+
 def confirm_interactively(prompt: str) -> bool:
     return input(prompt) == "y"
 
@@ -917,7 +1155,33 @@ def relabel_source(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", help="write after terminal confirmation")
+    parser.add_argument(
+        "--execute",
+        "--apply",
+        dest="execute",
+        action="store_true",
+        help="write after terminal confirmation (alias: --apply)",
+    )
+    parser.add_argument(
+        "--official",
+        action="store_true",
+        help="fetch official Taiwan Lottery results and preview missing periods",
+    )
+    parser.add_argument(
+        "--database",
+        type=Path,
+        help="database to preview; --apply is restricted to the canonical project database",
+    )
+    parser.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        help="optional YYYY-MM-DD end date, mainly for reproducible offline previews",
+    )
+    parser.add_argument(
+        "--offline-fixture-dir",
+        type=Path,
+        help="read captured official page/API fixtures instead of using the network",
+    )
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--source", type=Path, help="official API stage SQLite database to append to project"
@@ -933,13 +1197,42 @@ def main() -> int:
         help="preview or relabel scheduler-labeled rows from an official API stage",
     )
     args = parser.parse_args()
+    if args.official and (
+        args.sync_scheduler
+        or args.source is not None
+        or args.relabel_source is not None
+    ):
+        parser.error("--official cannot be combined with scheduler or staged-source modes")
     if args.execute and (not sys.stdin.isatty() or not sys.stdout.isatty()):
-        print("ERROR: --execute requires an interactive terminal", file=sys.stderr)
+        print("ERROR: --apply/--execute requires an interactive terminal", file=sys.stderr)
         return 1
     try:
         project = _project_root()
         directory = project / "data" / "databases"
         target = directory / "lottolab.db"
+        if args.official:
+            official_target = args.database or target
+            if args.offline_fixture_dir is not None and args.execute:
+                raise ValueError("offline official fixtures are preview-only")
+            if args.execute and (
+                directory.is_symlink()
+                or target.is_symlink()
+                or official_target.resolve(strict=True)
+                != project_database_directory().resolve() / "lottolab.db"
+            ):
+                raise ValueError("--apply can write only the canonical project draw database")
+            return _run_official_sync(
+                official_target,
+                as_of=args.as_of or datetime.now(ZoneInfo("Asia/Taipei")).date(),
+                apply=args.execute,
+                fixture_directory=args.offline_fixture_dir,
+                project_root=project,
+            )
+        if any(
+            value is not None
+            for value in (args.database, args.as_of, args.offline_fixture_dir)
+        ):
+            parser.error("--database, --as-of, and --offline-fixture-dir require --official")
         if args.sync_scheduler or (args.source is None and args.relabel_source is None):
             canonical_source = project_database_directory().resolve() / "lottolab.db"
             if (

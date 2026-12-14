@@ -5,6 +5,7 @@ import io
 import json
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -304,6 +305,22 @@ def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
         str(runtime.databases_root / "legacy" / "group" / "first.sqlite3"),
         str(runtime.databases_root / "legacy" / "group" / "second.sqlite3"),
     }
+
+
+def test_preview_can_search_current_worktree_sources(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    base_runtime = _runtime(tmp_path, runner)
+    code_root = tmp_path / "current-code"
+    (code_root / "src").mkdir(parents=True)
+    runtime = replace(base_runtime, reference_root=code_root)
+    _, evidence = _candidate(tmp_path, runtime, runner)
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    reference_call = next(call for call in runner.calls if call[0] == "rg")
+    assert decisions[0].allowed
+    assert str(code_root / "src") in reference_call
+    assert str(runtime.database_locations_file) in reference_call
 
 
 @pytest.mark.parametrize(

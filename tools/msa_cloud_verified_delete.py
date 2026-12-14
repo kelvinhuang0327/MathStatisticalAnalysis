@@ -77,6 +77,7 @@ class Runtime:
     private_size: PrivateSize = private_size_for_path
     now: Clock = lambda: datetime.now(UTC)
     cloud_root_ids: tuple[str | None, ...] = (None, SECONDARY_DRIVE_ROOT_ID)
+    reference_root: Path | None = None
 
     @property
     def databases_root(self) -> Path:
@@ -167,7 +168,9 @@ def _default_command_runner(
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
-def default_runtime(repo: Path | None = None) -> Runtime:
+def default_runtime(
+    repo: Path | None = None, reference_root: Path | None = None
+) -> Runtime:
     root = (repo or Path(__file__).resolve().parents[1]).resolve()
     home = Path.home()
     return Runtime(
@@ -177,6 +180,7 @@ def default_runtime(repo: Path | None = None) -> Runtime:
         log_root=root / LOG_RELATIVE_PATH,
         protected_file=root / "tools" / "protected_paths.txt",
         database_locations_file=root / "data" / "databases" / "database-locations.json",
+        reference_root=reference_root.resolve() if reference_root else None,
     )
 
 
@@ -640,8 +644,9 @@ def _reference_map(
         pattern_to_targets.setdefault(path.name, set()).add(absolute)
     if not pattern_to_targets:
         return {}, None
+    source_root = runtime.reference_root or runtime.repo
     source_paths = [
-        runtime.repo / name
+        source_root / name
         for name in ("src", "tools", "config", "scripts", ".github")
         if (runtime.repo / name).exists()
     ]
@@ -1484,9 +1489,10 @@ def main(
     )
     parser.add_argument("--category", choices=("可回收", "需先上雲"), required=True)
     parser.add_argument("--repo", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--reference-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--execute", action="store_true", help="顯示摘要並等待一次小寫 y")
     args = parser.parse_args(argv)
-    active_runtime = runtime or default_runtime(args.repo)
+    active_runtime = runtime or default_runtime(args.repo, args.reference_root)
     input_value = input_stream or sys.stdin
     output_value = output or sys.stdout
     lock_owned = False

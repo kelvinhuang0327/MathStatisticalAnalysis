@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from tools import msa_delivery_status as delivery_status
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import (
     ReplayDataStatus,
@@ -343,3 +344,93 @@ def test_markdown_and_json_round_trip_include_completion_summary(
     report_path.write_text(json.dumps(serialized), encoding="utf-8")
     cached = delivery_status.load_cached_report(report_path, database, "2" * 40)
     assert cached == serialized
+
+
+def test_rankable_windows_excludes_targets_after_selection_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fixed_draw_upper_bound(_lottery: str, _mode: DrawReadMode) -> int:
+        return 115000100
+
+    monkeypatch.setattr(delivery_status, "draw_upper_bound", fixed_draw_upper_bound)
+    connection = _open_fixture(tmp_path / "mixed-cutoff.sqlite3")
+    valid_ids = [str(115000001 + offset) for offset in range(30)]
+    future_ids = [str(115000101 + offset) for offset in range(30)]
+    draw_ids = [*valid_ids, *future_ids]
+    run_id = "mixed-cutoff-run"
+    manifest = {
+        "run_id": run_id,
+        "lottery_type": "DAILY_539",
+        "execution_version": "exec-1",
+        "target_draw_ids": draw_ids,
+        "expected_cells": len(draw_ids),
+        "strategies": [
+            {
+                "strategy_id": "mixed-cutoff",
+                "strategy_version": "v1",
+                "execution_version": "exec-1",
+            }
+        ],
+    }
+    try:
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+            "VALUES(?,?,?,?)",
+            (
+                run_id,
+                json.dumps(manifest, separators=(",", ":")),
+                len(draw_ids),
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+        for index, draw_id in enumerate(draw_ids):
+            connection.execute(
+                "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "DAILY_539",
+                    draw_id,
+                    "2026-01-01",
+                    "[1,2,3,4,5]",
+                    "[]",
+                    f"source:{run_id}:{draw_id}",
+                ),
+            )
+            cell_identity = f"cell-mixed-cutoff-{draw_id}"
+            connection.execute(
+                "INSERT INTO replay_backfill_cells("
+                "cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+                "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+                "payload_json,attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                (
+                    cell_identity,
+                    "DAILY_539",
+                    "mixed-cutoff",
+                    "v1",
+                    "exec-1",
+                    f"dataset:{run_id}",
+                    draw_id,
+                    "2026-01-01",
+                    "COMPLETE",
+                    f"result:{run_id}:{draw_id}",
+                    json.dumps({"ordinal": index}),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                (run_id, cell_identity),
+            )
+        connection.commit()
+        _activate(connection, strategy_id="mixed-cutoff")
+    finally:
+        connection.close()
+
+    report = delivery_status.build_report(
+        tmp_path / "mixed-cutoff.sqlite3",
+        inventory=[_inventory_item("mixed-cutoff")],
+        selection_bounds={"DAILY_539": 115000100},
+    )
+    row = next(
+        row for row in report["strategies"] if row["strategy_id"] == "mixed-cutoff"
+    )
+    assert row["rankable_windows"] == ["FULL"]

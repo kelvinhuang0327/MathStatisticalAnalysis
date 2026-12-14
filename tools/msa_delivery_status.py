@@ -131,6 +131,9 @@ def _rankable_windows(
     """
     if execution_version is None:
         return []
+    selection_bound = draw_upper_bound(key[0], DrawReadMode.EXPERIMENT)
+    if selection_bound is None:
+        return []
     run_rows = connection.execute(
         "SELECT rc.run_id,COUNT(DISTINCT t.target_draw_id),"
         "COUNT(DISTINCT CASE WHEN c.execution_status='COMPLETE' "
@@ -140,10 +143,11 @@ def _rankable_windows(
         "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
         "JOIN replay_backfill_runs r ON r.run_id=rc.run_id "
         "JOIN replay_backfill_targets t ON t.run_id=r.run_id "
-        "AND t.lottery_type=c.lottery_type "
+        "AND t.lottery_type=c.lottery_type AND t.target_draw_id=c.target_draw_id "
         "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
-        "AND c.execution_version=? GROUP BY rc.run_id",
-        (*key, execution_version),
+        "AND c.execution_version=? "
+        "AND CAST(t.target_draw_id AS INTEGER) <= ? GROUP BY rc.run_id",
+        (key[0], key[1], key[2], execution_version, selection_bound),
     )
     windows: set[str] = set()
     for _run_id, target_count, complete_count, cell_count in run_rows:

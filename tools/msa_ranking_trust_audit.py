@@ -65,7 +65,7 @@ _REQUIRED_TABLES = {
     "replay_backfill_tickets",
 }
 
-type Status = Literal["PASS", "FAIL"]
+type Status = Literal["PASS", "FAIL", "NO_PAIRS"]
 type StrategyKey = tuple[str, str]
 type JsonObject = dict[str, Any]
 
@@ -84,14 +84,26 @@ class _TicketGroup:
     numeric_hits: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class _PairCell:
+    lottery: str
+    target_date: str
+    execution_version: str
+    dataset_identity: str
+    execution_status: str
+    cutoff_ok: bool
+    ticket_count: int | None
+    declared_count_ok: bool
+    definition_ok: bool
+
+
 @dataclass(slots=True)
 class _StrategyProgress:
     cells: int = 0
     complete_cells: int = 0
     cutoff_invalid: int = 0
-    complete_targets: set[str] = field(default_factory=lambda: set[str]())
-    ticket_counts_by_target: dict[str, int | None] = field(
-        default_factory=lambda: dict[str, int | None]()
+    pair_cells: dict[str, list[_PairCell]] = field(
+        default_factory=lambda: dict[str, list[_PairCell]]()
     )
 
 
@@ -103,10 +115,13 @@ class _Run:
     targets: frozenset[str]
     strategies: frozenset[StrategyKey]
     strategy_ticket_counts: dict[StrategyKey, int | None]
+    strategy_declared_counts: dict[StrategyKey, list[object]]
     product_matches: bool
     inventory_matches: bool
     target_evidence_matches: bool
     target_evidence_count: int
+    pair_targets_valid: bool
+    target_dates: dict[str, str]
     actual_cells: int = 0
     unexpected_cells: int = 0
     progress: dict[StrategyKey, _StrategyProgress] = field(
@@ -137,6 +152,8 @@ class _LotteryStats:
     unsorted_tickets: int = 0
     ticket_groups: int = 0
     structural_variants: int = 0
+    verified_pairs: int = 0
+    pair_reasons: dict[str, int] = field(default_factory=lambda: dict[str, int]())
     unpaired_variants: int = 0
     mismatched_period_pairs: int = 0
     holdout_reads: int = 0
@@ -161,7 +178,7 @@ class AuditReport:
         return (
             "PASS"
             if all(
-                result.status == "PASS"
+                result.status in ("PASS", "NO_PAIRS")
                 for rows in self.checks.values()
                 for result in rows.values()
             )
@@ -199,6 +216,7 @@ class AuditReport:
                 f"numeric={stats['numeric_cells']}, numeric_errors={stats['numeric_errors']}, "
                 f"unsorted_ticket_groups={stats['unsorted_tickets']}, "
                 f"structural_variants={stats['structural_variants']}, "
+                f"verified_pairs={stats['verified_pairs']}, "
                 f"unpaired={stats['unpaired_variants']}, "
                 f"pair_period_mismatches={stats['mismatched_period_pairs']}, "
                 f"holdout_reads={stats['holdout_reads']}, "
@@ -210,8 +228,8 @@ class AuditReport:
             )
             for key in CHECKS:
                 result = self.checks[lottery][key]
-                if result.status == "FAIL":
-                    lines.append(f"  FAIL {CHECK_LABELS[key]}: {result.detail}")
+                if result.status != "PASS" or key == "structural_pairing":
+                    lines.append(f"  {result.status} {CHECK_LABELS[key]}: {result.detail}")
         return "\n".join(lines)
 
 
@@ -295,13 +313,13 @@ def _holdout_reads(value: object) -> int:
     return total
 
 
+def _is_any_prize_definition(value: object) -> bool:
+    return isinstance(value, str) and value in _ANY_PRIZE_DEFINITIONS
+
+
 def _definition_values(value: object) -> list[object]:
     if isinstance(value, list):
-        return [
-            item
-            for part in cast(list[object], value)
-            for item in _definition_values(part)
-        ]
+        return [item for part in cast(list[object], value) for item in _definition_values(part)]
     if not isinstance(value, dict):
         return []
     found: list[object] = []
@@ -341,22 +359,29 @@ def _target_ids(manifest: dict[str, Any]) -> frozenset[str]:
         values = cast(list[object], raw)
     else:
         raw_targets = manifest.get("targets")
-        values = [
-            cast(JsonObject, item).get("draw_number")
-            for item in cast(list[object], raw_targets)
-            if isinstance(item, dict)
-        ] if isinstance(raw_targets, list) else []
+        values = (
+            [
+                cast(JsonObject, item).get("draw_number")
+                for item in cast(list[object], raw_targets)
+                if isinstance(item, dict)
+            ]
+            if isinstance(raw_targets, list)
+            else []
+        )
     return frozenset(value for value in values if isinstance(value, str) and value)
 
 
 def _read_runs(
     connection: sqlite3.Connection,
 ) -> tuple[dict[str, _Run], dict[str, list[object]]]:
-    target_records: dict[str, set[str]] = {}
-    for run_id, target_id in connection.execute(
-        "SELECT run_id,target_draw_id FROM replay_backfill_targets"
+    target_records: dict[str, list[tuple[str, str, str, str]]] = {}
+    for run_id, lottery, target_id, target_date, source in connection.execute(
+        "SELECT run_id,lottery_type,target_draw_id,target_draw_date,source_identity "
+        "FROM replay_backfill_targets"
     ):
-        target_records.setdefault(str(run_id), set()).add(str(target_id))
+        target_records.setdefault(str(run_id), []).append(
+            (str(lottery), str(target_id), str(target_date), str(source))
+        )
 
     inventories: dict[str, set[StrategyKey]] = {}
     for run_id, strategy_id, version in connection.execute(
@@ -379,6 +404,24 @@ def _read_runs(
             continue
         targets = _target_ids(manifest)
         strategy_counts = _strategy_entries(manifest)
+        strategy_declared_counts: dict[StrategyKey, list[object]] = {}
+        raw_strategies = manifest.get("strategies")
+        if isinstance(raw_strategies, list):
+            for raw_strategy in cast(list[object], raw_strategies):
+                if not isinstance(raw_strategy, dict):
+                    continue
+                entry = cast(JsonObject, raw_strategy)
+                key = (entry.get("strategy_id"), entry.get("strategy_version"))
+                if isinstance(key[0], str) and isinstance(key[1], str):
+                    strategy_declared_counts[(key[0], key[1])] = [
+                        entry[name]
+                        for name in (
+                            "ticket_count",
+                            "native_ticket_count",
+                            "expected_native_ticket_count",
+                        )
+                        if name in entry
+                    ]
         product = len(targets) * len(strategy_counts)
         manifest_expected = manifest.get("expected_cells")
         product_matches = (
@@ -390,7 +433,58 @@ def _read_runs(
             and len(strategy_counts) > 0
         )
         inventory_matches = inventories.get(str(run_id), set()) == set(strategy_counts)
-        matched_target_count = len(targets & target_records.get(str(run_id), set()))
+        records = target_records.get(str(run_id), [])
+        target_dates = {record[1]: record[2] for record in records}
+        matched_target_count = len(targets & {record[1] for record in records})
+        raw_targets = manifest.get("target_draw_ids")
+        if not isinstance(raw_targets, list):
+            raw_targets = manifest.get("targets")
+        target_list_valid = isinstance(raw_targets, list) and len(
+            cast(list[object], raw_targets)
+        ) == len(targets)
+        dataset = manifest.get("dataset_identity")
+        manifest_target_records = manifest.get("targets")
+        if manifest_target_records is not None:
+            if not isinstance(manifest_target_records, list):
+                target_list_valid = False
+            else:
+                manifest_records = cast(list[object], manifest_target_records)
+                record_ids = [
+                    cast(JsonObject, record).get("draw_number")
+                    for record in manifest_records
+                    if isinstance(record, dict)
+                ]
+                target_list_valid = (
+                    target_list_valid
+                    and len(manifest_records) == len(targets)
+                    and all(isinstance(value, str) and value in targets for value in record_ids)
+                    and len(set(cast(list[str], record_ids))) == len(targets)
+                    and all(
+                        (
+                            "source_identity" not in cast(JsonObject, record)
+                            or cast(JsonObject, record)["source_identity"] == dataset
+                        )
+                        and (
+                            "draw_date" not in cast(JsonObject, record)
+                            or target_dates.get(str(cast(JsonObject, record).get("draw_number")))
+                            == cast(JsonObject, record)["draw_date"]
+                        )
+                        for record in manifest_records
+                        if isinstance(record, dict)
+                    )
+                )
+        pair_targets_valid = (
+            target_list_valid
+            and bool(targets)
+            and len(records) == len(targets)
+            and {record[1] for record in records} == set(targets)
+            and isinstance(dataset, str)
+            and bool(dataset.strip())
+            and all(
+                record[0] == lottery and record[2].strip() and record[3] == dataset
+                for record in records
+            )
+        )
         target_evidence_matches = bool(targets) and matched_target_count == len(targets)
         runs[str(run_id)] = _Run(
             lottery=lottery,
@@ -399,10 +493,13 @@ def _read_runs(
             targets=targets,
             strategies=frozenset(strategy_counts),
             strategy_ticket_counts=strategy_counts,
+            strategy_declared_counts=strategy_declared_counts,
             product_matches=product_matches,
             inventory_matches=inventory_matches,
             target_evidence_matches=target_evidence_matches,
             target_evidence_count=matched_target_count,
+            pair_targets_valid=bool(pair_targets_valid),
+            target_dates=target_dates,
         )
         definition_values[str(run_id)] = _definition_values(manifest)
     return runs, definition_values
@@ -476,6 +573,75 @@ def _contract_includes_general() -> bool:
     return RANKING_WIN_DEFINITION == "OFFICIAL_ANY_PRIZE" and result is True
 
 
+def _pair_failure(run: _Run, structural: StrategyKey, definitions: list[object]) -> str | None:
+    """Return the first reason the run cannot prove this pair comparable."""
+    parent_id = structural[0].removesuffix("_layout")
+    if run.lottery == "BIG_LOTTO":
+        from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES
+
+        parents = [
+            (adapter.parent_strategy_id, adapter.parent_adapter_type.strategy_version)
+            for adapter in LAYOUT_ADAPTER_TYPES
+            if adapter.strategy_id == structural[0] and adapter.strategy_version == structural[1]
+        ]
+    else:
+        from lottolab.application.other_lottery_layout_replay import layout_strategy_version
+
+        parents = [
+            key
+            for key in run.strategies
+            if key[0] == parent_id and layout_strategy_version(key[1]) == structural[1]
+        ]
+    if len(parents) != 1 or parents[0] not in run.strategies:
+        return "parent_identity"
+    raw_strategies = run.manifest.get("strategies")
+    if (
+        not run.inventory_matches
+        or not isinstance(raw_strategies, list)
+        or len(cast(list[object], raw_strategies)) != len(run.strategies)
+    ):
+        return "inventory"
+    if not run.pair_targets_valid:
+        return "target_evidence"
+    if not definitions or any(not _is_any_prize_definition(value) for value in definitions):
+        return "success_definition"
+    execution = run.manifest.get("execution_version")
+    dataset = run.manifest.get("dataset_identity")
+    if not isinstance(execution, str) or not execution.strip():
+        return "execution_dataset"
+    if not isinstance(dataset, str) or not dataset.strip():
+        return "execution_dataset"
+    original = run.progress.get(parents[0])
+    variant = run.progress.get(structural)
+    if original is None or variant is None:
+        return "target_set"
+    for progress in (original, variant):
+        if set(progress.pair_cells) != set(run.targets) or any(
+            len(cells) != 1 for cells in progress.pair_cells.values()
+        ):
+            return "target_set"
+    for target in run.targets:
+        left, right = original.pair_cells[target][0], variant.pair_cells[target][0]
+        for cell in (left, right):
+            if cell.lottery != run.lottery or cell.target_date != run.target_dates[target]:
+                return "lottery_or_target"
+            if (
+                cell.execution_status != "COMPLETE"
+                or cell.execution_version != execution
+                or cell.dataset_identity != dataset
+            ):
+                return "execution_dataset"
+            if not cell.definition_ok:
+                return "success_definition"
+            if not cell.cutoff_ok:
+                return "cutoff"
+            if cell.ticket_count is None or cell.ticket_count <= 0 or not cell.declared_count_ok:
+                return "tickets"
+        if left.ticket_count != right.ticket_count:
+            return "tickets"
+    return None
+
+
 def audit_database(database: str | Path) -> AuditReport:
     """Audit a replay database using a single read-only SQLite snapshot."""
     path = Path(database).expanduser().resolve(strict=True)
@@ -488,15 +654,12 @@ def audit_database(database: str | Path) -> AuditReport:
     try:
         tables = {
             row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
         missing_tables = sorted(_REQUIRED_TABLES - tables)
         if missing_tables:
             raise ValueError(
-                "not a replay-backfill database; missing tables: "
-                + ", ".join(missing_tables)
+                "not a replay-backfill database; missing tables: " + ", ".join(missing_tables)
             )
 
         runs, definition_by_run = _read_runs(connection)
@@ -508,39 +671,24 @@ def audit_database(database: str | Path) -> AuditReport:
             if not run.inventory_matches:
                 run_stats.inventory_invalid_runs += 1
             for value in definition_by_run[run_id]:
-                if value not in _ANY_PRIZE_DEFINITIONS:
+                if not _is_any_prize_definition(value):
                     run_stats.definition_conflicts += 1
             run_stats.holdout_reads += _holdout_reads(run.manifest)
 
         ticket_groups = _ticket_groups(connection)
 
         pair_keys: dict[str, set[StrategyKey]] = {}
+        unknown_structural: set[tuple[str, StrategyKey]] = set()
         for run_id, run in runs.items():
-            structural = [key for key in run.strategies if key[0].endswith("_layout")]
-            if structural:
-                parents = {key[0][:-7] for key in structural}
-                pair_keys[run_id] = {
-                    key for key in run.strategies if key[0] in parents or key in structural
-                }
-            for key in structural:
-                stats[run.lottery].structural_variants += 1
-                parent_id = key[0][:-7]
-                parent_keys = [
-                    candidate for candidate in run.strategies if candidate[0] == parent_id
-                ]
-                if not parent_keys:
-                    stats[run.lottery].unpaired_variants += 1
-                    continue
-                structural_ticket_count = run.strategy_ticket_counts.get(key)
-                if structural_ticket_count is not None and not any(
-                    run.strategy_ticket_counts.get(parent_key) in (None, structural_ticket_count)
-                    for parent_key in parent_keys
-                ):
-                    stats[run.lottery].unpaired_variants += 1
+            structural = {key for key in run.strategies if key[0].endswith("_layout")}
+            stats[run.lottery].structural_variants += len(structural)
+            parent_ids = {key[0].removesuffix("_layout") for key in structural}
+            pair_keys[run_id] = structural | {key for key in run.strategies if key[0] in parent_ids}
 
         cells_cursor = connection.execute(
             "SELECT rc.run_id,c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
-            "c.target_draw_id,c.execution_status,c.payload_json "
+            "c.target_draw_id,c.execution_status,c.payload_json,"
+            "c.execution_version,c.dataset_identity,c.target_draw_date "
             "FROM replay_backfill_run_cells rc "
             "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity"
         )
@@ -553,12 +701,15 @@ def audit_database(database: str | Path) -> AuditReport:
             target_id,
             execution_status,
             raw_payload,
+            execution_version,
+            dataset_identity,
+            target_date,
         ) in cells_cursor:
             run_key = str(run_id)
             run = runs.get(run_key)
             if run is None or lottery not in stats:
                 continue
-            lottery_stats = stats[lottery]
+            lottery_stats = stats[run.lottery]
             lottery_stats.cells += 1
             run.actual_cells += 1
             strategy_key = (str(strategy_id), str(version))
@@ -566,10 +717,18 @@ def audit_database(database: str | Path) -> AuditReport:
             valid_identity = strategy_key in run.strategies and target_key in run.targets
             if not valid_identity:
                 run.unexpected_cells += 1
-                if str(strategy_id).endswith("_layout") and strategy_key not in run.strategies:
+                if (
+                    str(strategy_id).endswith("_layout")
+                    and strategy_key not in run.strategies
+                    and (run_key, strategy_key) not in unknown_structural
+                ):
+                    unknown_structural.add((run_key, strategy_key))
                     lottery_stats.unknown_structural_cells += 1
                     lottery_stats.structural_variants += 1
                     lottery_stats.unpaired_variants += 1
+                    lottery_stats.pair_reasons["unmanifested"] = (
+                        lottery_stats.pair_reasons.get("unmanifested", 0) + 1
+                    )
             progress = run.progress.setdefault(strategy_key, _StrategyProgress())
             progress.cells += 1
             try:
@@ -579,8 +738,49 @@ def audit_database(database: str | Path) -> AuditReport:
             payload = cast(JsonObject, decoded) if isinstance(decoded, dict) else {}
             lottery_stats.holdout_reads += _holdout_reads(payload)
             for value in _definition_values(payload):
-                if value not in _ANY_PRIZE_DEFINITIONS:
+                if not _is_any_prize_definition(value):
                     lottery_stats.definition_conflicts += 1
+            ticket_group = ticket_groups.get(str(cell_id))
+            cutoff = _cutoff(payload)
+            target_number = _draw_number(target_key)
+            cutoff_ok = cutoff is not None and target_number is not None and cutoff < target_number
+            declared_counts = [
+                payload[name]
+                for name in ("ticket_count", "native_ticket_count", "expected_native_ticket_count")
+                if name in payload
+            ]
+            declared_counts.extend(run.strategy_declared_counts.get(strategy_key, []))
+            if "predicted_tickets" in payload:
+                predicted = payload["predicted_tickets"]
+                declared_counts.append(
+                    len(cast(list[object], predicted)) if isinstance(predicted, list) else None
+                )
+            manifest_count = run.strategy_ticket_counts.get(strategy_key)
+            declared_count_ok = all(
+                type(value) is int
+                and value > 0
+                and ticket_group is not None
+                and value == ticket_group.count
+                for value in declared_counts
+            ) and (
+                manifest_count is None
+                or (ticket_group is not None and manifest_count == ticket_group.count)
+            )
+            definitions = _definition_values(payload)
+            if strategy_key in pair_keys[run_key]:
+                progress.pair_cells.setdefault(target_key, []).append(
+                    _PairCell(
+                        lottery=str(lottery),
+                        target_date=str(target_date),
+                        execution_version=str(execution_version),
+                        dataset_identity=str(dataset_identity),
+                        execution_status=str(execution_status),
+                        cutoff_ok=cutoff_ok,
+                        ticket_count=ticket_group.count if ticket_group is not None else None,
+                        declared_count_ok=declared_count_ok,
+                        definition_ok=all(_is_any_prize_definition(value) for value in definitions),
+                    )
+                )
             if execution_status != "COMPLETE":
                 lottery_stats.incomplete_cells += 1
                 continue
@@ -611,14 +811,6 @@ def audit_database(database: str | Path) -> AuditReport:
             else:
                 lottery_stats.numeric_errors += 1
 
-            if strategy_key not in run.strategies or target_key not in run.targets:
-                continue
-            if run_id in pair_keys and strategy_key in pair_keys[run_id] and cutoff_ok:
-                progress.complete_targets.add(target_key)
-                progress.ticket_counts_by_target[target_key] = (
-                    ticket_group.count if ticket_group is not None else None
-                )
-
         for _run_id, run in runs.items():
             if not run.matrix_matches:
                 stats[run.lottery].matrix_invalid_runs += 1
@@ -636,26 +828,17 @@ def audit_database(database: str | Path) -> AuditReport:
                         stats[run.lottery].verified_strategies += 1
                     else:
                         stats[run.lottery].unverifiable_strategies += 1
-            pair_keys_for_run = [key for key in run.strategies if key[0].endswith("_layout")]
-            for structural_key in pair_keys_for_run:
-                parent_id = structural_key[0][:-7]
-                parent_candidates = [key for key in run.strategies if key[0] == parent_id]
-                structural_progress = run.progress.get(structural_key)
-                paired = False
-                for parent_key in parent_candidates:
-                    parent_progress = run.progress.get(parent_key)
-                    if structural_progress is None or parent_progress is None:
-                        continue
-                    if (
-                        structural_progress.complete_targets == parent_progress.complete_targets
-                        and structural_progress.ticket_counts_by_target
-                        == parent_progress.ticket_counts_by_target
-                        and frozenset(structural_progress.complete_targets) == run.targets
-                    ):
-                        paired = True
-                        break
-                if not paired:
-                    stats[run.lottery].mismatched_period_pairs += 1
+            for structural_key in (key for key in run.strategies if key[0].endswith("_layout")):
+                reason = _pair_failure(run, structural_key, definition_by_run[_run_id])
+                item = stats[run.lottery]
+                if reason is None:
+                    item.verified_pairs += 1
+                else:
+                    item.pair_reasons[reason] = item.pair_reasons.get(reason, 0) + 1
+                    if reason == "parent_identity":
+                        item.unpaired_variants += 1
+                    else:
+                        item.mismatched_period_pairs += 1
 
         result_rows: dict[str, dict[str, CheckResult]] = {}
         contract_ok = _contract_includes_general()
@@ -678,14 +861,18 @@ def audit_database(database: str | Path) -> AuditReport:
                     f"unsorted={item.unsorted_tickets}",
                 ),
                 "structural_pairing": CheckResult(
-                    "PASS"
-                    if item.unpaired_variants == 0
-                    and item.mismatched_period_pairs == 0
-                    and item.unknown_structural_cells == 0
-                    else "FAIL",
-                    f"variants={item.structural_variants}; unpaired={item.unpaired_variants}; "
-                    f"same-period mismatches={item.mismatched_period_pairs}; "
-                    f"unmanifested={item.unknown_structural_cells}",
+                    "FAIL"
+                    if item.unpaired_variants
+                    or item.mismatched_period_pairs
+                    or item.unknown_structural_cells
+                    else "NO_PAIRS"
+                    if item.structural_variants == 0
+                    else "PASS",
+                    f"variants={item.structural_variants}; verified={item.verified_pairs}; "
+                    f"unpaired={item.unpaired_variants}; "
+                    f"other evidence mismatches={item.mismatched_period_pairs}; "
+                    f"unmanifested={item.unknown_structural_cells}; "
+                    f"reasons={json.dumps(item.pair_reasons, sort_keys=True)}",
                 ),
                 "holdout_zero": CheckResult(
                     "PASS" if item.holdout_reads == 0 else "FAIL",
@@ -734,6 +921,7 @@ def audit_database(database: str | Path) -> AuditReport:
                 "unsorted_tickets": stats[lottery].unsorted_tickets,
                 "ticket_groups": stats[lottery].ticket_groups,
                 "structural_variants": stats[lottery].structural_variants,
+                "verified_pairs": stats[lottery].verified_pairs,
                 "unpaired_variants": stats[lottery].unpaired_variants,
                 "mismatched_period_pairs": stats[lottery].mismatched_period_pairs,
                 "holdout_reads": stats[lottery].holdout_reads,
@@ -784,8 +972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--direct",
         action="store_true",
         help=(
-            "read the supplied path directly in SQLite mode=ro; "
-            "use only for an existing safe copy"
+            "read the supplied path directly in SQLite mode=ro; use only for an existing safe copy"
         ),
     )
     args = parser.parse_args(argv)

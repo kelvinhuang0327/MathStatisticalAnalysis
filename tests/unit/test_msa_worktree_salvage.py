@@ -6,7 +6,6 @@ import io
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -80,7 +79,7 @@ def test_recent_file_and_fake_lsof(
 ) -> None:
     _, tree = repos
     assert salvage.recent_file(tree)
-    old = time.time() - 60 * 3600
+    old = 1.0
     for root, dirs, files in os.walk(tree):
         dirs[:] = [name for name in dirs if name != ".git"]
         for name in files:

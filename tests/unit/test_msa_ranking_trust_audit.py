@@ -195,6 +195,37 @@ def test_complete_synthetic_replay_database_passes(tmp_path: Path) -> None:
     )
 
 
+def test_default_main_uses_temporary_verified_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _create_fixture(database)
+    scratch = tmp_path / ".task-data" / "_scratch" / "ranking-trust-audit"
+    scratch.mkdir(parents=True)
+    calls: list[tuple[str, Path, Path]] = []
+
+    class FakeClone:
+        def __init__(self, source: Path, scratch_path: Path) -> None:
+            calls.append(("init", source, scratch_path))
+
+        def __enter__(self) -> Path:
+            calls.append(("enter", database, scratch))
+            return database
+
+        def __exit__(self, *_: object) -> bool:
+            calls.append(("exit", database, scratch))
+            return False
+
+    monkeypatch.setattr(audit, "_default_database", lambda: database)
+    monkeypatch.setattr(audit, "_scratch_directory", lambda: scratch)
+    monkeypatch.setattr(audit, "TemporaryApfsReadonlyScratchDbClone", FakeClone)
+
+    assert audit.main([]) == 0
+    assert [call[0] for call in calls] == ["init", "enter", "exit"]
+    assert calls[0][1:] == (database, scratch)
+    assert "OVERALL: PASS" in capsys.readouterr().out
+
+
 def _wrong_prize_definition(database: Path, _cells: dict[str, str]) -> None:
     connection = _open(database)
     run_id, raw = connection.execute(

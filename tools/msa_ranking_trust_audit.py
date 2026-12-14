@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Read-only trust checks for a replay ranking database.
 
-By default the CLI makes an APFS clone with ``cp -c`` under the project's
-ignored ``.task-data/_scratch`` directory, then opens only that clone with
-SQLite ``mode=ro`` and ``query_only`` enabled. Pass ``--direct`` only when the
-given path is already a safe read-only copy.
+By default the CLI uses ``TemporaryApfsReadonlyScratchDbClone`` under the
+project's ignored ``.task-data/_scratch`` directory, then opens only that
+verified clone with SQLite ``mode=ro`` and ``query_only`` enabled. The helper
+removes its own clone after the audit. Pass ``--direct`` only when the given
+path is already a safe read-only copy.
 """
 
 from __future__ import annotations
@@ -12,13 +13,13 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+
+from tools.msa_scratch_clone_guard import TemporaryApfsReadonlyScratchDbClone
 
 LOTTERIES = ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539")
 LOTTERY_LABELS = {
@@ -762,25 +763,12 @@ def _default_database() -> Path:
     return Path(configured).expanduser().resolve(strict=True)
 
 
-def _apfs_clone(source: Path) -> Path:
+def _scratch_directory() -> Path:
     from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
 
-    project_root = canonical_project_root()
-    scratch = project_root / ".task-data" / "_scratch" / "ranking-trust-audit"
+    scratch = canonical_project_root() / ".task-data" / "_scratch" / "ranking-trust-audit"
     scratch.mkdir(parents=True, exist_ok=True)
-    base = datetime.now().strftime("%Y%m%dT%H%M%S")
-    counter = 0
-    while True:
-        suffix = "" if counter == 0 else f"-{counter}"
-        target_dir = scratch / f"{base}{suffix}"
-        try:
-            target_dir.mkdir()
-            break
-        except FileExistsError:
-            counter += 1
-    target = target_dir / f"{source.stem}-readonly{source.suffix}"
-    subprocess.run(["cp", "-c", str(source), str(target)], check=True)
-    return target
+    return scratch
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -803,9 +791,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         source = args.db.expanduser().resolve(strict=True) if args.db else _default_database()
-        database = source if args.direct else _apfs_clone(source)
-        report = audit_database(database)
-    except (OSError, RuntimeError, sqlite3.Error, ValueError, subprocess.CalledProcessError) as exc:
+        if args.direct:
+            report = audit_database(source)
+        else:
+            with TemporaryApfsReadonlyScratchDbClone(source, _scratch_directory()) as database:
+                report = audit_database(database)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as exc:
         print(f"AUDIT ERROR: {exc}", file=sys.stderr)
         return 2
     print(report.render())

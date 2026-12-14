@@ -30,7 +30,8 @@ CREATE TABLE replay_backfill_targets (
 );
 CREATE TABLE replay_backfill_cells (
     cell_identity TEXT PRIMARY KEY, lottery_type TEXT, strategy_id TEXT,
-    strategy_version TEXT, target_draw_id TEXT, target_draw_date TEXT, execution_status TEXT
+    strategy_version TEXT, target_draw_id TEXT, target_draw_date TEXT, execution_status TEXT,
+    payload_json TEXT
 );
 CREATE TABLE replay_backfill_run_cells (run_id TEXT, cell_identity TEXT);
 CREATE TABLE replay_backfill_tickets (
@@ -86,7 +87,7 @@ def _database(
                 cell = f"{run}-{strategy}-{number}"
                 connection.execute(
                     "INSERT INTO replay_backfill_cells VALUES (?, 'BIG_LOTTO', ?, 'v1', ?, ?, "
-                    "'COMPLETE')",
+                    "'COMPLETE', json_object('source_history_provenance_status','VERIFIED'))",
                     (cell, strategy, str(99_000_001 + number), f"2025-{number:05d}"),
                 )
                 connection.execute(
@@ -187,7 +188,8 @@ class PairedCase:
     def add(self, run: str, draw: str | bytes | None, *, corrupt: bool = False) -> None:
         cell = f"{run}-{draw!r}"
         self.db.execute(
-            "INSERT INTO replay_backfill_cells VALUES (?, ?, 's', 'v1', ?, '', 'COMPLETE')",
+            "INSERT INTO replay_backfill_cells VALUES (?, ?, 's', 'v1', ?, '', 'COMPLETE', "
+            "json_object('source_history_provenance_status','VERIFIED'))",
             (cell, self.lottery, draw),
         )
         self.db.execute("INSERT INTO replay_backfill_run_cells VALUES (?, ?)", (run, cell))
@@ -431,3 +433,20 @@ def test_dominated_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
 
 def test_missing_database_is_an_input_error(tmp_path: Path) -> None:
     assert sweep.main(["--database", str(tmp_path / "missing.db")]) == 2
+
+
+def test_unknown_source_cannot_pass_as_verified_backtest(tmp_path: Path) -> None:
+    database = _database(tmp_path / "s.sqlite", strategies={"s": 2}, periods=20)
+    with closing(sqlite3.connect(database)) as db:
+        (verified,), _ = sweep.sweep(db)
+        assert verified.passed
+        db.execute(
+            "UPDATE replay_backfill_cells SET payload_json="
+            "json_object('source_history_provenance_status','UNKNOWN') "
+            "WHERE target_draw_id='99000001'"
+        )
+        (unknown,), _ = sweep.sweep(db)
+        assert not unknown.passed
+        assert unknown.structural_won == verified.structural_won
+        assert sweep.row_json(unknown)["unverified_periods"] == 1
+        assert "來源未核實 1 期" in sweep.format_table([unknown], [])

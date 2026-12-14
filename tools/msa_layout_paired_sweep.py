@@ -8,7 +8,8 @@ every period twice against the real draw: the tickets as produced, and the
 same numbers remapped onto the best-known layout (the ``_layout`` variant).
 Wins count 普獎 (OFFICIAL_ANY_PRIZE).
 
-Two checks per strategy:
+Two numerical checks per strategy. A pass also requires VERIFIED source history
+for every evaluated draw. Otherwise both rates are descriptive recounts only.
 
 * the structural variant's exact win probability is at least the original's,
   averaged over the periods (``structural_ok``);
@@ -90,7 +91,10 @@ GROUP BY c.strategy_id, c.strategy_version, rc.run_id
 """
 CELLS_SQL = f"""
 SELECT c.cell_identity, c.target_draw_id,
-       t.actual_main_numbers_json, t.actual_special_numbers_json
+       t.actual_main_numbers_json, t.actual_special_numbers_json,
+       CASE WHEN json_valid(c.payload_json) THEN
+           json_extract(c.payload_json, '$.source_history_provenance_status') = 'VERIFIED'
+       ELSE 0 END
 FROM replay_backfill_cells AS c
 JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
 JOIN replay_backfill_targets AS t
@@ -118,6 +122,11 @@ class StrategyRun:
 
 
 @dataclass(frozen=True, slots=True)
+class SweepPeriod(PairedPeriod):
+    source_verified: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SweepRow:
     strategy_id: str
     strategy_version: str
@@ -132,6 +141,7 @@ class SweepRow:
     original_expected: Fraction
     structural_expected: Fraction
     random_probability: Fraction
+    unverified_periods: int = 0
     # Periods where the structural variant's exact probability is below / above the original's.
     periods_structural_lower: int = 0
     periods_structural_higher: int = 0
@@ -170,7 +180,7 @@ class SweepRow:
 
     @property
     def passed(self) -> bool:
-        return self.structural_ok and self.consistent
+        return self.unverified_periods == 0 and self.structural_ok and self.consistent
 
 
 @cache
@@ -229,8 +239,8 @@ def load_periods(
     connection: sqlite3.Connection, run: StrategyRun
 ) -> tuple[list[PairedPeriod], int, int]:
     """Periods at the strategy's usual ticket count, that count, and periods skipped."""
-    raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...]]] = []
-    for cell_identity, draw_id, main_raw, special_raw in connection.execute(
+    raw: list[tuple[str, tuple[tuple[int, ...], ...], tuple[int, ...], tuple[int, ...], bool]] = []
+    for cell_identity, draw_id, main_raw, special_raw, verified in connection.execute(
         CELLS_SQL, (run.run_id, run.strategy_id, run.strategy_version, *_selection_parameters())
     ):
         tickets = tuple(
@@ -243,26 +253,28 @@ def load_periods(
                 tickets,
                 _numbers(main_raw, "actual_main_numbers_json"),
                 _numbers(special_raw, "actual_special_numbers_json"),
+                verified == 1,
             )
         )
-    counts = Counter(len(tickets) for _, tickets, _, _ in raw if tickets)
+    counts = Counter(len(tickets) for _, tickets, _, _, _ in raw if tickets)
     if not counts:
         return [], 0, len(raw)
     ticket_count = max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
     periods: list[PairedPeriod] = []
     skipped = 0
-    for draw_id, tickets, main, specials in raw:
+    for draw_id, tickets, main, specials, source_verified in raw:
         if len(tickets) < ticket_count:
             skipped += 1
             continue
         if len(specials) != 1:
             raise InputError(f"draw {draw_id} must have exactly one special number")
         periods.append(
-            PairedPeriod(
+            SweepPeriod(
                 target_draw_id=draw_id,
                 tickets=tickets[:ticket_count],
                 winning_main=main,
                 winning_special=specials[0],
+                source_verified=source_verified,
             )
         )
     return periods, ticket_count, skipped
@@ -302,6 +314,9 @@ def sweep_row(run: StrategyRun, periods: Sequence[PairedPeriod], skipped: int) -
         ticket_count=ticket_count,
         periods=count,
         skipped_short=skipped,
+        unverified_periods=sum(
+            not isinstance(p, SweepPeriod) or not p.source_verified for p in periods
+        ),
         original_won=original_won,
         structural_won=structural_won,
         only_original_won=only_original,
@@ -326,6 +341,7 @@ def row_json(row: SweepRow) -> dict[str, object]:
         "ticket_count": row.ticket_count,
         "periods": row.periods,
         "skipped_short_periods": row.skipped_short,
+        "unverified_periods": row.unverified_periods,
         "original_won": row.original_won,
         "structural_won": row.structural_won,
         "only_original_won": row.only_original_won,
@@ -357,6 +373,9 @@ def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, 
         "--- | --- | --- | --- | --- | --- | --- | --- | --- | ---",
     ]
     for row in rows:
+        result = "通過" if row.passed else "未通過"
+        if row.unverified_periods:
+            result = f"僅重數,來源未核實 {row.unverified_periods} 期"
         lines.append(
             f"{row.strategy_id} | {row.ticket_count} | {row.periods} | "
             f"{_percent(row.original_rate)}%/{_percent(row.original_expected)}% | "
@@ -365,7 +384,7 @@ def format_table(rows: Sequence[SweepRow], skipped: Sequence[tuple[StrategyRun, 
             f"{_percent(row.structural_rate - row.random_probability):+}/"
             f"{_percent(row.structural_expected - row.random_probability):+} | "
             f"{row.mcnemar_p_value:.3g} | {row.consistency_z:+.2f} | "
-            f"{'通過' if row.passed else '未通過'}"
+            f"{result}"
         )
     lines.extend(f"{run.strategy_id} | 略過:{reason}" for run, reason in skipped)
     return "\n".join(lines)

@@ -161,6 +161,41 @@ class ProtectionSnapshot:
     errors: list[str] = field(default_factory=_new_errors)
 
 
+def prepare_protected_paths(snapshot: ProtectionSnapshot) -> list[tuple[ProtectedPath, set[Path]]]:
+    """Resolve the protected aliases once for a single protection snapshot."""
+    return [(protected, _path_aliases(protected.path)) for protected in snapshot.paths]
+
+
+def protected_overlap(
+    path: Path,
+    snapshot: ProtectionSnapshot,
+    prepared: list[tuple[ProtectedPath, set[Path]]] | None = None,
+) -> ProtectedPath | None:
+    """Find a protected overlap using the same alias and container rules as deletion."""
+    target_aliases = _path_aliases(path)
+    entries = (
+        iter(prepared)
+        if prepared is not None
+        else ((protected, _path_aliases(protected.path)) for protected in snapshot.paths)
+    )
+    for protected, protected_aliases in entries:
+        if protected.container:
+            overlaps = any(
+                _is_ancestor_or_same(candidate, item)
+                for candidate in target_aliases
+                for item in protected_aliases
+            )
+        else:
+            overlaps = any(
+                _paths_overlap(candidate, item)
+                for candidate in target_aliases
+                for item in protected_aliases
+            )
+        if overlaps:
+            return protected
+    return None
+
+
 @dataclass(frozen=True)
 class Decision:
     allowed: bool
@@ -618,28 +653,16 @@ class DeleteManager:
                 False, target, path, "none", size_bytes, f"launchd label 受保護：{label_match}"
             )
 
-        for protected in snapshot.paths:
-            if protected.container:
-                overlaps = any(
-                    _is_ancestor_or_same(candidate, item)
-                    for candidate in target_aliases
-                    for item in _path_aliases(protected.path)
-                )
-            else:
-                overlaps = any(
-                    _paths_overlap(candidate, item)
-                    for candidate in target_aliases
-                    for item in _path_aliases(protected.path)
-                )
-            if overlaps:
-                return Decision(
-                    False,
-                    target,
-                    path,
-                    "none",
-                    size_bytes,
-                    f"目標與保護項重疊：{protected.path}（來源：{protected.source}）。",
-                )
+        protected = protected_overlap(path, snapshot)
+        if protected is not None:
+            return Decision(
+                False,
+                target,
+                path,
+                "none",
+                size_bytes,
+                f"目標與保護項重疊：{protected.path}（來源：{protected.source}）。",
+            )
 
         matching_worktree = next(
             (worktree for worktree in snapshot.worktrees if _same_path(path, worktree.path)),
@@ -1054,6 +1077,7 @@ class DeleteManager:
             status = self._run(
                 [
                     "git",
+                    "--no-optional-locks",
                     "-C",
                     str(path),
                     "status",

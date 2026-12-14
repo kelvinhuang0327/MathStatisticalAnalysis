@@ -57,6 +57,7 @@ msa_start() (
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
 2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
+   - 有未提交或未推送改動的 worktree，用 `tools/msa_worktree_salvage.py` 先保存再移除（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）。
    - 以下路徑一律不動：正式排程 launchd `com.lottolab.b649-goalc-r1` 和它的 worktree `B649_PRODUCTION_56c9715c…`、`~/Library/Application Support/LottoLab/`、`/Users/kelvin/VibeCoding-WorkSpace/.task-data/*_OPERATIONAL_PREDICTION_LOOP_R1/`、產品程式有引用的專案外路徑、`data/` 和所有備份。例外：msa_merge 寫入前建立的 APFS clone 備份只保留最新一份，較舊的用 tools/msa_backup_retention.py（預設預覽；--execute 由 Owner 在終端機輸入 y）處理。
    - 窄例外：`data/databases/legacy/`、`imported/`、`backups/` 中，本機 SHA-256 等於雲端 SHA256SUMS、雲端物件大小／雜湊相符、無引用且未被開啟的檔，可用 `tools/msa_cloud_verified_delete.py`（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）移到 Trash；msa_merge 最新 clone 與其他 `data/` 路徑照舊不動。
    - 主 checkout 不准執行 `git clean -x` 或 `git clean -X`。

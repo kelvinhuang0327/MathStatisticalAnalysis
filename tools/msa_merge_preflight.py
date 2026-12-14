@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -57,6 +58,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
     manifest: dict[str, Any] | None = None
     manifest_sha256: str | None = None
     stage_sha256: str | None = None
+    verified_cell_count: int | None = None
 
     try:
         root = hooks.canonical_root()
@@ -71,6 +73,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     try:
         source = hooks.resolve_source(source_arg)
+        if any(ord(character) < 32 or ord(character) == 127 for character in str(source)):
+            raise ValueError("stage path contains control characters")
         hooks.validate_database_path(source)
         if target is not None and source == target:
             raise ValueError("stage and target must differ")
@@ -157,6 +161,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                     if not isinstance(status, str) or not status:
                         raise ValueError("a stage cell is missing source history provenance")
                     count += 1
+            verified_cell_count = count
             checks.append(_Check("cell provenance", True, f"verified {count} stage cells"))
         except Exception as exc:
             checks.append(_Check("cell provenance", False, str(exc)))
@@ -215,4 +220,36 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         print(f"{'PASS' if check.passed else 'FAIL'} {check.name}: {check.detail}")
     passed = all(check.passed for check in checks)
     print(f"Preflight: {'ready' if passed else 'blocked'}")
-    return 0 if passed else 1
+    if not passed:
+        return 1
+
+    # Successful gates establish these values; keep the guard explicit so a
+    # future gate refactor cannot accidentally print an unverified command.
+    if root is None or source is None or stage_sha256 is None or verified_cell_count is None:
+        print("Owner command: unavailable; verified stage identity is incomplete")
+        return 1
+
+    # The merge command mirrors the exact overlap policy that passed preflight.
+    # The flag is necessary only when an identical overlap was explicitly allowed;
+    # conflicting overlaps already make preflight fail and never reach this point.
+    overlap_detail = next(
+        check.detail for check in checks if check.name == "six-column key overlap"
+    )
+    owner_argv = [
+        str(root / ".venv" / "bin" / "python"),
+        str(root / "tools" / "msa_merge.py"),
+        "--source",
+        str(source),
+    ]
+    if overlap_detail.endswith("identical overlapping cell keys allowed"):
+        owner_argv.append("--allow-identical-overlap")
+
+    print(f"Verified stage path: {source}")
+    print(f"Verified stage SHA-256: {stage_sha256}")
+    print(f"Verified stage cells: {verified_cell_count}")
+    print("Acceptance: SOURCE_PREFLIGHT_PASS_ONLY; not merged, backtested, or UI-accepted")
+    print(
+        "Owner command (interactive; review it and type y yourself to confirm): "
+        f"{shlex.join(owner_argv)}"
+    )
+    return 0

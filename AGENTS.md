@@ -20,6 +20,7 @@
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；主 checkout 落後時，官方指令會拒絕寫入。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
+- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，退出 4 就回報 BLOCKED；結束或停下時 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。驗收未過時保持 Draft，標題加上「[驗收未完成]」。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。

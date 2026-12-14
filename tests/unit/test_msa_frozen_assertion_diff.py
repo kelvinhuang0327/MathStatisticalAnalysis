@@ -245,3 +245,68 @@ def test_renamed_test_file_does_not_look_deleted(tmp_path: Path) -> None:
     assert report.changed_python_tests == 1
     assert report.findings == ()
     assert report.unknown == ()
+
+
+def test_deleted_module_constant_still_used_by_assertion_is_reported(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "from defaults import LIMIT\n"
+        "LIMIT = 0.005\n"
+        "def test_limit():\n"
+        "    assert p < LIMIT\n",
+        "from defaults import LIMIT\n"
+        "def test_limit():\n"
+        "    assert p < LIMIT\n",
+    )
+    report = detector.compare(str(repo), base, head)
+    assert len(report.findings) == 1
+    finding = report.findings[0]
+    assert finding.category == "pinned_value_changed"
+    assert finding.path == "tests/unit/test_policy.py"
+    assert finding.test == "test_limit"
+    assert finding.old_line == 2
+    assert finding.new_line == 3
+    assert "LIMIT" in finding.reason
+    assert "unknown" in finding.reason.lower()
+    assert len(report.unknown) == 1
+    assert "LIMIT" in report.unknown[0].reason
+
+
+def test_duplicate_test_definition_change_is_reported_as_unknown(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "def test_shadowed():\n"
+        "    assert digest == 'frozen'\n"
+        "def test_shadowed():\n"
+        "    assert True\n",
+        "def test_shadowed():\n"
+        "    assert True\n",
+    )
+    report = detector.compare(str(repo), base, head)
+    assert report.findings == ()
+    assert len(report.unknown) == 1
+    assert report.unknown[0].path == "tests/unit/test_policy.py"
+    assert "duplicate" in report.unknown[0].reason.lower()
+    assert "test_shadowed" in report.unknown[0].reason
+
+
+def test_deleted_module_constant_in_duplicate_test_is_unknown(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "from defaults import LIMIT\n"
+        "LIMIT = 0.005\n"
+        "def test_shadowed():\n"
+        "    assert p < LIMIT\n"
+        "def test_shadowed():\n"
+        "    assert True\n",
+        "from defaults import LIMIT\n"
+        "def test_shadowed():\n"
+        "    assert p < LIMIT\n"
+        "def test_shadowed():\n"
+        "    assert True\n",
+    )
+    report = detector.compare(str(repo), base, head)
+    assert report.findings == ()
+    assert len(report.unknown) == 1
+    assert "LIMIT" in report.unknown[0].reason
+    assert "duplicate" in report.unknown[0].reason.lower()

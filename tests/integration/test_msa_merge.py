@@ -630,7 +630,7 @@ def test_overlapping_cells_are_rejected_before_backup(
 
 def test_identical_overlap_flag_requires_source(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
-        merge.main(["--allow-identical-overlap"])
+        merge.main(["--install-lineage-schema", "--allow-identical-overlap"])
     assert "applies only to --source merges" in capsys.readouterr().err
 
 

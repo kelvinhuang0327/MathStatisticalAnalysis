@@ -187,7 +187,7 @@ jobs:
       - backend-shard-3
       - backend-shard-4
       - backend-shard-5
-    if: always()
+    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}
     env:
       UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
       MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python

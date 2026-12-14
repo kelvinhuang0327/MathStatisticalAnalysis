@@ -222,7 +222,7 @@ def test_no_confirmation_never_removes(
         return None
 
     def verified(_runtime: msa_delete.Runtime, _root: Path) -> tuple[list[dict[str, str]], int]:
-        return ([{"path": str(tree)}], 1)
+        return ([{"path": str(tree), "directory": str(tmp_path)}], 1)
 
     monkeypatch.setattr(salvage, "main_is_current", current)
     monkeypatch.setattr(salvage, "verify_batch", verified)
@@ -334,3 +334,60 @@ def test_round_trip_crlf_file_and_permissions(repos: tuple[Path, Path], tmp_path
     restored = tmp_path / "restored-crlf"
     salvage.restore(repo, saved, restored)
     assert salvage.snapshot(restored)["files"] == original["files"]
+
+
+def test_multiple_preparations_keep_previous_batch(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_bytes(b"changed")
+    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
+
+    def assessed(_runtime: msa_delete.Runtime) -> dict[str, object]:
+        return {"candidates": [item], "kept": {}}
+
+    monkeypatch.setattr(salvage, "preview", assessed)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+    first = salvage.prepare(runtime, tmp_path / "batches")
+    second = salvage.prepare(runtime, tmp_path / "batches")
+    assert first["manifest"] != second["manifest"]
+    assert Path(first["manifest"]).is_file()
+    assert Path(second["manifest"]).is_file()
+    assert first["candidates"][0]["directory"] != second["candidates"][0]["directory"]
+    assert salvage.verify_batch(runtime, Path(first["manifest"]))[0] == first["candidates"]
+
+
+def test_worktree_status_does_not_refresh_index(repos: tuple[Path, Path], tmp_path: Path) -> None:
+    repo, tree = repos
+    calls: list[list[str]] = []
+
+    def runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout
+        )
+
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+        command_runner=runner,
+    )
+    manager = msa_delete.DeleteManager(runtime)
+    manager._worktree_states(tree)  # pyright: ignore[reportPrivateUsage]
+    commands = [argv for argv in calls if "status" in argv]
+    assert len(commands) == 1
+    assert "--no-optional-locks" in commands[0]
+    assert "core.fsmonitor=false" in commands[0]

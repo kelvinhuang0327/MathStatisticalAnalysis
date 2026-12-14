@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -484,29 +485,30 @@ def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[s
 def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
     assessment = preview(runtime)
     root.mkdir(parents=True, exist_ok=True)
-    if (root / "manifest.json").exists():
-        raise RuntimeError("manifest already exists; refusing overwrite")
+    batch_id = (
+        dt.datetime.now(TAIPEI).strftime("%H%M%S") + "-" + secrets.token_hex(4).replace("b", "g")
+    )
+    manifest_path = root / f"manifest-{batch_id}.json"
     budget = Budget()
     prepared: list[dict[str, Any]] = []
     for item in assessment["candidates"]:
-        identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16]
-        basename = "".join(
-            c if c.isascii() and (c.isalnum() or c in "-_") else "_"
-            for c in Path(item["path"]).name
-        )[:60]
-        prepared.append(prepare_one(item, root / f"{basename}-{identifier}", budget))
+        identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16].replace("b", "g")
+        prepared.append(prepare_one(item, root / f"tree-{identifier}-{batch_id}", budget))
     manifest = {
         "format": 1,
+        "manifest": str(manifest_path),
         "created_at": dt.datetime.now(TAIPEI).isoformat(),
         "candidates": prepared,
         "kept": assessment["kept"],
         "saved_bytes": budget.total,
     }
-    write_json(root / "manifest.json", manifest, budget)
+    write_json(manifest_path, manifest, budget)
     return manifest
 
 
 def read_meta(directory: Path) -> dict[str, Any]:
+    if directory.is_symlink() or (directory / "meta.json").is_symlink():
+        raise RuntimeError("salvage metadata must not be a symlink")
     meta: dict[str, Any] = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
     if meta.get("format") != 1 or not isinstance(meta.get("artifacts"), dict):
         raise RuntimeError("invalid metadata")
@@ -563,8 +565,13 @@ def restore(repo: Path, directory: Path, destination: Path) -> None:
         raise RuntimeError("restore verification failed")
 
 
-def verify_batch(runtime: msa_delete.Runtime, root: Path) -> tuple[list[dict[str, Any]], int]:
-    manifest: dict[str, Any] = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+def verify_batch(
+    runtime: msa_delete.Runtime, manifest_path: Path
+) -> tuple[list[dict[str, Any]], int]:
+    if manifest_path.is_dir():
+        manifest_path = manifest_path / "manifest.json"
+    root = manifest_path.parent
+    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("format") != 1 or not isinstance(manifest.get("candidates"), list):
         raise RuntimeError("invalid manifest")
     assessed = preview(runtime)
@@ -594,8 +601,10 @@ def main_is_current(repo: Path) -> None:
         raise RuntimeError("main checkout is not current with remote origin/main")
 
 
-def execute(runtime: msa_delete.Runtime, root: Path) -> int:
+def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
     LOG_ROOT.mkdir(parents=True, exist_ok=True)
+    if LOG_ROOT.is_symlink() or not LOG_ROOT.is_dir():
+        raise RuntimeError("log root must be a real directory")
     fd = os.open(
         LOG_ROOT / "execute.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
@@ -609,12 +618,17 @@ def execute(runtime: msa_delete.Runtime, root: Path) -> int:
             raise RuntimeError("owner confirmation requires an interactive terminal")
         source = runtime.main_checkout or runtime.repo
         main_is_current(source)
-        prepared, size = verify_batch(runtime, root)
+        prepared, size = verify_batch(runtime, manifest_path)
         if not prepared:
             raise RuntimeError("no candidates")
         save_size = sum(
-            p.stat().st_size for p in root.rglob("*") if p.is_file() and not p.is_symlink()
+            p.stat().st_size
+            for row in prepared
+            for p in Path(row["directory"]).iterdir()
+            if p.is_file() and not p.is_symlink()
         )
+        if manifest_path.is_file():
+            save_size += manifest_path.stat().st_size
         deadline = dt.datetime.now(TAIPEI) + dt.timedelta(minutes=30)
         print(
             f"候選 {len(prepared)} 個, 預估回收 {size / GIB:.3f} GiB, "
@@ -626,7 +640,7 @@ def execute(runtime: msa_delete.Runtime, root: Path) -> int:
             print("未確認, 未移除")
             return 1
         main_is_current(source)
-        verified, _ = verify_batch(runtime, root)
+        verified, _ = verify_batch(runtime, manifest_path)
         if verified != prepared:
             raise RuntimeError("manifest changed during confirmation")
         # Recheck each source and artifact immediately before removal; fail closed.
@@ -676,19 +690,31 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.execute:
             if args.command != "preview" or args.salvage is None or args.to is not None:
-                parser.error("--execute requires --salvage BATCH and no subcommand")
-            return execute(runtime, args.salvage.resolve())
+                parser.error("--execute requires --salvage MANIFEST and no subcommand")
+            manifest_path = args.salvage.resolve()
+            if not manifest_path.is_relative_to(SALVAGE_ROOT.resolve()):
+                raise RuntimeError("salvage manifest must be inside the salvage scratch root")
+            return execute(runtime, manifest_path)
         if args.command == "restore":
             if args.salvage is None or args.to is None:
                 parser.error("restore requires --salvage and --to")
-            restore(
-                runtime.main_checkout or runtime.repo, args.salvage.resolve(), args.to.absolute()
-            )
+            salvage_path = args.salvage.resolve()
+            destination = args.to.resolve()
+            if not salvage_path.is_relative_to(SALVAGE_ROOT.resolve()):
+                raise RuntimeError("salvage directory must be inside the salvage scratch root")
+            if not destination.is_relative_to(SCRATCH.resolve()):
+                raise RuntimeError("restore destination must be inside the project scratch root")
+            relative = destination.relative_to(SCRATCH.resolve())
+            if any("b649" in part.lower() or part == "LotteryNew" for part in relative.parts):
+                raise RuntimeError("restore destination contains a prohibited directory name")
+            restore(runtime.main_checkout or runtime.repo, salvage_path, destination)
             print("restore verified")
         elif args.command == "prepare":
             if args.salvage is not None or args.to is not None:
                 parser.error("prepare does not accept --salvage or --to")
             root = SALVAGE_ROOT / dt.datetime.now(TAIPEI).strftime("%Y%m%d")
+            if SALVAGE_ROOT.is_symlink() or root.is_symlink():
+                raise RuntimeError("salvage root must not contain symlinks")
             print(json.dumps(prepare(runtime, root), ensure_ascii=True, indent=2))
         else:
             if args.salvage is not None or args.to is not None:

@@ -7,7 +7,13 @@ export type LayoutCeilingKind = components['schemas']['LayoutCeilingKind']
 
 const LOTTERIES = ['BIG_LOTTO', 'DAILY_539', 'POWER_LOTTO'] as const satisfies readonly LayoutLottery[]
 const CEILING_KINDS = ['PROVEN_OPTIMUM', 'UPPER_BOUND'] as const satisfies readonly LayoutCeilingKind[]
-const FRACTION_PATTERN = /^[1-9][0-9]*\/[1-9][0-9]*$/
+const FRACTION_PATTERN = /^(0|[1-9][0-9]*)\/([1-9][0-9]*)$/
+const FLOAT_TOLERANCE_DENOMINATOR = 1_000_000_000_000n
+
+interface ExactFraction {
+  numerator: bigint
+  denominator: bigint
+}
 
 export class LayoutWinProbabilityRequestError extends Error {
   readonly status: number
@@ -53,27 +59,122 @@ export function isLayoutWinProbabilityResponse(
   lottery: LayoutLottery,
   ticketCount: number,
 ): value is LayoutWinProbabilityResponse {
+  if (!Number.isSafeInteger(ticketCount) || ticketCount <= 0) return false
   if (!isRecord(value)) return false
   if (!(LOTTERIES as readonly unknown[]).includes(value.lottery) || value.lottery !== lottery) return false
-  if (value.ticket_count !== ticketCount || value.win_definition !== 'ANY_PRIZE') return false
-  if (!isFractionPair(value.best_known_probability, value.best_known_value)) return false
-  if (!isFractionPair(value.ceiling_probability, value.ceiling_value)) return false
+  if (!Number.isSafeInteger(value.ticket_count) || value.ticket_count !== ticketCount) return false
+  if (value.win_definition !== 'ANY_PRIZE') return false
+  const bestKnownFraction = parseFractionPair(value.best_known_probability, value.best_known_value)
+  if (bestKnownFraction === false) return false
+  const ceilingFraction = parseFractionPair(value.ceiling_probability, value.ceiling_value)
+  if (ceilingFraction === false) return false
   if (value.best_known_source !== null && typeof value.best_known_source !== 'string') return false
-  const hasBestKnown = value.best_known_probability !== null
-  if (hasBestKnown !== (value.best_known_source !== null)) return false
-  const hasCeiling = value.ceiling_probability !== null
+  if ((bestKnownFraction !== null) !== (value.best_known_source !== null)) return false
+  if (typeof value.best_known_source === 'string' && value.best_known_source.trim().length === 0) return false
+  const hasCeiling = ceilingFraction !== null
   if (hasCeiling) {
     if (!(CEILING_KINDS as readonly unknown[]).includes(value.ceiling_kind)) return false
   } else if (value.ceiling_kind !== null) {
     return false
   }
-  if (hasBestKnown && hasCeiling) return isProbability(value.gap_value)
+  if (bestKnownFraction !== null && ceilingFraction !== null) {
+    if (!isProbability(value.gap_value)) return false
+    const gapOrder = compareFractions(ceilingFraction, bestKnownFraction)
+    if (gapOrder < 0) return false
+    if (value.gap_value === 0 && gapOrder > 0) return false
+    const exactGap = subtractFractions(ceilingFraction, bestKnownFraction)
+    return fractionMatchesNumber(exactGap, value.gap_value)
+  }
   return value.gap_value === null
 }
 
-function isFractionPair(text: unknown, number: unknown): boolean {
-  if (text === null) return number === null
-  return typeof text === 'string' && FRACTION_PATTERN.test(text) && isProbability(number)
+export function isProvenLayoutOptimum(response: LayoutWinProbabilityResponse): boolean {
+  if (!isLayoutWinProbabilityResponse(response, response.lottery, response.ticket_count)) return false
+  if (response.ceiling_kind !== 'PROVEN_OPTIMUM') return false
+  if (response.best_known_probability === null || response.ceiling_probability === null) return false
+  if (response.best_known_source === null || response.best_known_source.trim().length === 0) return false
+
+  const bestKnown = parseFraction(response.best_known_probability)
+  const ceiling = parseFraction(response.ceiling_probability)
+  return bestKnown !== null && ceiling !== null && compareFractions(bestKnown, ceiling) === 0
+}
+
+export function getLayoutWinProbabilityGapSign(
+  response: LayoutWinProbabilityResponse,
+): -1 | 0 | 1 | null {
+  if (response.best_known_probability === null || response.ceiling_probability === null) return null
+  const bestKnown = parseFraction(response.best_known_probability)
+  const ceiling = parseFraction(response.ceiling_probability)
+  if (bestKnown === null || ceiling === null) return null
+  return compareFractions(ceiling, bestKnown)
+}
+
+function parseFractionPair(text: unknown, value: unknown): ExactFraction | null | false {
+  if (text === null) return value === null ? null : false
+  if (typeof text !== 'string' || !isProbability(value)) return false
+  const fraction = parseFraction(text)
+  if (
+    fraction === null ||
+    fraction.numerator > fraction.denominator ||
+    !fractionMatchesNumber(fraction, value)
+  ) {
+    return false
+  }
+  return fraction
+}
+
+function parseFraction(text: string): ExactFraction | null {
+  const match = FRACTION_PATTERN.exec(text)
+  if (match === null) return null
+  return { numerator: BigInt(match[1]!), denominator: BigInt(match[2]!) }
+}
+
+function compareFractions(left: ExactFraction, right: ExactFraction): -1 | 0 | 1 {
+  const difference = left.numerator * right.denominator - right.numerator * left.denominator
+  if (difference < 0n) return -1
+  if (difference > 0n) return 1
+  return 0
+}
+
+function subtractFractions(left: ExactFraction, right: ExactFraction): ExactFraction {
+  return {
+    numerator: left.numerator * right.denominator - right.numerator * left.denominator,
+    denominator: left.denominator * right.denominator,
+  }
+}
+
+function fractionMatchesNumber(fraction: ExactFraction, value: number): boolean {
+  const floatingPoint = numberAsFraction(value)
+  const difference = fraction.numerator * floatingPoint.denominator - floatingPoint.numerator * fraction.denominator
+  const absoluteDifference = difference < 0n ? -difference : difference
+  return absoluteDifference * FLOAT_TOLERANCE_DENOMINATOR <= fraction.denominator * floatingPoint.denominator
+}
+
+function numberAsFraction(value: number): ExactFraction {
+  const data = new DataView(new ArrayBuffer(8))
+  data.setFloat64(0, value, false)
+  const high = data.getUint32(0, false)
+  const low = data.getUint32(4, false)
+  const exponentBits = (high >>> 20) & 0x7ff
+  const sign = (high >>> 31) === 0 ? 1n : -1n
+  let significand = (BigInt(high & 0x000f_ffff) << 32n) | BigInt(low)
+  let binaryExponent: number
+
+  if (exponentBits === 0) {
+    binaryExponent = -1022 - 52
+  } else {
+    significand |= 1n << 52n
+    binaryExponent = exponentBits - 1023 - 52
+  }
+
+  let numerator = sign * significand
+  let denominator = 1n
+  if (binaryExponent >= 0) {
+    numerator <<= BigInt(binaryExponent)
+  } else {
+    denominator <<= BigInt(-binaryExponent)
+  }
+  return { numerator, denominator }
 }
 
 function isProbability(value: unknown): value is number {

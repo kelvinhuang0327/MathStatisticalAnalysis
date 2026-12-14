@@ -17,9 +17,18 @@ import tempfile
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 from statistics import median
 from typing import IO, Any, cast
+
+if __package__:
+    from tools.msa_space_snapshot import private_size_for_path
+else:
+    private_size_for_path = cast(
+        Callable[[str | os.PathLike[str]], int],
+        import_module("msa_space_snapshot").private_size_for_path,
+    )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BACKUP_DIR = PROJECT_ROOT / "data" / "databases" / "backups"
@@ -325,28 +334,98 @@ def preview(backup_dir: Path) -> int:
         free_bytes = shutil.disk_usage(backup_dir).free
         print(f"Current available space: {_human_bytes(free_bytes)} ({free_bytes} bytes)")
         ratios = _existing_ratio_samples(backup_dir, index)
-        eligible_sizes = [
-            item.stat().st_size
+        eligible_candidates = [
+            item
             for item in candidates
             if not item.is_symlink()
             and not (backup_dir / f"{item.name}.gz").exists()
             and not (backup_dir / f"{item.name}.original.sha256").exists()
             and not _indexed_original(index, _relative_path(item.name))
         ]
-        if ratios:
-            ratio = median(ratios)
-            estimate = sum(max(0, size - int(size * ratio)) for size in eligible_sizes)
+        eligible_sizes = [item.stat().st_size for item in eligible_candidates]
+        private_bytes = 0
+        known_private_count = 0
+        unknown_private_count = 0
+        private_size_failures: dict[str, int] = {}
+        for item in eligible_candidates:
+            try:
+                current_private_bytes = private_size_for_path(item)
+            except (OSError, ValueError) as exc:
+                unknown_private_count += 1
+                failure_name = type(exc).__name__
+                private_size_failures[failure_name] = (
+                    private_size_failures.get(failure_name, 0) + 1
+                )
+                continue
+            private_bytes += current_private_bytes
+            known_private_count += 1
+
+        if not eligible_candidates:
+            print("Eligible unarchived candidates: 0")
+            print("Current candidate APFS private amount: not applicable (no eligible candidates).")
+        elif known_private_count:
             print(
-                "Estimated space released after emptying Trash for all unarchived candidates: "
-                f"approximately {_human_bytes(estimate)} ({estimate} bytes); "
-                f"estimated gzip/original ratio {ratio:.1%}. "
-                "APFS sharing may change actual df results."
+                "Current candidate APFS private subtotal: "
+                f"{_human_bytes(private_bytes)} ({private_bytes} bytes) across "
+                f"{known_private_count} known file(s)."
             )
         else:
+            print("Current candidate APFS private amount: unavailable (no known file sizes).")
+        print(
+            "APFS private sizes: "
+            f"{known_private_count} known, {unknown_private_count} unknown of "
+            f"{len(eligible_candidates)} eligible candidate(s)."
+        )
+        if private_size_failures:
+            failure_summary = ", ".join(
+                f"{name}: {count}" for name, count in sorted(private_size_failures.items())
+            )
             print(
-                "Estimated space released after emptying Trash: unavailable; "
+                "APFS private-size query failures were left unknown, not treated as zero or "
+                f"replaced with logical bytes ({failure_summary})."
+            )
+
+        if ratios:
+            ratio = median(ratios)
+            estimated_gzip_bytes = sum(int(size * ratio) for size in eligible_sizes)
+            logical_savings = sum(
+                max(0, size - int(size * ratio)) for size in eligible_sizes
+            )
+            print(
+                "Estimated logical savings for eligible candidates: "
+                f"approximately {_human_bytes(logical_savings)} ({logical_savings} bytes); "
+                f"estimated gzip/original ratio {ratio:.1%}."
+            )
+            print(
+                "Estimated new .gz output: "
+                f"approximately {_human_bytes(estimated_gzip_bytes)} "
+                f"({estimated_gzip_bytes} bytes)."
+            )
+            print(
+                "Estimated free space needed before moving originals to Trash: "
+                f"approximately {_human_bytes(estimated_gzip_bytes)} "
+                f"({estimated_gzip_bytes} bytes) for new .gz files; sidecars and the index "
+                "need additional space."
+            )
+            if unknown_private_count == 0:
+                net_private_estimate = private_bytes - estimated_gzip_bytes
+                print(
+                    "Current candidate APFS private bytes minus estimated new .gz bytes: "
+                    f"{_human_bytes(net_private_estimate)} ({net_private_estimate} bytes)."
+                )
+        else:
+            print(
+                "Estimated logical savings: unavailable; "
                 "no existing gzip/original size ratio is available."
             )
+            print(
+                "Estimated new .gz output and pre-write free-space requirement are "
+                "unavailable; no existing gzip/original size ratio is available."
+            )
+        print(
+            "APFS shared-block release timing cannot be predicted; use df to check actual "
+            "available-space changes."
+        )
         return 0
     except (OSError, ArchiveError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -36,6 +36,7 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
         *ranking.STRUCTURAL_PAIRING_FIELDS,
     ):
         row.pop(key)
+    assert row.pop("ranking_exclusion_reason") is None
     assert rows == fixture["rows"]
 
 

@@ -41,6 +41,13 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS experiment_results (
     recorded_at TEXT NOT NULL,
     PRIMARY KEY (strategy_id, strategy_version, lottery_type, evaluation_window)
 )"""
+_EXCLUSION_SCHEMA = """CREATE TABLE IF NOT EXISTS ranking_exclusions (
+    strategy_id TEXT NOT NULL, strategy_version TEXT NOT NULL,
+    lottery_type TEXT NOT NULL, evaluation_window TEXT NOT NULL, run_id TEXT NOT NULL,
+    exclusion_reason TEXT NOT NULL, source_record_json TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    PRIMARY KEY (strategy_id, strategy_version, lottery_type, evaluation_window, run_id)
+)"""
+_EXCLUSION_REASONS = {"NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"}
 
 
 def resolve_database_path(database: Path | None = None) -> Path:
@@ -131,6 +138,65 @@ class ExperimentResultsStore:
                 [tuple(record[field] for field in FIELDS) for record in normalized],
             )
 
+    def put_ranking_exclusions(self, records: list[dict[str, Any]]) -> None:
+        """Persist excluded replay rows in the separate experiment store."""
+        if not records:
+            return
+        normalized: list[dict[str, Any]] = []
+        required = (
+            "strategy_id",
+            "strategy_version",
+            "lottery_type",
+            "evaluation_window",
+            "run_id",
+            "exclusion_reason",
+        )
+        for record in records:
+            item = json.loads(json.dumps(record, allow_nan=False))
+            if any(
+                not isinstance(item.get(field), str) or not item[field].strip()
+                for field in required
+            ):
+                raise ValueError("ranking exclusions require nonempty identity and reason fields")
+            if item["exclusion_reason"] not in _EXCLUSION_REASONS:
+                raise ValueError("unsupported ranking exclusion reason")
+            normalized.append(
+                {
+                    **{field: item[field] for field in required},
+                    "source_record_json": json.dumps(item, ensure_ascii=False, sort_keys=True),
+                    "recorded_at": str(item.get("recorded_at") or ""),
+                }
+            )
+        if not normalized:
+            raise ValueError("at least one ranking exclusion is required")
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(_EXCLUSION_SCHEMA)
+            connection.executemany(
+                "INSERT INTO ranking_exclusions "
+                "(strategy_id,strategy_version,lottery_type,evaluation_window,run_id,"
+                "exclusion_reason,source_record_json,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT (strategy_id,strategy_version,lottery_type,evaluation_window,run_id) "
+                "DO UPDATE SET exclusion_reason=excluded.exclusion_reason, "
+                "source_record_json=excluded.source_record_json,recorded_at=excluded.recorded_at",
+                [
+                    tuple(
+                        item[field]
+                        for field in (
+                            "strategy_id",
+                            "strategy_version",
+                            "lottery_type",
+                            "evaluation_window",
+                            "run_id",
+                            "exclusion_reason",
+                            "source_record_json",
+                            "recorded_at",
+                        )
+                    )
+                    for item in normalized
+                ],
+            )
+
     def list(
         self, lottery_type: str | None = None, window: str | None = None
     ) -> list[dict[str, Any]]:
@@ -147,9 +213,44 @@ class ExperimentResultsStore:
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as connection:
             connection.row_factory = sqlite3.Row
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment_results'"
+            ).fetchone()
+            if table is None:
+                return []
             rows = connection.execute(
                 f"SELECT * FROM experiment_results{where} "
                 "ORDER BY strategy_id, strategy_version, lottery_type, evaluation_window",
+                values,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_ranking_exclusions(
+        self, lottery_type: str | None = None, window: str | None = None
+    ) -> list[dict[str, Any]]:
+        if not self.database.exists():
+            return []
+        filters: list[str] = []
+        values: list[str] = []
+        if lottery_type is not None:
+            filters.append("lottery_type = ?")
+            values.append(lottery_type)
+        if window is not None:
+            filters.append("evaluation_window = ?")
+            values.append(window)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as connection:
+            connection.row_factory = sqlite3.Row
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ranking_exclusions'"
+            ).fetchone()
+            if table is None:
+                return []
+            rows = connection.execute(
+                "SELECT strategy_id,strategy_version,lottery_type,evaluation_window,run_id,"
+                "exclusion_reason,source_record_json,recorded_at FROM ranking_exclusions"
+                + where
+                + " ORDER BY strategy_id,strategy_version,lottery_type,evaluation_window,run_id",
                 values,
             ).fetchall()
         return [dict(row) for row in rows]

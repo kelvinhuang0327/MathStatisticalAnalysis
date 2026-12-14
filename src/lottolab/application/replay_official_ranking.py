@@ -659,6 +659,9 @@ def _aggregate_ranking_materialized(
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
+    scoped_cell_ids: set[str] = set()
+    expected_identity_runs: set[str] = set()
+    expected_identities_by_run: dict[str, set[tuple[str, str, str, str]]] = {}
     lineage_status: dict[tuple[Any, ...], str] = {}
     qualification_status: dict[tuple[Any, ...], set[str]] = {}
     qualification_required: set[tuple[Any, ...]] = set()
@@ -666,6 +669,9 @@ def _aggregate_ranking_materialized(
     selected_target_ids = {target["target_draw_id"] for target in targets}
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
+            run_id = cell.get("run_id")
+            if isinstance(run_id, str):
+                expected_identity_runs.add(run_id)
             if run_diagnostics is not None:
                 run_diagnostics.append(
                     {
@@ -682,6 +688,16 @@ def _aggregate_ranking_materialized(
                     }
                 )
             continue
+        cell_identity_value = cell.get("cell_identity")
+        if isinstance(cell_identity_value, str):
+            if cell_identity_value in scoped_cell_ids:
+                continue
+            if cell.get("scope_status") in {
+                "OUTSIDE_MANIFEST",
+                "UNLINKED",
+                "WINDOW_UNDETERMINED",
+            }:
+                scoped_cell_ids.add(cell_identity_value)
         run = cell["run_id"]
         draw_id = cell["target_draw_id"]
         base_key = (
@@ -693,6 +709,31 @@ def _aggregate_ranking_materialized(
             cell.get("scope_status", "MANIFEST"),
         )
         scope = base_key[-1]
+        if cell.get("manifest_expected") is True and isinstance(run, str):
+            expected_identity_runs.add(run)
+            identity_values = (
+                cell.get("strategy_id"),
+                cell.get("strategy_version"),
+                cell.get("execution_version"),
+                cell.get("dataset_identity"),
+            )
+            if all(isinstance(value, str) for value in identity_values):
+                expected_identities_by_run.setdefault(run, set()).add(
+                    cast(tuple[str, str, str, str], identity_values)
+                )
+        if scope == "MANIFEST" and isinstance(run, str) and run in expected_identity_runs:
+            identity_values = (
+                cell.get("strategy_id"),
+                cell.get("strategy_version"),
+                cell.get("execution_version"),
+                cell.get("dataset_identity"),
+            )
+            if (
+                not all(isinstance(value, str) for value in identity_values)
+                or cast(tuple[str, str, str, str], identity_values)
+                not in expected_identities_by_run.get(run, set())
+            ):
+                continue
         if window != "FULL" and scope == "OUTSIDE_MANIFEST" and draw_id not in selected_target_ids:
             continue
         discovered.add(base_key)
@@ -726,11 +767,7 @@ def _aggregate_ranking_materialized(
             continue
         if cell.get("ranking_window_included", True) is False:
             continue
-        target = (
-            target_by_run.get(run, {}).get(draw_id)
-            if base_key[-1] in ("MANIFEST", "WINDOW_UNDETERMINED")
-            else None
-        )
+        target = target_by_run.get(run, {}).get(draw_id)
         if target is not None and target["target_draw_date"] != cell["target_draw_date"]:
             conflicting_draws.add((run, draw_id))
         if (
@@ -781,7 +818,7 @@ def _aggregate_ranking_materialized(
             if (
                 lineage_reason is None
                 and provenance_status == "VERIFIED"
-                and base_key[-1] != "WINDOW_UNDETERMINED"
+                and base_key[-1] == "MANIFEST"
                 and count is not None
                 and len(saved) == count
                 and cell["execution_status"] == "COMPLETE"
@@ -1076,6 +1113,8 @@ def _aggregate_ranking_materialized(
             row["zero_predictive_gain"] = is_zero_predictive_gain(
                 row.get("predictive_gain_shrunk")
             )
+    for row in rows:
+        row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
 
 
@@ -1087,6 +1126,73 @@ RELIABILITY_FIELDS = (
     "predictive_gain_shrunk",
     "minimum_detectable_gain",
 )
+
+RANKING_EXCLUSION_REASONS = (
+    "NO_MANIFEST",
+    "CUTOFF_UNKNOWN",
+    "SOURCE_UNKNOWN",
+)
+
+
+def ranking_exclusion_reason(row: JsonObject) -> str | None:
+    """Return the fail-closed exclusion class for a default-ranking row."""
+    if row.get("rank") is not None:
+        return None
+    scope = row.get("scope_status")
+    if scope in ("OUTSIDE_MANIFEST", "UNLINKED"):
+        return "NO_MANIFEST"
+    if scope == "WINDOW_UNDETERMINED":
+        return "CUTOFF_UNKNOWN"
+    target_ids = row.get("target_ids")
+    if (
+        not isinstance(target_ids, list)
+        or not target_ids
+        or not isinstance(row.get("start_date"), str)
+        or not isinstance(row.get("end_date"), str)
+    ):
+        return "CUTOFF_UNKNOWN"
+    reason = str(row.get("unknown_reason") or "")
+    if any(
+        marker in reason
+        for marker in (
+            "RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_",
+            "NO_EXPLICIT_LINEAGE",
+            "EXECUTION_LINEAGE_WITHHELD",
+        )
+    ):
+        return "SOURCE_UNKNOWN"
+    return None
+
+
+def ranking_eligibility_summary(rows: list[JsonObject]) -> JsonObject:
+    """Count unique strategy versions by default-ranking eligibility."""
+    from collections import Counter
+
+    versions: dict[tuple[str, str], list[JsonObject]] = {}
+    for row in rows:
+        versions.setdefault(
+            (str(row.get("strategy_id", "")), str(row.get("strategy_version", ""))), []
+        ).append(row)
+    counts: Counter[str] = Counter()
+    for version_rows in versions.values():
+        reasons = {ranking_exclusion_reason(row) for row in version_rows}
+        if None in reasons:
+            counts["INCLUDED"] += 1
+            continue
+        if "NO_MANIFEST" in reasons:
+            counts["NO_MANIFEST"] += 1
+        elif "SOURCE_UNKNOWN" in reasons:
+            counts["SOURCE_UNKNOWN"] += 1
+        else:
+            counts["CUTOFF_UNKNOWN"] += 1
+    return {
+        "strategy_versions": len(versions),
+        "included": counts["INCLUDED"],
+        "excluded": len(versions) - counts["INCLUDED"],
+        "excluded_by_reason": {
+            reason: counts[reason] for reason in RANKING_EXCLUSION_REASONS
+        },
+    }
 
 
 def reliability_fields(reliability: Any | None) -> JsonObject:

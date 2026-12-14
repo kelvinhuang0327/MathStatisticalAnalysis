@@ -14,15 +14,17 @@
 
 ## 工作方式
 
-- 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、開 PR、回報。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。
+- 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。
+- 純資料任務（回放、建暫存庫、入庫準備）不開 PR、不推空提交；交付物是 .task-data/_scratch 下的暫存 DB、驗收結果，以及給 Owner 執行的 tools/msa_merge.py 指令。
 - 新 worktree 一律建在主 checkout 外的 `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/<名稱>`。主 checkout 內已有 102 個（`.task-worktrees` 47、`.task-data` 35、`.worktrees` 11、`.claude` 5、`.fable` 2、`build` 2），不得增加；既有 worktree 只能用 `tools/msa_delete.py` 處理。
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
+- PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；主 checkout 落後時，官方指令會拒絕寫入。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，退出 4 就回報 BLOCKED；結束或停下時 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
-- 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
+- 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
 - 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，同目標加相同 `--goal <目標>`。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
@@ -68,6 +70,7 @@ msa_start() (
 
 ## 環境
 
+- 未經 Owner 明示，不得修改測試釘住的凍結基準雜湊、挑選期終點、保留期邊界、統計門檻或安全護欄；測試失敗時修程式，不改這些斷言。
 - Python 一律用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python`（3.13）。系統的 `python3` 是 3.9，不要用。
 - zsh 指令包裝器不要對 `status`、`path` 賦值；結束碼存成 `rc`。
 - 只讀 Git 狀態時用 `git --no-optional-locks -c core.fsmonitor=false status`。

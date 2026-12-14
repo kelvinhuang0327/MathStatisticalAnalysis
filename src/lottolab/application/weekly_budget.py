@@ -25,7 +25,7 @@ class Game:
 # Taiwan Lottery regular draw calendar, excluding promotional draws.
 # https://www.taiwanlottery.com/run_lottery/schedule/
 BIG = Game(LotteryType.BIG_LOTTO, 50, (1, 4), 10)
-DAILY = Game(LotteryType.DAILY_539, 50, (0, 1, 2, 3, 4, 5), 10)
+DAILY = Game(LotteryType.DAILY_539, 50, (0, 1, 2, 3, 4, 5), 20)
 POWER = Game(LotteryType.POWER_LOTTO, 100, (0, 3), 9)
 GAMES = (BIG, DAILY, POWER)
 

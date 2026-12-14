@@ -220,6 +220,36 @@ def test_tombstone_merge_rules(tmp_path: Path) -> None:
     assert len(by_path["/nonexistent/path_b.sqlite3"]["sources"]) == 1
 
 
+def test_pre_delete_inventory_is_not_a_tombstone(tmp_path: Path) -> None:
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "pre_delete_target_inventory": {
+                    "preflight_targets": [
+                        {
+                            "path": "/not-actually-deleted/output.sqlite3",
+                            "status": "PLANNED",
+                            "deleted_at": None,
+                        }
+                    ]
+                }
+            }
+        )
+    )
+
+    # The old substring test treated this containing key as deletion evidence.
+    assert "delet" in "pre_delete_target_inventory".lower()
+    tombstones, claims, skip_reason, file_bytes = task_catalog.extract_tombstones_from_json(
+        receipt, "PREFLIGHT_RECEIPT"
+    )
+
+    assert skip_reason is None
+    assert file_bytes == receipt.stat().st_size
+    assert tombstones == []
+    assert claims == []
+
+
 def test_task_folder_discovery_rules(tmp_path: Path) -> None:
     """AC1(d): Task folder candidate discovery rules."""
     root = tmp_path / "task-data"
@@ -396,8 +426,10 @@ def test_json_size_limit_skipped(tmp_path: Path) -> None:
     skipped_by_path = {s["path"]: s for s in meta["skipped"]}
     assert str(large_file.resolve()) in skipped_by_path
     assert skipped_by_path[str(large_file.resolve())]["reason"] == "TOO_LARGE"
+    assert skipped_by_path[str(large_file.resolve())]["file_bytes"] == large_file.stat().st_size
     assert skipped_by_path[str(large_file.resolve())]["size_bytes"] == large_file.stat().st_size
     assert skipped_by_path[str(large_result.resolve())]["reason"] == "TOO_LARGE"
+    assert skipped_by_path[str(large_result.resolve())]["file_bytes"] == large_result.stat().st_size
     assert skipped_by_path[str(large_result.resolve())]["size_bytes"] == large_result.stat().st_size
 
     task_rows = [json.loads(line) for line in (out_dir / "tasks.jsonl").read_text().splitlines()]

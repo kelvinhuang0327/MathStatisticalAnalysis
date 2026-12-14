@@ -6,6 +6,8 @@ project's task scratch directory. The producer is checked against its Git tree
 and against both historical replay and ranking records before new work starts.
 The CLI reconstructs standard history. Python research reads and extensions
 use the current worktree's POWER_LOTTO selection boundary.
+Writable replay outputs continue to use the full SQLite backup path; read-only
+real-data validation should use the APFS clone mode in ``msa_scratch_clone_guard``.
 """
 
 from __future__ import annotations

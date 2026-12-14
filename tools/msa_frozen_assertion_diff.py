@@ -161,8 +161,10 @@ def _short(node: ast.AST | None, source: str | None) -> str | None:
     return " ".join(text.split())[:240]
 
 
-def _test_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
-    result: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+def _test_functions(
+    tree: ast.Module,
+) -> dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]]:
+    result: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
 
     def visit_body(body: Sequence[ast.stmt], prefix: tuple[str, ...]) -> None:
         for node in body:
@@ -171,10 +173,10 @@ def _test_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFu
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
                 "test_"
             ):
-                result[".".join((*prefix, node.name))] = node
+                result.setdefault(".".join((*prefix, node.name)), []).append(node)
 
     visit_body(tree.body, ())
-    return result
+    return {name: tuple(definitions) for name, definitions in result.items()}
 
 
 def _module_constants(tree: ast.Module) -> dict[str, ast.stmt]:
@@ -224,6 +226,18 @@ def _is_pytest_skip(node: ast.expr) -> bool:
         and node.attr == "skip"
         and isinstance(node.value, ast.Name)
         and node.value.id == "pytest"
+    )
+
+
+def _assertions_referencing(
+    test: ast.FunctionDef | ast.AsyncFunctionDef, name: str
+) -> tuple[ast.Assert, ...]:
+    contents = _TestContents(test)
+    contents.visit(test)
+    return tuple(
+        assertion
+        for assertion in contents.assertions
+        if any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(assertion))
     )
 
 
@@ -466,12 +480,42 @@ def _analyze_path(
             )
         ]
 
-    old_tests = _test_functions(old_tree)
-    new_tests = _test_functions(new_tree)
+    old_definitions = _test_functions(old_tree)
+    new_definitions = _test_functions(new_tree)
     old_constants = _module_constants(old_tree)
     new_constants = _module_constants(new_tree)
     findings: list[Finding] = []
     unknown: list[Unknown] = []
+
+    ambiguous_tests: set[str] = set()
+    for test in sorted(old_definitions.keys() | new_definitions.keys()):
+        old_group = old_definitions.get(test, ())
+        new_group = new_definitions.get(test, ())
+        if len(old_group) > 1 or len(new_group) > 1:
+            ambiguous_tests.add(test)
+            if tuple(_canonical(node) for node in old_group) != tuple(
+                _canonical(node) for node in new_group
+            ):
+                unknown.append(
+                    Unknown(
+                        path,
+                        head,
+                        f"Duplicate same-scope test definitions for {test} changed; "
+                        "the definitions cannot be uniquely mapped.",
+                    )
+                )
+
+    old_tests = {
+        name: definitions[0]
+        for name, definitions in old_definitions.items()
+        if len(definitions) == 1 and name not in ambiguous_tests
+    }
+    new_tests = {
+        name: definitions[0]
+        for name, definitions in new_definitions.items()
+        if len(definitions) == 1 and name not in ambiguous_tests
+    }
+
     for name in sorted(old_constants.keys() & new_constants.keys()):
         old_constant = old_constants[name]
         new_constant = new_constants[name]
@@ -488,6 +532,46 @@ def _analyze_path(
                     "A module-level constant changed; review whether a pinned value was relaxed.",
                 )
             )
+
+    for name in sorted(old_constants.keys() - new_constants.keys()):
+        old_constant = old_constants[name]
+        for test in sorted(ambiguous_tests & new_definitions.keys()):
+            if any(
+                _assertions_referencing(definition, name)
+                for definition in new_definitions[test]
+            ):
+                unknown.append(
+                    Unknown(
+                        path,
+                        head,
+                        f"Deleted constant {name} is referenced by ambiguous duplicate "
+                        f"test definitions for {test}; its replacement value cannot be "
+                        "resolved statically.",
+                    )
+                )
+        for test in sorted(old_tests.keys() & new_tests.keys()):
+            for assertion in _assertions_referencing(new_tests[test], name):
+                findings.append(
+                    Finding(
+                        "pinned_value_changed",
+                        path,
+                        test,
+                        old_constant.lineno,
+                        assertion.lineno,
+                        _short(old_constant, old_source),
+                        _short(assertion, new_source),
+                        f"Module-level constant {name} was deleted while this remaining "
+                        "assert still references it; its replacement value is UNKNOWN.",
+                    )
+                )
+                unknown.append(
+                    Unknown(
+                        path,
+                        head,
+                        f"The remaining assertion references deleted constant {name}; "
+                        "the replacement binding/value cannot be resolved statically.",
+                    )
+                )
     for test in sorted(old_tests.keys() - new_tests.keys()):
         old = old_tests[test]
         findings.append(

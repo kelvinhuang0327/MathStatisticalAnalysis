@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
 from lottolab.research import b649_any_prize_fast_dp as dp
 from lottolab.research import b649_k20_k30_layout_search_r2 as r2
+from lottolab.research import biglotto_layout_catalog_r1 as frozen
 
 REPORT = Path(__file__).resolve().parents[2] / "docs/research/b649-k20-k30-layout-search-r2.json"
 # Computed independently with a995fda3's best_known_layout, including ticket digests.
@@ -148,3 +150,21 @@ def test_published_fractions_tickets_and_baseline_pins() -> None:
             assert row["status"] == "NO_IMPROVEMENT"
             assert row["sha256"] == row["baseline_sha256"]
     assert report["improved_count"] == improved
+
+
+def test_live_catalog_matches_r2_and_frozen_catalog_keeps_baselines() -> None:
+    rows = json.loads(REPORT.read_bytes())["rows"]
+    for row in rows:
+        k = row["k"]
+        baseline = frozen.best_known_layout(k, OFFICIAL_ANY_PRIZE)
+        choice = best_known_layout(k, OFFICIAL_ANY_PRIZE)
+        assert baseline is not None and choice is not None
+        assert baseline.source == row["baseline_source"]
+        assert baseline.probability == Fraction(row["old_exact"])
+        assert r2.digest(r2.normalize(baseline.tickets, k)) == row["baseline_sha256"]
+        assert choice.probability == Fraction(row["new_exact"])
+        assert r2.digest(choice.tickets) == row["sha256"]
+        if k == 20:
+            assert choice == baseline
+        else:
+            assert choice.probability > baseline.probability

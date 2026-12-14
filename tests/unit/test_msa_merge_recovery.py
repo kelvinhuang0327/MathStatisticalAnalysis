@@ -51,7 +51,7 @@ m._stage_info = lambda *args: (
     {"task_id":"test", "store_commit":"x", "table_rows":{}, "strategies":[]},
     m.source_database_hash(source), m._sha256(root / "MERGE_PENDING.json"))
 m._verify_store_commit = lambda _: None
-m._check_target = lambda *args: None
+m._check_target = lambda *args, **kwargs: None
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
     with sqlite3.connect(target) as connection:
@@ -72,7 +72,13 @@ raise SystemExit(m.main(["--source", str(source)]))
     try:
         deadline = time.monotonic() + 20
         while not (tmp_path / "writing").exists():
-            assert process.poll() is None, "child exited before writing"
+            returncode = process.poll()
+            if returncode is not None:
+                stderr = process.stderr.read() if process.stderr is not None else ""
+                pytest.fail(
+                    "child exited before writing: "
+                    f"returncode={returncode}, stderr={stderr!r}"
+                )
             assert time.monotonic() < deadline, "child did not reach the write"
             time.sleep(0.05)
         assert Path(f"{target}-journal").exists()

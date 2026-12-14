@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.ingestion import (
@@ -26,6 +28,10 @@ from lottolab.domain.ingestion import (
     NormalizedDrawInput,
 )
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash
+from lottolab.infrastructure.official_draw_increment import (
+    StoredDraw,
+    fetch_increment,
+)
 from lottolab.infrastructure.persistence.database_registry import verify_registry
 from lottolab.infrastructure.persistence.draw_schema import (
     LocalDataPaths,
@@ -36,6 +42,10 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     require_project_database_write_ready,
 )
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
+from lottolab.infrastructure.taiwan_lottery_draw_provider import (
+    MAX_RESPONSE_BYTES,
+    TaiwanLotteryDrawProvider,
+)
 
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 SCHEDULER_SOURCE_NAME = "official_scheduler_database"
@@ -915,6 +925,113 @@ def relabel_source(
             raise
 
 
+def fixture_transport(directory: Path) -> Callable[[str], bytes]:
+    """Serve recorded official API bodies named ``<Endpoint>.json`` instead of the network."""
+
+    root = directory.resolve(strict=True)
+
+    def transport(url: str) -> bytes:
+        endpoint = urlsplit(url).path.rsplit("/", maxsplit=1)[-1]
+        path = root / f"{endpoint}.json"
+        if not path.is_file():
+            raise ValueError(f"no offline fixture for official endpoint {endpoint}: {path}")
+        if path.stat().st_size > MAX_RESPONSE_BYTES:
+            raise ValueError(f"offline fixture exceeds the response size limit: {path}")
+        return path.read_bytes()
+
+    return transport
+
+
+def _stored_official_draws(target: Path) -> dict[LotteryType, tuple[StoredDraw, ...]]:
+    stored, unknown = _read(
+        target,
+        "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+        "FROM draws",
+    )
+    if unknown:
+        raise ValueError(f"target has {unknown} draws without numbers")
+    grouped: dict[LotteryType, list[StoredDraw]] = {LotteryType(game): [] for game in GAMES}
+    for (game, number), draw in stored.items():
+        if game in GAMES and draw is not None:
+            grouped[LotteryType(game)].append(
+                StoredDraw(number, date.fromisoformat(draw.date), draw.main, draw.special)
+            )
+    return {game: tuple(rows) for game, rows in grouped.items()}
+
+
+def plan_official_sync(
+    target: Path,
+    *,
+    as_of: date,
+    transport: Callable[[str], bytes] | None,
+) -> tuple[dict[tuple[str, str], Draw], str]:
+    """Read official results from each game's latest stored draw and validate them."""
+
+    if not verify_schema_read_only(LocalDataPaths(target.parent, target)):
+        raise ValueError("target is not an initialized, current draw database")
+    provider = TaiwanLotteryDrawProvider(transport=transport)
+    increments = fetch_increment(provider, _stored_official_draws(target), as_of=as_of)
+    source: dict[tuple[str, str], Draw] = {}
+    for game, records in increments.items():
+        for record in records:
+            source[(game.value, record.draw_number)] = Draw(
+                record.draw_date.isoformat(), record.main_numbers, record.special_numbers
+            )
+    canonical = json.dumps(
+        {
+            "as_of": as_of.isoformat(),
+            "draws": [
+                [game, number, draw.date, list(draw.main), list(draw.special)]
+                for (game, number), draw in sorted(source.items())
+            ],
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return source, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def run_official_sync(
+    target: Path,
+    scratch_root: Path,
+    *,
+    as_of: date,
+    transport: Callable[[str], bytes] | None,
+    confirm: Callable[[str], bool] | None,
+) -> int:
+    """Preview official draws missing from ``target``; append them only when confirmed."""
+
+    offline = transport is not None
+    if confirm is not None and offline:
+        raise ValueError("offline fixtures are preview-only; nothing was written")
+    source, digest = plan_official_sync(target, as_of=as_of, transport=transport)
+    print(
+        "SOURCE Taiwan Lottery official API"
+        + (" (OFFLINE FIXTURE, not live results)" if offline else "")
+    )
+    print(f"TARGET database: {target.resolve()}")
+    print(f"AS OF: {as_of.isoformat()}  batch SHA-256: {digest}")
+    for game in GAMES:
+        rows = sorted((key, draw) for key, draw in source.items() if key[0] == game)
+        print(f"{game}: {len(rows)} new draws")
+        for (_, number), draw in rows:
+            print(f"  {number} {draw.date} main={list(draw.main)} special={list(draw.special)}")
+    if confirm is None:
+        print("PREVIEW only; no database was written")
+        return len(source)
+    count, backup = execute_sync(
+        source,
+        target,
+        scratch_root,
+        confirm=confirm,
+        source_name=OFFICIAL_API_SOURCE_NAME,
+        source_sha256=digest,
+    )
+    if backup is not None:
+        print(f"Appended {count} draws; backup: {backup}")
+    return count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="write after terminal confirmation")
@@ -932,7 +1049,31 @@ def main() -> int:
         type=Path,
         help="preview or relabel scheduler-labeled rows from an official API stage",
     )
+    source_group.add_argument(
+        "--official",
+        action="store_true",
+        help="preview official Taiwan Lottery results newer than the latest stored draws",
+    )
+    parser.add_argument(
+        "--database",
+        type=Path,
+        help="with --official: preview this draw database copy instead (preview only)",
+    )
+    parser.add_argument(
+        "--fixture-dir",
+        type=Path,
+        help="with --official: read recorded <Endpoint>.json responses (preview only)",
+    )
+    parser.add_argument(
+        "--as-of",
+        type=date.fromisoformat,
+        help="with --official: last draw date to read; defaults to today in Asia/Taipei",
+    )
     args = parser.parse_args()
+    if not args.official and (
+        args.database is not None or args.fixture_dir is not None or args.as_of is not None
+    ):
+        parser.error("--database, --fixture-dir and --as-of require --official")
     if args.execute and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         print("ERROR: --execute requires an interactive terminal", file=sys.stderr)
         return 1
@@ -940,6 +1081,31 @@ def main() -> int:
         project = _project_root()
         directory = project / "data" / "databases"
         target = directory / "lottolab.db"
+        if args.official:
+            if args.execute and (args.database is not None or args.fixture_dir is not None):
+                raise ValueError(
+                    "--database and --fixture-dir are preview-only; "
+                    "--execute writes only the canonical lottolab.db"
+                )
+            official_target = args.database if args.database is not None else target
+            if args.execute:
+                canonical_target = project_database_directory().resolve() / "lottolab.db"
+                if (
+                    directory.is_symlink()
+                    or target.is_symlink()
+                    or target.resolve() != canonical_target
+                ):
+                    raise ValueError("write target must be the canonical lottolab.db file")
+            run_official_sync(
+                official_target,
+                project / ".task-data" / "_scratch" / "draw-sync",
+                as_of=args.as_of or datetime.now(ZoneInfo("Asia/Taipei")).date(),
+                transport=(
+                    fixture_transport(args.fixture_dir) if args.fixture_dir is not None else None
+                ),
+                confirm=confirm_interactively if args.execute else None,
+            )
+            return 0
         if args.sync_scheduler or (args.source is None and args.relabel_source is None):
             canonical_source = project_database_directory().resolve() / "lottolab.db"
             if (

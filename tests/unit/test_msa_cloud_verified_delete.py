@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from subprocess import CompletedProcess
+
+import pytest
+from tools.msa_cloud_verified_delete import Decision, Runtime, build_plan, main
+
+
+class FakeRunner:
+    def __init__(self) -> None:
+        self.catalogs: dict[str, str] = {}
+        self.manifests: dict[str, str] = {}
+        self.objects: dict[str, list[dict[str, object]]] = {}
+        self.open_paths: set[str] = set()
+        self.reference_paths: set[str] = set()
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: int = 30,
+    ) -> CompletedProcess[str]:
+        del timeout
+        self.calls.append(list(argv))
+        if argv[0] == "rclone":
+            action = argv[1]
+            remote = next(
+                (item for item in argv if item.startswith("msa-gdrive:")),
+                "",
+            )
+            batch_and_child = remote.removeprefix("msa-gdrive:")
+            batch, _, child = batch_and_child.partition("/")
+            if action == "lsjson":
+                return CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps(self.objects.get(batch, [])),
+                    "",
+                )
+            if action == "cat":
+                if child.startswith("01 CATALOG "):
+                    value = self.catalogs.get(batch)
+                elif child.startswith("03 SHA256SUMS "):
+                    value = self.manifests.get(batch)
+                else:
+                    value = None
+                if value is None:
+                    return CompletedProcess(argv, 1, "", "missing")
+                return CompletedProcess(argv, 0, value, "")
+        if argv[0].endswith("lsof") or argv[0] == "lsof":
+            if "-F0n" in argv:
+                paths = argv[argv.index("--") + 1 :]
+                opened = [path for path in paths if path in self.open_paths]
+                lsof_output = "".join(f"p123\0f3\0n{path}\0" for path in opened)
+                if opened:
+                    return CompletedProcess(argv, 0, lsof_output, "")
+                return CompletedProcess(argv, 1, "", "")
+            target = argv[-1]
+            if target in self.open_paths:
+                return CompletedProcess(argv, 0, f"python {target}\n", "")
+            return CompletedProcess(argv, 1, "", "")
+        if argv[0] == "rg":
+            output: list[str] = []
+            for target in sorted(self.reference_paths):
+                basename = Path(target).name
+                pattern_file = Path(argv[argv.index("-f") + 1])
+                patterns = set(pattern_file.read_text(encoding="utf-8").splitlines())
+                match = target if target in patterns else basename
+                if match not in patterns:
+                    continue
+                output.append(
+                    json.dumps(
+                        {
+                            "type": "match",
+                            "data": {
+                                "path": {"text": "src/reference.py"},
+                                "line_number": 17,
+                                "submatches": [{"match": {"text": match}}],
+                            },
+                        }
+                    )
+                )
+            return CompletedProcess(argv, 0 if output else 1, "\n".join(output), "")
+        return CompletedProcess(argv, 127, "", "unexpected command")
+
+
+class Prompt(io.StringIO):
+    def __init__(
+        self,
+        value: str,
+        before_read: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(value)
+        self.before_read = before_read
+
+    def isatty(self) -> bool:
+        return True
+
+    def readline(self, size: int = -1) -> str:
+        if self.before_read is not None:
+            self.before_read()
+        return super().readline(size)
+
+
+def _runtime(tmp_path: Path, runner: FakeRunner) -> Runtime:
+    root = tmp_path / "repo"
+    for name in ("src", "tools", "config", "scripts", ".github"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    database_root = root / "data" / "databases"
+    for name in ("legacy", "imported", "backups"):
+        (database_root / name).mkdir(parents=True, exist_ok=True)
+    (database_root / "MERGE_CHANGELOG.jsonl").write_text("", encoding="utf-8")
+    protected_file = root / "tools" / "protected_paths.txt"
+    protected_file.write_text(f"{root / 'data'}/\n", encoding="utf-8")
+    registry = database_root / "database-locations.json"
+    registry.write_text(
+        json.dumps({"read_databases": {}, "writable_databases": []}),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    (home / "Library" / "LaunchAgents").mkdir(parents=True)
+    return Runtime(
+        repo=root,
+        home=home,
+        trash=home / ".Trash",
+        log_root=tmp_path / "msa_delete_log",
+        protected_file=protected_file,
+        database_locations_file=registry,
+        command_runner=runner,
+        private_size=lambda path: path.stat().st_size,
+        now=lambda: datetime(2026, 12, 14, tzinfo=UTC),
+        cloud_root_ids=(None,),
+    )
+
+
+def _catalog_row(
+    path: Path,
+    runtime: Runtime,
+    *,
+    archive_member: str = "",
+    drive_name: str | None = None,
+) -> tuple[dict[str, str], str, str, dict[str, object]]:
+    relative = str(path.relative_to(runtime.databases_root))
+    raw_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    archive_bytes = b"fake-zstd-object"
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    name = drive_name or f"{path.name}.zst"
+    row = {
+        "drive_file_name": name,
+        "keeper_relpath": relative,
+        "raw_bytes": str(path.stat().st_size),
+        "raw_sha256": raw_sha,
+        "zst_bytes": str(len(archive_bytes)),
+        "zst_sha256": archive_sha,
+        "archive_member": archive_member,
+    }
+    object_item: dict[str, object] = {
+        "Path": f"files/{name}",
+        "Size": len(archive_bytes),
+        "Hashes": {"sha256": archive_sha},
+    }
+    return row, raw_sha, archive_sha, object_item
+
+
+def _add_cloud(
+    runner: FakeRunner,
+    batch: str,
+    rows: list[tuple[dict[str, str], str, str, dict[str, object]]],
+    *,
+    remote_sha_override: str | None = None,
+) -> None:
+    catalog_rows: list[dict[str, str]] = []
+    manifest_lines: list[str] = []
+    object_items: list[dict[str, object]] = []
+    for row, raw_sha, archive_sha, item in rows:
+        catalog_rows.append(row)
+        manifest_lines.append(f"{raw_sha} RAW {row['keeper_relpath']}")
+        manifest_lines.append(f"{archive_sha} ZST files/{row['drive_file_name']}")
+        remote_item = dict(item)
+        if remote_sha_override is not None:
+            remote_item["Hashes"] = {"sha256": remote_sha_override}
+        object_items.append(remote_item)
+    catalog_name = f"01 CATALOG {batch}.csv"
+    sums_name = f"03 SHA256SUMS {batch}.txt"
+    object_items.extend(
+        [
+            {"Path": catalog_name, "Size": 100, "Hashes": {}},
+            {"Path": sums_name, "Size": 100, "Hashes": {}},
+        ]
+    )
+    runner.catalogs[batch] = (
+        "\ufeffdrive_file_name,keeper_relpath,raw_bytes,raw_sha256,zst_bytes,"
+        "zst_sha256,archive_member\n"
+        + "\n".join(
+            ",".join(row.get(key, "") for key in (
+                "drive_file_name",
+                "keeper_relpath",
+                "raw_bytes",
+                "raw_sha256",
+                "zst_bytes",
+                "zst_sha256",
+                "archive_member",
+            ))
+            for row in catalog_rows
+        )
+        + "\n"
+    )
+    runner.manifests[batch] = "\n".join(manifest_lines) + "\n"
+    runner.objects[batch] = object_items
+
+
+def _write_evidence(path: Path, records: list[dict[str, object]]) -> None:
+    path.write_text(
+        "".join(json.dumps(record, sort_keys=True) + "\n" for record in records),
+        encoding="utf-8",
+    )
+
+
+def _record(path: Path, runtime: Runtime, batch: str = "MSADBBK-20261214") -> dict[str, object]:
+    relative = str(path.relative_to(runtime.databases_root))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "path": str(path),
+        "relative_path": relative,
+        "kind": path.relative_to(runtime.databases_root).parts[0],
+        "logical_bytes": path.stat().st_size,
+        "sha256": digest,
+        "active": False,
+        "referenced": False,
+        "decision_category": "可回收",
+        "cloud_status": "CLOUD_VERIFIED",
+        "cloud_matches": [{"batch": batch, "keeper_relpath": relative}],
+    }
+
+
+def _candidate(
+    tmp_path: Path,
+    runtime: Runtime,
+    runner: FakeRunner,
+    *,
+    relative: str = "legacy/group/sample.sqlite3",
+    category: str = "可回收",
+    remote_sha_override: str | None = None,
+) -> tuple[Path, Path]:
+    path = runtime.databases_root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"synthetic database payload")
+    row = _catalog_row(path, runtime)
+    _add_cloud(runner, "MSADBBK-20261214", [row], remote_sha_override=remote_sha_override)
+    record = _record(path, runtime)
+    record["decision_category"] = category
+    evidence = tmp_path / f"evidence-{uuid.uuid4().hex}.jsonl"
+    _write_evidence(evidence, [record])
+    return path, evidence
+
+
+def _decisions(runtime: Runtime, evidence: Path, category: str) -> tuple[Decision, ...]:
+    return build_plan(runtime, evidence, category).decisions
+
+
+def test_eligible_cloud_verified_file_is_allowed(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    assert len(decisions) == 1
+    assert decisions[0].allowed is True
+    assert decisions[0].path == path
+
+
+def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    records: list[dict[str, object]] = []
+    catalog_rows: list[tuple[dict[str, str], str, str, dict[str, object]]] = []
+    for name in ("first.sqlite3", "second.sqlite3"):
+        path = runtime.databases_root / "legacy" / "group" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode("utf-8"))
+        catalog_rows.append(_catalog_row(path, runtime))
+        records.append(_record(path, runtime))
+    _add_cloud(runner, "MSADBBK-20261214", catalog_rows)
+    evidence = tmp_path / "two-candidates.jsonl"
+    _write_evidence(evidence, records)
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    lsof_calls = [call for call in runner.calls if call[0].endswith("lsof") and "-F0n" in call]
+    assert len(decisions) == 2
+    assert all(decision.allowed for decision in decisions)
+    assert len(lsof_calls) == 1
+    assert set(lsof_calls[0][lsof_calls[0].index("--") + 1 :]) == {
+        str(runtime.databases_root / "legacy" / "group" / "first.sqlite3"),
+        str(runtime.databases_root / "legacy" / "group" / "second.sqlite3"),
+    }
+
+
+def test_preview_can_search_current_worktree_sources(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    base_runtime = _runtime(tmp_path, runner)
+    code_root = tmp_path / "current-code"
+    (code_root / "src").mkdir(parents=True)
+    runtime = replace(base_runtime, reference_root=code_root)
+    _, evidence = _candidate(tmp_path, runtime, runner)
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    reference_call = next(call for call in runner.calls if call[0] == "rg")
+    assert decisions[0].allowed
+    assert str(code_root / "src") in reference_call
+    assert str(runtime.database_locations_file) in reference_call
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("evidence_sha", "本機 SHA-256 與證據不同"),
+        ("cloud_missing", "批次缺少唯一的 CATALOG"),
+        ("cloud_hash", "雲端物件大小或 SHA-256"),
+        ("reference", "引用搜尋命中"),
+        ("open", "lsof 顯示"),
+        ("wal", "WAL 檔非空"),
+        ("database_root", "不在 legacy/imported/backups"),
+        ("protected", "protected_paths.txt"),
+        ("registered", "database-locations.json"),
+    ],
+)
+def test_unsafe_candidate_is_blocked(
+    tmp_path: Path,
+    case: str,
+    expected_reason: str,
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    relative = "data-root.sqlite3" if case == "database_root" else "legacy/group/sample.sqlite3"
+    path, evidence = _candidate(tmp_path, runtime, runner, relative=relative)
+    record = json.loads(evidence.read_text(encoding="utf-8"))
+    assert isinstance(record, dict)
+    if case == "evidence_sha":
+        record["sha256"] = "0" * 64
+    elif case == "cloud_missing":
+        runner.objects.clear()
+    elif case == "reference":
+        runner.reference_paths.add(str(path))
+    elif case == "open":
+        runner.open_paths.add(str(path))
+    elif case == "wal":
+        Path(f"{path}-wal").write_bytes(b"active WAL")
+    elif case == "database_root":
+        record["kind"] = "database_root"
+        record["relative_path"] = path.name
+    elif case == "protected":
+        with runtime.protected_file.open("a", encoding="utf-8") as stream:
+            stream.write(f"{path}\n")
+    elif case == "registered":
+        runtime.database_locations_file.write_text(
+            json.dumps({"read_databases": {"active": str(path)}, "writable_databases": []}),
+            encoding="utf-8",
+        )
+    _write_evidence(evidence, [record])
+    if case == "cloud_hash":
+        runner.objects["MSADBBK-20261214"] = [
+            {**item, "Hashes": {"sha256": "f" * 64}}
+            if str(item.get("Path", "")).startswith("files/")
+            else item
+            for item in runner.objects["MSADBBK-20261214"]
+        ]
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    assert len(decisions) == 1
+    assert decisions[0].allowed is False
+    assert expected_reason in decisions[0].reason
+
+
+def test_newest_msa_merge_clone_is_kept(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    backup_root = runtime.databases_root / "backups"
+    older = backup_root / f"replay.sqlite3.20261213T120000Z.{uuid.uuid4().hex}.sqlite3"
+    newest = backup_root / f"replay.sqlite3.20261214T120000Z.{uuid.uuid4().hex}.sqlite3"
+    older.write_bytes(b"older clone")
+    newest.write_bytes(b"newest clone")
+    rows = [_catalog_row(older, runtime), _catalog_row(newest, runtime)]
+    _add_cloud(runner, "MSADBBK-20261214", rows)
+    changelog = runtime.databases_root / "MERGE_CHANGELOG.jsonl"
+    changelog.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "backup": str(path),
+                    "backup_kind": "apfs_clone",
+                    "time_utc": time,
+                }
+            )
+            for path, time in (
+                (older, "2026-12-13T12:00:00+00:00"),
+                (newest, "2026-12-14T12:00:00+00:00"),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    evidence = tmp_path / "clones.jsonl"
+    _write_evidence(
+        evidence,
+        [_record(older, runtime), _record(newest, runtime)],
+    )
+
+    decisions = _decisions(runtime, evidence, "可回收")
+
+    assert [decision.allowed for decision in decisions] == [True, False]
+    assert "最新 msa_merge APFS clone" in decisions[1].reason
+
+
+def test_execute_declines_value_other_than_lowercase_y(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+    output = io.StringIO()
+
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("Y\n"),
+        output=output,
+    )
+
+    assert result == 1
+    assert path.exists()
+    assert not runtime.trash.exists()
+    assert "未輸入小寫 y" in output.getvalue()
+
+
+def test_second_execute_stops_when_lock_exists(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    evidence = tmp_path / "empty.jsonl"
+    evidence.write_text("", encoding="utf-8")
+    runtime.log_root.mkdir(parents=True)
+    runtime.execute_lock.write_text("held\n", encoding="ascii")
+    output = io.StringIO()
+
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n"),
+        output=output,
+    )
+
+    assert result == 1
+    assert "另一個 --execute 正在執行" in output.getvalue()
+    assert runner.calls == []
+
+
+def test_file_changed_after_confirmation_is_skipped(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+
+    def change_file() -> None:
+        path.write_bytes(b"changed after the preview")
+
+    output = io.StringIO()
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n", before_read=change_file),
+        output=output,
+    )
+
+    assert result == 1
+    assert path.read_bytes() == b"changed after the preview"
+    assert not runtime.trash.exists()
+    assert "本機 SHA-256 與證據不同" in output.getvalue()
+
+
+def test_lowercase_y_moves_file_and_writes_restore_receipt(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+    output = io.StringIO()
+
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n"),
+        output=output,
+    )
+
+    assert result == 0
+    assert not path.exists()
+    trashed = list(runtime.trash.glob(f"{path.name}.msa-delete-*"))
+    assert len(trashed) == 1
+    receipts = list(runtime.log_root.glob("cloud_verified_delete_*.json"))
+    assert len(receipts) == 1
+    receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert "rclone cat" in receipt["items"][0]["restore_command"]
+    assert "zstd -dc" in receipt["items"][0]["restore_command"]

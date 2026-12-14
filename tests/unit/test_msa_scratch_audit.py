@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +44,112 @@ def _inspect(root: Path, db: Path, threshold: int) -> dict[str, Any]:
         root,
         db,
         threshold,
-        process_probe=lambda _directory: ([], "checked"),
+        process_probe=_trusted_clear,
         worktrees=[],
         worktree_inventory_known=True,
     )
+
+
+def _trusted_clear(_directory: Path) -> tuple[list[int], str]:
+    return [], msa_scratch_audit.TRUSTED_NO_ACTIVE_PROCESSES
+
+
+def _unknown_process(_directory: Path) -> tuple[None, str]:
+    return None, "empty_result_unverified"
+
+
+def _which_lsof(_name: str) -> str:
+    return "/usr/sbin/lsof"
+
+
+def _which_missing(_name: str) -> None:
+    return None
+
+
+def _install_lsof_result(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+) -> None:
+    monkeypatch.setattr(
+        msa_scratch_audit.shutil,
+        "which",
+        _which_lsof,
+    )
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            ["lsof"], returncode, stdout=stdout, stderr=stderr
+        )
+
+    monkeypatch.setattr(msa_scratch_audit.subprocess, "run", fake_run)
+
+
+def test_process_probe_does_not_treat_empty_lsof_output_as_clear(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_lsof_result(monkeypatch, stdout="", stderr="", returncode=1)
+
+    pids, status = msa_scratch_audit.probe_active_processes(tmp_path)
+
+    assert pids is None
+    assert status == "lsof_nonzero"
+
+
+def test_process_probe_empty_success_is_unverified_and_pid_is_held(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_lsof_result(monkeypatch, stdout="", stderr="", returncode=0)
+    assert msa_scratch_audit.probe_active_processes(tmp_path) == (
+        None,
+        "empty_result_unverified",
+    )
+
+    _install_lsof_result(monkeypatch, stdout="42\n", stderr="", returncode=0)
+    assert msa_scratch_audit.probe_active_processes(tmp_path) == ([42], "active_pid_observed")
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_status"),
+    [
+        ("not-a-pid\n", "", "lsof_parse_incomplete"),
+        ("", "warning: partial result\n", "lsof_warning"),
+    ],
+)
+def test_process_probe_rejects_malformed_or_warning_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stdout: str,
+    stderr: str,
+    expected_status: str,
+) -> None:
+    _install_lsof_result(monkeypatch, stdout=stdout, stderr=stderr, returncode=0)
+
+    pids, status = msa_scratch_audit.probe_active_processes(tmp_path)
+
+    assert pids is None
+    assert status == expected_status
+
+
+def test_process_probe_timeout_and_missing_tool_are_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        msa_scratch_audit.shutil,
+        "which",
+        _which_lsof,
+    )
+
+    def timeout(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired("lsof", 5, output="42\n")
+
+    monkeypatch.setattr(msa_scratch_audit.subprocess, "run", timeout)
+    assert msa_scratch_audit.probe_active_processes(tmp_path) == ([42], "lsof_timeout")
+
+    monkeypatch.setattr(msa_scratch_audit.shutil, "which", _which_missing)
+    assert msa_scratch_audit.probe_active_processes(tmp_path) == (None, "lsof_unavailable")
 
 
 def test_finds_over_threshold_directory_and_sqlite_files(tmp_path: Path) -> None:
@@ -90,10 +194,12 @@ def test_cleanup_candidates_exclude_active_and_unmerged_worktrees(tmp_path: Path
     active = scratch / "active"
     unmerged = scratch / "unmerged"
     dirty = scratch / "dirty"
+    unknown = scratch / "unknown"
     clean = scratch / "clean"
     _sparse_file(active / "db.sqlite3", 2048)
     _sparse_file(unmerged / "db.sqlite3", 2048)
     _sparse_file(dirty / "db.sqlite3", 2048)
+    _sparse_file(unknown / "db.sqlite3", 2048)
     _sparse_file(clean / "db.sqlite3", 2048)
 
     report = msa_scratch_audit.inspect_scratch(
@@ -101,11 +207,14 @@ def test_cleanup_candidates_exclude_active_and_unmerged_worktrees(tmp_path: Path
         database,
         1024,
         process_probe=lambda directory: (
-            ([42], "checked") if directory == active.resolve() else ([], "checked")
+            ([42], "active_pid_observed")
+            if directory == active.resolve()
+            else _trusted_clear(directory)
         ),
         worktrees=[
             msa_scratch_audit.WorktreeState(unmerged.resolve(), "deadbeef", False),
             msa_scratch_audit.WorktreeState(dirty.resolve(), "deadbeef", True, False),
+            msa_scratch_audit.WorktreeState(unknown.resolve(), "deadbeef", None, None),
         ],
         worktree_inventory_known=True,
     )
@@ -117,8 +226,172 @@ def test_cleanup_candidates_exclude_active_and_unmerged_worktrees(tmp_path: Path
     assert statuses["active"] == ([42], "unassociated", False)
     assert statuses["unmerged"] == ([], "unmerged", False)
     assert statuses["dirty"] == ([], "dirty", False)
+    assert statuses["unknown"] == ([], "unknown", False)
     assert statuses["clean"] == ([], "unassociated", True)
     assert report["cleanup_candidates"] == [str(clean.resolve())]
+    unknown_reasons = next(
+        item["cleanup_exclusion_reasons"]
+        for item in report["oversized_subdirectories"]
+        if item["name"] == "unknown"
+    )
+    assert "worktree_status_unknown" in unknown_reasons
+
+
+def test_unknown_process_result_never_becomes_a_candidate(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    database = tmp_path / "formal.sqlite3"
+    database.touch()
+    _sparse_file(scratch / "unknown-process" / "db.sqlite3", 2048)
+
+    report = msa_scratch_audit.inspect_scratch(
+        scratch,
+        database,
+        1024,
+        process_probe=_unknown_process,
+        worktrees=[],
+        worktree_inventory_known=True,
+    )
+
+    item = report["oversized_subdirectories"][0]
+    assert item["cleanup_candidate"] is False
+    assert item["cleanup_exclusion_reasons"] == ["process_status_unknown"]
+    assert report["cleanup_candidates"] == []
+
+
+def test_dangerous_manifest_directory_exports_no_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    scratch = tmp_path / "scratch"
+    fake_project = tmp_path / "project"
+    fake_main = tmp_path / "main"
+    database = fake_main / "data" / "databases" / "replay-backfill.sqlite3"
+    database.parent.mkdir(parents=True)
+    database.touch()
+    pending = scratch / "pending" / "nested" / "MERGE_PENDING.json"
+    pending.parent.mkdir(parents=True)
+    pending.write_text("{}", encoding="utf-8")
+    _sparse_file(scratch / "pending" / "large.bin", 2048)
+
+    def fake_roots() -> tuple[Path, Path]:
+        return fake_project, fake_main
+
+    monkeypatch.setattr(msa_scratch_audit, "discover_project_roots", fake_roots)
+    monkeypatch.setattr(
+        msa_scratch_audit,
+        "probe_active_processes",
+        _trusted_clear,
+    )
+
+    def no_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
+        return [], True
+
+    monkeypatch.setattr(msa_scratch_audit, "collect_worktrees", no_worktrees)
+    candidate_list = tmp_path / "dangerous-candidates.txt"
+
+    exit_code = msa_scratch_audit.main(
+        [
+            "--scratch-root",
+            str(scratch),
+            "--threshold-mb",
+            "0.001",
+            "--format",
+            "json",
+            "--write-list",
+            str(candidate_list),
+        ]
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert report["merge_pending_manifest_count"] == 1
+    assert report["oversized_subdirectory_count"] == 1
+    assert report["cleanup_candidate_count"] == 0
+    assert report["cleanup_candidates"] == []
+    assert candidate_list.read_text(encoding="utf-8") == ""
+    text_exit = msa_scratch_audit.main(
+        ["--scratch-root", str(scratch), "--threshold-mb", "0.001", "--format", "text"]
+    )
+    text_report = capsys.readouterr().out
+    assert text_exit == 0
+    assert "cleanup_candidates: 0" in text_report
+    assert "merge_pending_manifests: 1" in text_report
+
+
+def test_nested_manifest_and_symlink_exclude_entire_top_level_directory(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "scratch"
+    database = tmp_path / "formal.sqlite3"
+    database.touch()
+    pending = scratch / "pending" / "nested" / "MERGE_PENDING.json"
+    pending.parent.mkdir(parents=True)
+    pending.write_text("{}", encoding="utf-8")
+    _sparse_file(scratch / "pending" / "large.bin", 2048)
+    target = tmp_path / "outside-manifest.json"
+    target.write_text("{}", encoding="utf-8")
+    symlink = scratch / "linked" / "nested" / "MERGE_PENDING.json"
+    symlink.parent.mkdir(parents=True)
+    symlink.symlink_to(target)
+    _sparse_file(symlink.parent.parent / "large.bin", 2048)
+
+    report = msa_scratch_audit.inspect_scratch(
+        scratch,
+        database,
+        1024,
+        process_probe=_trusted_clear,
+        worktrees=[],
+        worktree_inventory_known=True,
+    )
+
+    by_name = {item["name"]: item for item in report["oversized_subdirectories"]}
+    assert report["merge_pending_manifest_count"] == 2
+    assert report["merge_pending_top_level_directory_count"] == 2
+    assert by_name["pending"]["cleanup_candidate"] is False
+    assert "merge_pending_manifest" in by_name["pending"]["cleanup_exclusion_reasons"]
+    assert by_name["linked"]["cleanup_candidate"] is False
+    assert by_name["linked"]["scan_complete"] is False
+    assert "scan_incomplete" in by_name["linked"]["cleanup_exclusion_reasons"]
+    assert "merge_pending_manifest" in by_name["linked"]["cleanup_exclusion_reasons"]
+    assert report["cleanup_candidates"] == []
+    assert report["manifest_scan_complete"] is False
+
+
+def test_unreadable_manifest_directory_is_recorded_and_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / "scratch"
+    database = tmp_path / "formal.sqlite3"
+    database.touch()
+    blocked_manifest = scratch / "blocked" / "MERGE_PENDING.json"
+    blocked_manifest.mkdir(parents=True)
+    _sparse_file(scratch / "blocked" / "large.bin", 2048)
+    real_scandir = msa_scratch_audit.os.scandir
+
+    def inaccessible_manifest(path: str | bytes | os.PathLike[str]) -> Any:
+        if Path(os.fsdecode(path)) == blocked_manifest:
+            raise PermissionError("synthetic unreadable manifest directory")
+        return real_scandir(path)
+
+    monkeypatch.setattr(msa_scratch_audit.os, "scandir", inaccessible_manifest)
+    report = msa_scratch_audit.inspect_scratch(
+        scratch,
+        database,
+        1024,
+        process_probe=_trusted_clear,
+        worktrees=[],
+        worktree_inventory_known=True,
+    )
+
+    item = report["oversized_subdirectories"][0]
+    assert report["merge_pending_manifest_count"] == 1
+    assert report["manifest_scan_complete"] is False
+    assert item["scan_complete"] is False
+    assert item["cleanup_candidate"] is False
+    assert "merge_pending_manifest" in item["cleanup_exclusion_reasons"]
+    assert "scan_incomplete" in item["cleanup_exclusion_reasons"]
+    assert report["cleanup_candidates"] == []
 
 
 def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
@@ -132,12 +405,14 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     _sparse_file(db, 100)
     _sparse_file(scratch / "experiment-json" / "snapshot.db", 1049)
     before = _snapshot(scratch)
-    monkeypatch.setattr(
-        msa_scratch_audit, "discover_project_roots", lambda: (fake_project, fake_main)
-    )
+
+    def fake_roots() -> tuple[Path, Path]:
+        return fake_project, fake_main
+
+    monkeypatch.setattr(msa_scratch_audit, "discover_project_roots", fake_roots)
 
     def no_active_processes(_directory: Path) -> tuple[list[int], str]:
-        return [], "checked"
+        return [], msa_scratch_audit.TRUSTED_NO_ACTIVE_PROCESSES
 
     def no_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
         return [], True
@@ -145,6 +420,7 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     monkeypatch.setattr(msa_scratch_audit, "probe_active_processes", no_active_processes)
     monkeypatch.setattr(msa_scratch_audit, "collect_worktrees", no_worktrees)
 
+    candidate_list = tmp_path / "candidate-list.txt"
     exit_code = msa_scratch_audit.main(
         [
             "--scratch-root",
@@ -153,6 +429,8 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
             "0.001",
             "--format",
             "json",
+            "--write-list",
+            str(candidate_list),
         ]
     )
 
@@ -164,6 +442,16 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     assert report["shortfall_bytes"] == 0
     assert report["oversized_subdirectory_count"] == 1
     assert report["cleanup_candidate_count"] == 1
+    assert report["merge_pending_manifest_count"] == 0
+    assert report["manifest_scan_complete"] is True
+    assert candidate_list.read_text(encoding="utf-8").splitlines() == report["cleanup_candidates"]
+    text_exit = msa_scratch_audit.main(
+        ["--scratch-root", str(scratch), "--threshold-mb", "0.001", "--format", "text"]
+    )
+    text_report = capsys.readouterr().out
+    assert text_exit == 0
+    assert f"cleanup_candidates: {report['cleanup_candidate_count']}" in text_report
+    assert f"merge_pending_manifests: {report['merge_pending_manifest_count']}" in text_report
     assert _snapshot(scratch) == before
 
 

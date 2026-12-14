@@ -42,6 +42,9 @@ _PENDING = (
 _OTHER_CONTRACTS = (
     # Output view over the replay's own normalized inputs.
     "src/lottolab/research/powerlotto_wave1.py:_create_schema:draws",
+    # The trust audit reads persisted replay-target metadata to verify manifest
+    # coverage; it never reads draw outcomes or uses these IDs to select tickets.
+    "tools/msa_ranking_trust_audit.py:_read_runs:replay_backfill_targets",
     # Authorized promotion, official ingestion, reconciliation and migration.
     "tools/msa_promote.py:fetch_holdout_draws:draws",
     "tools/msa_check_draws.py:_read_database:draws",

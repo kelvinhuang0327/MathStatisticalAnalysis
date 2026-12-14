@@ -130,6 +130,42 @@ def test_out_of_range_ticket_counts_are_skipped(tmp_path: Path) -> None:
     ]
 
 
+def test_k10_pairs_count_winning_draws_and_keep_emission_order(tmp_path: Path) -> None:
+    database = _database(tmp_path / "k10.sqlite", strategies={"s": 10}, periods=5)
+    # Ten paid copies. Scoring sorts a copy, but remapping breaks frequency
+    # ties by first appearance, giving (3, 6, 7, 10, 12, 13) as its first ticket.
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("UPDATE replay_backfill_tickets SET main_numbers_json = '[6,5,4,3,2,1]'")
+        db.execute(
+            "UPDATE replay_backfill_tickets SET cell_identity = 'other' "
+            "WHERE cell_identity = 'run-a-s-1' AND ticket_position = 9"
+        )
+        db.executemany(
+            "UPDATE replay_backfill_targets SET actual_main_numbers_json = ?, "
+            "actual_special_numbers_json = ? WHERE target_draw_id = ?",
+            [
+                ("[1,2,3,15,23,31]", "[49]", "99000001"),  # original only, ten general prizes
+                ("[1,2,3,4,5,6]", "[7]", "99000002"),  # nine tickets, omit both sides
+                ("[3,7,15,22,30,39]", "[6]", "99000003"),  # remapped only, two + special
+                ("[7,10,13,15,22,30]", "[39]", "99000004"),  # remapped only, general
+                ("[4,5,6,38,39,49]", "[40]", "99000005"),  # both, two winning layout tickets
+            ],
+        )
+        (run,) = sweep.strategy_runs(db)
+        periods, count, skipped = sweep.load_periods(db, run)
+        assert (count, skipped) == (10, 1)
+        assert [p.target_draw_id for p in periods] == [
+            "99000001",
+            "99000003",
+            "99000004",
+            "99000005",
+        ]
+        row = sweep.sweep_row(run, periods, skipped)
+    assert (row.periods, row.original_won, row.structural_won) == (4, 2, 3)
+    assert (row.only_original_won, row.only_structural_won) == (1, 2)
+    assert row.structural_expected == Fraction(536005, 1827672)
+
+
 def test_run_with_most_cells_is_used(tmp_path: Path) -> None:
     database = _database(
         tmp_path / "db.sqlite",

@@ -36,7 +36,7 @@ class SourcePreflightHooks:
     verify_stage_schema: Callable[[sqlite3.Connection], None]
     validate_manifest: Callable[..., None]
     verify_store_commit: Callable[[str], None]
-    check_target: Callable[[Path, Path], None]
+    check_target: Callable[[Path, Path], str]
     manifest_version: int
 
 
@@ -165,8 +165,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         checks.append(_Check("six-column key overlap", False, "target or source unavailable"))
     else:
         try:
-            hooks.check_target(target, source)
-            checks.append(_Check("six-column key overlap", True, "no overlapping cell keys"))
+            overlap_summary = hooks.check_target(target, source)
+            checks.append(_Check("six-column key overlap", True, overlap_summary))
         except Exception as exc:
             checks.append(_Check("six-column key overlap", False, str(exc)))
 

@@ -293,13 +293,12 @@ def test_unsupported_index_flags_are_retained(repos: tuple[Path, Path]) -> None:
         salvage.snapshot(tree)
 
 
-def test_intent_to_add_is_not_silently_lost(repos: tuple[Path, Path], tmp_path: Path) -> None:
+def test_intent_to_add_is_not_silently_lost(repos: tuple[Path, Path]) -> None:
     _, tree = repos
     (tree / "intent.txt").write_bytes(b"content")
     git(tree, "add", "--intent-to-add", "intent.txt")
-    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
-    with pytest.raises(RuntimeError, match="index patch does not preserve"):
-        salvage.prepare_one(item, tmp_path / "saved", salvage.Budget())
+    with pytest.raises(ValueError, match="intent-to-add index entries are unsupported"):
+        salvage.snapshot(tree)
     assert tree.is_dir()
 
 
@@ -417,7 +416,7 @@ def test_multiple_preparations_keep_previous_batch(
     assert first["manifest"] != second["manifest"]
     assert Path(first["manifest"]).is_file()
     assert Path(second["manifest"]).is_file()
-    assert first["candidates"][0]["directory"] != second["candidates"][0]["directory"]
+    assert first["candidates"][0]["directory"] == second["candidates"][0]["directory"]
     assert salvage.verify_batch(runtime, Path(first["manifest"]))[0] == first["candidates"]
 
 

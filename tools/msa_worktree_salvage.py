@@ -99,6 +99,12 @@ def snapshot(repo: Path) -> dict[str, Any]:
     if any(entry and not entry.startswith(b"H ") for entry in flags):
         raise ValueError("unsupported index flags")
     stage = git(repo, "ls-files", "--stage", "-z")
+    status = git(repo, "status", "--porcelain=v2", "-z", "--untracked-files=no")
+    if any(
+        record.startswith((b"1 .A ", b"2 .A "))
+        for record in status.split(b"\0")
+    ):
+        raise ValueError("intent-to-add index entries are unsupported")
     if any(entry.startswith(b"160000 ") for entry in stage.split(b"\0")):
         raise ValueError("submodules are not supported")
     branch = (
@@ -501,6 +507,8 @@ def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[s
 
 def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
     assessment = preview(runtime)
+    if root.is_symlink():
+        raise RuntimeError("salvage root must not be a symlink")
     root.mkdir(parents=True, exist_ok=True)
     batch_id = (
         dt.datetime.now(TAIPEI).strftime("%H%M%S") + "-" + secrets.token_hex(4).replace("b", "g")
@@ -508,8 +516,44 @@ def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
     manifest_path = root / f"manifest-{batch_id}.json"
     prepared: list[dict[str, Any]] = []
     saved_bytes = 0
+    reusable = sorted(path.parent for path in root.glob("batch-*/tree-*/meta.json"))
     for index, item in enumerate(assessment["candidates"], start=1):
         identifier = hashlib.sha256(os.fsencode(item["path"])).hexdigest()[:16].replace("b", "g")
+        main_head = git(Path(item["path"]), "rev-parse", "origin/main").decode().strip()
+        record: dict[str, Any] | None = None
+        for directory in reusable:
+            if directory.is_symlink() or directory.parent.is_symlink():
+                continue
+            try:
+                meta = read_meta(directory)
+                artifacts = meta.get("artifacts")
+                if (
+                    meta.get("path") != item["path"]
+                    or meta.get("snapshot") != item["snapshot"]
+                    or meta.get("du_bytes") != item["size"]
+                    or meta.get("origin_main") != main_head
+                    or not isinstance(artifacts, dict)
+                    or not {"tracked.patch", "index.patch", "unstaged.patch", "untracked.tar.gz"}
+                    <= artifacts.keys()
+                ):
+                    continue
+                byte_count = (directory / "meta.json").stat().st_size + sum(
+                    (directory / name).stat().st_size
+                    for name in cast(dict[str, str], artifacts)
+                )
+                record = {
+                    "path": item["path"],
+                    "directory": str(directory),
+                    "meta_sha256": sha(directory / "meta.json"),
+                    "saved_bytes": byte_count,
+                }
+                break
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                continue
+        if record is not None:
+            prepared.append(record)
+            saved_bytes += record["saved_bytes"]
+            continue
         batch_root = root / f"batch-{index:03d}-{batch_id}"
         batch_root.mkdir()
         budget = Budget()

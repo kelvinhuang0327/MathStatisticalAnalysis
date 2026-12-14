@@ -19,8 +19,10 @@ from fractions import Fraction
 from math import comb
 from pathlib import Path
 
+from lottolab.application import other_lottery_layout_search
 from lottolab.application.holdout.promotion import canonical_sha256
-from lottolab.application.other_lottery_layout_search import best_known_t539
+from lottolab.application.other_lottery_layout_search import BestKnown
+from lottolab.application.other_lottery_searched_layouts import SEARCHED_T539_LAYOUTS_R2
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_lottery_prize
@@ -43,6 +45,11 @@ CATALOG_SHA256 = "755eb872509535ef82ce89edb616e9e4023a364665a29d21e028e03d4572f8
 
 type Ticket = tuple[int, ...]
 type Layout = tuple[Ticket, ...]
+
+
+def best_known_t539(count: int) -> BestKnown[Ticket] | None:
+    """The catalog as of this pinned run: later searched catalogs do not apply."""
+    return other_lottery_layout_search.best_known_t539(count, SEARCHED_T539_LAYOUTS_R2)
 
 
 def fixed_layouts() -> dict[int, tuple[Layout, Fraction, str]]:

@@ -1,0 +1,697 @@
+{
+  "payload": {
+    "task_id": "B649_K1_K10_ANY_PRIZE_BOUND_TABLE_R1",
+    "event": "OFFICIAL_ANY_PRIZE",
+    "outcome_count": 601304088,
+    "single_ticket_outcomes": 18611432,
+    "disjoint_pair_outcomes": 107800,
+    "search_gap_threshold_pp": "1/10",
+    "rule_matches_evaluate_lottery_prize": true,
+    "authorities": {
+      "k9_record": {
+        "path": "docs/research/matrix-native-results/b649-k9-min-mass-and-global-bound-r1.json",
+        "sha256": "eb1e86c03ef86b0327a4408a9435cbd5396aa1704da27a7ffe6012762f984747"
+      },
+      "k10_certificate": {
+        "path": "docs/research/matrix-native-results/b649-k10-global-optimum-proof-certificate-r1.json",
+        "sha256": "fc6bb3717b51b5fcf46710a6d34a933f2f2d2f7b50cf3dd43e0919977cfbd8c3"
+      }
+    },
+    "rows": [
+      {
+        "ticket_count": 1,
+        "catalog_source": "disjoint",
+        "layout_sha256": "3b80163ed979c04fe5b9bbd47416c5b5ba8cf6b7df6b73529fdaa5e090c60cd3",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        ],
+        "exact_outcomes": 18611432,
+        "exact_probability": "7729/249711",
+        "exact_percent": "3.095178",
+        "bound_outcomes": 18611432,
+        "bound_probability": "7729/249711",
+        "bound_percent": "3.095178",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "7729/249711",
+        "removal_bound_outcomes": null,
+        "removal_gap_pp": null,
+        "independent_recount_outcomes": 18611432,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 2,
+        "catalog_source": "disjoint",
+        "layout_sha256": "e0e10f5293e03f95e34a89ac7c39ad4fa4cd1d7140b283294c022d1669e9ef83",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ]
+        ],
+        "exact_outcomes": 37115064,
+        "exact_probability": "220923/3579191",
+        "exact_percent": "6.172428",
+        "bound_outcomes": 37115064,
+        "bound_probability": "220923/3579191",
+        "bound_percent": "6.172428",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "220923/3579191",
+        "removal_bound_outcomes": 37222864,
+        "removal_gap_pp": "0.017928",
+        "independent_recount_outcomes": 37115064,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 3,
+        "catalog_source": "disjoint",
+        "layout_sha256": "a454b5611aa0dbc16b95b148d4b1b0256ea2d96329e88a7b22b81384df4fcb22",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ]
+        ],
+        "exact_outcomes": 55510896,
+        "exact_probability": "330422/3579191",
+        "exact_percent": "9.231751",
+        "bound_outcomes": 55510896,
+        "bound_probability": "330422/3579191",
+        "bound_percent": "9.231751",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "330422/3579191",
+        "removal_bound_outcomes": 55510896,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 55510896,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 4,
+        "catalog_source": "disjoint",
+        "layout_sha256": "4bb802db5eeb3ef0cd4837198a7b6b58ce8b6ea89ec1f308ca236165b5c3dea3",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ]
+        ],
+        "exact_outcomes": 73798928,
+        "exact_probability": "1317838/10737573",
+        "exact_percent": "12.273146",
+        "bound_outcomes": 73798928,
+        "bound_probability": "1317838/10737573",
+        "bound_percent": "12.273146",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "1317838/10737573",
+        "removal_bound_outcomes": 73798928,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 73798928,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 5,
+        "catalog_source": "disjoint",
+        "layout_sha256": "ec858fe04075ee40931366c05617ad7d04d934c5f72ac35c9b74c26ba91f8d87",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          [
+            25,
+            26,
+            27,
+            28,
+            29,
+            30
+          ]
+        ],
+        "exact_outcomes": 91979160,
+        "exact_probability": "547495/3579191",
+        "exact_percent": "15.296613",
+        "bound_outcomes": 91979160,
+        "bound_probability": "547495/3579191",
+        "bound_percent": "15.296613",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "547495/3579191",
+        "removal_bound_outcomes": 91979160,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 91979160,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 6,
+        "catalog_source": "disjoint",
+        "layout_sha256": "5c15a73dece6c0f9d93e87e9713d69ddc22f52fe16a88fc2d5cd068b063bac86",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          [
+            25,
+            26,
+            27,
+            28,
+            29,
+            30
+          ],
+          [
+            31,
+            32,
+            33,
+            34,
+            35,
+            36
+          ]
+        ],
+        "exact_outcomes": 110051592,
+        "exact_probability": "655069/3579191",
+        "exact_percent": "18.302153",
+        "bound_outcomes": 110051592,
+        "bound_probability": "655069/3579191",
+        "bound_percent": "18.302153",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "655069/3579191",
+        "removal_bound_outcomes": 110051592,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 110051592,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 7,
+        "catalog_source": "disjoint",
+        "layout_sha256": "965567e62080a14fbcf780fb14b900f6f61f411f3527b10623927b59e339d398",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          [
+            25,
+            26,
+            27,
+            28,
+            29,
+            30
+          ],
+          [
+            31,
+            32,
+            33,
+            34,
+            35,
+            36
+          ],
+          [
+            37,
+            38,
+            39,
+            40,
+            41,
+            42
+          ]
+        ],
+        "exact_outcomes": 128016224,
+        "exact_probability": "326572/1533939",
+        "exact_percent": "21.289764",
+        "bound_outcomes": 128016224,
+        "bound_probability": "326572/1533939",
+        "bound_percent": "21.289764",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "326572/1533939",
+        "removal_bound_outcomes": 128016224,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 128016224,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 8,
+        "catalog_source": "disjoint",
+        "layout_sha256": "7f4564cc3015279615520cfdaf63e22c4833c500ba409b2fc3d8c35dc194a484",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ],
+          [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          [
+            13,
+            14,
+            15,
+            16,
+            17,
+            18
+          ],
+          [
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          [
+            25,
+            26,
+            27,
+            28,
+            29,
+            30
+          ],
+          [
+            31,
+            32,
+            33,
+            34,
+            35,
+            36
+          ],
+          [
+            37,
+            38,
+            39,
+            40,
+            41,
+            42
+          ],
+          [
+            43,
+            44,
+            45,
+            46,
+            47,
+            48
+          ]
+        ],
+        "exact_outcomes": 145873056,
+        "exact_probability": "868292/3579191",
+        "exact_percent": "24.259449",
+        "bound_outcomes": 145873056,
+        "bound_probability": "868292/3579191",
+        "bound_percent": "24.259449",
+        "bound_source": "b649_k1_k8_global_optimality (exchange lemma)",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "868292/3579191",
+        "removal_bound_outcomes": 145873056,
+        "removal_gap_pp": "0.000000",
+        "independent_recount_outcomes": 145873056,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 9,
+        "catalog_source": "biglotto_best_layout",
+        "layout_sha256": "b00e0ac47b1befa7c8049f3ce8d0dcb74721e83b133a073b9415ad4079eea4d4",
+        "tickets": [
+          [
+            1,
+            2,
+            3,
+            4,
+            12,
+            17
+          ],
+          [
+            5,
+            6,
+            7,
+            8,
+            13,
+            18
+          ],
+          [
+            9,
+            10,
+            11,
+            12,
+            13,
+            19
+          ],
+          [
+            14,
+            15,
+            16,
+            17,
+            18,
+            19
+          ],
+          [
+            20,
+            21,
+            22,
+            23,
+            24,
+            25
+          ],
+          [
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          [
+            32,
+            33,
+            34,
+            35,
+            36,
+            37
+          ],
+          [
+            38,
+            39,
+            40,
+            41,
+            42,
+            43
+          ],
+          [
+            44,
+            45,
+            46,
+            47,
+            48,
+            49
+          ]
+        ],
+        "exact_outcomes": 161337120,
+        "exact_probability": "960340/3579191",
+        "exact_percent": "26.831203",
+        "bound_outcomes": 161337120,
+        "bound_probability": "960340/3579191",
+        "bound_percent": "26.831203",
+        "bound_source": "b649-k9-min-mass-and-global-bound-r1.json",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "960340/3579191",
+        "removal_bound_outcomes": 163959548,
+        "removal_gap_pp": "0.436123",
+        "independent_recount_outcomes": 161337120,
+        "independent_recount_matches": true
+      },
+      {
+        "ticket_count": 10,
+        "catalog_source": "sealed_geometry",
+        "layout_sha256": "13b1126d5b26ce44c9aba24670142eeab49f4a4b51aaf3bbabe7a7f1659ac673",
+        "tickets": [
+          [
+            1,
+            2,
+            4,
+            8,
+            13,
+            21
+          ],
+          [
+            3,
+            6,
+            10,
+            15,
+            23,
+            42
+          ],
+          [
+            4,
+            5,
+            7,
+            11,
+            16,
+            24
+          ],
+          [
+            5,
+            8,
+            12,
+            17,
+            18,
+            25
+          ],
+          [
+            7,
+            13,
+            18,
+            26,
+            29,
+            41
+          ],
+          [
+            9,
+            11,
+            20,
+            28,
+            40,
+            44
+          ],
+          [
+            12,
+            16,
+            21,
+            29,
+            32,
+            36
+          ],
+          [
+            14,
+            22,
+            31,
+            37,
+            45,
+            47
+          ],
+          [
+            19,
+            27,
+            33,
+            34,
+            35,
+            43
+          ],
+          [
+            30,
+            38,
+            39,
+            46,
+            48,
+            49
+          ]
+        ],
+        "exact_outcomes": 176345645,
+        "exact_probability": "536005/1827672",
+        "exact_percent": "29.327199",
+        "bound_outcomes": 176345645,
+        "bound_probability": "536005/1827672",
+        "bound_percent": "29.327199",
+        "bound_source": "b649-k10-global-optimum-proof-certificate-r1.json",
+        "gap_outcomes": 0,
+        "gap_pp": "0",
+        "needs_search": false,
+        "improved": false,
+        "new_exact_probability": "536005/1827672",
+        "removal_bound_outcomes": 179107765,
+        "removal_gap_pp": "0.459355",
+        "independent_recount_outcomes": 176345645,
+        "independent_recount_matches": true
+      }
+    ],
+    "max_gap_pp": "0",
+    "ticket_counts_needing_search": [],
+    "check_command": "PYTHONPATH=src python -m lottolab.research.b649_k1_k10_any_prize_bound_table_r1 --check"
+  },
+  "payload_sha256": "5d042a72a5089466f785eb0454fe71e52b30bd4925ff1ed1ed3ee1c86fedb2ff"
+}

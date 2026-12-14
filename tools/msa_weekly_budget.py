@@ -94,7 +94,7 @@ def _json_row(row: Row, best: Row) -> dict[str, object]:
 
 
 def _text(rows: list[Row]) -> str:
-    lines = [f"每週預算 NT${rows[0].plan.budget:,}　至少一次中獎（含普獎）"]
+    lines = [f"每週預算 NT${rows[0].plan.budget:,}　至少一次中獎（含普獎）；依目錄票組最佳化"]
     best = rows[0]
     for title, row in zip(["最佳", *("只買" + _NAMES[g] for g in GAMES)], rows, strict=True):
         plan = row.plan

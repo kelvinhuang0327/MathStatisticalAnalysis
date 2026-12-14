@@ -12,6 +12,23 @@ if ! git -C "$repo_root" rev-parse --verify --quiet 'origin/main^{commit}' >/dev
     exit 2
 fi
 
+set +e
+git -C "$repo_root" diff --quiet --no-renames 'origin/main...HEAD' --
+total_diff_status=$?
+set -e
+if (( total_diff_status > 1 )); then
+    printf 'ERROR: could not compare the branch with origin/main.\n' >&2
+    exit 2
+fi
+if (( total_diff_status == 0 )); then
+    printf 'No committed file changes relative to origin/main.\n'
+    printf 'If this is a pure-data task, do not open a PR or push an empty commit.\n'
+    printf 'Deliver the task-local _scratch database and verification results to the Owner.\n'
+    printf 'The Owner may merge it with: tools/msa_merge.py --source <scratch DB>\n'
+    printf 'This local hint does not block empty PRs created by other clients.\n'
+    exit 0
+fi
+
 git_common_dir=$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir) || {
     printf 'ERROR: cannot locate the Git common directory for %s\n' "$repo_root" >&2
     exit 2

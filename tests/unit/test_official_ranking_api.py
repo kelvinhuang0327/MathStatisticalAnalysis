@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 import lottolab.infrastructure.persistence.replay_backfill_store as store_module
 import lottolab.interfaces.api.replay_backfill as api_module
 from lottolab.application import replay_official_ranking as ranking_module
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.replay_official_ranking import (
     RELIABILITY_FIELDS,
     _aggregate_ranking_materialized,
@@ -202,6 +203,155 @@ def _insert_ranking_cell(
             "INSERT INTO replay_backfill_tickets(cell_identity,ticket_position,"
             "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
             (cell_id, 1, json.dumps(ticket), "[]"),
+        )
+
+
+def _ranking_scope_equivalence_fixture(database: Path) -> None:
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)",
+            (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+        )
+        draw_ids = [str(draw_id) for draw_id in range(100, 162)]
+        _insert_ranking_run(connection, "windowed", [("core", "v1")], draw_ids)
+        for draw_id in draw_ids:
+            if draw_id != "150":
+                _insert_ranking_cell(connection, "windowed", "core", "v1", draw_id)
+        _insert_ranking_cell(connection, "windowed", "core", "v1", "999")
+        _insert_ranking_cell(connection, "windowed", "unexpected", "v1", "120")
+
+        unlinked_above_bound = "windowed:loose:v1:164"
+        _insert_ranking_cell(connection, "windowed", "loose", "v1", "164")
+        connection.execute(
+            "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?",
+            (unlinked_above_bound,),
+        )
+        unlinked_in_window = "windowed:loose:v1:121"
+        _insert_ranking_cell(connection, "windowed", "loose", "v1", "121")
+        connection.execute(
+            "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?",
+            (unlinked_in_window,),
+        )
+
+        _insert_ranking_run(
+            connection, "undetermined", [("uncertain", "v1")], ["110", "111"]
+        )
+        for draw_id in ("110", "111"):
+            _insert_ranking_cell(connection, "undetermined", "uncertain", "v1", draw_id)
+        manifest_row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='undetermined'"
+        ).fetchone()
+        manifest = json.loads(manifest_row[0])
+        manifest["target_draw_ids"].append("112")
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id='undetermined'",
+            (json.dumps(manifest),),
+        )
+
+        _insert_ranking_run(
+            connection,
+            "invalid",
+            [],
+            ["113"],
+            stored_expected_cells=1,
+            manifest_expected_cells=1,
+        )
+        manifest_row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='invalid'"
+        ).fetchone()
+        manifest = json.loads(manifest_row[0])
+        manifest["target_draw_ids"] = ["113", "113"]
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id='invalid'",
+            (json.dumps(manifest),),
+        )
+        _insert_ranking_cell(connection, "invalid", "unregistered", "v1", "113")
+
+        _insert_ranking_run(
+            connection,
+            "windowed-other-execution",
+            [("core", "v1")],
+            ["100", "101", "102"],
+            execution_version="execution-v2",
+        )
+        for draw_id in ("100", "101", "102"):
+            _insert_ranking_cell(
+                connection,
+                "windowed-other-execution",
+                "core",
+                "v1",
+                draw_id,
+                execution_version="execution-v2",
+            )
+
+
+def _ranking_scope_fingerprint(
+    targets: list[dict[str, Any]], cells: list[dict[str, Any]]
+) -> str:
+    payload = json.loads(json.dumps({"targets": targets, "cells": cells}))
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_ranking_scope_rows_match_baseline_for_all_windows_and_read_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "scope-equivalence.sqlite3"
+    _ranking_scope_equivalence_fixture(database)
+    monkeypatch.setattr(store_module, "validate_database_path", lambda path: path)
+    monkeypatch.setattr(store_module, "draw_upper_bound", lambda _lottery, _mode: 163)
+
+    # Frozen outputs were generated with this fixture by the detached baseline
+    # worktree at 12b85e959b40b58149cfe64ec3a282290b193616.
+    expected = {
+        "STANDARD:FULL": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_750": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_300": "46aa9b697ad813446ae5068fa210f16e9a363c598eb3c899370b1eaf6b5fb437",
+        "STANDARD:RECENT_50": "8c47274e4974b1f3538b19df494aacf4d818dec7617c7beee33f91c7950251dc",
+        "EXPERIMENT:FULL": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_750": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_300": "379eefb6bc668ef5e374798f72814c6d0bdc0e4233dc3b724c2d1b55b1e8e736",
+        "EXPERIMENT:RECENT_50": "7ef12359ff5deb46e3934f1f2c15f3c98955428320b396ae0f6f73bf169848dc",
+    }
+    for mode_name, mode in (
+        ("STANDARD", DrawReadMode.STANDARD),
+        ("EXPERIMENT", DrawReadMode.EXPERIMENT),
+    ):
+        for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
+            store = SQLiteBackfillStore(
+                database, read_only=True, ranking_read_mode=mode
+            )
+            with store.official_ranking_data("BIG_LOTTO", window) as (targets, cells):
+                cell_rows = list(cells)
+            key = f"{mode_name}:{window}"
+            assert _ranking_scope_fingerprint(targets, cell_rows) == expected[key]
+            assert any(row.get("scope_status") == "UNLINKED" for row in cell_rows)
+            assert any(row.get("scope_status") == "OUTSIDE_MANIFEST" for row in cell_rows)
+            assert any(row.get("scope_status") == "WINDOW_UNDETERMINED" for row in cell_rows)
+            assert any(row.get("manifest_expected") is True for row in cell_rows)
+            assert any(
+                row.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY"
+                for row in cell_rows
+            )
+            has_above_bound = any(row.get("target_draw_id") == "164" for row in cell_rows)
+            assert has_above_bound is (mode is DrawReadMode.STANDARD)
+
+    client = _ranking_client(database, monkeypatch)
+    for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
+        response = client.get(
+            "/api/v1/replay-backfill/official-ranking",
+            params={"lottery_type": "BIG_LOTTO", "window": window, "include_excluded": True},
+        )
+        assert response.status_code == 200, response.text
+        response_rows = [
+            *response.json()["items"],
+            *(response.json().get("excluded_items") or []),
+        ]
+        assert any(
+            "execution lineage withheld" in row.get("unknown_reason", "")
+            for row in response_rows
         )
 
 
@@ -495,8 +645,8 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
         )
     uncertain = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "RECENT_50"},
-    ).json()["items"][0]
+        params={"lottery_type": "BIG_LOTTO", "window": "RECENT_50", "include_excluded": True},
+    ).json()["excluded_items"][0]
     assert uncertain["scope_status"] == "WINDOW_UNDETERMINED"
     assert (uncertain["evaluated"], uncertain["rate"], uncertain["rank"]) == (0, None, None)
     for invalid_ids in (["1", "1"], "invalid"):
@@ -511,8 +661,8 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
             )
         row = client.get(
             "/api/v1/replay-backfill/official-ranking",
-            params={"lottery_type": "BIG_LOTTO", "window": "RECENT_50"},
-        ).json()["items"][0]
+            params={"lottery_type": "BIG_LOTTO", "window": "RECENT_50", "include_excluded": True},
+        ).json()["excluded_items"][0]
         assert row["scope_status"] == "WINDOW_UNDETERMINED"
         assert (row["evaluated"], row["rate"], row["rank"]) == (0, None, None)
     with sqlite3.connect(database) as connection:
@@ -924,7 +1074,7 @@ def test_manifest_scope_excludes_history_and_keeps_missing_targets_unknown(
     ) as (targets, cells):
         rows = aggregate_ranking("DAILY_539", "FULL", targets, cells, {})
     history_rows = [r for r in rows if r["run_id"] == "history" and r["scope_status"] == "MANIFEST"]
-    assert len(history_rows) == 2
+    assert len(history_rows) == 1
     assert all(r["conflicting_target_evidence"] == 1 and r["rank"] is None for r in history_rows)
     assert all(r["unknown"] == 1 for r in history_rows)
 
@@ -943,7 +1093,7 @@ def test_manifest_scope_excludes_history_and_keeps_missing_targets_unknown(
     undetermined = [
         r for r in rows if r["run_id"] == "history" and r["scope_status"] == "WINDOW_UNDETERMINED"
     ]
-    assert len(undetermined) == 2
+    assert len(undetermined) == 1
     assert all(
         r["evaluated"] == 0 and r["rate"] is None and r["rank"] is None for r in undetermined
     )
@@ -1102,11 +1252,19 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     rows = aggregate_ranking(lottery, window, targets, selected_cells, {})
                 response = client.get(
                     "/api/v1/replay-backfill/official-ranking",
-                    params={"lottery_type": lottery, "window": window},
+                    params={
+                        "lottery_type": lottery,
+                        "window": window,
+                        "include_excluded": True,
+                    },
                 )
                 assert response.status_code == 200
                 row = json.loads(json.dumps(rows))[0]
-                api_row = response.json()["items"][0]
+                api_rows = [
+                    *response.json()["items"],
+                    *(response.json().get("excluded_items") or []),
+                ]
+                api_row = api_rows[0]
                 assert api_row == row
                 if lottery == "BIG_LOTTO":
                     rate = Fraction(api_row["successes"], api_row["evaluated"])
@@ -1215,11 +1373,15 @@ def test_manifest_expected_rows_keep_missing_failed_and_out_of_scope_distinct(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
     assert response.status_code == 200, response.text
-    items = response.json()["items"]
-    by_id = {row["strategy_id"]: row for row in items if row["run_id"] == "run"}
+    items = [*response.json()["items"], *(response.json().get("excluded_items") or [])]
+    by_id = {
+        row["strategy_id"]: row
+        for row in items
+        if row["run_id"] == "run" and row["scope_status"] == "MANIFEST"
+    }
 
     empty = by_id["empty"]
     assert empty["target_ids"] == ["1", "2"]
@@ -1396,10 +1558,10 @@ def test_invalid_run_matrices_fail_closed_and_historical_versions_stay_separate(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
     assert response.status_code == 200, response.text
-    items = response.json()["items"]
+    items = [*response.json()["items"], *(response.json().get("excluded_items") or [])]
 
     duplicate_strategy = next(row for row in items if row["run_id"] == "duplicate-strategy")
     assert duplicate_strategy["rank"] is None and duplicate_strategy["rate"] is None
@@ -1652,11 +1814,11 @@ def test_ambiguous_execution_lineage_withholds_all_ranking_metrics(
     client = _ranking_client(database, monkeypatch, execution_decisions=[])
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
 
     assert response.status_code == 200, response.text
-    rows = response.json()["items"]
+    rows = [*response.json()["items"], *(response.json().get("excluded_items") or [])]
     assert {row["run_id"] for row in rows} == {"left-run", "right-run"}
     assert all(row["evaluated"] == 0 and row["unknown"] == 2 for row in rows)
     assert all(
@@ -1711,11 +1873,12 @@ def test_only_verified_saved_provenance_can_contribute_to_ranking(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
 
     assert response.status_code == 200, response.text
-    rows = {row["strategy_id"]: row for row in response.json()["items"]}
+    all_rows = [*response.json()["items"], *(response.json().get("excluded_items") or [])]
+    rows = {row["strategy_id"]: row for row in all_rows}
     verified = rows["verified"]
     assert (verified["evaluated"], verified["unknown"], verified["rank"]) == (1, 0, 1)
     for strategy in ("unknown", "unverified", "malformed", "absent"):
@@ -1766,11 +1929,13 @@ def test_unqualified_run_metadata_withholds_all_ranking_metrics(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
     assert response.status_code == 200, response.text
     rows = {
-        row["run_id"]: row for row in response.json()["items"] if row["scope_status"] == "MANIFEST"
+        row["run_id"]: row
+        for row in [*response.json()["items"], *(response.json().get("excluded_items") or [])]
+        if row["scope_status"] == "MANIFEST"
     }
     reason_codes = {
         "missing-scorer": "RANK_QUALIFICATION_SCORER_IDENTITY_MISSING",
@@ -1810,12 +1975,14 @@ def test_short_window_diagnostic_ids_stay_within_window_targets(
     for window, size in (("RECENT_750", 750), ("RECENT_300", 300), ("RECENT_50", 50)):
         response = client.get(
             "/api/v1/replay-backfill/official-ranking",
-            params={"lottery_type": "BIG_LOTTO", "window": window},
+            params={"lottery_type": "BIG_LOTTO", "window": window, "include_excluded": True},
         )
         assert response.status_code == 200, response.text
         selected_targets = set(manifest_targets[-size:])
         diagnostics = [
-            row for row in response.json()["items"] if row["scope_status"] == "OUTSIDE_MANIFEST"
+            row
+            for row in [*response.json()["items"], *(response.json().get("excluded_items") or [])]
+            if row["scope_status"] == "OUTSIDE_MANIFEST"
         ]
         assert diagnostics, response.json()["items"]
         assert all(set(row["target_ids"]) <= selected_targets for row in diagnostics)
@@ -1837,10 +2004,10 @@ def test_manifest_external_identity_is_diagnostic_only(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
     assert response.status_code == 200, response.text
-    items = response.json()["items"]
+    items = [*response.json()["items"], *(response.json().get("excluded_items") or [])]
     legal = next(row for row in items if row["strategy_id"] == "legal")
     outside = next(row for row in items if row["strategy_id"] == "outside")
     assert legal["scope_status"] == "MANIFEST"
@@ -1883,10 +2050,14 @@ def test_short_window_diagnostics_are_bounded_when_run_dates_are_unresolved(
     for window, size in (("RECENT_750", 750), ("RECENT_300", 300), ("RECENT_50", 50)):
         response = client.get(
             "/api/v1/replay-backfill/official-ranking",
-            params={"lottery_type": "BIG_LOTTO", "window": window},
+            params={"lottery_type": "BIG_LOTTO", "window": window, "include_excluded": True},
         )
         assert response.status_code == 200, response.text
-        rows = [row for row in response.json()["items"] if row["run_id"] == "undetermined-run"]
+        rows = [
+            row
+            for row in [*response.json()["items"], *(response.json().get("excluded_items") or [])]
+            if row["run_id"] == "undetermined-run"
+        ]
         assert rows
         assert all(set(row["target_ids"]) <= set(manifest_targets) for row in rows)
         assert all(len(row["target_ids"]) <= size for row in rows)
@@ -1914,7 +2085,7 @@ def test_artifact_only_run_cells_are_not_evaluated_ranking_periods(
     client = _ranking_client(database, monkeypatch)
     response = client.get(
         "/api/v1/replay-backfill/official-ranking",
-        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": True},
     )
     assert response.status_code == 200, response.text
     row = next(item for item in response.json()["items"] if item["run_id"] == "artifact-run")
@@ -1932,6 +2103,55 @@ def _one_ticket_ranking_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         _insert_ranking_run(connection, "cache-run", [("cache-strategy", "v1")], ["1"])
         _insert_ranking_cell(connection, "cache-run", "cache-strategy", "v1", "1")
     return _ranking_client(database, monkeypatch)
+
+
+def test_default_official_ranking_excludes_unverifiable_versions_and_reports_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "eligibility-ranking.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(
+            connection,
+            "eligibility-run",
+            [("verified", "v1"), ("unknown-source", "v1")],
+            ["1"],
+        )
+        _insert_ranking_cell(connection, "eligibility-run", "verified", "v1", "1")
+        _insert_ranking_cell(
+            connection,
+            "eligibility-run",
+            "unknown-source",
+            "v1",
+            "1",
+            provenance="UNKNOWN",
+        )
+    client = _ranking_client(database, monkeypatch)
+    params = {"lottery_type": "BIG_LOTTO", "window": "FULL"}
+    default = client.get("/api/v1/replay-backfill/official-ranking", params=params)
+    assert default.status_code == 200, default.text
+    payload = default.json()
+    assert [row["strategy_id"] for row in payload["items"]] == ["verified"]
+    assert payload["eligibility_summary"] == {
+        "strategy_versions": 2,
+        "included": 1,
+        "excluded": 1,
+        "excluded_by_reason": {
+            "NO_MANIFEST": 0,
+            "CUTOFF_UNKNOWN": 0,
+            "SOURCE_UNKNOWN": 1,
+        },
+    }
+    assert payload["excluded_items"] is None
+    excluded = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={**params, "include_excluded": "true"},
+    )
+    assert excluded.status_code == 200, excluded.text
+    assert excluded.json()["excluded_items"][0]["ranking_exclusion_reason"] == "SOURCE_UNKNOWN"
 
 
 def _write_one_ticket_expectation_cache(

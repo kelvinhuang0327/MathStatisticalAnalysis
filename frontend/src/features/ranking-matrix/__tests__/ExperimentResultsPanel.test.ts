@@ -18,3 +18,19 @@ it('shows experimental results and the comparison metrics in a separate panel', 
   expect(wrapper.get('tbody tr').text()).toContain('2.00%')
   expect(wrapper.get('tbody tr').text()).toContain('8.00%')
 })
+
+it('shows why an excluded strategy version is absent from the default ranking', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [{
+    strategy_id: 'unknown-source', strategy_version: 'v0.5', lottery_type: 'BIG_LOTTO',
+    evaluation_window: 'RECENT_300', run_id: 'replay-run', result_kind: 'RANKING_EXCLUDED',
+    exclusion_reason: 'SOURCE_UNKNOWN',
+    unknown_reason: 'RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_UNKNOWN',
+    success_rate: null, delta: null, structural_gain: null, predictive_gain: null,
+  }] }) })))
+  const wrapper = mount(ExperimentResultsPanel)
+  await flushPromises()
+  const row = wrapper.get('tbody tr').text()
+  expect(row).toContain('unknown-source / v0.5')
+  expect(row).toContain('SOURCE_UNKNOWN')
+  expect(row).toContain('RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_UNKNOWN')
+})

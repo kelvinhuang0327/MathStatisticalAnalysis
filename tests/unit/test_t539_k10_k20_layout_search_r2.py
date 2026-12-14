@@ -11,7 +11,9 @@ from typing import TypedDict, cast
 import pytest
 
 from lottolab.application import other_lottery_searched_layouts_r1 as r1
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_T539_LAYOUTS
+from lottolab.application.other_lottery_searched_layouts import (
+    SEARCHED_T539_LAYOUTS_R2 as SEARCHED_T539_LAYOUTS,
+)
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.research.t539_k10_k20_layout_search_r2 import (
     OUTCOMES,

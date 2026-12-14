@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -170,6 +172,116 @@ def _verify_store_commit(commit: str) -> None:
         raise ValueError("stage store commit does not contain the replay store")
 
 
+class MergeInterrupted(Exception):
+    """A termination signal requested rollback while the merge owns its locks."""
+
+
+@contextmanager
+def _interrupt_to_exception() -> Generator[None]:
+    previous: dict[signal.Signals, Any] = {}
+    interrupted = False
+
+    def handle(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        # A second signal must not interrupt rollback or lease cleanup.
+        if not interrupted:
+            interrupted = True
+            raise MergeInterrupted(f"interrupted by {signal.Signals(signum).name}")
+
+    try:
+        for signum in (signal.SIGHUP, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, handle)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _check_recovery_needed(target: Path, lease: Path | None = None) -> None:
+    journal = Path(f"{target}-journal")
+    if journal.exists() or journal.is_symlink():
+        raise ValueError("target has SQLite sidecars; run --recover-check before retrying")
+    if lease is not None and (lease.exists() or lease.is_symlink()):
+        raise RuntimeError("WAITING_ON_LEASE: lease exists; run --recover-check before retrying")
+
+
+def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Path) -> int:
+    """Inspect recovery evidence without opening SQLite or creating any files."""
+    journal = Path(f"{target}-journal")
+    print(f"Target: {target}")
+    print(f"Journal exists: {journal.exists() or journal.is_symlink()}")
+    if journal.is_symlink():
+        print("Journal header: unknown (symlink)")
+    elif journal.exists():
+        with journal.open("rb") as stream:
+            header = stream.read(28)
+        valid = len(header) == 28 and header[:8] == bytes.fromhex("d9d505f920a163d7")
+        pages = int.from_bytes(header[16:20], "big") if len(header) == 28 else 0
+        sector = int.from_bytes(header[20:24], "big") if len(header) == 28 else 0
+        page_size = int.from_bytes(header[24:28], "big") if len(header) == 28 else 0
+        valid = valid and 512 <= sector <= 65536 and sector & (sector - 1) == 0
+        valid = valid and 512 <= page_size <= 65536 and page_size & (page_size - 1) == 0
+        print(f"Journal header valid: {valid}")
+        print(f"Journal original size: {pages * page_size if valid else 'unknown'} bytes")
+    print(f"Lease exists: {lease.exists() or lease.is_symlink()}")
+    if lease.is_symlink():
+        print("Lease expired: unknown (symlink)")
+    elif lease.exists():
+        try:
+            payload: object = json.loads(lease.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("lease is not an object")
+            lease_data = cast(dict[str, object], payload)
+            end = datetime.fromisoformat(str(lease_data["expected_end_at"]))
+            if end.tzinfo is None:
+                raise ValueError("lease expiry has no timezone")
+            print(f"Lease expired: {datetime.now(UTC) >= end}")
+        except (OSError, ValueError, KeyError, TypeError):
+            print("Lease expired: unknown (invalid or unreadable lease)")
+    if lock.is_symlink():
+        print("Writer lock held: unknown (symlink)")
+    elif not lock.exists():
+        print("Writer lock held: False (lock file absent)")
+    else:
+        try:
+            with lock.open("rb") as stream:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print("Writer lock held: True")
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                    print("Writer lock held: False")
+        except OSError as exc:
+            print(f"Writer lock held: unknown ({exc})")
+    try:
+        if log.is_symlink():
+            raise ValueError("log is a symlink")
+        lines = log.read_text(encoding="utf-8").splitlines()
+        last: object = json.loads(lines[-1]) if lines else None
+        after = (cast(dict[str, object], last).get("after_sha256", "unavailable")
+                 if isinstance(last, dict) else "unavailable")
+        print(f"Last MERGE_CHANGELOG after_sha256: {after}")
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"Last MERGE_CHANGELOG after_sha256: unavailable ({exc})")
+    try:
+        if backups.is_symlink():
+            raise ValueError("backup directory is a symlink")
+        candidates = [p for p in backups.glob(f"{target.name}.*.sqlite3")
+                      if p.is_file() and not p.is_symlink()]
+        latest = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
+        print(f"Latest backup: {latest} ({latest.stat().st_size} bytes)" if latest
+              else "Latest backup: unavailable")
+    except (OSError, ValueError) as exc:
+        print(f"Latest backup: unavailable ({exc})")
+    print("Recovery guidance (manual only): ensure no writer holds the lock; allow SQLite "
+          "to recover the journal; verify the resulting hash against the appropriate "
+          "known pre-merge hash or verified backup and inspect the changelog; only then "
+          "have the Owner remove the stale lease using the prescribed procedure and retry. "
+          "Do not proceed if evidence conflicts. SIGKILL cannot be intercepted.")
+    return 0
+
+
 @contextmanager
 def _lease(path: Path, task_id: str) -> Generator[None]:
     if path.parent.is_symlink():
@@ -193,7 +305,7 @@ def _lease(path: Path, task_id: str) -> Generator[None]:
             os.fsync(stream.fileno())
     except FileExistsError as exc:
         content = "<symlink>" if path.is_symlink() else path.read_text(encoding="utf-8")
-        raise RuntimeError(f"WAITING_ON_LEASE: {content}") from exc
+        raise RuntimeError(f"WAITING_ON_LEASE: {content}; run --recover-check") from exc
     except BaseException:
         if identity is not None:
             try:
@@ -214,7 +326,15 @@ def _lease(path: Path, task_id: str) -> Generator[None]:
             pass
 
 
-def _check_target(target: Path, source: Path) -> None:
+def _check_target(
+    target: Path, source: Path, *, allow_identical_overlap: bool = False
+) -> str:
+    """Refuse unsafe targets; return a summary of any cell-key overlap that is allowed.
+
+    Without ``allow_identical_overlap`` any overlapping six-key cell is refused, as before.
+    With it, overlapping cells are allowed only when every non-key column matches the
+    target exactly; the importer then skips those rows and the readback verifies them.
+    """
     # Byte-for-byte restore is only safe with a single, quiescent database file.
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
@@ -224,14 +344,49 @@ def _check_target(target: Path, source: Path) -> None:
         _verify_stage_schema(connection)
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
         predicates = " AND ".join(f't."{key}" = s."{key}"' for key in _CELL_KEY_COLUMNS)
-        if connection.execute(
-            f"SELECT 1 FROM replay_backfill_cells t JOIN stage.replay_backfill_cells s "
-            f"ON {predicates} LIMIT 1"
-        ).fetchone():
+        join = f"FROM replay_backfill_cells t JOIN stage.replay_backfill_cells s ON {predicates}"
+        overlap = int(connection.execute(f"SELECT COUNT(*) {join}").fetchone()[0])
+        if overlap == 0:
+            return "no overlapping cell keys"
+        if not allow_identical_overlap:
             raise ValueError("stage overlaps target cell keys")
+        columns = [
+            str(row[1])
+            for row in connection.execute('PRAGMA main.table_info("replay_backfill_cells")')
+        ]
+        compared = [c for c in columns if c not in _CELL_KEY_COLUMNS and c != "cell_identity"]
+        if not compared:
+            raise ValueError("cell table has no comparable columns for identical overlap")
+        identical = " AND ".join(f't."{c}" IS s."{c}"' for c in compared)
+        conflicts = int(
+            connection.execute(f"SELECT COUNT(*) {join} WHERE NOT ({identical})").fetchone()[0]
+        )
+        if conflicts:
+            raise ValueError(
+                f"stage overlaps target cell keys with different values: {conflicts} cells"
+            )
+        # Each shared cell must carry the same ticket and training rows on both sides,
+        # so the merge cannot attach extra tickets to a cell the target already holds.
+        pairs = connection.execute(f"SELECT t.cell_identity, s.cell_identity {join}").fetchall()
+        for target_identity, stage_identity in pairs:
+            for table in ("replay_backfill_tickets", "replay_backfill_training"):
+                stage_count = connection.execute(
+                    f'SELECT COUNT(*) FROM stage."{table}" WHERE cell_identity=?',
+                    (stage_identity,),
+                ).fetchone()[0]
+                target_count = connection.execute(
+                    f'SELECT COUNT(*) FROM main."{table}" WHERE cell_identity=?',
+                    (target_identity,),
+                ).fetchone()[0]
+                if stage_count != target_count:
+                    raise ValueError(
+                        f"shared cell has different {table} rows: "
+                        f"stage {stage_count}, target {target_count}"
+                    )
+        return f"{overlap} identical overlapping cell keys allowed"
 
 
-def _source_preflight_hooks() -> SourcePreflightHooks:
+def _source_preflight_hooks(*, allow_identical_overlap: bool = False) -> SourcePreflightHooks:
     return SourcePreflightHooks(
         canonical_root=canonical_project_root,
         verify_registry=verify_registry,
@@ -245,13 +400,17 @@ def _source_preflight_hooks() -> SourcePreflightHooks:
         verify_stage_schema=_verify_stage_schema,
         validate_manifest=validate_stage_merge_manifest,
         verify_store_commit=_verify_store_commit,
-        check_target=_check_target,
+        check_target=lambda target, source: _check_target(
+            target, source, allow_identical_overlap=allow_identical_overlap
+        ),
         manifest_version=STAGE_MANIFEST_VERSION,
     )
 
 
-def _run_source_preflight(source: Path) -> int:
-    return run_source_preflight(source, _source_preflight_hooks())
+def _run_source_preflight(source: Path, *, allow_identical_overlap: bool = False) -> int:
+    return run_source_preflight(
+        source, _source_preflight_hooks(allow_identical_overlap=allow_identical_overlap)
+    )
 
 
 def _backup(
@@ -268,15 +427,17 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 
 def _readback(
     source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any],
-    clone_only: bool = False,
+    clone_only: bool = False, allow_identical_overlap: bool = False,
 ) -> None:
     for table in _MERGE_TABLES:
-        if result["added_rows"][table] != result["source_rows"][table]:
+        added = result["added_rows"][table]
+        skipped = result["skipped_rows"][table]
+        # Strict merges require every stage row to be new; identical-overlap merges may skip
+        # rows that the importer already verified as identical in the target.
+        source_rows = result["source_rows"][table]
+        if (skipped and not allow_identical_overlap) or added + skipped != source_rows:
             raise ValueError(f"row increment mismatch: {table}")
-        if (
-            result["target_after_rows"][table] - result["target_before_rows"][table]
-            != result["source_rows"][table]
-        ):
+        if result["target_after_rows"][table] - result["target_before_rows"][table] != added:
             raise ValueError(f"row count mismatch: {table}")
     with closing(_readonly(target)) as connection:
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
@@ -629,6 +790,11 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
             print("FAIL space: blocked by registry verification")
             return 1
         raise
+    if not check_only:
+        recovery_dir = (
+            root / "data" / "databases" / "locks" if clone_target is None else target.parent
+        )
+        _check_recovery_needed(target, recovery_dir / f"{target.name}.lease.json")
     if clone_target is None:
         print(f"PASS registry: registry OK; target {target}")
     else:
@@ -679,7 +845,12 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
         root / "data" / "databases" / "locks" if clone_target is None else target.parent
     )
     lease = lease_directory / f"{target.name}.lease.json"
-    with _lease(lease, "install-lineage-schema"), _acquire_writer_lock(target):
+    with (
+        _interrupt_to_exception(),
+        _lease(lease, "install-lineage-schema"),
+        _acquire_writer_lock(target),
+    ):
+        _check_recovery_needed(target)
         if clone_target is None:
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
@@ -822,6 +993,8 @@ def _activate_single_version_cohorts(
         backup_directory = target.parent
         lease = target.parent / f"{target.name}.lease.json"
 
+    if execute:
+        _check_recovery_needed(target, lease)
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
     if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
@@ -872,7 +1045,12 @@ def _activate_single_version_cohorts(
     if backup.exists():
         raise FileExistsError(f"backup already exists: {backup}")
 
-    with _lease(lease, "activate-single-version-cohorts"), _acquire_writer_lock(target):
+    with (
+        _interrupt_to_exception(),
+        _lease(lease, "activate-single-version-cohorts"),
+        _acquire_writer_lock(target),
+    ):
+        _check_recovery_needed(target)
         if clone_target is None:
             verified = verify_registry(root)
             if (
@@ -953,6 +1131,8 @@ def _activate_explicit_run(
         evidence_directory = target.parent / "lineage-evidence"
         lease = target.parent / f"{target.name}.lease.json"
     require_project_database_write_ready(target)
+    if execute:
+        _check_recovery_needed(target, lease)
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
     upper_bound = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
@@ -990,7 +1170,12 @@ def _activate_explicit_run(
         return 1
     backup_directory.mkdir(parents=True, exist_ok=True)
     backup = backup_directory / f"{target.name}.{uuid.uuid4().hex}.pre-explicit-activation.sqlite3"
-    with _lease(lease, "activate-explicit-run"), _acquire_writer_lock(target):
+    with (
+        _interrupt_to_exception(),
+        _lease(lease, "activate-explicit-run"),
+        _acquire_writer_lock(target),
+    ):
+        _check_recovery_needed(target)
         if clone_target is None:
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
@@ -1105,6 +1290,8 @@ def _chain_multi_version_cohorts(
         backup_directory = target.parent
         lease = target.parent / f"{target.name}.lease.json"
 
+    if execute:
+        _check_recovery_needed(target, lease)
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
     if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
@@ -1148,7 +1335,12 @@ def _chain_multi_version_cohorts(
     if backup.exists():
         raise FileExistsError(f"backup already exists: {backup}")
 
-    with _lease(lease, "chain-multi-version-cohorts"), _acquire_writer_lock(target):
+    with (
+        _interrupt_to_exception(),
+        _lease(lease, "chain-multi-version-cohorts"),
+        _acquire_writer_lock(target),
+    ):
+        _check_recovery_needed(target)
         if clone_target is None:
             verified = verify_registry(root)
             if (
@@ -1212,6 +1404,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
     mode.add_argument(
+        "--recover-check", action="store_true", help="Inspect recovery evidence without writing"
+    )
+    mode.add_argument(
         "--install-lineage-schema",
         action="store_true",
         help="Install only the replay cell and execution lineage schema",
@@ -1249,12 +1444,24 @@ def main(argv: list[str] | None = None) -> int:
             "formal database path"
         ),
     )
+    parser.add_argument(
+        "--allow-identical-overlap",
+        action="store_true",
+        help=(
+            "With --source: allow six-key cells that already exist in the target only when "
+            "every column matches; those rows are skipped and reported. Any differing "
+            "overlap is still refused."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.clone_target is not None and args.check and args.source is not None:
         parser.error("--check --source checks the registered target; omit --clone-target")
+    if args.allow_identical_overlap and args.source is None:
+        parser.error("--allow-identical-overlap applies only to --source merges")
     cohort_mode = args.activate_single_version_cohorts or args.chain_multi_version_cohorts
     clone_target_mode = (
         args.source is not None
+        or args.recover_check
         or args.install_lineage_schema
         or cohort_mode
         or bool(args.activate_run)
@@ -1271,6 +1478,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    if args.recover_check:
+        if args.check or args.execute:
+            parser.error("--recover-check cannot be combined with --check or --execute")
+        try:
+            root = canonical_project_root()
+            target = (_registered_backfill_database() if args.clone_target is None
+                      else _validated_clone_target(args.clone_target, root))
+            directory = root / "data" / "databases" if args.clone_target is None else target.parent
+            locks = directory / "locks" if args.clone_target is None else directory
+            backups = directory / "backups" if args.clone_target is None else directory
+            log = directory / ("MERGE_CHANGELOG.jsonl" if args.clone_target is None
+                               else "clone-merge-changelog.jsonl")
+            return _recover_check(target, locks / f"{target.name}.lease.json",
+                                  locks / f"{target.name}.writer.lock", log, backups)
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
     plain_merge = args.source is not None and not args.check
     if plain_merge and not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
@@ -1282,7 +1506,9 @@ def main(argv: list[str] | None = None) -> int:
         return freshness_status
     if args.check and args.source is not None:
         try:
-            return _run_source_preflight(args.source)
+            return _run_source_preflight(
+                args.source, allow_identical_overlap=args.allow_identical_overlap
+            )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1
@@ -1335,6 +1561,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.clone_target is None
             else _validated_clone_target(args.clone_target, root)
         )
+        recovery_dir = (
+            root / "data" / "databases" / "locks" if args.clone_target is None else target.parent
+        )
+        _check_recovery_needed(target, recovery_dir / f"{target.name}.lease.json")
         require_project_database_write_ready(target)
         source = _resolve_stage_source(args.source)
         if source == target:
@@ -1381,7 +1611,8 @@ def main(argv: list[str] | None = None) -> int:
         lease_context = (
             _lease(lease, str(manifest["task_id"])) if args.clone_target is None else nullcontext()
         )
-        with lease_context, _acquire_writer_lock(target):
+        with _interrupt_to_exception(), lease_context, _acquire_writer_lock(target):
+            _check_recovery_needed(target)
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
                 raise ValueError("registry changed after confirmation")
@@ -1391,7 +1622,9 @@ def main(argv: list[str] | None = None) -> int:
                 or _sha256(manifest_path) != manifest_hash
             ):
                 raise ValueError("stage or manifest changed after confirmation")
-            _check_target(target, source)
+            overlap_summary = _check_target(
+                target, source, allow_identical_overlap=args.allow_identical_overlap
+            )
             locked_available = shutil.disk_usage(target.parent).free
             locked_required = clone_space_requirement(source.stat().st_size)
             locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
@@ -1414,7 +1647,14 @@ def main(argv: list[str] | None = None) -> int:
                     manifest_path=manifest_path,
                     _locked_transaction=lambda: store._open_connection(target, write=True),
                 )
-                _readback(source, target, manifest, result, args.clone_target is not None)
+                _readback(
+                    source,
+                    target,
+                    manifest,
+                    result,
+                    args.clone_target is not None,
+                    args.allow_identical_overlap,
+                )
                 if (
                     source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
@@ -1436,6 +1676,8 @@ def main(argv: list[str] | None = None) -> int:
                     "manifest_size": manifest_path.stat().st_size,
                     "run_ids": manifest["run_ids"],
                     "counts": result,
+                    "identical_overlap_allowed": args.allow_identical_overlap,
+                    "overlap_summary": overlap_summary,
                     "authorization": "interactive terminal confirmation",
                 }
                 log_path = (
@@ -1452,6 +1694,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path.unlink()
             print(
                 f"Merged successfully; backup: {backup}; added: {json.dumps(result['added_rows'])}"
+                f"; skipped identical: {json.dumps(result['skipped_rows'])}"
+                f"; overlap: {overlap_summary}"
             )
             print(
                 "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001

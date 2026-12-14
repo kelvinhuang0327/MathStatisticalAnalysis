@@ -68,6 +68,7 @@ _OTHER_CONTRACTS = (
     # against the official page/API and never exposed as experiment history.
     "tools/msa_sync_draws.py:_official_draws_from_database:draws",
     "tools/msa_sync_draws.py:_report_official_sync:draws",
+    "tools/msa_sync_draws.py:_stored_official_draws:draws",
     # Operational scheduling and prospective predictions have their own cutoffs.
     "tools/b649_goalc_local_scheduler.py:_validate_ranking_cutoff:draws",
     "tools/b649_k235_predict.py:_load_causal_draws:draws",

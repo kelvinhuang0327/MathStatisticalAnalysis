@@ -1073,6 +1073,8 @@ class SQLiteBackfillStore:
 
                         while batch := cursor.fetchmany(1000):
                             for row in batch:
+                                if tuple(row[2:6]) not in expected_identities:
+                                    continue
                                 cell_id = row[0]
                                 if current_id is not None and cell_id != current_id:
                                     assert current is not None
@@ -1186,6 +1188,18 @@ class SQLiteBackfillStore:
                                     "ranking_window_included": True,
                                 }
                             )
+                            try:
+                                payload_value = json.loads(row[len(columns)])
+                                payload = _as_json_object(payload_value)
+                                item["payload_winning_present"] = (
+                                    payload is not None and "winning_numbers" in payload
+                                )
+                                item["payload_winning_numbers"] = (
+                                    None if payload is None else payload.get("winning_numbers")
+                                )
+                            except (ValueError, TypeError, AttributeError):
+                                item["payload_winning_present"] = False
+                                item["payload_winning_numbers"] = None
                             item.update(manifest_scoring_metadata.get(run_id, {}))
                             item["source_history_provenance_status"] = source_history_provenance(
                                 row[len(columns)]

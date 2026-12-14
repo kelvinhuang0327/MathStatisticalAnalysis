@@ -28,7 +28,11 @@ from lottolab.application.replay_main_three_reference import (
     main_three_baseline,
     main_three_reference,
 )
-from lottolab.application.replay_official_ranking import aggregate_ranking
+from lottolab.application.replay_official_ranking import (
+    aggregate_ranking,
+    ranking_eligibility_summary,
+    ranking_exclusion_reason,
+)
 from lottolab.application.replay_portfolio_qualification import assess_research_portfolio
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.replay_uniform_reference import uniform_eight_reference
@@ -150,6 +154,9 @@ class OfficialRankingRow(BaseModel):
     )
     unknown_reason: str | None
     rank: int | None
+    ranking_exclusion_reason: Literal[
+        "NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"
+    ] | None = None
 
 
 class OfficialRankingRunDiagnostic(BaseModel):
@@ -197,11 +204,26 @@ class OfficialRankingFamilyVerdict(BaseModel):
     best: OfficialRankingBestTested | None
 
 
+class OfficialRankingExclusionCounts(BaseModel):
+    NO_MANIFEST: int
+    CUTOFF_UNKNOWN: int
+    SOURCE_UNKNOWN: int
+
+
+class OfficialRankingEligibilitySummary(BaseModel):
+    strategy_versions: int
+    included: int
+    excluded: int
+    excluded_by_reason: OfficialRankingExclusionCounts
+
+
 class OfficialRankingResponse(BaseModel):
     lottery_type: LotteryType
     window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
     baseline_policy: Literal["UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT"]
     items: list[OfficialRankingRow]
+    eligibility_summary: OfficialRankingEligibilitySummary
+    excluded_items: list[OfficialRankingRow] | None = None
     run_diagnostics: list[OfficialRankingRunDiagnostic] = Field(
         default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
     )
@@ -822,6 +844,7 @@ def create_replay_backfill_router(
     def official_ranking(
         lottery_type: LotteryType,
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
+        include_excluded: bool = False,
     ) -> JsonObject | JSONResponse:
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
@@ -841,7 +864,7 @@ def create_replay_backfill_router(
                 lineage_resolutions,
             ):
                 run_diagnostics: list[JsonObject] = []
-                items = aggregate_ranking(
+                all_items = aggregate_ranking(
                     lottery_type.value,
                     window,
                     targets,
@@ -850,11 +873,23 @@ def create_replay_backfill_router(
                     run_diagnostics=run_diagnostics,
                     lineage_resolutions=lineage_resolutions,
                 )
+            eligibility = ranking_eligibility_summary(all_items)
+            items = [item for item in all_items if ranking_exclusion_reason(item) is None]
+            excluded_items = [
+                {
+                    **item,
+                    "ranking_exclusion_reason": ranking_exclusion_reason(item),
+                }
+                for item in all_items
+                if ranking_exclusion_reason(item) is not None
+            ]
             return {
                 "lottery_type": lottery_type.value,
                 "window": window,
                 "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
                 "items": items,
+                "eligibility_summary": eligibility,
+                **({"excluded_items": excluded_items} if include_excluded else {}),
                 "run_diagnostics": run_diagnostics,
                 "family_verdict": family_verdict(items),
             }

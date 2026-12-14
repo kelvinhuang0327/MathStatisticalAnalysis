@@ -36,6 +36,12 @@ it('resets the ticket filter when lottery or window changes', async () => {
   const fetchMock = vi.fn(async (url: string) => ({
     ok: true,
     json: async () => ({
+      eligibility_summary: {
+        strategy_versions: 4,
+        included: 2,
+        excluded: 2,
+        excluded_by_reason: { NO_MANIFEST: 1, CUTOFF_UNKNOWN: 1, SOURCE_UNKNOWN: 0 },
+      },
       items: url.includes('POWER_LOTTO')
         ? [row('power-2', 2), row('power-5', 5)]
         : [row('big-2', 2), row('big-30', 30)],
@@ -47,6 +53,8 @@ it('resets the ticket filter when lottery or window changes', async () => {
   const window = wrapper.get('[data-testid="official-window"]')
   const ticket = wrapper.get('select:not([data-testid])')
   await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('排除 2 個')
+  expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('無 manifest 1')
 
   await ticket.setValue('30')
   expect(wrapper.findAll('tbody tr')).toHaveLength(1)
@@ -63,6 +71,49 @@ it('resets the ticket filter when lottery or window changes', async () => {
   await flushPromises()
   expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
   expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+})
+
+it('imports excluded ranking records into the separate experiment results store', async () => {
+  const requests: Array<[string, RequestInit | undefined]> = []
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    requests.push([url, init])
+    if (url === '/api/experiment-results/ranking-exclusions') {
+      return { ok: true, json: async () => ({ written: 1 }) } as Response
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        eligibility_summary: {
+          strategy_versions: 1,
+          included: 0,
+          excluded: 1,
+          excluded_by_reason: { NO_MANIFEST: 0, CUTOFF_UNKNOWN: 0, SOURCE_UNKNOWN: 1 },
+        },
+        items: [],
+        excluded_items: [{
+          strategy_id: 'unknown-source',
+          strategy_version: 'v0.5',
+          run_id: 'replay-run',
+          ranking_exclusion_reason: 'SOURCE_UNKNOWN',
+        }],
+      }),
+    } as Response
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(requests[0]?.[0]).toContain('include_excluded=true')
+  const persistCall = requests.find(([url]) => url === '/api/experiment-results/ranking-exclusions')
+  expect(persistCall?.[1]?.method).toBe('POST')
+  const body = JSON.parse(String(persistCall?.[1]?.body)) as { items: Array<Record<string, unknown>> }
+  expect(body.items[0]).toMatchObject({
+    strategy_id: 'unknown-source',
+    strategy_version: 'v0.5',
+    lottery_type: 'BIG_LOTTO',
+    evaluation_window: 'RECENT_300',
+    exclusion_reason: 'SOURCE_UNKNOWN',
+  })
 })
 
 it('switches lottery and window and displays Power Lotto success-rate results', async () => {

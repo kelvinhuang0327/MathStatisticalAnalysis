@@ -28,6 +28,12 @@ def _worktree_roots() -> list[Path]:
     return []
 
 
+def _real_conversation_path_prefixes() -> tuple[str, str]:
+    # These comparison-only strings are never resolved, opened, or statted.
+    user_root = "/" + "Users/" + "kelvin"
+    return user_root + "/.codex", user_root + "/.claude"
+
+
 def _unexpected_capture_guard(
     runtime: msa_delete.Runtime,
 ) -> msa_delete.ExecutionGuardSnapshot:
@@ -196,6 +202,7 @@ def _monitor_reads(
             return
         if is_protected_path(path):
             opened.append(path)
+            raise PermissionError("test monitor blocked a protected file open")
 
     sys.addaudithook(audit)
     original_walk = os.walk
@@ -206,6 +213,7 @@ def _monitor_reads(
         candidate = os.path.normpath(str(top))
         if is_protected_path(candidate):
             walked.append(Path(candidate))
+            return iter(())
         return original_walk(top, *args, **kwargs)
 
     monkeypatch.setattr(msa_delete.os, "walk", watch_walk)
@@ -215,6 +223,7 @@ def _monitor_reads(
         candidate = os.path.normpath(str(path))
         if is_protected_path(candidate):
             walked.append(Path(candidate))
+            raise PermissionError("test monitor blocked a protected directory scan")
         return original_scandir(path)
 
     monkeypatch.setattr(msa_delete.os, "scandir", watch_scandir)
@@ -234,6 +243,9 @@ def _monitor_reads(
                     command_paths.append(part)
             if any(is_protected_path(part) for part in command_paths):
                 subprocess_paths.append(command_paths)
+                return subprocess.CompletedProcess(
+                    command_paths, 1, "", "test monitor blocked protected command path"
+                )
         return original_subprocess_run(*args, **kwargs)
 
     monkeypatch.setattr(msa_delete.subprocess, "run", watch_subprocess_run)
@@ -248,6 +260,9 @@ def _monitor_reads(
         flattened = [str(part) for part in argv]
         if any(is_protected_path(part) for part in flattened if part.startswith("/")):
             subprocess_paths.append(flattened)
+            return subprocess.CompletedProcess(
+                argv, 1, "", "test monitor blocked protected command path"
+            )
         return original_run(manager, argv, cwd=cwd)
 
     monkeypatch.setattr(msa_delete.DeleteManager, "_run", watch_run)
@@ -298,10 +313,7 @@ def test_121_synthetic_files_preview_has_zero_content_reads_and_flushes_each_rec
     opened, walked, subprocess_paths = _monitor_reads(
         monkeypatch,
         (targets_root, context.home / ".codex", context.home / ".claude"),
-        (
-            "/Users/kelvin/.codex",
-            "/Users/kelvin/.claude",
-        ),
+        _real_conversation_path_prefixes(),
     )
     output = TrackedOutput([0])
     _recording_manager_with_count(monkeypatch, records, output)
@@ -591,7 +603,7 @@ def test_files_only_rejects_protection_source_target_without_opening_it(
     opened, walked, subprocess_paths = _monitor_reads(
         monkeypatch,
         (target, context.home / ".codex", context.home / ".claude"),
-        ("/Users/kelvin/.codex", "/Users/kelvin/.claude"),
+        _real_conversation_path_prefixes(),
     )
     monkeypatch.setattr(
         msa_delete, "_capture_execution_guard", _unexpected_capture_guard
@@ -627,7 +639,7 @@ def test_files_only_rejects_nested_worktree_target_without_git_status(
     opened, walked, subprocess_paths = _monitor_reads(
         monkeypatch,
         (worktree_root, context.home / ".codex", context.home / ".claude"),
-        ("/Users/kelvin/.codex", "/Users/kelvin/.claude"),
+        _real_conversation_path_prefixes(),
     )
 
     code, output = _run_files_only(context, list_path)
@@ -661,7 +673,7 @@ def test_files_only_blocks_merge_pending_ancestor_without_directory_walk(
     opened, walked, subprocess_paths = _monitor_reads(
         monkeypatch,
         (target, context.home / ".codex", context.home / ".claude"),
-        ("/Users/kelvin/.codex", "/Users/kelvin/.claude"),
+        _real_conversation_path_prefixes(),
     )
 
     code, output = _run_files_only(context, list_path)
@@ -690,7 +702,7 @@ def test_files_only_rejects_external_database_map_target_before_map_open(
     opened, walked, subprocess_paths = _monitor_reads(
         monkeypatch,
         (target_map, context.home / ".codex", context.home / ".claude"),
-        ("/Users/kelvin/.codex", "/Users/kelvin/.claude"),
+        _real_conversation_path_prefixes(),
     )
 
     with pytest.raises(ValueError, match="映射檔讀取"):

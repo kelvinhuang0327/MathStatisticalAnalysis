@@ -140,6 +140,23 @@ export interface paths {
                 }
         }
     }
+  "/api/experiment-results/ranking-exclusions": {
+      post: {
+          parameters: Record<string, never>
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": Record<string, number>
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/experiment-results": {
       get: {
           parameters: {
@@ -2136,6 +2153,7 @@ export interface paths {
             "query": {
               "lottery_type": components['schemas']["LotteryType"]
               "window"?: "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
+              "include_excluded"?: boolean
             }
           }
           responses: {
@@ -4446,6 +4464,17 @@ export interface components {
           "p_value": number
           "p_holm": number
         }
+    "OfficialRankingEligibilitySummary": {
+          "strategy_versions": number
+          "included": number
+          "excluded": number
+          "excluded_by_reason": components['schemas']["OfficialRankingExclusionCounts"]
+        }
+    "OfficialRankingExclusionCounts": {
+          "NO_MANIFEST": number
+          "CUTOFF_UNKNOWN": number
+          "SOURCE_UNKNOWN": number
+        }
     "OfficialRankingFamilyVerdict": {
           "verdict": "PREDICTION_SIGNIFICANT" | "LAYOUT_ONLY" | "NO_EDGE" | "NOT_ENOUGH_DATA"
           "alpha": number
@@ -4461,6 +4490,8 @@ export interface components {
           "window": "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
           "baseline_policy": string
           "items": Array<components['schemas']["OfficialRankingRow"]>
+          "eligibility_summary": components['schemas']["OfficialRankingEligibilitySummary"]
+          "excluded_items"?: Array<components['schemas']["OfficialRankingRow"]> | null
           "run_diagnostics"?: Array<components['schemas']["OfficialRankingRunDiagnostic"]>
           "family_verdict"?: components['schemas']["OfficialRankingFamilyVerdict"] | null
         }
@@ -4505,6 +4536,7 @@ export interface components {
           "zero_predictive_gain"?: boolean
           "unknown_reason": string | null
           "rank": number | null
+          "ranking_exclusion_reason"?: "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | null
         }
     "OfficialRankingRunDiagnostic": {
           "kind": string
@@ -4708,6 +4740,17 @@ export interface components {
           "prize_tier": string | null
           "prize_tier_order": number | null
           "prize_amount": number | null
+        }
+    "RankingExclusionImportRecord": {
+          "strategy_id": string
+          "strategy_version": string
+          "lottery_type": string
+          "evaluation_window": string
+          "run_id": string
+          "exclusion_reason": "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN"
+        }
+    "RankingExclusionImportRequest": {
+          "items": Array<components['schemas']["RankingExclusionImportRecord"]>
         }
     "ReplayBackfillBindingSourceView": {
           "source_kind": string

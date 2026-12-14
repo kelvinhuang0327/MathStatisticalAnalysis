@@ -394,6 +394,48 @@
         }
       }
     },
+    "/api/experiment-results/ranking-exclusions": {
+      "post": {
+        "summary": "Import Ranking Exclusions",
+        "operationId": "import_ranking_exclusions_api_experiment_results_ranking_exclusions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RankingExclusionImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "type": "object",
+                  "title": "Response Import Ranking Exclusions Api Experiment Results Ranking Exclusions Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/experiment-results": {
       "get": {
         "summary": "List Results",
@@ -5994,6 +6036,16 @@
               "type": "string",
               "default": "FULL",
               "title": "Window"
+            }
+          },
+          {
+            "name": "include_excluded",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Excluded"
             }
           }
         ],
@@ -18225,6 +18277,56 @@
         ],
         "title": "OfficialRankingBestTested"
       },
+      "OfficialRankingEligibilitySummary": {
+        "properties": {
+          "strategy_versions": {
+            "type": "integer",
+            "title": "Strategy Versions"
+          },
+          "included": {
+            "type": "integer",
+            "title": "Included"
+          },
+          "excluded": {
+            "type": "integer",
+            "title": "Excluded"
+          },
+          "excluded_by_reason": {
+            "$ref": "#/components/schemas/OfficialRankingExclusionCounts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "strategy_versions",
+          "included",
+          "excluded",
+          "excluded_by_reason"
+        ],
+        "title": "OfficialRankingEligibilitySummary"
+      },
+      "OfficialRankingExclusionCounts": {
+        "properties": {
+          "NO_MANIFEST": {
+            "type": "integer",
+            "title": "No Manifest"
+          },
+          "CUTOFF_UNKNOWN": {
+            "type": "integer",
+            "title": "Cutoff Unknown"
+          },
+          "SOURCE_UNKNOWN": {
+            "type": "integer",
+            "title": "Source Unknown"
+          }
+        },
+        "type": "object",
+        "required": [
+          "NO_MANIFEST",
+          "CUTOFF_UNKNOWN",
+          "SOURCE_UNKNOWN"
+        ],
+        "title": "OfficialRankingExclusionCounts"
+      },
       "OfficialRankingFamilyVerdict": {
         "properties": {
           "verdict": {
@@ -18319,6 +18421,23 @@
             "type": "array",
             "title": "Items"
           },
+          "eligibility_summary": {
+            "$ref": "#/components/schemas/OfficialRankingEligibilitySummary"
+          },
+          "excluded_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/OfficialRankingRow"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Excluded Items"
+          },
           "run_diagnostics": {
             "items": {
               "$ref": "#/components/schemas/OfficialRankingRunDiagnostic"
@@ -18342,7 +18461,8 @@
           "lottery_type",
           "window",
           "baseline_policy",
-          "items"
+          "items",
+          "eligibility_summary"
         ],
         "title": "OfficialRankingResponse"
       },
@@ -18687,6 +18807,22 @@
               }
             ],
             "title": "Rank"
+          },
+          "ranking_exclusion_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "NO_MANIFEST",
+                  "CUTOFF_UNKNOWN",
+                  "SOURCE_UNKNOWN"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ranking Exclusion Reason"
           }
         },
         "type": "object",
@@ -19982,6 +20118,67 @@
           "prize_amount"
         ],
         "title": "P638TicketView"
+      },
+      "RankingExclusionImportRecord": {
+        "properties": {
+          "strategy_id": {
+            "type": "string",
+            "title": "Strategy Id"
+          },
+          "strategy_version": {
+            "type": "string",
+            "title": "Strategy Version"
+          },
+          "lottery_type": {
+            "type": "string",
+            "title": "Lottery Type"
+          },
+          "evaluation_window": {
+            "type": "string",
+            "title": "Evaluation Window"
+          },
+          "run_id": {
+            "type": "string",
+            "title": "Run Id"
+          },
+          "exclusion_reason": {
+            "type": "string",
+            "enum": [
+              "NO_MANIFEST",
+              "CUTOFF_UNKNOWN",
+              "SOURCE_UNKNOWN"
+            ],
+            "title": "Exclusion Reason"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "strategy_id",
+          "strategy_version",
+          "lottery_type",
+          "evaluation_window",
+          "run_id",
+          "exclusion_reason"
+        ],
+        "title": "RankingExclusionImportRecord"
+      },
+      "RankingExclusionImportRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RankingExclusionImportRecord"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "RankingExclusionImportRequest"
       },
       "ReplayBackfillBindingSourceView": {
         "properties": {

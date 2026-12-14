@@ -11,7 +11,8 @@ The second form prints, for 1..N tickets, the best-known layout probability
 
 Runs the deterministic hill climb in ``other_lottery_layout_search`` once per
 seed and prints the best layout found with its exact win probability (any
-official prize). The result is "best known", not proven optimal.
+official prize). If an exact proof and the recomputed known layout agree, the
+CLI returns that proven optimum without running the hill climb.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from typing import cast
 
+from lottolab.application.layout_win_probability import LayoutLottery, layout_win_probability
 from lottolab.application.other_lottery_layout_search import (
     best_known_power,
     best_known_t539,
@@ -35,7 +37,97 @@ from lottolab.application.t539_best_layout import exact_t539_success_probability
 LOTTERIES = ("DAILY_539", "POWER_LOTTO")
 
 
+def _proven_best_layout(lottery: str, ticket_count: int) -> tuple[object, Fraction] | None:
+    """Return a best-known layout only when its exact score reaches a proof ceiling."""
+    if not 1 <= ticket_count <= 100:
+        return None
+
+    probability = layout_win_probability(cast(LayoutLottery, lottery), ticket_count)
+    if (
+        probability.ceiling_kind != "PROVEN_OPTIMUM"
+        or probability.ceiling is None
+        or probability.best_known is None
+    ):
+        return None
+
+    if lottery == "DAILY_539":
+        best_t539 = best_known_t539(ticket_count)
+        if best_t539 is None:
+            return None
+        if len(best_t539.tickets) != ticket_count:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: best-known layout has "
+                f"{len(best_t539.tickets)} tickets, expected {ticket_count}"
+            )
+        if best_t539.probability != probability.best_known:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: best-known probability "
+                "does not match layout_win_probability()"
+            )
+        try:
+            exact_probability = exact_t539_success_probability(best_t539.tickets)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: invalid best-known ticket layout"
+            ) from exc
+        if exact_probability != best_t539.probability:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: recomputed exact probability "
+                f"{exact_probability} does not match best-known probability "
+                f"{best_t539.probability}"
+            )
+        known_tickets: object = [list(ticket) for ticket in best_t539.tickets]
+    else:
+        best_power = best_known_power(ticket_count)
+        if best_power is None:
+            return None
+        if len(best_power.tickets) != ticket_count:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: best-known layout has "
+                f"{len(best_power.tickets)} tickets, expected {ticket_count}"
+            )
+        if best_power.probability != probability.best_known:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: best-known probability "
+                "does not match layout_win_probability()"
+            )
+        try:
+            exact_probability = exact_power_success(best_power.tickets)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: invalid best-known ticket layout"
+            ) from exc
+        if exact_probability != best_power.probability:
+            raise ValueError(
+                f"cannot verify {lottery} K{ticket_count}: recomputed exact probability "
+                f"{exact_probability} does not match best-known probability "
+                f"{best_power.probability}"
+            )
+        known_tickets = [
+            [list(numbers), zone] for numbers, zone in best_power.tickets
+        ]
+    if exact_probability != probability.ceiling:
+        return None
+    return known_tickets, exact_probability
+
+
 def run(lottery: str, ticket_count: int, seeds: int, max_evaluations: int) -> dict[str, object]:
+    proven = _proven_best_layout(lottery, ticket_count)
+    if proven is not None:
+        known_tickets, known_probability = proven
+        return {
+            "lottery": lottery,
+            "ticket_count": ticket_count,
+            "seeds": seeds,
+            "seeds_requested": seeds,
+            "seeds_completed": 0,
+            "evaluations": 0,
+            "stop_reason": "PROVEN_OPTIMUM",
+            "probability": f"{known_probability.numerator}/{known_probability.denominator}",
+            "probability_percent": round(float(known_probability) * 100, 4),
+            "tickets": known_tickets,
+        }
+
     best_tickets: object = None
     best_probability = Fraction(-1)
     evaluations = 0
@@ -54,7 +146,10 @@ def run(lottery: str, ticket_count: int, seeds: int, max_evaluations: int) -> di
         "lottery": lottery,
         "ticket_count": ticket_count,
         "seeds": seeds,
+        "seeds_requested": seeds,
+        "seeds_completed": seeds,
         "evaluations": evaluations,
+        "stop_reason": "SEARCH_COMPLETED",
         "probability": f"{best_probability.numerator}/{best_probability.denominator}",
         "probability_percent": round(float(best_probability) * 100, 4),
         "tickets": best_tickets,
@@ -110,7 +205,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ticket_count < 1 or seeds < 1:
         print("error: --tickets and --seeds must be positive", file=sys.stderr)
         return 2
-    payload = run(lottery, ticket_count, seeds, cast(int, args.max_evaluations))
+    try:
+        payload = run(lottery, ticket_count, seeds, cast(int, args.max_evaluations))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(payload, indent=2))
     return 0
 

@@ -1,80 +1,215 @@
-"""Structural (_layout) rows are paired with their originals for display only."""
+"""Only an unambiguous structural comparison can replace an original in the view."""
 
-from __future__ import annotations
-
+import json
 from typing import Any
 
-from lottolab.application.replay_official_ranking import link_structural_variants
+import pytest
+
+from lottolab.application.biglotto_layout_replay import BigLottoHighPrizeTrendLayoutAdapter
+from lottolab.application.replay_official_ranking import (
+    STRUCTURAL_PAIRING_FIELDS,
+    JsonObject,
+    aggregate_ranking,
+    link_structural_variants,
+)
+
+_LAYOUT = BigLottoHighPrizeTrendLayoutAdapter
+_PARENT = _LAYOUT.parent_adapter_type
+_IDS = ["110000001", "110000002"]
+_OTHER_IDS = ["110000003", "110000004"]
 
 
-def _row(strategy_id: str, **overrides: Any) -> dict[str, Any]:
-    row: dict[str, Any] = {
-        "strategy_id": strategy_id,
-        "strategy_version": "v1",
+def _row(*, layout: bool = False, **overrides: Any) -> JsonObject:
+    adapter = _LAYOUT if layout else _PARENT
+    return {
+        "strategy_id": adapter.strategy_id,
+        "strategy_version": adapter.strategy_version,
+        "lottery_type": "BIG_LOTTO",
+        "window": "FULL",
+        "run_id": "layout-run" if layout else "parent-run",
+        "dataset_identity": "dataset",
+        "execution_version": "engine",
         "scope_status": "MANIFEST",
-        "ticket_count": 3,
-        "target_ids": ["1", "2"],
-        "successes": 1,
+        "ticket_count": adapter.native_ticket_count,
+        "target_ids": _IDS.copy(),
+        "successes": 2 if layout else 1,
         "evaluated": 2,
-        "rate": 0.5,
-        "rank": 1,
+        "rate": 1.0 if layout else 0.5,
+        "rank": 1 if layout else 2,
+        "baseline": 0.2,
+        "delta": 0.8 if layout else 0.3,
+        "exact_expectation": 0.21,
+        **overrides,
     }
-    row.update(overrides)
-    return row
 
 
-def test_structural_row_gets_original_rate_and_original_gets_variant_id() -> None:
-    original = _row("parent", rate=0.25, rank=2)
-    structural = _row("parent_layout", rate=0.5, rank=1)
-    other = _row("solo", rate=0.1, rank=3)
-    rows = [structural, original, other]
-    before = [(row["rank"], row["rate"]) for row in rows]
+def _assert_unlinked(*rows: JsonObject) -> None:
+    for row in rows:
+        assert all(row[key] is None for key in STRUCTURAL_PAIRING_FIELDS)
 
+
+def test_registered_pair_preserves_zero_rate_and_all_non_pairing_fields() -> None:
+    parent = _row(rate=0.0, successes=0, delta=-0.2)
+    child = _row(layout=True, target_ids=_IDS[::-1])
+    rows = [child, parent]
+    before = json.loads(json.dumps(rows))
     link_structural_variants(rows)
-
-    assert structural["structural_parent_id"] == "parent"
-    assert structural["original_rate"] == 0.25
-    assert structural["original_evaluated"] == 2
-    assert structural["structural_variant_id"] is None
-    assert original["structural_variant_id"] == "parent_layout"
-    assert original["structural_parent_id"] is None
-    assert other["structural_variant_id"] is None
-    assert other["structural_parent_id"] is None
-    assert [(row["rank"], row["rate"]) for row in rows] == before
-
-
-def test_pairing_needs_the_same_ticket_count_and_a_comparable_original() -> None:
-    other_count = _row("a", ticket_count=5)
-    unranked = _row("b", rate=None)
-    outside = _row("c", scope_status="OUTSIDE_MANIFEST")
-    rows = [
-        _row("a_layout"),
-        other_count,
-        _row("b_layout"),
-        unranked,
-        _row("c_layout"),
-        outside,
-        _row("missing_layout"),
+    assert child["structural_parent_id"] == _PARENT.strategy_id
+    assert child["original_rate"] == 0.0
+    assert child["original_evaluated"] == 2
+    assert parent["structural_variant_id"] == _LAYOUT.strategy_id
+    assert parent["structural_parent_id"] is child["structural_variant_id"] is None
+    remaining = [
+        {k: v for k, v in row.items() if k not in STRUCTURAL_PAIRING_FIELDS} for row in rows
     ]
+    assert json.loads(json.dumps(remaining)) == before
 
+
+def test_disjoint_two_ticket_rows_do_not_hide_the_original() -> None:
+    parent = _row(strategy_id="X", ticket_count=2)
+    child = _row(layout=True, strategy_id="X_layout", ticket_count=2, target_ids=_OTHER_IDS)
+    link_structural_variants([parent, child])
+    _assert_unlinked(parent, child)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"target_ids": _OTHER_IDS},
+        {"target_ids": [_IDS[0], _OTHER_IDS[0]]},
+        {"target_ids": _IDS[:1]},
+        {"target_ids": [_IDS[0], _IDS[0]]},
+        {"target_ids": None},
+        {"evaluated": 0},
+        {"evaluated": 1},
+        {"ticket_count": 2},
+        {"missing": 1},
+        {"unknown": 1},
+        {"missing_target_evidence": 1},
+        {"conflicting_target_evidence": 1},
+        {"scope_status": "OUTSIDE_MANIFEST"},
+        {"rate": None},
+        {"rate": float("nan")},
+        {"rate": float("inf")},
+        {"rate": -0.1},
+        {"rate": 1.1},
+        {"rate": False},
+        {"strategy_version": "v2"},
+        {"dataset_identity": "different"},
+        {"dataset_identity": "UNKNOWN"},
+        {"execution_version": "unresolved"},
+        {"run_id": ""},
+        {"lottery_type": "POWER_LOTTO"},
+        {"window": "RECENT_50"},
+    ],
+)
+@pytest.mark.parametrize("change_layout", [False, True])
+def test_incomparable_rows_never_pair(changes: JsonObject, change_layout: bool) -> None:
+    rows = [_row(), _row(layout=True)]
+    rows[int(change_layout)].update(changes)
     link_structural_variants(rows)
-
-    assert all(row["structural_parent_id"] is None for row in rows)
-    assert all(row["structural_variant_id"] is None for row in rows)
-    assert all(row["original_rate"] is None for row in rows)
+    _assert_unlinked(*rows)
 
 
-def test_prefers_the_original_over_the_same_draws_then_the_longest_record() -> None:
-    longer = _row("p", target_ids=["9"], evaluated=10, rate=0.3, strategy_version="v2")
-    same_draws = _row("p", evaluated=2, rate=0.2)
-    structural = _row("p_layout")
-    link_structural_variants([structural, longer, same_draws])
-    assert structural["original_rate"] == 0.2
-    assert longer["structural_variant_id"] == same_draws["structural_variant_id"] == "p_layout"
+def test_same_incomplete_target_lists_and_unregistered_suffix_are_insufficient() -> None:
+    for targets in ([], _IDS[:1], ["", "2"], ["1", "1"], None):
+        rows = [_row(target_ids=targets), _row(layout=True, target_ids=targets)]
+        link_structural_variants(rows)
+        _assert_unlinked(*rows)
+    rows = [_row(strategy_id="X"), _row(layout=True, strategy_id="X_layout")]
+    link_structural_variants(rows)
+    _assert_unlinked(*rows)
 
-    shorter = _row("q", target_ids=["8"], evaluated=3, rate=0.4)
-    longest = _row("q", target_ids=["9"], evaluated=7, rate=0.1)
-    structural_q = _row("q_layout")
-    link_structural_variants([shorter, longest, structural_q])
-    assert structural_q["original_rate"] == 0.1
-    assert structural_q["original_evaluated"] == 7
+
+def test_only_exact_parent_is_hidden_and_stale_pairings_are_cleared() -> None:
+    parent = _row()
+    child = _row(layout=True)
+    longer = _row(run_id="longer", target_ids=_IDS + _OTHER_IDS, evaluated=4, rate=0.25)
+    wrong_version = _row(strategy_version="v9", rate=0.0, successes=0)
+    rows = [longer, wrong_version, child, parent]
+    link_structural_variants(rows)
+    assert parent["structural_variant_id"] == _LAYOUT.strategy_id
+    assert child["original_rate"] == 0.5
+    _assert_unlinked(longer, wrong_version)
+
+    parent["target_ids"] = _OTHER_IDS
+    link_structural_variants(rows)
+    _assert_unlinked(*rows)
+
+
+@pytest.mark.parametrize("duplicate_layout", [False, True])
+def test_equivalent_candidates_on_either_side_are_ambiguous(duplicate_layout: bool) -> None:
+    rows = [_row(), _row(layout=True), _row(layout=duplicate_layout, run_id="other")]
+    link_structural_variants(rows)
+    _assert_unlinked(*rows)
+
+
+@pytest.mark.parametrize(
+    ("lottery", "strategy", "version", "count"),
+    [
+        ("DAILY_539", "acb_markov_midfreq_3bet", "v0.1", 3),
+        ("POWER_LOTTO", "zonal_entropy_2bet", "v0.1-p638-wave1", 2),
+    ],
+)
+def test_registered_version_suffix_is_specific_to_the_parent(
+    lottery: str, strategy: str, version: str, count: int
+) -> None:
+    parent = _row(
+        lottery_type=lottery, strategy_id=strategy, strategy_version=version, ticket_count=count
+    )
+    child = _row(
+        layout=True,
+        lottery_type=lottery,
+        strategy_id=strategy + "_layout",
+        strategy_version=version + "+layout_v1",
+        ticket_count=count,
+        rate=0.0,
+        successes=0,
+    )
+    link_structural_variants([parent, child])
+    assert child["structural_parent_id"] == strategy
+    assert parent["structural_variant_id"] == child["strategy_id"]
+    child["strategy_version"] = "v1"
+    link_structural_variants([parent, child])
+    _assert_unlinked(parent, child)
+
+
+def test_aggregate_links_registered_rows_across_runs_only_for_identical_targets() -> None:
+    targets: list[JsonObject] = []
+    cells: list[JsonObject] = []
+    for row in (_row(), _row(layout=True), _row(run_id="elsewhere", target_ids=_OTHER_IDS)):
+        for draw in row["target_ids"]:
+            target = {
+                "run_id": row["run_id"],
+                "target_draw_id": draw,
+                "target_draw_date": "2021-01-01",
+                "main": "[1,2,3,4,5,6]",
+                "special": "[7]",
+            }
+            targets.append(target)
+            cells.append(
+                {
+                    **target,
+                    **{
+                        k: row[k]
+                        for k in (
+                            "strategy_id",
+                            "strategy_version",
+                            "dataset_identity",
+                            "execution_version",
+                            "ticket_count",
+                        )
+                    },
+                    "execution_status": "COMPLETE",
+                    "ticket_evidence_valid": True,
+                    "source_history_provenance_status": "VERIFIED",
+                    "tickets": [
+                        (i + 1, "[8,9,10,11,12,13]", "[]") for i in range(row["ticket_count"])
+                    ],
+                }
+            )
+    parent, child, other = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+    assert parent["structural_variant_id"] == _LAYOUT.strategy_id
+    assert child["original_rate"] == 0.0
+    assert child["original_evaluated"] == 2
+    _assert_unlinked(other)

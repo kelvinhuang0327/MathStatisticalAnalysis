@@ -1453,6 +1453,9 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Merged successfully; backup: {backup}; added: {json.dumps(result['added_rows'])}"
             )
+            print(
+                "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
+            )
         return 0
     except Exception as exc:
         print(f"msa_merge: {exc}", file=sys.stderr)

@@ -54,7 +54,7 @@ def _primary_worktree(repo_path: Path) -> tuple[Path, Path]:
 def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
     if tool_name == "msa_merge":
         return not ("--install-lineage-schema" in args and "--check" in args)
-    if tool_name == "msa_delete":
+    if tool_name in {"msa_delete", "msa_backup_retention"}:
         return "--execute" in args
     # Every valid promotion run can append a holdout check to the ledger.
     return tool_name == "msa_promote"

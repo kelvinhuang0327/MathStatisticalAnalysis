@@ -70,9 +70,7 @@ class Clone:
     def private_bytes(self) -> int | None:
         if any(component.private_bytes is None for component in self.components):
             return None
-        return sum(
-            component.private_bytes or 0 for component in self.components
-        )
+        return sum(component.private_bytes or 0 for component in self.components)
 
     @property
     def newest_mtime_ns(self) -> int:
@@ -110,9 +108,9 @@ class ScanSummary:
 
 
 def _utc_text(timestamp_ns: int) -> str:
-    return dt.datetime.fromtimestamp(
-        timestamp_ns / 1_000_000_000, tz=dt.UTC
-    ).isoformat(timespec="seconds")
+    return dt.datetime.fromtimestamp(timestamp_ns / 1_000_000_000, tz=dt.UTC).isoformat(
+        timespec="seconds"
+    )
 
 
 def _safe_regular_file(path: Path) -> os.stat_result | None:
@@ -183,9 +181,7 @@ def _component(path: Path) -> Component:
     return Component(path, before.st_size, before.st_mtime_ns, private_bytes, error)
 
 
-def _discover_clones(
-    scratch_root: Path, min_bytes: int
-) -> tuple[list[Clone], list[str]]:
+def _discover_clones(scratch_root: Path, min_bytes: int) -> tuple[list[Clone], list[str]]:
     files, errors = _walk_files(scratch_root)
     clones: list[Clone] = []
     for path in files:
@@ -215,13 +211,9 @@ def _discover_clones(
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                components.append(
-                    Component(sidecar, 0, 0, None, f"無法檢查 sidecar：{exc}")
-                )
+                components.append(Component(sidecar, 0, 0, None, f"無法檢查 sidecar：{exc}"))
             else:
-                if stat.S_ISREG(sidecar_info.st_mode) and not stat.S_ISLNK(
-                    sidecar_info.st_mode
-                ):
+                if stat.S_ISREG(sidecar_info.st_mode) and not stat.S_ISLNK(sidecar_info.st_mode):
                     components.append(_component(sidecar))
                 else:
                     components.append(
@@ -299,9 +291,7 @@ def _open_pr_bodies() -> tuple[list[str], str | None]:
     return bodies, None
 
 
-def _recent_next_round_prompts(
-    scratch_root: Path, now_ns: int
-) -> tuple[list[str], list[str]]:
+def _recent_next_round_prompts(scratch_root: Path, now_ns: int) -> tuple[list[str], list[str]]:
     cutoff_ns = now_ns - int(_RECENT_PROMPT_HOURS * 3600 * 1_000_000_000)
     texts: list[str] = []
     errors: list[str] = []
@@ -362,9 +352,7 @@ def _is_official_clone(path: Path, scratch_root: Path) -> bool:
     )
 
 
-def _pending_merge_marker(
-    path: Path, scratch_root: Path
-) -> tuple[Path | None, str | None]:
+def _pending_merge_marker(path: Path, scratch_root: Path) -> tuple[Path | None, str | None]:
     current = path.parent
     while current.is_relative_to(scratch_root):
         marker = current / "MERGE_PENDING.json"
@@ -392,23 +380,30 @@ def _lsof_status(path: Path) -> tuple[bool | None, str | None]:
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"lsof 無法確認：{exc}"
-    if result.returncode == 0 and result.stdout.strip():
-        return True, result.stdout.strip().replace("\n", ", ")
-    if result.returncode == 1 and not result.stdout.strip():
-        return False, None
-    return None, result.stderr.strip() or f"lsof 回傳 {result.returncode}"
+        reason = "找不到 lsof" if isinstance(exc, FileNotFoundError) else "lsof 執行失敗或逾時"
+        return None, f"無法確認程序狀態：{reason}"
+
+    output_lines = result.stdout.splitlines()
+    pids = [line.strip() for line in output_lines if line.strip().isdecimal()]
+    if pids:
+        return True, ", ".join(pids)
+
+    if result.returncode == 1:
+        return None, "lsof 退出碼 1 無法區分無匹配與查詢錯誤"
+    if result.returncode != 0:
+        return None, f"lsof 回傳非零退出碼：{result.returncode}"
+    if result.stderr.strip():
+        return None, "lsof 回報警告，結果不完整"
+    if result.stdout.strip():
+        return None, "lsof 輸出格式無效，結果不完整"
+    return None, "lsof 沒有提供可驗證的 PID 或無匹配證據"
 
 
 def _text_mentions_clone(text: str, clone: Clone, scratch_root: Path) -> bool:
     full_path = os.path.normpath(str(clone.path)).casefold()
     relative_path = clone.path.relative_to(scratch_root).as_posix().casefold()
     folder_name = clone.path.parent.name.casefold()
-    return (
-        full_path in text
-        or relative_path in text
-        or bool(folder_name and folder_name in text)
-    )
+    return full_path in text or relative_path in text or bool(folder_name and folder_name in text)
 
 
 def _add_retention_reasons(
@@ -433,8 +428,7 @@ def _add_retention_reasons(
     if not _is_official_clone(clone.path, scratch_root):
         clone.reasons.append("不是可辨識的正式 replay-backfill 複本；未讀取 SQLite schema")
     source_match = any(
-        os.path.normpath(str(component.path)) in sources
-        for component in clone.components
+        os.path.normpath(str(component.path)) in sources for component in clone.components
     )
     if source_match:
         clone.reasons.append("資料庫或 sidecar 路徑出現在 MERGE_CHANGELOG.jsonl 的 source 欄")
@@ -646,9 +640,7 @@ def scan_and_write(
         "# One absolute path per line; a group is included only when every copy is deletable.",
     ]
     list_lines.extend(
-        str(component.path)
-        for clone in deletable_clones
-        for component in clone.components
+        str(component.path) for clone in deletable_clones for component in clone.components
     )
     list_path.write_text("\n".join(list_lines) + "\n", encoding="utf-8")
     report_path.write_text(
@@ -673,9 +665,7 @@ def scan_and_write(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="唯讀清點 _scratch 舊正式資料庫複本")
-    parser.add_argument(
-        "--project-root", type=Path, default=Path(__file__).resolve().parent.parent
-    )
+    parser.add_argument("--project-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument(
         "--out",
         type=Path,

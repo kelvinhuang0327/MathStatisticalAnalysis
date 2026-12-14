@@ -3,332 +3,292 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Sequence
-from datetime import UTC, date, datetime
 from fractions import Fraction
 from pathlib import Path
+from typing import cast
 
 import pytest
-from tools import msa_forward_scoreboard as scoreboard
-
-from lottolab.application.biglotto_structural_variants import structural_variant
-from lottolab.application.holdout.sequential_e_value import sequential_e_value
-from lottolab.application.other_lottery_forward_variants import (
-    power_forward_variant,
-    t539_forward_variant,
-)
-from lottolab.application.structural_forward_log import (
-    ForwardRecord,
-    LoggedVariant,
-    append_records,
-    build_records,
-    last_hash,
-    read_log,
-)
-from lottolab.domain.draws import LotteryType
-from lottolab.domain.historical_replay import ReplayDraw
-from lottolab.infrastructure.persistence.draw_schema import (
-    LocalDataPaths,
-    initialize_schema,
-)
-
-_BIG_TICKET = ((1, 2, 3, 4, 5, 6),)
-_BIG_VARIANT = structural_variant("synthetic", _BIG_TICKET)
-_BIG_DRAWS = (
-    ReplayDraw(
-        LotteryType.BIG_LOTTO,
-        "114000100",
-        date(2025, 1, 7),
-        (1, 2, 3, 4, 5, 6),
-        49,
-    ),
-    ReplayDraw(
-        LotteryType.BIG_LOTTO,
-        "114000101",
-        date(2025, 1, 10),
-        (7, 8, 9, 10, 11, 12),
-        48,
-    ),
-    ReplayDraw(
-        LotteryType.BIG_LOTTO,
-        "114000102",
-        date(2025, 1, 14),
-        (13, 14, 15, 16, 17, 18),
-        47,
-    ),
-)
+from tools import msa_forward_scoreboard
+from tools.msa_forward_scoreboard import main
 
 
-def _create_draw_database(path: Path, draws: Sequence[ReplayDraw]) -> None:
-    initialize_schema(LocalDataPaths(path.parent, path))
-    by_lottery: dict[LotteryType, list[ReplayDraw]] = {}
-    for draw in draws:
-        by_lottery.setdefault(draw.lottery_type, []).append(draw)
-
-    with sqlite3.connect(path) as connection:
-        for lottery_type, rows in by_lottery.items():
-            ordered = sorted(rows, key=lambda draw: draw.draw_date)
-            run_id = f"synthetic-{lottery_type.value}"
-            connection.execute(
-                """INSERT INTO ingestion_runs (
-                    id, operation_type, status, lottery_type, source_filename, source_sha256,
-                    parser_version, total_count, inserted_count, skipped_count, conflict_count,
-                    failed_count, first_draw_number, last_draw_number, started_at, completed_at,
-                    error_summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    run_id,
-                    "TEST_IMPORT",
-                    "SUCCEEDED",
-                    lottery_type.value,
-                    f"{run_id}.csv",
-                    hashlib.sha256(run_id.encode()).hexdigest(),
-                    "test-v1",
-                    len(ordered),
-                    len(ordered),
-                    0,
-                    0,
-                    0,
-                    ordered[0].draw_number,
-                    ordered[-1].draw_number,
-                    "2025-01-01T00:00:00Z",
-                    "2025-01-01T00:00:00Z",
-                    None,
-                ),
-            )
-            connection.executemany(
-                """INSERT INTO draws (
-                    lottery_type, draw_number, draw_date, main_numbers_json,
-                    special_numbers_json, normalized_record_hash, source_name, source_reference,
-                    ingestion_run_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [
-                    (
-                        draw.lottery_type.value,
-                        draw.draw_number,
-                        draw.draw_date.isoformat(),
-                        json.dumps(draw.main_numbers),
-                        json.dumps([] if draw.special_number is None else [draw.special_number]),
-                        hashlib.sha256(
-                            f"{draw.lottery_type.value}:{draw.draw_number}".encode()
-                        ).hexdigest(),
-                        "synthetic-test",
-                        "synthetic-test",
-                        run_id,
-                        "2025-01-01T00:00:00Z",
-                        "2025-01-01T00:00:00Z",
-                    )
-                    for draw in ordered
-                ],
-            )
-
-
-def _append_record(
-    log_path: Path,
+def _signed_settlement(
     *,
-    variant: LoggedVariant,
-    strategy_version: str,
-    target_draw_id: str,
-    target_draw_date: date,
-    history_last_draw_id: str,
-    source_commit: str = "commit-a",
-    lottery_type: LotteryType = LotteryType.BIG_LOTTO,
-) -> ForwardRecord:
-    records = build_records(
-        [(variant, strategy_version)],
-        target_draw_id=target_draw_id,
-        target_draw_date=target_draw_date.isoformat(),
-        history_last_draw_id=history_last_draw_id,
-        source_commit=source_commit,
-        recorded_at=datetime(
-            target_draw_date.year,
-            target_draw_date.month,
-            target_draw_date.day,
-            4,
-            tzinfo=UTC,
+    lottery_type: str = "BIG_LOTTO",
+    draw_number: str,
+    strategy_version: str = "v1",
+    won: bool | None,
+    status: str = "SCORED",
+    main_numbers: tuple[int, ...] = (1, 2, 3, 4, 5, 6),
+    special_number: int | None = None,
+    strategy_parameters: dict[str, object] | None = None,
+    strategy_version_hash: str | None = None,
+) -> dict[str, object]:
+    archived_ticket: dict[str, object] = {
+        "ticket_id": f"alpha@{strategy_version}#1",
+        "strategy_id": "alpha",
+        "strategy_version": strategy_version,
+        "position": 1,
+        "main_numbers": list(main_numbers),
+    }
+    if strategy_parameters is not None:
+        archived_ticket["strategy_parameters"] = strategy_parameters
+    if strategy_version_hash is not None:
+        archived_ticket["strategy_version_hash"] = strategy_version_hash
+    settled_ticket = dict(archived_ticket)
+    if won is not None:
+        settled_ticket["any_prize"] = won
+    if special_number is not None:
+        archived_ticket["special_number"] = special_number
+        settled_ticket["special_number"] = special_number
+    if won is not None:
+        settled_ticket["main_hits"] = 3 if won else 0
+        settled_ticket["special_number_hit"] = False
+        settled_ticket["prize_tier"] = "TEST" if won else None
+
+    record: dict[str, object] = {
+        "key": {
+            "lottery_type": lottery_type,
+            "target_draw_number": draw_number,
+            "forecast_stream_id": "test-stream",
+            "version": 1,
+        },
+        "status": status,
+        "target_draw_date": "2030-01-03",
+        "run_id": f"run-{draw_number}",
+        "provenance_class": "NATIVE_GENERATED",
+        "original_execution_provenance_status": "COMPLETE",
+        "payload_sha256": "a" * 64,
+        "source_payload_sha256": "b" * 64,
+        "provenance_envelope_sha256": "c" * 64,
+        "execution_source_identity": {"source_commit_oid": "fixture"},
+        "forecast_snapshot_sha256": "d" * 64,
+        "draw_date": "2030-01-03" if status == "SCORED" else None,
+        "winning_main_numbers": [1, 2, 3, 40, 41, 42] if status == "SCORED" else None,
+        "winning_special_number": 49 if status == "SCORED" else None,
+        "ticket_count": 1,
+        "repeated_ticket_count": 0,
+        "archived_tickets": [archived_ticket],
+        "exact_portfolio_probability": (
+            {"numerator": "3629", "denominator": "249711"}
+            if status == "SCORED" and lottery_type == "BIG_LOTTO"
+            else None
         ),
-        previous_hash=last_hash(read_log(log_path)),
-        lottery_type=lottery_type.value,
+        "any_prize": won,
+        "tickets": [settled_ticket] if status == "SCORED" else [],
+    }
+    canonical = json.dumps(
+        json.loads(json.dumps(record, allow_nan=False)),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     )
-    append_records(log_path, records)
-    return records[0]
+    record["settlement_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return record
 
 
-def _make_three_period_logs(log_dir: Path) -> tuple[Path, Path]:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "big-lotto.jsonl"
-    for draw, version, commit in (
-        (_BIG_DRAWS[0], "v1", "commit-a"),
-        (_BIG_DRAWS[2], "v1", "commit-a"),
-        (_BIG_DRAWS[1], "v1", "commit-b"),
-    ):
-        _append_record(
-            log_path,
-            variant=_BIG_VARIANT,
-            strategy_version=version,
-            source_commit=commit,
-            target_draw_id=draw.draw_number,
-            target_draw_date=draw.draw_date,
-            history_last_draw_id=str(int(draw.draw_number) - 1),
-        )
-    return log_dir, log_path
-
-
-def _invoke(log_dir: Path, database: Path, output_format: str = "json") -> int:
-    return scoreboard.main(
-        [
-            "--log-dir",
-            str(log_dir),
-            "--db",
-            str(database),
-            "--format",
-            output_format,
-        ]
+def _write_log(path: Path, records: list[dict[str, object]]) -> None:
+    path.write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
+        encoding="utf-8",
     )
 
 
-def test_empty_log_directory_reports_no_settled_records(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def _run_json(log_dir: Path, capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    assert main(["--log-dir", str(log_dir), "--format", "json"]) == 0
+    return cast(dict[str, object], json.loads(capsys.readouterr().out))
+
+
+def test_empty_directory_reports_no_settled_records(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    log_dir = tmp_path / "empty"
+    result = _run_json(tmp_path / "empty", capsys)
+    assert result["status"] == "NO_SETTLED_RECORDS"
+    assert result["evaluated_draws"] == 0
+    assert result["groups"] == []
+    assert "PASS" not in json.dumps(result)
+
+
+def test_versions_are_split_and_three_period_values_are_exact(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log_dir = tmp_path / "settlements"
     log_dir.mkdir()
-    database = tmp_path / "lottolab.db"
-    _create_draw_database(database, ())
+    records = [
+        _signed_settlement(
+            draw_number="115000001",
+            won=True,
+            strategy_parameters={"threshold": 1},
+        ),
+        _signed_settlement(
+            draw_number="115000003",
+            won=None,
+            status="OUTCOME_UNAVAILABLE",
+            strategy_parameters={"threshold": 1},
+        ),
+        _signed_settlement(
+            draw_number="115000004",
+            won=True,
+            strategy_parameters={"threshold": 2},
+        ),
+    ]
+    _write_log(log_dir / "settlements.jsonl", records)
 
-    assert _invoke(log_dir, database) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {
-        "evaluated_draws": 0,
-        "groups": [],
-        "status": "NO_SETTLED_RECORDS",
-    }
-
-
-def test_versions_split_and_exact_summary_is_read_only(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    log_dir, log_path = _make_three_period_logs(tmp_path / "logs")
-    database = tmp_path / "lottolab.db"
-    _create_draw_database(database, _BIG_DRAWS)
-    before_hashes = {
-        database: hashlib.sha256(database.read_bytes()).hexdigest(),
-        log_path: hashlib.sha256(log_path.read_bytes()).hexdigest(),
-    }
-
-    assert _invoke(log_dir, database) == 0
-    output = capsys.readouterr().out
-    payload = json.loads(output)
-    groups = payload["groups"]
-    assert payload["status"] == "HAS_SETTLED_RECORDS"
-    assert payload["evaluated_draws"] == 3
+    result = _run_json(log_dir, capsys)
+    groups = cast(list[dict[str, object]], result["groups"])
     assert len(groups) == 2
-
-    by_hash = {item["strategy_version_hash"]: item for item in groups}
-    version_a = next(item for item in groups if item["settled_draws"] == 2)
-    version_b = next(item for item in groups if item["settled_draws"] == 1)
-    assert version_a["strategy_id"] == version_b["strategy_id"] == "synthetic"
-    assert version_a["strategy_version_hash"] != version_b["strategy_version_hash"]
-    assert len(by_hash) == 2
-
-    exact_probability = _BIG_VARIANT.structural_probability
-    expected_e_value = sequential_e_value(
-        [exact_probability, exact_probability],
-        [True, False],
-    ).e_value
-    assert version_a["wins"] == 1
-    assert version_a["settled_draws"] == 2
-    assert version_a["missing_draws"] == 1
-    assert version_a["observed_rate"] == 0.5
-    assert version_a["mean_exact_expected_rate"] == float(exact_probability)
-    assert version_a["predictive_delta"] == float(Fraction(1, 2) - exact_probability)
-    assert version_a["shadow_e_value"] == float(expected_e_value)
-    assert version_a["status_note"] == scoreboard.STATUS_NOTE
-    assert version_b["wins"] == 0
-    assert version_b["settled_draws"] == 1
-    assert version_b["missing_draws"] == 0
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before_hashes[database]
-    assert hashlib.sha256(log_path.read_bytes()).hexdigest() == before_hashes[log_path]
+    v1 = next(group for group in groups if group["missing_draws"] == 1)
+    v2 = next(group for group in groups if group["settled_draws"] == 1)
+    assert v1["strategy_version_hash"] != v2["strategy_version_hash"]
+    assert v1["settled_draws"] == 2
+    assert v1["evaluated_draws"] == 1
+    assert v1["wins"] == 1
+    assert v1["missing_draws"] == 1
+    assert v1["observed_rate"] == 1.0
+    assert v1["mean_exact_expected_rate"] == float(Fraction(3629, 249711))
+    assert v1["predictive_delta"] == float(1 - Fraction(3629, 249711))
+    assert v1["shadow_e_value"] is None
+    assert v2["evaluated_draws"] == 1
+    assert v2["shadow_e_value"] == float(Fraction(3011393, 181450))
+    assert result["status"] == "DESCRIPTIVE_ONLY"
+    assert "不單獨宣稱顯著" in cast(str, v1["status_note"])
 
 
-def test_all_three_lotteries_are_scored_in_one_read_only_invocation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_log_bytes_are_unchanged(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
-    big_draw = ReplayDraw(
-        LotteryType.BIG_LOTTO,
-        "114000100",
-        date(2025, 1, 7),
-        (1, 2, 3, 4, 5, 6),
-        49,
-    )
-    t539_draw = ReplayDraw(
-        LotteryType.DAILY_539,
-        "114000001",
-        date(2025, 1, 6),
-        (1, 2, 3, 4, 5),
-        None,
-    )
-    power_draw = ReplayDraw(
-        LotteryType.POWER_LOTTO,
-        "114000001",
-        date(2025, 1, 9),
-        (1, 2, 3, 4, 5, 6),
-        1,
-    )
-    database = tmp_path / "lottolab.db"
-    _create_draw_database(database, (big_draw, t539_draw, power_draw))
+    log_path = log_dir / "settlement.json"
+    _write_log(log_path, [_signed_settlement(draw_number="115000001", won=True)])
+    before = hashlib.sha256(log_path.read_bytes()).hexdigest()
 
-    _append_record(
-        log_dir / "big.jsonl",
-        variant=_BIG_VARIANT,
-        strategy_version="v1",
-        target_draw_id=big_draw.draw_number,
-        target_draw_date=big_draw.draw_date,
-        history_last_draw_id="114000099",
-    )
-    t539_variant = t539_forward_variant("daily", ((1, 2, 3, 4, 5),))
-    _append_record(
-        log_dir / "539.jsonl",
-        variant=t539_variant,
-        strategy_version="v1",
-        target_draw_id=t539_draw.draw_number,
-        target_draw_date=t539_draw.draw_date,
-        history_last_draw_id="114000000",
-        lottery_type=LotteryType.DAILY_539,
-    )
-    power_variant = power_forward_variant("power", [((1, 2, 3, 4, 5, 6), 1)])
-    _append_record(
-        log_dir / "power.jsonl",
-        variant=power_variant,
-        strategy_version="v1",
-        target_draw_id=power_draw.draw_number,
-        target_draw_date=power_draw.draw_date,
-        history_last_draw_id="114000000",
-        lottery_type=LotteryType.POWER_LOTTO,
-    )
+    result = _run_json(log_dir, capsys)
 
-    assert _invoke(log_dir, database) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["evaluated_draws"] == 3
-    assert {item["lottery_type"] for item in payload["groups"]} == {
-        "BIG_LOTTO",
-        "DAILY_539",
-        "POWER_LOTTO",
-    }
-    assert all(item["settled_draws"] == 1 for item in payload["groups"])
+    after = hashlib.sha256(log_path.read_bytes()).hexdigest()
+    assert before == after
+    assert result["status"] == "DESCRIPTIVE_ONLY"
 
 
-def test_text_format_is_a_short_summary_table(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_recorded_strategy_version_hash_takes_precedence(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    log_dir, _ = _make_three_period_logs(tmp_path / "logs")
-    database = tmp_path / "lottolab.db"
-    _create_draw_database(database, _BIG_DRAWS)
+    log_dir = tmp_path / "declared-hash"
+    log_dir.mkdir()
+    expected_hash = "e" * 64
+    _write_log(
+        log_dir / "settlement.json",
+        [
+            _signed_settlement(
+                draw_number="115000001",
+                won=True,
+                strategy_version_hash=expected_hash,
+            )
+        ],
+    )
 
-    assert _invoke(log_dir, database, "text") == 0
+    result = _run_json(log_dir, capsys)
+
+    groups = cast(list[dict[str, object]], result["groups"])
+    assert groups[0]["strategy_version_hash"] == expected_hash
+
+
+def test_db_scan_settles_only_drawn_versions_and_does_not_write(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "synthetic.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT NOT NULL, draw_number TEXT NOT NULL)"
+        )
+        connection.executemany(
+            "INSERT INTO draws VALUES (?, ?)",
+            [("BIG_LOTTO", "115000001"), ("BIG_LOTTO", "115000002")],
+        )
+        connection.execute(
+            """
+            CREATE TABLE research_live_forecast_versions (
+                lottery_type TEXT NOT NULL,
+                target_draw_number TEXT NOT NULL,
+                forecast_stream_id TEXT NOT NULL,
+                version INTEGER NOT NULL
+            )
+            """
+        )
+        connection.executemany(
+            "INSERT INTO research_live_forecast_versions VALUES (?, ?, ?, ?)",
+            [
+                ("BIG_LOTTO", "115000001", "test-stream", 1),
+                ("BIG_LOTTO", "115000003", "test-stream", 2),
+            ],
+        )
+    record = _signed_settlement(draw_number="115000001", won=True)
+    seen_targets: list[str] = []
+
+    class SettlementStub:
+        def to_dict(self) -> dict[str, object]:
+            return record
+
+    def settle_stub(
+        *,
+        forecast_repository: object,
+        draw_db: str | Path,
+        key: msa_forward_scoreboard.ForecastVersionKey,
+    ) -> msa_forward_scoreboard.LiveForecastSettlement:
+        del forecast_repository, draw_db
+        seen_targets.append(key.target_draw_number)
+        return cast(msa_forward_scoreboard.LiveForecastSettlement, SettlementStub())
+
+    monkeypatch.setattr(msa_forward_scoreboard, "settle_live_forecast_version", settle_stub)
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+
+    assert main(["--db", str(database), "--format", "json"]) == 0
+
+    after = hashlib.sha256(database.read_bytes()).hexdigest()
+    result = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert before == after
+    assert seen_targets == ["115000001"]
+    assert result["status"] == "DESCRIPTIVE_ONLY"
+    assert result["evaluated_draws"] == 1
+
+
+def test_future_lottery_types_are_accepted_from_settlement_logs(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log_dir = tmp_path / "future-lotteries"
+    log_dir.mkdir()
+    records = [
+        _signed_settlement(
+            lottery_type="DAILY_539",
+            draw_number="115000001",
+            won=True,
+            main_numbers=(1, 2, 3, 4, 5),
+        ),
+        _signed_settlement(
+            lottery_type="POWER_LOTTO",
+            draw_number="115000002",
+            won=False,
+            main_numbers=(1, 2, 3, 4, 5, 6),
+            special_number=1,
+        ),
+    ]
+    _write_log(log_dir / "settlements.jsonl", records)
+
+    result = _run_json(log_dir, capsys)
+    groups = cast(list[dict[str, object]], result["groups"])
+    assert {group["lottery_type"] for group in groups} == {"DAILY_539", "POWER_LOTTO"}
+    assert all(group["mean_exact_expected_rate"] is not None for group in groups)
+
+
+def test_text_output_is_short_for_one_group(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log_dir = tmp_path / "text"
+    log_dir.mkdir()
+    _write_log(log_dir / "one.json", [_signed_settlement(draw_number="115000001", won=True)])
+
+    assert main(["--log-dir", str(log_dir), "--format", "text"]) == 0
     output = capsys.readouterr().out
-    assert "status: HAS_SETTLED_RECORDS" in output
-    assert "strategy_version_hash" in output
-    assert scoreboard.STATUS_NOTE in output
     assert len(output.splitlines()) < 35
+    assert "BIG_LOTTO" in output

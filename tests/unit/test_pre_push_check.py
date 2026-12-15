@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -49,6 +51,12 @@ def _commit(repository: Path, message: str) -> None:
     _git(repository, "commit", "-m", message)
 
 
+def _copy_local_path_scanner(repository: Path) -> None:
+    scanner = repository / "tests" / "architecture" / "test_tests_have_no_local_paths.py"
+    scanner.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPOSITORY_ROOT / "tests" / "architecture" / scanner.name, scanner)
+
+
 def _prepare_tool_resolution_repo(root: Path, changed_path: str = "tools/helper.py") -> Path:
     repository = root / "tool-resolution-repo"
     repository.mkdir()
@@ -61,6 +69,7 @@ def _prepare_tool_resolution_repo(root: Path, changed_path: str = "tools/helper.
     tools = repository / "tools"
     tools.mkdir()
     shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
+    _copy_local_path_scanner(repository)
     source_dir = repository / "src"
     source_dir.mkdir()
     source = source_dir / "module.py"
@@ -92,7 +101,13 @@ def _write_fake_tools(directory: Path, label: str) -> None:
             "#!/bin/sh\n"
             f"printf 'PYRIGHT_FROM_{label} %s\\n' \"$*\"\n"
         ),
-        "python": "#!/bin/sh\nexit 0\n",
+        "python": (
+            "#!/bin/sh\n"
+            'if [ "$1" = "-" ]; then\n'
+            f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
+            "fi\n"
+            "exit 0\n"
+        ),
     }
     for name, content in scripts.items():
         tool_path = directory / name
@@ -126,6 +141,7 @@ def test_pre_push_check_uses_msa_venv_bin_before_other_locations(tmp_path: Path)
     assert f"{env_bin / 'python'} tools/helper.py" in output
     assert "Pyright mode: changed files only." in output
     assert "RUFF_FROM_path" not in output
+    assert "Checking local-path rules in committed test file(s):" not in output
 
 
 def test_pre_push_check_uses_git_common_dir_venv_before_path(tmp_path: Path) -> None:
@@ -253,6 +269,180 @@ def test_pre_push_check_reports_all_missing_tool_locations(tmp_path: Path) -> No
     assert "PATH (command -v): missing executable(s): ruff pyright python" in output
 
 
+@pytest.mark.parametrize("marker_kind", ["absolute_path", "home_api"])
+def test_pre_push_check_scans_committed_test_blob_even_when_worktree_is_fixed(
+    tmp_path: Path, marker_kind: str
+) -> None:
+    repository = _prepare_tool_resolution_repo(
+        tmp_path, changed_path="tests/unit/test_ag13_local_path.py"
+    )
+    changed_test = repository / "tests" / "unit" / "test_ag13_local_path.py"
+    if marker_kind == "absolute_path":
+        local_path = "/" + "Users" + "/" + "kelvin" + "/Library/Cache"
+        committed_contents = f"LOCAL_ROOT = {local_path!r}\n"
+        worktree_contents = "LOCAL_ROOT = tmp_path\n"
+    else:
+        home_call = "Path" + "." + "home" + "(" + ")"
+        committed_contents = f"from pathlib import Path\nHOME = {home_call}\n"
+        worktree_contents = "from pathlib import Path\nHOME = Path('.')\n"
+
+    changed_test.write_text(committed_contents, encoding="utf-8")
+    _commit(repository, "commit local-path test regression")
+    changed_test.write_text(worktree_contents, encoding="utf-8")
+
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "must_not_run")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 1, output
+    assert "tests/unit/test_ag13_local_path.py" in output
+    assert "build paths under tmp_path or pytest.skip" in output
+    assert "RUFF_FROM_must_not_run" not in output
+    assert "PYRIGHT_FROM_must_not_run" not in output
+
+
+@pytest.mark.parametrize("change_mode", ["modified", "renamed"])
+def test_pre_push_check_detects_modified_and_renamed_test_files(
+    tmp_path: Path, change_mode: str
+) -> None:
+    source_path = "tests/unit/test_changed_path.py"
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path=source_path)
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    changed_test = repository / source_path
+    local_path = "/" + "Users" + "/" + "kelvin" + "/Library/Cache"
+    expected_path = source_path
+    if change_mode == "renamed":
+        renamed_path = "tests/unit/test_renamed_path.py"
+        _git(repository, "mv", source_path, renamed_path)
+        changed_test = repository / renamed_path
+        expected_path = renamed_path
+    changed_test.write_text(f"LOCAL_ROOT = {local_path!r}\n", encoding="utf-8")
+    _commit(repository, f"{change_mode} test file with local path")
+
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "changed_path")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 1, output
+    assert expected_path in output
+
+
+def test_pre_push_check_ignores_uncommitted_unrelated_test_work(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(
+        tmp_path, changed_path="tests/unit/test_committed_clean.py"
+    )
+    changed_test = repository / "tests" / "unit" / "test_committed_clean.py"
+    changed_test.write_text("VALUE = 1\n", encoding="utf-8")
+    _commit(repository, "commit clean test")
+
+    unrelated_wip = repository / "tests" / "unit" / "test_uncommitted_wip.py"
+    unrelated_wip.write_text(
+        "from pathlib import Path\nHOME = Path" + "." + "home" + "()\n",
+        encoding="utf-8",
+    )
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "clean_committed_test")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Local-path architecture check passed for 1 committed test file(s)." in output
+    assert "tests/unit/test_uncommitted_wip.py" not in output
+
+
+def test_pre_push_check_keeps_architecture_frozen_file_allowlist_effective(
+    tmp_path: Path,
+) -> None:
+    scanner_path = REPOSITORY_ROOT / "tests" / "architecture" / "test_tests_have_no_local_paths.py"
+    frozen_file = sorted(runpy.run_path(str(scanner_path))["FROZEN_LOCAL_PATH_FILES"])[0]
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path=frozen_file)
+    frozen_test = repository / frozen_file
+    local_path = "/" + "Users" + "/" + "kelvin" + "/Library/Cache"
+    frozen_test.write_text(f"LOCAL_ROOT = {local_path!r}\n", encoding="utf-8")
+    _commit(repository, "change frozen architecture test")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "frozen_test")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Local-path architecture check passed for 1 committed test file(s)." in output
+
+
+def test_pre_push_check_reports_missing_committed_architecture_scanner(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(
+        tmp_path, changed_path="tests/unit/test_scanner_failure.py"
+    )
+    changed_test = repository / "tests" / "unit" / "test_scanner_failure.py"
+    changed_test.write_text("VALUE = 1\n", encoding="utf-8")
+    _commit(repository, "commit test change")
+    _git(repository, "rm", "tests/architecture/test_tests_have_no_local_paths.py")
+    _commit(repository, "remove required scanner")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "missing_scanner")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2
+    assert (
+        "could not read committed file "
+        "tests/architecture/test_tests_have_no_local_paths.py"
+    ) in output
+    assert "fatal:" in output
+
+
+def test_pre_push_check_reports_changed_file_list_failure(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(
+        tmp_path, changed_path="tests/unit/test_changed_file_list.py"
+    )
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_bin = tmp_path / "fake-git"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        "seen_diff=0\n"
+        "for argument in \"$@\"; do\n"
+        "    if [ \"$argument\" = diff ]; then seen_diff=1; fi\n"
+        "    if [ \"$seen_diff\" -eq 1 ] && [ \"$argument\" = --name-only ]; then\n"
+        "        printf 'simulated changed-file listing failure\\n' >&2\n"
+        "        exit 7\n"
+        "    fi\n"
+        "done\n"
+        f"exec {real_git} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(Path(sys.executable).parent)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 2
+    assert "simulated changed-file listing failure" in output
+    assert "could not list changed files relative to origin/main (exit code 7)" in output
+
+
 def test_pre_push_check_hints_pure_data_delivery_for_empty_branch_diff(
     tmp_path: Path,
 ) -> None:
@@ -326,6 +516,7 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     hooks.mkdir()
     shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
     shutil.copy2(PRE_PUSH_HOOK, hooks / "pre-push")
+    _copy_local_path_scanner(repository)
 
     source_dir = repository / "src"
     source_dir.mkdir()

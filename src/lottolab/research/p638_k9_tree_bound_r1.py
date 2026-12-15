@@ -15,6 +15,10 @@ floor, and sharpens every single zone ``w`` with second-order terms:
   tickets three or more hits uses ``3m`` ticket-number incidences on six
   numbers, at most ``6 + 16`` in total, so ``m <= 7`` and
   ``1 - m + (2/7) C(m, 2) <= 0`` for ``1 <= m <= 7``.
+* Empty-triangle correction: when three tickets have at most two pairwise
+  shared numbers in total, their three three-hit events cannot all occur on
+  the same six-number draw. All three pair intersections can then be counted
+  together, and the other events attached using a maximum spanning forest.
 
 ``|A_k & A_l|`` inside zone ``w`` depends on ``|S_k - S_w|``,
 ``|S_l - S_w|`` and ``|(S_k & S_l) - S_w|``; only pairwise overlaps
@@ -37,6 +41,8 @@ entries, the corrections already determined, a per-future-ticket table (its
 cheapest row against the known tickets, corrections included for rows with at
 most one overlap unit, floor-only otherwise) and a knapsack over the rest.
 All arithmetic is in integers scaled by 7.
+The triangle correction is evaluated at complete matrices; partial-node
+pruning retains the original lower bound so no monotonicity is assumed.
 """
 
 from __future__ import annotations
@@ -189,6 +195,44 @@ def zone_correction(o: Matrix, row: Sequence[int], known: int, skip: int) -> int
     return max(SCALE * _max_forest(edges), UNIFORM_WEIGHT * total)
 
 
+def triangle_correction(o: Matrix, w: int) -> int:
+    """A tree plus one triangle whose three events cannot meet.
+
+    Three three-hit events need nine incidences in a six-number draw. If
+    their ticket pairs share at most two numbers in total, their intersection
+    is empty. Inclusion-exclusion then allows all three triangle edges; a
+    maximum spanning forest attaches the remaining events to that triangle.
+    """
+    ids = [k for k in range(TICKETS) if k != w]
+    edges = [
+        (WEIGHTS[o[w][k]][o[w][m]][o[k][m]], k, m)
+        for k, m in itertools.combinations(ids, 2)
+    ]
+    edges.sort(reverse=True)
+    best = 0
+    for a, b, c in itertools.combinations(ids, 3):
+        if o[a][b] + o[a][c] + o[b][c] > 2:
+            continue
+        parent = list(range(TICKETS))
+
+        def root(v: int, parents: list[int] = parent) -> int:
+            while parents[v] != v:
+                v = parents[v]
+            return v
+
+        value = 0
+        for k, m in ((a, b), (a, c), (b, c)):
+            value += WEIGHTS[o[w][k]][o[w][m]][o[k][m]]
+            parent[root(k)] = root(m)
+        for weight, k, m in edges:
+            left, right = root(k), root(m)
+            if left != right:
+                parent[left] = right
+                value += weight
+        best = max(best, SCALE * value)
+    return best
+
+
 def capacity_ok(o: Matrix, row: Sequence[int], known: int, skip: int) -> bool:
     """Bonferroni on the six numbers of one ticket, over every set of known tickets."""
     ids = [k for k in range(known) if k != skip and row[k] > 0]
@@ -227,7 +271,10 @@ def floor_value(o: Matrix) -> int:
     value += sum(
         single_pair_cost(o[k][m]) for k in range(2, TICKETS) for m in range(k + 1, TICKETS)
     )
-    value += sum(zone_correction(o, o[w], TICKETS, w) for w in range(2, TICKETS))
+    value += sum(
+        max(zone_correction(o, o[w], TICKETS, w), triangle_correction(o, w))
+        for w in range(2, TICKETS)
+    )
     return value
 
 
@@ -386,8 +433,10 @@ class _Search:
         need = max(0, NEED - units)
         if t == TICKETS - 1:
             if units >= NEED:
-                self.best = floor + corrections
-                self.best_matrix = [list(r) for r in o]
+                value = floor_value(o)
+                if value < self.best:
+                    self.best = value
+                    self.best_matrix = [list(r) for r in o]
             return
         table = self.future_table(t)
         future = TICKETS - 1 - t
@@ -469,6 +518,11 @@ def minimise(incumbent: int, pair_overlaps: Sequence[int] = range(PICK + 1)) -> 
         nodes.append(search.nodes)
         if search.best_matrix is not None:
             best, best_matrix = search.best, search.best_matrix
+        print(
+            f"pair_overlap={pair_overlap} nodes={search.nodes} best_x7={best}",
+            file=sys.stderr,
+            flush=True,
+        )
     return {"scaled_floor": best, "matrix": best_matrix, "nodes_per_pair_overlap": nodes}
 
 
@@ -605,6 +659,11 @@ def certificate_payload(
             "nodes_per_pair_overlap": result["nodes_per_pair_overlap"],
             "cpu_seconds": seconds,
             "enumerated_units": ENUMERATED_UNITS,
+            "triangle_correction": (
+                "At a complete matrix, include all three pair intersections when the "
+                "three ticket-pair overlaps sum to at most two; attach remaining events "
+                "with a maximum spanning forest. Partial nodes retain the original bound."
+            ),
         },
         "bound": {
             "lost_outcomes_floor": -(-scaled // SCALE),
@@ -623,11 +682,14 @@ def certificate_payload(
 
 
 def check_certificate(full_search: bool) -> list[str]:
-    stored: Any = json.loads(CERTIFICATE_PATH.read_text(encoding="utf-8"))
-    fresh = certificate_payload(full_search, stored)
     if full_search:
+        fresh = certificate_payload(full_search=True)
+        stored: Any = json.loads(CERTIFICATE_PATH.read_text(encoding="utf-8"))
         stored["search"].pop("cpu_seconds")
         fresh["search"].pop("cpu_seconds")
+    else:
+        stored = json.loads(CERTIFICATE_PATH.read_text(encoding="utf-8"))
+        fresh = certificate_payload(full_search=False, previous=stored)
     return [key for key in sorted(set(stored) | set(fresh)) if stored.get(key) != fresh.get(key)]
 
 

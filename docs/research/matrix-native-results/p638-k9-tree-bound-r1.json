@@ -108,7 +108,7 @@
       ]
     ],
     "exact_lost_outcomes": 3988586,
-    "floor_lost_outcomes_x7": 27146182,
+    "floor_lost_outcomes_x7": 27165782,
     "matrix_ok": true
   },
   "previous_bound": {
@@ -119,7 +119,7 @@
     "gap_pp": "2.4486"
   },
   "search": {
-    "min_floor_lost_outcomes_x7": 26681529,
+    "min_floor_lost_outcomes_x7": 26701129,
     "argmin_overlap_matrix": [
       [
         6,
@@ -222,23 +222,24 @@
       ]
     ],
     "nodes_per_pair_overlap": [
-      12113650,
-      4566191,
-      746596,
-      56595,
-      2026,
+      13244954,
+      5002417,
+      818131,
+      62031,
+      2223,
       70,
       1
     ],
-    "cpu_seconds": 1391,
-    "enumerated_units": 1
+    "cpu_seconds": 1063,
+    "enumerated_units": 1,
+    "triangle_correction": "At a complete matrix, include all three pair intersections when the three ticket-pair overlaps sum to at most two; attach remaining events with a maximum spanning forest. Partial nodes retain the original bound."
   },
   "bound": {
-    "lost_outcomes_floor": 3811647,
-    "probability": "45799/55352",
-    "percent": "82.7414",
-    "gap_pp": "0.8012",
-    "gap_closed_pp": "1.6475"
+    "lost_outcomes_floor": 3814447,
+    "probability": "2610143/3155064",
+    "percent": "82.7287",
+    "gap_pp": "0.7885",
+    "gap_closed_pp": "1.6602"
   },
   "smoke_search": {
     "target_lost_outcomes": 3600000,
@@ -357,7 +358,7 @@
         ]
       ],
       "exact_lost_outcomes": 4226115,
-      "floor_lost_outcomes_x7": 29043875,
+      "floor_lost_outcomes_x7": 29062075,
       "matrix_ok": true
     },
     {
@@ -463,7 +464,7 @@
         ]
       ],
       "exact_lost_outcomes": 4189169,
-      "floor_lost_outcomes_x7": 28802893,
+      "floor_lost_outcomes_x7": 28818993,
       "matrix_ok": true
     }
   ]

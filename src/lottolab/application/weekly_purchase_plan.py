@@ -16,8 +16,8 @@ Proof status of each layout (any official prize):
   (``t539_k8_k10_exhaustive_optimum_r1``, ``t539_k9_exhaustive_optimum_r1``).
 * Power Lotto K7-K8: proven by exhaustive enumeration
   (``p638_k7_k9_optimality_r1``).
-* Power Lotto K9: best known only. Its proven ceiling is 45799/55352
-  (``p638_k9_tree_bound_r1``), 0.8012 pp above the catalog layout.
+* Power Lotto K9: best known only. Its proven ceiling is 2610143/3155064
+  (``p638_k9_tree_bound_r1``), 0.7885 pp above the catalog layout.
 
 ``forward_records`` writes one pre-draw record per purchased draw in the
 settlement shape read by the forward scoreboard (PR #679): status
@@ -35,6 +35,9 @@ from fractions import Fraction
 from math import prod
 from typing import Final, Literal
 
+from lottolab.application.layout_win_probability import (
+    POWER_K9_UPPER_BOUND as POWER_K9_UPPER_BOUND,
+)
 from lottolab.application.layout_win_probability import (
     LayoutLottery,
     big_lotto_proven_optimum,
@@ -64,7 +67,6 @@ _EXHAUSTIVE_OPTIMA: Final[Mapping[tuple[Game, int], Fraction]] = {
     (POWER, 7): Fraction(1319525, 1840454),
     (POWER, 8): Fraction(725988, 920227),
 }
-POWER_K9_UPPER_BOUND: Final = Fraction(45799, 55352)
 _LAYOUT_LOTTERY: Final[Mapping[Game, LayoutLottery]] = {DAILY: "DAILY_539", POWER: "POWER_LOTTO"}
 
 STRATEGY_ID: Final = "weekly_any_prize_budget"

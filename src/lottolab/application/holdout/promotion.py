@@ -36,6 +36,13 @@ LEDGER_GENESIS = "0" * 64
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
+PROMOTION_ENTRY_POINT = "tools/msa_promote.py"
+
+
+class HoldoutReadError(ValueError):
+    """A read would expose holdout or deferred draws outside the promotion command."""
+
+
 class DrawReadMode(StrEnum):
     """Visibility scope for reads used by backtests and research."""
 
@@ -239,6 +246,26 @@ def draw_exclusion_clause(
     return clause, tuple(int(draw) for draw in ids)
 
 
+def reserved_draw_ids(lottery: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Return ``(holdout IDs, deferred next-selection IDs)`` for one lottery.
+
+    Read guards use this to refuse both windows outside the promotion command.
+    """
+
+    boundary_obj = load_boundaries().get(lottery)
+    if not isinstance(boundary_obj, dict):
+        raise HoldoutReadError(
+            f"no holdout boundary is configured for lottery {lottery!r}; refusing the read"
+        )
+    boundary = cast(dict[str, Any], boundary_obj)
+    holdout = cast(list[object], boundary.get("holdout_draw_ids") or [])
+    deferred = cast(list[object], boundary.get("deferred_selection_draw_ids") or [])
+    return (
+        frozenset(int(_draw_id(draw)) for draw in holdout),
+        frozenset(int(_draw_id(draw)) for draw in deferred),
+    )
+
+
 def visible_history(
     lottery: str,
     draws: Sequence[str],
@@ -264,7 +291,10 @@ def visible_history(
                 # not-found result for those IDs.
                 continue
             if draw_number in excluded:
-                raise ValueError("requested draw belongs to the reserved holdout period")
+                raise HoldoutReadError(
+                    f"requested draw belongs to the reserved holdout period: {lottery} {draw}; "
+                    f"only {PROMOTION_ENTRY_POINT} may read holdout draws"
+                )
         return result
     result = list(draws)
     for draw in result:
@@ -282,12 +312,18 @@ def visible_history(
                     for draw_id in cast(list[str], boundary["deferred_selection_draw_ids"])
                 }
                 if draw_number in deferred_ids:
-                    raise ValueError(
+                    raise HoldoutReadError(
                         "requested draw belongs to the deferred next-selection period; "
-                        "it is unavailable until holdout renewal"
+                        f"it is unavailable until holdout renewal: {lottery} {draw}"
                     )
-                raise ValueError("requested draw exceeds selection end")
-            raise ValueError("requested draw exceeds promotion retention end")
+                raise HoldoutReadError(
+                    f"requested draw exceeds selection end {upper_bound}: {lottery} {draw}; "
+                    "experiment reads stop at the selection end and only "
+                    f"{PROMOTION_ENTRY_POINT} may read holdout draws"
+                )
+            raise HoldoutReadError(
+                f"requested draw exceeds promotion retention end {upper_bound}: {lottery} {draw}"
+            )
     return result
 
 

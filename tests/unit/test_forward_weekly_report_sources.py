@@ -224,6 +224,10 @@ def _remaining(row: dict[str, object]) -> tuple[object, object]:
     return by_gain[1], by_gain[2]
 
 
+def _skip_reserved_check(*_args: object, **_kwargs: object) -> None:
+    return None
+
+
 def _wide_draw_bound(_lottery: str) -> int:
     return 999_999_999
 
@@ -447,6 +451,9 @@ def test_logged_settlements_verify_pre_draw_versions_and_cover_all_lotteries(
     _write_jsonl(log_dir / "settlements.jsonl", log_records)
     databases = _research_and_draw_databases(tmp_path, log_records, "10:00:00Z")
     monkeypatch.setattr(sources, "draw_upper_bound", _wide_draw_bound)
+    # Synthetic draw ids overlap real reserved ids; the guard is tested in
+    # tests/unit/test_holdout_read_guard.py.
+    monkeypatch.setattr(sources, "assert_no_reserved_draws", _skip_reserved_check)
     before = _hashes(databases)
 
     argv = ["--log-dir", str(log_dir), "--research-db", str(databases[0])]
@@ -480,6 +487,9 @@ def test_logged_settlements_skip_draws_past_the_readable_bound(
         return 115000002
 
     monkeypatch.setattr(sources, "draw_upper_bound", bound)
+    # Synthetic draw ids overlap real reserved ids; the guard is tested in
+    # tests/unit/test_holdout_read_guard.py.
+    monkeypatch.setattr(sources, "assert_no_reserved_draws", _skip_reserved_check)
     observations = sources.read_logged_observations(log_dir, research_database, draw_database)
     # Big Lotto 115000003 and 115000004 lie past the readable bound and are left out.
     assert sorted((o.lottery_type, o.target_draw_number) for o in observations) == [
@@ -508,6 +518,9 @@ def test_logged_settlements_reject_forecasts_committed_after_draw_cutoff(
     _write_jsonl(log_dir / "settlements.jsonl", [record])
     research_database, draw_database = _research_and_draw_databases(tmp_path, [record], "12:00:00Z")
     monkeypatch.setattr(sources, "draw_upper_bound", _wide_draw_bound)
+    # Synthetic draw ids overlap real reserved ids; the guard is tested in
+    # tests/unit/test_holdout_read_guard.py.
+    monkeypatch.setattr(sources, "assert_no_reserved_draws", _skip_reserved_check)
     sample = _sample_file(tmp_path, {("BIG_LOTTO", 1, 1): 10, ("BIG_LOTTO", 1, 2): 6})
     argv = ["--log-dir", str(log_dir), "--research-db", str(research_database)]
     argv += ["--draw-db", str(draw_database), "--power-results", str(sample), "--format", "json"]

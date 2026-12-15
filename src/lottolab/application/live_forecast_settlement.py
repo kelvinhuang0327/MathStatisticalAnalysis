@@ -15,6 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Protocol, cast
 
+from lottolab.application.holdout.read_guard import HoldoutReadError, assert_no_reserved_draws
 from lottolab.application.replay_official_ranking import exact_portfolio_probability
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
@@ -468,6 +469,16 @@ def _stored_tickets(payload_bytes: bytes) -> tuple[_StoredTicket, ...]:
 def _read_draw_outcome(
     draw_db: str | Path, key: ForecastVersionKey, expected_date: str
 ) -> _DrawOutcome | None:
+    # Forward settlement only covers draws after the switch date; holdout and
+    # deferred outcomes are never read here (AGENTS.md 封存保留期).
+    try:
+        assert_no_reserved_draws(
+            key.lottery_type,
+            [key.target_draw_number],
+            entry_point="live_forecast_settlement",
+        )
+    except HoldoutReadError as exc:
+        raise ForecastSettlementError(str(exc)) from exc
     try:
         with _read_only_transaction(draw_db) as connection:
             rows = connection.execute(

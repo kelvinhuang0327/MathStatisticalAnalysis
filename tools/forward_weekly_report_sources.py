@@ -32,6 +32,7 @@ from lottolab.application.forward_weekly_report import (
     observation_from_record,
 )
 from lottolab.application.holdout.promotion import draw_upper_bound
+from lottolab.application.holdout.read_guard import HoldoutReadError, assert_no_reserved_draws
 from lottolab.application.live_forecast_settlement import (
     ForecastSettlementError,
     ForecastVersionKey,
@@ -97,6 +98,14 @@ def latest_draw_by_lottery(draw_database: Path) -> dict[str, int]:
                 """,
                 (lottery_type, upper_bound),
             ).fetchall()
+            try:
+                assert_no_reserved_draws(
+                    lottery_type,
+                    [row["draw_number"] for row in rows],
+                    entry_point="tools/forward_weekly_report_sources.py",
+                )
+            except HoldoutReadError as error:
+                raise ForwardReportError(str(error)) from error
             for row in rows:
                 lottery_value: object = row["lottery_type"]
                 draw_value: object = row["draw_number"]

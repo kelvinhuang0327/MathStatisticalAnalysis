@@ -118,6 +118,280 @@ def test_deleted_test_and_added_skip_are_reported(tmp_path: Path) -> None:
     }
 
 
+def test_class_level_skip_added_targets_matched_test(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n\n"
+        "@pytest.mark.skip(reason='later')\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        ("test_skip_added", "TestPredict.test_score")
+    ]
+    assert report.unknown == ()
+
+
+def test_class_level_non_strict_xfail_added_is_review_candidate(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n\n"
+        "@pytest.mark.xfail(strict=False)\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        ("test_xfail_added", "TestPredict.test_score")
+    ]
+    assert report.unknown == ()
+
+
+def test_class_level_skipif_condition_change_is_reported(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "@pytest.mark.skipif(False, reason='platform')\n"
+        "class TestConditional:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n\n"
+        "@pytest.mark.skipif(True, reason='platform')\n"
+        "class TestConditional:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        ("test_skipif_changed", "TestConditional.test_score")
+    ]
+    assert report.findings[0].old_line == report.findings[0].new_line == 3
+    assert report.unknown == ()
+
+
+@pytest.mark.parametrize(
+    ("old_mark", "new_mark", "expected_category"),
+    [
+        ("@pytest.mark.skip(reason='later')\n", "", "test_skip_removed"),
+        (
+            "@pytest.mark.skip(reason='later')\n",
+            "@pytest.mark.skip(reason='fixed')\n",
+            "test_skip_changed",
+        ),
+    ],
+)
+def test_class_level_skip_removal_and_modification_have_direction(
+    tmp_path: Path, old_mark: str, new_mark: str, expected_category: str
+) -> None:
+    old = (
+        "import pytest\n\n"
+        f"{old_mark}"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n"
+    )
+    new = (
+        "import pytest\n\n"
+        f"{new_mark}"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n"
+    )
+
+    findings = _finding(tmp_path, old, new)
+
+    assert [(finding.category, finding.test) for finding in findings] == [
+        (expected_category, "TestPredict.test_score")
+    ]
+
+
+def test_unchanged_class_skip_does_not_repeat_when_only_comment_changes(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "@pytest.mark.skip(reason='later')\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n\n"
+        "# triage note\n"
+        "@pytest.mark.skip(\n"
+        "    reason='later'\n"
+        ")\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert report.findings == ()
+    assert report.unknown == ()
+
+
+@pytest.mark.parametrize(
+    ("decorator", "expected_category"),
+    [
+        ("@unittest.skip('later')", "test_skip_added"),
+        ("@unittest.skipIf(True, 'later')", "test_skipif_added"),
+        ("@unittest.skipUnless(False, 'later')", "test_skipif_added"),
+    ],
+)
+def test_class_skip_supports_unittest_decorators(
+    tmp_path: Path, decorator: str, expected_category: str
+) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import unittest\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import unittest\n\n"
+        f"{decorator}\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        (expected_category, "TestPredict.test_score")
+    ]
+    assert report.unknown == ()
+
+
+def test_method_level_non_strict_xfail_is_still_reported(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n\n"
+        "class TestPredict:\n"
+        "    @pytest.mark.xfail(strict=False)\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        ("test_xfail_added", "TestPredict.test_score")
+    ]
+    assert report.unknown == ()
+
+
+def test_nested_classes_and_same_named_methods_keep_distinct_scopes(tmp_path: Path) -> None:
+    old = (
+        "import pytest\n\n"
+        "class Alpha:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "class Beta:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        def test_score(self):\n"
+        "            assert score < 0.005\n"
+    )
+    new = (
+        "import pytest\n\n"
+        "class Alpha:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "@pytest.mark.skip(reason='beta')\n"
+        "class Beta:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "class Outer:\n"
+        "    @pytest.mark.xfail(strict=False)\n"
+        "    class Inner:\n"
+        "        def test_score(self):\n"
+        "            assert score < 0.005\n"
+    )
+
+    findings = _finding(tmp_path, old, new)
+
+    assert {(finding.category, finding.test) for finding in findings} == {
+        ("test_skip_added", "Beta.test_score"),
+        ("test_xfail_added", "Outer.Inner.test_score"),
+    }
+
+
+def test_dynamic_class_skipif_is_a_located_unknown(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n"
+        "import sys\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+        "import pytest\n"
+        "import sys\n\n"
+        "@pytest.mark.skipif(sys.platform == 'win32', reason='platform')\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert report.findings == ()
+    assert len(report.unknown) == 1
+    assert report.unknown[0].path == "tests/unit/test_policy.py"
+    assert report.unknown[0].test == "TestPredict.test_score"
+    assert report.unknown[0].line == 4
+    assert "dynamic or missing condition" in report.unknown[0].reason
+    assert "not evaluated" in report.unknown[0].reason
+
+
+def test_class_skip_change_finds_every_test_without_duplicate_counts(tmp_path: Path) -> None:
+    repo, base, head = _history(
+        tmp_path,
+        "import pytest\n\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "    def test_hash(self):\n"
+        "        assert digest == 'frozen'\n",
+        "import pytest\n\n"
+        "@pytest.mark.skip(reason='later')\n"
+        "class TestPredict:\n"
+        "    def test_score(self):\n"
+        "        assert score < 0.005\n\n"
+        "    def test_hash(self):\n"
+        "        assert digest == 'frozen'\n",
+    )
+
+    report = detector.compare(str(repo), base, head)
+
+    assert [(finding.category, finding.test) for finding in report.findings] == [
+        ("test_skip_added", "TestPredict.test_hash"),
+        ("test_skip_added", "TestPredict.test_score"),
+    ]
+    assert report.unknown == ()
+
+
 def test_format_only_change_has_no_candidate_or_unknown(tmp_path: Path) -> None:
     repo, base, head = _history(
         tmp_path,

@@ -263,6 +263,133 @@ def test_existing_chain_keeps_decisions_and_retires_outside_version(
         connection.close()
 
 
+def test_existing_terminal_advances_without_reactivation_and_then_advances_again(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        original_rows = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert {(row[1], row[2], row[3]) for row in original_rows} == {
+            ("ACTIVATE", "exec-new", None),
+            ("SUPERSEDE", "exec-old", retired_execution_marker("exec-old")),
+        }
+
+        # An older outside execution is still retired, while a newer complete
+        # execution advances the existing terminal with a real chain edge.
+        _seed_run(
+            connection,
+            run_id="run-outside",
+            created_at="2025-12-01T00:00:00Z",
+            execution_version="exec-outside",
+            valid_manifest=False,
+        )
+        _seed_run(
+            connection,
+            run_id="run-later",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-later",
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert not candidate.activate_terminal
+        assert candidate.superseded_terminal == "exec-new"
+        assert candidate.effective_execution_version == "exec-later"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-outside"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        after_first_advance = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert set(original_rows).issubset(set(after_first_advance))
+        new_rows = set(after_first_advance) - set(original_rows)
+        assert {(row[1], row[2], row[3]) for row in new_rows} == {
+            ("SUPERSEDE", "exec-new", "exec-later"),
+            ("SUPERSEDE", "exec-outside", retired_execution_marker("exec-outside")),
+        }
+        resolutions = {
+            item.cohort_key: item for item in resolve_execution_lineage_groups(connection)
+        }
+        resolution = resolutions[COHORT]
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.lineage_execution_versions == ("exec-new", "exec-later")
+        assert resolution.effective_execution_version == "exec-later"
+        retired_rows = connection.execute(
+            "SELECT execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE decision_type='SUPERSEDE' "
+            "AND replacement_execution_version LIKE 'retired-before-terminal:%'"
+        ).fetchall()
+        assert set(retired_rows) == {
+            ("exec-old", retired_execution_marker("exec-old")),
+            ("exec-outside", retired_execution_marker("exec-outside")),
+        }
+
+        # Repeating the same input adds no decisions.
+        before_repeat = set(after_first_advance)
+        repeated = plan_terminal_evidence_chains(connection, evidence)
+        assert not repeated.candidates
+        assert (
+            set(
+                connection.execute(
+                    "SELECT decision_id,decision_type,execution_version,"
+                    "replacement_execution_version "
+                    "FROM replay_backfill_execution_lineage"
+                ).fetchall()
+            )
+            == before_repeat
+        )
+
+        # A subsequent qualified execution advances the same chain tip again.
+        _seed_run(
+            connection,
+            run_id="run-final",
+            created_at="2026-04-01T00:00:00Z",
+            execution_version="exec-final",
+        )
+        connection.commit()
+        second_plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(second_plan.candidates) == 1
+        assert second_plan.candidates[0].superseded_terminal == "exec-later"
+        assert second_plan.candidates[0].effective_execution_version == "exec-final"
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        final_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert final_resolution.lineage_status == "RESOLVED"
+        assert final_resolution.lineage_execution_versions == (
+            "exec-new",
+            "exec-later",
+            "exec-final",
+        )
+        assert final_resolution.effective_execution_version == "exec-final"
+        final_rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage"
+        ).fetchall()
+        assert final_rows.count(("SUPERSEDE", "exec-later", "exec-final")) == 1
+    finally:
+        connection.close()
+
+
 def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
     connection = _connection()
     try:
@@ -285,6 +412,101 @@ def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
         plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
         assert not plan.candidates
         assert [item.reason for item in plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+    finally:
+        connection.close()
+
+
+def test_newer_incomplete_execution_does_not_advance_existing_terminal(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        before = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+
+        _seed_run(
+            connection,
+            run_id="run-incomplete-newer",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-incomplete",
+            statuses=("FAILED",),
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert not candidate.activate_terminal
+        assert candidate.superseded_terminal is None
+        assert candidate.effective_execution_version == "exec-new"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-incomplete"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "exec-new"
+        assert (
+            resolution.reason == "EXPLICIT_CHAIN_AND_RETIRED_EXECUTIONS_COVER_OBSERVED_EXECUTIONS"
+        )
+        after = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert set(before).issubset(set(after))
+        assert ("SUPERSEDE", "exec-incomplete", retired_execution_marker("exec-incomplete")) in {
+            (row[1], row[2], row[3]) for row in after
+        }
+    finally:
+        connection.close()
+
+
+def test_newer_complete_execution_without_manifest_keeps_existing_terminal(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        before = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+
+        _seed_run(
+            connection,
+            run_id="run-without-manifest",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-without-manifest",
+            valid_manifest=False,
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+        assert (
+            connection.execute(
+                "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+                "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+            ).fetchall()
+            == before
+        )
     finally:
         connection.close()
 

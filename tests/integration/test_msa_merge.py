@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Generator, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -21,6 +22,17 @@ from typing import Any
 
 import pytest
 from tools import msa_merge_safety
+from tools.msa_repair_delta import (
+    READ_SCOPE_TABLES,
+    _big_lotto_selection_end,  # pyright: ignore[reportPrivateUsage]
+    _read_scope_query,  # pyright: ignore[reportPrivateUsage]
+    capture_target_baseline,
+    create_repair_delta,
+    make_repair_manifest,
+    record_change,
+    repin_delta,
+    validate_delta_schema,
+)
 
 from lottolab.application.use_cases.replay_backfill import BackfillSelection
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
@@ -146,6 +158,158 @@ def install_lineage_direct(target: Path, *, cell: bool, execution: bool) -> None
             install_execution_lineage_schema(connection)
 
 
+def prepare_repair_delta(
+    case: MergeCase,
+    *,
+    big_lotto_target_draw_id: str = "1000001",
+) -> Path:
+    with sqlite3.connect(case.target) as connection:
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+            "VALUES (?,?,1,'2026-01-01T00:00:00Z')",
+            ("G1_TEST_REPAIR", '{"state":"before"}'),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+            "VALUES (?,?,1,'2026-01-01T00:00:00Z')",
+            ("G1_TEST_BIG", '{"lottery_type":"BIG_LOTTO"}'),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_cells "
+            "(cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+            "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+            "payload_json,attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                "G1_TEST_BIG_CELL",
+                "BIG_LOTTO",
+                "test_strategy",
+                "1",
+                "1",
+                "test_dataset",
+                big_lotto_target_draw_id,
+                "2026-01-01",
+                "COMPLETE",
+                "test_result",
+                "{}",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES (?,?)",
+            ("G1_TEST_BIG", "G1_TEST_BIG_CELL"),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_tickets "
+            "(cell_identity,ticket_position,main_numbers_json,special_numbers_json,"
+            "main_hit_count,special_hit,prize_tier) VALUES (?,?,?,?,?,?,?)",
+            ("G1_TEST_BIG_CELL", 1, "[1,2,3,4,5,6]", "[7]", 0, 0, None),
+        )
+    with closing(merge._readonly(case.target)) as target:
+        columns = tuple(
+            str(row[1]) for row in target.execute("PRAGMA table_info(replay_backfill_runs)")
+        )
+        values = target.execute(
+            "SELECT * FROM replay_backfill_runs WHERE run_id='G1_TEST_REPAIR'"
+        ).fetchone()
+        schema_hash, read_scope = capture_target_baseline(target)
+    assert values is not None
+    before = dict(zip(columns, values, strict=True))
+    after = {**before, "manifest_json": '{"state":"after"}'}
+    delta_path = case.source.parent / "repair-delta.sqlite3"
+    delta = create_repair_delta(delta_path)
+    try:
+        record_change(
+            delta,
+            table_name="replay_backfill_runs",
+            key={"run_id": "G1_TEST_REPAIR"},
+            operation="UPDATE",
+            before_row=before,
+            after_row=after,
+            reason="synthetic merge integration test",
+        )
+        delta.commit()
+        row_count, counts = validate_delta_schema(delta)
+    finally:
+        delta.close()
+    target_hash = merge._sha256(case.target)
+    delta_hash = merge._sha256(delta_path)
+    manifest = make_repair_manifest(
+        source=delta_path,
+        task_id="G1_TEST_REPAIR",
+        target_sha256=target_hash,
+        source_sha256=delta_hash,
+        changed_rows=row_count,
+        table_rows=dict(counts),
+        target_schema_sha256=schema_hash,
+        read_scope_sha256=read_scope,
+    )
+    (delta_path.parent / "MERGE_PENDING.json").write_text(
+        json.dumps(json.loads(json.dumps(manifest)), sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    return delta_path
+
+
+def add_other_lottery_write(case: MergeCase, suffix: str) -> tuple[str, str]:
+    before_hash = merge._sha256(case.target)
+    run_id = f"G1_TEST_539_{suffix}"
+    cell_identity = f"G1_TEST_539_CELL_{suffix}"
+    with sqlite3.connect(case.target) as connection:
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+            "VALUES (?,?,1,'2026-01-02T00:00:00Z')",
+            (run_id, '{"lottery_type":"DAILY_539"}'),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_cells "
+            "(cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+            "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+            "payload_json,attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                cell_identity,
+                "DAILY_539",
+                "test_539_strategy",
+                "1",
+                "1",
+                "test_539_dataset",
+                f"539{suffix}",
+                "2026-01-02",
+                "COMPLETE",
+                f"test_539_result_{suffix}",
+                "{}",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES (?,?)",
+            (run_id, cell_identity),
+        )
+    after_hash = merge._sha256(case.target)
+    record = {
+        "time_utc": f"2026-01-02T00:00:0{suffix}Z",
+        "operation": "synthetic_other_lottery_write",
+        "target": str(case.target.resolve()),
+        "before_sha256": before_hash,
+        "after_sha256": after_hash,
+    }
+    with (case.database_dir / "MERGE_CHANGELOG.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+    return before_hash, after_hash
+
+
+def run_repair_interactive(
+    monkeypatch: pytest.MonkeyPatch,
+    source: Path,
+    answer: str,
+) -> int:
+    master, slave = os.openpty()
+    try:
+        os.write(master, (answer + "\n").encode())
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            patch.setattr(sys, "stdin", terminal)
+            return merge.main(["--source", str(source)])
+    finally:
+        os.close(master)
+
+
 def master_snapshot(target: Path) -> tuple[tuple[str, str, str, str], ...]:
     with sqlite3.connect(target.as_uri() + "?mode=ro", uri=True) as connection:
         connection.execute("PRAGMA query_only=ON")
@@ -193,6 +357,183 @@ def test_no_confirmation_no_backup(monkeypatch: pytest.MonkeyPatch, case: MergeC
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()
+
+
+def test_repair_delta_repin_after_unrelated_lottery_write_then_apply(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = prepare_repair_delta(case)
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    old_hash = merge._sha256(case.target)
+    before, after = add_other_lottery_write(case, "1")
+    assert before == old_hash
+
+    result = repin_delta(
+        source,
+        target_path=case.target,
+        changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+    )
+    assert result["old_target_sha256"] == old_hash
+    assert result["new_target_sha256"] == after
+    assert result["merge_changelog_entries_between_baselines"] == 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["target_sha256"] == after
+    assert manifest["repin_history"][-1]["old_target_sha256"] == old_hash
+    assert manifest["repin_history"][-1]["merge_changelog_entries_between_baselines"] == 1
+
+    assert merge.main(["--source", str(source), "--check"]) == 0
+    capsys.readouterr()
+    assert run_repair_interactive(monkeypatch, source, "y") == 0
+    with closing(merge._readonly(case.target)) as connection:
+        row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='G1_TEST_REPAIR'"
+        ).fetchone()
+    assert row == ('{"state":"after"}',)
+
+
+def test_repair_delta_repin_rejects_changed_touched_row_without_manifest_write(
+    case: MergeCase,
+) -> None:
+    source = prepare_repair_delta(case)
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    manifest_before = manifest_path.read_bytes()
+    execute_database(
+        case.target,
+        [
+            (
+                "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+                ('{"state":"changed"}', "G1_TEST_REPAIR"),
+            )
+        ],
+    )
+
+    with pytest.raises(ValueError, match="target row changed since repair was prepared"):
+        repin_delta(
+            source,
+            target_path=case.target,
+            changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+        )
+    assert manifest_path.read_bytes() == manifest_before
+
+
+def test_repair_delta_repin_rejects_changed_big_lotto_tickets_without_manifest_write(
+    case: MergeCase,
+) -> None:
+    source = prepare_repair_delta(case)
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    manifest_before = manifest_path.read_bytes()
+    execute_database(
+        case.target,
+        [
+            (
+                "UPDATE replay_backfill_tickets SET main_hit_count=1 WHERE cell_identity=?",
+                ("G1_TEST_BIG_CELL",),
+            )
+        ],
+    )
+
+    with pytest.raises(ValueError, match="read scope replay_backfill_tickets"):
+        repin_delta(
+            source,
+            target_path=case.target,
+            changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+        )
+    assert manifest_path.read_bytes() == manifest_before
+
+
+def test_repair_delta_repin_read_scope_stops_at_experiment_selection_end(
+    case: MergeCase,
+) -> None:
+    source = prepare_repair_delta(case, big_lotto_target_draw_id="999999999")
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cell_scope = manifest["read_scope_sha256"]["replay_backfill_cells"]
+    assert cell_scope["selection_end"] < 999999999
+    before_hash = merge._sha256(case.target)
+    with sqlite3.connect(case.target) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_tickets SET main_hit_count=1 WHERE cell_identity=?",
+            ("G1_TEST_BIG_CELL",),
+        )
+    after_hash = merge._sha256(case.target)
+    with (case.database_dir / "MERGE_CHANGELOG.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "time_utc": "2026-01-02T00:00:02Z",
+                    "operation": "synthetic_future_big_lotto_write",
+                    "target": str(case.target.resolve()),
+                    "before_sha256": before_hash,
+                    "after_sha256": after_hash,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+
+    result = repin_delta(
+        source,
+        target_path=case.target,
+        changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+    )
+    assert result["new_target_sha256"] == after_hash
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["target_sha256"] == after_hash
+
+
+def test_read_scope_fingerprints_scan_primary_key_indexes_without_temp_sort(
+    case: MergeCase,
+) -> None:
+    with closing(merge._readonly(case.target)) as target:
+        selection_end = _big_lotto_selection_end()
+        for table_name in READ_SCOPE_TABLES:
+            query = _read_scope_query(target, table_name)
+            plan = target.execute(
+                "EXPLAIN QUERY PLAN " + query,
+                ("BIG_LOTTO", selection_end),
+            ).fetchall()
+            descriptions = [str(row[3]).upper() for row in plan]
+            assert not any("TEMP B-TREE FOR ORDER BY" in item for item in descriptions), (
+                table_name,
+                descriptions,
+            )
+
+
+def test_repair_delta_repin_rejects_schema_change_without_manifest_write(case: MergeCase) -> None:
+    source = prepare_repair_delta(case)
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    manifest_before = manifest_path.read_bytes()
+    execute_database(
+        case.target,
+        [("CREATE TABLE unrelated_schema_change(id INTEGER PRIMARY KEY)", ())],
+    )
+
+    with pytest.raises(ValueError, match="schema:"):
+        repin_delta(
+            source,
+            target_path=case.target,
+            changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+        )
+    assert manifest_path.read_bytes() == manifest_before
+
+
+def test_msa_merge_still_rejects_target_write_after_repin(
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = prepare_repair_delta(case)
+    add_other_lottery_write(case, "1")
+    repin_delta(
+        source,
+        target_path=case.target,
+        changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+    )
+    add_other_lottery_write(case, "2")
+
+    assert merge.main(["--source", str(source), "--check"]) == 1
+    assert "target SHA-256 differs from the pinned repair base" in capsys.readouterr().err
 
 
 def test_install_lineage_schema_installs_both_layers_and_preserves_base_data(

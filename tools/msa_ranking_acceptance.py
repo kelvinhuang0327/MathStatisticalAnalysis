@@ -23,13 +23,17 @@ is compared as an ordinary field and never qualifies as a current rate.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import hashlib
 import json
 import math
+import re
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 LOTTERIES = ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539")
 WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
@@ -118,18 +122,55 @@ def ranking_items(store: RankingStore, lottery: str, window: str) -> list[dict[s
 
 def _refuse_official_database(database: Path) -> None:
     from lottolab.infrastructure.persistence.project_database_paths import (
+        canonical_project_root,
         project_database_environment,
     )
 
     try:
-        registered = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
-    except (OSError, ValueError):
-        registered = None
-    if registered and Path(registered).resolve() == database.resolve():
+        bindings = project_database_environment({})
+        registered = bindings.get("LOTTOLAB_REPLAY_BACKFILL_DB")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cannot identify registered official database: {exc}") from exc
+    if not registered:
+        raise SystemExit("cannot identify registered official database")
+    try:
+        same = database.samefile(Path(registered))
+    except OSError as exc:
+        raise SystemExit(f"cannot identify registered official database: {exc}") from exc
+    if same:
         raise SystemExit(
             "refusing the registered official database; copy it first "
-            "(cp -c <official> .task-data/_scratch/<name>/) and pass the copy"
+            "with tools/msa_scratch_clone_guard.py and pass the copy"
         )
+    try:
+        scratch = (canonical_project_root() / ".task-data" / "_scratch").resolve()
+        resolved = database.resolve(strict=True)
+        if not resolved.is_relative_to(scratch) or resolved == scratch:
+            raise ValueError("database copy must be inside the project scratch directory")
+        if "b649" in str(resolved).casefold() or any(
+            part.casefold() == "lotterynew" for part in resolved.parts
+        ):
+            raise ValueError("database copy uses a forbidden scratch path")
+        for selected in bindings.values():
+            if database.samefile(Path(selected)):
+                raise ValueError("database is a registered database")
+        if database.stat().st_mode & 0o222:
+            raise ValueError("scratch copy must be read-only")
+        holder = Path(f"{database}.holder.json")
+        if holder.is_symlink() or not holder.is_file():
+            raise ValueError("clone holder record is unavailable")
+        record: Any = json.loads(holder.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("invalid clone holder record")
+        record = cast(dict[str, Any], record)
+        if not isinstance(record.get("source_path"), str):
+            raise ValueError("invalid clone holder record")
+        if not Path(record["source_path"]).samefile(Path(registered)):
+            raise ValueError("clone source does not match registered database")
+        if record.get("source_size_bytes") != database.stat().st_size:
+            raise ValueError("clone size does not match holder record")
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit(f"cannot verify database copy: {exc}") from exc
 
 
 def take_snapshot(
@@ -140,6 +181,75 @@ def take_snapshot(
         for window in windows:
             rankings[f"{lottery}/{window}"] = ranking_items(store, lottery, window)
     return {"rankings": rankings}
+
+
+def take_strict_snapshot(
+    store: RankingStore, lotteries: Iterable[str], windows: Iterable[str]
+) -> Snapshot:
+    """Hash the exact bounded ranking inputs in the same transaction as aggregation."""
+    from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+    from lottolab.application.replay_official_ranking import aggregate_ranking
+    from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+
+    if getattr(store, "ranking_read_mode", None) != DrawReadMode.EXPERIMENT:
+        raise ValueError("strict snapshots require experiment read mode")
+    revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    rankings: dict[str, Items] = {}
+    fingerprints: dict[str, str] = {}
+    bounds: dict[str, int] = {}
+    for lottery in lotteries:
+        bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+        if bound is None:
+            raise ValueError("experiment read boundary unavailable")
+        bounds[lottery] = bound
+        names = {
+            (item.strategy_id, item.strategy_version or ""): item.display_name
+            for item in load_replay_strategy_inventory().items
+            if item.lottery_type.value == lottery
+        }
+        for window in windows:
+            name = f"{lottery}/{window}"
+            with store.official_ranking_snapshot(lottery, window) as (targets, cells, lineage):
+                cell_rows = list(cells)
+                payload = json.loads(
+                    json.dumps(
+                        {
+                            "targets": targets,
+                            "cells": cell_rows,
+                            "lineage": [dataclasses.asdict(row) for row in lineage],
+                        },
+                        default=str,
+                    )
+                )
+                encoded = json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+                ).encode()
+                fingerprints[name] = hashlib.sha256(encoded).hexdigest()
+                rankings[name] = aggregate_ranking(
+                    lottery,
+                    window,
+                    targets,
+                    iter(cell_rows),
+                    names,
+                    run_diagnostics=[],
+                    lineage_resolutions=lineage,
+                )
+    return {
+        "rankings": rankings,
+        "provenance": {
+            "version": 1,
+            "revision": revision,
+            "mode": "experiment",
+            "bounds": bounds,
+            "fingerprints": fingerprints,
+        },
+    }
 
 
 def _fields(items: Items) -> set[str]:
@@ -234,19 +344,226 @@ def _window_items(rankings: dict[str, Any], name: str) -> Items | None:
     return rankings[name]
 
 
+def _strict_identity(item: dict[str, Any]) -> tuple[StrategyKey, str]:
+    key = _strategy_key(item)
+    if not all(field in item for field in _IDENTITY_FIELDS):
+        raise ValueError("incomplete identity")
+    if not isinstance(item["strategy_id"], str) or not item["strategy_id"]:
+        raise ValueError("invalid strategy_id")
+    if not isinstance(item["strategy_version"], str):
+        raise ValueError("invalid strategy_version")
+    scope = {
+        field: item[field] for field in ("target_ids", "start_date", "end_date") if field in item
+    }
+    if "target_ids" in scope and (
+        not isinstance(scope["target_ids"], list)
+        or not all(isinstance(value, str) for value in cast(list[object], scope["target_ids"]))
+    ):
+        raise ValueError("invalid target_ids")
+    for field in ("start_date", "end_date"):
+        if field in scope and scope[field] is not None and not isinstance(scope[field], str):
+            raise ValueError(f"invalid {field}")
+    return key, json.dumps(scope, sort_keys=True, separators=(",", ":"))
+
+
+def _strict_rows(items: Items, name: str) -> dict[tuple[StrategyKey, str], dict[str, Any]]:
+    lottery, separator, window = name.partition("/")
+    if not lottery or not separator or not window or "/" in window:
+        raise ValueError("expected lottery/window")
+    result: dict[tuple[StrategyKey, str], dict[str, Any]] = {}
+    for item in items:
+        if item.get("lottery_type", lottery) != lottery or item.get("window", window) != window:
+            raise ValueError("lottery/window mismatch")
+        key = _strict_identity(item)
+        if key in result:
+            raise ValueError("duplicate identity")
+        for field in ("successes", "evaluated", "missing"):
+            value = item.get(field)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid {field} for {_label(key[0])}")
+        for field in (
+            "rate",
+            "baseline",
+            "delta",
+            "exact_expectation",
+            "structural_gain",
+            "predictive_gain",
+        ):
+            value = item.get(field)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                raise ValueError(f"invalid {field} for {_label(key[0])}")
+        rank = item.get("rank")
+        if "rank" not in item or (rank is not None and (type(rank) is not int or rank < 1)):
+            raise ValueError(f"invalid rank for {_label(key[0])}")
+        if "rate" not in item:
+            raise ValueError(f"missing rate for {_label(key[0])}")
+        result[key] = item
+    return result
+
+
+def _arithmetic_errors(item: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    successes, evaluated, rate = item["successes"], item["evaluated"], item["rate"]
+    if successes > evaluated:
+        errors.append("successes > evaluated")
+    for field in ("baseline", "exact_expectation"):
+        value = item.get(field)
+        if value is not None and not 0 <= value <= 1:
+            errors.append(f"{field} out of range")
+    if rate is not None and (
+        not 0 <= rate <= 1
+        or evaluated == 0
+        or not math.isclose(rate, successes / evaluated, rel_tol=1e-9, abs_tol=1e-9)
+    ):
+        errors.append("rate != successes / evaluated")
+    for field, left, right in (
+        ("delta", "rate", "baseline"),
+        ("structural_gain", "exact_expectation", "baseline"),
+        ("predictive_gain", "rate", "exact_expectation"),
+    ):
+        value, a, b = item.get(field), item.get(left), item.get(right)
+        if (
+            value is not None
+            and a is not None
+            and b is not None
+            and not math.isclose(value, a - b, rel_tol=1e-9, abs_tol=1e-9)
+        ):
+            errors.append(f"{field} != {left} - {right}")
+    return errors
+
+
+def _strict_window(name: str, before: Items, after: Items) -> tuple[int, list[str]]:
+    try:
+        old, new = _strict_rows(before, name), _strict_rows(after, name)
+    except (TypeError, ValueError) as exc:
+        return 2, [f"{name}: NOT COMPARABLE: {exc}"]
+    lines = [
+        f"{name}: valid ranks {sum(x['rank'] is not None for x in old.values())} -> "
+        f"{sum(x['rank'] is not None for x in new.values())}"
+    ]
+    lines.append(f"{name}: base {_rate_summary(before)[1]}; new {_rate_summary(after)[1]}")
+    if not old or not any(x["rank"] is not None for x in old.values()):
+        return 2, [*lines, f"{name}: NOT COMPARABLE: no valid baseline comparison"]
+    code = 0
+    if list(old) != list(new):
+        lines.append(f"{name}: rank order changed")
+        code = 1
+    old_fields, new_fields = _fields(before), _fields(after)
+    for field in sorted(new_fields - old_fields):
+        lines.append(f"  field added: {field}")
+    for field in sorted(old_fields - new_fields):
+        lines.append(f"  field removed: {field}")
+    for key in old.keys() - new.keys():
+        lines.append(f"  lost identity: {_label(key[0])} range={key[1]}")
+        code = 1
+    for key in new.keys() - old.keys():
+        lines.append(f"  added identity: {_label(key[0])} range={key[1]}")
+        code = 1
+    if not any(old[key]["rank"] is not None for key in old.keys() & new.keys()):
+        lines.append(f"{name}: NOT COMPARABLE: no shared valid baseline identity")
+        code = 2
+    for key in old.keys() & new.keys():
+        a, b = old[key], new[key]
+        absent = object()
+        changed = [
+            field
+            for field in sorted(old_fields | new_fields)
+            if _field_changed(a.get(field, absent), b.get(field, absent))
+        ]
+        if changed:
+            lines.append(f"  {_label(key[0])} range={key[1]} changed: {', '.join(changed)}")
+        errors = _arithmetic_errors(b)
+        if _arithmetic_errors(a):
+            lines.append(
+                f"  NOT COMPARABLE: {_label(key[0])} range={key[1]} invalid baseline arithmetic"
+            )
+            code = 2
+        for field in (
+            "rank",
+            "rate",
+            "baseline",
+            "delta",
+            "exact_expectation",
+            "structural_gain",
+            "predictive_gain",
+        ):
+            if a.get(field) is not None and b.get(field) is None:
+                errors.append(f"{field} became null")
+        if a["rank"] is not None and b["rank"] is not None and a["rank"] != b["rank"]:
+            errors.append("rank changed")
+        if b["evaluated"] < a["evaluated"]:
+            errors.append("evaluated decreased")
+        if b["missing"] > a["missing"]:
+            errors.append("missing increased")
+        if a["rate"] is not None and b["rate"] is not None and b["rate"] < a["rate"]:
+            errors.append("rate decreased")
+        if errors:
+            lines.append(
+                f"  FAIL: {_label(key[0])} range={key[1]}: {', '.join(errors)}; "
+                f"reason={b.get('unknown_reason')!r}"
+            )
+            code = max(code, 1)
+    return code, lines
+
+
+def _strict_provenance(base: Snapshot, new: Snapshot) -> str | None:
+    a, b = base.get("provenance"), new.get("provenance")
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return "missing provenance"
+    names = set(base["rankings"])
+    for p in (cast(dict[str, Any], a), cast(dict[str, Any], b)):
+        if p.get("version") != 1 or p.get("mode") != "experiment":
+            return "invalid provenance or read mode"
+        if not isinstance(p.get("revision"), str) or not re.fullmatch(
+            r"[0-9a-f]{40}", p["revision"]
+        ):
+            return "missing revision"
+        hashes = p.get("fingerprints")
+        if (
+            not isinstance(hashes, dict)
+            or set(cast(dict[str, Any], hashes)) != names
+            or not all(
+                isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x)
+                for x in cast(dict[str, Any], hashes).values()
+            )
+        ):
+            return "invalid data fingerprints"
+        bounds = p.get("bounds")
+        if (
+            not isinstance(bounds, dict)
+            or set(cast(dict[str, Any], bounds)) != {n.partition("/")[0] for n in names}
+            or not all(type(x) is int and x > 0 for x in cast(dict[str, Any], bounds).values())
+        ):
+            return "invalid read boundaries"
+    if a["bounds"] != b["bounds"] or a["fingerprints"] != b["fingerprints"]:
+        return "data or read boundaries differ"
+    return None
+
+
 def compare_snapshots(
-    base: Snapshot, new: Snapshot, *, require_rate: bool = False
+    base: Snapshot, new: Snapshot, *, require_rate: bool = False, strict: bool = False
 ) -> tuple[int, list[str]]:
     """Compare each window independently. Incomparability takes precedence over rank changes."""
-    if not all(isinstance(s.get("rankings"), dict) for s in (base, new)):
+    if not all(
+        isinstance(cast(object, s), dict) and isinstance(s.get("rankings"), dict)
+        for s in (base, new)
+    ):
         return 2, ["missing or invalid rankings"]
     base_rankings: dict[str, Any] = base["rankings"]
     new_rankings: dict[str, Any] = new["rankings"]
+    if not all(isinstance(cast(object, name), str) for name in (*base_rankings, *new_rankings)):
+        return 2, ["invalid ranking window names"]
     lines: list[str] = []
     code = 0
     missing = sorted(base_rankings.keys() ^ new_rankings.keys())
     if missing:
         lines.append(f"snapshots cover different rankings: {', '.join(missing)}")
+    if strict and not missing:
+        reason = _strict_provenance(base, new)
+        if reason:
+            return 2, [f"NOT COMPARABLE: {reason}"]
+        if not base_rankings:
+            return 2, ["NOT COMPARABLE: no ranking windows"]
     if require_rate and not new_rankings:
         lines.append("new snapshot has no ranking windows: exit=2")
         code = 2
@@ -262,7 +579,11 @@ def compare_snapshots(
             window_code = 2
             lines.append(f"{name}: missing window in {'base' if before is None else 'new'}")
         else:
-            window_code, details = _compare_window(name, before, after)
+            window_code, details = (
+                _strict_window(name, before, after)
+                if strict
+                else _compare_window(name, before, after)
+            )
             lines.extend(details)
         if require_rate:
             valid, summary = _rate_summary(after)
@@ -281,6 +602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     snapshot.add_argument("--out", type=Path, required=True)
     snapshot.add_argument("--lottery", choices=LOTTERIES, action="append")
     snapshot.add_argument("--window", choices=WINDOWS, action="append")
+    snapshot.add_argument("--strict", action="store_true", help="record bounded input provenance")
     compare = commands.add_parser("compare", help="compare two snapshots")
     compare.add_argument(
         "--require-rate",
@@ -289,6 +611,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     compare.add_argument("base", type=Path)
     compare.add_argument("new", type=Path)
+    compare.add_argument(
+        "--strict", action="store_true", help="require same bounded data and check regressions"
+    )
     args = parser.parse_args(argv)
     if args.command == "snapshot":
         from lottolab.infrastructure.persistence.replay_backfill_store import (
@@ -298,9 +623,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         database = args.db.expanduser().resolve()
         if not database.is_file():
             raise SystemExit(f"database not found: {database}")
-        _refuse_official_database(database)
-        store = SQLiteBackfillStore(database, read_only=True)
-        result = take_snapshot(store, args.lottery or LOTTERIES, args.window or ("FULL",))
+        try:
+            _refuse_official_database(database)
+        except SystemExit as exc:
+            if not args.strict:
+                raise
+            print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
+            return 2
+        if args.strict:
+            if not args.window:
+                print("NOT COMPARABLE: --strict requires an explicit --window", file=sys.stderr)
+                return 2
+            from lottolab.application.holdout.promotion import DrawReadMode
+
+            store = SQLiteBackfillStore(
+                database, read_only=True, ranking_read_mode=DrawReadMode.EXPERIMENT
+            )
+            try:
+                result = take_strict_snapshot(store, args.lottery or LOTTERIES, args.window)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
+                return 2
+        else:
+            store = SQLiteBackfillStore(database, read_only=True)
+            result = take_snapshot(store, args.lottery or LOTTERIES, args.window or ("FULL",))
         args.out.write_text(json.dumps(result, indent=2, sort_keys=True, default=str) + "\n")
         print(f"wrote {args.out} ({len(result['rankings'])} rankings)")
         return 0
@@ -312,12 +658,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"NOT COMPARABLE: cannot read snapshot: {exc}", file=sys.stderr)
         return 2
-    code, lines = compare_snapshots(base, new, require_rate=args.require_rate)
+    code, lines = compare_snapshots(base, new, require_rate=args.require_rate, strict=args.strict)
     print("\n".join(lines))
     failure = "NOT COMPARABLE"
     if args.require_rate:
         failure += " OR REQUIRED RATE UNAVAILABLE"
-    print({0: "OK: rank order identical", 1: "RANK ORDER CHANGED", 2: failure}[code])
+    if args.strict:
+        print({0: "OK: strict comparison passed", 1: "STRICT COMPARISON FAILED", 2: failure}[code])
+    else:
+        print({0: "OK: rank order identical", 1: "RANK ORDER CHANGED", 2: failure}[code])
     return code
 
 

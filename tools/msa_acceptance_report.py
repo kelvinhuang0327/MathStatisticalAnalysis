@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -170,8 +171,13 @@ def structural_section(variants: Iterable[Item], unsupported: Iterable[Item]) ->
     return lines
 
 
-def comparison_section(code: int, lines: Sequence[str]) -> list[str]:
-    verdict = {0: "排名順序與基準相同", 1: "排名順序有變動", 2: "無法比較"}[code]
+def comparison_section(code: int, lines: Sequence[str], *, strict: bool = False) -> list[str]:
+    verdicts = (
+        {0: "比較通過", 1: "比較未通過", 2: "無法比較"}
+        if strict
+        else {0: "排名順序與基準相同", 1: "排名順序有變動", 2: "無法比較"}
+    )
+    verdict = verdicts[code]
     return ["## 與基準快照比較", "", f"結論:{verdict}", "", "```", *lines, "```", ""]
 
 
@@ -181,6 +187,7 @@ def build_report(
     snapshot: acceptance.Snapshot,
     structural: dict[str, Any] | None,
     comparison: tuple[int, list[str]] | None,
+    strict: bool = False,
 ) -> str:
     rankings = cast(dict[str, list[Item]], snapshot["rankings"])
     lines = ["# 真實資料驗收報告", "", f"資料庫複本:`{database}`(唯讀)", ""]
@@ -194,7 +201,9 @@ def build_report(
         )
     lines.append("")
     if comparison is not None:
-        lines.extend(comparison_section(*comparison))
+        lines.extend(comparison_section(*comparison, strict=strict))
+    else:
+        lines.extend(["## 與基準快照比較", "", "已產出\uff0c未比較", ""])
     for name in sorted(rankings):
         lines.extend(ranking_section(name, rankings[name]))
     if structural is not None:
@@ -238,37 +247,73 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base", type=Path, help="snapshot.json from a main checkout")
     parser.add_argument("--lottery", choices=acceptance.LOTTERIES, action="append")
     parser.add_argument("--window", choices=acceptance.WINDOWS, action="append")
+    parser.add_argument("--strict", action="store_true", help="compare bounded data strictly")
     parser.add_argument(
         "--skip-structural", action="store_true", help="leave out the Big Lotto layout table"
     )
     args = parser.parse_args(argv)
 
+    if args.strict and not args.window:
+        print("NOT COMPARABLE: --strict requires an explicit --window", file=sys.stderr)
+        return 2
+
     database = cast(Path, args.db).expanduser().resolve()
     if not database.is_file():
         print(f"error: database not found: {database}", file=sys.stderr)
         return 2
-    acceptance._refuse_official_database(database)  # pyright: ignore[reportPrivateUsage]
+    try:
+        acceptance._refuse_official_database(database)  # pyright: ignore[reportPrivateUsage]
+    except SystemExit as exc:
+        if not args.strict:
+            raise
+        print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
+        return 2
     base: acceptance.Snapshot | None = None
     if args.base is not None:
         try:
             base = json.loads(cast(Path, args.base).read_text(encoding="utf-8"))
+            if not isinstance(base, dict):
+                raise ValueError("base snapshot must be a JSON object")
         except (OSError, ValueError) as exc:
             print(f"error: cannot read base snapshot: {exc}", file=sys.stderr)
             return 2
 
     from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 
-    store = SQLiteBackfillStore(database, read_only=True)
+    if args.strict:
+        from lottolab.application.holdout.promotion import DrawReadMode
+
+        store = SQLiteBackfillStore(
+            database, read_only=True, ranking_read_mode=DrawReadMode.EXPERIMENT
+        )
+    else:
+        store = SQLiteBackfillStore(database, read_only=True)
     lotteries = cast(list[str] | None, args.lottery) or list(acceptance.LOTTERIES)
     windows = cast(list[str] | None, args.window) or list(acceptance.WINDOWS)
-    snapshot = acceptance.take_snapshot(store, lotteries, windows)
+    try:
+        snapshot = (
+            acceptance.take_strict_snapshot(store, lotteries, windows)
+            if args.strict
+            else acceptance.take_snapshot(store, lotteries, windows)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if not args.strict:
+            raise
+        print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
+        return 2
     snapshot = cast(acceptance.Snapshot, json.loads(json.dumps(snapshot, default=str)))
     structural = (
         None
         if args.skip_structural or "BIG_LOTTO" not in lotteries
         else structural_payload(database)
     )
-    comparison = None if base is None else acceptance.compare_snapshots(base, snapshot)
+    comparison = (
+        (2, ["已產出\uff0c未比較", "NOT COMPARABLE: strict comparison requires --base"])
+        if args.strict and base is None
+        else None
+        if base is None
+        else acceptance.compare_snapshots(base, snapshot, strict=args.strict)
+    )
 
     out_dir = cast(Path, args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -276,7 +321,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     report = build_report(
-        database=str(database), snapshot=snapshot, structural=structural, comparison=comparison
+        database=str(database),
+        snapshot=snapshot,
+        structural=structural,
+        comparison=comparison,
+        strict=args.strict,
     )
     (out_dir / "report.md").write_text(report + "\n", encoding="utf-8")
     print(f"wrote {out_dir / 'report.md'} and {out_dir / 'snapshot.json'}")

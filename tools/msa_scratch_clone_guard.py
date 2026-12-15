@@ -1065,6 +1065,7 @@ def scan_holders(
     check_pid = pid_checker or _pid_alive
     check_lsof = lsof_checker or _lsof_clear
     check_lsof_status = lsof_status_checker or lsof_status
+    # The shared lsof helper creates its open sentinel under this validated scratch root.
     root_device = root.lstat().st_dev
     requested_list = Path(delete_list_path) if delete_list_path is not None else None
     list_path = _validate_delete_list_path(root, requested_list)

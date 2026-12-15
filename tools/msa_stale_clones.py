@@ -440,19 +440,7 @@ def _lsof_status(
     target_realpaths: dict[Path, str] = {}
     target_signatures: dict[Path, tuple[int, int]] = {}
     try:
-        output_metadata = output_dir.lstat()
-        if stat.S_ISLNK(output_metadata.st_mode) or not stat.S_ISDIR(output_metadata.st_mode):
-            return _unknown_lsof_results(targets, "lsof 哨兵目錄不是一般目錄")
         for path in targets:
-            metadata = path.lstat()
-            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-                return _unknown_lsof_results(
-                    targets, f"lsof 目標不是一般非連結檔案：{path}"
-                )
-            if metadata.st_dev != output_metadata.st_dev:
-                return _unknown_lsof_results(
-                    targets, f"lsof 目標與正向哨兵不在同一磁碟區：{path}"
-                )
             target_realpaths[path] = str(path.resolve(strict=True))
             info = path.stat()
             target_signatures[path] = (info.st_dev, info.st_ino)
@@ -467,10 +455,6 @@ def _lsof_status(
             mode="w+b", prefix=".msa-lsof-sentinel-", dir=output_dir, delete=False
         ) as sentinel:
             sentinel_path = Path(sentinel.name)
-            if sentinel_path.stat().st_dev != output_metadata.st_dev:
-                return _unknown_lsof_results(
-                    targets, "lsof 正向哨兵與目標不在同一磁碟區"
-                )
             sentinel_realpath = str(sentinel_path.resolve(strict=True))
             args = ["lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())]
 

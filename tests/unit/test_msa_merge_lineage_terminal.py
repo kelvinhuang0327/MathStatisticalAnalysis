@@ -5,9 +5,12 @@ selection-window evidence; earlier executions are retired identity-only."""
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -142,6 +145,32 @@ def _seed_prior_and_terminal(connection: sqlite3.Connection, strategy_id: str = 
         execution_version="exec-new",
         strategy_id=strategy_id,
     )
+
+
+def _make_advanced_terminal_clone(target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    evidence = target.parent / "lineage-terminal-evidence"
+    connection = _connection()
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        _seed_run(
+            connection,
+            run_id="run-later",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-later",
+        )
+        connection.commit()
+        destination = sqlite3.connect(target)
+        try:
+            connection.backup(destination)
+        finally:
+            destination.close()
+    finally:
+        connection.close()
 
 
 def test_85_cohorts_preview_all_chainable(tmp_path: Path) -> None:
@@ -416,7 +445,9 @@ def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
         connection.close()
 
 
-def test_newer_incomplete_execution_does_not_advance_existing_terminal(tmp_path: Path) -> None:
+def test_newer_incomplete_execution_does_not_advance_existing_terminal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     connection = _connection()
     evidence = tmp_path / "evidence"
     try:
@@ -446,6 +477,15 @@ def test_newer_incomplete_execution_does_not_advance_existing_terminal(tmp_path:
         assert candidate.superseded_terminal is None
         assert candidate.effective_execution_version == "exec-new"
         assert [prior.execution_version for prior in candidate.priors] == ["exec-incomplete"]
+        merge_module._print_terminal_plan(plan)
+        rendered = capsys.readouterr().out
+        assert "KEEP-EXISTING DAILY_539|multi|v1|exec-new" in rendered
+        assert "EFFECTIVE DAILY_539|multi|v1|exec-new" in rendered
+        assert "SUPERSEDE " not in rendered
+        repeated = plan_terminal_evidence_chains(connection, evidence)
+        assert merge_module._terminal_plan_identity(
+            repeated
+        ) == merge_module._terminal_plan_identity(plan)
 
         connection.execute("BEGIN IMMEDIATE")
         record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
@@ -592,6 +632,130 @@ def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
 
     with pytest.raises(SystemExit):
         merge_module.main(["--terminal-evidence-only"])
+
+
+def test_cli_preview_displays_superseded_terminal_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    _make_advanced_terminal_clone(target)
+
+    def freshness_pass(
+        _name: str,
+        _argv: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del _name, _argv, repo_path, stdout, stderr
+        return 0
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+
+    def allow_synthetic_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        merge_module, "is_project_scratch_database_boundary", allow_synthetic_scratch
+    )
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    result = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--terminal-evidence-only",
+            "--clone-target",
+            str(target),
+        ]
+    )
+
+    assert result == 0
+    rendered = capsys.readouterr().out
+    assert "SUPERSEDE DAILY_539|multi|v1|exec-new->exec-later|run=run-later|sha256=" in rendered
+    assert "EFFECTIVE DAILY_539|multi|v1|exec-later" in rendered
+    assert "Preview only; no database or evidence files were written." in rendered
+
+
+def test_locked_plan_rejects_superseded_terminal_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    _make_advanced_terminal_clone(target)
+    actual_plan = merge_module.plan_terminal_evidence_chains
+    identities: list[tuple[object, ...]] = []
+    calls = 0
+
+    def plan_with_old_tip_drift(connection: sqlite3.Connection, evidence: Path):
+        nonlocal calls
+        plan = actual_plan(connection, evidence)
+        if calls == 0:
+            identities.append(merge_module._terminal_plan_identity(plan))
+        else:
+            changed = replace(plan.candidates[0], superseded_terminal="exec-drifted")
+            plan = replace(plan, candidates=(changed, *plan.candidates[1:]))
+            identities.append(merge_module._terminal_plan_identity(plan))
+        calls += 1
+        return plan
+
+    monkeypatch.setattr(merge_module, "plan_terminal_evidence_chains", plan_with_old_tip_drift)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+
+    def allow_synthetic_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        merge_module, "is_project_scratch_database_boundary", allow_synthetic_scratch
+    )
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    def no_recovery_needed(_target: Path, _lease: Path | None = None) -> None:
+        return None
+
+    @contextmanager
+    def no_lease(_path: Path, _task_id: str) -> Generator[None]:
+        yield
+
+    @contextmanager
+    def no_writer_lock(_target: Path) -> Generator[None]:
+        yield
+
+    def backup_must_not_run(
+        _target: Path,
+        _backup: Path,
+        *,
+        workload_bytes: int = 0,
+        preserve_failed: bool = False,
+    ) -> merge_module.BackupArtifact:
+        del _target, _backup, workload_bytes, preserve_failed
+        pytest.fail("backup must not run after plan drift")
+
+    class InteractiveInput(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def confirm_yes(_prompt: str = "") -> str:
+        return "y"
+
+    monkeypatch.setattr(merge_module, "_check_recovery_needed", no_recovery_needed)
+    monkeypatch.setattr(merge_module, "_lease", no_lease)
+    monkeypatch.setattr(merge_module, "_acquire_writer_lock", no_writer_lock)
+    monkeypatch.setattr(merge_module.sys, "stdin", InteractiveInput())
+    monkeypatch.setattr("builtins.input", confirm_yes)
+    monkeypatch.setattr(merge_module, "_backup", backup_must_not_run)
+
+    with pytest.raises(ValueError, match="terminal-evidence plan changed after confirmation"):
+        merge_module._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+
+    assert calls == 2
+    assert len(identities) == 2
+    assert identities[0] != identities[1]
+    assert not list(target.parent.glob("*.pre-lineage-terminal.sqlite3"))
 
 
 def test_mismatched_retirement_edge_is_refused() -> None:

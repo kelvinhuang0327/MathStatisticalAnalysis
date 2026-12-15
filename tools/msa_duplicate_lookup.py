@@ -10,12 +10,23 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import field as dataclass_field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol, cast
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+_LOOKBACK_DAYS = 7
+_MAX_OWNER_BYTES = 65_536
+_TAIPEI = ZoneInfo("Asia/Taipei")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_COMPONENT_PREFIXES = ("branch-", "goal-", "pr-")
 
 
 class CommandResult(Protocol):
@@ -48,6 +59,11 @@ def _parser() -> argparse.ArgumentParser:
         description=__doc__, allow_abbrev=False, prog="msa_duplicate_lookup.py"
     )
     parser.add_argument("--guard", required=True, help="absolute path to an existing guard")
+    parser.add_argument(
+        "--continuations",
+        action="store_true",
+        help="show the bounded local continuation chain without querying GitHub",
+    )
     return parser
 
 
@@ -133,6 +149,738 @@ def _valid_guard_location(guard_value: str, main_checkout: Path) -> tuple[Path, 
 class GuardMetadata:
     values: dict[str, str | int | None]
     errors: tuple[str, ...]
+
+
+@dataclass
+class ContinuationNode:
+    code: str
+    root_name: str
+    created_at: str | None
+    branch: str | None
+    pr: int | None
+    continued_from: str | None
+    parent_reason: str | None
+    goal_normalized: str | None
+    released: bool | None
+    path: Path
+    issues: list[str]
+    parent: ContinuationNode | None = None
+    children: list[ContinuationNode] = dataclass_field(
+        default_factory=lambda: list[ContinuationNode]()
+    )
+
+
+@dataclass(frozen=True)
+class ContinuationScan:
+    nodes: tuple[ContinuationNode, ...]
+    errors: tuple[str, ...]
+    start: datetime
+    end: datetime
+
+
+def _normalize_goal(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+
+
+def _safe_component(value: str) -> bool:
+    return bool(value) and value not in {".", ".."} and not any(
+        char in value for char in ("/", "\\", "\0")
+    )
+
+
+def _guard_root_names(now: datetime) -> tuple[str, ...]:
+    today = now.astimezone(ZoneInfo("Asia/Taipei")).date()
+    names = [f"run-guard-{today:%Y%m%d}"]
+    for offset in range(7):
+        day = today - timedelta(days=offset)
+        names.extend((f"run-guard-{day:%Y%m%d}", f"run-guard-{day:%Y-%m-%d}"))
+    return tuple(dict.fromkeys(names))
+
+
+def _guard_root_date(name: str) -> datetime | None:
+    match = re.fullmatch(r"run-guard-(\d{8}|\d{4}-\d{2}-\d{2})", name)
+    if match is None:
+        return None
+    value = match.group(1)
+    fmt = "%Y%m%d" if len(value) == 8 else "%Y-%m-%d"
+    try:
+        return datetime.strptime(value, fmt)
+    except ValueError:
+        return None
+
+
+def _secure_dir(parent_fd: int, name: str) -> int:
+    if not _safe_component(name) or not _NOFOLLOW or not _DIRECTORY:
+        raise OSError(f"cannot safely open guard directory: {name}")
+    return os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=parent_fd)
+
+
+def _read_owner_at(directory_fd: int) -> tuple[dict[str, object] | None, str | None]:
+    try:
+        descriptor = os.open(
+            "owner.json",
+            os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=directory_fd,
+        )
+    except FileNotFoundError:
+        return None, "owner.json is missing"
+    except OSError as exc:
+        return None, f"owner.json cannot be opened safely: {exc}"
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            return None, "owner.json is not a regular file"
+        if before.st_size > 65_536:
+            return None, "owner.json exceeds 64 KiB"
+        chunks: list[bytes] = []
+        total = 0
+        while total <= 65_536:
+            chunk = os.read(descriptor, min(8192, 65_537 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        after = os.fstat(descriptor)
+        linked = os.stat("owner.json", dir_fd=directory_fd, follow_symlinks=False)
+        before_id = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        after_id = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        if (
+            total > 65_536
+            or total != after.st_size
+            or before_id != after_id
+            or (linked.st_dev, linked.st_ino) != (after.st_dev, after.st_ino)
+        ):
+            return None, "owner.json changed while it was being read"
+    except OSError as exc:
+        return None, f"owner.json cannot be read safely: {exc}"
+    finally:
+        os.close(descriptor)
+    try:
+        payload: object = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        return None, f"owner.json is invalid: {exc}"
+    owner = _object_dict(payload)
+    if owner is None:
+        return None, "owner.json must be a JSON object"
+    return owner, None
+
+
+def _released_at(directory_fd: int) -> tuple[bool | None, str | None]:
+    try:
+        os.stat("RELEASED", dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return None, f"RELEASED state is unreadable: {exc}"
+    return True, None
+
+
+def _owner_node(
+    owner: dict[str, object], code: str, root_name: str, path: Path
+) -> ContinuationNode:
+    issues: list[str] = []
+    created_value = owner.get("created_at")
+    created_at: str | None = None
+    if isinstance(created_value, str) and created_value.strip():
+        try:
+            parsed = datetime.fromisoformat(created_value)
+            if parsed.tzinfo is None:
+                raise ValueError("timezone missing")
+            created_at = created_value
+        except ValueError:
+            issues.append("created_at is invalid")
+    else:
+        issues.append("created_at is missing")
+
+    branch_value = owner.get("branch")
+    branch: str | None = None
+    if "branch" not in owner:
+        issues.append("branch is missing")
+    elif branch_value is not None:
+        if isinstance(branch_value, str) and branch_value.strip():
+            branch = branch_value
+        else:
+            issues.append("branch is invalid")
+
+    pr_value = owner.get("pr")
+    pr: int | None = None
+    if "pr" not in owner:
+        issues.append("pr is missing")
+    elif pr_value is not None:
+        if isinstance(pr_value, int) and not isinstance(pr_value, bool) and pr_value > 0:
+            pr = pr_value
+        else:
+            issues.append("pr is invalid")
+
+    parent_reason: str | None = None
+    continued_value: str | None = None
+    if "continued_from" not in owner:
+        parent_reason = "continued_from is missing"
+        issues.append(parent_reason)
+    elif owner["continued_from"] is not None:
+        value = owner["continued_from"]
+        if isinstance(value, str) and _safe_component(value):
+            continued_value = value
+        else:
+            parent_reason = "continued_from is invalid"
+            issues.append(parent_reason)
+
+    goal_value = owner.get("goal_normalized")
+    goal_raw = owner.get("goal_raw")
+    if goal_value is None:
+        goal_value = owner.get("goal")
+    if goal_value is None and isinstance(goal_raw, str):
+        goal_value = goal_raw
+    goal_normalized: str | None = None
+    if isinstance(goal_value, str):
+        goal_normalized = _normalize_goal(goal_value)
+        if not goal_normalized:
+            issues.append("goal normalization value is empty")
+    elif goal_value is not None:
+        issues.append("goal normalization value is invalid")
+    if (
+        isinstance(owner.get("goal_normalized"), str)
+        and isinstance(goal_raw, str)
+        and _normalize_goal(cast(str, owner["goal_normalized"])) != _normalize_goal(goal_raw)
+    ):
+        issues.append("goal_normalized conflicts with goal_raw")
+
+    return ContinuationNode(
+        code=code,
+        root_name=root_name,
+        created_at=created_at,
+        branch=branch,
+        pr=pr,
+        continued_from=continued_value,
+        parent_reason=parent_reason,
+        goal_normalized=goal_normalized,
+        released=None,
+        path=path,
+        issues=issues,
+    )
+
+
+def _node_signature(node: ContinuationNode) -> tuple[object, ...]:
+    return (
+        node.code,
+        node.created_at,
+        node.branch,
+        node.pr,
+        node.continued_from,
+        node.goal_normalized,
+    )
+
+
+def _scan_continuations(main_checkout: Path, now: datetime) -> ContinuationScan:
+    taipei = ZoneInfo("Asia/Taipei")
+    local_now = now.astimezone(taipei)
+    today = local_now.date()
+    root_names = _guard_root_names(local_now)
+    scratch_path = main_checkout / ".task-data" / "_scratch"
+    errors: list[str] = []
+    records: list[tuple[ContinuationNode, bool]] = []
+    released_codes: set[str] = set()
+    release_unknown: set[str] = set()
+    direct_codes: set[tuple[str, str]] = set()
+    root_uncertain = False
+    repo_fd: int | None = None
+    task_data_fd: int | None = None
+    scratch_fd: int | None = None
+    try:
+        repo_fd = os.open(main_checkout, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+        task_data_fd = _secure_dir(repo_fd, ".task-data")
+        scratch_fd = _secure_dir(task_data_fd, "_scratch")
+        scratch_before = sorted(os.listdir(scratch_fd))
+        for name in scratch_before:
+            if name.startswith("run-guard-") and _guard_root_date(name) is None:
+                errors.append(f"unsupported guard directory format: {scratch_path / name}")
+
+        for root_name in root_names:
+            root_path = scratch_path / root_name
+            try:
+                root_fd = _secure_dir(scratch_fd, root_name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(f"guard directory cannot be opened safely: {root_path} ({exc})")
+                root_uncertain = True
+                continue
+            try:
+                root_stat = os.fstat(root_fd)
+                before = sorted(os.listdir(root_fd))
+                for name in before:
+                    path = root_path / name
+                    if not _safe_component(name):
+                        errors.append(f"invalid guard entry name: {path}")
+                        continue
+                    is_component = name.startswith(_COMPONENT_PREFIXES)
+                    try:
+                        entry_fd = _secure_dir(root_fd, name)
+                    except OSError as exc:
+                        errors.append(f"guard entry cannot be opened safely: {path} ({exc})")
+                        if not is_component:
+                            release_unknown.add(name)
+                        continue
+                    entry_stat = os.fstat(entry_fd)
+                    owner, owner_error = _read_owner_at(entry_fd)
+                    owner_code = owner.get("code") if owner is not None else None
+                    is_direct = not is_component or owner_code == name
+                    if is_direct:
+                        direct_codes.add((root_name, name))
+                        marker, marker_error = _released_at(entry_fd)
+                        if marker_error is not None:
+                            errors.append(f"{marker_error}: {path}")
+                            release_unknown.add(name)
+                        elif marker:
+                            released_codes.add(name)
+                    if owner_error is not None:
+                        if not (is_component and owner_error == "owner.json is missing"):
+                            errors.append(f"{owner_error}: {path / 'owner.json'}")
+                    elif owner is not None:
+                        if not isinstance(owner_code, str) or not _safe_component(owner_code):
+                            errors.append(f"owner code is invalid: {path / 'owner.json'}")
+                        elif is_direct and owner_code != name:
+                            errors.append(
+                                f"owner code does not match directory: {path / 'owner.json'}"
+                            )
+                        else:
+                            records.append(
+                                (_owner_node(owner, owner_code, root_name, path), is_direct)
+                            )
+                    if is_component:
+                        claims_fd: int | None = None
+                        try:
+                            claims_fd = _secure_dir(entry_fd, "claims")
+                        except FileNotFoundError:
+                            if owner_error == "owner.json is missing":
+                                errors.append(f"component directory has no owner or claims: {path}")
+                        except OSError as exc:
+                            errors.append(
+                                "claims directory cannot be opened safely: "
+                                f"{path / 'claims'} ({exc})"
+                            )
+                        if claims_fd is not None:
+                            try:
+                                claims_stat = os.fstat(claims_fd)
+                                claims_before = sorted(os.listdir(claims_fd))
+                                for claim_name in claims_before:
+                                    claim_path = path / "claims" / claim_name
+                                    try:
+                                        claim_fd = _secure_dir(claims_fd, claim_name)
+                                    except OSError as exc:
+                                        errors.append(
+                                                "claim entry cannot be opened safely: "
+                                                f"{claim_path} ({exc})"
+                                        )
+                                        continue
+                                    claim_identity: tuple[int, int] | None = None
+                                    try:
+                                        claim_stat = os.fstat(claim_fd)
+                                        claim_identity = (claim_stat.st_dev, claim_stat.st_ino)
+                                        claim_owner, claim_error = _read_owner_at(claim_fd)
+                                        if claim_error is not None or claim_owner is None:
+                                            errors.append(
+                                                f"{claim_error or 'owner.json is unavailable'}: "
+                                                f"{claim_path / 'owner.json'}"
+                                            )
+                                            continue
+                                        claim_code = claim_owner.get("code")
+                                        if (
+                                            not isinstance(claim_code, str)
+                                            or claim_code != claim_name
+                                        ):
+                                            errors.append(
+                                                "claim code does not match directory: "
+                                                f"{claim_path / 'owner.json'}"
+                                            )
+                                            continue
+                                        records.append(
+                                            (
+                                                _owner_node(
+                                                    claim_owner, claim_code, root_name, claim_path
+                                                ),
+                                                False,
+                                            )
+                                        )
+                                    finally:
+                                        try:
+                                            linked_claim = os.stat(
+                                                claim_name,
+                                                dir_fd=claims_fd,
+                                                follow_symlinks=False,
+                                            )
+                                        except OSError as exc:
+                                            errors.append(
+                                                "claim entry changed while scanning: "
+                                                f"{claim_path} ({exc})"
+                                            )
+                                        else:
+                                            if claim_identity is None or (
+                                                linked_claim.st_dev,
+                                                linked_claim.st_ino,
+                                            ) != claim_identity:
+                                                errors.append(
+                                                    "claim entry was replaced while scanning: "
+                                                    f"{claim_path}"
+                                                )
+                                        os.close(claim_fd)
+                                if sorted(os.listdir(claims_fd)) != claims_before:
+                                    errors.append(
+                                        "claims directory changed while scanning: "
+                                        f"{path / 'claims'}"
+                                    )
+                                linked_claims = os.stat(
+                                    "claims", dir_fd=entry_fd, follow_symlinks=False
+                                )
+                                if (linked_claims.st_dev, linked_claims.st_ino) != (
+                                    claims_stat.st_dev,
+                                    claims_stat.st_ino,
+                                ):
+                                    errors.append(
+                                        "claims directory was replaced while scanning: "
+                                        f"{path / 'claims'}"
+                                    )
+                            except OSError as exc:
+                                errors.append(
+                                    "claims directory could not be fully scanned: "
+                                    f"{path / 'claims'} ({exc})"
+                                )
+                            finally:
+                                os.close(claims_fd)
+                    try:
+                        linked = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                        if (linked.st_dev, linked.st_ino) != (entry_stat.st_dev, entry_stat.st_ino):
+                            errors.append(f"guard entry was replaced while scanning: {path}")
+                    except OSError as exc:
+                        errors.append(f"guard entry changed while scanning: {path} ({exc})")
+                    finally:
+                        os.close(entry_fd)
+                after = sorted(os.listdir(root_fd))
+                if before != after:
+                    errors.append(f"guard directory changed while scanning: {root_path}")
+                linked_root = os.stat(root_name, dir_fd=scratch_fd, follow_symlinks=False)
+                if (linked_root.st_dev, linked_root.st_ino) != (root_stat.st_dev, root_stat.st_ino):
+                    errors.append(f"guard directory was replaced while scanning: {root_path}")
+            except OSError as exc:
+                errors.append(f"guard directory could not be fully scanned: {root_path} ({exc})")
+                root_uncertain = True
+            finally:
+                os.close(root_fd)
+
+        if sorted(os.listdir(scratch_fd)) != scratch_before:
+            errors.append(f"scratch guard roots changed while scanning: {scratch_path}")
+            root_uncertain = True
+        scratch_stat = os.fstat(scratch_fd)
+        task_stat = os.fstat(task_data_fd)
+        linked_scratch = os.stat("_scratch", dir_fd=task_data_fd, follow_symlinks=False)
+        linked_task = os.stat(".task-data", dir_fd=repo_fd, follow_symlinks=False)
+        if (linked_scratch.st_dev, linked_scratch.st_ino) != (
+            scratch_stat.st_dev,
+            scratch_stat.st_ino,
+        ) or (linked_task.st_dev, linked_task.st_ino) != (task_stat.st_dev, task_stat.st_ino):
+            errors.append(f"scratch guard root was replaced while scanning: {scratch_path}")
+            root_uncertain = True
+    except OSError as exc:
+        errors.append(f"guard root cannot be scanned safely: {scratch_path} ({exc})")
+        root_uncertain = True
+    finally:
+        for descriptor in (scratch_fd, task_data_fd, repo_fd):
+            if descriptor is not None:
+                os.close(descriptor)
+
+    # Multiple owner.json copies under branch/goal/PR indexes describe one code.
+    unique: dict[tuple[str, str, str], ContinuationNode] = {}
+    canonical: dict[tuple[str, str, str], bool] = {}
+    for node, is_direct in records:
+        key_time = node.created_at if node.created_at is not None else str(node.path)
+        key = (node.root_name, node.code, key_time)
+        prior = unique.get(key)
+        if prior is None:
+            unique[key] = node
+            canonical[key] = is_direct
+        elif _node_signature(prior) != _node_signature(node):
+            errors.append(f"conflicting owner copies for code {node.code}")
+            prior.issues.append("owner copies disagree")
+        elif is_direct and not canonical[key]:
+            prior.path = node.path
+            canonical[key] = True
+
+    nodes = list(unique.values())
+    by_code: dict[str, list[ContinuationNode]] = defaultdict(list)
+    for node in nodes:
+        by_code[node.code].append(node)
+        if node.parent_reason in {"continued_from is missing", "continued_from is invalid"}:
+            errors.append(f"{node.parent_reason}: {node.path / 'owner.json'}")
+        if (node.root_name, node.code) not in direct_codes:
+            node.issues.append("canonical code directory is missing")
+            errors.append(f"canonical code directory is missing for {node.code}")
+    for code, matches in by_code.items():
+        if len(matches) > 1:
+            errors.append(f"code has multiple guard paths in the 7-day window: {code}")
+            for node in matches:
+                node.issues.append("same code appears on multiple guard paths in the 7-day window")
+
+    for node in nodes:
+        if node.continued_from is None:
+            continue
+        parents = by_code.get(node.continued_from, [])
+        if len(parents) == 1:
+            node.parent = parents[0]
+            parents[0].children.append(node)
+        elif not parents:
+            node.parent_reason = f"parent {node.continued_from} not found within the 7-day window"
+            node.issues.append(node.parent_reason)
+            errors.append(node.parent_reason)
+        else:
+            node.parent_reason = f"parent {node.continued_from} has multiple matching paths"
+            node.issues.append(node.parent_reason)
+            errors.append(node.parent_reason)
+
+    state_done: set[Path] = set()
+    for start_node in nodes:
+        trail: list[ContinuationNode] = []
+        positions: dict[Path, int] = {}
+        current: ContinuationNode | None = start_node
+        while current is not None and current.path not in state_done:
+            if current.path in positions:
+                for cycle_node in trail[positions[current.path] :]:
+                    cycle_node.issues.append("continuation cycle detected")
+                errors.append("continuation cycle detected")
+                break
+            positions[current.path] = len(trail)
+            trail.append(current)
+            current = current.parent
+        state_done.update(node.path for node in trail)
+
+    for code, matches in by_code.items():
+        release_value: bool | None = (
+            None
+            if code in release_unknown or root_uncertain
+            else code in released_codes
+        )
+        for node in matches:
+            node.released = release_value
+            node.children.sort(
+                key=lambda child: (
+                    child.created_at or "",
+                    child.code,
+                    child.branch or "",
+                    str(child.path),
+                )
+            )
+    nodes.sort(
+        key=lambda node: (
+            node.created_at or "",
+            node.code,
+            node.branch or "",
+            str(node.path),
+        )
+    )
+    start = datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=taipei)
+    end = datetime.combine(today, datetime.max.time(), tzinfo=taipei)
+    return ContinuationScan(tuple(nodes), tuple(sorted(set(errors))), start, end)
+
+
+def _format_node(node: ContinuationNode) -> str:
+    branch = node.branch if node.branch is not None else "none"
+    pr = f"#{node.pr}" if node.pr is not None else "none"
+    target = node.goal_normalized if node.goal_normalized is not None else "none"
+    released = "yes" if node.released is True else "no" if node.released is False else "UNKNOWN"
+    created = node.created_at if node.created_at is not None else "UNKNOWN"
+    return (
+        f"{node.code} @ {created}; branch={branch}; PR={pr}; target={target}; "
+        f"released={released}; source={node.path}"
+    )
+
+
+def _error_summary(errors: tuple[str, ...]) -> tuple[str, ...]:
+    counts: dict[str, int] = {}
+    for error in errors:
+        if error.startswith("continued_from is missing"):
+            label = "continued_from is missing"
+        elif error.startswith("owner.json is missing"):
+            label = "owner.json is missing"
+        elif error.startswith("owner.json exceeds 64 KiB"):
+            label = "owner.json exceeds 64 KiB"
+        elif "multiple guard paths" in error:
+            label = "duplicate code paths"
+        elif "cannot be opened safely" in error or "not a regular file" in error:
+            label = "guard entry cannot be opened safely"
+        elif "changed while scanning" in error or "replaced while scanning" in error:
+            label = "guard data changed while scanning"
+        else:
+            label = "other invalid or incomplete records"
+        counts[label] = counts.get(label, 0) + 1
+    return tuple(f"{label}={counts[label]}" for label in sorted(counts))
+
+
+def _report_continuations(
+    guard_dir: Path, main_checkout: Path, now: datetime | None = None
+) -> tuple[ContinuationScan, dict[str, object] | None, tuple[str, ...]]:
+    local_now = now or datetime.now(ZoneInfo("Asia/Taipei"))
+    scan = _scan_continuations(main_checkout, local_now)
+    if guard_dir.parent.name not in _guard_root_names(local_now):
+        return scan, None, (
+            f"guard is outside the last 7 Taipei calendar days: {guard_dir}",
+        )
+    repo_fd: int | None = None
+    task_fd: int | None = None
+    scratch_fd: int | None = None
+    root_fd: int | None = None
+    guard_fd: int | None = None
+    owner: dict[str, object] | None = None
+    error: str | None = None
+    try:
+        repo_fd = os.open(main_checkout, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+        task_fd = _secure_dir(repo_fd, ".task-data")
+        scratch_fd = _secure_dir(task_fd, "_scratch")
+        root_fd = _secure_dir(scratch_fd, guard_dir.parent.name)
+        guard_fd = _secure_dir(root_fd, guard_dir.name)
+        owner, error = _read_owner_at(guard_fd)
+    except OSError as exc:
+        error = f"guard cannot be read safely: {exc}"
+    finally:
+        for descriptor in (guard_fd, root_fd, scratch_fd, task_fd, repo_fd):
+            if descriptor is not None:
+                os.close(descriptor)
+    reasons = list(scan.errors)
+    if error is not None:
+        reasons.append(f"{error}: {guard_dir / 'owner.json'}")
+    if owner is None:
+        return scan, None, tuple(sorted(set(reasons)))
+    code = owner.get("code")
+    if not isinstance(code, str) or not _safe_component(code):
+        reasons.append(f"selected owner code is invalid: {guard_dir / 'owner.json'}")
+        return scan, owner, tuple(sorted(set(reasons)))
+    matches = [
+        node
+        for node in scan.nodes
+        if node.code == code and node.root_name == guard_dir.parent.name
+    ]
+    if len(matches) != 1:
+        reasons.append(f"selected guard does not map to one node: {guard_dir / 'owner.json'}")
+        return scan, owner, tuple(sorted(set(reasons)))
+    selected = matches[0]
+    check = _owner_node(owner, code, guard_dir.parent.name, guard_dir)
+    if _node_signature(selected) != _node_signature(check):
+        reasons.append(f"selected owner changed while scanning: {guard_dir / 'owner.json'}")
+    values: dict[str, str | int | None] = {
+        "code": selected.code,
+        "branch": selected.branch,
+        "pr": selected.pr,
+        "goal": selected.goal_normalized,
+    }
+    identity_error = _guard_identity_error(guard_dir.name, GuardMetadata(values, ()))
+    if identity_error is not None:
+        reasons.append(f"{identity_error}: {guard_dir / 'owner.json'}")
+    reasons.extend(f"{issue}: {guard_dir / 'owner.json'}" for issue in check.issues)
+    return scan, owner, tuple(sorted(set(reasons)))
+
+
+def _print_continuation_report(
+    scan: ContinuationScan,
+    guard_dir: Path,
+    owner: dict[str, object] | None,
+    reasons: tuple[str, ...],
+) -> None:
+    all_reasons = [reason for reason in reasons if reason not in set(scan.errors)]
+    code = owner.get("code") if owner is not None else None
+    anchor = next(
+        (
+            node
+            for node in scan.nodes
+            if isinstance(code, str)
+            and node.code == code
+            and node.root_name == guard_dir.parent.name
+        ),
+        None,
+    )
+    if anchor is None:
+        all_reasons.append("selected guard does not map to one continuation node")
+
+    by_path = {node.path: node for node in scan.nodes}
+    family_root = anchor
+    related_paths: set[Path] = set()
+    cycle = False
+    if anchor is not None:
+        current: ContinuationNode | None = anchor
+        seen: set[Path] = set()
+        while current is not None and current.path not in seen:
+            seen.add(current.path)
+            related_paths.add(current.path)
+            family_root = current
+            current = current.parent
+        if current is not None:
+            cycle = True
+            all_reasons.append("continuation cycle detected")
+        pending = [family_root] if family_root is not None else [anchor]
+        expanded: set[Path] = set()
+        while pending:
+            node = pending.pop()
+            if node.path in expanded:
+                continue
+            expanded.add(node.path)
+            related_paths.add(node.path)
+            pending.extend(reversed(node.children))
+    ordered = sorted(
+        (by_path[path] for path in related_paths),
+        key=lambda node: (node.created_at or "", node.code, node.branch or "", str(node.path)),
+    )
+    for node in ordered:
+        all_reasons.extend(f"{issue}: {node.path / 'owner.json'}" for issue in node.issues)
+
+    print(
+        f"接手鏈（本機唯讀；臺北日期 {scan.start:%Y-%m-%d} 至 {scan.end:%Y-%m-%d}，7 日）："
+    )
+    print(f"起點：{_format_node(anchor)}" if anchor else f"起點：UNKNOWN；source={guard_dir}")
+    if anchor and anchor.parent:
+        print(f"起點父節點：{_format_node(anchor.parent)}")
+    elif anchor and anchor.parent_reason:
+        print(f"起點父節點：UNKNOWN（{anchor.parent_reason}）")
+    elif anchor:
+        print("起點父節點：無（owner 明確記錄 continued_from=null）")
+    print("父子關係：")
+    if ordered:
+        for node in ordered:
+            parent = node.parent.code if node.parent else (
+                f"UNKNOWN（{node.parent_reason}）" if node.parent_reason else "無"
+            )
+            print(f"  父={parent} -> 子={_format_node(node)}")
+    else:
+        print("  UNKNOWN（沒有可確認的節點）")
+    branches = [node for node in ordered if len(node.children) > 1]
+    print("分支：")
+    for node in branches:
+        print(f"  {node.code} -> {', '.join(child.code for child in node.children)}")
+    if not branches:
+        print("  無已確認的多子節點分歧")
+    leaves = [node for node in ordered if not node.children]
+    print("葉節點（僅表示本次可讀範圍內沒有已讀到的子節點）：")
+    for node in leaves:
+        print(f"  {_format_node(node)}")
+    if not leaves:
+        print("  UNKNOWN")
+
+    scan_summary = _error_summary(scan.errors)
+    unique_reasons = sorted(set(all_reasons))
+    state = (
+        "UNKNOWN"
+        if scan.errors or unique_reasons or cycle
+        else "DIVERGED"
+        if branches
+        else "KNOWN"
+    )
+    print(f"資料狀態：{state}")
+    if scan_summary:
+        print("掃描缺口（只列彙總；不完整記錄不視為沒有接手者）：")
+        for item in scan_summary:
+            print(f"  {item}")
+    if unique_reasons:
+        print("原因：")
+        for reason in unique_reasons:
+            print(f"  {reason}")
+    print("未查 GitHub；不以 PR 缺席推斷 BLOCKED，也不以 PID 或葉節點推斷執行狀態。")
 
 
 def _read_owner(guard_dir: Path) -> GuardMetadata:
@@ -392,7 +1140,14 @@ def _next_step(pr: dict[str, object] | None, reason: str) -> str:
     return "沿原任務線核對 PR 的後續驗收，不接手或釋放名額。"
 
 
-def run(guard_value: str, cwd: Path, runner: CommandRunner) -> int:
+def run(
+    guard_value: str,
+    cwd: Path,
+    runner: CommandRunner,
+    *,
+    continuations: bool = False,
+    now: datetime | None = None,
+) -> int:
     try:
         main_checkout = _main_checkout(cwd, runner)
         guard_dir, date_dir = _valid_guard_location(guard_value, main_checkout)
@@ -401,8 +1156,13 @@ def run(guard_value: str, cwd: Path, runner: CommandRunner) -> int:
         print("下一步：先沿可確認的原任務線定位，不接手。")
         return 0
 
-    metadata = _read_owner(guard_dir)
     print(f"Guard：{guard_dir}（{date_dir}）")
+    if continuations:
+        scan, owner, reasons = _report_continuations(guard_dir, main_checkout, now)
+        _print_continuation_report(scan, guard_dir, owner, reasons)
+        return 0
+
+    metadata = _read_owner(guard_dir)
     print("本機 owner.json 欄位：")
     for name in ("code", "created_at", "branch", "pr", "goal"):
         print(f"  {name}={metadata.values.get(name, 'UNKNOWN')}")
@@ -432,7 +1192,12 @@ def run(guard_value: str, cwd: Path, runner: CommandRunner) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        return run(args.guard, Path.cwd(), _subprocess_run)
+        return run(
+            args.guard,
+            Path.cwd(),
+            _subprocess_run,
+            continuations=args.continuations,
+        )
     except (OSError, ValueError) as exc:
         print(f"查詢失敗：{exc}", file=sys.stderr)
         return 1

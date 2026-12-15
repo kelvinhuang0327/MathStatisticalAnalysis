@@ -1,0 +1,439 @@
+# pyright: reportPrivateUsage=false
+"""Terminal-evidence lineage for multi-version replay cohorts (opt-in mode).
+
+``tools/msa_merge.py --chain-multi-version-cohorts --terminal-evidence-only``
+previews these decisions and writes them only after the Owner types ``y``.
+Without ``--terminal-evidence-only`` nothing here runs.
+
+The rule is the same as the default chain mode: **each strategy counts only its
+latest complete execution**. The ranking reads only that terminal execution, so
+only the terminal has to pass the existing selection-window evidence check (the
+exact stored run manifest covers the cohort, every target and embedded history
+is within the experiment selection end, and every cell of the version in that
+run is ``COMPLETE``). Earlier executions keep identity evidence only.
+
+* Versions are ordered by ``(complete, created_at, run_id)`` of one run: the
+  newest run that passes the selection-window evidence check when the version
+  has one, otherwise the version's newest run of any kind (identity metadata
+  only, no manifest, target, or result). The last version is the terminal; the
+  order never looks at a score. When every version has selection-window
+  evidence this is exactly the default chain mode's order.
+* An undecided cohort receives ACTIVATE for the terminal and one retirement edge
+  (``retired_execution_marker``) per earlier version.
+* A cohort whose explicit chain fails only because observed versions lie
+  outside it (``OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN``) keeps every
+  existing decision row. When the chain's effective version is the terminal,
+  each outside version receives a retirement edge; nothing else is written.
+* Every other cohort with a lineage decision is left alone.
+
+Evidence files never contain a draw number after the selection end, a winning
+number, or a score: the terminal's file is its stored manifest, which already
+passed the selection filter, and an earlier version's file holds only counts,
+selection-window flags, and run ordering metadata (the run id is hashed).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionCohortKey,
+    ExecutionLineageDecision,
+    RawExecutionDecisionRow,
+    _resolve_execution_group,
+    record_execution_lineage_decision,
+    resolve_execution_lineage_groups,
+    retired_execution_marker,
+    verify_execution_lineage_schema,
+)
+from tools.msa_merge_lineage_chain import (
+    ChainLink,
+    _latest_run_by_cohort,
+    _materialize,
+    _RunEvidence,
+)
+from tools.msa_merge_lineage_decisions import SkippedCohort
+from tools.msa_merge_lineage_decisions import (
+    _prepare_evidence_directory as prepare_evidence_directory,
+)
+
+PRIOR_IDENTITY_SCHEMA = "msa-terminal-evidence-prior-identity/1"
+DECISION_BASIS_TERMINAL = (
+    "Rule (terminal-evidence mode): each strategy counts only its latest complete "
+    "execution. This execution_version is the latest by completion and run creation time "
+    "and has complete selection-window evidence; source is the exact stored run manifest."
+)
+DECISION_BASIS_RETIRED = (
+    "Rule (terminal-evidence mode): each strategy counts only its latest complete "
+    "execution. This earlier execution_version is retired and never ranked; source is its "
+    "identity evidence (cell counts, selection-window flags, and run ordering metadata)."
+)
+EXISTING_REASON = "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
+
+_IN_SELECTION = (
+    "CASE WHEN typeof(target_draw_id)='text' AND length(target_draw_id) IN (8,9) "
+    "AND instr(target_draw_id,char(0))=0 AND target_draw_id NOT GLOB '*[^0-9]*' "
+    "AND CAST(target_draw_id AS INTEGER) BETWEEN 1 AND ? THEN 1 ELSE 0 END"
+)
+
+type RunKey = tuple[bool, str, str]
+
+
+@dataclass(frozen=True)
+class PriorIdentity:
+    execution_version: str
+    evidence_bytes: bytes
+    source_path: Path
+    source_sha256: str
+    cells: int
+    cells_within_selection: int
+
+
+@dataclass(frozen=True)
+class TerminalEvidenceCandidate:
+    cohort_key: ExecutionCohortKey
+    terminal: ChainLink
+    activate_terminal: bool  # False: an existing explicit chain already ends at the terminal
+    priors: tuple[PriorIdentity, ...]  # oldest first
+
+    @property
+    def effective_execution_version(self) -> str:
+        return self.terminal.execution_version
+
+
+@dataclass(frozen=True)
+class TerminalEvidencePlan:
+    candidates: tuple[TerminalEvidenceCandidate, ...]
+    skipped: tuple[SkippedCohort, ...]
+
+
+@dataclass(frozen=True)
+class _Scope:
+    versions: frozenset[str]  # versions ordered to find the terminal
+    existing_terminal: str | None  # effective version of an existing explicit chain
+
+
+def plan_terminal_evidence_chains(
+    connection: sqlite3.Connection, evidence_directory: Path
+) -> TerminalEvidencePlan:
+    """Plan terminal-evidence decisions for multi-version cohorts in one read snapshot."""
+    owns_snapshot = not connection.in_transaction
+    if owns_snapshot:
+        connection.execute("BEGIN")
+    try:
+        plan = _plan_in_snapshot(connection, evidence_directory)
+    except BaseException:
+        if owns_snapshot and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    if owns_snapshot:
+        connection.execute("COMMIT")
+    return plan
+
+
+def _plan_in_snapshot(
+    connection: sqlite3.Connection, evidence_directory: Path
+) -> TerminalEvidencePlan:
+    verify_execution_lineage_schema(connection)
+    versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
+    for lottery_type, strategy_id, strategy_version, execution_version in connection.execute(
+        "SELECT DISTINCT lottery_type,strategy_id,strategy_version,execution_version "
+        "FROM replay_backfill_cells"
+    ):
+        key = cast(ExecutionCohortKey, (lottery_type, strategy_id, strategy_version))
+        versions_by_cohort.setdefault(key, set()).add(cast(str, execution_version))
+    decisions: dict[ExecutionCohortKey, list[RawExecutionDecisionRow]] = {}
+    for row in connection.execute(
+        "SELECT decision_type,execution_version,replacement_execution_version,"
+        "decision_actor,decision_basis,source_locator,source_sha256,"
+        "lottery_type,strategy_id,strategy_version "
+        "FROM replay_backfill_execution_lineage"
+    ):
+        key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[7:10]))
+        decisions.setdefault(key, []).append(tuple(row[:7]))
+
+    skipped: list[SkippedCohort] = []
+    scopes: dict[ExecutionCohortKey, _Scope] = {}
+    for key, versions in sorted(versions_by_cohort.items()):
+        if len(versions) < 2:
+            continue
+        rows = decisions.get(key)
+        if not rows:
+            scopes[key] = _Scope(frozenset(versions), None)
+            continue
+        if _resolve_execution_group(key, versions, rows).reason != EXISTING_REASON:
+            skipped.append(SkippedCohort(key, "EXISTING_LINEAGE_DECISION"))
+            continue
+        # The same rows with nothing observed: the explicit chain on its own.
+        chain = _resolve_execution_group(key, set(), rows)
+        if chain.lineage_status != "RESOLVED" or chain.effective_execution_version is None:
+            skipped.append(SkippedCohort(key, "EXISTING_LINEAGE_DECISION"))
+            continue
+        retired = {
+            str(row[1])
+            for row in rows
+            if row[0] == "SUPERSEDE" and row[2] == retired_execution_marker(str(row[1]))
+        }
+        outside = versions - set(chain.lineage_execution_versions) - retired
+        scopes[key] = _Scope(
+            frozenset({*outside, chain.effective_execution_version}),
+            chain.effective_execution_version,
+        )
+
+    newest_runs: dict[tuple[ExecutionCohortKey, str], RunKey] = {}
+    evidence = _latest_run_by_cohort(connection, set(scopes), newest_runs)
+    bounds = {
+        game: draw_upper_bound(game, DrawReadMode.EXPERIMENT) for game in {key[0] for key in scopes}
+    }
+    candidates: list[TerminalEvidenceCandidate] = []
+    for key, scope in sorted(scopes.items()):
+        order_keys: dict[str, RunKey] = {}
+        for version in scope.versions:
+            selected = evidence.get((key, version))
+            run_key = (
+                (selected.complete, selected.created_at, selected.run_id)
+                if selected is not None
+                else newest_runs.get((key, version))
+            )
+            if run_key is not None:
+                order_keys[version] = run_key
+        if len(order_keys) != len(scope.versions):
+            skipped.append(SkippedCohort(key, "EXECUTION_VERSION_WITHOUT_RUN"))
+            continue
+        order = sorted(scope.versions, key=lambda v: (*order_keys[v], v))
+        terminal_version = order[-1]
+        if scope.existing_terminal is not None and terminal_version != scope.existing_terminal:
+            skipped.append(SkippedCohort(key, "EXISTING_TERMINAL_NOT_LATEST_EXECUTION"))
+            continue
+        terminal_run = evidence.get((key, terminal_version))
+        if terminal_run is None:
+            skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
+            continue
+        if not terminal_run.complete:
+            skipped.append(SkippedCohort(key, "NO_COMPLETE_EXECUTION"))
+            continue
+        before = order_keys[order[-2]]
+        if before[0] and before[1:] == (terminal_run.created_at, terminal_run.run_id):
+            skipped.append(SkippedCohort(key, "LATEST_COMPLETE_RUN_TIED"))
+            continue
+        bound = bounds[key[0]]
+        if bound is None:
+            skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
+            continue
+        terminal = _terminal_link(terminal_version, terminal_run, evidence_directory)
+        statistics = _version_statistics(connection, key, bound)
+        priors = tuple(
+            _prior_identity(
+                key,
+                version,
+                statistics.get(version, (0, 0, 0)),
+                bound=bound,
+                order_key=order_keys[version],
+                has_selection_evidence=(key, version) in evidence,
+                terminal=terminal,
+                evidence_directory=evidence_directory,
+            )
+            for version in order[:-1]
+        )
+        candidates.append(
+            TerminalEvidenceCandidate(
+                cohort_key=key,
+                terminal=terminal,
+                activate_terminal=scope.existing_terminal is None,
+                priors=priors,
+            )
+        )
+    skipped.sort(key=lambda item: item.cohort_key)
+    return TerminalEvidencePlan(tuple(candidates), tuple(skipped))
+
+
+def _terminal_link(
+    execution_version: str, run: _RunEvidence, evidence_directory: Path
+) -> ChainLink:
+    manifest_bytes = run.manifest_text.encode("utf-8")
+    run_digest = hashlib.sha256(run.run_id.encode("utf-8")).hexdigest()
+    return ChainLink(
+        execution_version=execution_version,
+        run_id=run.run_id,
+        run_created_at=run.created_at,
+        complete=run.complete,
+        manifest_bytes=manifest_bytes,
+        source_path=evidence_directory / f"run-manifest-{run_digest}.json",
+        source_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+    )
+
+
+def _version_statistics(
+    connection: sqlite3.Connection, key: ExecutionCohortKey, bound: int
+) -> dict[str, tuple[int, int, int]]:
+    """Cells, cells within the selection, and COMPLETE cells per version; counts only."""
+    rows = connection.execute(
+        "SELECT execution_version,COUNT(*),SUM(" + _IN_SELECTION + "),"
+        "SUM(CASE WHEN execution_status='COMPLETE' THEN 1 ELSE 0 END) "
+        "FROM replay_backfill_cells WHERE lottery_type=? AND strategy_id=? "
+        "AND strategy_version=? GROUP BY execution_version",
+        (bound, *key),
+    )
+    return {
+        cast(str, version): (int(cells), int(within), int(complete))
+        for version, cells, within, complete in rows
+    }
+
+
+def _prior_identity(
+    key: ExecutionCohortKey,
+    execution_version: str,
+    statistics: tuple[int, int, int],
+    *,
+    bound: int,
+    order_key: RunKey,
+    has_selection_evidence: bool,
+    terminal: ChainLink,
+    evidence_directory: Path,
+) -> PriorIdentity:
+    cells, within, complete_cells = statistics
+    complete, created_at, run_id = order_key
+    payload: object = json.loads(
+        json.dumps(
+            {
+                "schema": PRIOR_IDENTITY_SCHEMA,
+                "lottery_type": key[0],
+                "strategy_id": key[1],
+                "strategy_version": key[2],
+                "execution_version": execution_version,
+                "selection_end": bound,
+                "cells": cells,
+                "cells_within_selection": within,
+                "complete_cells": complete_cells,
+                "earliest_target_within_selection": within > 0,
+                "latest_target_within_selection": cells > 0 and within == cells,
+                "has_selection_window_run_evidence": has_selection_evidence,
+                "ordering_run": {
+                    "complete": complete,
+                    "created_at": created_at,
+                    "run_id_sha256": hashlib.sha256(run_id.encode("utf-8")).hexdigest(),
+                },
+                "terminal_execution_version": terminal.execution_version,
+                "terminal_run_manifest_sha256": terminal.source_sha256,
+            }
+        )
+    )
+    data = (
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    name = hashlib.sha256("\0".join((*key, execution_version)).encode("utf-8")).hexdigest()
+    return PriorIdentity(
+        execution_version=execution_version,
+        evidence_bytes=data,
+        source_path=evidence_directory / f"prior-identity-{name}.json",
+        source_sha256=hashlib.sha256(data).hexdigest(),
+        cells=cells,
+        cells_within_selection=within,
+    )
+
+
+def terminal_evidence_decisions(
+    candidate: TerminalEvidenceCandidate, *, decision_actor: str, timestamp: str
+) -> tuple[ExecutionLineageDecision, ...]:
+    """ACTIVATE for an undecided terminal, then one retirement edge per earlier version."""
+    lottery_type, strategy_id, strategy_version = candidate.cohort_key
+    decisions: list[ExecutionLineageDecision] = []
+    terminal = candidate.terminal
+    if candidate.activate_terminal:
+        decisions.append(
+            ExecutionLineageDecision(
+                decision_id=_decision_id(
+                    candidate.cohort_key, terminal.execution_version, "ACTIVATE"
+                ),
+                decision_type="ACTIVATE",
+                lottery_type=lottery_type,
+                strategy_id=strategy_id,
+                strategy_version=strategy_version,
+                execution_version=terminal.execution_version,
+                replacement_execution_version=None,
+                decision_actor=decision_actor,
+                decision_basis=DECISION_BASIS_TERMINAL,
+                source_locator=str(terminal.source_path),
+                source_sha256=terminal.source_sha256,
+                source_timestamp=timestamp,
+            )
+        )
+    for prior in candidate.priors:
+        decisions.append(
+            ExecutionLineageDecision(
+                decision_id=_decision_id(candidate.cohort_key, prior.execution_version, "RETIRE"),
+                decision_type="SUPERSEDE",
+                lottery_type=lottery_type,
+                strategy_id=strategy_id,
+                strategy_version=strategy_version,
+                execution_version=prior.execution_version,
+                replacement_execution_version=retired_execution_marker(prior.execution_version),
+                decision_actor=decision_actor,
+                decision_basis=DECISION_BASIS_RETIRED,
+                source_locator=str(prior.source_path),
+                source_sha256=prior.source_sha256,
+                source_timestamp=timestamp,
+            )
+        )
+    return tuple(decisions)
+
+
+def _decision_id(key: ExecutionCohortKey, execution_version: str, kind: str) -> str:
+    identity = "\0".join((*key, execution_version, kind, "terminal-evidence"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+
+
+def record_terminal_evidence_chains(
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    decision_actor: str = "msa_merge",
+) -> TerminalEvidencePlan:
+    """Materialise the evidence, record each planned cohort, then read it back."""
+    if not connection.in_transaction:
+        raise ValueError("cohort decisions require an active write transaction")
+    if not decision_actor.strip():
+        raise ValueError("decision actor must not be empty")
+    plan = plan_terminal_evidence_chains(connection, evidence_directory)
+    if plan.candidates:
+        prepare_evidence_directory(evidence_directory)
+    timestamp = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    for candidate in plan.candidates:
+        _materialize(candidate.terminal)
+        for prior in candidate.priors:
+            _materialize(
+                ChainLink(
+                    execution_version=prior.execution_version,
+                    run_id="",
+                    run_created_at="",
+                    complete=False,
+                    manifest_bytes=prior.evidence_bytes,
+                    source_path=prior.source_path,
+                    source_sha256=prior.source_sha256,
+                )
+            )
+        for decision in terminal_evidence_decisions(
+            candidate, decision_actor=decision_actor, timestamp=timestamp
+        ):
+            record_execution_lineage_decision(connection, decision)
+    if plan.candidates:
+        resolved = {item.cohort_key: item for item in resolve_execution_lineage_groups(connection)}
+        for candidate in plan.candidates:
+            resolution = resolved.get(candidate.cohort_key)
+            if (
+                resolution is None
+                or resolution.lineage_status != "RESOLVED"
+                or resolution.effective_execution_version != candidate.effective_execution_version
+            ):
+                raise ValueError(
+                    f"terminal-evidence readback did not resolve {candidate.cohort_key}"
+                )
+    return plan

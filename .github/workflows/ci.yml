@@ -20,6 +20,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Advisory replay execution identity impact
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: refs/remotes/origin/${{ github.base_ref }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if report="$(python3 -B tools/msa_execution_identity_impact.py \
+            --repo . \
+            --base-ref "$BASE_REF" \
+            --head "$PR_HEAD_SHA" \
+            --event-base "$EVENT_BASE_SHA" 2>/dev/null)"; then
+            if [[ -z "$report" || "$report" == *$'\n'* ]]; then
+              report='{"status":"UNKNOWN","reason":"report_output_invalid"}'
+            fi
+          else
+            report='{"status":"UNKNOWN","reason":"tool_or_report_failed"}'
+          fi
+          printf '%s\n' "$report" || true
+          exit 0
       - uses: ./.github/actions/backend-ci-setup
         with:
           run-provenance: "false"

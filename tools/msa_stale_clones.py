@@ -16,8 +16,9 @@ import math
 import os
 import stat
 import subprocess
+import tempfile
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -52,6 +53,9 @@ class Component:
     mtime_ns: int
     private_bytes: int | None
     error: str | None = None
+    lsof_checked: bool = False
+    lsof_opened: bool | None = None
+    lsof_detail: str | None = None
 
 
 @dataclass(slots=True)
@@ -370,33 +374,164 @@ def _pending_merge_marker(path: Path, scratch_root: Path) -> tuple[Path | None, 
     return None, None
 
 
-def _lsof_status(path: Path) -> tuple[bool | None, str | None]:
+LsofExecutor = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@dataclass(slots=True)
+class _LsofMatches:
+    sentinel_visible: bool
+    target_pids: dict[str, set[int]]
+
+
+def _parse_lsof_fields(
+    stdout: str, *, sentinel_realpath: str, target_realpaths: set[str]
+) -> _LsofMatches | None:
+    """Parse all ``-F pn`` records, retaining only the sentinel and target matches."""
+    target_pids: dict[str, set[int]] = {path: set() for path in target_realpaths}
+    sentinel_visible = False
+    current_pid: int | None = None
+    current_pid_has_name = False
+    for line in stdout.splitlines():
+        if not line:
+            return None
+        field_name, value = line[0], line[1:]
+        if field_name == "p":
+            if current_pid is not None and not current_pid_has_name:
+                return None
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                return None
+            current_pid = int(value)
+            current_pid_has_name = False
+        elif field_name == "f":
+            if current_pid is None:
+                return None
+        elif field_name == "n":
+            if current_pid is None:
+                return None
+            current_pid_has_name = True
+            if value == sentinel_realpath and current_pid == os.getpid():
+                sentinel_visible = True
+            if value in target_pids:
+                target_pids[value].add(current_pid)
+        else:
+            return None
+    if current_pid is not None and not current_pid_has_name:
+        return None
+    return _LsofMatches(sentinel_visible, target_pids)
+
+
+def _unknown_lsof_results(
+    paths: Sequence[Path], reason: str
+) -> dict[Path, tuple[bool | None, str | None]]:
+    return {path: (None, reason) for path in paths}
+
+
+def _lsof_status(
+    paths: Sequence[Path],
+    output_dir: Path,
+    *,
+    executor: LsofExecutor | None = None,
+) -> dict[Path, tuple[bool | None, str | None]]:
+    """Check all paths with one per-user open-file listing and an open sentinel."""
+    targets = list(dict.fromkeys(paths))
+    if not targets:
+        return {}
+
+    target_realpaths: dict[Path, str] = {}
+    target_signatures: dict[Path, tuple[int, int]] = {}
     try:
-        result = subprocess.run(
-            ["lsof", "-t", str(path)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
+        for path in targets:
+            target_realpaths[path] = str(path.resolve(strict=True))
+            info = path.stat()
+            target_signatures[path] = (info.st_dev, info.st_ino)
+    except OSError as exc:
+        return _unknown_lsof_results(
+            targets, f"目標在 lsof 查詢前消失或無法解析：{exc}"
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        reason = "找不到 lsof" if isinstance(exc, FileNotFoundError) else "lsof 執行失敗或逾時"
-        return None, f"無法確認程序狀態：{reason}"
 
-    output_lines = result.stdout.splitlines()
-    pids = [line.strip() for line in output_lines if line.strip().isdecimal()]
-    if pids:
-        return True, ", ".join(pids)
+    sentinel_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", prefix=".msa-lsof-sentinel-", dir=output_dir, delete=False
+        ) as sentinel:
+            sentinel_path = Path(sentinel.name)
+            sentinel_realpath = str(sentinel_path.resolve(strict=True))
+            args = ["lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())]
 
-    if result.returncode == 1:
-        return None, "lsof 退出碼 1 無法區分無匹配與查詢錯誤"
-    if result.returncode != 0:
-        return None, f"lsof 回傳非零退出碼：{result.returncode}"
-    if result.stderr.strip():
-        return None, "lsof 回報警告，結果不完整"
-    if result.stdout.strip():
-        return None, "lsof 輸出格式無效，結果不完整"
-    return None, "lsof 沒有提供可驗證的 PID 或無匹配證據"
+            run = executor if executor is not None else subprocess.run
+            try:
+                result = run(
+                    args,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, FileNotFoundError):
+                    reason = "找不到 lsof"
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    reason = "lsof 執行逾時"
+                else:
+                    reason = "lsof 執行失敗"
+                return _unknown_lsof_results(targets, f"無法確認程序狀態：{reason}：{exc}")
+
+            if result.returncode != 0:
+                return _unknown_lsof_results(
+                    targets, f"lsof 回傳非零退出碼：{result.returncode}"
+                )
+            if result.stderr:
+                return _unknown_lsof_results(targets, "lsof stderr 有內容，結果不完整")
+            matches = _parse_lsof_fields(
+                result.stdout,
+                sentinel_realpath=sentinel_realpath,
+                target_realpaths=set(target_realpaths.values()),
+            )
+            if matches is None:
+                return _unknown_lsof_results(targets, "lsof -F 輸出格式無效，結果不完整")
+            if not matches.sentinel_visible:
+                return _unknown_lsof_results(
+                    targets, "lsof 正向哨兵缺席或未對應本程序 PID，結果不完整"
+                )
+
+            try:
+                for path in targets:
+                    if str(path.resolve(strict=True)) != target_realpaths[path]:
+                        raise FileNotFoundError(path)
+                    info = path.stat()
+                    if target_signatures[path] != (info.st_dev, info.st_ino):
+                        raise FileNotFoundError(path)
+            except OSError as exc:
+                return _unknown_lsof_results(
+                    targets, f"目標在 lsof 查詢期間消失或被替換：{exc}"
+                )
+
+            results: dict[Path, tuple[bool | None, str | None]] = {}
+            for path in targets:
+                realpath = target_realpaths[path]
+                pids = sorted(matches.target_pids[realpath])
+                if pids:
+                    results[path] = (True, ", ".join(str(pid) for pid in pids))
+                else:
+                    results[path] = (False, None)
+            return results
+    except OSError as exc:
+        return _unknown_lsof_results(targets, f"無法建立或讀取 lsof 正向哨兵：{exc}")
+    finally:
+        if sentinel_path is not None:
+            sentinel_path.unlink(missing_ok=True)
+
+
+def _check_lsof_components(
+    components: Sequence[Component], output_dir: Path, *, executor: LsofExecutor | None = None
+) -> None:
+    observations = _lsof_status(
+        [component.path for component in components], output_dir, executor=executor
+    )
+    for component in components:
+        if component.path in observations:
+            component.lsof_checked = True
+            component.lsof_opened, component.lsof_detail = observations[component.path]
 
 
 def _text_mentions_clone(text: str, clone: Clone, scratch_root: Path) -> bool:
@@ -448,11 +583,13 @@ def _add_retention_reasons(
     for component in clone.components:
         if component.error:
             clone.reasons.append(f"{component.path}: {component.error}")
-        opened, lsof_detail = _lsof_status(component.path)
-        if opened is True:
-            clone.reasons.append(f"lsof 顯示有程序開啟 {component.path}（PID {lsof_detail}）")
-        elif opened is None:
-            clone.reasons.append(f"無法確認 {component.path} 是否被使用：{lsof_detail}")
+        if component.lsof_opened is True:
+            clone.reasons.append(
+                f"lsof 顯示有程序開啟 {component.path}（PID {component.lsof_detail}）"
+            )
+        elif component.lsof_opened is None:
+            detail = component.lsof_detail or "尚未完成 lsof 檢查"
+            clone.reasons.append(f"無法確認 {component.path} 是否被使用：{detail}")
 
     candidate_texts = [*pr_bodies, *prompt_texts]
     if any(_text_mentions_clone(text, clone, scratch_root) for text in candidate_texts):
@@ -505,6 +642,8 @@ def _render_report(
         "- 同組全刪才會釋出共用頁面；若同組有任何複本保留，整組不列入刪除清單。",
         "- 本工具只讀 32-byte SQLite 檔頭，不以 sqlite3 連線；"
         "正式複本依檔名慣例識別，未知名稱一律保留。",
+        "- lsof 每次掃描只列出本使用者的開檔，並以保持開啟的同 volume 哨兵檔驗證正向可見；"
+        "「本使用者可見程序中未見開啟」只描述本次掃描，msa_delete 執行時會再查一次。",
         "",
         "## 版本組",
         "",
@@ -539,6 +678,15 @@ def _render_report(
                     f"私有 {_format_bytes(component.private_bytes)}；"
                     f"mtime {_utc_text(component.mtime_ns)}"
                 )
+                if component.lsof_opened is False:
+                    lines.append("    - lsof：本使用者可見程序中未見開啟")
+                elif component.lsof_opened is True:
+                    lines.append(
+                        f"    - lsof：本使用者可見程序中有程序開啟（PID {component.lsof_detail}）"
+                    )
+                else:
+                    detail = component.lsof_detail or "尚未完成 lsof 檢查"
+                    lines.append(f"    - lsof：無法確認（{detail}）")
             if clone.reasons:
                 lines.extend(f"  - 保留原因：{reason}" for reason in clone.reasons)
         lines.append("")
@@ -582,6 +730,7 @@ def scan_and_write(
     *,
     min_bytes: int = DEFAULT_MIN_BYTES,
     now: dt.datetime | None = None,
+    lsof_executor: LsofExecutor | None = None,
 ) -> ScanSummary:
     if min_bytes < 1:
         raise ValueError("min_bytes 必須大於 0")
@@ -609,6 +758,9 @@ def scan_and_write(
         global_reasons.append(changelog_error)
     if pr_error:
         global_reasons.append(pr_error)
+
+    components = [component for clone in clones for component in clone.components]
+    _check_lsof_components(components, output_dir, executor=lsof_executor)
 
     folder_activity: dict[Path, tuple[bool, str | None]] = {}
     for clone in clones:

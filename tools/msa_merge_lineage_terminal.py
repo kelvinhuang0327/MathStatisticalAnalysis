@@ -191,8 +191,7 @@ def _plan_in_snapshot(
     newest_runs: dict[tuple[ExecutionCohortKey, str], RunKey] = {}
     evidence = _latest_run_by_cohort(connection, set(scopes), newest_runs)
     bounds = {
-        game: draw_upper_bound(game, DrawReadMode.EXPERIMENT)
-        for game in {key[0] for key in scopes}
+        game: draw_upper_bound(game, DrawReadMode.EXPERIMENT) for game in {key[0] for key in scopes}
     }
     candidates: list[TerminalEvidenceCandidate] = []
     for key, scope in sorted(scopes.items()):
@@ -370,9 +369,7 @@ def terminal_evidence_decisions(
     for prior in candidate.priors:
         decisions.append(
             ExecutionLineageDecision(
-                decision_id=_decision_id(
-                    candidate.cohort_key, prior.execution_version, "RETIRE"
-                ),
+                decision_id=_decision_id(candidate.cohort_key, prior.execution_version, "RETIRE"),
                 decision_type="SUPERSEDE",
                 lottery_type=lottery_type,
                 strategy_id=strategy_id,

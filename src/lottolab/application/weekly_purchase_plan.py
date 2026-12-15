@@ -22,6 +22,9 @@ Proof status of each layout (any official prize):
 ``forward_records`` writes one pre-draw record per purchased draw in the
 settlement shape read by the forward scoreboard (PR #679): status
 ``OUTCOME_UNAVAILABLE`` until a settled record with the same key replaces it.
+Each budget is its own forecast stream, so several budgets can share a draw.
+A record must be made before 20:00 Taipei time on its draw date
+(``require_pre_draw``); ``weekly_plan_settlement`` re-checks this when it settles.
 """
 
 from __future__ import annotations
@@ -30,10 +33,11 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 from math import prod
 from typing import Final, Literal
+from zoneinfo import ZoneInfo
 
 from lottolab.application.layout_win_probability import (
     POWER_K9_UPPER_BOUND as POWER_K9_UPPER_BOUND,
@@ -74,6 +78,33 @@ STRATEGY_ID: Final = "weekly_any_prize_budget"
 STRATEGY_VERSION: Final = "weekly-budget-539k20-r3-catalog-v2"
 FORECAST_STREAM_ID: Final = "weekly_any_prize_budget"
 RECORD_STATUS: Final = "OUTCOME_UNAVAILABLE"
+TAIPEI: Final = ZoneInfo("Asia/Taipei")
+# Same cutoff as tools/msa_forward_next.py: sales close at 20:00 on the draw date.
+DRAW_CUTOFF: Final = time(20, 0)
+
+
+class LateRecordError(ValueError):
+    """A forward record was made at or after its draw's cutoff."""
+
+
+def forecast_stream_id(budget: int) -> str:
+    """One forecast stream per weekly budget, so budgets never share a record key."""
+    return f"{FORECAST_STREAM_ID}_{budget}twd"
+
+
+def draw_cutoff(draw_date: date) -> datetime:
+    return datetime.combine(draw_date, DRAW_CUTOFF, TAIPEI)
+
+
+def require_pre_draw(recorded_at: datetime, draw_date: date) -> None:
+    """Reject a record time that is not strictly before the draw's 20:00 Taipei cutoff."""
+    if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+        raise ValueError("record time must be timezone-aware")
+    if recorded_at >= draw_cutoff(draw_date):
+        raise LateRecordError(
+            f"record time {recorded_at.isoformat()} is not before the {draw_date} draw "
+            "(20:00 Taipei)"
+        )
 
 
 def proven_optimum(game: Game, k: int) -> Fraction | None:
@@ -214,6 +245,7 @@ def forward_records(
         number = draw_numbers[(lottery, draw.draw_date)]
         if not number.isascii() or not number.isdecimal():
             raise ValueError(f"draw number for {lottery} {draw.draw_date} must be digits")
+        require_pre_draw(datetime.fromisoformat(recorded_at), draw.draw_date)
         tickets: list[dict[str, object]] = []
         for position, ticket in enumerate(draw.tickets, start=1):
             entry: dict[str, object] = {
@@ -233,7 +265,7 @@ def forward_records(
             "key": {
                 "lottery_type": lottery,
                 "target_draw_number": number,
-                "forecast_stream_id": FORECAST_STREAM_ID,
+                "forecast_stream_id": forecast_stream_id(budget),
                 "version": 1,
             },
             "status": RECORD_STATUS,

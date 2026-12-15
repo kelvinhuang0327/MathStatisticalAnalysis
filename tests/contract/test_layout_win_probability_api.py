@@ -55,7 +55,7 @@ def test_bounded_count_reports_ceiling_and_gap() -> None:
         ("DAILY_539", 10, "156697/191919", "156697/191919", "PROVEN_OPTIMUM", "stored"),
         ("POWER_LOTTO", 7, "1319525/1840454", "1319525/1840454", "PROVEN_OPTIMUM", "stored"),
         ("POWER_LOTTO", 8, "725988/920227", "725988/920227", "PROVEN_OPTIMUM", "search"),
-        ("POWER_LOTTO", 9, "45799/55352", "1292633/1577532", "UPPER_BOUND", "search"),
+        ("POWER_LOTTO", 9, "2610143/3155064", "1292633/1577532", "UPPER_BOUND", "search"),
     ],
 )
 def test_certified_counts_in_api(

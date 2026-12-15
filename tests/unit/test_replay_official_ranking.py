@@ -10,6 +10,8 @@ from lottolab.application.replay_official_ranking import (
     JsonObject,
     RankingPeriod,
     iid_period_probability,
+    ranking_eligibility_summary,
+    ranking_exclusion_reason,
     score_period,
     single_ticket_probability,
     summarize_periods,
@@ -98,6 +100,69 @@ def test_summary_rejects_mixed_tickets_duplicates_and_unknown_scoring():
     )
 
 
+def test_default_ranking_eligibility_counts_versions_and_exclusion_reasons():
+    rows: list[JsonObject] = [
+        {"strategy_id": "ranked", "strategy_version": "v1", "scope_status": "MANIFEST", "rank": 1},
+        {
+            "strategy_id": "unlinked",
+            "strategy_version": "v1",
+            "scope_status": "UNLINKED",
+            "rank": None,
+        },
+        {
+            "strategy_id": "cutoff",
+            "strategy_version": "v1",
+            "scope_status": "WINDOW_UNDETERMINED",
+            "rank": None,
+        },
+        {
+            "strategy_id": "source",
+            "strategy_version": "v1",
+            "scope_status": "MANIFEST",
+            "target_ids": ["115000001"],
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-01",
+            "unknown_reason": "RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_UNKNOWN",
+            "rank": None,
+        },
+        {
+            "strategy_id": "same-version",
+            "strategy_version": "v1",
+            "scope_status": "UNLINKED",
+            "rank": None,
+        },
+        {
+            "strategy_id": "same-version",
+            "strategy_version": "v1",
+            "scope_status": "MANIFEST",
+            "rank": 2,
+        },
+    ]
+    assert ranking_exclusion_reason(rows[1]) == "NO_MANIFEST"
+    assert ranking_exclusion_reason(rows[2]) == "CUTOFF_UNKNOWN"
+    assert ranking_exclusion_reason(rows[3]) == "SOURCE_UNKNOWN"
+    assert ranking_exclusion_reason(
+        {
+            "strategy_id": "legacy-lineage",
+            "strategy_version": "v1",
+            "scope_status": "MANIFEST",
+            "target_ids": ["115000001"],
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-01",
+            "unknown_reason": "execution lineage withheld: NO_EXPLICIT_LINEAGE",
+            "rank": None,
+        }
+    ) == "SOURCE_UNKNOWN"
+    assert ranking_eligibility_summary(rows) == {
+        "strategy_versions": 5,
+        "included": 2,
+        "excluded": 3,
+        "excluded_by_reason": {
+            "NO_MANIFEST": 1,
+            "CUTOFF_UNKNOWN": 1,
+            "SOURCE_UNKNOWN": 1,
+        },
+    }
 def test_big_lotto_general_prize_counts_as_success():
     assert score_period("BIG_LOTTO", ((1, 2, 3, 8, 9, 10),), (1, 2, 3, 4, 5, 6), 7) is True
 

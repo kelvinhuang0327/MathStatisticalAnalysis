@@ -241,6 +241,18 @@ def test_sync_scheduler_execute_refuses_noninteractive_terminal() -> None:
     assert "requires an interactive terminal" in result.stderr
 
 
+def test_official_apply_alias_refuses_noninteractive_terminal() -> None:
+    result = subprocess.run(
+        [sys.executable, "tools/msa_sync_draws.py", "--official", "--apply"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "--apply/--execute requires an interactive terminal" in result.stderr
+
+
 def _staged(path: Path, source: dict[tuple[str, str], Draw]) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -326,6 +338,159 @@ def _scheduler_sync_databases(tmp_path: Path) -> tuple[Path, Path]:
     scheduler = _target(tmp_path / "scheduler")
     _seed(scheduler, {key: draw for key, draw in _source().items() if key[0] == "BIG_LOTTO"})
     return source, scheduler
+
+
+def _recent_draw_database(tmp_path: Path) -> Path:
+    database = _target(tmp_path)
+    anchors = {
+        ("BIG_LOTTO", "115000112"): Draw("2026-12-08", (7, 12, 13, 40, 44, 45), (33,)),
+        ("DAILY_539", "115000296"): Draw("2026-12-08", (5, 14, 21, 23, 30), ()),
+        ("POWER_LOTTO", "115000098"): Draw("2026-12-08", (3, 8, 12, 17, 21, 32), (4,)),
+    }
+    repository = SQLiteDrawDataRepository(LocalDataPaths(tmp_path, database))
+    for game in sync.GAMES:
+        selected = [(key, draw) for key, draw in anchors.items() if key[0] == game]
+        if selected:
+            repository.apply_valid_import(build_import_result(anchors, game, selected))
+    return database
+
+
+def _offline_official_fixture(directory: Path, *, invalid_daily: bool = False) -> Path:
+    directory.mkdir()
+    page = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures/official_draws/2026-12-14/result_all.html"
+    )
+    (directory / "result_all.html").write_bytes(page.read_bytes())
+    responses: dict[str, dict[str, object]] = {
+        "api_big_lotto.json": {
+            "rtCode": 0,
+            "rtMsg": "OK",
+            "content": {
+                "lotto649Res": [
+                    {
+                        "period": 115000113,
+                        "lotteryDate": "2026-12-11T00:00:00",
+                        "drawNumberSize": [8, 21, 25, 39, 48, 49, 38],
+                    }
+                ]
+            },
+        },
+        "api_power_lotto.json": {
+            "rtCode": 0,
+            "rtMsg": "OK",
+            "content": {
+                "superLotto638Res": [
+                    {
+                        "period": 115000099,
+                        "lotteryDate": "2026-12-10T00:00:00",
+                        "drawNumberSize": [7, 15, 18, 19, 20, 25, 3],
+                    }
+                ]
+            },
+        },
+        "api_daily_539.json": {
+            "rtCode": 0,
+            "rtMsg": "OK",
+            "content": {
+                "daily539Res": [
+                    {
+                        "period": 115000297,
+                        "lotteryDate": "2026-12-09T00:00:00",
+                        "drawNumberSize": [10, 11, 12, 25, 26],
+                    },
+                    {
+                        "period": 115000298,
+                        "lotteryDate": "2026-12-10T00:00:00",
+                        "drawNumberSize": [2, 14, 30, 32, 39],
+                    },
+                    {
+                        "period": 115000299,
+                        "lotteryDate": "2026-12-11T00:00:00",
+                        "drawNumberSize": [28, 29, 31, 36, 37],
+                    },
+                    {
+                        "period": 115000300,
+                        "lotteryDate": "2026-12-12T00:00:00",
+                        "drawNumberSize": [12, 16, 30, 32, 33],
+                    },
+                ]
+            },
+        },
+    }
+    if invalid_daily:
+        response = responses["api_daily_539.json"]
+        content = cast(dict[str, object], response["content"])
+        rows = cast(list[object], content["daily539Res"])
+        first_row = cast(dict[str, object], rows[0])
+        first_row["drawNumberSize"] = [10, 11, 12, 25, 40]
+    for filename, payload in responses.items():
+        (directory / filename).write_text(json.dumps(payload), encoding="utf-8")
+    return directory
+
+
+def test_official_fixture_preview_lists_missing_periods_without_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    database = _recent_draw_database(tmp_path / "copy")
+    fixtures = _offline_official_fixture(tmp_path / "official-fixtures")
+    before = _digest(database)
+    monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
+
+    assert (
+        _run_main(
+            monkeypatch,
+            "--official",
+            "--database",
+            str(database),
+            "--as-of",
+            "2026-12-14",
+            "--offline-fixture-dir",
+            str(fixtures),
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert 'BIG_LOTTO: to_append=1 periods=["115000113"]' in output
+    assert (
+        'DAILY_539: to_append=4 periods=["115000297", "115000298", "115000299", '
+        '"115000300"]'
+    ) in output
+    assert 'POWER_LOTTO: to_append=1 periods=["115000099"]' in output
+    assert "PREVIEW only; no database was written" in output
+    assert _digest(database) == before
+
+
+def test_official_fixture_rejects_invalid_game_before_any_database_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = _recent_draw_database(tmp_path / "copy")
+    fixtures = _offline_official_fixture(
+        tmp_path / "bad-official-fixtures",
+        invalid_daily=True,
+    )
+    before = _digest(database)
+    monkeypatch.setattr(sync, "_project_root", lambda: tmp_path)
+
+    assert (
+        _run_main(
+            monkeypatch,
+            "--official",
+            "--database",
+            str(database),
+            "--as-of",
+            "2026-12-14",
+            "--offline-fixture-dir",
+            str(fixtures),
+        )
+        == 1
+    )
+
+    assert _digest(database) == before
 
 
 def test_default_direction_previews_project_to_scheduler(

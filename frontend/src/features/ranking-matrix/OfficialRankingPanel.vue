@@ -4,6 +4,7 @@ import {
   fetchOfficialRanking,
   type OfficialRankingFamilyVerdict,
   type OfficialRankingRow,
+  type OfficialRankingResponse,
   type OfficialRankingRunDiagnostic,
   type LotteryType,
   type RankingWindow,
@@ -16,6 +17,7 @@ const showReplacedOriginals = ref(false)
 const rows = ref<OfficialRankingRow[]>([])
 const runDiagnostics = ref<OfficialRankingRunDiagnostic[]>([])
 const familyVerdict = ref<OfficialRankingFamilyVerdict | null>(null)
+const eligibilitySummary = ref<OfficialRankingResponse['eligibility_summary'] | null>(null)
 const error = ref('')
 const loading = ref(false)
 let generation = 0
@@ -27,12 +29,14 @@ watch([lottery, windowSize], async () => {
   rows.value = []
   runDiagnostics.value = []
   familyVerdict.value = null
+  eligibilitySummary.value = null
   try {
     const result = await fetchOfficialRanking(lottery.value, windowSize.value)
     if (current === generation) {
       rows.value = result.items
       runDiagnostics.value = result.run_diagnostics ?? []
       familyVerdict.value = result.family_verdict ?? null
+      eligibilitySummary.value = result.eligibility_summary
     }
   } catch (e) {
     if (current === generation) error.value = e instanceof Error ? e.message : '載入失敗'
@@ -85,6 +89,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <p>同彩種、相同注數、執行版本、Run、資料身份及目標期別才可比較。基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。差值 = 排法增益 + 預測增益；排法增益是票組排法的精確期望減基準，預測增益是實際成功率減精確期望。</p>
     <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；一期中任一注中任何一個獎（含普獎）就算成功：中 3 個主號以上（不論特別號），或中 2 個主號且特別號在同一張票；歷史獎規變更未追溯。</p>
     <p v-if="lottery === 'POWER_LOTTO'">威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。</p>
+    <p v-if="eligibilitySummary" data-testid="ranking-eligibility-summary" role="status">截止期與來源可驗證：納入 {{ eligibilitySummary.included }} 個策略版本；排除 {{ eligibilitySummary.excluded }} 個（無 manifest {{ eligibilitySummary.excluded_by_reason.NO_MANIFEST }}、截止期不明 {{ eligibilitySummary.excluded_by_reason.CUTOFF_UNKNOWN }}、來源 UNKNOWN {{ eligibilitySummary.excluded_by_reason.SOURCE_UNKNOWN }}）。</p>
     <p v-if="familyVerdict" data-testid="family-verdict" role="status"><strong>{{ verdictText }}</strong><br v-if="familyVerdict.best">{{ bestText(familyVerdict) }}</p>
     <aside v-if="runDiagnostics.length" data-testid="ranking-run-diagnostics" aria-label="無法排名的 Run 診斷">
       <h3>無有效策略身分的 Run</h3>

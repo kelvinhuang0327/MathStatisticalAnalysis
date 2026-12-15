@@ -72,7 +72,7 @@ def test_best_known_never_exceeds_the_upper_bound() -> None:
             "PROVEN_OPTIMUM",
         ),
         ("POWER_LOTTO", 8, Fraction(725988, 920227), Fraction(725988, 920227), "PROVEN_OPTIMUM"),
-        ("POWER_LOTTO", 9, Fraction(45799, 55352), Fraction(1292633, 1577532), "UPPER_BOUND"),
+        ("POWER_LOTTO", 9, Fraction(2610143, 3155064), Fraction(1292633, 1577532), "UPPER_BOUND"),
     ],
 )
 def test_certified_other_ceilings(

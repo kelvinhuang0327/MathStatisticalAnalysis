@@ -1,15 +1,17 @@
-"""Ranked-prize layout variants preserve the parent budget and causal cutoff."""
+"""Official-prize layout variants preserve the parent budget and causal cutoff."""
 
 from __future__ import annotations
 
+import ast
 import random
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_PARENTS
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_RANKED_PRIZE
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE
 from lottolab.application.biglotto_layout_replay import BigLottoLayoutAdapter
 from lottolab.application.biglotto_structural_variants import structural_variant
 from lottolab.application.historical_replay_adapters import BigLottoReplayAdapter
@@ -28,6 +30,15 @@ from lottolab.domain.historical_replay import (
 )
 
 pytestmark = pytest.mark.synthetic
+
+# Ranked-prize imports are limited to the explicit research allowlist;
+# native replay adapters use OFFICIAL_ANY_PRIZE.
+RANKED_PRIZE_RESEARCH_IMPORT_ALLOWLIST = frozenset(
+    {
+        "lottolab.application.layout_paired_backtest",
+        "lottolab.research.b649_k31_k40_layout_search_r2",
+    }
+)
 
 
 def test_layout_bindings_preserve_parent_contracts() -> None:
@@ -75,7 +86,7 @@ def _draws() -> tuple[ReplayDraw, ...]:
 
 
 @pytest.mark.parametrize("parent_id", LAYOUT_PARENTS)
-def test_layout_matches_ranked_variant_and_ignores_target_and_future(parent_id: str) -> None:
+def test_layout_matches_any_prize_variant_and_ignores_target_and_future(parent_id: str) -> None:
     bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
     parent, child = by_id[parent_id], by_id[f"{parent_id}_layout"]
@@ -84,7 +95,7 @@ def test_layout_matches_ranked_variant_and_ignores_target_and_future(parent_id: 
     history, target = draws[:-2], draws[-2]
     original = replay.generate(parent.strategy, history, target)
     variant = structural_variant(
-        parent_id, tuple(ticket.main_numbers for ticket in original), OFFICIAL_RANKED_PRIZE
+        parent_id, tuple(ticket.main_numbers for ticket in original), OFFICIAL_ANY_PRIZE
     )
     expected = tuple(ReplayTicket(i, ticket) for i, ticket in enumerate(variant.tickets, 1))
     assert expected != original
@@ -108,3 +119,32 @@ def test_layout_matches_ranked_variant_and_ignores_target_and_future(parent_id: 
         assert record.status is ReplayCellStatus.COMPLETE, record.reason
         assert record.causal_history == history
         assert record.tickets == expected
+
+
+def test_registered_layout_replay_keeps_ranked_prize_imports_in_research_allowlist() -> None:
+    source_root = Path(__file__).resolve().parents[2] / "src" / "lottolab"
+    if not source_root.is_dir():
+        pytest.skip("lottolab source tree is unavailable in this checkout")
+
+    bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    registered_adapter_modules = {
+        type(binding.implementation).__module__
+        for binding in bindings
+        if isinstance(binding.implementation, BigLottoLayoutAdapter)
+    }
+    assert registered_adapter_modules == {"lottolab.application.biglotto_layout_replay"}
+
+    ranked_prize_importers: set[str] = set()
+    source_parent = source_root.parent
+    for source_path in source_root.rglob("*.py"):
+        module_name = ".".join(source_path.relative_to(source_parent).with_suffix("").parts)
+        syntax_tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        if any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "OFFICIAL_RANKED_PRIZE" for alias in node.names)
+            for node in ast.walk(syntax_tree)
+        ):
+            ranked_prize_importers.add(module_name)
+
+    assert ranked_prize_importers == RANKED_PRIZE_RESEARCH_IMPORT_ALLOWLIST
+    assert registered_adapter_modules.isdisjoint(ranked_prize_importers)

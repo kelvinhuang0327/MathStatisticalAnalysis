@@ -7,8 +7,8 @@ ACTIVATE root and a SUPERSEDE chain covering every observed version. This
 module writes that chain by one fixed rule: **each strategy counts only its
 latest complete execution**, and every other version is marked as superseded.
 
-* A run is *complete* for a version when every cell of that cohort version in
-  the run is ``COMPLETE``.
+* A run must fit the experiment selection, including embedded history. It
+  is *complete* when every cell of that cohort version is ``COMPLETE``.
 * Versions are ordered by their newest complete run (``created_at``, then
   ``run_id``); a version with no complete run sorts before every version that
   has one, by its newest run. The last version in the order is the effective
@@ -26,6 +26,7 @@ Owner types ``y``.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import uuid
@@ -34,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionCohortKey,
     ExecutionLineageDecision,
@@ -49,6 +51,9 @@ from tools.msa_merge_lineage_decisions import (
 )
 from tools.msa_merge_lineage_decisions import (
     _prepare_evidence_directory as prepare_evidence_directory,
+)
+from tools.msa_merge_lineage_decisions import (
+    _selection_manifest_filter as selection_manifest_filter,
 )
 
 DECISION_BASIS_ROOT = (
@@ -99,7 +104,11 @@ class _RunEvidence:
 
 _RUN_CELL_STREAM_SQL = (
     "SELECT r.run_id,c.lottery_type,c.strategy_id,c.strategy_version,"
-    "c.execution_version,c.execution_status "
+    "c.execution_version,c.execution_status, "
+    "CASE WHEN typeof(c.target_draw_id)='text' AND length(c.target_draw_id) IN (8,9) "
+    "AND instr(c.target_draw_id,char(0))=0 AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+    "AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND json_extract(?, '$.' || c.lottery_type) "
+    "THEN 1 ELSE 0 END "
     "FROM replay_backfill_runs AS r "
     "CROSS JOIN replay_backfill_run_cells AS rc "
     "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
@@ -122,19 +131,25 @@ def _latest_run_by_cohort(
         return {}
 
     latest_by_version: dict[tuple[ExecutionCohortKey, str], _RunEvidence] = {}
+    bounds = {
+        game: draw_upper_bound(game, DrawReadMode.EXPERIMENT)
+        for game in {key[0] for key in eligible_cohorts}
+    }
     run_rows = connection.execute(
-        "SELECT run_id,created_at,manifest_json FROM replay_backfill_runs ORDER BY run_id"
+        "SELECT run_id,created_at FROM replay_backfill_runs ORDER BY run_id"
     )
-    cell_rows = iter(connection.execute(_RUN_CELL_STREAM_SQL))
+    cell_rows = iter(connection.execute(_RUN_CELL_STREAM_SQL, (json.dumps(bounds),)))
     cell_row = next(cell_rows, None)
 
-    for run_id, created_at, manifest in run_rows:
+    for run_id, created_at in run_rows:
+        in_window = True
         complete_by_version: dict[tuple[ExecutionCohortKey, str], bool] = {}
         while cell_row is not None and cell_row[0] == run_id:
             key = cast(
                 ExecutionCohortKey,
                 tuple(cast(str, value) for value in cell_row[1:4]),
             )
+            in_window = in_window and bool(cell_row[6])
             if key in eligible_cohorts:
                 execution_version = cast(str, cell_row[4])
                 version_key = (key, execution_version)
@@ -144,8 +159,22 @@ def _latest_run_by_cohort(
                 )
             cell_row = next(cell_rows, None)
 
-        if not isinstance(run_id, str) or not isinstance(manifest, str):
+        # Dropping individual cells could turn an incomplete run into a complete one.
+        # Reject the run as a whole and check embedded history before returning JSON.
+        if not in_window or not complete_by_version or not isinstance(run_id, str):
             continue
+        lottery = next(iter(complete_by_version))[0][0]
+        end = bounds[lottery]
+        row = connection.execute(
+            "SELECT r.manifest_json FROM replay_backfill_runs r WHERE r.run_id=? AND "
+            "CASE WHEN json_valid(r.manifest_json) THEN "
+            "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+            + selection_manifest_filter(),
+            (run_id, lottery, end, end, end),
+        ).fetchone()
+        if row is None or not isinstance(row[0], str):
+            continue
+        manifest = row[0]
         for (key, execution_version), complete in complete_by_version.items():
             if not manifest_covers_cohort(manifest, run_id, key, execution_version):
                 continue

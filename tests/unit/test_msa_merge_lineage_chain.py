@@ -30,6 +30,7 @@ from tools.msa_merge_lineage_decisions import (
     _manifest_covers_cohort,
 )
 
+from lottolab.application.holdout import promotion
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     install_cell_lineage_schema,
     install_execution_lineage_schema,
@@ -43,6 +44,13 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 )
 
 COHORT = ("DAILY_539", "multi", "v1")
+
+
+@pytest.fixture(autouse=True)
+def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "115000102"}}
+    )
 
 
 class SyntheticChainBenchmark(TypedDict):
@@ -110,6 +118,7 @@ def _seed_run(
     manifest = {
         "run_id": run_id,
         "lottery_type": "DAILY_539",
+        "target_draw_ids": [str(115000001 + i) for i in range(len(statuses))],
         "strategies": [
             {
                 "strategy_id": strategy_id,
@@ -137,7 +146,7 @@ def _seed_run(
                 "v1",
                 execution_version,
                 f"dataset:{run_id}",
-                f"draw-{index}",
+                str(115000001 + index),
                 "2026-01-01",
                 status,
                 f"result:{run_id}:{index}",
@@ -278,6 +287,7 @@ def _seed_benchmark_database(
                 {
                     "run_id": run_id,
                     "lottery_type": "DAILY_539",
+                    "target_draw_ids": [str(115000001 + i) for i in range(cells_per_run)],
                     "strategies": [
                         {
                             "strategy_id": manifest_strategy,
@@ -311,7 +321,7 @@ def _seed_benchmark_database(
                     "v1",
                     execution_version,
                     f"dataset-{cohort_index:03d}-{version_index}",
-                    f"draw-{cell_index:04d}",
+                    str(115000001 + cell_index),
                     "2026-01-01",
                     status,
                     f"result-{cohort_index:03d}-{version_index}-{cell_index:03d}",
@@ -363,7 +373,8 @@ def _synthetic_chain_benchmark(repeats: int = 1) -> SyntheticChainBenchmark:
             stream_plan_rows = [
                 str(row[3])
                 for row in connection.execute(
-                    "EXPLAIN QUERY PLAN " + _RUN_CELL_STREAM_SQL
+                    "EXPLAIN QUERY PLAN " + _RUN_CELL_STREAM_SQL,
+                    ('{"DAILY_539":115000102}',),
                 )
             ]
             if not any("USE TEMP B-TREE FOR GROUP BY" in row for row in legacy_plan_rows):
@@ -777,3 +788,53 @@ def test_msa_merge_chain_mode_refuses_execute_without_a_terminal(
         ).fetchone() == (0,)
     finally:
         readback.close()
+
+
+@pytest.mark.parametrize("field", ["target_draw_ids", "targets", "source_targets", "cell"])
+def test_latest_chain_ignores_run_outside_selection(tmp_path: Path, field: str) -> None:
+    db = _connection()
+    try:
+        # A version can have multiple runs. One unsafe run must not erase its safe evidence.
+        for month, version in enumerate(("v1", "v2", "v1"), start=1):
+            _seed_run(
+                db,
+                run_id=f"r{month}",
+                created_at=_at(month),
+                execution_version=hashlib.sha256(version.encode()).hexdigest(),
+                statuses=("COMPLETE", "COMPLETE"),
+            )
+        # ReplayBackfill.manifest pins execution_version once for the entire run.
+        db.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=json_remove(json_set("
+            "manifest_json,'$.execution_version',"
+            "json_extract(manifest_json,'$.strategies[0].execution_version')),"
+            "'$.strategies[0].execution_version')"
+        )
+        if field == "cell":
+            db.execute(
+                "UPDATE replay_backfill_cells SET target_draw_id='115000103' "
+                "WHERE cell_identity='cell:r3:1'"
+            )
+        else:
+            payload = (
+                ["115000103"]
+                if field == "target_draw_ids"
+                else [{"draw_number": "115000103", "main_numbers": [1, 2, 3, 4, 5]}]
+            )
+            db.execute(
+                "UPDATE replay_backfill_runs SET manifest_json=json_set(manifest_json,?,json(?)) "
+                "WHERE run_id='r3'",
+                (f"$.{field}", json.dumps(payload)),
+            )
+        db.commit()
+        evidence = tmp_path / "chain"
+        plan = plan_latest_complete_chains(db, evidence)
+        assert [link.run_id for link in plan.candidates[0].links] == ["r1", "r2"]
+        db.execute("BEGIN IMMEDIATE")
+        recorded = record_latest_complete_chains(db, evidence)
+        db.commit()
+        assert recorded == plan
+        assert len(list(evidence.iterdir())) == 2
+        assert not plan_latest_complete_chains(db, evidence).candidates
+    finally:
+        db.close()

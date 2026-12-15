@@ -6,10 +6,14 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from tools import msa_duplicate_lookup as lookup
+
+_NOW = datetime(2026, 12, 15, 12, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 class FakeRunner:
@@ -94,6 +98,59 @@ def _make_guard(tmp_path: Path, date_dir: str) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     return repo, guard
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (tmp_path / "worktree").mkdir()
+    return repo
+
+
+def _make_continuation_node(
+    repo: Path,
+    date_dir: str,
+    code: str,
+    *,
+    continued_from: str | None = None,
+    branch: str | None = None,
+    pr: int | None = None,
+    created_at: str = "2026-12-15T10:00:00+08:00",
+    released: bool = False,
+    goal_raw: str = "Track continued from in duplicate lookup",
+) -> Path:
+    guard = repo / ".task-data" / "_scratch" / date_dir / code
+    guard.mkdir(parents=True, exist_ok=True)
+    normalized_goal = "track-continued-from-in-duplicate-lookup"
+    (guard / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": code,
+                "created_at": created_at,
+                "branch": branch,
+                "pr": pr,
+                "goal": normalized_goal,
+                "goal_normalized": normalized_goal,
+                "goal_raw": goal_raw,
+                "continued_from": continued_from,
+                "pid": 12345,
+            }
+        ),
+        encoding="utf-8",
+    )
+    if released:
+        (guard / "RELEASED").write_text('{"reason":"test"}\n', encoding="utf-8")
+    return guard
+
+
+def _tree_snapshot(root: Path) -> tuple[list[str], dict[str, bytes]]:
+    paths = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+    files = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    return paths, files
 
 
 @pytest.mark.parametrize("date_dir", ["run-guard-20261214", "run-guard-2026-12-14"])
@@ -226,3 +283,233 @@ def test_pr_number_lookup_reports_conflicting_branch_as_unknown(
     gh_calls = [call for call in fake.calls if call[0] == "gh"]
     assert len(gh_calls) == 1
     assert gh_calls[0][0:5] == ["gh", "pr", "view", "725", "--repo"]
+
+
+def test_continuations_reads_compact_and_dashed_roots_without_writes_or_network(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    root = repo / ".task-data" / "_scratch"
+    start = _make_continuation_node(
+        repo,
+        "run-guard-20261215",
+        "I1",
+        branch="codex/i1",
+        goal_raw="Ｔｒａｃｋ Continued From in duplicate lookup",
+    )
+    child = _make_continuation_node(
+        repo,
+        "run-guard-2026-12-14",
+        "I1R",
+        continued_from="I1",
+        branch="codex/i1r",
+        pr=782,
+        created_at="2026-12-14T10:00:00+08:00",
+    )
+    fake = FakeRunner(repo, pull_requests=[], fail_gh=True)
+    before = _tree_snapshot(root)
+
+    assert lookup.run(
+        str(start),
+        tmp_path / "worktree",
+        fake,
+        continuations=True,
+        now=_NOW,
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "起點：I1 @ 2026-12-15T10:00:00+08:00" in output
+    assert "I1R @ 2026-12-14T10:00:00+08:00" in output
+    assert "continued_from=null" in output
+    assert "PR=#782" in output
+    assert "target=track-continued-from-in-duplicate-lookup" in output
+    assert "released=no" in output
+    assert "資料狀態：KNOWN" in output
+    assert "未查 GitHub" in output
+    assert child.exists()
+    assert not any(call[0] == "gh" for call in fake.calls)
+    assert _tree_snapshot(root) == before
+
+
+def test_continuations_reports_multiple_children_and_released_markers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    _make_continuation_node(repo, "run-guard-20261215", "I1")
+    start = _make_continuation_node(
+        repo,
+        "run-guard-20261214",
+        "I1R",
+        continued_from="I1",
+        released=True,
+        branch="codex/i1r",
+        created_at="2026-12-14T09:00:00+08:00",
+    )
+    _make_continuation_node(
+        repo,
+        "run-guard-2026-12-14",
+        "I1R2",
+        continued_from="I1",
+        branch="codex/i1r2",
+        created_at="2026-12-14T11:00:00+08:00",
+    )
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "起點：I1R @" in output
+    assert "起點父節點：I1 @" in output
+    assert "分支：\n  I1 -> I1R, I1R2" in output
+    assert "released=yes" in output
+    assert "資料狀態：DIVERGED" in output
+    assert "葉節點" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_marks_duplicate_codes_and_missing_owner_unknown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    start = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    _make_continuation_node(repo, "run-guard-20261214", "I1")
+    missing = repo / ".task-data" / "_scratch" / "run-guard-20261215" / "I1R"
+    missing.mkdir()
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "資料狀態：UNKNOWN" in output
+    assert "same code appears on multiple guard paths" in output
+    assert "owner.json is missing" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_does_not_read_out_of_window_parent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    _make_continuation_node(
+        repo,
+        "run-guard-20261215",
+        "I1R",
+        continued_from="OLD",
+    )
+    outside = _make_continuation_node(
+        repo,
+        "run-guard-20261207",
+        "OLD",
+        created_at="2026-12-07T10:00:00+08:00",
+    )
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(repo / ".task-data" / "_scratch" / "run-guard-20261215" / "I1R"),
+        tmp_path / "worktree",
+        fake,
+        continuations=True,
+        now=_NOW,
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "parent OLD not found within the 7-day window" in output
+    assert "OLD @" not in output
+    assert "資料狀態：UNKNOWN" in output
+    assert outside.exists()
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_rejects_symlink_and_oversized_owner_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    start = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    root = repo / ".task-data" / "_scratch" / "run-guard-20261215"
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "owner.json").write_text(
+        json.dumps({"code": "LINK", "continued_from": "I1"}), encoding="utf-8"
+    )
+    (root / "LINK").symlink_to(target, target_is_directory=True)
+    oversized = root / "LARGE"
+    oversized.mkdir()
+    (oversized / "owner.json").write_text(
+        json.dumps({"code": "LARGE", "padding": "x" * 70_000}), encoding="utf-8"
+    )
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "資料狀態：UNKNOWN" in output
+    assert "guard entry cannot be opened safely" in output
+    assert "owner.json exceeds 64 KiB" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_detects_cycles_from_explicit_edges(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    first = _make_continuation_node(
+        repo,
+        "run-guard-20261215",
+        "I1",
+        continued_from="I1R",
+    )
+    _make_continuation_node(
+        repo,
+        "run-guard-20261214",
+        "I1R",
+        continued_from="I1",
+    )
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(first), tmp_path / "worktree", fake, continuations=True, now=_NOW
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "continuation cycle detected" in output
+    assert "資料狀態：UNKNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_validates_shared_component_claim_copies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    start = _make_continuation_node(
+        repo,
+        "run-guard-20261215",
+        "I1",
+        branch="codex/i1",
+    )
+    child = _make_continuation_node(
+        repo,
+        "run-guard-2026-12-14",
+        "I1R",
+        continued_from="I1",
+        branch="codex/i1r",
+    )
+    shared = repo / ".task-data" / "_scratch" / "run-guard-2026-12-14" / "branch-codex__i1r"
+    claim = shared / "claims" / "I1R"
+    claim.mkdir(parents=True)
+    (claim / "owner.json").write_bytes((child / "owner.json").read_bytes())
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(
+        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "I1R @" in output
+    assert "資料狀態：KNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)

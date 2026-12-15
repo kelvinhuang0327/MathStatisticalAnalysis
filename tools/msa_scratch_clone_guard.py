@@ -15,12 +15,17 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+
+try:
+    from msa_stale_clones import lsof_status
+except ImportError:  # imported as tools.msa_scratch_clone_guard by pytest
+    from tools.msa_stale_clones import lsof_status
 
 DEFAULT_MIN_RESERVE_BYTES = 10 * 1024**3
 DEFAULT_APFS_MIN_RESERVE_BYTES = 3 * 1024**3
@@ -28,7 +33,24 @@ _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 CloneFile = Callable[[Path, Path], None]
 PidChecker = Callable[[int], bool | None]
 LsofChecker = Callable[[Path], tuple[bool, str | None]]
+LsofStatusChecker = Callable[
+    [Sequence[Path], Path], dict[Path, tuple[bool | None, str | None]]
+]
+FileSnapshot = tuple[int, int, int, int, int, int]
 _HOLDER_SUFFIX = ".holder.json"
+
+
+@dataclass(slots=True)
+class _HolderObservationCandidate:
+    item: dict[str, Any]
+    clone_path: Path
+    holder_path: Path
+    record: dict[str, Any]
+    lifecycle_status: str
+    clone_snapshot: FileSnapshot
+    holder_snapshot: FileSnapshot
+    source_version: tuple[int, int, int] | None
+    clone_version: tuple[int, int, int] | None
 
 
 @dataclass(frozen=True)
@@ -922,6 +944,61 @@ def _safe_asset(path: Path) -> bool:
     return stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)
 
 
+def _regular_file_snapshot(path: Path) -> tuple[FileSnapshot | None, str | None]:
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        return None, f"無法檢查檔案狀態 {path}: {exc}"
+    if stat.S_ISLNK(metadata.st_mode):
+        return None, f"檔案是連結; 整組保留: {path}"
+    if not stat.S_ISREG(metadata.st_mode):
+        return None, f"檔案類型不支援; 整組保留: {path}"
+    return (
+        (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_mode,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        ),
+        None,
+    )
+
+
+def _extra_sqlite_sidecar_error(clone_path: Path) -> str | None:
+    for suffix in (*_SIDECAR_SUFFIXES, "-journal"):
+        sidecar = Path(f"{clone_path}{suffix}")
+        try:
+            sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"無法檢查 SQLite sidecar; 整組保留: {sidecar}: {exc}"
+        return f"額外 SQLite sidecar 存在; 整組保留: {sidecar}"
+    return None
+
+
+def _holder_lifecycle_status(
+    record: dict[str, Any], pid_checker: PidChecker
+) -> str:
+    if isinstance(record.get("released_at"), str):
+        return "RELEASED"
+    alive = pid_checker(int(record["pid"]))
+    if alive is True:
+        return "ACTIVE"
+    if alive is False:
+        return "ORPHAN"
+    return "UNKNOWN"
+
+
+def _header_version_or_none(path: Path) -> tuple[int, int, int] | None:
+    try:
+        return _sqlite_header_version(path)
+    except (OSError, ValueError):
+        return None
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
@@ -980,12 +1057,16 @@ def scan_holders(
     *,
     pid_checker: PidChecker | None = None,
     lsof_checker: LsofChecker | None = None,
+    lsof_status_checker: LsofStatusChecker | None = None,
     delete_list_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Inventory holder sidecars and legacy clone directories without deleting them."""
     root = _validate_holders_root(root_path)
     check_pid = pid_checker or _pid_alive
     check_lsof = lsof_checker or _lsof_clear
+    check_lsof_status = lsof_status_checker or lsof_status
+    # The shared lsof helper creates its open sentinel under this validated scratch root.
+    root_device = root.lstat().st_dev
     requested_list = Path(delete_list_path) if delete_list_path is not None else None
     list_path = _validate_delete_list_path(root, requested_list)
 
@@ -1002,6 +1083,7 @@ def scan_holders(
                 clone_directories.append(current_path / name)
 
     items: list[dict[str, Any]] = []
+    observation_candidates: list[_HolderObservationCandidate] = []
     record_directories = {sidecar.parent for sidecar in sidecars}
     for sidecar in sorted(sidecars):
         clone_path = Path(str(sidecar)[: -len(_HOLDER_SUFFIX)])
@@ -1059,6 +1141,8 @@ def scan_holders(
         status = lifecycle_status
         delete_assets: list[Path] = []
         open_reasons: list[str] = []
+        clone_snapshot: FileSnapshot | None = None
+        holder_snapshot: FileSnapshot | None = None
         eligible = (
             lifecycle_status in {"ORPHAN", "RELEASED"}
             and clone_exists
@@ -1067,37 +1151,176 @@ def scan_holders(
         if eligible:
             assets = [clone_path, sidecar]
             if all(_safe_asset(asset) for asset in assets):
-                for asset in assets:
-                    is_closed, reason = check_lsof(asset)
-                    if is_closed:
-                        delete_assets.append(asset)
-                    else:
-                        open_reasons.append(reason or f"lsof did not verify {asset}")
+                clone_snapshot, clone_error = _regular_file_snapshot(clone_path)
+                holder_snapshot, holder_error = _regular_file_snapshot(sidecar)
+                if clone_error is not None:
+                    open_reasons.append(clone_error)
+                if holder_error is not None:
+                    open_reasons.append(holder_error)
+                if clone_snapshot is not None and holder_snapshot is not None:
+                    if clone_snapshot[0] != holder_snapshot[0]:
+                        open_reasons.append("clone and holder record are on different volumes")
+                    if clone_snapshot[0] != root_device:
+                        open_reasons.append(
+                            "clone and holder record are not on the writable observation volume"
+                        )
+                sidecar_error = _extra_sqlite_sidecar_error(clone_path)
+                if sidecar_error is not None:
+                    open_reasons.append(sidecar_error)
+                if not open_reasons:
+                    for asset in assets:
+                        is_closed, reason = check_lsof(asset)
+                        if is_closed and reason is None:
+                            delete_assets.append(asset)
+                        else:
+                            open_reasons.append(reason or f"lsof did not verify {asset}")
             else:
                 open_reasons.append("clone and holder record are not both safe existing files")
-        confirmed_closed = eligible and not open_reasons and len(delete_assets) == 2
-        if not confirmed_closed:
-            delete_assets = []
-        items.append(
-            {
-                "path": str(clone_path),
-                "holder_path": str(sidecar),
-                "holder": holder_value,
-                "pid": pid_value,
-                "created_at": created_at,
-                "released_at": released_at,
-                "status": status,
-                "lifecycle_status": lifecycle_status,
-                "version_status": version_status,
-                "source_version": version,
-                "clone_size_bytes": size_bytes,
-                "clone_exists": clone_exists,
-                "open_state": "CLOSED" if confirmed_closed else "NOT_CONFIRMED",
-                "delete_candidate": confirmed_closed,
-                "delete_assets": [str(asset) for asset in delete_assets],
-                "errors": errors + open_reasons,
-            }
-        )
+        low_level_clear = eligible and not open_reasons and len(delete_assets) == 2
+        item: dict[str, Any] = {
+            "path": str(clone_path),
+            "holder_path": str(sidecar),
+            "holder": holder_value,
+            "pid": pid_value,
+            "created_at": created_at,
+            "released_at": released_at,
+            "status": status,
+            "lifecycle_status": lifecycle_status,
+            "version_status": version_status,
+            "source_version": version,
+            "clone_size_bytes": size_bytes,
+            "clone_exists": clone_exists,
+            "open_state": "NOT_CONFIRMED",
+            "delete_candidate": False,
+            "delete_assets": [],
+            "errors": errors + open_reasons,
+        }
+        items.append(item)
+        if (
+            low_level_clear
+            and record is not None
+            and clone_snapshot is not None
+            and holder_snapshot is not None
+        ):
+            observation_candidates.append(
+                _HolderObservationCandidate(
+                    item=item,
+                    clone_path=clone_path,
+                    holder_path=sidecar,
+                    record=record,
+                    lifecycle_status=lifecycle_status,
+                    clone_snapshot=clone_snapshot,
+                    holder_snapshot=holder_snapshot,
+                    source_version=_header_version_or_none(Path(str(record["source_path"]))),
+                    clone_version=_header_version_or_none(clone_path),
+                )
+            )
+
+    if observation_candidates:
+        observation_paths = [
+            path
+            for candidate in observation_candidates
+            for path in (candidate.clone_path, candidate.holder_path)
+        ]
+        observation_error: str | None = None
+        try:
+            raw_observations: object = cast(
+                object, check_lsof_status(observation_paths, root)
+            )
+            if not isinstance(raw_observations, dict):
+                observations: dict[Path, tuple[bool | None, str | None]] = {}
+                observation_error = "正向哨兵觀察結果不是路徑對照表"
+            else:
+                observations = cast(
+                    dict[Path, tuple[bool | None, str | None]], raw_observations
+                )
+            if observation_error is None and set(observations) != set(observation_paths):
+                observation_error = "正向哨兵觀察結果缺漏或含有額外路徑"
+        except Exception as exc:
+            observations = {}
+            observation_error = f"正向哨兵觀察失敗: {exc}"
+
+        for candidate in observation_candidates:
+            reasons: list[str] = []
+            if observation_error is not None:
+                reasons.append(observation_error)
+            else:
+                for asset in (candidate.clone_path, candidate.holder_path):
+                    raw_observation_value: object = cast(object, observations[asset])
+                    raw_observation_tuple = cast(
+                        tuple[object, ...], raw_observation_value
+                    )
+                    if (
+                        not isinstance(raw_observation_value, tuple)
+                        or len(raw_observation_tuple) != 2
+                    ):
+                        reasons.append(f"正向哨兵檔案結果格式無效: {asset}")
+                        continue
+                    raw_observation = raw_observation_tuple
+                    opened, detail_value = raw_observation
+                    detail = detail_value if isinstance(detail_value, str) else None
+                    if opened is True:
+                        reasons.append(
+                            f"正向哨兵觀察到檔案仍開啟: {asset}"
+                            + (f" (PID {detail})" if detail else "")
+                        )
+                    elif opened is not False or detail_value is not None:
+                        reasons.append(
+                            detail or f"正向哨兵無法確認檔案已關閉: {asset}"
+                        )
+
+            clone_after, clone_after_error = _regular_file_snapshot(candidate.clone_path)
+            holder_after, holder_after_error = _regular_file_snapshot(candidate.holder_path)
+            if clone_after_error is not None:
+                reasons.append(clone_after_error)
+            elif clone_after != candidate.clone_snapshot:
+                reasons.append(
+                    f"clone 在觀察前後狀態不同; 整組保留: {candidate.clone_path}"
+                )
+            if holder_after_error is not None:
+                reasons.append(holder_after_error)
+            elif holder_after != candidate.holder_snapshot:
+                reasons.append(
+                    "holder record 在觀察前後狀態不同; "
+                    f"整組保留: {candidate.holder_path}"
+                )
+            sidecar_error = _extra_sqlite_sidecar_error(candidate.clone_path)
+            if sidecar_error is not None:
+                reasons.append(sidecar_error)
+
+            current_record, current_record_error = _record_from_sidecar(candidate.holder_path)
+            if current_record_error is not None or current_record != candidate.record:
+                reasons.append(
+                    current_record_error
+                    or "holder record 在觀察前後內容不同; "
+                    f"整組保留: {candidate.holder_path}"
+                )
+            elif current_record is not None:
+                current_lifecycle = _holder_lifecycle_status(current_record, check_pid)
+                if current_lifecycle != candidate.lifecycle_status:
+                    reasons.append(
+                        "holder 狀態在觀察前後不同; 整組保留: "
+                        f"{candidate.lifecycle_status} -> {current_lifecycle}"
+                    )
+                current_source_version = _header_version_or_none(
+                    Path(str(current_record["source_path"]))
+                )
+                current_clone_version = _header_version_or_none(candidate.clone_path)
+                if (
+                    current_source_version != candidate.source_version
+                    or current_clone_version != candidate.clone_version
+                ):
+                    reasons.append("SQLite 版本在觀察前後不同; 整組保留")
+
+            if reasons:
+                candidate.item["errors"].extend(reasons)
+                continue
+            candidate.item["open_state"] = "CLOSED"
+            candidate.item["delete_candidate"] = True
+            candidate.item["delete_assets"] = [
+                str(candidate.clone_path),
+                str(candidate.holder_path),
+            ]
 
     for directory in sorted(set(clone_directories)):
         if directory in record_directories:

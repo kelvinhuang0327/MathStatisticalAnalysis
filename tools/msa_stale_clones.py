@@ -522,6 +522,16 @@ def _lsof_status(
             sentinel_path.unlink(missing_ok=True)
 
 
+def lsof_status(
+    paths: Sequence[Path],
+    output_dir: Path,
+    *,
+    executor: LsofExecutor | None = None,
+) -> dict[Path, tuple[bool | None, str | None]]:
+    """Shared per-user lsof observation entry point for sibling tools."""
+    return _lsof_status(paths, output_dir, executor=executor)
+
+
 def _check_lsof_components(
     components: Sequence[Component], output_dir: Path, *, executor: LsofExecutor | None = None
 ) -> None:

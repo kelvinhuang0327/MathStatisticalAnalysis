@@ -12,7 +12,11 @@ import pytest
 from tools import msa_forward_settle as settle_cli
 from tools import msa_weekly_purchase_plan as plan_cli
 
-from lottolab.application.forward_weekly_report import build_report, load_observations
+from lottolab.application.forward_weekly_report import (
+    ForwardReportError,
+    build_report,
+    load_observations,
+)
 from lottolab.application.weekly_plan_settlement import (
     DrawnNumbers,
     SettlementInputError,
@@ -99,9 +103,18 @@ def test_preview_is_the_default_and_write_appends_once(
     assert len(keys) == 5  # budgets 1000 and 2000 both buy Monday, under separate streams
     streams = {cast(dict[str, object], r["key"])["forecast_stream_id"] for r in records}
     assert streams == {forecast_stream_id(1000), forecast_stream_id(2000)}
-    # The report reads both budgets on the same draw without a key conflict.
-    report = build_report(load_observations(log.parent), {})
-    assert report["records_used"] == 5
+    # Both budgets cover the same draw and K, so the report reads one stream at a time
+    # (#765); together the two streams hold all 5 records.
+    observations = load_observations(log.parent)
+    with pytest.raises(ForwardReportError, match="select one with --forecast-stream-id"):
+        build_report(observations, {})
+    used = [
+        build_report(observations, {}, forecast_stream_id=forecast_stream_id(budget))[
+            "records_used"
+        ]
+        for budget in (1000, 2000)
+    ]
+    assert sum(cast(list[int], used)) == 5 and all(cast(list[int], used))
 
     later = SUNDAY_NOON + timedelta(hours=1)
     assert _issue(tmp_path, log, now=later, budgets=(2000,)) == 0

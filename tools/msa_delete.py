@@ -3013,9 +3013,10 @@ def _run_batch(
                     current = _files_only_target_snapshot(Path(target))
                     if current != expected:
                         raise ValueError("目標在整批預檢後改變；拒絕使用。")
-                decision = manager.evaluate(
-                    target, files_only_preview=files_only_preview
-                )
+                if files_only_preview:
+                    decision = manager.evaluate(target, files_only_preview=True)
+                else:
+                    decision = manager.evaluate(target)
                 if (
                     files_only_preview
                     and _files_only_target_snapshot(Path(target))

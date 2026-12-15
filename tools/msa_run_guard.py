@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
+TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
@@ -135,6 +136,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _taipei_now() -> datetime:
+    test_now = os.environ.get(TEST_NOW_OVERRIDE_ENV)
+    if test_now is not None and ROOT_OVERRIDE_ENV in os.environ:
+        try:
+            parsed = datetime.fromisoformat(test_now)
+        except ValueError as exc:
+            raise ValueError(f"{TEST_NOW_OVERRIDE_ENV} must be an ISO-8601 datetime") from exc
+        if parsed.tzinfo is None:
+            raise ValueError(f"{TEST_NOW_OVERRIDE_ENV} must include a timezone")
+        return parsed.astimezone(TAIPEI)
     return datetime.now(TAIPEI)
 
 
@@ -457,12 +467,6 @@ def _run(args: _GuardArguments) -> int:
         if any(not target for target in distinct_targets):
             print("ERROR=--distinct-from normalizes to an empty value", file=sys.stderr)
             return 2
-        if args.goal is None and args.pr is None and continue_code is None:
-            print(
-                "ERROR=--goal is required unless --pr or --continue-of is supplied",
-                file=sys.stderr,
-            )
-            return 2
         if args.distinct_from and (args.goal is None or continue_code is not None):
             print(
                 "ERROR=--distinct-from requires --goal and cannot be used with --continue-of",
@@ -519,6 +523,13 @@ def _run(args: _GuardArguments) -> int:
                         else:
                             _print_existing(claim_paths[0])
                         return 3
+
+            if args.goal is None and args.pr is None:
+                print(
+                    "ERROR=--goal is required unless --pr or --continue-of is supplied",
+                    file=sys.stderr,
+                )
+                return 2
 
             if goal_normalized is not None:
                 incoming_tokens = _similarity_tokens(goal_normalized)

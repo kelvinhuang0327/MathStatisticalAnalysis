@@ -22,6 +22,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 def isolate_guard_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "run-guard-root"
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(root))
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", datetime.now(TAIPEI).isoformat())
     return root
 
 
@@ -109,7 +110,8 @@ def test_recent_seven_day_lookback_checks_both_date_formats(
     date_format: str,
     dimension: str,
 ) -> None:
-    old_day = datetime.now(TAIPEI).date() - timedelta(days=3)
+    fixed_now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    old_day = fixed_now.date() - timedelta(days=3)
     date_key = old_day.strftime("%Y%m%d" if date_format == "compact" else "%Y-%m-%d")
     old_root = tmp_path / f"run-guard-{date_key}"
 
@@ -248,7 +250,7 @@ def test_g2_reproduces_missing_goal_case_from_pr_679_against_pr_682(
     legacy_id.mkdir(parents=True)
     legacy_branch.mkdir()
     owner = {
-        "created_at": datetime.now(TAIPEI).isoformat(),
+        "created_at": datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).isoformat(),
         "code": "v2-forward-scoreboard-cli",
         "pr": None,
         "branch": "v2/forward-scoreboard-cli",
@@ -273,7 +275,7 @@ def test_legacy_date_folder_collision_is_rejected(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
-    date_key = datetime.now(TAIPEI).strftime("%Y-%m-%d")
+    date_key = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).strftime("%Y-%m-%d")
     legacy_item = tmp_path / f"run-guard-{date_key}" / "legacy-task"
     legacy_item.parent.mkdir()
     legacy_item.mkdir()

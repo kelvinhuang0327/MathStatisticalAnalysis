@@ -1671,6 +1671,9 @@ def _invalidate_batch_passes(records: Sequence[dict[str, Any]]) -> None:
         if record.get("verify_status") == "PASS":
             record["verify_status"] = "BATCH_FAILED"
             record["upload_status"] = "BATCH_FAILED"
+        elif record.get("upload_status") == "RECHECKING":
+            record["verify_status"] = None
+            record["upload_status"] = "PENDING_RETRY"
 
 
 def _write_batch_metadata(

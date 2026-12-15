@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,17 @@ from tools import msa_main_freshness
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_MAIN_SOURCE = ROOT / "tools" / "msa_update_main.py"
+READ_ONLY_PREFLIGHT_PREFIX = (
+    "After the update completes, rerun the read-only source preflight with: "
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_git_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -142,6 +154,151 @@ def test_main_checkout_behind_refuses_write(
     assert result == 2
     assert "ahead by 1 commit" in captured.err
     assert "tools/msa_update_main.py" in captured.err
+    assert READ_ONLY_PREFLIGHT_PREFIX not in captured.err
+
+
+def test_latest_main_checkout_allows_merge_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, _origin = init_repo(tmp_path)
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_stale_source_merge_suggests_shell_safe_read_only_preflight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    source = tmp_path / "scratch area" / "owner's stage.sqlite3"
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(source)], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "tools/msa_update_main.py" in captured.err
+    preflight_line = next(
+        line for line in captured.err.splitlines() if line.startswith(READ_ONLY_PREFLIGHT_PREFIX)
+    )
+    command_args = shlex.split(preflight_line.removeprefix(READ_ONLY_PREFLIGHT_PREFIX))
+    assert command_args == [
+        "cd",
+        str(Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")),
+        "&&",
+        "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python",
+        "tools/msa_merge.py",
+        f"--source={source}",
+        "--check",
+    ]
+    assert "--execute" not in command_args
+    assert " y" not in preflight_line
+
+
+def test_source_preflight_only_keeps_explicit_overlap_option(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    source = tmp_path / "stage.sqlite3"
+
+    plain_result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(source)], repo_path=primary
+    )
+    plain_output = capsys.readouterr()
+    plain_line = next(
+        line
+        for line in plain_output.err.splitlines()
+        if line.startswith(READ_ONLY_PREFLIGHT_PREFIX)
+    )
+    plain_args = shlex.split(plain_line.removeprefix(READ_ONLY_PREFLIGHT_PREFIX))
+    assert plain_result == 2
+    assert "--allow-identical-overlap" not in plain_args
+
+    overlap_result = msa_main_freshness.check_main_freshness(
+        "msa_merge",
+        ["--allow-identical-overlap", "--source", str(source)],
+        repo_path=primary,
+    )
+    overlap_output = capsys.readouterr()
+    overlap_line = next(
+        line
+        for line in overlap_output.err.splitlines()
+        if line.startswith(READ_ONLY_PREFLIGHT_PREFIX)
+    )
+    overlap_args = shlex.split(overlap_line.removeprefix(READ_ONLY_PREFLIGHT_PREFIX))
+    assert overlap_result == 2
+    assert overlap_args[-1] == "--allow-identical-overlap"
+    assert "--execute" not in overlap_args
+
+
+@pytest.mark.parametrize("extra_args", [["--unknown-option"], ["--clone-target"]])
+def test_stale_source_merge_with_unhandled_arguments_keeps_original_hint_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    args = ["--source", str(tmp_path / "stage.sqlite3"), *extra_args]
+    if extra_args == ["--clone-target"]:
+        args.append(str(tmp_path / "clone.sqlite3"))
+    result = msa_main_freshness.check_main_freshness("msa_merge", args, repo_path=primary)
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "tools/msa_update_main.py" in captured.err
+    assert READ_ONLY_PREFLIGHT_PREFIX not in captured.err
+
+
+def test_stale_source_merge_with_newline_path_does_not_print_runnable_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    source = str(tmp_path / "stage\n--execute.sqlite3")
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", source], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "tools/msa_update_main.py" in captured.err
+    assert READ_ONLY_PREFLIGHT_PREFIX not in captured.err
+    assert source not in captured.err
+
+
+def test_stale_source_merge_with_relative_or_traversal_path_has_no_runnable_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    unsafe_sources = ("stage.sqlite3", str(tmp_path / ".." / "stage.sqlite3"))
+
+    for source in unsafe_sources:
+        result = msa_main_freshness.check_main_freshness(
+            "msa_merge", ["--source", source], repo_path=primary
+        )
+
+        captured = capsys.readouterr()
+        assert result == 2
+        assert "tools/msa_update_main.py" in captured.err
+        assert READ_ONLY_PREFLIGHT_PREFIX not in captured.err
 
 
 def test_official_write_entrypoints_stop_on_stale_primary(

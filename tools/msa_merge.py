@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Generator, Iterable, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -83,6 +84,26 @@ from tools.msa_merge_lineage_decisions import (
     record_explicit_run_activations,
     record_single_version_activations,
 )
+
+if __package__:
+    from .msa_repair_delta import (
+        REPAIR_MANIFEST_VERSION,
+        REPAIR_OPERATION,
+        apply_repair_delta,
+        capture_target_baseline,
+        validate_delta_schema,
+        validate_row_preconditions,
+    )
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_repair_delta import (
+        REPAIR_MANIFEST_VERSION,
+        REPAIR_OPERATION,
+        apply_repair_delta,
+        capture_target_baseline,
+        validate_delta_schema,
+        validate_row_preconditions,
+    )
 
 if __package__:
     from .msa_merge_preflight import (
@@ -504,6 +525,223 @@ def _run_source_preflight(
             accept_activated_holds=accept_activated_holds,
         ),
     )
+
+
+def _is_repair_delta_source(source: Path) -> bool:
+    if not source.is_file() or source.is_symlink():
+        return False
+    try:
+        with closing(_readonly(source)) as connection:
+            return connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='replay_repair_delta_schema'"
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _repair_delta_info(
+    source: Path,
+    *,
+    target: Path,
+) -> tuple[dict[str, Any], str, str, Counter[str]]:
+    source = _resolve_stage_source(source)
+    validate_database_path(source)
+    if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("repair delta has SQLite sidecars; checkpoint it before merging")
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("MERGE_PENDING.json is missing or a symlink")
+    manifest_hash = _sha256(manifest_path)
+    parsed: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("repair manifest must be an object")
+    manifest = cast(dict[str, Any], parsed)
+    if manifest.get("operation") != REPAIR_OPERATION:
+        raise ValueError("repair manifest operation is incompatible")
+    if manifest.get("manifest_version") != REPAIR_MANIFEST_VERSION:
+        raise ValueError("repair manifest version is incompatible")
+    if manifest.get("db_path") != str(source.resolve()):
+        raise ValueError("repair manifest path does not match the delta source")
+    task_id = manifest.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("repair manifest task_id is missing")
+    stage_hash = _sha256(source)
+    if manifest.get("stage_sha256") != stage_hash:
+        raise ValueError("repair delta SHA-256 does not match its manifest")
+    with closing(_readonly(source)) as delta, closing(_readonly(target)) as target_db:
+        if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+        if target_db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "delete":
+            raise ValueError("target must use DELETE journal mode for byte-exact restore")
+        _verify_stage_schema(target_db)
+        target_db.execute("BEGIN")
+        total, counts = validate_delta_schema(delta)
+        if manifest.get("changed_rows") != total:
+            raise ValueError("repair manifest changed_rows does not match delta contents")
+        table_rows = manifest.get("table_rows")
+        if not isinstance(table_rows, dict) or table_rows != dict(counts):
+            raise ValueError("repair manifest table_rows does not match delta contents")
+        schema_hash, read_scope = capture_target_baseline(target_db)
+        if manifest.get("target_schema_sha256") != schema_hash:
+            raise ValueError("target schema differs from the repair baseline")
+        if manifest.get("read_scope_sha256") != read_scope:
+            raise ValueError(
+                "target Big Lotto read-scope fingerprint differs from the repair baseline"
+            )
+        target_hash = _sha256(target)
+        if manifest.get("target_sha256") != target_hash:
+            raise ValueError("target SHA-256 differs from the pinned repair base")
+        checked_rows, checked_counts = validate_row_preconditions(target_db, delta)
+        if checked_rows != total or checked_counts != counts:
+            raise ValueError("repair delta precondition counts are inconsistent")
+    if _sha256(manifest_path) != manifest_hash or _sha256(source) != stage_hash:
+        raise ValueError("repair source or manifest changed during validation")
+    return manifest, stage_hash, manifest_hash, counts
+
+
+def _repair_preflight(source: Path) -> int:
+    root = canonical_project_root()
+    registry = verify_registry(root)
+    if registry.status != "OK":
+        raise ValueError(f"registry verification is {registry.status}")
+    target = _registered_backfill_database()
+    require_project_database_write_ready(target)
+    manifest, delta_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
+    target_hash = _sha256(target)
+    if target_hash != manifest["target_sha256"]:
+        raise ValueError("target changed after repair preflight")
+    required_space = clone_space_requirement(source.stat().st_size)
+    available_space = shutil.disk_usage(target.parent).free
+    fallback_required = full_copy_space_requirement(target.stat().st_size)
+    if available_space < required_space and available_space < fallback_required:
+        raise ValueError(
+            "insufficient space for APFS clone and full-copy fallback: "
+            f"available {available_space}, clone {required_space}, "
+            f"full copy {fallback_required} bytes"
+        )
+    verified_registry = verify_registry(root)
+    if (
+        verified_registry.status != "OK"
+        or verified_registry.registry_sha256 != registry.registry_sha256
+    ):
+        raise ValueError("registry changed during repair preflight")
+    print(f"PASS registry: {registry.status} ({registry.registry_sha256})")
+    print(f"PASS target fingerprint: {target_hash}")
+    print(f"PASS repair delta SHA-256: {delta_hash}")
+    print(f"PASS manifest SHA-256: {manifest_hash}")
+    print(f"PASS row preconditions: {manifest['changed_rows']} rows {json.dumps(dict(counts))}")
+    print(
+        f"PASS space: available {available_space} bytes; APFS clone requirement "
+        f"{required_space} bytes; full-copy fallback {fallback_required} bytes"
+    )
+    return 0
+
+
+def _merge_repair_delta(source: Path) -> int:
+    root = canonical_project_root()
+    registry = verify_registry(root)
+    if registry.status != "OK":
+        raise ValueError(f"registry verification is {registry.status}")
+    target = _registered_backfill_database()
+    require_project_database_write_ready(target)
+    source = _resolve_stage_source(source)
+    manifest, stage_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
+    required_space = clone_space_requirement(source.stat().st_size)
+    fallback_required = full_copy_space_requirement(target.stat().st_size)
+    available_space = shutil.disk_usage(target.parent).free
+    backup_directory = root / "data" / "databases" / "backups"
+    backup = backup_directory / (
+        f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
+    )
+    print(
+        f"Target: {target}\nRepair delta: {source}\nRows: {json.dumps(dict(counts))}\n"
+        f"Target SHA-256: {manifest['target_sha256']}\nDelta SHA-256: {stage_hash}\n"
+        f"Manifest SHA-256: {manifest_hash}\nBackup: {backup}\n"
+        f"Space requirement: available >= ({source.stat().st_size} bytes * 2) + 2 GiB "
+        f"= {required_space} bytes; available {available_space} bytes\n"
+        f"Full-copy fallback: {fallback_required} bytes"
+    )
+    if available_space < required_space and available_space < fallback_required:
+        raise ValueError(
+            "insufficient space for APFS clone and full-copy fallback: "
+            f"available {available_space}, clone {required_space}, "
+            f"full copy {fallback_required} bytes"
+        )
+    if input("Continue? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+    lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    with _lease(lease, str(manifest["task_id"])), _acquire_writer_lock(target):
+        verified = verify_registry(root)
+        if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
+            raise ValueError("registry changed after confirmation")
+        require_project_database_write_ready(target)
+        current_manifest, current_delta_hash, current_manifest_hash, current_counts = (
+            _repair_delta_info(source, target=target)
+        )
+        if (
+            current_delta_hash != stage_hash
+            or current_manifest_hash != manifest_hash
+            or current_manifest != manifest
+            or current_counts != counts
+        ):
+            raise ValueError("repair delta or manifest changed after confirmation")
+        available = shutil.disk_usage(target.parent).free
+        if available < required_space and available < fallback_required:
+            raise ValueError("insufficient space after acquiring the database writer lock")
+        backup_artifact = _backup(
+            target,
+            backup,
+            workload_bytes=source.stat().st_size,
+            preserve_failed=True,
+        )
+        original_hash = backup_artifact.original_sha256
+        if original_hash != manifest["target_sha256"]:
+            raise ValueError("APFS backup does not match the pinned repair base")
+        try:
+            with closing(sqlite3.connect(target, timeout=120.0)) as target_db, closing(
+                _readonly(source)
+            ) as delta:
+                target_db.execute("PRAGMA foreign_keys=ON")
+                target_db.execute("PRAGMA busy_timeout=120000")
+                target_db.execute("BEGIN IMMEDIATE")
+                if _sha256(target) != original_hash:
+                    raise ValueError("target changed before repair transaction")
+                changed_rows, changed_counts = apply_repair_delta(target_db, delta)
+                if target_db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ValueError("repair left foreign-key violations")
+                integrity = target_db.execute("PRAGMA quick_check").fetchone()
+                if integrity is None or integrity[0] != "ok":
+                    raise ValueError("repair target quick_check failed")
+                target_db.commit()
+            after_hash = _sha256(target)
+            current_manifest_hash = _sha256(source.parent / "MERGE_PENDING.json")
+            if _sha256(source) != stage_hash or current_manifest_hash != manifest_hash:
+                raise ValueError("repair source or manifest changed before changelog")
+            record = {
+                "time_utc": datetime.now(UTC).isoformat(),
+                "operation": REPAIR_OPERATION,
+                "task_id": manifest["task_id"],
+                "target": str(target),
+                "before_sha256": original_hash,
+                "after_sha256": after_hash,
+                "backup": str(backup),
+                "backup_kind": backup_artifact.kind,
+                "source": str(source),
+                "source_sha256": stage_hash,
+                "manifest": str(source.parent / "MERGE_PENDING.json"),
+                "manifest_sha256": manifest_hash,
+                "changed_rows": changed_rows,
+                "table_rows": dict(changed_counts),
+                "authorization": "interactive terminal confirmation",
+            }
+            _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
+        except BaseException:
+            _restore(backup, target, original_hash)
+            raise
+    print(f"Repair delta applied; backup: {backup}; updated: {json.dumps(dict(counts))}")
+    return 0
 
 
 def _backup(
@@ -1610,6 +1848,10 @@ def main(argv: list[str] | None = None) -> int:
         return freshness_status
     if args.check and args.source is not None:
         try:
+            if _is_repair_delta_source(args.source):
+                if args.clone_target is not None:
+                    raise ValueError("repair deltas only support the registered formal target")
+                return _repair_preflight(args.source)
             return _run_source_preflight(
                 args.source,
                 allow_identical_overlap=args.allow_identical_overlap,
@@ -1675,6 +1917,10 @@ def main(argv: list[str] | None = None) -> int:
         source = _resolve_stage_source(args.source)
         if source == target:
             raise ValueError("stage and target must differ")
+        if _is_repair_delta_source(source):
+            if args.clone_target is not None:
+                raise ValueError("repair deltas only support the registered formal target")
+            return _merge_repair_delta(source)
         manifest_path = source.parent / "MERGE_PENDING.json"
         manifest, stage_hash, manifest_hash = _stage_info(source, manifest_path)
         _verify_store_commit(manifest["store_commit"])

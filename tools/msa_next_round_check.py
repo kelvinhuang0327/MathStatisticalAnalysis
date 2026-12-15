@@ -156,6 +156,11 @@ def check_batch(jobs: list[dict[str, Any]], guard: str) -> list[dict[str, Any]]:
         if (
             guard_valid
             and guard_run.returncode == 0
+            and all(
+                line.startswith("CHECK_ONLY=")
+                or (line.startswith("CONTINUING=") and len(line) > len("CONTINUING="))
+                for line in lines
+            )
             and sum(check_pattern.fullmatch(line) is not None for line in lines) == 1
             and sum(line.startswith("CHECK_ONLY=") for line in lines) == 1
         ):

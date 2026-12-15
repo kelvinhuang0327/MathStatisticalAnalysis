@@ -106,9 +106,10 @@ def test_duplicate_guard_not_hidden_by_duplicate_lease(monkeypatch: pytest.Monke
     assert result[0]["status"] == "DUPLICATE_RUN"
 
 
-def test_unexpected_output_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("extra", ["ERROR=bad", "EXISTS=/fixture", "CONTINUING="])
+def test_unexpected_output_fails_closed(monkeypatch: pytest.MonkeyPatch, extra: str) -> None:
     def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, f"{VALID_GUARD}\nERROR=bad", "")
+        return subprocess.CompletedProcess(argv, 0, f"{VALID_GUARD}\n{extra}", "")
 
     monkeypatch.setattr(check.subprocess, "run", run)
     result = check.check_batch(check.validate([{"code": "one", "goal": "task"}]), "guard")
@@ -127,3 +128,14 @@ def test_continuation_is_forwarded_without_a_shell(monkeypatch: pytest.MonkeyPat
     jobs = check.validate([{"code": "next", "goal": "task", "continue_of": "old"}])
     assert check.check_batch(jobs, "guard")[0]["status"] == "READY"
     assert calls[0][calls[0].index("--continue-of") + 1] == "old"
+
+
+def test_unexpected_space_output_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "preview" in argv:
+            return subprocess.CompletedProcess(argv, 0, space_ok("one") + "\nERROR=bad", "")
+        return subprocess.CompletedProcess(argv, 0, VALID_GUARD, "")
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    jobs = check.validate([{"code": "one", "goal": "task", "need_gib": 1}])
+    assert check.check_batch(jobs, "guard")[0]["status"] == "UNKNOWN"

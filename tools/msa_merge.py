@@ -365,24 +365,35 @@ def _check_target(
             raise ValueError(
                 f"stage overlaps target cell keys with different values: {conflicts} cells"
             )
-        # Each shared cell must carry the same ticket and training rows on both sides,
-        # so the merge cannot attach extra tickets to a cell the target already holds.
-        pairs = connection.execute(f"SELECT t.cell_identity, s.cell_identity {join}").fetchall()
-        for target_identity, stage_identity in pairs:
-            for table in ("replay_backfill_tickets", "replay_backfill_training"):
-                stage_count = connection.execute(
-                    f'SELECT COUNT(*) FROM stage."{table}" WHERE cell_identity=?',
-                    (stage_identity,),
-                ).fetchone()[0]
-                target_count = connection.execute(
-                    f'SELECT COUNT(*) FROM main."{table}" WHERE cell_identity=?',
-                    (target_identity,),
-                ).fetchone()[0]
-                if stage_count != target_count:
-                    raise ValueError(
-                        f"shared cell has different {table} rows: "
-                        f"stage {stage_count}, target {target_count}"
-                    )
+        # The schemas make (cell_identity, ticket_position) and cell_identity
+        # unique respectively, so bidirectional row containment compares the
+        # complete child sets, including missing rows and NULL values.
+        for table in ("replay_backfill_tickets", "replay_backfill_training"):
+            child_columns = [
+                str(row[1])
+                for row in connection.execute(f'PRAGMA main.table_info("{table}")')
+                if row[1] != "cell_identity"
+            ]
+            if not child_columns:
+                raise ValueError(f"{table} has no comparable columns for identical overlap")
+            identical_child = " AND ".join(
+                f'a."{c.replace(chr(34), chr(34) * 2)}" IS '
+                f'b."{c.replace(chr(34), chr(34) * 2)}"'
+                for c in child_columns
+            )
+            for left_db, left_cell, right_db, right_cell in (
+                ("main", "t", "stage", "s"),
+                ("stage", "s", "main", "t"),
+            ):
+                mismatch = connection.execute(
+                    f'SELECT 1 {join} JOIN {left_db}."{table}" a '
+                    f'ON a.cell_identity = {left_cell}.cell_identity '
+                    f'WHERE NOT EXISTS (SELECT 1 FROM {right_db}."{table}" b '
+                    f'WHERE b.cell_identity = {right_cell}.cell_identity '
+                    f'AND {identical_child}) LIMIT 1'
+                ).fetchone()
+                if mismatch is not None:
+                    raise ValueError(f"shared cell has different {table} rows")
         return f"{overlap} identical overlapping cell keys allowed"
 
 

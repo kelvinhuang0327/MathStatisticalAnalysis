@@ -1054,10 +1054,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(repository_root / "src"))
         from lottolab.infrastructure.persistence.project_database_paths import (
             project_database_directory,
+            project_database_environment,
         )
 
         database_directory = project_database_directory()
-        formal_target = database_directory / "lottolab.db"
+        registered_target = project_database_environment({}).get(
+            "LOTTOLAB_REPLAY_BACKFILL_DB"
+        )
+        if not isinstance(registered_target, str) or not registered_target:
+            raise ValueError("database registry has no LOTTOLAB_REPLAY_BACKFILL_DB read location")
+        formal_target = Path(registered_target)
         formal_changelog = database_directory / "MERGE_CHANGELOG.jsonl"
         if args.target.resolve() != formal_target.resolve():
             raise ValueError(f"--target must be the registered formal database: {formal_target}")

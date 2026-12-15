@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import lottolab.infrastructure.persistence.replay_backfill_store as store_module
+import lottolab.infrastructure.persistence.replay_official_ranking_reads as ranking_reads_module
 import lottolab.interfaces.api.replay_backfill as api_module
 from lottolab.application import replay_official_ranking as ranking_module
 from lottolab.application.holdout.promotion import DrawReadMode
@@ -301,7 +302,7 @@ def test_ranking_scope_rows_match_baseline_for_all_windows_and_read_modes(
     database = tmp_path / "scope-equivalence.sqlite3"
     _ranking_scope_equivalence_fixture(database)
     monkeypatch.setattr(store_module, "validate_database_path", lambda path: path)
-    monkeypatch.setattr(store_module, "draw_upper_bound", lambda _lottery, _mode: 163)
+    monkeypatch.setattr(ranking_reads_module, "draw_upper_bound", lambda _lottery, _mode: 163)
 
     # Frozen outputs were generated with this fixture by the detached baseline
     # worktree at 12b85e959b40b58149cfe64ec3a282290b193616.
@@ -1246,7 +1247,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
             variants = []
             for key in (lambda d, i: (d, i), numeric_key):
                 monkeypatch.setattr(ranking, "ranking_target_sort_key", key)
-                monkeypatch.setattr(store_module, "ranking_target_sort_key", key)
+                monkeypatch.setattr(ranking_reads_module, "ranking_target_sort_key", key)
                 with store.official_ranking_data(lottery, window) as (targets, cells):
                     selected_cells = list(cells)
                     rows = aggregate_ranking(lottery, window, targets, selected_cells, {})

@@ -1,0 +1,61 @@
+{
+  "source": "PR #689 C1/C2/C4 tables: structural-version hits, exact layout probability (C4), per-K random baseline and structural gain (K table), predictive gain (top-20 table where listed; otherwise hit rate minus exact, computed by hand to 4 dp)",
+  "evaluated": 2092,
+  "strategies": [
+    {
+      "strategy_id": "biglotto_social_wisdom_anti_popularity_layout",
+      "ticket_count": 1,
+      "successes": 68,
+      "exact_expectation": "7729/249711",
+      "rate_pct": "3.2505",
+      "baseline_pct": "3.0952",
+      "exact_expectation_pct": "3.0952",
+      "structural_gain_pp": "+0.0000",
+      "predictive_gain_pp": "+0.1553"
+    },
+    {
+      "strategy_id": "legacy_biglotto__biglotto_2bet_final__7eaedb330a07_layout",
+      "ticket_count": 2,
+      "successes": 143,
+      "exact_expectation": "220923/3579191",
+      "rate_pct": "6.8356",
+      "baseline_pct": "6.0946",
+      "exact_expectation_pct": "6.1724",
+      "structural_gain_pp": "+0.0779",
+      "predictive_gain_pp": "+0.6631"
+    },
+    {
+      "strategy_id": "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor_layout",
+      "ticket_count": 3,
+      "successes": 177,
+      "exact_expectation": "330422/3579191",
+      "rate_pct": "8.4608",
+      "baseline_pct": "9.0011",
+      "exact_expectation_pct": "9.2318",
+      "structural_gain_pp": "+0.2307",
+      "predictive_gain_pp": "-0.7709"
+    },
+    {
+      "strategy_id": "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d_layout",
+      "ticket_count": 5,
+      "successes": 345,
+      "exact_expectation": "547495/3579191",
+      "rate_pct": "16.4914",
+      "baseline_pct": "14.5471",
+      "exact_expectation_pct": "15.2966",
+      "structural_gain_pp": "+0.7495",
+      "predictive_gain_pp": "+1.1948"
+    },
+    {
+      "strategy_id": "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e_layout",
+      "ticket_count": 7,
+      "successes": 444,
+      "exact_expectation": "326572/1533939",
+      "rate_pct": "21.2237",
+      "baseline_pct": "19.7550",
+      "exact_expectation_pct": "21.2898",
+      "structural_gain_pp": "+1.5347",
+      "predictive_gain_pp": "-0.0661"
+    }
+  ]
+}

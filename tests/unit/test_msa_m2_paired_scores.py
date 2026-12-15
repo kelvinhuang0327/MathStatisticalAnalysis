@@ -46,8 +46,8 @@ def _spec(tmp_path: Path, *, periods: list[dict[str, str]] | None = None) -> Pat
         "dataset_identity": "synthetic-dataset-v1",
         "cost_currency": "TWD",
         "ticket_cost_minor_units": 10000,
-        "selection_end_draw_id": "103000079",
-        "selection_end_date": "2019-12-31",
+        "selection_end_draw_id": "103000081",
+        "selection_end_date": "2020-01-02",
         "expected_periods": periods
         or [
             {"target_draw_id": "103000080", "target_draw_date": "2020-01-01"},
@@ -205,12 +205,78 @@ def test_missing_and_typed_closure_remain_out_of_denominator(tmp_path: Path) -> 
     assert pair["sides"]["left"]["period_results"][1]["status"] == "TYPED_CLOSURE"
 
 
-def test_spec_rejects_period_not_strictly_after_selection_end(tmp_path: Path) -> None:
+def test_spec_rejects_period_after_inclusive_selection_end(tmp_path: Path) -> None:
     path = _spec(
-        tmp_path, periods=[{"target_draw_id": "103000079", "target_draw_date": "2019-12-31"}]
+        tmp_path, periods=[{"target_draw_id": "103000082", "target_draw_date": "2020-01-03"}]
     )
-    with pytest.raises(ValueError, match="strictly after"):
+    with pytest.raises(ValueError, match="at or before"):
         load_spec(path)
+
+
+def test_selection_end_period_is_included_and_later_rows_are_sql_excluded(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "synthetic.sqlite3"
+    _db_with_complete_pair(database)
+    with sqlite3.connect(database) as connection:
+        cell_id = "cell-left-103000082"
+        connection.execute(
+            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                cell_id,
+                "BIG_LOTTO",
+                "candidate",
+                "1",
+                "engine-v1",
+                "synthetic-dataset-v1",
+                "103000082",
+                "2020-01-03",
+                "COMPLETE",
+                "{}",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells VALUES(?,?)", ("run-left", cell_id)
+        )
+    traced_sql: list[str] = []
+    connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    connection.set_trace_callback(traced_sql.append)
+    result = analyze(connection, load_spec(_spec(tmp_path)))
+    connection.close()
+    pair = result["pairs"][0]
+    assert pair["expected_periods"] == 2
+    assert pair["sides"]["left"]["current_any_prize"]["evaluated_periods"] == 2
+    assert pair["sides"]["left"]["out_of_cohort_draw_ids"] == []
+    assert any(
+        "CAST(c.target_draw_id AS INTEGER)<=" in sql and "103000081" in sql for sql in traced_sql
+    )
+
+
+def test_target_with_cutoff_at_target_is_not_scored(tmp_path: Path) -> None:
+    database = tmp_path / "synthetic.sqlite3"
+    _db_with_complete_pair(database)
+    with sqlite3.connect(database) as connection:
+        cell = connection.execute(
+            "SELECT cell_identity,payload_json FROM replay_backfill_cells "
+            "WHERE strategy_id='candidate' AND target_draw_id='103000080'"
+        ).fetchone()
+        payload = json.loads(cell[1])
+        payload["cutoff_draw_id"] = "103000080"
+        payload["cutoff_draw_date"] = "2020-01-01"
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+            (json.dumps(payload), cell[0]),
+        )
+
+    result = analyze(
+        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
+        load_spec(_spec(tmp_path)),
+    )
+    pair = result["pairs"][0]
+    assert pair["sides"]["left"]["current_any_prize"]["evaluated_periods"] == 1
+    assert pair["sides"]["left"]["non_evaluable_statuses"] == {
+        "cutoff_not_strictly_before_target": 1
+    }
 
 
 def test_paired_comparison_excludes_conflicting_target_outcome(tmp_path: Path) -> None:

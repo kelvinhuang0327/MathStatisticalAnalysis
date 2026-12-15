@@ -125,9 +125,9 @@ def load_spec(path: Path) -> Cohort:
         draw_date = _iso_date(
             item.get("target_draw_date"), f"expected_periods[{index}].target_draw_date"
         )
-        if int(draw_id) <= int(end_id) or draw_date <= end_date:
+        if int(draw_id) > int(end_id) or draw_date > end_date:
             raise ValueError(
-                "every evaluated period must be strictly after the fixed selection end"
+                "every evaluated period must be at or before the inclusive selection end"
             )
         periods.append((draw_id, draw_date))
     if len({item[0] for item in periods}) != len(periods):
@@ -293,7 +293,9 @@ def _read_side(
             "c.execution_status,c.payload_json "
             "FROM replay_backfill_cells c WHERE c.lottery_type=? "
             "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
-            "AND c.dataset_identity=? AND c.target_draw_id=?",
+            "AND c.dataset_identity=? AND c.target_draw_id=? "
+            "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+            "AND CAST(c.target_draw_id AS INTEGER)<=?",
             (
                 cohort.lottery_type,
                 identity["strategy_id"],
@@ -301,6 +303,7 @@ def _read_side(
                 cohort.execution_version,
                 cohort.dataset_identity,
                 draw_id,
+                cohort.selection_end_draw_id,
             ),
         ).fetchall()
         if len(rows) != 1:
@@ -389,8 +392,10 @@ def _read_side(
             continue
         target = connection.execute(
             "SELECT target_draw_date,actual_main_numbers_json,actual_special_numbers_json "
-            "FROM replay_backfill_targets WHERE run_id=? AND lottery_type=? AND target_draw_id=?",
-            (identity["run_id"], cohort.lottery_type, draw_id),
+            "FROM replay_backfill_targets WHERE run_id=? AND lottery_type=? AND target_draw_id=? "
+            "AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
+            "AND CAST(target_draw_id AS INTEGER)<=?",
+            (identity["run_id"], cohort.lottery_type, draw_id, cohort.selection_end_draw_id),
         ).fetchall()
         if len(target) != 1 or target[0][0] != draw_date:
             missing["TARGET_MISSING_OR_AMBIGUOUS"] += 1
@@ -502,7 +507,9 @@ def _read_side(
         "SELECT c.target_draw_id FROM replay_backfill_cells c JOIN replay_backfill_run_cells rc "
         "ON rc.cell_identity=c.cell_identity WHERE rc.run_id=? AND c.lottery_type=? "
         "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
-        "AND c.dataset_identity=?",
+        "AND c.dataset_identity=? AND c.target_draw_id<>'' "
+        "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=?",
         (
             identity["run_id"],
             cohort.lottery_type,
@@ -510,6 +517,7 @@ def _read_side(
             identity["strategy_version"],
             cohort.execution_version,
             cohort.dataset_identity,
+            cohort.selection_end_draw_id,
         ),
     ).fetchall()
     expected_ids = {draw_id for draw_id, _ in cohort.periods}
@@ -646,7 +654,7 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
         else "READ_ONLY_ANALYSIS_COMPLETE",
         "database_access": "mode=ro; PRAGMA query_only=ON; single read transaction; rollback",
         "lottery_type": cohort.lottery_type,
-        "selection_end": {
+        "selection_end_inclusive": {
             "draw_id": cohort.selection_end_draw_id,
             "draw_date": cohort.selection_end_date,
         },

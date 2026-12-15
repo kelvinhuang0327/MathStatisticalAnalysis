@@ -10,6 +10,9 @@ candidate must still match both the local evidence and its live cloud archive.
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
+import binascii
 import csv
 import hashlib
 import io
@@ -22,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tokenize
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -168,9 +172,7 @@ def _default_command_runner(
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
-def default_runtime(
-    repo: Path | None = None, reference_root: Path | None = None
-) -> Runtime:
+def default_runtime(repo: Path | None = None, reference_root: Path | None = None) -> Runtime:
     root = (repo or Path(__file__).resolve().parents[1]).resolve()
     home = Path.home()
     return Runtime(
@@ -317,12 +319,8 @@ def _load_cloud_batch(
         indexed = _object_index(json.loads(listing.stdout or "[]"))
     except json.JSONDecodeError:
         return CloudBatch(batch, root_id, {}, {}, {}, "rclone lsjson 回傳的 JSON 無效")
-    catalog_names = sorted(
-        name for name in indexed if Path(name).name.startswith("01 CATALOG ")
-    )
-    sums_names = sorted(
-        name for name in indexed if Path(name).name.startswith("03 SHA256SUMS ")
-    )
+    catalog_names = sorted(name for name in indexed if Path(name).name.startswith("01 CATALOG "))
+    sums_names = sorted(name for name in indexed if Path(name).name.startswith("03 SHA256SUMS "))
     if len(catalog_names) != 1 or len(sums_names) != 1:
         return CloudBatch(batch, root_id, {}, {}, indexed, "批次缺少唯一的 CATALOG 或 SHA256SUMS")
     catalog_cp = _run_rclone(
@@ -339,15 +337,11 @@ def _load_cloud_batch(
     )
     if catalog_cp.returncode != 0 or sums_cp.returncode != 0:
         detail = (
-            catalog_cp.stderr.strip()
-            or sums_cp.stderr.strip()
-            or "rclone cat 讀取批次清單失敗"
+            catalog_cp.stderr.strip() or sums_cp.stderr.strip() or "rclone cat 讀取批次清單失敗"
         )
         return CloudBatch(batch, root_id, {}, {}, indexed, detail)
     try:
-        catalog_rows = list(
-            csv.DictReader(io.StringIO(catalog_cp.stdout.lstrip("\ufeff")))
-        )
+        catalog_rows = list(csv.DictReader(io.StringIO(catalog_cp.stdout.lstrip("\ufeff"))))
     except csv.Error as exc:
         return CloudBatch(batch, root_id, {}, {}, indexed, f"CATALOG CSV 無效：{exc}")
     catalog: dict[str, list[dict[str, str]]] = {}
@@ -399,8 +393,7 @@ def _cloud_for_record(
                 continue
             for catalog in cloud_batch.catalog.get(relative_path, []):
                 raw_catalog = (
-                    catalog.get("raw_sha256", "").lower()
-                    or catalog.get("sha256", "").lower()
+                    catalog.get("raw_sha256", "").lower() or catalog.get("sha256", "").lower()
                 )
                 if raw_catalog != raw_sha256:
                     continue
@@ -423,8 +416,10 @@ def _cloud_for_record(
                     remote_sha = _sha256_from_hashes(object_item.get("hashes"))
                     remote_size = _integer(object_item.get("size"))
                     expected_size = _integer(expected_bytes)
-                    if remote_sha is None or remote_sha != raw_sha256 or (
-                        expected_size is not None and remote_size != expected_size
+                    if (
+                        remote_sha is None
+                        or remote_sha != raw_sha256
+                        or (expected_size is not None and remote_size != expected_size)
                     ):
                         errors.append(f"{batch}: INDEX 雲端物件大小或雜湊不同")
                         continue
@@ -634,16 +629,63 @@ def _path_safety(
     return path, actual_kind, None
 
 
+_PATH_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.-])/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![A-Za-z0-9_.-])"
+)
+_NAME_ONLY = "僅檔名、不擋："
+
+
 def _reference_map(
     runtime: Runtime, paths: Iterable[Path]
 ) -> tuple[dict[str, tuple[str, ...]], str | None]:
-    pattern_to_targets: dict[str, set[str]] = {}
-    for path in paths:
-        absolute = str(path)
-        pattern_to_targets.setdefault(absolute, set()).add(absolute)
-        pattern_to_targets.setdefault(path.name, set()).add(absolute)
-    if not pattern_to_targets:
+    targets = {str(path): path for path in paths}
+    if not targets:
         return {}, None
+    # A missing index means no keeper can be proved registered; retain the
+    # conservative basename rule. A malformed index must never relax it.
+    originals: dict[str, set[Path]] = {}
+    index_path = runtime.databases_root / "legacy" / "INDEX.json"
+    if index_path.exists():
+        try:
+            payload: object = json.loads(index_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("INDEX 格式錯誤")
+            index = cast(dict[str, object], payload)
+            if not isinstance(index.get("original_path_lookup"), dict):
+                raise ValueError("original_path_lookup 格式錯誤")
+            lookup = cast(dict[str, object], index["original_path_lookup"])
+            for original, raw_record in lookup.items():
+                if not isinstance(raw_record, dict):
+                    raise ValueError("INDEX 紀錄格式錯誤")
+                keeper = cast(dict[str, object], raw_record).get("keeper_path")
+                if not isinstance(keeper, str) or not Path(keeper).is_absolute():
+                    raise ValueError("INDEX keeper_path 格式錯誤")
+                if keeper in targets:
+                    if not Path(original).is_absolute():
+                        raise ValueError("INDEX 原始路徑格式錯誤")
+                    originals.setdefault(keeper, set()).add(Path(original))
+        except (OSError, UnicodeError, ValueError) as exc:
+            return {}, f"legacy INDEX 無法可靠判讀：{exc}"
+
+    pattern_to_targets: dict[str, set[str]] = {}
+    for target, path in targets.items():
+        for pattern in (path.name, str(path)):
+            pattern_to_targets.setdefault(pattern, set()).add(target)
+        if target in originals:
+            pattern_to_targets.setdefault(path.parent.name, set()).add(target)
+            for original in originals[target]:
+                pattern_to_targets.setdefault(original.name, set()).add(target)
+                pattern_to_targets.setdefault(str(original), set()).add(target)
+    exact_paths: dict[str, set[str]] = {}
+    for target, path in targets.items():
+        for candidate in {path, *originals.get(target, set())}:
+            variants = {str(candidate)}
+            for root in (runtime.repo, runtime.databases_root):
+                if candidate.is_relative_to(root):
+                    variants.add(str(candidate.relative_to(root)))
+            for variant in variants:
+                if "/" in variant:
+                    exact_paths.setdefault(variant, set()).add(target)
     source_root = runtime.reference_root or runtime.repo
     source_paths = [
         source_root / name
@@ -672,7 +714,6 @@ def _reference_map(
             "rg",
             "--json",
             "--fixed-strings",
-            "--only-matching",
             "--line-number",
             "--hidden",
             "--no-ignore",
@@ -691,47 +732,113 @@ def _reference_map(
         detail = result.stderr.strip() or f"rg 結束碼 {result.returncode}"
         return {}, f"引用搜尋未完整完成：{detail}"
     found: dict[str, set[str]] = {}
+    python_sources: set[Path] = set()
+
+    def inspect_line(source: str, line_number: int, text: str) -> None:
+        for exact, matching_targets in exact_paths.items():
+            if exact in text and re.search(
+                r"(?<![A-Za-z0-9_./-])" + re.escape(exact) + r"(?![A-Za-z0-9_./-])",
+                text,
+            ):
+                for target in matching_targets:
+                    found.setdefault(target, set()).add(f"{source}:{line_number}")
+        tokens = _PATH_TOKEN.findall(text)
+        token_set = set(tokens)
+        for token in tokens:
+            for target in pattern_to_targets.get(Path(token).name, set()):
+                path = targets[target]
+                if "/" in token:
+                    candidate = Path(token)
+                    resolved = (
+                        {candidate.resolve(strict=False)}
+                        if candidate.is_absolute()
+                        else {
+                            (runtime.repo / candidate).resolve(strict=False),
+                            (runtime.databases_root / candidate).resolve(strict=False),
+                        }
+                    )
+                    if not resolved.intersection(
+                        {path.resolve(strict=False), *originals.get(target, set())}
+                    ):
+                        continue
+                    detail = f"{source}:{line_number}"
+                elif target in originals:
+                    detail = _NAME_ONLY + f"{source}:{line_number}"
+                else:
+                    detail = f"{source}:{line_number}"
+                found.setdefault(target, set()).add(detail)
+        components = {part for token in token_set for part in token.split("/")}
+        if "legacy" in components:
+            for token in components:
+                for target in pattern_to_targets.get(token, set()):
+                    if target in originals and targets[target].parent.name == token:
+                        found.setdefault(target, set()).add(f"{source}:{line_number}")
+
     for line in result.stdout.splitlines():
         try:
-            event_value: object = json.loads(line)
+            event: object = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(event_value, dict):
+        if not isinstance(event, dict):
             continue
-        event = cast(dict[str, object], event_value)
-        if event.get("type") != "match":
+        event_dict = cast(dict[str, object], event)
+        if event_dict.get("type") != "match":
             continue
-        data_value = event.get("data")
-        if not isinstance(data_value, dict):
+        raw_data = event_dict.get("data")
+        if not isinstance(raw_data, dict):
             continue
-        data = cast(dict[str, object], data_value)
-        file_value = data.get("path")
+        data = cast(dict[str, object], raw_data)
+        source_obj, lines_obj = data.get("path"), data.get("lines")
         source = (
-            cast(dict[str, object], file_value).get("text")
-            if isinstance(file_value, dict)
+            cast(dict[str, object], source_obj).get("text")
+            if isinstance(source_obj, dict)
             else None
         )
-        if not isinstance(source, str):
-            continue
-        line_number = data.get("line_number")
-        line_value = line_number if isinstance(line_number, int) else 0
-        submatches_value = data.get("submatches")
-        if not isinstance(submatches_value, list):
-            continue
-        for submatch in cast(list[object], submatches_value):
-            if not isinstance(submatch, dict):
-                continue
-            submatch_data = cast(dict[str, object], submatch)
-            match_value = submatch_data.get("match")
-            text = (
-                cast(dict[str, object], match_value).get("text")
-                if isinstance(match_value, dict)
-                else None
-            )
-            if not isinstance(text, str):
-                continue
-            for target in pattern_to_targets.get(text, set()):
-                found.setdefault(target, set()).add(f"{source}:{line_value}")
+        text = (
+            cast(dict[str, object], lines_obj).get("text") if isinstance(lines_obj, dict) else None
+        )
+        if isinstance(lines_obj, dict) and not isinstance(text, str):
+            encoded = cast(dict[str, object], lines_obj).get("bytes")
+            if isinstance(encoded, str):
+                try:
+                    text = base64.b64decode(encoded, validate=True).decode(
+                        "utf-8", errors="replace"
+                    )
+                except (ValueError, binascii.Error):
+                    return {}, "引用搜尋回傳無法解碼的內容"
+        number = data.get("line_number")
+        if not isinstance(source, str) or not isinstance(text, str):
+            return {}, "引用搜尋回傳無法判讀的命中"
+        inspect_line(source, number if isinstance(number, int) else 0, text)
+        if source.endswith(".py"):
+            python_sources.add(Path(source))
+
+    # Python implicitly concatenates adjacent literals, including across lines.
+    # Inspect those combined values so a split original path cannot evade a guard.
+    for source in python_sources:
+        try:
+            with tokenize.open(source) as stream:
+                tokens = list(tokenize.generate_tokens(stream.readline))
+            parts: list[str] = []
+            start = 0
+            for token in tokens:
+                if token.type == tokenize.STRING:
+                    try:
+                        value: object = ast.literal_eval(token.string)
+                    except (ValueError, SyntaxError):
+                        value = None
+                    if isinstance(value, str):
+                        if not parts:
+                            start = token.start[0]
+                        parts.append(value)
+                        continue
+                if token.type in (tokenize.NL, tokenize.COMMENT):
+                    continue
+                if len(parts) > 1:
+                    inspect_line(str(source), start, "".join(parts))
+                parts = []
+        except (OSError, UnicodeError, SyntaxError, tokenize.TokenError) as exc:
+            return {}, f"Python 引用來源無法完整判讀：{source}: {exc}"
     return {target: tuple(sorted(items)) for target, items in found.items()}, None
 
 
@@ -763,11 +870,7 @@ def _open_reasons(
         if result.returncode not in {0, 1} or result.stderr.strip():
             detail = result.stderr.strip() or f"lsof 結束碼 {result.returncode}"
             return results, f"lsof 無法確認檔案狀態：{detail}"
-        opened = {
-            field[1:].strip()
-            for field in result.stdout.split("\0")
-            if field.startswith("n")
-        }
+        opened = {field[1:].strip() for field in result.stdout.split("\0") if field.startswith("n")}
         for path in batch:
             if str(path) in opened:
                 results[str(path)] = "lsof 顯示檔案仍被開啟"
@@ -871,9 +974,7 @@ def _prepare_environment(
     if registry_error:
         errors.append(registry_error)
     backup_rows = [
-        row
-        for row in rows
-        if row.get("kind") == "backups" and isinstance(row.get("path"), str)
+        row for row in rows if row.get("kind") == "backups" and isinstance(row.get("path"), str)
     ]
     retained: set[Path] = set()
     if backup_rows:
@@ -915,9 +1016,7 @@ def _assess(
     raw_path = record.get("path")
     target = raw_path if isinstance(raw_path, str) else "(缺少路徑)"
     kind = record.get("kind")
-    path, actual_kind, path_error = _path_safety(
-        runtime, record, protected_paths, registered_paths
-    )
+    path, actual_kind, path_error = _path_safety(runtime, record, protected_paths, registered_paths)
     logical_bytes: int | None = None
     private_bytes: int | None = None
     signature: tuple[int, int, int, int] | None = None
@@ -994,7 +1093,7 @@ def _assess(
             logical_bytes,
             private_bytes,
         )
-    refs = references.get(str(path), ())
+    refs = tuple(ref for ref in references.get(str(path), ()) if not ref.startswith(_NAME_ONLY))
     if refs:
         return Decision(
             False,
@@ -1188,6 +1287,9 @@ def _print_plan(plan: Plan, output: TextIO) -> tuple[int, int]:
             f"APFS 私有 {_format_size(decision.private_bytes)}；"
             f"{decision.reason}{cloud}\n"
         )
+        for detail in plan.reference_details.get(decision.target, ()):
+            if detail.startswith(_NAME_ONLY):
+                output.write(f"  {detail}\n")
     allowed = [decision for decision in plan.decisions if decision.allowed]
     blocked = len(plan.decisions) - len(allowed)
     logical_total = sum(decision.logical_bytes or 0 for decision in allowed)
@@ -1285,9 +1387,7 @@ def _restore_command(runtime: Runtime, decision: Decision) -> str | None:
     parts = [f"mkdir -p {shlex.quote(str(decision.path.parent))}"]
     parts.append(f"test ! -e {shlex.quote(destination)}")
     if cloud.member_path:
-        restore_stream = (
-            f"{rclone_args} | zstd -dc | tar -xOf - {shlex.quote(cloud.member_path)}"
-        )
+        restore_stream = f"{rclone_args} | zstd -dc | tar -xOf - {shlex.quote(cloud.member_path)}"
     elif cloud.compressed:
         restore_stream = f"{rclone_args} | zstd -dc"
     else:
@@ -1404,9 +1504,7 @@ def _execute(
         output.write("證據檔在確認前後有變動；整批取消。\n")
         return 1
     current_by_path = {
-        str(row.get("path")): row
-        for row in current_rows
-        if isinstance(row.get("path"), str)
+        str(row.get("path")): row for row in current_rows if isinstance(row.get("path"), str)
     }
     (
         protected,
@@ -1478,9 +1576,7 @@ def main(
     input_stream: TextIO | None = None,
     output: TextIO | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(
-        description="核對雲端副本後預覽或移動 database 檔案至 Trash"
-    )
+    parser = argparse.ArgumentParser(description="核對雲端副本後預覽或移動 database 檔案至 Trash")
     parser.add_argument(
         "--evidence",
         type=Path,

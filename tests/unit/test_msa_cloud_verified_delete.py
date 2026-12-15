@@ -21,6 +21,7 @@ class FakeRunner:
         self.objects: dict[str, list[dict[str, object]]] = {}
         self.open_paths: set[str] = set()
         self.reference_paths: set[str] = set()
+        self.reference_lines: list[tuple[str, str]] = []
         self.calls: list[list[str]] = []
 
     def __call__(
@@ -71,19 +72,23 @@ class FakeRunner:
             return CompletedProcess(argv, 1, "", "")
         if argv[0] == "rg":
             output: list[str] = []
-            for target in sorted(self.reference_paths):
-                basename = Path(target).name
+            reference_lines = [
+                ("src/reference.txt", target) for target in sorted(self.reference_paths)
+            ]
+            reference_lines.extend(self.reference_lines)
+            for source, target in reference_lines:
                 pattern_file = Path(argv[argv.index("-f") + 1])
                 patterns = set(pattern_file.read_text(encoding="utf-8").splitlines())
-                match = target if target in patterns else basename
-                if match not in patterns:
+                match = next((pattern for pattern in patterns if pattern in target), "")
+                if not match:
                     continue
                 output.append(
                     json.dumps(
                         {
                             "type": "match",
                             "data": {
-                                "path": {"text": "src/reference.py"},
+                                "path": {"text": source},
+                                "lines": {"text": target},
                                 "line_number": 17,
                                 "submatches": [{"match": {"text": match}}],
                             },
@@ -202,15 +207,18 @@ def _add_cloud(
         "\ufeffdrive_file_name,keeper_relpath,raw_bytes,raw_sha256,zst_bytes,"
         "zst_sha256,archive_member\n"
         + "\n".join(
-            ",".join(row.get(key, "") for key in (
-                "drive_file_name",
-                "keeper_relpath",
-                "raw_bytes",
-                "raw_sha256",
-                "zst_bytes",
-                "zst_sha256",
-                "archive_member",
-            ))
+            ",".join(
+                row.get(key, "")
+                for key in (
+                    "drive_file_name",
+                    "keeper_relpath",
+                    "raw_bytes",
+                    "raw_sha256",
+                    "zst_bytes",
+                    "zst_sha256",
+                    "archive_member",
+                )
+            )
             for row in catalog_rows
         )
         + "\n"
@@ -509,3 +517,153 @@ def test_lowercase_y_moves_file_and_writes_restore_receipt(tmp_path: Path) -> No
     receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
     assert "rclone cat" in receipt["items"][0]["restore_command"]
     assert "zstd -dc" in receipt["items"][0]["restore_command"]
+
+
+def _index_keeper(runtime: Runtime, keeper: Path, original: Path) -> None:
+    index = {"original_path_lookup": {str(original): {"keeper_path": str(keeper)}}}
+    (runtime.databases_root / "legacy" / "INDEX.json").write_text(
+        json.dumps(index), encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "line"),
+    [
+        ("backfill.db", "replay-backfill.db"),
+        ("historical.sqlite3", "t539-historical.sqlite3"),
+        ("research.db", "lottolab_research.db"),
+    ],
+)
+def test_filename_substrings_do_not_block(tmp_path: Path, name: str, line: str) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    _, evidence = _candidate(tmp_path, runtime, runner, relative=f"imported/group/{name}")
+    runner.reference_lines.append(("src/reference.txt", line))
+    assert _decisions(runtime, evidence, "可回收")[0].allowed
+
+
+def test_legacy_same_name_other_directory_is_not_a_reference(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/lottolab_research.db"
+    )
+    _index_keeper(runtime, keeper, tmp_path / "old" / keeper.name)
+    runner.reference_lines.append(("src/reference.txt", "data/databases/lottolab_research.db"))
+    assert _decisions(runtime, evidence, "可回收")[0].allowed
+
+
+@pytest.mark.parametrize("reference", ["original", "keeper", "hash"])
+def test_indexed_legacy_exact_references_block(tmp_path: Path, reference: str) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    )
+    original = tmp_path / "old" / keeper.name
+    _index_keeper(runtime, keeper, original)
+    line = {"original": str(original), "keeper": str(keeper), "hash": "legacy / abcdef"}[reference]
+    runner.reference_lines.append(("src/reference.txt", line))
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason
+
+
+def test_split_python_original_path_blocks(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    )
+    original = tmp_path / "old" / keeper.name
+    _index_keeper(runtime, keeper, original)
+    source = runtime.repo / "src" / "reference.py"
+    source.write_text(
+        f"db = (\n    {(str(original.parent) + '/')!r}\n    {keeper.name!r}\n)\n", encoding="utf-8"
+    )
+    runner.reference_lines.append((str(source), f'    "{keeper.name}"'))
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason
+
+
+def test_indexed_legacy_bare_name_is_visible_but_does_not_block(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    )
+    _index_keeper(runtime, keeper, tmp_path / "old" / keeper.name)
+    runner.reference_lines.append(("src/reference.txt", f'output = "{keeper.name}"'))
+    plan = build_plan(runtime, evidence, "可回收")
+    output = io.StringIO()
+    from tools.msa_cloud_verified_delete import _print_plan  # pyright: ignore[reportPrivateUsage]
+
+    _print_plan(plan, output)
+    assert plan.decisions[0].allowed
+    assert "僅檔名、不擋：src/reference.txt:17" in output.getvalue()  # noqa: RUF001
+
+
+def test_imported_bare_name_still_blocks(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner, relative="imported/group/sample.sqlite3")
+    runner.reference_lines.append(("src/reference.txt", f'output = "{path.name}"'))
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason
+
+
+@pytest.mark.parametrize("relative_to_databases", [True, False])
+def test_relative_keeper_path_blocks(tmp_path: Path, relative_to_databases: bool) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    )
+    _index_keeper(runtime, keeper, tmp_path / "old" / keeper.name)
+    base = runtime.databases_root if relative_to_databases else runtime.repo
+    runner.reference_lines.append(("src/reference.txt", str(keeper.relative_to(base))))
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason
+
+
+def test_invalid_index_fails_closed(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    _, evidence = _candidate(tmp_path, runtime, runner)
+    (runtime.databases_root / "legacy" / "INDEX.json").write_text("{", encoding="utf-8")
+    decision = _decisions(runtime, evidence, "可回收")[0]
+    assert not decision.allowed
+    assert "INDEX" in decision.reason
+
+
+def test_binary_rg_line_is_not_silently_ignored(tmp_path: Path) -> None:
+    import base64
+
+    class BinaryLineRunner(FakeRunner):
+        def __call__(
+            self, argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+        ) -> CompletedProcess[str]:
+            if argv[0] == "rg":
+                line = b"\xff sample.sqlite3\x00"
+                event = {
+                    "type": "match",
+                    "data": {
+                        "path": {"text": "src/reference.bin"},
+                        "lines": {"bytes": base64.b64encode(line).decode()},
+                        "line_number": 1,
+                    },
+                }
+                return CompletedProcess(argv, 0, json.dumps(event), "")
+            return super().__call__(argv, cwd=cwd, timeout=timeout)
+
+    runner = BinaryLineRunner()
+    runtime = _runtime(tmp_path, runner)
+    _, evidence = _candidate(tmp_path, runtime, runner, relative="imported/group/sample.sqlite3")
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason
+
+
+def test_original_path_with_spaces_blocks(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    keeper, evidence = _candidate(
+        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    )
+    original = tmp_path / "original directory" / keeper.name
+    _index_keeper(runtime, keeper, original)
+    runner.reference_lines.append(("src/reference.txt", f'path = "{original}"'))
+    assert "引用搜尋命中" in _decisions(runtime, evidence, "可回收")[0].reason

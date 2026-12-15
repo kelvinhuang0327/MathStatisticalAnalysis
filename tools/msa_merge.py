@@ -1699,6 +1699,8 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     print(f"Target: {target}")
     _print_terminal_plan(plan)
     if not execute:
+        if clone_target is not None:
+            print("Clone freshness relative to the registered database: UNKNOWN.")
         print("Preview only; no database or evidence files were written.")
         return 0
     if not plan.candidates:

@@ -114,6 +114,7 @@ def test_terminal_preview_accepts_registered_readonly_clone(
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     assert merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target) == 0
     writable_output = capsys.readouterr().out
+    assert "Clone freshness relative to the registered database: UNKNOWN." in writable_output
     monkeypatch.setattr(merge.os, "access", deny_access)
     assert merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target) == 0
     assert capsys.readouterr().out == writable_output

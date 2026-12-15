@@ -11,18 +11,13 @@ from tools import msa_stacked_pr_guard as guard
 
 
 class FakeGit:
-    def __init__(self, *, exists: bool = True, merged: bool = False) -> None:
-        self.exists = exists
-        self.merged = merged
+    def __init__(self, responses: dict[str, int] | None = None) -> None:
+        self.responses = responses or {}
         self.calls: list[list[str]] = []
 
     def __call__(self, arguments: Sequence[str]) -> int:
         self.calls.append(list(arguments))
-        if arguments[0] == "ls-remote":
-            return 0 if self.exists else 2
-        if arguments[0] == "merge-base":
-            return 0 if self.merged else 1
-        return 0
+        return self.responses.get(arguments[0], 0)
 
 
 def test_main_base_and_push_events_pass_without_git() -> None:
@@ -33,24 +28,103 @@ def test_main_base_and_push_events_pass_without_git() -> None:
 
 
 def test_open_stacked_base_is_allowed() -> None:
-    result = guard.check_base("v2/feature", git=FakeGit())
+    fake = FakeGit({"merge-base": 1})
+    result = guard.check_base("v2/feature", git=fake)
     assert result.ok
     assert "still open" in result.message
+    assert [call[0] for call in fake.calls] == ["ls-remote", "fetch", "merge-base"]
 
 
 def test_merged_base_fails_with_retarget_message(capsys: pytest.CaptureFixture[str]) -> None:
-    fake = FakeGit(merged=True)
+    fake = FakeGit({"merge-base": 0})
     assert guard.main(["--base-ref", "v2/feature"], git=fake) == 1
-    error = capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error = captured.err
     assert "already merged into main" in error
     assert "retarget this pull request to main" in error
     assert ["merge-base", "--is-ancestor", "origin/v2/feature", "origin/main"] in fake.calls
 
 
-def test_deleted_base_fails() -> None:
-    result = guard.check_base("v2/gone", git=FakeGit(exists=False))
-    assert not result.ok
-    assert "no longer exists" in result.message
+@pytest.mark.parametrize(
+    ("returncode", "expected_ok", "message"),
+    [
+        (0, True, "still open"),
+        (2, False, "no longer exists"),
+        (1, False, "ls-remote exited with code 1"),
+        (128, False, "ls-remote exited with code 128"),
+    ],
+)
+def test_ls_remote_distinguishes_found_missing_and_error(
+    returncode: int, expected_ok: bool, message: str
+) -> None:
+    fake = FakeGit({"ls-remote": returncode, "merge-base": 1})
+    result = guard.check_base("v2/feature", git=fake)
+    assert result.ok is expected_ok
+    assert message in result.message
+    if returncode not in (0, 2):
+        assert "no longer exists" not in result.message
+    assert [call[0] for call in fake.calls] == (
+        ["ls-remote", "fetch", "merge-base"] if returncode == 0 else ["ls-remote"]
+    )
+
+
+@pytest.mark.parametrize("returncode", [0, 1, 128])
+def test_fetch_failures_stop_before_merge_base(returncode: int) -> None:
+    fake = FakeGit({"fetch": returncode, "merge-base": 1})
+    result = guard.check_base("v2/feature", git=fake)
+    if returncode == 0:
+        assert result.ok
+        assert "still open" in result.message
+        assert [call[0] for call in fake.calls] == ["ls-remote", "fetch", "merge-base"]
+    else:
+        assert not result.ok
+        assert f"fetch exited with code {returncode}" in result.message
+        assert "still open" not in result.message
+        assert "no longer exists" not in result.message
+        assert [call[0] for call in fake.calls] == ["ls-remote", "fetch"]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "expected_ok", "message"),
+    [
+        (0, False, "already merged into main"),
+        (1, True, "still open"),
+        (2, False, "merge-base exited with code 2"),
+        (128, False, "merge-base exited with code 128"),
+        (-9, False, "merge-base exited with code -9"),
+    ],
+)
+def test_merge_base_distinguishes_ancestor_non_ancestor_and_errors(
+    returncode: int, expected_ok: bool, message: str
+) -> None:
+    fake = FakeGit({"merge-base": returncode})
+    result = guard.check_base("v2/feature", git=fake)
+    assert result.ok is expected_ok
+    assert message in result.message
+    if returncode not in (0, 1):
+        assert "still open" not in result.message
+        assert "no longer exists" not in result.message
+    assert [call[0] for call in fake.calls] == ["ls-remote", "fetch", "merge-base"]
+
+
+def test_cli_query_error_uses_stderr_and_nonzero_exit(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeGit({"fetch": 128})
+    assert guard.main(["--base-ref", "v2/feature"], git=fake) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: could not fetch main and v2/feature; fetch exited with code 128" in captured.err
+    assert "still open" not in captured.err
+    assert "no longer exists" not in captured.err
+    assert [call[0] for call in fake.calls] == ["ls-remote", "fetch"]
+
+
+def test_cli_open_base_uses_stdout_and_zero_exit(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeGit({"merge-base": 1})
+    assert guard.main(["--base-ref", "v2/feature"], git=fake) == 0
+    captured = capsys.readouterr()
+    assert "ok: base branch v2/feature is still open" in captured.out
+    assert captured.err == ""
 
 
 def _git(cwd: Path, *arguments: str) -> None:

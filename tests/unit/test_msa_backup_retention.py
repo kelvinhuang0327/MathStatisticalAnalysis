@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -52,6 +53,7 @@ class Env:
     open_paths: set[str] = field(default_factory=lambda: set[str]())
     freshness_results: list[int] = field(default_factory=lambda: [0])
     free_values: list[int] = field(default_factory=lambda: [3 * GIB, 5 * GIB])
+    lock_reason: str | None = None
 
     def __post_init__(self) -> None:
         self.backups.mkdir(parents=True)
@@ -109,6 +111,7 @@ class Env:
             freshness=freshness,
             free_bytes=free_bytes,
             now=lambda: datetime(2026, 12, 13, 15, 0, tzinfo=UTC),
+            lock_check=lambda _root: self.lock_reason,
         )
 
     def plan(self, keep: int = 1) -> Plan:
@@ -139,6 +142,121 @@ def three_backups(env: Env) -> dict[str, Path]:
         T1: env.add_backup(T1, "2026-12-12T13:14:39+00:00"),
         T2: env.add_backup(T2, "2026-12-12T14:49:54+00:00"),
     }
+
+
+def sqlite_header(counter: int, pages: int = 42) -> bytes:
+    header = bytearray(100)
+    header[:16] = b"SQLite format 3\x00"
+    header[24:28] = counter.to_bytes(4, "big")
+    header[28:32] = pages.to_bytes(4, "big")
+    return bytes(header)
+
+
+def orphan_setup(env: Env) -> Path:
+    env.add_backup(T3, "2026-12-13T07:04:25+00:00", data=sqlite_header(166))
+    orphan = env.backups / T1
+    orphan.write_bytes(sqlite_header(163, 123))
+    return orphan
+
+
+def test_interrupted_merge_backup_is_separate_deletion_candidate(env: Env) -> None:
+    orphan = orphan_setup(env)
+    code, text = run_main(env, [])
+    row = by_name(env.plan())[orphan.name]
+    assert code == 0
+    assert row.action == "DELETE"
+    assert "中斷的 merge 留下的未登記備份" in row.reason
+    assert "檔頭變更計數 163；頁數 123" in text
+    assert "[中斷 merge 的未登記備份]" in text
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("name", "檔名不符合"),
+        ("later", "時間不早於"),
+        ("counter", "變更計數不小於"),
+        ("header", "SQLite 檔頭"),
+        ("wal", "旁檔 -wal"),
+        ("journal", "旁檔 -journal"),
+        ("shm", "旁檔 -shm"),
+        ("open", "lsof"),
+        ("lock", "writer.lock 被持有"),
+        ("lease", "lease 存在"),
+    ],
+)
+def test_interrupted_merge_backup_safety_checks(env: Env, case: str, reason: str) -> None:
+    orphan = orphan_setup(env)
+    if case == "name":
+        orphan.rename(env.backups / (T1 + ".extra"))
+        orphan = env.backups / (T1 + ".extra")
+    elif case == "later":
+        orphan.rename(env.backups / T4)
+        orphan = env.backups / T4
+    elif case == "counter":
+        orphan.write_bytes(sqlite_header(166))
+    elif case == "header":
+        orphan.write_bytes(b"invalid")
+    elif case in {"wal", "journal", "shm"}:
+        Path(f"{orphan}-{case}").write_bytes(b"sidecar")
+    elif case == "open":
+        env.open_paths.add(str(orphan))
+    elif case == "lock":
+        env.lock_reason = "writer.lock 被持有"
+    elif case == "lease":
+        env.lock_reason = "msa_merge lease 存在"
+    row = by_name(env.plan())[orphan.name]
+    assert row.action == "SKIP"
+    assert reason in row.reason
+
+
+def test_merge_lock_and_lease_detection_uses_only_temporary_files(env: Env) -> None:
+    locks = env.root / "data/databases/locks"
+    locks.mkdir()
+    lock = locks / "replay-backfill.sqlite3.writer.lock"
+    lock.touch()
+    check = msa_backup_retention._merge_lock_reason  # pyright: ignore[reportPrivateUsage]
+    assert check(env.root) is None
+    with lock.open("rb") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "writer.lock 被持有" in (check(env.root) or "")
+    (locks / "replay-backfill.sqlite3.lease.json").touch()
+    assert "lease 存在" in (check(env.root) or "")
+
+
+def test_orphan_rechecked_after_confirmation(env: Env) -> None:
+    orphan = orphan_setup(env)
+    stdin = HookedTtyInput("y\n", lambda: setattr(env, "lock_reason", "writer.lock 被持有"))
+    code, output = run_main(env, ["--execute"], stdin)
+    assert code == 1
+    assert "候選清單與預覽不同" in output
+    assert orphan.exists()
+
+
+def test_listed_non_clone_and_unlisted_symlink_never_become_orphans(env: Env) -> None:
+    orphan = orphan_setup(env)
+    env.add_row(orphan, "full_copy", "2026-12-12T13:14:39+00:00")
+    link = env.backups / T2
+    link.symlink_to(orphan)
+    rows = by_name(env.plan())
+    assert rows[orphan.name].action == "SKIP"
+    assert "full_copy" in rows[orphan.name].reason
+    assert rows[link.name].action == "SKIP"
+    assert "符號連結" in rows[link.name].reason
+
+
+def test_orphan_requires_a_valid_retained_header(env: Env) -> None:
+    orphan = orphan_setup(env)
+    (env.backups / T3).write_bytes(b"invalid")
+    row = by_name(env.plan())[orphan.name]
+    assert row.action == "SKIP"
+    assert "SQLite 檔頭" in row.reason
+
+
+def test_relative_changelog_reference_is_not_treated_as_unlisted(env: Env) -> None:
+    orphan = orphan_setup(env)
+    env.add_row(orphan.relative_to(env.root), "full_copy", "2026-12-12T13:14:39+00:00")
+    assert not env.plan().deletions
 
 
 def snapshot(directory: Path) -> dict[str, tuple[int, int]]:

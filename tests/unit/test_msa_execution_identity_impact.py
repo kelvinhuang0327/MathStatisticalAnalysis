@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import cast
+
+import pytest
+from tools.msa_execution_identity_impact import analyze_commits
+
+IDENTITY_PATH = "src/lottolab/interfaces/cli/replay_backfill.py"
+
+
+def _run_git(repo: Path, *args: str) -> bytes:
+    environment = os.environ.copy()
+    for variable in (
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ):
+        environment.pop(variable, None)
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_SYSTEM"] = os.devnull
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=False,
+        capture_output=True,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    return result.stdout
+
+
+def _write(repo: Path, relative_path: str, contents: bytes) -> Path:
+    target = repo / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(contents)
+    return target
+
+
+def _identity_source(*, helper: bool = False, glob_rule: str = 'rglob("*.py")') -> bytes:
+    if helper:
+        source = f'''import hashlib
+from pathlib import Path
+
+def execution_source_files() -> tuple[Path, ...]:
+    package = Path(__file__).resolve().parents[2]
+    files = [
+        *(package / "domain").{glob_rule},
+        *(package / "strategies").{glob_rule},
+        package / "application/historical_replay_adapters.py",
+        package / "application/native_replay_inventory.py",
+        package / "application/use_cases/historical_replay_controller.py",
+        package / "application/use_cases/replay_backfill.py",
+        package / "infrastructure/persistence/replay_backfill_store.py",
+        Path(__file__),
+    ]
+    return tuple(sorted(set(files)))
+
+def execution_source_identity() -> str:
+    package = Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256()
+    for file in execution_source_files():
+        digest.update(str(file.relative_to(package)).encode() + b"\\x00" + file.read_bytes())
+    return digest.hexdigest()
+'''
+    else:
+        source = f'''import hashlib
+from pathlib import Path
+
+def execution_source_identity() -> str:
+    package = Path(__file__).resolve().parents[2]
+    files = [
+        *(package / "domain").{glob_rule},
+        *(package / "strategies").{glob_rule},
+        package / "application/historical_replay_adapters.py",
+        package / "application/native_replay_inventory.py",
+        package / "application/use_cases/historical_replay_controller.py",
+        package / "application/use_cases/replay_backfill.py",
+        package / "infrastructure/persistence/replay_backfill_store.py",
+        Path(__file__),
+    ]
+    digest = hashlib.sha256()
+    for file in sorted(set(files)):
+        digest.update(str(file.relative_to(package)).encode() + b"\\x00" + file.read_bytes())
+    return digest.hexdigest()
+'''
+    return source.encode("utf-8")
+
+
+def _new_repo(tmp_path: Path, *, helper: bool = False) -> tuple[Path, str]:
+    repo = tmp_path / "synthetic-repository"
+    repo.mkdir()
+    _run_git(repo, "init", "--quiet", "--initial-branch=main")
+
+    _write(repo, IDENTITY_PATH, _identity_source(helper=helper))
+    _write(repo, "src/lottolab/domain/core.py", b"CORE = 1\n")
+    _write(repo, "src/lottolab/strategies/strategy.py", b"STRATEGY = 1\n")
+    _write(repo, "src/lottolab/application/historical_replay_adapters.py", b"ADAPTER = 1\n")
+    _write(repo, "src/lottolab/application/native_replay_inventory.py", b"INVENTORY = 1\n")
+    _write(
+        repo,
+        "src/lottolab/application/use_cases/historical_replay_controller.py",
+        b"CONTROLLER = 1\n",
+    )
+    _write(repo, "src/lottolab/application/use_cases/replay_backfill.py", b"WORKER = 1\n")
+    _write(repo, "src/lottolab/infrastructure/persistence/replay_backfill_store.py", b"STORE = 1\n")
+    _run_git(repo, "add", "--all")
+    _run_git(
+        repo,
+        "-c",
+        "user.name=Identity Test",
+        "-c",
+        "user.email=identity-test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "base",
+    )
+    base = _run_git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+    return repo, base
+
+
+def _commit(repo: Path, message: str) -> str:
+    _run_git(repo, "add", "--all")
+    _run_git(
+        repo,
+        "-c",
+        "user.name=Identity Test",
+        "-c",
+        "user.email=identity-test@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        message,
+    )
+    return _run_git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+
+
+def _identity_paths(report: dict[str, object]) -> list[str]:
+    paths = report["direct_identity_paths"]
+    assert isinstance(paths, list)
+    result: list[str] = []
+    for path in cast(list[object], paths):
+        assert isinstance(path, str)
+        result.append(path)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_status"),
+    [
+        ("add", "CHANGED"),
+        ("move", "CHANGED"),
+        ("delete", "CHANGED"),
+        ("content", "CHANGED"),
+        ("unrelated", "UNCHANGED"),
+        ("whitespace_and_workflow_command", "CHANGED"),
+    ],
+)
+def test_git_tree_source_changes_are_reported(
+    tmp_path: Path, change: str, expected_status: str
+) -> None:
+    repo, base = _new_repo(tmp_path)
+    if change == "add":
+        _write(repo, "src/lottolab/domain/new.py", b"NEW = 1\n")
+    elif change == "move":
+        old_path = repo / "src/lottolab/domain/core.py"
+        new_path = repo / "src/lottolab/domain/core moved.py"
+        old_path.rename(new_path)
+    elif change == "delete":
+        (repo / "src/lottolab/domain/core.py").unlink()
+    elif change == "content":
+        _write(repo, "src/lottolab/domain/core.py", b"CORE = 2\n")
+    elif change == "unrelated":
+        _write(repo, "tests/unrelated.py", b"NOT_AN_IDENTITY_SOURCE = True\n")
+    else:
+        _write(
+            repo,
+            "src/lottolab/domain/name with space\n::error::injected.py",
+            b"SPECIAL = True\n",
+        )
+
+    head = _commit(repo, change)
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == expected_status
+    assert report["merge_base"] == base
+    assert report["pr_head"] == head
+    if change == "unrelated":
+        assert report["direct_identity_paths"] == []
+    elif change == "move":
+        paths = _identity_paths(report)
+        assert "src/lottolab/domain/core.py" in paths
+        assert "src/lottolab/domain/core moved.py" in paths
+    elif change == "whitespace_and_workflow_command":
+        report_line = json.dumps(report, ensure_ascii=True, separators=(",", ":"))
+        assert "\n" not in report_line
+        assert report_line.startswith("{")
+        assert "src/lottolab/domain/name with space\\n::error::injected.py" in report_line
+
+
+def test_execution_source_files_helper_is_recognized(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path, helper=True)
+    _write(repo, "src/lottolab/domain/core.py", b"CORE = 2\n")
+    head = _commit(repo, "helper source changed")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "CHANGED"
+    assert "src/lottolab/domain/core.py" in _identity_paths(report)
+
+
+def test_unsupported_dynamic_source_rule_is_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    _write(repo, IDENTITY_PATH, _identity_source(glob_rule='glob("*.py")'))
+    head = _commit(repo, "unsupported dynamic source rule")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "UNKNOWN"
+    assert report["reason"] == "unsupported_source_expression"
+
+
+def test_symlink_in_identity_source_tree_is_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    link = repo / "src/lottolab/domain/link.py"
+    try:
+        link.symlink_to("core.py")
+    except OSError as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    head = _commit(repo, "symlink identity source")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "UNKNOWN"
+    assert report["reason"] == "symlink_identity_source:src/lottolab/domain/link.py"
+
+
+def test_disconnected_git_histories_are_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    tree = _run_git(repo, "rev-parse", f"{base}^{{tree}}").decode("ascii").strip()
+    disconnected = _run_git(
+        repo,
+        "-c",
+        "user.name=Identity Test",
+        "-c",
+        "user.email=identity-test@example.invalid",
+        "commit-tree",
+        tree,
+        "-m",
+        "disconnected root",
+    ).decode("ascii").strip()
+
+    report = analyze_commits(repo, base, disconnected)
+
+    assert report["status"] == "UNKNOWN"
+    assert report["reason"] == "no_common_merge_base"
+
+
+def test_report_distinguishes_event_base_merge_base_and_current_base(
+    tmp_path: Path,
+) -> None:
+    repo, event_base = _new_repo(tmp_path)
+    _run_git(repo, "branch", "pr-head", event_base)
+
+    _write(repo, "src/lottolab/domain/base_drift.py", b"BASE_DRIFT = True\n")
+    current_base = _commit(repo, "advance current base")
+
+    _run_git(repo, "checkout", "--quiet", "pr-head")
+    _write(repo, "tests/pr-only.py", b"PR_ONLY = True\n")
+    pr_head = _commit(repo, "advance pr head")
+
+    report = analyze_commits(repo, current_base, pr_head, event_base)
+
+    assert report["status"] == "UNCHANGED"
+    assert report["current_base"] == current_base
+    assert report["event_base"] == event_base
+    assert report["base_changed_since_event"] is True
+    assert report["merge_base"] == event_base
+    assert report["base_drift_paths"] == ["src/lottolab/domain/base_drift.py"]
+
+
+def test_missing_git_commit_is_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+
+    report = analyze_commits(repo, base, "missing-commit")
+
+    assert report["status"] == "UNKNOWN"
+    assert report["reason"] == "pr_head_must_be_a_full_commit_sha"

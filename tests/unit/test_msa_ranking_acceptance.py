@@ -230,21 +230,31 @@ def test_snapshot_reads_each_lottery_and_window(monkeypatch: pytest.MonkeyPatch)
 def test_snapshot_command_opens_copy_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    copy, out = tmp_path / "copy.db", tmp_path / "out.json"
+    scratch = tmp_path / ".task-data" / "_scratch" / "test"
+    scratch.mkdir(parents=True)
+    copy, out = scratch / "copy.db", tmp_path / "out.json"
     copy.touch()
+    copy.chmod(0o444)
 
     def open_copy(database: Path, *, read_only: bool) -> _FakeStore:
         assert database == copy.resolve()
         assert read_only is True
         return _FakeStore()
 
+    official = tmp_path / "official.db"
+    official.touch()
+    Path(f"{copy}.holder.json").write_text(
+        json.dumps({"source_path": str(official), "source_size_bytes": 0})
+    )
+
     def no_registry(_: object) -> dict[str, str]:
-        return {}
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(official)}
 
     def fake_items(*_: object) -> list[dict[str, Any]]:
         return [_run()]
 
     monkeypatch.setattr(project_database_paths, "project_database_environment", no_registry)
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: tmp_path)
     monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", open_copy)
     monkeypatch.setattr(acceptance, "ranking_items", fake_items)
     args = ["snapshot", "--db", str(copy), "--out", str(out), "--lottery", "BIG_LOTTO"]
@@ -406,3 +416,180 @@ def test_strict_rejects_empty_or_malformed_snapshots(snapshot: dict[str, Any], r
     code, lines = acceptance.compare_snapshots(snapshot, snapshot, require_rate=True)
     assert code == 2
     assert reason in lines[-1]
+
+
+def _strict_snapshot(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "rankings": {"BIG_LOTTO/FULL": rows},
+        "provenance": {
+            "version": 1,
+            "mode": "experiment",
+            "revision": "a" * 40,
+            "bounds": {"BIG_LOTTO": 123},
+            "fingerprints": {"BIG_LOTTO/FULL": "b" * 64},
+        },
+    }
+
+
+def _strict_row(number: int, **changes: Any) -> dict[str, Any]:
+    return _run(
+        strategy_id=f"s{number}", rank=number + 1, successes=1, evaluated=2, missing=0, **changes
+    )
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_same_order_lost_ranks_fails_strict(remaining: int) -> None:
+    before = [_strict_row(i) for i in range(6)]
+    after = [
+        dict(row, rank=None, rate=None, unknown_reason="withheld") if i >= remaining else row.copy()
+        for i, row in enumerate(before)
+    ]
+    old, new = _strict_snapshot(before), _strict_snapshot(after)
+    assert acceptance.compare_snapshots(old, new)[0] == 0
+    code, lines = acceptance.compare_snapshots(old, new, strict=True)
+    assert code == 1
+    assert any(f"valid ranks 6 -> {remaining}" in line for line in lines)
+    assert any("FAIL:" in line and "rank became null" in line for line in lines)
+
+
+def test_zero_rate_and_existing_withholding_are_valid() -> None:
+    row = dict(_strict_row(0), successes=0, rate=0.0)
+    withheld = dict(_strict_row(1), rank=None, rate=None, unknown_reason="not eligible")
+    snapshot = _strict_snapshot([row, withheld])
+    assert acceptance.compare_snapshots(snapshot, snapshot, strict=True)[0] == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"evaluated": 1, "successes": 1, "rate": 1.0},
+        {"missing": 1},
+        {"rate": 0.6},
+        {"rank": None},
+        {"successes": 3},
+    ],
+)
+def test_strict_detects_regression_and_arithmetic(changes: dict[str, Any]) -> None:
+    before = _strict_snapshot([_strict_row(0)])
+    after = _strict_snapshot([dict(_strict_row(0), **changes)])
+    assert acceptance.compare_snapshots(before, after, strict=True)[0] == 1
+
+
+def test_strict_identity_changes_are_reported_and_need_shared_comparison() -> None:
+    before = _strict_snapshot([_strict_row(0), _strict_row(1)])
+    after = _strict_snapshot([_strict_row(0), _strict_row(2)])
+    code, lines = acceptance.compare_snapshots(before, after, strict=True)
+    assert code == 1
+    assert any("lost identity" in line for line in lines)
+    assert any("added identity" in line for line in lines)
+    assert (
+        acceptance.compare_snapshots(
+            _strict_snapshot([_strict_row(1)]), _strict_snapshot([_strict_row(2)]), strict=True
+        )[0]
+        == 2
+    )
+
+
+def test_strict_identity_distinguishes_ranges_for_same_run() -> None:
+    row = _strict_row(0)
+    first = dict(row, target_ids=["1"])
+    second = dict(row, target_ids=["2"], rank=2)
+    before = _strict_snapshot([first, second])
+    after = _strict_snapshot([first, dict(second, rank=None, rate=None)])
+    code, lines = acceptance.compare_snapshots(before, after, strict=True)
+    assert code == 1
+    assert any("target_ids" in line and "rank became null" in line for line in lines)
+
+
+def test_strict_detects_score_arithmetic_error() -> None:
+    row = dict(_strict_row(0), baseline=0.25, delta=0.25)
+    before = _strict_snapshot([row])
+    after = _strict_snapshot([dict(row, delta=0.2)])
+    code, lines = acceptance.compare_snapshots(before, after, strict=True)
+    assert code == 1
+    assert any("delta != rate - baseline" in line for line in lines)
+
+
+def test_strict_requires_identical_data_window_and_provenance() -> None:
+    before = _strict_snapshot([_strict_row(0)])
+    different = json.loads(json.dumps(before))
+    different["provenance"]["revision"] = "c" * 40
+    assert acceptance.compare_snapshots(before, different, strict=True)[0] == 0
+    different["provenance"]["fingerprints"]["BIG_LOTTO/FULL"] = "d" * 64
+    assert acceptance.compare_snapshots(before, different, strict=True)[0] == 2
+    assert acceptance.compare_snapshots(before, _snapshot([_strict_row(0)]), strict=True)[0] == 2
+    assert (
+        acceptance.compare_snapshots(
+            before, _snapshot([_strict_row(0)], "BIG_LOTTO/RECENT_50"), strict=True
+        )[0]
+        == 2
+    )
+    assert (
+        acceptance.compare_snapshots(
+            _strict_snapshot([_strict_row(0), _strict_row(0)]), before, strict=True
+        )[0]
+        == 2
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value", [("rank", True), ("rate", float("nan")), ("missing", -1), ("evaluated", False)]
+)
+def test_strict_invalid_fields_are_incomparable(field: str, value: object) -> None:
+    before = _strict_snapshot([_strict_row(0)])
+    after = _strict_snapshot([dict(_strict_row(0), **{field: value})])
+    assert acceptance.compare_snapshots(before, after, strict=True)[0] == 2
+
+
+def test_registry_failures_refuse_unknown_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copy = tmp_path / "copy.db"
+    copy.touch()
+
+    def fail(_: object) -> dict[str, str]:
+        raise ValueError("invalid registration")
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", fail)
+    with pytest.raises(SystemExit, match="cannot identify registered official database"):
+        acceptance._refuse_official_database(copy)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_strict_snapshot_fingerprints_the_aggregated_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lottolab.application.holdout import promotion
+
+    class Store:
+        ranking_read_mode = promotion.DrawReadMode.EXPERIMENT
+        cell_value = 1
+
+        @contextmanager
+        def official_ranking_snapshot(
+            self, lottery_type: str, window: str = "FULL"
+        ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
+            yield [{"target": 1}], iter([{"value": self.cell_value}]), ()
+
+    def fake_aggregate(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        return [_strict_row(0)]
+
+    def fake_git(*_: Any, **__: Any) -> SimpleNamespace:
+        return SimpleNamespace(stdout="a" * 40)
+
+    def fake_bound(*_: object) -> int:
+        return 123
+
+    monkeypatch.setattr(promotion, "draw_upper_bound", fake_bound)
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", fake_aggregate)
+    monkeypatch.setattr(
+        replay_strategy_inventory,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(items=[]),
+    )
+    monkeypatch.setattr(acceptance.subprocess, "run", fake_git)
+    store = Store()
+    first = acceptance.take_strict_snapshot(store, ["BIG_LOTTO"], ["FULL"])
+    assert acceptance.compare_snapshots(first, first, strict=True)[0] == 0
+    store.cell_value = 2
+    second = acceptance.take_strict_snapshot(store, ["BIG_LOTTO"], ["FULL"])
+    assert acceptance.compare_snapshots(first, second, strict=True)[0] == 2

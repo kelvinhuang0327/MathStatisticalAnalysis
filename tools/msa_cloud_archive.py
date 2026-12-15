@@ -44,6 +44,8 @@ MIB = 1024**2
 GIB = 1024**3
 MIN_FREE_BYTES = int(1.5 * GIB)
 MAX_BATCH_BYTES = 5 * GIB
+RCLONE_TPS_LIMIT = "1"
+RCLONE_DRIVE_CHUNK_SIZE = "64M"
 OLD_TASKDATA_CUTOFF = dt.date(2026, 12, 9)
 REFERENCE_WINDOW_NS = 7 * 24 * 60 * 60 * 1_000_000_000
 _DATE_DIR_RE = re.compile(r"^\d{8}$")
@@ -148,6 +150,13 @@ def _run(
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
         raise ArchiveError(f"指令回傳 {result.returncode}：{shlex.join(argv)}；{stderr}")
     return result
+
+
+def _rclone_flags(*, upload: bool = False) -> list[str]:
+    flags = ["--tpslimit", RCLONE_TPS_LIMIT, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID]
+    if upload:
+        flags.extend(["--drive-chunk-size", RCLONE_DRIVE_CHUNK_SIZE])
+    return flags
 
 
 def available_bytes() -> int:
@@ -1185,7 +1194,7 @@ def _stream_to_rclone(
         tar_process.kill()
         raise ArchiveError("tar 沒有提供 stdout")
     rclone_process = subprocess.Popen(
-        [rclone, "rcat", destination, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID],
+        [rclone, "rcat", destination, *_rclone_flags(upload=True)],
         stdin=subprocess.PIPE,
     )
     if rclone_process.stdin is None:
@@ -1240,8 +1249,7 @@ def _remote_list(rclone: str, remote: str) -> set[str]:
             "--files-only",
             "--max-depth",
             "1",
-            "--drive-root-folder-id",
-            DEFAULT_DRIVE_ROOT_ID,
+            *_rclone_flags(),
         ],
         timeout=300,
     )
@@ -1264,8 +1272,7 @@ def _ensure_batch_folder(rclone: str, batch_name: str, *, exists_ok: bool) -> No
             "--dirs-only",
             "--max-depth",
             "1",
-            "--drive-root-folder-id",
-            DEFAULT_DRIVE_ROOT_ID,
+            *_rclone_flags(),
         ],
         timeout=300,
     )
@@ -1282,7 +1289,7 @@ def _ensure_batch_folder(rclone: str, batch_name: str, *, exists_ok: bool) -> No
         return
     remote = _remote_path(batch_name, "files")
     result = _run(
-        [rclone, "mkdir", remote, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID],
+        [rclone, "mkdir", remote, *_rclone_flags()],
         timeout=300,
     )
     if result.returncode != 0:
@@ -1299,7 +1306,7 @@ def _verify_stream(
 ) -> tuple[str, int, int, int]:
     check_space()
     rclone_process = subprocess.Popen(
-        [rclone, "cat", remote_path, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID],
+        [rclone, "cat", remote_path, *_rclone_flags()],
         stdout=subprocess.PIPE,
     )
     if rclone_process.stdout is None:
@@ -1747,7 +1754,7 @@ def _write_batch_metadata(
         remote_files = _remote_list(rclone, _remote_path(batch_name, ""))
         if local_path.name in remote_files:
             result = _run(
-                [rclone, "cat", remote_path, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID],
+                [rclone, "cat", remote_path, *_rclone_flags()],
                 timeout=300,
             )
             if result.returncode == 0 and result.stdout == local_path.read_bytes():
@@ -1759,8 +1766,7 @@ def _write_batch_metadata(
                 "copyto",
                 str(local_path),
                 remote_path,
-                "--drive-root-folder-id",
-                DEFAULT_DRIVE_ROOT_ID,
+                *_rclone_flags(upload=True),
             ],
             timeout=300,
         )
@@ -1768,7 +1774,7 @@ def _write_batch_metadata(
             stderr = result.stderr.decode("utf-8", errors="replace").strip()
             raise ArchiveError(f"metadata 上傳失敗：{remote_path}：{stderr}")
         verify = _run(
-            [rclone, "cat", remote_path, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID],
+            [rclone, "cat", remote_path, *_rclone_flags()],
             timeout=300,
         )
         if verify.returncode != 0 or verify.stdout != local_path.read_bytes():

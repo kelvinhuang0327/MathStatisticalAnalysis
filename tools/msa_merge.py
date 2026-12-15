@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -85,7 +85,14 @@ from tools.msa_merge_lineage_decisions import (
 )
 
 if __package__:
-    from .msa_merge_preflight import SourcePreflightHooks, run_source_preflight
+    from .msa_merge_preflight import (
+        ACCEPT_ACTIVATED_HOLDS_FLAG,
+        ActivatedHold,
+        SourcePreflightHooks,
+        format_activated_holds,
+        held_cohort_count,
+        run_source_preflight,
+    )
     from .msa_merge_safety import (
         BackupArtifact,
         clone_space_requirement,
@@ -95,7 +102,14 @@ if __package__:
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_merge_preflight import SourcePreflightHooks, run_source_preflight
+    from tools.msa_merge_preflight import (
+        ACCEPT_ACTIVATED_HOLDS_FLAG,
+        ActivatedHold,
+        SourcePreflightHooks,
+        format_activated_holds,
+        held_cohort_count,
+        run_source_preflight,
+    )
     from tools.msa_merge_safety import (
         BackupArtifact,
         clone_space_requirement,
@@ -397,7 +411,67 @@ def _check_target(
         return f"{overlap} identical overlapping cell keys allowed"
 
 
-def _source_preflight_hooks(*, allow_identical_overlap: bool = False) -> SourcePreflightHooks:
+def _decided_execution_versions(
+    connection: sqlite3.Connection,
+) -> dict[tuple[str, str, str], set[str]]:
+    """Map each cohort with execution lineage decisions to the versions those decisions name."""
+    has_lineage = connection.execute(
+        "SELECT 1 FROM main.sqlite_master "
+        "WHERE type='table' AND name='replay_backfill_execution_lineage'"
+    ).fetchone()
+    decided: dict[tuple[str, str, str], set[str]] = {}
+    if has_lineage is None:
+        return decided
+    for row in connection.execute(
+        "SELECT lottery_type,strategy_id,strategy_version,execution_version,"
+        "replacement_execution_version FROM main.replay_backfill_execution_lineage"
+    ):
+        versions = decided.setdefault(
+            (cast(str, row[0]), cast(str, row[1]), cast(str, row[2])), set()
+        )
+        versions.update(cast(str, version) for version in row[3:] if version is not None)
+    return decided
+
+
+def _outside_explicit_chain(
+    decided: dict[tuple[str, str, str], set[str]], observed: Iterable[Sequence[object]]
+) -> tuple[ActivatedHold, ...]:
+    """Return observed cohort versions that the cohort's lineage decisions do not name.
+
+    A cohort with any execution lineage decision resolves only while every observed
+    execution version lies on its explicit chain; one more version makes the resolver
+    report OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN and hold the cohort from the
+    official ranking. Cohorts without decisions are not affected.
+    """
+    holds: set[ActivatedHold] = set()
+    for row in observed:
+        lottery_type, strategy_id, strategy_version, version = (str(value) for value in row)
+        chain = decided.get((lottery_type, strategy_id, strategy_version))
+        if chain is not None and version not in chain:
+            holds.add((lottery_type, strategy_id, strategy_version, version))
+    return tuple(sorted(holds))
+
+
+def _activated_holds(target: Path, source: Path) -> tuple[ActivatedHold, ...]:
+    """List stage execution versions that would hold target cohorts with lineage decisions.
+
+    Reads only lineage decisions and cohort version identities, never results or draws.
+    """
+    with closing(_readonly(target)) as connection:
+        decided = _decided_execution_versions(connection)
+        if not decided:
+            return ()
+        connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
+        observed = connection.execute(
+            "SELECT DISTINCT lottery_type,strategy_id,strategy_version,execution_version "
+            "FROM stage.replay_backfill_cells"
+        ).fetchall()
+    return _outside_explicit_chain(decided, observed)
+
+
+def _source_preflight_hooks(
+    *, allow_identical_overlap: bool = False, accept_activated_holds: bool = False
+) -> SourcePreflightHooks:
     return SourcePreflightHooks(
         canonical_root=canonical_project_root,
         verify_registry=verify_registry,
@@ -415,12 +489,20 @@ def _source_preflight_hooks(*, allow_identical_overlap: bool = False) -> SourceP
             target, source, allow_identical_overlap=allow_identical_overlap
         ),
         manifest_version=STAGE_MANIFEST_VERSION,
+        activated_holds=_activated_holds,
+        accept_activated_holds=accept_activated_holds,
     )
 
 
-def _run_source_preflight(source: Path, *, allow_identical_overlap: bool = False) -> int:
+def _run_source_preflight(
+    source: Path, *, allow_identical_overlap: bool = False, accept_activated_holds: bool = False
+) -> int:
     return run_source_preflight(
-        source, _source_preflight_hooks(allow_identical_overlap=allow_identical_overlap)
+        source,
+        _source_preflight_hooks(
+            allow_identical_overlap=allow_identical_overlap,
+            accept_activated_holds=accept_activated_holds,
+        ),
     )
 
 
@@ -1464,11 +1546,22 @@ def main(argv: list[str] | None = None) -> int:
             "overlap is still refused."
         ),
     )
+    parser.add_argument(
+        ACCEPT_ACTIVATED_HOLDS_FLAG,
+        action="store_true",
+        help=(
+            "With --source: merge even though the stage adds execution versions outside "
+            "the explicit lineage chain of cohorts that already have lineage decisions; "
+            "the official ranking holds those cohorts until their chain is extended."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.clone_target is not None and args.check and args.source is not None:
         parser.error("--check --source checks the registered target; omit --clone-target")
     if args.allow_identical_overlap and args.source is None:
         parser.error("--allow-identical-overlap applies only to --source merges")
+    if args.accept_activated_holds and args.source is None:
+        parser.error(f"{ACCEPT_ACTIVATED_HOLDS_FLAG} applies only to --source merges")
     cohort_mode = args.activate_single_version_cohorts or args.chain_multi_version_cohorts
     clone_target_mode = (
         args.source is not None
@@ -1518,7 +1611,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.check and args.source is not None:
         try:
             return _run_source_preflight(
-                args.source, allow_identical_overlap=args.allow_identical_overlap
+                args.source,
+                allow_identical_overlap=args.allow_identical_overlap,
+                accept_activated_holds=args.accept_activated_holds,
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -1610,6 +1705,22 @@ def main(argv: list[str] | None = None) -> int:
                 f"available {available_space}, clone {required_space}, "
                 f"full copy {fallback_required} bytes"
             )
+        activated_holds = _activated_holds(target, source)
+        if activated_holds:
+            for line in format_activated_holds(activated_holds):
+                print(line)
+            held_cohorts = held_cohort_count(activated_holds)
+            if not args.accept_activated_holds:
+                raise ValueError(
+                    f"refusing to merge: {held_cohorts} cohorts that already have lineage "
+                    "decisions would get execution versions outside their explicit chain, "
+                    "and the official ranking would hold them; extend their lineage chain "
+                    f"first, or rerun with {ACCEPT_ACTIVATED_HOLDS_FLAG} to accept the holds"
+                )
+            print(
+                f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
+                "from the official ranking until their lineage chain covers the new versions"
+            )
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")
             return 1
@@ -1636,6 +1747,8 @@ def main(argv: list[str] | None = None) -> int:
             overlap_summary = _check_target(
                 target, source, allow_identical_overlap=args.allow_identical_overlap
             )
+            if _activated_holds(target, source) != activated_holds:
+                raise ValueError("activated cohort holds changed after confirmation")
             locked_available = shutil.disk_usage(target.parent).free
             locked_required = clone_space_requirement(source.stat().st_size)
             locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
@@ -1691,6 +1804,10 @@ def main(argv: list[str] | None = None) -> int:
                     "overlap_summary": overlap_summary,
                     "authorization": "interactive terminal confirmation",
                 }
+                if activated_holds:
+                    record["accepted_activated_holds"] = [
+                        "|".join(hold) for hold in activated_holds
+                    ]
                 log_path = (
                     root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                     if args.clone_target is None

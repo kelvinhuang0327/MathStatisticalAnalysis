@@ -6,7 +6,7 @@ import json
 import shlex
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,10 +17,27 @@ from tools.msa_merge_safety import (
     full_copy_space_requirement,
 )
 
+ActivatedHold = tuple[str, str, str, str]
+ACCEPT_ACTIVATED_HOLDS_FLAG = "--accept-activated-holds"
+
 
 class RegistryResult(Protocol):
     @property
     def status(self) -> str: ...
+
+
+def held_cohort_count(holds: Sequence[ActivatedHold]) -> int:
+    return len({hold[:3] for hold in holds})
+
+
+def format_activated_holds(holds: Sequence[ActivatedHold]) -> list[str]:
+    """Return one WOULD_HOLD line per execution version outside a chain, then the totals."""
+    lines = [f"WOULD_HOLD {'|'.join(hold)}" for hold in holds]
+    lines.append(
+        f"WOULD_HOLD total: {held_cohort_count(holds)} cohorts, "
+        f"{len(holds)} execution versions"
+    )
+    return lines
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,10 @@ class SourcePreflightHooks:
     verify_store_commit: Callable[[str], None]
     check_target: Callable[[Path, Path], str]
     manifest_version: int
+    # Target cohorts with lineage decisions that the stage would give a version
+    # outside their explicit chain; the merge refuses them unless accepted.
+    activated_holds: Callable[[Path, Path], tuple[ActivatedHold, ...]] | None = None
+    accept_activated_holds: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +196,30 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         except Exception as exc:
             checks.append(_Check("six-column key overlap", False, str(exc)))
 
+    # Silent when nothing would be held, so ordinary stages print exactly as before.
+    hold_lines: list[str] = []
+    if hooks.activated_holds is not None and target is not None and source is not None:
+        try:
+            holds = hooks.activated_holds(target, source)
+            if holds:
+                hold_lines = format_activated_holds(holds)
+                checks.append(
+                    _Check(
+                        "activated cohort holds",
+                        hooks.accept_activated_holds,
+                        f"{held_cohort_count(holds)} cohorts with lineage decisions "
+                        "would be held from the "
+                        "official ranking; "
+                        + (
+                            f"accepted with {ACCEPT_ACTIVATED_HOLDS_FLAG}"
+                            if hooks.accept_activated_holds
+                            else f"the merge refuses without {ACCEPT_ACTIVATED_HOLDS_FLAG}"
+                        ),
+                    )
+                )
+        except Exception as exc:
+            checks.append(_Check("activated cohort holds", False, str(exc)))
+
     if target is None or source is None:
         checks.append(_Check("space", False, "target or source unavailable"))
     else:
@@ -218,6 +263,9 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     for check in checks:
         print(f"{'PASS' if check.passed else 'FAIL'} {check.name}: {check.detail}")
+        if check.name == "activated cohort holds":
+            for line in hold_lines:
+                print(line)
     passed = all(check.passed for check in checks)
     print(f"Preflight: {'ready' if passed else 'blocked'}")
     if not passed:
@@ -243,6 +291,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
     ]
     if overlap_detail.endswith("identical overlapping cell keys allowed"):
         owner_argv.append("--allow-identical-overlap")
+    if hold_lines:
+        owner_argv.append(ACCEPT_ACTIVATED_HOLDS_FLAG)
 
     print(f"Verified stage path: {source}")
     print(f"Verified stage SHA-256: {stage_sha256}")

@@ -90,7 +90,12 @@ def validate(raw: Any) -> list[dict[str, Any]]:
             if not isinstance(path, str) or not path or "\\" in path or "\x00" in path:
                 raise ValueError("invalid path")
             pure = PurePosixPath(path)
-            if pure.is_absolute() or str(pure) != path or any(p in {".", ".."} for p in pure.parts):
+            if (
+                path == "."
+                or pure.is_absolute()
+                or str(pure) != path
+                or any(p in {".", ".."} for p in pure.parts)
+            ):
                 raise ValueError("path must be normalized and repo-relative")
         jobs.append(job)
     return jobs
@@ -137,11 +142,27 @@ def check_batch(jobs: list[dict[str, Any]], guard: str) -> list[dict[str, Any]]:
             "conflicts": conflicts,
             "space": None,
         }
-        status = (
-            "READY"
-            if guard_run.returncode == 0 and "CHECK_ONLY=" in guard_run.stdout
-            else ("DUPLICATE_RUN" if guard_run.returncode == 3 else "UNKNOWN")
+        lines = guard_run.stdout.splitlines()
+        guard_valid = not guard_run.stderr and all(
+            line.startswith(("CHECK_ONLY=", "CONTINUING=", "SIMILAR=", "EXISTS=", "ORIGINAL_GOAL="))
+            for line in lines
         )
+        status = "UNKNOWN"
+        if (
+            guard_valid
+            and guard_run.returncode == 0
+            and sum(
+                line.startswith("CHECK_ONLY=") and line.endswith(" (not claimed)") for line in lines
+            )
+            == 1
+        ):
+            status = "READY"
+        elif (
+            guard_valid
+            and guard_run.returncode == 3
+            and any(line.startswith(("EXISTS=", "SIMILAR=")) for line in lines)
+        ):
+            status = "DUPLICATE_RUN"
         need = job.get("need_gib", 0)
         if need >= 1:
             run = subprocess.run(
@@ -163,13 +184,36 @@ def check_batch(jobs: list[dict[str, Any]], guard: str) -> list[dict[str, Any]]:
             )
             output = (run.stdout + run.stderr).strip()
             entry["space"] = {"exit": run.returncode, "output": output}
+            space_lines = run.stdout.splitlines()
+            header = re.compile(
+                r"PREVIEW snapshot=INSTANTANEOUS_NOT_RESERVED code="
+                + re.escape(job["code"])
+                + r" available_bytes=(?:\d+|OVERFLOW) reserved_bytes=(?:\d+|OVERFLOW)"
+                + r" requested_bytes=(?:\d+|OVERFLOW) remaining_bytes=(?:\d+|OVERFLOW)"
+                + r" insufficient_bytes=(?:\d+|OVERFLOW) active_count=\d+ max_heavy=\d+"
+                + r" reason=([A-Z_]+)"
+            )
+            match = header.fullmatch(space_lines[0]) if space_lines else None
+            valid_space = (
+                not run.stderr
+                and match is not None
+                and all(
+                    re.fullmatch(
+                        r"MANUAL_CONFIRMATION_REQUIRED \S+ state=(?:PID_GONE|EXPIRED)", line
+                    )
+                    for line in space_lines[1:]
+                )
+            )
+            reason = match.group(1) if valid_space and match else None
             if status == "DUPLICATE_RUN":
                 pass
-            elif run.returncode == 4 and "reason=MAX_PARALLEL" in output:
+            elif run.returncode == 4 and reason == "MAX_PARALLEL":
                 status = "MAX_PARALLEL"
-            elif run.returncode == 4 and "insufficient_bytes=" in output:
+            elif run.returncode == 4 and reason == "INSUFFICIENT_SPACE":
                 status = "INSUFFICIENT_SPACE"
-            elif run.returncode != 0 or "reason=AVAILABLE" not in output:
+            elif run.returncode == 4 and reason == "INSUFFICIENT_SPACE_AND_MAX_PARALLEL":
+                status = reason
+            elif run.returncode != 0 or reason != "AVAILABLE":
                 status = "UNKNOWN"
         if conflicts and status == "READY":
             status = "BATCH_CONFLICT"

@@ -39,6 +39,7 @@ READ_ONLY_NOTICE: Final = (
     "唯讀報告：本工具只用 GET 讀取 GitHub，不修改任何 PR。依 AGENTS.md，PR 標題、說明及 "
     "Draft／Ready 狀態只能由開這個 PR 的對話修改，任何對話不得撤銷 Owner 的手動變更；"
     "下列「建議狀態」只供該 PR 的對話或 Owner 參考，本工具不會套用。"
+    "PR 說明中的聲明未經本工具獨立核實，不能證明正式資料驗收實際執行。"
 )
 
 # Labels an author can set to declare that a PR changes success rates or the ranking.
@@ -70,14 +71,29 @@ _ACCEPTANCE_PASSED: Final = re.compile(
 )
 _ACCEPTANCE_PENDING: Final = re.compile(
     r"沒有通過|未能通過|不通過|未通過|未完成|不完整|未過|未執行|失敗|尚無結果|尚無|未知|未確認|"
-    r"未核實|未證實|未驗證|不確定|尚不明|尚未|待|"
+    r"未核實|未證實|未驗證|不確定|尚不明|尚未|待|可能|也許|或許|"
     r"not run|not performed|did not pass|didn't pass|not established|not verified|not confirmed|"
     r"no result|unsuccessful|inconclusive|unverified|unknown|unclear|incomplete|"
-    r"\bfail|\bpending\b|\bnot\b",
+    r"\bfail|\bpending\b|\bnot\b|\bmaybe\b|\bperhaps\b|\bpossibly\b|"
+    r"\bmight\b|\bcould\b|\bwould\b|\bprobably\b|\bplanned\b|\bwill\b|\blater\b",
     re.IGNORECASE,
 )
 _ACCEPTANCE_EXAMPLE_PREFIX: Final = re.compile(
-    r"^\s*(?:>|(?:範例|模板|example|template)\s*[:：])", re.IGNORECASE
+    r"^\s*(?:(?:範例|模板|example|template)\b\s*[:：]|(?:範例|模板|example|template)\s*$)",
+    re.IGNORECASE,
+)
+_UNCHECKED_TASK_ITEM: Final = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)\[\s\]\s+")
+_FENCE: Final = re.compile(r"^\s*(`{3,}|~{3,})")
+_INLINE_CODE: Final = re.compile(r"(`+)(.*?)\1")
+_CONDITIONAL: Final = re.compile(
+    r"\b(?:if|only\s+if|assuming|provided\s+that|unless|in\s+case)\b|"
+    r"如果|若|假如|假設|倘若|只要|除非|以……為前提",
+    re.IGNORECASE,
+)
+_ACCEPTANCE_OUTCOME: Final = re.compile(
+    r"通過|pass(?:ed)?|fail(?:ed|ure)?|失敗|未執行|未完成|未確認|未知|"
+    r"inconclusive|unsuccessful|pending|unknown|unclear|incomplete|not run|not verified",
+    re.IGNORECASE,
 )
 
 # Only PR listings, individual PR details and their changed-file listings may be read.
@@ -259,20 +275,43 @@ def classify_impact(
 
 
 def claims_real_data_acceptance(body: str) -> bool:
-    """Accept only an unquoted, unambiguous positive real-data claim."""
+    """Recognize a clear PR-body claim; this does not verify the formal data run."""
     positive = False
-    fence: str | None = None
+    fence_char: str | None = None
+    fence_length = 0
+    in_html_comment = False
     for line in body.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            fence = None if fence == marker else (marker if fence is None else fence)
+        if fence_char is not None:
+            fence_match = _FENCE.match(line)
+            if (
+                fence_match is not None
+                and fence_match.group(1)[0] == fence_char
+                and len(fence_match.group(1)) >= fence_length
+                and not line[fence_match.end() :].strip()
+            ):
+                fence_char = None
+                fence_length = 0
             continue
-        if fence is not None:
+
+        visible, in_html_comment = _remove_html_comments(line, in_html_comment)
+        fence_match = _FENCE.match(visible)
+        if fence_match is not None:
+            fence_char = fence_match.group(1)[0]
+            fence_length = len(fence_match.group(1))
             continue
-        if _ACCEPTANCE_EXAMPLE_PREFIX.search(line):
+
+        stripped = visible.lstrip()
+        if (
+            not stripped
+            or stripped.startswith(">")
+            or _UNCHECKED_TASK_ITEM.match(visible)
+            or _ACCEPTANCE_EXAMPLE_PREFIX.match(visible)
+            or (visible.startswith(("    ", "\t")) and not stripped.startswith(("- ", "* ", "+ ")))
+        ):
             continue
-        for clause in re.split(r"[;；。.!?！？,，]+", line):
+
+        visible = _INLINE_CODE.sub("", visible)
+        for clause in re.split(r"[;；。.!?,，]+", visible):
             subjects = list(_ACCEPTANCE_SUBJECT.finditer(clause))
             for index, subject in enumerate(subjects):
                 next_start = (
@@ -281,11 +320,37 @@ def claims_real_data_acceptance(body: str) -> bool:
                     else len(clause)
                 )
                 result = clause[subject.end() : next_start]
+                if "?" in clause or "？" in clause or _CONDITIONAL.search(clause):
+                    return False
                 if _ACCEPTANCE_PENDING.search(result):
                     return False
                 if _ACCEPTANCE_PASSED.search(result):
                     positive = True
+                elif _ACCEPTANCE_OUTCOME.search(result):
+                    return False
     return positive
+
+
+def _remove_html_comments(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Remove inline and multiline HTML comments, returning the open-comment state."""
+    visible: list[str] = []
+    cursor = 0
+    while cursor < len(line):
+        if in_comment:
+            end = line.find("-->", cursor)
+            if end < 0:
+                return "".join(visible), True
+            in_comment = False
+            cursor = end + 3
+            continue
+        start = line.find("<!--", cursor)
+        if start < 0:
+            visible.append(line[cursor:])
+            break
+        visible.append(line[cursor:start])
+        in_comment = True
+        cursor = start + 4
+    return "".join(visible), in_comment
 
 
 def _is_tagged(title: str) -> bool:
@@ -506,9 +571,20 @@ def render_markdown(findings: Sequence[Finding], *, repo: str, show_all: bool = 
     )
     lines.append("")
     order = (
-        [Verdict.MISMATCH, Verdict.NEEDS_CONFIRMATION, Verdict.OWNER_AUTO_MERGE, Verdict.CONSISTENT]
+        [
+            Verdict.MISMATCH,
+            Verdict.NEEDS_CONFIRMATION,
+            Verdict.NEEDS_FILE_REVIEW,
+            Verdict.OWNER_AUTO_MERGE,
+            Verdict.CONSISTENT,
+        ]
         if show_all
-        else [Verdict.MISMATCH, Verdict.NEEDS_CONFIRMATION, Verdict.OWNER_AUTO_MERGE]
+        else [
+            Verdict.MISMATCH,
+            Verdict.NEEDS_CONFIRMATION,
+            Verdict.NEEDS_FILE_REVIEW,
+            Verdict.OWNER_AUTO_MERGE,
+        ]
     )
     for verdict in order:
         group = [finding for finding in findings if finding.verdict is verdict]

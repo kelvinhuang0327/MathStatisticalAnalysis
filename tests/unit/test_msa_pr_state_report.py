@@ -156,6 +156,13 @@ def test_many_affecting_paths_are_summarised() -> None:
         ("範例：真實資料驗收：PASS", False),
         ("```text\n真實資料驗收：PASS\n```", False),
         ("真實資料驗收：PASS\n一般 CI PASS", True),
+        ("若真實資料驗收通過，才可合併", False),
+        ("- [ ] 真實資料驗收通過", False),
+        ("<!-- 真實資料驗收 PASS -->", False),
+        ("""<!-- reviewer note
+真實資料驗收 PASS
+--> """, False),
+        ("- [ ] Real-data acceptance passed", False),
         ("", False),
     ],
 )
@@ -200,6 +207,43 @@ def test_empty_pr_keeps_existing_state_without_recommending_auto_merge() -> None
     assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
     assert finding.suggested == finding.current
     assert not finding.suggested.auto_merge
+
+
+def test_needs_file_review_findings_appear_once_in_default_and_all_markdown(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pulls = [
+        _pull_row(number, "empty", draft=True, auto_merge=False)
+        for number in (685, 694)
+    ]
+    routes: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": pulls,
+    }
+    for number in (685, 694):
+        routes[f"repos/{REPO}/pulls/{number}"] = {
+            **_pull_row(number, "empty", draft=True, auto_merge=False),
+            "changed_files": 0,
+        }
+        routes[f"repos/{REPO}/pulls/{number}/files?per_page=100&page=1"] = []
+
+    assert (
+        report.main(["--repo", REPO, "--json"], reader=report.GhApiReader(RecordingGh(routes)))
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["pulls"]) == 2
+    assert [row["verdict"] for row in payload["pulls"]] == [
+        Verdict.NEEDS_FILE_REVIEW.value,
+        Verdict.NEEDS_FILE_REVIEW.value,
+    ]
+
+    findings = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)
+    for markdown in (
+        report.render_markdown(findings, repo=REPO),
+        report.render_markdown(findings, repo=REPO, show_all=True),
+    ):
+        assert markdown.count("| #685 |") == 1
+        assert markdown.count("| #694 |") == 1
 
 
 def test_real_zero_file_prs_are_not_suggested_ready_or_auto_merge() -> None:

@@ -38,6 +38,19 @@ class Unknown:
     path: str
     revision: str
     reason: str
+    test: str | None = None
+    line: int | None = None
+
+
+@dataclass(frozen=True)
+class _TestMark:
+    kind: str
+    signature: str
+    node: ast.expr
+    scope: str
+    api: str
+    active: bool | None
+    unknown_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,15 +254,303 @@ def _assertions_referencing(
     )
 
 
-def _skip_decorators(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
-    skips: list[str] = []
-    for decorator in node.decorator_list:
-        dump = ast.dump(decorator, include_attributes=False)
-        if ("pytest" in dump or "unittest" in dump) and any(
-            marker in dump for marker in ("skip", "skipif")
-        ):
-            skips.append(dump)
-    return tuple(skips)
+def _import_aliases(tree: ast.Module) -> dict[str, str | None]:
+    aliases: dict[str, str | None] = {}
+    for node in ast.walk(tree):
+        imported: list[tuple[str, str]] = []
+        if isinstance(node, ast.Import):
+            imported.extend(
+                (item.asname or item.name.split(".")[0], item.name)
+                for item in node.names
+            )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            imported.extend(
+                (item.asname or item.name, f"{module}.{item.name}" if module else item.name)
+                for item in node.names
+            )
+        for local_name, qualified in imported:
+            if local_name not in aliases:
+                aliases[local_name] = qualified
+            elif aliases[local_name] != qualified:
+                aliases[local_name] = None
+    return aliases
+
+
+def _qualified_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _qualified_name(node.value)
+        return f"{parent}.{node.attr}" if parent is not None else None
+    return None
+
+
+def _resolve_qualified_name(node: ast.expr, aliases: dict[str, str | None]) -> str | None:
+    raw = _qualified_name(node)
+    if raw is None:
+        return None
+    root, separator, remainder = raw.partition(".")
+    if root not in aliases:
+        return raw
+    imported = aliases[root]
+    if imported is None:
+        return None
+    return f"{imported}.{remainder}" if separator else imported
+
+
+def _condition_expression(
+    api: str, kind: str, call: ast.Call | None
+) -> ast.expr | None:
+    if call is None:
+        return None
+    positional = call.args[:1]
+    conditions = [*positional, *(item.value for item in call.keywords if item.arg == "condition")]
+    if len(conditions) > 1:
+        return None
+    if not conditions and kind == "xfail":
+        return ast.Constant(value=True)
+    if not conditions:
+        return None
+    condition = conditions[0]
+    if api == "unittest.skipUnless":
+        if isinstance(condition, ast.Constant) and isinstance(condition.value, bool):
+            return ast.Constant(value=not condition.value)
+        return ast.UnaryOp(op=ast.Not(), operand=condition)
+    return condition
+
+
+def _marker_active(kind: str, condition: ast.expr | None) -> bool | None:
+    if kind == "skip":
+        return True
+    if condition is None:
+        return None
+    if isinstance(condition, ast.Constant) and isinstance(condition.value, bool):
+        return condition.value
+    return None
+
+
+def _inspect_test_mark(
+    decorator: ast.expr, aliases: dict[str, str | None], scope: str
+) -> _TestMark | None:
+    call = decorator if isinstance(decorator, ast.Call) else None
+    target = call.func if call is not None else decorator
+    raw_api = _qualified_name(target)
+    api = _resolve_qualified_name(target, aliases)
+    kinds = {
+        "pytest.mark.skip": "skip",
+        "pytest.mark.skipif": "skipif",
+        "pytest.mark.xfail": "xfail",
+        "unittest.skip": "skip",
+        "unittest.skipIf": "skipif",
+        "unittest.skipUnless": "skipif",
+        "unittest.expectedFailure": "xfail",
+    }
+    kind = kinds.get(api or "")
+    unknown_reason: str | None = None
+    if kind is None:
+        suffix = (api or raw_api or "").rsplit(".", 1)[-1]
+        possible_kinds = {
+            "skip": "skip",
+            "skipif": "skipif",
+            "skipIf": "skipif",
+            "skipUnless": "skipif",
+            "xfail": "xfail",
+            "expectedFailure": "xfail",
+        }
+        possible_kind = possible_kinds.get(suffix)
+        if possible_kind is None:
+            return None
+        kind = possible_kind
+        unknown_reason = (
+            f"Unrecognized skip/expected-failure decorator "
+            f"{raw_api or ast.dump(target, include_attributes=False)}; its behavior "
+            "cannot be resolved from the AST alone."
+        )
+    condition = _condition_expression(api or "", kind, call)
+    active = _marker_active(kind, condition)
+    if unknown_reason is None and kind in {"skipif", "xfail"} and active is None:
+        condition_text = (
+            ast.dump(condition, include_attributes=False)
+            if condition is not None
+            else "<missing condition>"
+        )
+        unknown_reason = (
+            f"{api} has a dynamic or missing condition ({condition_text}); "
+            "the condition was not evaluated."
+        )
+    return _TestMark(
+        kind,
+        ast.dump(decorator, include_attributes=False),
+        decorator,
+        scope,
+        api or raw_api or "unresolved decorator",
+        active,
+        unknown_reason,
+    )
+
+
+def _test_class_contexts(
+    tree: ast.Module,
+) -> dict[str, tuple[tuple[ast.ClassDef, ...], ...]]:
+    result: dict[str, list[tuple[ast.ClassDef, ...]]] = {}
+
+    def visit_body(
+        body: Sequence[ast.stmt],
+        prefix: tuple[str, ...],
+        classes: tuple[ast.ClassDef, ...],
+    ) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                visit_body(node.body, (*prefix, node.name), (*classes, node))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                "test_"
+            ):
+                name = ".".join((*prefix, node.name))
+                result.setdefault(name, []).append(classes)
+
+    visit_body(tree.body, (), ())
+    return {name: tuple(contexts) for name, contexts in result.items()}
+
+
+def _test_marks(
+    classes: tuple[ast.ClassDef, ...],
+    test: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str | None],
+) -> dict[str, _TestMark]:
+    result: dict[str, _TestMark] = {}
+    for class_node in classes:
+        for decorator in class_node.decorator_list:
+            mark = _inspect_test_mark(decorator, aliases, "class")
+            if mark is not None:
+                result.setdefault(mark.signature, mark)
+    for decorator in test.decorator_list:
+        mark = _inspect_test_mark(decorator, aliases, "test")
+        if mark is not None:
+            result.setdefault(mark.signature, mark)
+    return result
+
+
+def _mark_decorator(decorator: ast.expr, aliases: dict[str, str | None]) -> bool:
+    return _inspect_test_mark(decorator, aliases, "class") is not None
+
+
+def _compare_test_marks(
+    path: str,
+    test: str,
+    old_source: str,
+    new_source: str,
+    old_marks: dict[str, _TestMark],
+    new_marks: dict[str, _TestMark],
+    revision: str,
+) -> tuple[list[Finding], list[Unknown]]:
+    findings: list[Finding] = []
+    unknown: list[Unknown] = []
+    kinds = sorted(
+        {mark.kind for mark in old_marks.values()}
+        | {mark.kind for mark in new_marks.values()}
+    )
+    categories = {
+        "skip": ("test_skip_added", "test_skip_removed", "test_skip_changed"),
+        "skipif": ("test_skipif_added", "test_skipif_removed", "test_skipif_changed"),
+        "xfail": ("test_xfail_added", "test_xfail_removed", "test_xfail_changed"),
+    }
+    labels = {"skip": "skip", "skipif": "conditional skip", "xfail": "expected-failure"}
+    for kind in kinds:
+        old_group = {key: mark for key, mark in old_marks.items() if mark.kind == kind}
+        new_group = {key: mark for key, mark in new_marks.items() if mark.kind == kind}
+        changed_uncertain: list[tuple[_TestMark | None, _TestMark | None]] = []
+        for key in sorted(old_group.keys() | new_group.keys()):
+            old_mark = old_group.get(key)
+            new_mark = new_group.get(key)
+            old_reason = old_mark.unknown_reason if old_mark is not None else None
+            new_reason = new_mark.unknown_reason if new_mark is not None else None
+            if old_reason != new_reason and (old_reason is not None or new_reason is not None):
+                changed_uncertain.append((old_mark, new_mark))
+        if changed_uncertain:
+            old_mark, new_mark = changed_uncertain[0]
+            mark = new_mark or old_mark
+            assert mark is not None
+            detail = mark.unknown_reason
+            if detail is None and old_mark is not None:
+                detail = old_mark.unknown_reason
+            unknown.append(
+                Unknown(
+                    path,
+                    revision,
+                    f"{detail or 'The mark could not be resolved statically.'} "
+                    f"A changed {kind} mark affects this test; "
+                    "its runtime effect is UNKNOWN.",
+                    test,
+                    mark.node.lineno,
+                )
+            )
+        old_known = {
+            key: mark
+            for key, mark in old_group.items()
+            if mark.active is not None and mark.unknown_reason is None
+        }
+        new_known = {
+            key: mark
+            for key, mark in new_group.items()
+            if mark.active is not None and mark.unknown_reason is None
+        }
+        removed = [old_known[key] for key in sorted(old_known.keys() - new_known.keys())]
+        added = [new_known[key] for key in sorted(new_known.keys() - old_known.keys())]
+        changed_count = min(len(removed), len(added))
+        add_category, remove_category, change_category = categories.get(
+            kind, ("test_mark_added", "test_mark_removed", "test_mark_changed")
+        )
+        for index in range(changed_count):
+            old = removed[index]
+            new = added[index]
+            if old.active is False and new.active is False:
+                continue
+            findings.append(
+                Finding(
+                    change_category,
+                    path,
+                    test,
+                    old.node.lineno,
+                    new.node.lineno,
+                    _short(old.node, old_source),
+                    _short(new.node, new_source),
+                    f"The effective {labels.get(kind, kind)} mark changed "
+                    f"({old.scope}-level to {new.scope}-level syntax); review the new behavior.",
+                )
+            )
+        for mark in removed[changed_count:]:
+            if mark.active is False:
+                continue
+            findings.append(
+                Finding(
+                    remove_category,
+                    path,
+                    test,
+                    mark.node.lineno,
+                    None,
+                    _short(mark.node, old_source),
+                    None,
+                    f"The effective {labels.get(kind, kind)} mark was removed from this test.",
+                )
+            )
+        for mark in added[changed_count:]:
+            if mark.active is False:
+                continue
+            findings.append(
+                Finding(
+                    add_category,
+                    path,
+                    test,
+                    None,
+                    mark.node.lineno,
+                    None,
+                    _short(mark.node, new_source),
+                    f"An effective {labels.get(kind, kind)} mark was added at the "
+                    f"{mark.scope} level for this test.",
+                )
+            )
+    return findings, unknown
 
 
 def _canonical(node: ast.AST) -> str:
@@ -288,6 +589,9 @@ def _weaker_comparison(old: ast.AST, new: ast.AST) -> bool:
 class _CoveredSyntax(ast.NodeTransformer):
     """Remove only the assertion/skip syntax explicitly handled elsewhere."""
 
+    def __init__(self, aliases: dict[str, str | None]) -> None:
+        self.aliases = aliases
+
     def visit_Assert(self, node: ast.Assert) -> None:
         return None
 
@@ -301,8 +605,7 @@ class _CoveredSyntax(ast.NodeTransformer):
         node.decorator_list = [
             decorator
             for decorator in node.decorator_list
-            if ast.dump(decorator, include_attributes=False)
-            not in _skip_decorators(node)
+            if not _mark_decorator(decorator, self.aliases)
         ]
         self.generic_visit(node)
         return node
@@ -311,8 +614,7 @@ class _CoveredSyntax(ast.NodeTransformer):
         node.decorator_list = [
             decorator
             for decorator in node.decorator_list
-            if ast.dump(decorator, include_attributes=False)
-            not in _skip_decorators(node)
+            if not _mark_decorator(decorator, self.aliases)
         ]
         self.generic_visit(node)
         return node
@@ -321,8 +623,9 @@ class _CoveredSyntax(ast.NodeTransformer):
 class _RemoveTestFunctions(ast.NodeTransformer):
     """Keep module-level changes visible while comparing test functions separately."""
 
-    def __init__(self, constant_names: set[str]) -> None:
+    def __init__(self, constant_names: set[str], aliases: dict[str, str | None]) -> None:
         self.constant_names = constant_names
+        self.aliases = aliases
 
     def _is_constant_assignment(self, node: ast.stmt) -> bool:
         if isinstance(node, ast.Assign):
@@ -345,6 +648,11 @@ class _RemoveTestFunctions(ast.NodeTransformer):
         return node
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.ClassDef | None:
+        node.decorator_list = [
+            decorator
+            for decorator in node.decorator_list
+            if not _mark_decorator(decorator, self.aliases)
+        ]
         node.body = [item for item in (self.visit(stmt) for stmt in node.body) if item is not None]
         if not node.body:
             return None
@@ -482,6 +790,10 @@ def _analyze_path(
 
     old_definitions = _test_functions(old_tree)
     new_definitions = _test_functions(new_tree)
+    old_class_contexts = _test_class_contexts(old_tree)
+    new_class_contexts = _test_class_contexts(new_tree)
+    old_aliases = _import_aliases(old_tree)
+    new_aliases = _import_aliases(new_tree)
     old_constants = _module_constants(old_tree)
     new_constants = _module_constants(new_tree)
     findings: list[Finding] = []
@@ -590,19 +902,50 @@ def _analyze_path(
         new = new_tests[test]
         contents = _TestContents(new)
         contents.visit(new)
-        if _skip_decorators(new) or contents.skips:
+        classes = new_class_contexts.get(test, ((),))[0]
+        marks = _test_marks(classes, new, new_aliases)
+        _, mark_unknown = _compare_test_marks(
+            path, test, "", new_source or "", {}, marks, head
+        )
+        unknown.extend(mark_unknown)
+        effective_skips = [
+            mark
+            for mark in marks.values()
+            if mark.kind in {"skip", "skipif"} and mark.active is True
+        ]
+        effective_xfails = [
+            mark for mark in marks.values() if mark.kind == "xfail" and mark.active is True
+        ]
+        if effective_skips or contents.skips:
+            mark = effective_skips[0] if effective_skips else None
             findings.append(
                 Finding(
                     "test_added_skipped",
                     path,
                     test,
                     None,
-                    new.lineno,
+                    mark.node.lineno if mark is not None else new.lineno,
                     None,
-                    _short(new, new_source),
+                    _short(mark.node, new_source) if mark is not None else _short(new, new_source),
                     "A newly added test is skipped and therefore provides no active check.",
                 )
             )
+        elif effective_xfails:
+            mark = effective_xfails[0]
+            findings.append(
+                Finding(
+                    "test_added_xfailed",
+                    path,
+                    test,
+                    None,
+                    mark.node.lineno,
+                    None,
+                    _short(mark.node, new_source),
+                    "A newly added test is marked as an expected failure.",
+                )
+            )
+        # New-test mark candidates use the existing added-test categories above;
+        # only the explicit UNKNOWNs from dynamic or unresolved marks are needed here.
     for test in sorted(old_tests.keys() & new_tests.keys()):
         old_node = old_tests[test]
         new_node = new_tests[test]
@@ -620,9 +963,16 @@ def _analyze_path(
                 new_contents.assertions,
             )
         )
-        old_skips = set(_skip_decorators(old_node))
-        new_skips = set(_skip_decorators(new_node))
-        if (new_skips - old_skips) or (len(new_contents.skips) > len(old_contents.skips)):
+        old_classes = old_class_contexts.get(test, ((),))[0]
+        new_classes = new_class_contexts.get(test, ((),))[0]
+        old_marks = _test_marks(old_classes, old_node, old_aliases)
+        new_marks = _test_marks(new_classes, new_node, new_aliases)
+        mark_findings, mark_unknown = _compare_test_marks(
+            path, test, old_source or "", new_source or "", old_marks, new_marks, head
+        )
+        findings.extend(mark_findings)
+        unknown.extend(mark_unknown)
+        if len(new_contents.skips) > len(old_contents.skips):
             findings.append(
                 Finding(
                     "test_skip_added",
@@ -635,8 +985,8 @@ def _analyze_path(
                     "A skip decorator or pytest.skip call was added to this test.",
                 )
             )
-        old_projection = _CoveredSyntax().visit(copy.deepcopy(old_node))
-        new_projection = _CoveredSyntax().visit(copy.deepcopy(new_node))
+        old_projection = _CoveredSyntax(old_aliases).visit(copy.deepcopy(old_node))
+        new_projection = _CoveredSyntax(new_aliases).visit(copy.deepcopy(new_node))
         if ast.dump(old_projection, include_attributes=False) != ast.dump(
             new_projection, include_attributes=False
         ):
@@ -650,8 +1000,12 @@ def _analyze_path(
             )
     if old_source is not None and new_source is not None:
         changed_constants = set(old_constants) | set(new_constants)
-        old_residual = _RemoveTestFunctions(changed_constants).visit(copy.deepcopy(old_tree))
-        new_residual = _RemoveTestFunctions(changed_constants).visit(copy.deepcopy(new_tree))
+        old_residual = _RemoveTestFunctions(changed_constants, old_aliases).visit(
+            copy.deepcopy(old_tree)
+        )
+        new_residual = _RemoveTestFunctions(changed_constants, new_aliases).visit(
+            copy.deepcopy(new_tree)
+        )
         if ast.dump(old_residual, include_attributes=False) != ast.dump(
             new_residual, include_attributes=False
         ):
@@ -709,7 +1063,12 @@ def _render_text(report: Report) -> str:
         if finding.new is not None:
             lines.append(f"  after:  {finding.new}")
     for item in report.unknown:
-        lines.append(f"UNKNOWN {item.path} at {item.revision}: {item.reason}")
+        location = item.path
+        if item.line is not None:
+            location += f":{item.line}"
+        if item.test is not None:
+            location += f" [{item.test}]"
+        lines.append(f"UNKNOWN {location} at {item.revision}: {item.reason}")
     if not report.findings and not report.unknown:
         lines.append("No candidate differences detected in the covered AST patterns.")
     return "\n".join(lines)

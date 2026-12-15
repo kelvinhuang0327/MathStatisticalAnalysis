@@ -153,6 +153,20 @@ def test_zone_successor_is_identified_without_fabricated_history_or_binding() ->
     )
 
 
+def _zone_parent(payload: dict[str, Any]) -> dict[str, Any]:
+    """The substring query also returns the layout. Parent history stays separate."""
+    assert payload["total_count"] == len(payload["items"]) == 2
+    rows = {row["strategy_id"]: row for row in payload["items"]}
+    assert set(rows) == {ZONE_STRATEGY_ID, ZONE_STRATEGY_ID + "_layout"}
+    layout = rows[ZONE_STRATEGY_ID + "_layout"]
+    assert layout["lottery_type"] == "BIG_LOTTO"
+    assert layout["strategy_version"] == "v1+layout_v1"
+    assert layout["available_target_count"] == 0
+    assert layout["history_counts"]["persisted_cell_count"] == 0
+    assert layout["data_status"] == "REBUILDABLE"
+    return rows[ZONE_STRATEGY_ID]
+
+
 def test_replay_backfill_api_overlays_only_the_exact_zone_lottery_id_and_version() -> None:
     big_lotto = _snapshot(
         rows=(
@@ -208,9 +222,7 @@ def test_replay_backfill_api_overlays_only_the_exact_zone_lottery_id_and_version
     )
 
     assert response.status_code == 200
-    payload = response.json()
-    assert payload["total_count"] == 1
-    item = payload["items"][0]
+    item = _zone_parent(response.json())
     assert item["lottery_type"] == "BIG_LOTTO"
     assert item["strategy_id"] == ZONE_STRATEGY_ID
     assert item["strategy_version"] == "v1"
@@ -285,7 +297,7 @@ def test_replay_backfill_history_counts_use_the_selected_run_inventory() -> None
     )
 
     assert response.status_code == 200
-    item = response.json()["items"][0]
+    item = _zone_parent(response.json())
     assert item["available_target_count"] == 3
     assert item["history_counts"] == {
         "expected_cell_count": 3,
@@ -337,7 +349,7 @@ def test_replay_backfill_history_keeps_missing_cells_pending() -> None:
     )
 
     assert response.status_code == 200
-    item = response.json()["items"][0]
+    item = _zone_parent(response.json())
     assert item["history_counts"]["expected_cell_count"] == 3
     assert item["history_counts"]["persisted_cell_count"] == 2
     assert item["history_counts"]["saved_prediction_cell_count"] == 2
@@ -382,7 +394,7 @@ def test_replay_backfill_history_preserves_non_success_status_counts() -> None:
     )
 
     assert response.status_code == 200
-    item = response.json()["items"][0]
+    item = _zone_parent(response.json())
     counts = item["history_counts"]
     assert counts["expected_cell_count"] == 3
     assert counts["persisted_cell_count"] == 3
@@ -500,7 +512,7 @@ def test_replay_backfill_history_does_not_invent_nonmatching_or_empty_run_counts
         )
 
         assert response.status_code == 200
-        item = response.json()["items"][0]
+        item = _zone_parent(response.json())
         assert item["available_target_count"] == 0
         assert item["history_counts"]["expected_cell_count"] == 0
         assert item["history_counts"]["persisted_cell_count"] == 0
@@ -567,9 +579,7 @@ def test_api_does_not_invent_history_when_the_exact_zone_row_is_missing() -> Non
     )
 
     assert response.status_code == 200
-    payload = response.json()
-    assert payload["total_count"] == 1
-    item = payload["items"][0]
+    item = _zone_parent(response.json())
     assert item["data_status"] == "REBUILDABLE"
     assert item["inventory_data_status"] == "REBUILDABLE"
     assert item["available_target_count"] == 0

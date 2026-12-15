@@ -2096,12 +2096,14 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         )
         assert resp.status_code == 200
         items = resp.json()["items"]
-        assert len(items) == 1
-        item = items[0]
-        assert item["strategy_id"] == strategy_id
-        assert item["strategy_version"] == strategy_version
-        assert item["display_name"] == display_name
         is_zone_successor = strategy_id == "research_biglotto__zone_momentum_complete_v1"
+        expected = {(strategy_id, strategy_version)}
+        if is_zone_successor:
+            expected.add((strategy_id + "_layout", strategy_version + "+layout_v1"))
+        assert len(items) == len(expected)
+        assert {(row["strategy_id"], row["strategy_version"]) for row in items} == expected
+        item = next(row for row in items if row["strategy_id"] == strategy_id)
+        assert item["display_name"] == display_name
         expected_status = "REBUILDABLE" if is_zone_successor else "NO_HISTORY"
         assert item["data_status"] == expected_status
         assert item["inventory_data_status"] == expected_status
@@ -2274,7 +2276,12 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
             params={"lottery_type": "BIG_LOTTO", "q": sid},
         )
         assert resp.status_code == 200
-        item = resp.json()["items"][0]
+        items = resp.json()["items"]
+        item = next(row for row in items if row["strategy_id"] == sid)
+        if sid == "research_biglotto__zone_momentum_complete_v1":
+            layout = next(row for row in items if row["strategy_id"] == sid + "_layout")
+            assert layout["history_counts"]["persisted_cell_count"] == 0
+            assert layout["data_status"] == "REBUILDABLE"
         assert item["strategy_version"] == ver
         assert item["data_status"] == "HAS_HISTORY"
         is_zone_successor = sid == "research_biglotto__zone_momentum_complete_v1"
@@ -2313,3 +2320,86 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
     assert all(
         row["source_history_provenance_status"] == "UNKNOWN" for row in results_resp.json()["items"]
     )
+
+
+def test_biglotto_layout_pairs_survive_selection_replay_and_sqlite_readback(
+    tmp_path: Path, test_only_external_database_root: Path
+) -> None:
+    from contextlib import closing
+    from fractions import Fraction
+    from math import comb
+
+    from lottolab.application.biglotto_layout_catalog import (
+        OFFICIAL_ANY_PRIZE,
+        best_known_layout,
+        remap_to_best_known_layout,
+    )
+    from lottolab.application.replay_official_ranking import score_period
+    from lottolab.research.b649_any_prize_fast_dp import covered_outcomes
+
+    parents = {
+        "biglotto_social_wisdom_anti_popularity": 1,
+        "legacy_biglotto__biglotto_2bet_final__7eaedb330a07": 2,
+        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": 3,
+        "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d": 5,
+        "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e": 7,
+    }
+    source = _source_database_for_provenance(tmp_path)
+    output = test_only_external_database_root / "layout-pairs.sqlite3"
+    args = [
+        "--lottery-type",
+        "BIG_LOTTO",
+        "--source-database",
+        str(source),
+        "--database",
+        str(output),
+        "--read-mode",
+        "experiment",
+        "--latest",
+        "11",
+    ]
+    for sid in parents:
+        args.extend(["--strategy-id", sid, "--strategy-id", sid + "_layout"])
+    assert main(args, test_only_external_database_root=test_only_external_database_root) == 0
+
+    with closing(sqlite3.connect(output.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT strategy_id, target_draw_id, payload_json FROM replay_backfill_cells "
+            "WHERE execution_status = 'COMPLETE'"
+        ).fetchall()
+        tickets = {
+            (sid, draw): tuple(
+                tuple(t["main_numbers"]) for t in json.loads(raw)["predicted_tickets"]
+            )
+            for sid, draw, raw in rows
+        }
+        assert len(tickets) == len(rows) == 110
+        for sid, k in parents.items():
+            choice = best_known_layout(k, OFFICIAL_ANY_PRIZE)
+            assert choice is not None
+            for number in range(100000002, 100000013):
+                original = tickets[sid, str(number)]
+                layout = tickets[sid + "_layout", str(number)]
+                assert len(original) == len(layout) == k
+                assert layout == remap_to_best_known_layout(original, OFFICIAL_ANY_PRIZE)
+                assert Fraction(covered_outcomes(layout), comb(49, 6) * 43) == choice.probability
+
+        # Recount from normalized ticket rows alone. These synthetic draws all
+        # have mains 1..6 and special 7, including the early-era tier-seven case.
+        sql_wins = {
+            (sid, draw): bool(won)
+            for sid, draw, won in db.execute(
+                """
+                SELECT c.strategy_id, c.target_draw_id, MAX((
+                    SELECT COUNT(*) FROM json_each(t.main_numbers_json)
+                    WHERE value BETWEEN 1 AND 7
+                ) >= 3)
+                FROM replay_backfill_cells c JOIN replay_backfill_tickets t USING(cell_identity)
+                GROUP BY c.strategy_id, c.target_draw_id
+                """
+            )
+        }
+        assert sql_wins == {
+            key: score_period("BIG_LOTTO", portfolio, (1, 2, 3, 4, 5, 6), 7)
+            for key, portfolio in tickets.items()
+        }

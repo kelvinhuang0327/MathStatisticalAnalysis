@@ -320,3 +320,29 @@ def test_cli_partitions_all_strategies_by_cohort_before_writing(
         "VERIFIED",
         "UNKNOWN",
     ]
+
+
+def test_layout_only_replay_cannot_bypass_pinned_cohort(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draws = synthetic_draws()
+    bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    ids = {sid + "_layout" for sid in weighted.WEIGHTED_SUBSET_IDS}
+    layouts = tuple(b for b in bindings if b.strategy.strategy_id in ids)
+    assert len(layouts) == 2
+    adapter = BigLottoReplayAdapter(layouts)
+    with pytest.raises(ValueError, match="exact 1317-draw cohort"):
+        ReplayBackfill(
+            adapter=adapter,
+            strategies=adapter.strategies,
+            draws=draws,
+            source_identity="synthetic",
+            store=cast(BackfillStore, None),
+            execution_version="test",
+        )
+    monkeypatch.setattr(cli, "resolve_output_database", Mock(return_value=Path("/synthetic/stage")))
+    monkeypatch.setattr(cli, "_require_writable_target", Mock(return_value=None))
+    assert cli.main([
+        "--lottery-type", "BIG_LOTTO", "--strategy-id", sorted(ids)[0], "--latest", "1",
+    ]) == 1
+    assert "requires its cohort CSV" in capsys.readouterr().err

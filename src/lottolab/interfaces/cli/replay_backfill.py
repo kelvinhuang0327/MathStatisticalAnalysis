@@ -39,6 +39,7 @@ from lottolab.application.use_cases.replay_backfill import (
     ReplayBackfill,
     canonical_json,
     identity,
+    requires_weighted_subset_cohort,
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
@@ -71,7 +72,6 @@ from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     COHORT_COUNT,
     COHORT_DRAW_IDS_SHA256,
     COHORT_INPUT_SHA256,
-    WEIGHTED_SUBSET_IDS,
 )
 
 
@@ -1158,7 +1158,8 @@ def main(
             bindings if args.all_strategies else tuple(by_id[sid] for sid in args.strategy_id)
         )
         selected_ids = {binding.strategy.strategy_id for binding in selected}
-        uses_weighted = bool(selected_ids & WEIGHTED_SUBSET_IDS)
+        weighted_ids = {sid for sid in selected_ids if requires_weighted_subset_cohort(sid)}
+        uses_weighted = bool(weighted_ids)
         target = resolve_output_database(
             args.database,
             test_only_external_database_root=test_only_external_database_root,
@@ -1193,8 +1194,8 @@ def main(
         after_source_hash = source_database_hash(source)
         if before_source_hash != after_source_hash:
             raise ValueError("source database changed while the immutable snapshot was read")
-        ordinary = tuple(b for b in selected if b.strategy.strategy_id not in WEIGHTED_SUBSET_IDS)
-        weighted = tuple(b for b in selected if b.strategy.strategy_id in WEIGHTED_SUBSET_IDS)
+        ordinary = tuple(b for b in selected if b.strategy.strategy_id not in weighted_ids)
+        weighted = tuple(b for b in selected if b.strategy.strategy_id in weighted_ids)
         groups: list[
             tuple[tuple[ReplayStrategyBinding, ...], tuple[ReplayDraw, ...], JsonObject]
         ] = []

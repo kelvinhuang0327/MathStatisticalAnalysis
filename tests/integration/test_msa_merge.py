@@ -136,6 +136,24 @@ def test_terminal_preview_accepts_registered_readonly_clone(
     sidecar.write_text(json.dumps(holder))
     with pytest.raises(ValueError, match="registered formal database"):
         merge._chain_terminal_evidence_cohorts(execute=False, clone_target=registered)
+    link = tmp_path / "linked.sqlite3"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=link)
+    with monkeypatch.context() as patch:
+        def outside(_path: Path, _root: Path) -> bool:
+            return False
+
+        patch.setattr(merge, "is_project_scratch_database_boundary", outside)
+        with pytest.raises(ValueError, match="scratch directory"):
+            merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    with monkeypatch.context() as patch:
+        def unreadable(_path: Path) -> sqlite3.Connection:
+            raise PermissionError("synthetic read denied")
+
+        patch.setattr(merge, "_readonly", unreadable)
+        with pytest.raises(PermissionError, match="synthetic read denied"):
+            merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
     monkeypatch.setattr(merge, "_check_recovery_needed", allow_recovery)
     with pytest.raises(PermissionError, match="not writable"):
         merge._chain_terminal_evidence_cohorts(execute=True, clone_target=target)

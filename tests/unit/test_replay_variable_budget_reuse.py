@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import sqlite3
@@ -6,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from lottolab.application.use_cases.replay_backfill import BackfillSelection, ReplayBackfill
+from lottolab.application.use_cases.replay_backfill import (
+    BackfillSelection,
+    ReplayBackfill,
+    _OutcomeBlindAdapter,
+    _replay_cell_semantics_match,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     ReplayBehavior,
@@ -220,3 +227,32 @@ def test_fingerprint_mismatch_still_conflicts_for_variable_budget_reuse(tmp_path
     with pytest.raises(ValueError, match=r"CONFLICT.*fingerprint"):
         second.execute(BackfillSelection(latest=1))
     assert second_adapter.generate_calls == 0
+
+
+def test_resolver_and_reuse_gate_reject_ticket_count_above_strategy_maximum() -> None:
+    strategy = ReplayStrategy(
+        "variable-budget-test-strategy",
+        "Variable budget test strategy",
+        "strategy-v1",
+        ReplayBehavior.DETERMINISTIC,
+        10,
+        0,
+        fingerprint="fingerprint-v1",
+    )
+    adapter = VariableBudgetAdapter(expected_ticket_count=11, actual_ticket_count=11)
+    draws = _draws()
+    history = draws[:-1]
+    target = draws[-1]
+
+    with pytest.raises(ValueError, match="invalid native ticket count"):
+        _OutcomeBlindAdapter(adapter).expected_native_ticket_count(strategy, history, target)
+
+    previous = {
+        "strategy_fingerprint": "fingerprint-v1",
+        "expected_native_ticket_count": 11,
+    }
+    assert not _replay_cell_semantics_match(
+        previous,
+        strategy,
+        expected_native_ticket_count=11,
+    )

@@ -138,6 +138,11 @@ def _replay_cell_semantics_match(
 
     if previous.get("strategy_fingerprint") != strategy.fingerprint:
         return False
+    if (
+        type(expected_native_ticket_count) is not int
+        or not 1 <= expected_native_ticket_count <= strategy.native_ticket_count
+    ):
+        return False
     previous_count = previous.get("expected_native_ticket_count")
     # Legacy rows without the count remain compatible. Present values must be
     # exact integers and match the current target contract; bool is not a count.
@@ -289,7 +294,7 @@ class _OutcomeBlindAdapter:
         resolver = getattr(self._adapter, "expected_native_ticket_count", None)
         if callable(resolver):
             count = resolver(strategy, history, self._redact(target))
-            if type(count) is not int or count < 1:
+            if type(count) is not int or not 1 <= count <= strategy.native_ticket_count:
                 raise ValueError("invalid native ticket count")
             return count
         return strategy.native_ticket_count

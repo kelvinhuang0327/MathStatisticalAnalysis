@@ -6,6 +6,8 @@ from typing import Any
 import pytest
 from tools import msa_next_round_check as check
 
+VALID_GUARD = f"CHECK_ONLY={check.ROOT}/.task-data/_scratch/run-guard-20261215 (not claimed)"
+
 
 def space_ok(code: str) -> str:
     return (
@@ -24,7 +26,7 @@ def test_readonly_calls_and_conflicts(monkeypatch: pytest.MonkeyPatch) -> None:
             return subprocess.CompletedProcess(
                 argv, 0, space_ok(argv[argv.index("--code") + 1]), ""
             )
-        return subprocess.CompletedProcess(argv, 0, "CHECK_ONLY=/fixture (not claimed)", "")
+        return subprocess.CompletedProcess(argv, 0, VALID_GUARD, "")
 
     monkeypatch.setattr(check.subprocess, "run", run)
     jobs = check.validate(
@@ -76,7 +78,7 @@ def test_unknown_guard_and_unreserved_heavy_batch(monkeypatch: pytest.MonkeyPatc
             )
         if "unknown" in argv:
             return subprocess.CompletedProcess(argv, 7, "", "error")
-        return subprocess.CompletedProcess(argv, 0, "CHECK_ONLY=/fixture (not claimed)", "")
+        return subprocess.CompletedProcess(argv, 0, VALID_GUARD, "")
 
     monkeypatch.setattr(check.subprocess, "run", run)
     jobs = check.validate(
@@ -106,9 +108,7 @@ def test_duplicate_guard_not_hidden_by_duplicate_lease(monkeypatch: pytest.Monke
 
 def test_unexpected_output_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            argv, 0, "CHECK_ONLY=/fixture (not claimed)\nERROR=bad", ""
-        )
+        return subprocess.CompletedProcess(argv, 0, f"{VALID_GUARD}\nERROR=bad", "")
 
     monkeypatch.setattr(check.subprocess, "run", run)
     result = check.check_batch(check.validate([{"code": "one", "goal": "task"}]), "guard")
@@ -121,9 +121,7 @@ def test_continuation_is_forwarded_without_a_shell(monkeypatch: pytest.MonkeyPat
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
         assert kwargs.get("shell", False) is False
-        return subprocess.CompletedProcess(
-            argv, 0, "CONTINUING=/fixture\nCHECK_ONLY=/fixture (not claimed)", ""
-        )
+        return subprocess.CompletedProcess(argv, 0, f"CONTINUING=/fixture\n{VALID_GUARD}", "")
 
     monkeypatch.setattr(check.subprocess, "run", run)
     jobs = check.validate([{"code": "next", "goal": "task", "continue_of": "old"}])

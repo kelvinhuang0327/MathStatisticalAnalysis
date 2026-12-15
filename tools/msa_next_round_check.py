@@ -148,13 +148,16 @@ def check_batch(jobs: list[dict[str, Any]], guard: str) -> list[dict[str, Any]]:
             for line in lines
         )
         status = "UNKNOWN"
+        check_pattern = re.compile(
+            r"CHECK_ONLY="
+            + re.escape(str(ROOT / ".task-data/_scratch/run-guard-"))
+            + r"\d{8} \(not claimed\)"
+        )
         if (
             guard_valid
             and guard_run.returncode == 0
-            and sum(
-                line.startswith("CHECK_ONLY=") and line.endswith(" (not claimed)") for line in lines
-            )
-            == 1
+            and sum(check_pattern.fullmatch(line) is not None for line in lines) == 1
+            and sum(line.startswith("CHECK_ONLY=") for line in lines) == 1
         ):
             status = "READY"
         elif (

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tools import msa_delete
@@ -21,6 +22,28 @@ def git(repo: Path, *args: str) -> str:
         check=True,
     )
     return result.stdout.strip()
+
+
+def save_candidate(
+    tree: Path, root: Path, size: int = 10
+) -> tuple[dict[str, object], dict[str, object]]:
+    root.mkdir(parents=True, exist_ok=True)
+    item: dict[str, object] = {
+        "path": str(tree),
+        "snapshot": salvage.snapshot(tree),
+        "size": size,
+        "ignored_count": 0,
+    }
+    budget = salvage.Budget()
+    record = salvage.prepare_one(item, root / f"saved-{tree.name}", budget)
+    record["saved_bytes"] = budget.total
+    return item, record
+
+
+def write_manifest(root: Path, rows: list[dict[str, object]]) -> Path:
+    path = root / "manifest.json"
+    path.write_text(json.dumps({"format": 1, "candidates": rows}), encoding="utf-8")
+    return path
 
 
 @pytest.fixture
@@ -235,11 +258,25 @@ def test_no_confirmation_never_removes(
     def current(_source: Path) -> None:
         return None
 
-    def verified(_runtime: msa_delete.Runtime, _root: Path) -> tuple[list[dict[str, str]], int]:
-        return ([{"path": str(tree), "directory": str(tmp_path)}], 1)
+    saved = tmp_path / "saved"
+    saved.mkdir()
+    assessment = salvage.BatchAssessment(
+        executable=[{"path": str(tree), "directory": str(saved), "meta_sha256": "unused"}],
+        skipped=[],
+        new_candidates=[],
+        executable_bytes=1,
+        skipped_bytes=0,
+        skipped_unknown_sizes=0,
+        new_candidate_bytes=0,
+    )
+
+    def saved_assessment(
+        _runtime: msa_delete.Runtime, _root: Path
+    ) -> salvage.BatchAssessment:
+        return assessment
 
     monkeypatch.setattr(salvage, "main_is_current", current)
-    monkeypatch.setattr(salvage, "verify_batch", verified)
+    monkeypatch.setattr(salvage, "assess_batch", saved_assessment)
     runtime = msa_delete.Runtime(
         repo=repo,
         protected_file=repo / "protected",
@@ -252,26 +289,69 @@ def test_no_confirmation_never_removes(
     assert tree.is_dir()
 
 
-def test_execute_rejects_changes_after_preparation(
+def test_verify_batch_skips_only_candidate_with_changed_snapshot(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, first_tree = repos
+    second_tree = tmp_path / ".codex" / "worktrees" / "second"
+    second_tree.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-b", "task-2", str(second_tree), "main")
+    (first_tree / "tracked.txt").write_bytes(b"first")
+    (second_tree / "tracked.txt").write_bytes(b"saved second")
+    first_item, first_record = save_candidate(first_tree, tmp_path / "batch")
+    _, second_record = save_candidate(second_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [first_record, second_record])
+    (second_tree / "tracked.txt").write_bytes(b"changed after save")
+    changed_second = {
+        "path": str(second_tree),
+        "snapshot": salvage.snapshot(second_tree),
+        "size": 10,
+        "ignored_count": 0,
+    }
+
+    def changed_preview(_runtime: msa_delete.Runtime) -> dict[str, object]:
+        return {"candidates": [first_item, changed_second]}
+
+    monkeypatch.setattr(salvage, "preview", changed_preview)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+    assessment = salvage.assess_batch(runtime, manifest)
+    assert assessment.executable == [first_record]
+    assert assessment.skipped == [
+        {
+            "path": str(second_tree),
+            "reason": "狀態已改變: worktree snapshot 不符",
+            "estimated_bytes": 10,
+        }
+    ]
+    assert first_tree.is_dir()
+    assert second_tree.is_dir()
+
+
+def test_new_candidate_is_reported_without_invalidating_prepared_row(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, tree = repos
-    (tree / "tracked.txt").write_bytes(b"first")
-    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
-    root = tmp_path / "batch"
-    root.mkdir()
-    saved = root / "one"
-    record = salvage.prepare_one(item, saved, salvage.Budget())
-    (root / "manifest.json").write_text(
-        json.dumps({"format": 1, "candidates": [record]}), encoding="utf-8"
-    )
-    (tree / "tracked.txt").write_bytes(b"changed")
-    changed = {**item, "snapshot": salvage.snapshot(tree)}
+    (tree / "tracked.txt").write_bytes(b"prepared change")
+    item, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    new: dict[str, object] = {
+        "path": str(tmp_path / "new-worktree"),
+        "snapshot": {},
+        "size": 25,
+        "ignored_count": 0,
+    }
 
-    def changed_preview(_runtime: msa_delete.Runtime) -> dict[str, object]:
-        return {"candidates": [changed]}
+    def preview_with_new(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [item, new]}
 
-    monkeypatch.setattr(salvage, "preview", changed_preview)
+    monkeypatch.setattr(salvage, "preview", preview_with_new)
     runtime = msa_delete.Runtime(
         repo=tree,
         protected_file=tree / "protected",
@@ -280,9 +360,144 @@ def test_execute_rejects_changes_after_preparation(
         log_root=tmp_path / "logs",
         main_checkout=tree,
     )
-    with pytest.raises(RuntimeError, match="state changed"):
-        salvage.verify_batch(runtime, root)
+
+    assessment = salvage.assess_batch(runtime, manifest)
+    assert assessment.executable == [record]
+    assert assessment.skipped == []
+    assert assessment.new_candidates == [new]
+    assert assessment.new_candidate_bytes == 25
+
+
+def test_missing_saved_artifact_is_skipped_as_lost_product(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    (tree / "tracked.txt").write_bytes(b"prepared change")
+    item, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    (Path(str(record["directory"])) / "tracked.patch").unlink()
+
+    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [item]}
+
+    monkeypatch.setattr(salvage, "preview", candidate_preview)
+    runtime = msa_delete.Runtime(
+        repo=tree,
+        protected_file=tree / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=tree,
+    )
+
+    assessment = salvage.assess_batch(runtime, manifest)
+    assert assessment.executable == []
+    assert assessment.skipped == [
+        {"path": str(tree), "reason": "成品遺失", "estimated_bytes": 10}
+    ]
+
+
+def test_execute_returns_nonzero_without_removing_when_every_row_is_invalid(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    (tree / "tracked.txt").write_bytes(b"prepared change")
+    item, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    (Path(str(record["directory"])) / "tracked.patch").unlink()
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [item]}
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    monkeypatch.setattr(salvage, "preview", candidate_preview)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=tree,
+        protected_file=tree / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=tree,
+    )
+
+    assert salvage.execute(runtime, manifest) == 1
     assert tree.is_dir()
+    assert not (tmp_path / "logs" / "salvage.jsonl").exists()
+
+
+def test_execute_removes_only_intersection_after_confirmation(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, first_tree = repos
+    second_tree = tmp_path / ".codex" / "worktrees" / "second"
+    second_tree.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-b", "task-2", str(second_tree), "main")
+    (first_tree / "tracked.txt").write_bytes(b"first saved change")
+    (second_tree / "tracked.txt").write_bytes(b"second saved change")
+    first_item, first_record = save_candidate(first_tree, tmp_path / "batch")
+    second_item, second_record = save_candidate(second_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [first_record, second_record])
+    new_item: dict[str, object] = {
+        "path": str(tmp_path / "new-worktree"),
+        "snapshot": {},
+        "size": 30,
+        "ignored_count": 0,
+    }
+    candidate_sets: list[list[dict[str, object]]] = [
+        [first_item, second_item],
+        [first_item, new_item],
+        [first_item, new_item],
+    ]
+    calls = 0
+
+    def changing_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        nonlocal calls
+        result = candidate_sets[min(calls, len(candidate_sets) - 1)]
+        calls += 1
+        return {"candidates": result}
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    monkeypatch.setattr(salvage, "preview", changing_preview)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    assert salvage.execute(runtime, manifest) == 0
+    assert not first_tree.exists()
+    assert second_tree.exists()
+    assert calls == 3
+    output = capsys.readouterr().out
+    assert "確認前核對: 可執行 2 個" in output
+    assert "確認後核對: 可執行 1 個" in output
+    assert "不再是候選" in output
+    assert "需重新 prepare" in output
+    assert "兩次核對皆可執行 1 個" in output
 
 
 def test_unsupported_index_flags_are_retained(repos: tuple[Path, Path]) -> None:

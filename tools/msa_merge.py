@@ -582,7 +582,10 @@ def _repair_delta_info(
         table_rows = manifest.get("table_rows")
         if not isinstance(table_rows, dict) or table_rows != dict(counts):
             raise ValueError("repair manifest table_rows does not match delta contents")
-        schema_hash, read_scope = capture_target_baseline(target_db)
+        schema_hash, read_scope = capture_target_baseline(
+            target_db,
+            repair_delta=delta,
+        )
         if manifest.get("target_schema_sha256") != schema_hash:
             raise ValueError("target schema differs from the repair baseline")
         if manifest.get("read_scope_sha256") != read_scope:

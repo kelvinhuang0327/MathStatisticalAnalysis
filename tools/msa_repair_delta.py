@@ -33,7 +33,6 @@ REPAIR_TABLES = frozenset(
 REPAIR_BATCH_SIZE = 5_000
 READ_SCOPE_TABLES = (
     "replay_backfill_tickets",
-    "replay_backfill_cells",
     "replay_backfill_run_cells",
 )
 _BIG_LOTTO = "BIG_LOTTO"
@@ -60,6 +59,7 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", flags=re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}", flags=re.ASCII)
 RepairOperation = Literal["UPDATE", "DELETE"]
 ParsedRepairRow = tuple[str, tuple[str, ...], dict[str, object], str, str | None]
+ScopeRowOverrides = dict[str, dict[str, dict[tuple[object, ...], tuple[str, str]]]]
 
 
 def _quote_identifier(value: str) -> str:
@@ -265,57 +265,230 @@ def _primary_key_index(connection: sqlite3.Connection, table_name: str) -> str:
     return matching[0][1]
 
 
-def _read_scope_query(connection: sqlite3.Connection, table_name: str) -> str:
-    if table_name not in READ_SCOPE_TABLES:
-        raise ValueError(f"table is outside the repair read scope: {table_name}")
+def _cell_identity_index(connection: sqlite3.Connection, table_name: str) -> str:
+    quoted_table = _quote_identifier(table_name)
+    matching: list[str] = []
+    for index in connection.execute(f"PRAGMA main.index_list({quoted_table})").fetchall():
+        index_name = str(index[1])
+        index_columns = tuple(
+            str(row[2])
+            for row in sorted(
+                connection.execute(
+                    f"PRAGMA main.index_xinfo({_quote_identifier(index_name)})"
+                ).fetchall(),
+                key=lambda row: int(row[0]),
+            )
+            if int(row[5]) == 1 and int(row[1]) >= 0 and row[2] is not None
+        )
+        if index_columns and index_columns[0] == "cell_identity":
+            matching.append(index_name)
+    if not matching:
+        raise ValueError(f"cell_identity index is unavailable for {table_name}")
+    return sorted(matching)[0]
+
+
+def _delta_scope_rows(
+    target: sqlite3.Connection,
+    delta: sqlite3.Connection,
+    *,
+    include_before_images: bool,
+) -> tuple[tuple[str, ...], ScopeRowOverrides]:
+    cell_identities: set[str] = set()
+    overrides: ScopeRowOverrides = {}
+    for table_value, raw_key, operation_value, before_value in delta.execute(
+        "SELECT table_name,key_json,operation,before_sha256 "
+        "FROM replay_repair_changes ORDER BY sequence"
+    ):
+        table_name = str(table_value)
+        try:
+            key_value = json.loads(str(raw_key))
+        except json.JSONDecodeError as exc:
+            raise ValueError("repair delta has invalid key JSON") from exc
+        if not isinstance(key_value, dict):
+            raise ValueError("repair delta key must be an object")
+        key = cast(dict[str, object], key_value)
+        cell_identity = key.get("cell_identity")
+        if cell_identity is None:
+            continue
+        if type(cell_identity) is not str or not cell_identity:
+            raise ValueError("repair delta has an invalid cell_identity")
+        cell_identities.add(cell_identity)
+        if not include_before_images or table_name not in READ_SCOPE_TABLES:
+            continue
+        operation = str(operation_value)
+        before_hash = str(before_value)
+        if operation not in ("UPDATE", "DELETE") or not _SHA256.fullmatch(before_hash):
+            raise ValueError("repair delta has an invalid read-scope before image")
+        key_columns = _primary_key_columns(target, table_name)
+        key_tuple = tuple(key[column] for column in key_columns)
+        overrides.setdefault(table_name, {}).setdefault(cell_identity, {})[key_tuple] = (
+            before_hash,
+            operation,
+        )
+    return tuple(sorted(cell_identities)), overrides
+
+
+def _selected_scope_cells(
+    connection: sqlite3.Connection,
+    cell_identities: Iterable[str],
+    selection_end: int,
+) -> tuple[str, ...]:
+    query = (
+        'SELECT 1 FROM "replay_backfill_cells" '
+        'WHERE "cell_identity"=? AND "lottery_type"=? '
+        'AND CAST("target_draw_id" AS INTEGER)<=?'
+    )
+    selected: list[str] = []
+    for cell_identity in sorted(set(cell_identities)):
+        if connection.execute(
+            query, (cell_identity, _BIG_LOTTO, selection_end)
+        ).fetchone():
+            selected.append(cell_identity)
+    return tuple(selected)
+
+
+def _prepare_run_cell_scope_index(
+    connection: sqlite3.Connection,
+    cell_identities: tuple[str, ...],
+) -> sqlite3.Connection:
+    """Stage only scoped run-cell links in a temporary cell_identity index."""
+    scoped = set(cell_identities)
+    index = sqlite3.connect(":memory:")
+    index.execute(
+        "CREATE TABLE scoped_run_cells(run_id TEXT NOT NULL, cell_identity TEXT NOT NULL)"
+    )
+    if scoped:
+        source_index = _primary_key_index(connection, "replay_backfill_run_cells")
+        source_query = (
+            'SELECT "run_id","cell_identity" FROM "replay_backfill_run_cells" '
+            f"INDEXED BY {_quote_identifier(source_index)} "
+            'ORDER BY "run_id","cell_identity"'
+        )
+        batch: list[tuple[object, object]] = []
+        for run_id, cell_identity in connection.execute(source_query):
+            if cell_identity in scoped:
+                batch.append((run_id, cell_identity))
+                if len(batch) >= REPAIR_BATCH_SIZE:
+                    index.executemany(
+                        "INSERT INTO scoped_run_cells(run_id,cell_identity) VALUES (?,?)",
+                        batch,
+                    )
+                    batch.clear()
+        if batch:
+            index.executemany(
+                "INSERT INTO scoped_run_cells(run_id,cell_identity) VALUES (?,?)", batch
+            )
+    index.execute(
+        "CREATE INDEX scoped_run_cells_by_cell ON scoped_run_cells(cell_identity,run_id)"
+    )
+    return index
+
+
+def _scope_rows_by_cell(
+    connection: sqlite3.Connection,
+    table_name: str,
+    cell_identity: str,
+    *,
+    run_cells_index: sqlite3.Connection,
+) -> tuple[tuple[str, ...], list[tuple[object, ...]]]:
     columns = _table_columns(connection, table_name)
     primary_key = _ordered_primary_key(connection, table_name)
-    index_name = _primary_key_index(connection, table_name)
-    alias = "item"
-    quoted_columns = ",".join(f'{alias}.{_quote_identifier(column)}' for column in columns)
-    if table_name == "replay_backfill_cells":
-        from_sql = (
-            f'{_quote_identifier(table_name)} AS {alias} '
-            f'INDEXED BY {_quote_identifier(index_name)}'
-        )
-        predicate = (
-            f'{alias}."lottery_type"=? AND '
-            f'CAST({alias}."target_draw_id" AS INTEGER)<=?'
-        )
+    if table_name == "replay_backfill_run_cells":
+        rows = run_cells_index.execute(
+            "SELECT run_id,cell_identity FROM scoped_run_cells "
+            "INDEXED BY scoped_run_cells_by_cell WHERE cell_identity=? "
+            "ORDER BY run_id,cell_identity",
+            (cell_identity,),
+        ).fetchall()
     else:
-        from_sql = (
-            f'{_quote_identifier(table_name)} AS {alias} '
-            f'INDEXED BY {_quote_identifier(index_name)} '
-            'CROSS JOIN "replay_backfill_cells" AS owner '
-            'ON owner."cell_identity"=item."cell_identity"'
+        index_name = _cell_identity_index(connection, table_name)
+        selected_columns = ",".join(_quote_identifier(column) for column in columns)
+        ordering = ",".join(_quote_identifier(column) for column in primary_key)
+        query = (
+            f"SELECT {selected_columns} FROM {_quote_identifier(table_name)} "
+            f"INDEXED BY {_quote_identifier(index_name)} "
+            'WHERE "cell_identity"=? '
+            f"ORDER BY {ordering}"
         )
-        predicate = (
-            'owner."lottery_type"=? AND '
-            'CAST(owner."target_draw_id" AS INTEGER)<=?'
-        )
-    ordering = ",".join(f'{alias}.{_quote_identifier(column)}' for column in primary_key)
-    return f"SELECT {quoted_columns} FROM {from_sql} WHERE {predicate} ORDER BY {ordering}"
+        rows = connection.execute(query, (cell_identity,)).fetchall()
+    return columns, [tuple(row) for row in rows]
 
 
-def read_scope_fingerprints(connection: sqlite3.Connection) -> dict[str, dict[str, object]]:
-    """Hash selected-period Big Lotto rows read by the main-hit recount."""
+def read_scope_fingerprints(
+    connection: sqlite3.Connection,
+    cell_identities: Iterable[str],
+    *,
+    before_image_overrides: ScopeRowOverrides | None = None,
+) -> dict[str, dict[str, object]]:
+    """Hash tickets and run-cell links for selected repair cells only."""
     result: dict[str, dict[str, object]] = {}
     selection_end = _big_lotto_selection_end()
+    selected_cells = _selected_scope_cells(connection, cell_identities, selection_end)
     for table_name in READ_SCOPE_TABLES:
-        columns = _table_columns(connection, table_name)
-        query = _read_scope_query(connection, table_name)
-        digest = hashlib.sha256()
-        digest.update(table_name.encode("utf-8"))
-        digest.update(b"\0")
-        count = 0
-        for row in connection.execute(query, (_BIG_LOTTO, selection_end)):
-            row_payload = _canonical_json(dict(zip(columns, row, strict=True))).encode("utf-8")
-            digest.update(len(row_payload).to_bytes(8, "big"))
-            digest.update(row_payload)
-            count += 1
+        table_digest = hashlib.sha256()
+        table_digest.update(table_name.encode("utf-8"))
+        table_digest.update(b"\0")
+        row_count = 0
+        run_cells_index = _prepare_run_cell_scope_index(
+            connection,
+            selected_cells if table_name == "replay_backfill_run_cells" else (),
+        )
+        try:
+            for cell_identity in selected_cells:
+                columns, rows = _scope_rows_by_cell(
+                    connection,
+                    table_name,
+                    cell_identity,
+                    run_cells_index=run_cells_index,
+                )
+                key_columns = _ordered_primary_key(connection, table_name)
+                key_indexes = tuple(columns.index(column) for column in key_columns)
+                cell_rows: dict[tuple[object, ...], tuple[dict[str, object], str]] = {}
+                for row in rows:
+                    row_object = dict(zip(columns, row, strict=True))
+                    key_tuple = tuple(row[index] for index in key_indexes)
+                    key = dict(zip(key_columns, key_tuple, strict=True))
+                    cell_rows[key_tuple] = (key, row_sha256(row_object))
+                overrides = (
+                    (before_image_overrides or {}).get(table_name, {}).get(cell_identity, {})
+                )
+                for key_tuple, (before_hash, operation) in overrides.items():
+                    if (operation == "UPDATE" and key_tuple not in cell_rows) or (
+                        operation == "DELETE" and key_tuple in cell_rows
+                    ):
+                        raise ValueError(
+                            f"repair {operation.lower()} row state does not match candidate: "
+                            f"{table_name} {key_tuple}"
+                        )
+                    key = dict(zip(key_columns, key_tuple, strict=True))
+                    cell_rows[key_tuple] = (key, before_hash)
+                cell_digest = hashlib.sha256()
+                cell_digest.update(cell_identity.encode("utf-8"))
+                cell_digest.update(b"\0")
+                encoded_rows = sorted(
+                    (
+                        _canonical_json({"key": key, "row_sha256": row_hash}).encode("utf-8")
+                        for key, row_hash in cell_rows.values()
+                    )
+                )
+                for row_payload in encoded_rows:
+                    cell_digest.update(len(row_payload).to_bytes(8, "big"))
+                    cell_digest.update(row_payload)
+                cell_payload = _canonical_json(
+                    {
+                        "cell_identity": cell_identity,
+                        "rows": len(cell_rows),
+                        "sha256": cell_digest.hexdigest(),
+                    }
+                ).encode("utf-8")
+                table_digest.update(len(cell_payload).to_bytes(8, "big"))
+                table_digest.update(cell_payload)
+                row_count += len(cell_rows)
+        finally:
+            run_cells_index.close()
         result[table_name] = {
-            "sha256": digest.hexdigest(),
-            "rows": count,
+            "sha256": table_digest.hexdigest(),
+            "rows": row_count,
             "selection_end": selection_end,
         }
     return result
@@ -323,9 +496,31 @@ def read_scope_fingerprints(connection: sqlite3.Connection) -> dict[str, dict[st
 
 def capture_target_baseline(
     connection: sqlite3.Connection,
+    *,
+    cell_identities: Iterable[str] = (),
+    repair_delta: sqlite3.Connection | None = None,
+    use_delta_before_images: bool = False,
 ) -> tuple[str, dict[str, dict[str, object]]]:
-    """Capture the target schema and the Big Lotto main-hit read range."""
-    return _schema_sha256(connection), read_scope_fingerprints(connection)
+    """Capture schema and narrowed repair-cell fingerprints for a target baseline."""
+    if repair_delta is not None and tuple(cell_identities):
+        raise ValueError("specify repair_delta or cell_identities, not both")
+    if use_delta_before_images and repair_delta is None:
+        raise ValueError("delta before images require a repair delta")
+    overrides: ScopeRowOverrides | None = None
+    if repair_delta is not None:
+        identities, delta_overrides = _delta_scope_rows(
+            connection,
+            repair_delta,
+            include_before_images=use_delta_before_images,
+        )
+        cell_identities = identities
+        if use_delta_before_images:
+            overrides = delta_overrides
+    return _schema_sha256(connection), read_scope_fingerprints(
+        connection,
+        cell_identities,
+        before_image_overrides=overrides,
+    )
 
 
 def _validate_delta_rows(
@@ -694,7 +889,10 @@ def repin_delta(
         target.execute("PRAGMA query_only=ON")
         delta.execute("PRAGMA query_only=ON")
         total, counts = validate_delta_schema(delta)
-        actual_schema, actual_scope = capture_target_baseline(target)
+        actual_schema, actual_scope = capture_target_baseline(
+            target,
+            repair_delta=delta,
+        )
         if actual_schema != expected_schema:
             differences.append(f"schema: expected {expected_schema}, current {actual_schema}")
         for table in READ_SCOPE_TABLES:

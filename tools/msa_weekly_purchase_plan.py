@@ -27,6 +27,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
@@ -263,6 +264,11 @@ def main(
         type=_parse_date,
         help="any date of the Monday-Sunday week; default: the next Monday, Taipei time",
     )
+    parser.add_argument(
+        "--from-date",
+        type=_parse_date,
+        help="record format only: keep planned draws on or after this date in explicit --week",
+    )
     parser.add_argument("--format", choices=("text", "json", "record"), default="text")
     parser.add_argument("--db", type=Path, help="read-only draw database copy (record format)")
     parser.add_argument(
@@ -286,7 +292,32 @@ def main(
     today = observed.astimezone(msa_forward_next.TAIPEI).date()
     week_day: date = args.week or today + timedelta(days=(7 - today.weekday()) % 7)
     try:
+        if args.from_date is not None and (args.format != "record" or args.week is None):
+            raise InputError("--from-date requires --format record and an explicit --week")
         weeks = [build_week_plan(budget, week_day) for budget in args.budget]
+        if args.from_date is not None:
+            filtered_weeks: list[WeekPurchasePlan] = []
+            for week in weeks:
+                last_day = week.week_start + timedelta(days=6)
+                if not week.week_start <= args.from_date <= last_day:
+                    raise InputError(
+                        f"--from-date {args.from_date} must be within the explicit week "
+                        f"{week.week_start} through {last_day}"
+                    )
+                kept_draws = tuple(draw for draw in week.draws if draw.draw_date >= args.from_date)
+                filtered_week = replace(week, draws=kept_draws)
+                excluded_draws = len(week.draws) - len(filtered_week.draws)
+                excluded_purchases = len(week.purchases) - len(filtered_week.purchases)
+                print(
+                    f"from-date {args.from_date} budget {week.plan.budget}: "
+                    f"draws kept {len(filtered_week.draws)}/{len(week.draws)}, "
+                    f"excluded {excluded_draws}; purchases kept "
+                    f"{len(filtered_week.purchases)}/{len(week.purchases)}, "
+                    f"excluded {excluded_purchases}",
+                    file=sys.stderr,
+                )
+                filtered_weeks.append(filtered_week)
+            weeks = filtered_weeks
         if args.write and (args.format != "record" or args.log is None):
             raise InputError("--write needs --format record and --log")
         if args.format == "record":

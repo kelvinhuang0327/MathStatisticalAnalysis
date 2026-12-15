@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -42,6 +43,10 @@ LAST = ReplayDraw(LotteryType.DAILY_539, "115000300", date(2026, 12, 19), (2, 9,
 
 def _loader(*draws: ReplayDraw) -> plan_cli.DrawLoader:
     return lambda _db, lottery: tuple(d for d in (LAST, *draws) if d.lottery_type is lottery)
+
+
+def _history_loader(last: ReplayDraw) -> plan_cli.DrawLoader:
+    return lambda _db, lottery: (last,) if last.lottery_type is lottery else ()
 
 
 def _db(tmp_path: Path) -> Path:
@@ -131,6 +136,251 @@ def test_write_at_or_after_the_draw_cutoff_is_rejected(
     assert "past 20:00" in capsys.readouterr().err and not log.exists()
     assert _issue(tmp_path, log, now=monday_cutoff - timedelta(seconds=1)) == 0
     assert [r["recorded_at"] for r in _lines(log)] == ["2026-12-21T11:59:59+00:00"] * 3
+
+
+@pytest.mark.parametrize("budget", (100, 300, 500, 1000))
+def test_from_date_keeps_only_the_original_week_subset_even_when_empty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], budget: int
+) -> None:
+    week_day = date(2026, 12, 16)
+    from_date = date(2026, 12, 16)
+    now = datetime(2026, 12, 16, 19, 0, tzinfo=TAIPEI)
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 12), (2, 9, 16, 23, 30), None
+    )
+    original = build_week_plan(budget, week_day)
+    expected_week = replace(
+        original, draws=tuple(draw for draw in original.draws if draw.draw_date >= from_date)
+    )
+    assert expected_week.week_start == date(2026, 12, 14)
+    assert not expected_week.purchases
+    expected_numbers = plan_cli.draw_numbers(
+        _db(tmp_path),
+        [expected_week],
+        loader=_history_loader(last),
+        closed_dates=(),
+        now=now,
+    )
+    expected_records = forward_records(
+        expected_week,
+        expected_numbers,
+        recorded_at=now.astimezone(UTC).isoformat(),
+        source_commit="0" * 40,
+    )
+    assert expected_numbers == {} and expected_records == []
+
+    assert (
+        plan_cli.main(
+            [
+                "--format",
+                "record",
+                "--db",
+                str(_db(tmp_path)),
+                "--week",
+                week_day.isoformat(),
+                "--from-date",
+                from_date.isoformat(),
+                "--budget",
+                str(budget),
+            ],
+            now=now,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "draws kept 6/10, excluded 4; purchases kept 0/" in out.err
+    assert f"budget {budget}:" in out.err
+
+
+def test_from_date_records_match_the_original_week_subset_and_keep_first_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    week_day = date(2026, 12, 16)
+    from_date = date(2026, 12, 16)
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 12), (2, 9, 16, 23, 30), None
+    )
+    db = _db(tmp_path)
+    original = build_week_plan(2000, week_day)
+    expected_week = replace(
+        original, draws=tuple(draw for draw in original.draws if draw.draw_date >= from_date)
+    )
+    expected_now = datetime(2026, 12, 16, 19, 59, tzinfo=TAIPEI)
+    expected_numbers = plan_cli.draw_numbers(
+        db,
+        [expected_week],
+        loader=_history_loader(last),
+        closed_dates=(),
+        now=expected_now,
+    )
+    assert expected_numbers[("DAILY_539", from_date)] == "115000303"
+    expected_records = forward_records(
+        expected_week,
+        expected_numbers,
+        recorded_at=expected_now.astimezone(UTC).isoformat(),
+        source_commit="0" * 40,
+    )
+    assert len(expected_records) == 1
+    assert expected_week.purchases[0].draw_date == from_date
+    assert expected_week.purchases[0].cost == 100
+
+    argv = [
+        "--format",
+        "record",
+        "--db",
+        str(db),
+        "--week",
+        week_day.isoformat(),
+        "--from-date",
+        from_date.isoformat(),
+        "--budget",
+        "2000",
+    ]
+    assert (
+        plan_cli.main(
+            argv,
+            now=expected_now,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    actual_records = [json.loads(line) for line in out.out.splitlines()]
+    assert actual_records == expected_records
+    assert actual_records[0]["target_draw_date"] == from_date.isoformat()
+    assert cast(dict[str, object], actual_records[0]["key"]) == cast(
+        dict[str, object], expected_records[0]["key"]
+    )
+    tickets = cast(list[dict[str, object]], actual_records[0]["archived_tickets"])
+    assert len(tickets) == 2
+    assert actual_records[0]["ticket_count"] == len(tickets)
+    assert len(tickets) * expected_week.purchases[0].game.price == expected_week.purchases[0].cost
+    assert "purchases kept 1/3, excluded 2" in out.err
+
+    log = tmp_path / "forward" / "from-date.jsonl"
+    first_now = datetime(2026, 12, 16, 18, 0, tzinfo=TAIPEI)
+    second_now = datetime(2026, 12, 16, 19, 0, tzinfo=TAIPEI)
+    for clock in (first_now, second_now):
+        assert (
+            plan_cli.main(
+                [*argv, "--log", str(log), "--write"],
+                now=clock,
+                draw_loader=_history_loader(last),
+                commit_reader=lambda: "0" * 40,
+            )
+            == 0
+        )
+        capsys.readouterr()
+    stored = _lines(log)
+    assert len(stored) == 1
+    assert stored[0]["recorded_at"] == first_now.astimezone(UTC).isoformat()
+    assert stored[0]["key"] == expected_records[0]["key"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--format", "json", "--week", "2026-12-16", "--from-date", "2026-12-16"],
+            "requires --format record",
+        ),
+        (["--format", "record", "--from-date", "2026-12-16"], "explicit --week"),
+        (
+            ["--format", "record", "--week", "2026-12-16", "--from-date", "2026-12-13"],
+            "must be within the explicit week",
+        ),
+        (
+            ["--format", "record", "--week", "2026-12-16", "--from-date", "2026-12-21"],
+            "must be within the explicit week",
+        ),
+    ],
+)
+def test_from_date_requires_record_format_explicit_week_and_same_week(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: list[str], message: str
+) -> None:
+    args = [*argv, "--db", str(_db(tmp_path))]
+    assert plan_cli.main(args, now=SUNDAY_NOON, draw_loader=_loader()) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_from_date_still_rejects_a_selected_draw_at_or_after_cutoff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _db(tmp_path)
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 12), (2, 9, 16, 23, 30), None
+    )
+    cutoff = datetime(2026, 12, 15, 20, 0, tzinfo=TAIPEI)
+    args = [
+        "--format",
+        "record",
+        "--db",
+        str(db),
+        "--week",
+        "2026-12-16",
+        "--from-date",
+        "2026-12-15",
+        "--budget",
+        "1000",
+    ]
+    assert plan_cli.main(args, now=cutoff, draw_loader=_history_loader(last)) == 2
+    out = capsys.readouterr()
+    assert "past 20:00" in out.err
+
+
+def test_from_date_preserves_roc_draw_id_rollover_and_closed_date_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = _db(tmp_path)
+    week_day = date(2026, 12, 30)
+    from_date = date(2027, 1, 1)
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 26), (2, 9, 16, 23, 30), None
+    )
+    now = datetime(2026, 12, 31, 12, 0, tzinfo=TAIPEI)
+    args = [
+        "--format",
+        "record",
+        "--db",
+        str(db),
+        "--week",
+        week_day.isoformat(),
+        "--from-date",
+        from_date.isoformat(),
+        "--budget",
+        "5000",
+    ]
+    assert (
+        plan_cli.main(
+            args,
+            now=now,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    records = [json.loads(line) for line in out.out.splitlines()]
+    assert [r["target_draw_date"] for r in records] == ["2027-01-01", "2027-01-02"]
+    assert [cast(dict[str, object], r["key"])["target_draw_number"] for r in records] == [
+        "116000001",
+        "116000002",
+    ]
+
+    assert (
+        plan_cli.main(
+            [*args, "--closed-date", "2027-01-01"],
+            now=now,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 2
+    )
+    assert "already drawn or closed" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

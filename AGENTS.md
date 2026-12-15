@@ -26,7 +26,7 @@
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
-- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，同目標加相同 `--goal <目標>`。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。
+- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須在正式庫 APFS 複本（用 `cp -c` 複製至 `_scratch`）唯讀執行一次真實資料驗收。
 

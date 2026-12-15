@@ -6,18 +6,36 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
-from datetime import datetime
+import unicodedata
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 from zoneinfo import ZoneInfo
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
+TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
+LOOKBACK_DAYS = 7
+SIMILARITY_THRESHOLD_NUMERATOR = 3
+SIMILARITY_THRESHOLD_DENOMINATOR = 5
 # The shared launcher feeds the origin/main blob on stdin from the primary
 # checkout's tools directory, even when no guard file exists there.
 REPOSITORY_ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
+
+
+class _GuardArguments(argparse.Namespace):
+    identifier: str | None
+    pr: int | None
+    branch: str | None
+    goal: str | None
+    distinct_from: list[str] | None
+    continue_of: str | None
+    release: str | None
+    reason: str | None
+    check_only: bool
 
 
 def _positive_integer(value: str) -> int:
@@ -38,21 +56,95 @@ def _single_component(value: str, label: str) -> str:
     return value
 
 
+def _normalize_goal(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+
+
+def _similarity_tokens(value: str) -> set[str]:
+    # Keep the common compound "read-only" as one semantic token after
+    # punctuation normalization so older branch names can match that target.
+    normalized = _normalize_goal(value).replace("read-only", "readonly")
+    tokens: set[str] = set()
+    for token in normalized.split("-"):
+        if not token or token.isdigit() or token == "msa":
+            continue
+        if re.fullmatch(r"[rv]\d+", token):
+            continue
+        if re.fullmatch(r"(?:19|20)\d{2}(?:0?[1-9]|1[0-2])(?:0?[1-9]|[12]\d|3[01])", token):
+            continue
+        tokens.add(token)
+    return tokens
+
+
+def _positive_goal_argument(value: str) -> str:
+    normalized = _normalize_goal(value)
+    if not normalized:
+        raise argparse.ArgumentTypeError("target normalizes to an empty value")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="msa_run_guard.py", description=__doc__, allow_abbrev=False
+        prog="msa_run_guard.py",
+        description=(
+            f"Claim a task code and shared target for the current day. Duplicate "
+            f"codes, branches, and targets are checked across the last {LOOKBACK_DAYS} "
+            "days. Targets are NFKC and case normalized."
+        ),
+        allow_abbrev=False,
     )
-    parser.add_argument("identifier", help="unique task code")
+    parser.add_argument(
+        "identifier",
+        nargs="?",
+        help="unique task code; omit this when using --release",
+    )
     parser.add_argument("--pr", type=_positive_integer, help="pull request number")
     parser.add_argument("--branch", help="shared Git branch")
-    parser.add_argument("--goal", help="shared task target")
     parser.add_argument(
-        "--check-only", action="store_true", help="check conflicts without claiming any guard"
+        "--goal",
+        type=_positive_goal_argument,
+        help="required shared target unless --pr or --continue-of is supplied",
+    )
+    parser.add_argument(
+        "--distinct-from",
+        action="append",
+        type=_positive_goal_argument,
+        metavar="EXISTING_TARGET",
+        help="explicitly declare a similar existing target to be a different task",
+    )
+    parser.add_argument(
+        "--continue-of",
+        metavar="CODE",
+        help="continue an active code from the last 7 days, claiming only the new identifier",
+    )
+    parser.add_argument(
+        "--release",
+        metavar="CODE",
+        help="release an active code from the last 7 days (use only before work starts)",
+    )
+    parser.add_argument(
+        "--reason",
+        help="reason recorded with --release (defaults to 'stopped before work started')",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="check conflicts without claiming any guard",
     )
     return parser
 
 
 def _taipei_now() -> datetime:
+    test_now = os.environ.get(TEST_NOW_OVERRIDE_ENV)
+    if test_now is not None and ROOT_OVERRIDE_ENV in os.environ:
+        try:
+            parsed = datetime.fromisoformat(test_now)
+        except ValueError as exc:
+            raise ValueError(f"{TEST_NOW_OVERRIDE_ENV} must be an ISO-8601 datetime") from exc
+        if parsed.tzinfo is None:
+            raise ValueError(f"{TEST_NOW_OVERRIDE_ENV} must include a timezone")
+        return parsed.astimezone(TAIPEI)
     return datetime.now(TAIPEI)
 
 
@@ -79,6 +171,31 @@ def _scratch_root(today: datetime) -> Path:
     return main_checkout / ".task-data" / "_scratch" / f"run-guard-{date_key}"
 
 
+def _guard_roots(today: datetime, current_root: Path) -> list[Path]:
+    roots = [current_root]
+    for days_ago in range(LOOKBACK_DAYS):
+        day = today.date() - timedelta(days=days_ago)
+        roots.extend(
+            (
+                current_root.parent / f"run-guard-{day:%Y%m%d}",
+                current_root.parent / f"run-guard-{day:%Y-%m-%d}",
+            )
+        )
+    unique_roots: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if root not in seen:
+            unique_roots.append(root)
+            seen.add(root)
+    return unique_roots
+
+
+def _validate_roots(roots: list[Path]) -> None:
+    for root in roots:
+        if root.is_symlink() or (root.exists() and not root.is_dir()):
+            raise ValueError(f"invalid guard directory: {root}")
+
+
 def _rollback_empty_directories(paths: list[Path]) -> None:
     for path in reversed(paths):
         with contextlib.suppress(OSError):
@@ -90,100 +207,441 @@ def _print_existing(path: Path) -> None:
     print(f"EXISTS={path}")
 
 
-def _run(args: argparse.Namespace) -> int:
+def _read_owner(path: Path) -> dict[str, object]:
+    owner_path = path / "owner.json"
     try:
+        loaded = json.loads(owner_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return cast(dict[str, object], loaded)
+
+
+def _owner_code(path: Path) -> str | None:
+    code = _read_owner(path).get("code")
+    if not isinstance(code, str):
+        return None
+    try:
+        return _single_component(code, "owner code")
+    except ValueError:
+        return None
+
+
+def _entry_is_released(path: Path, roots: list[Path]) -> bool:
+    if os.path.lexists(path / "RELEASED"):
+        return True
+    code = _owner_code(path)
+    if code is None:
+        return False
+    return any(os.path.lexists(root / code / "RELEASED") for root in roots)
+
+
+def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
+    """Return active claims at a component path, including released-key reuse."""
+    if not os.path.lexists(target):
+        return []
+    if target.is_symlink() or not target.is_dir():
+        return [target]
+
+    claims_root = target / "claims"
+    if claims_root.is_symlink() or (os.path.lexists(claims_root) and not claims_root.is_dir()):
+        return [claims_root]
+
+    active: list[Path] = []
+    has_claims = claims_root.is_dir()
+    has_direct_owner = (target / "owner.json").is_file()
+    if not _entry_is_released(target, roots) and (has_direct_owner or not has_claims):
+        active.append(target)
+    if has_claims:
+        try:
+            children = sorted(claims_root.iterdir(), key=lambda child: child.name)
+        except OSError:
+            return [claims_root]
+        for child in children:
+            if (
+                child.is_symlink()
+                or not child.is_dir()
+                or not _entry_is_released(child, roots)
+            ):
+                active.append(child)
+    return active
+
+
+def _identifier_paths(identifier: str, roots: list[Path]) -> list[Path]:
+    return [root / identifier for root in roots if os.path.lexists(root / identifier)]
+
+
+def _active_identifier_paths(identifier: str, roots: list[Path]) -> list[Path]:
+    return [
+        path
+        for path in _identifier_paths(identifier, roots)
+        if not _entry_is_released(path, roots)
+        and not path.is_symlink()
+        and path.is_dir()
+    ]
+
+
+def _owner_goal_normalized(owner: dict[str, object]) -> str | None:
+    normalized = owner.get("goal_normalized")
+    if isinstance(normalized, str):
+        return _normalize_goal(normalized)
+    goal = owner.get("goal")
+    return _normalize_goal(goal) if isinstance(goal, str) else None
+
+
+def _owner_goal_raw(owner: dict[str, object]) -> str | None:
+    raw = owner.get("goal_raw")
+    if isinstance(raw, str):
+        return raw
+    goal = owner.get("goal")
+    return goal if isinstance(goal, str) else None
+
+
+def _goal_aliases(claim_path: Path, component_path: Path) -> set[str]:
+    aliases: set[str] = set()
+    if component_path.name.startswith("goal-"):
+        directory_goal = component_path.name.removeprefix("goal-")
+        normalized_directory_goal = _normalize_goal(directory_goal)
+        if normalized_directory_goal:
+            aliases.add(normalized_directory_goal)
+    owner = _read_owner(claim_path)
+    normalized = _owner_goal_normalized(owner)
+    if normalized:
+        aliases.add(normalized)
+    raw = _owner_goal_raw(owner)
+    if raw is not None:
+        normalized_raw = _normalize_goal(raw)
+        if normalized_raw:
+            aliases.add(normalized_raw)
+    return aliases
+
+
+def _goal_raw_for_similarity(claim_path: Path, component_path: Path) -> str:
+    raw = _owner_goal_raw(_read_owner(claim_path))
+    if raw is not None:
+        return raw
+    return component_path.name.removeprefix("goal-")
+
+
+def _goal_records(roots: list[Path]) -> list[tuple[Path, Path]]:
+    records: list[tuple[Path, Path]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda child: child.name)
+        except OSError:
+            continue
+        for component_path in children:
+            if not component_path.name.startswith("goal-"):
+                continue
+            for claim_path in _component_claim_paths(component_path, roots):
+                records.append((claim_path, component_path))
+    return records
+
+
+def _legacy_goalless_records(roots: list[Path]) -> list[tuple[Path, str, set[str]]]:
+    """Use an old task code or branch as a similarity proxy when it had no goal."""
+    records: list[tuple[Path, str, set[str]]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir(), key=lambda child: child.name)
+        except OSError:
+            continue
+        for path in children:
+            if path.name.startswith(("goal-", "branch-", "pr-")):
+                continue
+            if path.is_symlink() or not path.is_dir() or _entry_is_released(path, roots):
+                continue
+            owner = _read_owner(path)
+            code = owner.get("code")
+            if not isinstance(code, str) or code != path.name or owner.get("goal") is not None:
+                continue
+            branch = owner.get("branch")
+            target = branch if isinstance(branch, str) and branch else code
+            aliases = {
+                normalized
+                for normalized in (_normalize_goal(target), _normalize_goal(code))
+                if normalized
+            }
+            records.append((path, target, aliases))
+    return records
+
+
+def _jaccard_at_least_threshold(left: set[str], right: set[str]) -> bool:
+    union = left | right
+    if not union:
+        return False
+    intersection_count = len(left & right)
+    return (
+        intersection_count * SIMILARITY_THRESHOLD_DENOMINATOR
+        >= len(union) * SIMILARITY_THRESHOLD_NUMERATOR
+    )
+
+
+def _release(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
+    release_code = args.release
+    if release_code is None:
+        return 2
+    identifier = _single_component(release_code, "release code")
+    matches = _identifier_paths(identifier, roots)
+    active = [
+        path
+        for path in matches
+        if not path.is_symlink() and path.is_dir() and not _entry_is_released(path, roots)
+    ]
+    if not active:
+        if matches:
+            print(f"ALREADY_RELEASED={matches[0]}")
+            return 0
+        print(f"NOT_FOUND={identifier}")
+        return 2
+
+    reason = args.reason or "stopped before work started"
+    for path in active:
+        marker = path / "RELEASED"
+        record = {
+            "released_at": now.isoformat(),
+            "code": identifier,
+            "reason": reason,
+        }
+        record = json.loads(json.dumps(record, ensure_ascii=False))
+        try:
+            with marker.open("x", encoding="utf-8") as release_file:
+                json.dump(record, release_file, ensure_ascii=False, sort_keys=True)
+                release_file.write("\n")
+        except FileExistsError:
+            print(f"ALREADY_RELEASED={path}")
+            continue
+        except OSError as exc:
+            print(f"ERROR=cannot write release marker in {path}: {exc}", file=sys.stderr)
+            return 1
+        print(f"RELEASED={path}")
+    return 0
+
+
+def _run(args: _GuardArguments) -> int:
+    try:
+        now = _taipei_now()
+        root = _scratch_root(now)
+        roots = _guard_roots(now, root)
+        _validate_roots(roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR={exc}", file=sys.stderr)
+        return 1
+
+    if args.release is not None:
+        try:
+            return _release(args, roots, now)
+        except ValueError as exc:
+            print(f"ERROR={exc}", file=sys.stderr)
+            return 2
+
+    try:
+        if args.identifier is None:
+            print("ERROR=identifier is required unless --release is supplied", file=sys.stderr)
+            return 2
         identifier = _single_component(args.identifier, "identifier")
+        if args.continue_of is not None:
+            continue_code = _single_component(args.continue_of, "continue-of code")
+            if not _active_identifier_paths(continue_code, roots):
+                print(f"CONTINUE_NOT_FOUND={continue_code}")
+                return 2
+        else:
+            continue_code = None
         branch_component = (
             f"branch-{_single_component(args.branch.replace('/', '__'), 'branch')}"
             if args.branch is not None
             else None
         )
-        goal_component = (
-            f"goal-{_single_component(args.goal, 'goal')}" if args.goal is not None else None
-        )
-        components = [identifier]
-        if args.pr is not None:
-            components.append(f"pr-{args.pr}")
-        if branch_component is not None:
-            components.append(branch_component)
-        if goal_component is not None:
-            components.append(goal_component)
-        components = list(dict.fromkeys(components))
+        goal_normalized = _normalize_goal(args.goal) if args.goal is not None else None
+        if args.goal is not None and not goal_normalized:
+            print("ERROR=--goal normalizes to an empty value", file=sys.stderr)
+            return 2
+        distinct_targets = {
+            _normalize_goal(target) for target in (args.distinct_from or [])
+        }
+        if any(not target for target in distinct_targets):
+            print("ERROR=--distinct-from normalizes to an empty value", file=sys.stderr)
+            return 2
+        if args.distinct_from and (args.goal is None or continue_code is not None):
+            print(
+                "ERROR=--distinct-from requires --goal and cannot be used with --continue-of",
+                file=sys.stderr,
+            )
+            return 2
+        if args.reason is not None:
+            print("ERROR=--reason can only be used with --release", file=sys.stderr)
+            return 2
 
-        now = _taipei_now()
-        root = _scratch_root(now)
-        legacy_root = root.parent / f"run-guard-{now:%Y-%m-%d}"
+        existing_ids = _identifier_paths(identifier, roots)
+        active_ids = [
+            path for path in existing_ids if not _entry_is_released(path, roots)
+        ]
+        if active_ids:
+            registered_owner = _read_owner(active_ids[0])
+            registered_goal = _owner_goal_normalized(registered_owner)
+            if registered_goal != goal_normalized:
+                original_goal = _owner_goal_raw(registered_owner)
+                print(f"ORIGINAL_GOAL={original_goal}")
+            _print_existing(active_ids[0])
+            return 3
+        if existing_ids:
+            # The released code path remains as an audit record; codes are unique.
+            _print_existing(existing_ids[0])
+            return 3
+
+        if continue_code is not None:
+            print(f"CONTINUING={_active_identifier_paths(continue_code, roots)[0]}")
+            components = [identifier]
+        else:
+            components = [identifier]
+            if args.pr is not None:
+                components.append(f"pr-{args.pr}")
+            if branch_component is not None:
+                components.append(branch_component)
+            goal_component = f"goal-{goal_normalized}" if goal_normalized is not None else None
+            if goal_component is not None:
+                components.append(goal_component)
+            components = list(dict.fromkeys(components))
+
+            for component in components:
+                for guard_root in roots:
+                    target = guard_root / component
+                    claim_paths = _component_claim_paths(target, roots)
+                    if claim_paths:
+                        if component == identifier:
+                            for existing_id in claim_paths:
+                                owner = _read_owner(existing_id)
+                                registered_goal = _owner_goal_normalized(owner)
+                                if registered_goal != goal_normalized:
+                                    print(f"ORIGINAL_GOAL={_owner_goal_raw(owner)}")
+                                _print_existing(existing_id)
+                        else:
+                            _print_existing(claim_paths[0])
+                        return 3
+
+            if args.goal is None and args.pr is None:
+                print(
+                    "ERROR=--goal is required unless --pr or --continue-of is supplied",
+                    file=sys.stderr,
+                )
+                return 2
+
+            if goal_normalized is not None:
+                incoming_tokens = _similarity_tokens(goal_normalized)
+                for claim_path, component_path in _goal_records(roots):
+                    aliases = _goal_aliases(claim_path, component_path)
+                    if goal_normalized in aliases:
+                        _print_existing(claim_path)
+                        return 3
+                    existing_raw = _goal_raw_for_similarity(claim_path, component_path)
+                    existing_tokens = _similarity_tokens(existing_raw)
+                    if not _jaccard_at_least_threshold(incoming_tokens, existing_tokens):
+                        continue
+                    if aliases & distinct_targets:
+                        continue
+                    print(f"SIMILAR={claim_path}")
+                    return 3
+                for claim_path, existing_raw, aliases in _legacy_goalless_records(roots):
+                    if aliases & distinct_targets:
+                        continue
+                    existing_tokens = _similarity_tokens(existing_raw)
+                    if _jaccard_at_least_threshold(incoming_tokens, existing_tokens):
+                        print(f"SIMILAR={claim_path}")
+                        return 3
+
+        # A preview is never a reservation. Retain exclusive mkdir and rollback
+        # below so two prompts that both passed preview cannot both proceed.
+        if args.check_only:
+            print(f"CHECK_ONLY={root} (not claimed)")
+            return 0
+
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"ERROR=cannot create guard root {root}: {exc}", file=sys.stderr)
+            return 1
+
+        created: list[Path] = []
+        claim_locations: list[Path] = []
+        for component in components:
+            target = root / component
+            try:
+                if component != identifier and os.path.lexists(target):
+                    active_claims = _component_claim_paths(target, roots)
+                    if active_claims:
+                        _rollback_empty_directories(created)
+                        _print_existing(active_claims[0])
+                        return 3
+                    claims_root = target / "claims"
+                    if claims_root.is_symlink():
+                        raise FileExistsError(claims_root)
+                    claims_root.mkdir(exist_ok=True)
+                    if not os.path.lexists(claims_root):
+                        created.append(claims_root)
+                    claim_location = claims_root / identifier
+                    os.mkdir(claim_location)
+                    created.append(claim_location)
+                    claim_locations.append(claim_location)
+                else:
+                    os.mkdir(target)
+                    created.append(target)
+                    claim_locations.append(target)
+            except FileExistsError:
+                _rollback_empty_directories(created)
+                # A peer may have claimed the same key since the conflict scan.
+                _print_existing(target)
+                return 3
+            except OSError as exc:
+                _rollback_empty_directories(created)
+                print(f"ERROR=cannot create guard {target}: {exc}", file=sys.stderr)
+                return 1
+
+        owner = {
+            "created_at": now.isoformat(),
+            "code": identifier,
+            "pr": args.pr,
+            "branch": args.branch,
+            "goal": goal_normalized,
+            "goal_normalized": goal_normalized,
+            "goal_raw": args.goal,
+            "continued_from": continue_code,
+            "pid": os.getpid(),
+        }
+        owner = json.loads(json.dumps(owner, ensure_ascii=False))
+        for index, directory in enumerate(claim_locations):
+            try:
+                with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
+                    json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
+                    owner_file.write("\n")
+            except OSError as exc:
+                _rollback_empty_directories(created[index:])
+                print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
+                return 1
+            print(f"CREATED={directory}")
+        return 0
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1
 
-    for directory in (legacy_root, root):
-        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-            print(f"ERROR=invalid guard directory: {directory}", file=sys.stderr)
-            return 1
-        for component in components:
-            target = directory / component
-            if os.path.lexists(target):
-                _print_existing(target)
-                return 3
-
-    # A preview is never a reservation. Retain exclusive mkdir and rollback
-    # below so two prompts that both passed preview cannot both proceed.
-    if args.check_only:
-        print(f"CHECK_ONLY={root} (not claimed)")
-        return 0
-
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        print(f"ERROR=cannot create guard root {root}: {exc}", file=sys.stderr)
-        return 1
-
-    created: list[Path] = []
-    for component in components:
-        legacy_path = legacy_root / component
-        if os.path.lexists(legacy_path):
-            _rollback_empty_directories(created)
-            _print_existing(legacy_path)
-            return 3
-
-        target = root / component
-        try:
-            os.mkdir(target)
-        except FileExistsError:
-            _rollback_empty_directories(created)
-            _print_existing(target)
-            return 3
-        except OSError as exc:
-            _rollback_empty_directories(created)
-            print(f"ERROR=cannot create guard {target}: {exc}", file=sys.stderr)
-            return 1
-        created.append(target)
-
-    owner = {
-        "created_at": now.isoformat(),
-        "code": identifier,
-        "pr": args.pr,
-        "branch": args.branch,
-        "goal": args.goal,
-        "pid": os.getpid(),
-    }
-    for index, directory in enumerate(created):
-        try:
-            with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
-                json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
-                owner_file.write("\n")
-        except OSError as exc:
-            _rollback_empty_directories(created[index:])
-            print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
-            return 1
-        print(f"CREATED={directory}")
-    return 0
-
 
 def main() -> NoReturn:
     parser = _build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=_GuardArguments())
+    if args.release is not None:
+        if args.identifier is not None:
+            parser.error("do not provide an identifier together with --release")
+        if any(
+            value is not None
+            for value in (args.pr, args.branch, args.goal, args.continue_of)
+        ) or args.distinct_from or args.check_only:
+            parser.error("--release cannot be combined with reservation options")
+    elif args.identifier is None:
+        parser.error("identifier is required unless --release is supplied")
     raise SystemExit(_run(args))
 
 

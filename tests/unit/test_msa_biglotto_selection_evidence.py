@@ -16,6 +16,8 @@ import pytest
 from tools import msa_biglotto_selection_batches as batches
 from tools import msa_biglotto_selection_evidence as evidence
 
+from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import WEIGHTED_SUBSET_IDS
+
 _EXECUTION = batches.execution_source_identity()
 
 DRAW_ROWS = [
@@ -319,6 +321,26 @@ def test_typed_closure_is_unknown_and_never_scheduled(tmp_path: Path) -> None:
     assert result["cell_counts"]["evidence_insufficient"] == 1
 
 
+def test_unsupported_status_is_unknown_and_never_scheduled(tmp_path: Path) -> None:
+    replay_db = tmp_path / "replay.sqlite3"
+    replay_hash = create_replay_db(replay_db, statuses=("UNRECOGNIZED_STATUS", "COMPLETE"))
+    manifest, manifest_path, _, _ = make_manifest(
+        tmp_path, sources=[replay_source(replay_db, replay_hash)]
+    )
+    payload, diagnostics = emit(manifest, manifest_path)
+    assert payload["evidence_complete"] is False
+    assert len(payload["completed"]) == 1
+    assert "unknown_cell_status" in diagnostics["replay_sources"][0]["issues"]
+    binding = SimpleNamespace(
+        strategy=SimpleNamespace(
+            strategy_id="research_biglotto__synthetic", strategy_version="v1", min_history=0
+        )
+    )
+    result = batches.plan(payload, (binding,), {"research_biglotto__synthetic": {}}, 999_999_999)
+    assert result["scheduled_cells"] == 0
+    assert result["cell_counts"]["evidence_insufficient"] == 1
+
+
 def test_logical_identity_with_different_execution_or_dataset_is_not_collapsed(
     tmp_path: Path,
 ) -> None:
@@ -385,6 +407,28 @@ def test_gaps_duplicates_and_upper_bound_fail_closed(tmp_path: Path) -> None:
     assert upper_diagnostics["selection_index"]["upper_bound_violation_count"] == 1
 
 
+@pytest.mark.parametrize("mismatch", ["id_digest", "row_count"])
+def test_selection_attestation_mismatch_blocks_scheduling(tmp_path: Path, mismatch: str) -> None:
+    manifest, manifest_path, _, _ = make_manifest(tmp_path)
+    if mismatch == "id_digest":
+        manifest["selection_index"]["expected_draw_ids_sha256"] = sha_text("wrong-period-list")
+        expected_issue = "selection_id_digest_mismatch"
+    else:
+        manifest["selection_index"]["expected_count"] += 1
+        expected_issue = "selection_count_mismatch"
+    payload, diagnostics = emit(manifest, manifest_path)
+    assert payload["index_complete"] is False
+    assert expected_issue in diagnostics["selection_index"]["issues"]
+    binding = SimpleNamespace(
+        strategy=SimpleNamespace(
+            strategy_id="research_biglotto__synthetic", strategy_version="v1", min_history=0
+        )
+    )
+    result = batches.plan(payload, (binding,), {"research_biglotto__synthetic": {}}, 999_999_999)
+    assert result["scheduled_cells"] == 0
+    assert result["cell_counts"]["evidence_insufficient"] == 2
+
+
 def test_dataset_hash_mismatch_and_unattested_source_set_remain_unknown(tmp_path: Path) -> None:
     replay_db = tmp_path / "replay.sqlite3"
     replay_hash = create_replay_db(replay_db)
@@ -408,6 +452,113 @@ def test_cohort_count_hash_and_order_are_checked(monkeypatch: pytest.MonkeyPatch
     reversed_ids = list(reversed(ids))
     monkeypatch.setattr(batches, "COHORT_DRAW_IDS_SHA256", evidence._id_digest(reversed_ids))
     assert evidence._validated_cohort(reversed_ids, ids)[1:] == (False, "ORDER_MISMATCH")
+
+
+def test_missing_real_cohort_roster_stays_unknown_and_is_not_scheduled(
+    tmp_path: Path,
+) -> None:
+    manifest, manifest_path, _, _ = make_manifest(tmp_path)
+    payload, diagnostics = emit(manifest, manifest_path)
+    assert "cohort_ids" not in payload
+    assert diagnostics["cohort"]["status"] == "NOT_SUPPLIED"
+    assert diagnostics["cohort"]["expected_count"] == batches.COHORT_COUNT
+    strategy_id = sorted(WEIGHTED_SUBSET_IDS)[0]
+    binding = SimpleNamespace(
+        strategy=SimpleNamespace(strategy_id=strategy_id, strategy_version="v1", min_history=0)
+    )
+    result = batches.plan(payload, (binding,), {strategy_id: {}}, 999_999_999)
+    assert result["category_counts"] == {"fixed_cohort": 1}
+    assert result["scheduled_cells"] == 0
+    assert result["cell_counts"]["evidence_insufficient"] == 2
+
+
+def test_declared_2187_period_roster_without_source_is_unknown(tmp_path: Path) -> None:
+    manifest, manifest_path, _, _ = make_manifest(tmp_path)
+    manifest["selection_index"]["expected_count"] = 2_187
+    payload, diagnostics = emit(manifest, manifest_path)
+    assert payload["index_complete"] is False
+    assert diagnostics["selection_index"]["manifest_expected_count"] == 2_187
+    assert diagnostics["selection_index"]["observed_count"] == 2
+    assert "selection_count_mismatch" in diagnostics["selection_index"]["issues"]
+    binding = SimpleNamespace(
+        strategy=SimpleNamespace(
+            strategy_id="research_biglotto__synthetic", strategy_version="v1", min_history=0
+        )
+    )
+    result = batches.plan(payload, (binding,), {"research_biglotto__synthetic": {}}, 999_999_999)
+    assert result["scheduled_cells"] == 0
+
+
+def test_sqlite_authorizer_forbids_reading_draw_outcomes_payloads_and_tickets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, manifest_path, _, _ = make_manifest(tmp_path)
+    denied_reads: list[tuple[str | None, str | None]] = []
+    observed_reads: list[tuple[str | None, str | None]] = []
+    original_connect = sqlite3.connect
+    forbidden_columns = {
+        ("draws", "main_numbers_json"),
+        ("draws", "special_numbers_json"),
+        ("replay_backfill_runs", "manifest_json"),
+        ("replay_backfill_cells", "payload_json"),
+    }
+
+    def guarded_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = original_connect(*args, **kwargs)
+
+        def authorize(
+            action: int,
+            table: str | None,
+            column: str | None,
+            database: str | None,
+            trigger: str | None,
+        ) -> int:
+            del database, trigger
+            if action != sqlite3.SQLITE_READ:
+                return sqlite3.SQLITE_OK
+            observed_reads.append((table, column))
+            forbidden = (table, column) in forbidden_columns or table in {
+                "replay_backfill_targets",
+                "replay_backfill_tickets",
+            }
+            if forbidden:
+                denied_reads.append((table, column))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    monkeypatch.setattr(evidence.sqlite3, "connect", guarded_connect)
+    payload, _ = emit(manifest, manifest_path)
+    assert payload["index_complete"] is True
+    assert denied_reads == []
+    assert ("draws", "draw_number") in observed_reads
+    assert ("draws", "draw_date") in observed_reads
+    assert ("replay_backfill_cells", "target_draw_id") in observed_reads
+
+
+@pytest.mark.parametrize("sidecar_suffix", ["-wal", "-journal"])
+def test_sqlite_sidecar_blocks_snapshot(tmp_path: Path, sidecar_suffix: str) -> None:
+    manifest, manifest_path, draw_db, _ = make_manifest(tmp_path)
+    Path(f"{draw_db}{sidecar_suffix}").write_bytes(b"synthetic-sidecar")
+    with pytest.raises(evidence.EvidenceError, match="sidecars"):
+        emit(manifest, manifest_path)
+
+
+def test_sqlite_wal_journal_mode_blocks_snapshot(tmp_path: Path) -> None:
+    manifest, manifest_path, draw_db, _ = make_manifest(tmp_path)
+    connection = sqlite3.connect(draw_db)
+    assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{draw_db}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
+    manifest["selection_index"]["database"]["sha256"] = evidence._sha256(draw_db)
+    with pytest.raises((evidence.EvidenceError, sqlite3.Error)):
+        emit(manifest, manifest_path)
 
 
 def test_manifest_json_duplicate_keys_are_rejected(tmp_path: Path) -> None:

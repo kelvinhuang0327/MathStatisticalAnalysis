@@ -2053,6 +2053,94 @@ def test_batch_uses_one_confirmation_for_all_allowed_targets(
     ]
 
 
+def test_batch_cached_decisions_match_uncached_and_scan_once(tmp_path: Path) -> None:
+    fixed, product, launch, cron, allowed = (
+        tmp_path / name for name in ("fixed", "product", "launch", "cron", "allowed")
+    )
+    for item in (fixed, product, launch, cron, allowed):
+        item.write_text("synthetic", encoding="utf-8")
+    context = _context(tmp_path, product_source=f"path = {str(product)!r}\n")
+    _write_fixed_path(context, fixed)
+    agents = context.home / "Library/LaunchAgents"
+    agents.mkdir(parents=True)
+    with (agents / "test.plist").open("wb") as handle:
+        plistlib.dump({"Label": "com.example.test", "Program": str(launch)}, handle)
+    context.external.crontab_text = f"* * * * * {cron}\n"
+    tree = tmp_path / "dirty-worktree"
+    _git(context.repo, "worktree", "add", "-b", "dirty", str(tree), "main")
+    (tree / "untracked").write_text("dirty", encoding="utf-8")
+    targets = [allowed, fixed, product, launch, cron, tree]
+
+    expected = [context.manager().evaluate(str(item)) for item in targets]
+    context.external.calls.clear()
+    manager = context.manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    actual = [manager.evaluate(str(item)) for item in targets]
+
+    assert actual == expected
+    assert actual[0].allowed
+    assert all(not decision.allowed for decision in actual[1:])
+    assert sum("grep" in call for call in context.external.calls) == 2
+    assert sum("worktree" in call and "list" in call for call in context.external.calls) == 1
+
+
+def test_batch_snapshot_expires_and_scan_error_blocks_every_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / "one", tmp_path / "two"]
+    for item in targets:
+        item.write_text("synthetic", encoding="utf-8")
+    manager = context.manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    clock = [1000.0]
+    monkeypatch.setattr(msa_delete.time, "monotonic", lambda: clock[0])
+
+    assert manager.evaluate(str(targets[0])).allowed
+    context.external.crontab_error = "synthetic scan failure"
+    assert manager.evaluate(str(targets[1])).allowed
+    clock[0] += msa_delete.PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+    decisions = [manager.evaluate(str(item)) for item in targets]
+    assert all(
+        not decision.allowed and "synthetic scan failure" in decision.reason
+        for decision in decisions
+    )
+    assert sum(call == ["crontab", "-l"] for call in context.external.calls) == 2
+
+
+def test_batch_rebuilds_protections_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "target"
+    target.write_text("synthetic", encoding="utf-8")
+    target_list = tmp_path / "targets"
+    target_list.write_text(f"{target}\n", encoding="utf-8")
+    executed: list[str] = []
+
+    class ChangeOnConfirm(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            context.external.crontab_text = f"* * * * * {target}\n"
+            return "y\n"
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    result = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)], runtime=context.runtime(),
+        stdin=ChangeOnConfirm("y\n", interactive=True), stdout=io.StringIO(),
+    )
+    assert result == 0
+    assert not executed
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY", "BLOCKED_ON_RECHECK"
+    ]
+
+
 def test_batch_stops_after_unexpected_error_and_lists_uncompleted_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

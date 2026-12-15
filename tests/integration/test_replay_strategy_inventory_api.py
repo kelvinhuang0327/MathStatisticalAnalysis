@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
+from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES, SELECTION_PARENTS
 from tools import msa_regen_snapshots as regen
 
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
@@ -96,7 +96,16 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 22
+    assert len(native_identities) == 161
+    assert {
+        (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
+        for row in payload["strategies"]
+        if row["lottery_type"] == "BIG_LOTTO" and row["strategy_id"].endswith("_layout")
+        and row["backfill_runnable"] and row["strategy_version"].endswith("+layout_v1")
+    } == {
+        (f"{sid}_layout", f"{parent.strategy_version}+layout_v1"): parent.native_ticket_count
+        for sid, parent in SELECTION_PARENTS.items()
+    }
     assert len(eh5_ids) == 5
     # Totals live in a snapshot so a catalog change needs one command, not hand edits.
     counts_path = Path(__file__).parent.parent / regen.INVENTORY_COUNTS.relative_to("tests")

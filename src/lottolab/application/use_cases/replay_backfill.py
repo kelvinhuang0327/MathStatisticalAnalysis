@@ -280,6 +280,16 @@ class _OutcomeBlindAdapter:
         return replace(target, main_numbers=(0,), special_number=None)
 
 
+def requires_weighted_subset_cohort(strategy_id: str) -> bool:
+    """A structural variant inherits the exact same pinned cohort as its parent."""
+    from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
+    from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
+        WEIGHTED_SUBSET_IDS,
+    )
+
+    return strategy_id.removesuffix(STRUCTURAL_SUFFIX) in WEIGHTED_SUBSET_IDS
+
+
 class ReplayBackfill:
     def __init__(
         self,
@@ -311,10 +321,11 @@ class ReplayBackfill:
         from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
             COHORT_COUNT,
             COHORT_DRAW_IDS_SHA256,
-            WEIGHTED_SUBSET_IDS,
         )
 
-        self._weighted_cohort = any(s.strategy_id in WEIGHTED_SUBSET_IDS for s in strategies)
+        self._weighted_cohort = any(
+            requires_weighted_subset_cohort(s.strategy_id) for s in strategies
+        )
         if self._weighted_cohort:
             ordered_ids = "".join(f"{d.draw_number}\n" for d in self.draws)
             if (

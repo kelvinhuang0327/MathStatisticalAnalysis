@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Final, Protocol, cast
@@ -39,7 +39,7 @@ READ_ONLY_NOTICE: Final = (
     "唯讀報告：本工具只用 GET 讀取 GitHub，不修改任何 PR。依 AGENTS.md，PR 標題、說明及 "
     "Draft／Ready 狀態只能由開這個 PR 的對話修改，任何對話不得撤銷 Owner 的手動變更；"
     "下列「建議狀態」只供該 PR 的對話或 Owner 參考，本工具不會套用。"
-    "PR 說明中的聲明未經本工具獨立核實，不能證明正式資料驗收實際執行。"
+    "PR 說明中的文字聲稱只有在完整驗收 SHA 對應同一份目前 head 快照時才列為可追溯證據。"
 )
 
 # Labels an author can set to declare that a PR changes success rates or the ranking.
@@ -95,6 +95,20 @@ _ACCEPTANCE_OUTCOME: Final = re.compile(
     r"inconclusive|unsuccessful|pending|unknown|unclear|incomplete|not run|not verified",
     re.IGNORECASE,
 )
+_ACCEPTANCE_VERSION_SHA: Final = re.compile(
+    r"(?:驗收(?:\s*(?:head|commit|sha|hash|版本|提交))?|"
+    r"acceptance(?:\s+(?:head|commit|sha|hash))?|"
+    r"head(?:\s+sha)?|commit(?:\s+sha)?|revision|sha|hash)"
+    r"\s*(?::|=|#)?\s*([0-9a-f]{40})(?![0-9a-f])",
+    re.IGNORECASE,
+)
+_OTHER_PR_SHA_CONTEXT: Final = re.compile(
+    r"\b(?:another|other|different|previous|prior|older)\s+(?:open\s+)?(?:pr|pull request)\b|"
+    r"\b(?:pr|pull request)\s*#\s*[0-9]+\b|"
+    r"其他\s*PR|另一(?:個)?\s*PR|不同\s*PR|前一(?:個)?\s*PR|舊\s*PR",
+    re.IGNORECASE,
+)
+_FULL_SHA: Final = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 
 # Only PR listings, individual PR details and their changed-file listings may be read.
 _ALLOWED_PATH: Final = re.compile(
@@ -148,6 +162,12 @@ class PullRequest:
     labels: tuple[str, ...]
     body: str
     url: str
+    head_sha: str | None = None
+    listing_head_sha: str | None = None
+    post_files_head_sha: str | None = None
+    changed_files: int | None = None
+    snapshot_consistent: bool = True
+    snapshot_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,6 +218,22 @@ class Finding:
     suggested: PrState
     affects: bool
     reasons: tuple[str, ...]
+    listing_head_sha: str | None = None
+    head_sha: str | None = None
+    post_files_head_sha: str | None = None
+    changed_files: int | None = None
+    acceptance_claimed: bool = False
+    acceptance_sha: str | None = None
+    acceptance_shas: tuple[str, ...] = ()
+    acceptance_matches_head: bool = False
+
+
+@dataclass(frozen=True)
+class AcceptanceEvidence:
+    claimed: bool
+    shas: tuple[str, ...]
+    statements: int
+    reason: str
 
 
 def _name_words(name: str) -> set[str]:
@@ -274,9 +310,11 @@ def classify_impact(
     return Impact(False, (note,))
 
 
-def claims_real_data_acceptance(body: str) -> bool:
-    """Recognize a clear PR-body claim; this does not verify the formal data run."""
-    positive = False
+def _analyze_acceptance_claim(body: str) -> AcceptanceEvidence:
+    """Parse visible acceptance claims and any SHA tied to those exact statements."""
+    positive_count = 0
+    shas: list[str] = []
+    uncertainty_reason = ""
     fence_char: str | None = None
     fence_length = 0
     in_html_comment = False
@@ -311,7 +349,14 @@ def claims_real_data_acceptance(body: str) -> bool:
             continue
 
         visible = _INLINE_CODE.sub("", visible)
-        for clause in re.split(r"[;；。.!?,，]+", visible):
+        pieces = re.split(r"([;；。.!?,，?？]+)", visible)
+        clauses = [
+            (pieces[index], pieces[index + 1] if index + 1 < len(pieces) else "")
+            for index in range(0, len(pieces), 2)
+        ]
+        for clause, delimiter in clauses:
+            if not clause.strip():
+                continue
             subjects = list(_ACCEPTANCE_SUBJECT.finditer(clause))
             for index, subject in enumerate(subjects):
                 next_start = (
@@ -319,16 +364,47 @@ def claims_real_data_acceptance(body: str) -> bool:
                     if index + 1 < len(subjects)
                     else len(clause)
                 )
+                statement = clause[subject.start() : next_start]
                 result = clause[subject.end() : next_start]
-                if "?" in clause or "？" in clause or _CONDITIONAL.search(clause):
-                    return False
-                if _ACCEPTANCE_PENDING.search(result):
-                    return False
+                prefix = clause[: subject.start()]
+                has_question = any(mark in delimiter for mark in ("?", "？")) or any(
+                    mark in clause for mark in ("?", "？")
+                )
+                if has_question:
+                    uncertainty_reason = "驗收聲明是問句，不能視為通過"
+                    return AcceptanceEvidence(
+                        False, tuple(shas), positive_count, uncertainty_reason
+                    )
+                if _CONDITIONAL.search(clause):
+                    uncertainty_reason = "驗收聲明附有條件，不能視為已通過"
+                    return AcceptanceEvidence(
+                        False, tuple(shas), positive_count, uncertainty_reason
+                    )
+                if _ACCEPTANCE_PENDING.search(result) or _ACCEPTANCE_PENDING.search(prefix):
+                    uncertainty_reason = "驗收聲明包含否定或未確認內容"
+                    return AcceptanceEvidence(
+                        False, tuple(shas), positive_count, uncertainty_reason
+                    )
                 if _ACCEPTANCE_PASSED.search(result):
-                    positive = True
+                    positive_count += 1
+                    if not _OTHER_PR_SHA_CONTEXT.search(statement):
+                        shas.extend(
+                            match.group(1).lower()
+                            for match in _ACCEPTANCE_VERSION_SHA.finditer(statement)
+                        )
                 elif _ACCEPTANCE_OUTCOME.search(result):
-                    return False
-    return positive
+                    uncertainty_reason = "驗收聲明的結果不是明確通過"
+                    return AcceptanceEvidence(
+                        False, tuple(shas), positive_count, uncertainty_reason
+                    )
+    if positive_count:
+        return AcceptanceEvidence(True, tuple(shas), positive_count, "找到明確的文字通過聲明")
+    return AcceptanceEvidence(False, (), 0, "找不到明確的真實資料驗收通過聲明")
+
+
+def claims_real_data_acceptance(body: str) -> bool:
+    """Recognize a clear PR-body text claim; this alone does not verify its head."""
+    return _analyze_acceptance_claim(body).claimed
 
 
 def _remove_html_comments(line: str, in_comment: bool) -> tuple[str, bool]:
@@ -364,6 +440,54 @@ def evaluate(pr: PullRequest, impact: Impact) -> Finding:
     ready = PrState(draft=False, tagged=False, auto_merge=True)
     pending = PrState(draft=True, tagged=True, auto_merge=False)
     reasons = list(impact.reasons)
+    claim = _analyze_acceptance_claim(pr.body)
+    acceptance_shas = tuple(dict.fromkeys(claim.shas))
+    acceptance_sha = acceptance_shas[0] if len(acceptance_shas) == 1 else None
+    heads = (pr.listing_head_sha, pr.head_sha, pr.post_files_head_sha)
+    heads_match = (
+        all(isinstance(sha, str) and _FULL_SHA.fullmatch(sha) for sha in heads)
+        and len({cast(str, sha).lower() for sha in heads}) == 1
+    )
+    acceptance_matches_head = bool(
+        claim.claimed
+        and claim.statements == 1
+        and acceptance_sha is not None
+        and _FULL_SHA.fullmatch(acceptance_sha)
+        and heads_match
+        and pr.snapshot_consistent
+        and pr.head_sha is not None
+        and acceptance_sha.lower() == pr.head_sha.lower()
+    )
+
+    if pr.snapshot_reasons:
+        reasons.extend(pr.snapshot_reasons)
+    reasons.append(
+        "head SHA 對照："
+        f"清單={pr.listing_head_sha or '缺漏'}；"
+        f"詳細={pr.head_sha or '缺漏'}；"
+        f"檔案分頁後={pr.post_files_head_sha or '缺漏'}"
+    )
+    if claim.claimed:
+        if acceptance_matches_head:
+            reasons.append(
+                f"文字聲稱真實資料驗收通過；完整驗收 SHA {acceptance_sha} 對應同一份目前 head"
+            )
+        else:
+            if not acceptance_shas:
+                version_note = "缺少綁定驗收聲明的完整 SHA"
+            elif acceptance_sha is None:
+                version_note = "驗收聲明含多個不同 SHA，無法確認版本"
+            elif not heads_match or not pr.snapshot_consistent:
+                version_note = "清單、詳細資料或檔案分頁的 head 不完整／不一致"
+            elif pr.head_sha is not None and acceptance_sha.lower() != pr.head_sha.lower():
+                version_note = f"驗收 SHA {acceptance_sha} 與目前 head {pr.head_sha} 不符"
+            else:
+                version_note = "驗收 SHA 無法證明對應目前 head"
+            reasons.append(f"文字聲稱真實資料驗收通過；版本證據待確認：{version_note}")
+    else:
+        reasons.append(f"文字聲稱：未確認通過（{claim.reason}）")
+    if pr.changed_files is not None:
+        reasons.append(f"詳細快照宣告檔案數：{pr.changed_files}")
 
     if not impact.files_complete or impact.empty:
         reasons.insert(
@@ -379,18 +503,34 @@ def evaluate(pr: PullRequest, impact: Impact) -> Finding:
             suggested=current,
             affects=impact.affects,
             reasons=tuple(reasons),
+            listing_head_sha=pr.listing_head_sha,
+            head_sha=pr.head_sha,
+            post_files_head_sha=pr.post_files_head_sha,
+            changed_files=pr.changed_files,
+            acceptance_claimed=claim.claimed,
+            acceptance_sha=acceptance_sha,
+            acceptance_shas=acceptance_shas,
+            acceptance_matches_head=acceptance_matches_head,
         )
 
     needs_confirmation = False
-    if not impact.affects:
+    if not pr.snapshot_consistent or not heads_match:
+        suggested = current
+        needs_confirmation = True
+        reasons.insert(0, "PR 快照 head 缺漏或查詢期間資料改變；保留目前狀態並待確認")
+    elif not impact.affects:
         suggested = ready
         reasons.insert(0, "不改動成功率或排行：應 Ready、無標記，由 Owner 開自動合併")
+    elif claim.claimed and not acceptance_matches_head:
+        suggested = current
+        needs_confirmation = True
+        reasons.insert(0, "有文字通過聲稱，但無法證明對應目前 head；保留目前狀態並待確認")
+    elif acceptance_matches_head:
+        suggested = ready
+        reasons.insert(0, "改動成功率或排行，完整驗收 SHA 已對應目前 head：應 Ready、無標記")
     elif pr.draft or tagged:
         suggested = pending
         reasons.insert(0, "改動成功率或排行，作者標示真實資料驗收未完成：應 Draft 並加標記")
-    elif claims_real_data_acceptance(pr.body):
-        suggested = ready
-        reasons.insert(0, "改動成功率或排行，說明記載真實資料驗收已通過：應 Ready、無標記")
     else:
         suggested = pending
         needs_confirmation = True
@@ -427,6 +567,14 @@ def evaluate(pr: PullRequest, impact: Impact) -> Finding:
         suggested=suggested,
         affects=impact.affects,
         reasons=tuple(reasons),
+        listing_head_sha=pr.listing_head_sha,
+        head_sha=pr.head_sha,
+        post_files_head_sha=pr.post_files_head_sha,
+        changed_files=pr.changed_files,
+        acceptance_claimed=claim.claimed,
+        acceptance_sha=acceptance_sha,
+        acceptance_shas=acceptance_shas,
+        acceptance_matches_head=acceptance_matches_head,
     )
 
 
@@ -445,7 +593,7 @@ def _as_list(value: object, what: str) -> list[object]:
 def _parse_pull(value: object) -> PullRequest:
     row = _as_dict(value, "pull request")
     number = row.get("number")
-    if not isinstance(number, int):
+    if type(number) is not int:
         raise RuntimeError("GitHub returned a pull request without a number")
     labels: list[str] = []
     for label in _as_list(row.get("labels") or [], "label list"):
@@ -455,6 +603,10 @@ def _parse_pull(value: object) -> PullRequest:
     title = row.get("title")
     body = row.get("body")
     url = row.get("html_url")
+    head_value = row.get("head")
+    head = cast(dict[str, object], head_value) if isinstance(head_value, dict) else None
+    head_sha_value = head.get("sha") if head is not None else None
+    head_sha = head_sha_value if isinstance(head_sha_value, str) else None
     return PullRequest(
         number=number,
         title=title if isinstance(title, str) else "",
@@ -463,29 +615,86 @@ def _parse_pull(value: object) -> PullRequest:
         labels=tuple(labels),
         body=body if isinstance(body, str) else "",
         url=url if isinstance(url, str) else "",
+        head_sha=head_sha,
+        listing_head_sha=head_sha,
     )
 
 
-def _declared_changed_file_count(
-    reader: GitHubReader, repo: str, pr: PullRequest
-) -> tuple[int | None, str | None]:
-    """Read the authoritative changed_files count from the individual PR endpoint.
-
-    GitHub's list-pulls response omits this field, so absence in that response cannot
-    mean zero files. The detail endpoint supplies the declaration used to verify the
-    separately paginated changed-file list.
-    """
+def _read_detail_snapshot(
+    reader: GitHubReader, repo: str, number: int
+) -> tuple[PullRequest | None, str | None]:
+    """Read one complete PR detail snapshot, including its full head SHA and file count."""
     try:
-        row = _as_dict(reader.get(f"repos/{repo}/pulls/{pr.number}"), "pull request detail")
+        value = reader.get(f"repos/{repo}/pulls/{number}")
+        row = _as_dict(value, "pull request detail")
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        return None, f"無法讀取 PR 宣告檔案數：{exc}"
-    number = row.get("number")
-    if type(number) is not int or number != pr.number:
-        return None, "PR 詳細回應編號缺漏或不符"
+        return None, f"無法讀取 PR 詳細資料：{exc}"
+
+    errors: list[str] = []
+    if type(row.get("number")) is not int or row.get("number") != number:
+        errors.append("PR 詳細回應編號缺漏或不符")
+    if not isinstance(row.get("title"), str):
+        errors.append("PR 詳細回應缺少有效標題")
+    body = row.get("body")
+    if "body" not in row or (body is not None and not isinstance(body, str)):
+        errors.append("PR 詳細回應缺少有效說明")
+    if type(row.get("draft")) is not bool:
+        errors.append("PR 詳細回應缺少有效 Draft 狀態")
+    if "auto_merge" not in row or (
+        row.get("auto_merge") is not None and not isinstance(row.get("auto_merge"), dict)
+    ):
+        errors.append("PR 詳細回應缺少有效 auto_merge 狀態")
+    labels_value = row.get("labels")
+    labels_invalid = not isinstance(labels_value, list)
+    if isinstance(labels_value, list):
+        for label_value in cast(list[object], labels_value):
+            if not isinstance(label_value, dict):
+                labels_invalid = True
+                break
+            label_row = cast(dict[str, object], label_value)
+            if not isinstance(label_row.get("name"), str):
+                labels_invalid = True
+                break
+    if labels_invalid:
+        errors.append("PR 詳細回應缺少有效標籤清單")
     changed_files = row.get("changed_files")
     if type(changed_files) is not int or changed_files < 0:
-        return None, "PR 詳細回應缺少有效的 changed_files 數量"
-    return changed_files, None
+        errors.append("PR 詳細回應缺少有效的 changed_files 數量")
+    if errors:
+        return None, "PR 詳細資料不完整：" + "；".join(errors)
+    return replace(_parse_pull(value), changed_files=changed_files), None
+
+
+def _detail_snapshot_key(pr: PullRequest) -> tuple[object, ...]:
+    """Fields that must remain from one detail snapshot while the files are paged."""
+    return (
+        pr.title,
+        pr.body,
+        pr.draft,
+        pr.auto_merge,
+        pr.labels,
+        pr.changed_files,
+    )
+
+
+def _head_snapshot_reasons(
+    listed: PullRequest, detail: PullRequest, after_files: PullRequest | None
+) -> list[str]:
+    shas = (listed.head_sha, detail.head_sha, after_files.head_sha if after_files else None)
+    labels = ("清單", "詳細資料", "檔案分頁後")
+    missing = [
+        label
+        for label, sha in zip(labels, shas, strict=True)
+        if not isinstance(sha, str) or _FULL_SHA.fullmatch(sha) is None
+    ]
+    if missing:
+        return ["缺少完整 40 位 head SHA：" + "、".join(missing)]
+    if len({cast(str, sha).lower() for sha in shas}) != 1:
+        return [
+            "清單、詳細資料與檔案分頁完成後的 head SHA 不一致："
+            + "；".join(f"{label}={sha}" for label, sha in zip(labels, shas, strict=True))
+        ]
+    return []
 
 
 def _paged(reader: GitHubReader, base: str, what: str, *, limit: int | None = None) -> list[object]:
@@ -529,30 +738,65 @@ def list_changed_files(
 
 def collect_findings(reader: GitHubReader, repo: str = DEFAULT_REPO) -> list[Finding]:
     findings: list[Finding] = []
-    for pr in list_open_pulls(reader, repo):
+    for listed in list_open_pulls(reader, repo):
+        detail, detail_error = _read_detail_snapshot(reader, repo, listed.number)
+        if detail is None:
+            uncertain = replace(
+                listed,
+                head_sha=None,
+                listing_head_sha=listed.head_sha,
+                post_files_head_sha=None,
+                changed_files=None,
+                snapshot_consistent=False,
+                snapshot_reasons=(detail_error or "無法取得 PR 詳細資料",),
+            )
+            impact = classify_impact(
+                [], labels=listed.labels, title=listed.title, files_complete=False
+            )
+            findings.append(evaluate(uncertain, impact))
+            continue
+
         file_error: str | None = None
-        declared_count, detail_error = _declared_changed_file_count(reader, repo, pr)
+        files: list[ChangedFile]
+        complete: bool
         try:
-            files, complete = list_changed_files(reader, repo, pr.number)
+            files, complete = list_changed_files(reader, repo, listed.number)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             files, complete = [], False
             file_error = f"無法讀取變更檔案清單：{exc}"
-        if detail_error is not None:
-            complete = False
-            file_error = detail_error
-        elif declared_count != len(files):
-            complete = False
-            file_error = (
-                f"PR 宣告 {declared_count} 個檔案，檔案 API 回傳 {len(files)} 個"
+
+        after_files, after_error = _read_detail_snapshot(reader, repo, listed.number)
+        snapshot_reasons = _head_snapshot_reasons(listed, detail, after_files)
+        if after_files is None:
+            snapshot_reasons.append(after_error or "無法讀取檔案分頁後 PR 詳細資料")
+        elif _detail_snapshot_key(detail) != _detail_snapshot_key(after_files):
+            snapshot_reasons.append(
+                "PR 詳細資料的 title、body、draft、auto_merge、labels 或檔案數在檔案分頁期間改變"
             )
-        impact = classify_impact(files, labels=pr.labels, title=pr.title, files_complete=complete)
+
+        if detail.changed_files != len(files):
+            complete = False
+            count_error = (
+                f"PR 宣告 {detail.changed_files} 個檔案，檔案 API 回傳 {len(files)} 個"
+            )
+            file_error = f"{file_error}；{count_error}" if file_error else count_error
+        impact = classify_impact(
+            files, labels=detail.labels, title=detail.title, files_complete=complete
+        )
         if file_error is not None:
             impact = Impact(
                 impact.affects,
                 (*impact.reasons, file_error),
                 files_complete=False,
             )
-        findings.append(evaluate(pr, impact))
+        snapshot = replace(
+            detail,
+            listing_head_sha=listed.head_sha,
+            post_files_head_sha=after_files.head_sha if after_files else None,
+            snapshot_consistent=not snapshot_reasons,
+            snapshot_reasons=tuple(snapshot_reasons),
+        )
+        findings.append(evaluate(snapshot, impact))
     return findings
 
 

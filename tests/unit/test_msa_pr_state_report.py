@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,8 @@ from tools import msa_pr_state_report as report
 from tools.msa_pr_state_report import ChangedFile, PullRequest, Verdict
 
 REPO = "owner/repo"
+HEAD_A = "a" * 40
+HEAD_B = "b" * 40
 WRITE_FLAGS = frozenset(
     {"-f", "-F", "--field", "--raw-field", "--input", "-X", "PATCH", "POST", "PUT", "DELETE"}
 )
@@ -32,6 +34,7 @@ def _pr(
     draft: bool = False,
     auto_merge: bool = False,
     body: str = "",
+    head_sha: str | None = HEAD_A,
 ) -> PullRequest:
     return PullRequest(
         number=number,
@@ -41,6 +44,9 @@ def _pr(
         labels=(),
         body=body,
         url=f"https://example.invalid/pull/{number}",
+        head_sha=head_sha,
+        listing_head_sha=head_sha,
+        post_files_head_sha=head_sha,
     )
 
 
@@ -133,6 +139,11 @@ def test_many_affecting_paths_are_summarised() -> None:
         ("真實資料驗收：PASS（APFS 複本，唯讀）", True),
         ("- 正式庫 APFS 複本真實資料驗收已通過", True),
         ("Real-data acceptance passed on the APFS clone.", True),
+        ("真實資料驗收 PASS?", False),
+        ("Real-data acceptance passed?", False),
+        ("Real-data acceptance passed?!", False),
+        ("真實資料驗收 PASS？", False),
+        ("真實資料驗收 PASS！?", False),
         ("- **NOT RUN** 真實資料驗收由原線另行處理", False),
         ("真實資料驗收尚未通過", False),
         ("CI 通過；真實資料驗收失敗", False),
@@ -193,11 +204,307 @@ def test_affecting_ready_without_acceptance_record_needs_confirmation() -> None:
 
 
 def test_affecting_ready_with_acceptance_record_follows_ready_rule() -> None:
-    body = "真實資料驗收：PASS"
+    body = f"真實資料驗收：PASS（head SHA: {HEAD_A}）"
     waiting = report.evaluate(_pr(title="Replay fix", body=body), AFFECTING)
     done = report.evaluate(_pr(title="Replay fix", body=body, auto_merge=True), AFFECTING)
     assert waiting.verdict is Verdict.OWNER_AUTO_MERGE
     assert done.verdict is Verdict.CONSISTENT
+
+
+def test_affecting_text_claim_without_matching_head_sha_stays_unconfirmed() -> None:
+    finding = report.evaluate(
+        _pr(body="Real-data acceptance passed on the APFS clone.", auto_merge=True),
+        AFFECTING,
+    )
+    assert finding.acceptance_claimed
+    assert not finding.acceptance_matches_head
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+    assert finding.suggested == finding.current
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"Real-data acceptance passed. Verified another PR head SHA: {HEAD_A}.",
+        f"Real-data acceptance passed for another PR (head SHA: {HEAD_A}).",
+        f"Real-data acceptance passed (head SHA: {HEAD_B}).",
+        f"Real-data acceptance passed (head SHA: `{HEAD_A}`).",
+        f"Real-data acceptance passed.\n```text\nhead SHA: {HEAD_A}\n```",
+    ],
+)
+def test_other_or_code_sha_does_not_verify_acceptance(body: str) -> None:
+    finding = report.evaluate(_pr(body=body, auto_merge=True), AFFECTING)
+    assert finding.acceptance_claimed
+    assert not finding.acceptance_matches_head
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+
+
+def test_same_head_sha_explicitly_bound_to_acceptance_is_verified() -> None:
+    body = f"Real-data acceptance passed on the APFS clone (acceptance head SHA: {HEAD_A})."
+    finding = report.evaluate(_pr(body=body, auto_merge=True), AFFECTING)
+    assert finding.acceptance_claimed
+    assert finding.acceptance_matches_head
+    assert finding.acceptance_sha == HEAD_A
+    assert finding.verdict is Verdict.CONSISTENT
+
+
+def test_listing_and_detail_head_mismatch_blocks_stale_acceptance_claim() -> None:
+    routes = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(
+                1,
+                "List title",
+                draft=False,
+                auto_merge=True,
+                body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+                head_sha=HEAD_A,
+            )
+        ],
+        f"repos/{REPO}/pulls/1": {
+            **_pull_row(
+                1,
+                "Detail title",
+                draft=True,
+                auto_merge=False,
+                body="Real-data acceptance not run.",
+                head_sha=HEAD_B,
+            ),
+            "changed_files": 1,
+        },
+        f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [
+            {"filename": "src/lottolab/strategies/sample.py", "status": "modified"}
+        ],
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert finding.title == "Detail title"
+    assert finding.current == report.PrState(draft=True, tagged=False, auto_merge=False)
+    assert finding.listing_head_sha == HEAD_A
+    assert finding.head_sha == HEAD_B
+    assert not finding.acceptance_claimed
+    assert not finding.acceptance_matches_head
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+    assert any("head" in reason for reason in finding.reasons)
+
+
+def test_head_missing_or_detail_query_error_stays_uncertain() -> None:
+    no_head_routes = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(1, "Ranking", draft=False, auto_merge=True, head_sha=None)
+        ],
+        f"repos/{REPO}/pulls/1": {
+            **_pull_row(
+                1,
+                "Ranking",
+                draft=False,
+                auto_merge=True,
+                body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+                head_sha=None,
+            ),
+            "changed_files": 1,
+        },
+        f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [
+            {"filename": "src/lottolab/strategies/sample.py", "status": "modified"}
+        ],
+    }
+    missing_head = report.collect_findings(
+        report.GhApiReader(RecordingGh(no_head_routes)), REPO
+    )[0]
+    assert missing_head.verdict is Verdict.NEEDS_CONFIRMATION
+    assert not missing_head.acceptance_matches_head
+    assert missing_head.head_sha is None
+
+    query_error = report.collect_findings(report.GhApiReader(RecordingGh({
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(1, "Ranking", draft=False, auto_merge=True)
+        ]
+    })), REPO)[0]
+    assert query_error.verdict in {Verdict.NEEDS_CONFIRMATION, Verdict.NEEDS_FILE_REVIEW}
+    assert not query_error.acceptance_matches_head
+    assert any("無法讀取 PR" in reason or "檔案" in reason for reason in query_error.reasons)
+
+
+def test_file_api_error_remains_visible_with_declared_count_mismatch() -> None:
+    routes = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(1, "Ranking", draft=False, auto_merge=True)
+        ],
+        f"repos/{REPO}/pulls/1": {
+            **_pull_row(1, "Ranking", draft=False, auto_merge=True),
+            "changed_files": 1,
+        },
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert finding.verdict is Verdict.NEEDS_FILE_REVIEW
+    assert any("無法讀取變更檔案清單" in reason for reason in finding.reasons)
+    assert any("宣告 1 個檔案" in reason for reason in finding.reasons)
+
+
+def test_file_pagination_head_change_stays_uncertain() -> None:
+    details = [
+        {
+            **_pull_row(
+                1,
+                "Ranking",
+                draft=False,
+                auto_merge=True,
+                body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+                head_sha=HEAD_A,
+            ),
+            "changed_files": 101,
+        },
+        {
+            **_pull_row(
+                1,
+                "Ranking",
+                draft=False,
+                auto_merge=True,
+                body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+                head_sha=HEAD_B,
+            ),
+            "changed_files": 101,
+        },
+    ]
+    gh = SequencedGh(
+        {
+            f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [[
+                _pull_row(1, "Ranking", draft=False, auto_merge=True, head_sha=HEAD_A)
+            ]],
+            f"repos/{REPO}/pulls/1": details,
+            f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [[
+                {"filename": f"docs/{index}.md", "status": "modified"}
+                for index in range(100)
+            ]],
+            f"repos/{REPO}/pulls/1/files?per_page=100&page=2": [[
+                {"filename": "docs/last.md", "status": "modified"}
+            ]],
+        }
+    )
+    finding = report.collect_findings(report.GhApiReader(gh), REPO)[0]
+    assert finding.listing_head_sha == HEAD_A
+    assert finding.head_sha == HEAD_A
+    assert finding.post_files_head_sha == HEAD_B
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+    assert not finding.acceptance_matches_head
+    assert any("分頁" in reason or "head" in reason for reason in finding.reasons)
+
+
+def test_detail_snapshot_fields_are_used_and_rechecked_after_pagination() -> None:
+    detail = {
+        **_pull_row(
+            1,
+            "Detail snapshot title",
+            draft=False,
+            auto_merge=False,
+            body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+            head_sha=HEAD_A,
+        ),
+        "changed_files": 1,
+    }
+    listing = _pull_row(
+        1,
+        "Stale list title",
+        draft=True,
+        auto_merge=True,
+        body="Real-data acceptance not run.",
+        head_sha=HEAD_A,
+    )
+    routes = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [listing],
+        f"repos/{REPO}/pulls/1": detail,
+        f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [
+            {"filename": "src/lottolab/strategies/sample.py", "status": "modified"}
+        ],
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert finding.title == "Detail snapshot title"
+    assert finding.current == report.PrState(draft=False, tagged=False, auto_merge=False)
+    assert finding.acceptance_claimed
+    assert finding.acceptance_matches_head
+    assert finding.verdict is Verdict.OWNER_AUTO_MERGE
+
+
+@pytest.mark.parametrize(
+    ("field", "updated_value"),
+    [
+        ("title", "Changed title"),
+        ("body", "Real-data acceptance not run."),
+        ("draft", True),
+        ("auto_merge", None),
+        ("changed_files", 2),
+    ],
+)
+def test_detail_snapshot_change_during_pagination_blocks_acceptance(
+    field: str, updated_value: object
+) -> None:
+    before = {
+        **_pull_row(
+            1,
+            "Ranking",
+            draft=False,
+            auto_merge=True,
+            body=f"Real-data acceptance passed (head SHA: {HEAD_A}).",
+            head_sha=HEAD_A,
+        ),
+        "changed_files": 1,
+    }
+    after = dict(before)
+    after[field] = updated_value
+    gh = SequencedGh(
+        {
+            f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [[
+                _pull_row(1, "Ranking", draft=False, auto_merge=True, head_sha=HEAD_A)
+            ]],
+            f"repos/{REPO}/pulls/1": [before, after],
+            f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [[
+                {"filename": "src/lottolab/strategies/sample.py", "status": "modified"}
+            ]],
+        }
+    )
+    finding = report.collect_findings(report.GhApiReader(gh), REPO)[0]
+    assert finding.acceptance_claimed
+    assert not finding.acceptance_matches_head
+    assert finding.verdict is Verdict.NEEDS_CONFIRMATION
+    assert any("PR 詳細資料" in reason for reason in finding.reasons)
+
+
+def test_markdown_and_json_keep_verifiable_head_provenance(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    body = f"Real-data acceptance passed on the APFS clone (acceptance head SHA: {HEAD_A})."
+    routes = {
+        f"repos/{REPO}/pulls?state=open&per_page=100&page=1": [
+            _pull_row(1, "List title", draft=True, auto_merge=False, head_sha=HEAD_A)
+        ],
+        f"repos/{REPO}/pulls/1": {
+            **_pull_row(
+                1,
+                "Detail title",
+                draft=False,
+                auto_merge=False,
+                body=body,
+                head_sha=HEAD_A,
+            ),
+            "changed_files": 1,
+        },
+        f"repos/{REPO}/pulls/1/files?per_page=100&page=1": [
+            {"filename": "src/lottolab/strategies/sample.py", "status": "modified"}
+        ],
+    }
+    finding = report.collect_findings(report.GhApiReader(RecordingGh(routes)), REPO)[0]
+    assert report.main(
+        ["--repo", REPO, "--json"], reader=report.GhApiReader(RecordingGh(routes))
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)["pulls"][0]
+    assert payload["listing_head_sha"] == HEAD_A
+    assert payload["head_sha"] == HEAD_A
+    assert payload["post_files_head_sha"] == HEAD_A
+    assert payload["changed_files"] == 1
+    assert payload["acceptance_claimed"] is True
+    assert payload["acceptance_sha"] == HEAD_A
+    assert payload["acceptance_matches_head"] is True
+    markdown = report.render_markdown([finding], repo=REPO, show_all=True)
+    assert HEAD_A in markdown
+    assert "驗收 SHA" in markdown
 
 
 def test_empty_pr_keeps_existing_state_without_recommending_auto_merge() -> None:
@@ -356,8 +663,8 @@ def test_non_affecting_ready_without_auto_merge_waits_for_owner() -> None:
 class RecordingGh:
     """Stands in for the ``gh`` binary; serves canned JSON and records every argv."""
 
-    def __init__(self, routes: dict[str, object]) -> None:
-        self.routes = routes
+    def __init__(self, routes: Mapping[str, object]) -> None:
+        self.routes = dict(routes)
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -369,15 +676,42 @@ class RecordingGh:
         return subprocess.CompletedProcess(args, 0, json.dumps(self.routes[path]), "")
 
 
-def _pull_row(number: int, title: str, *, draft: bool, auto_merge: bool) -> dict[str, object]:
+class SequencedGh:
+    """Serve a sequence of fake API responses for calls that observe changing state."""
+
+    def __init__(self, responses: Mapping[str, Sequence[object]]) -> None:
+        self.responses = {path: list(values) for path, values in responses.items()}
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        args = list(argv)
+        self.calls.append(args)
+        path = args[-1]
+        queued = self.responses.get(path)
+        if not queued:
+            return subprocess.CompletedProcess(args, 1, "", f"unexpected path {path}")
+        payload = queued.pop(0) if len(queued) > 1 else queued[0]
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+
+def _pull_row(
+    number: int,
+    title: str,
+    *,
+    draft: bool,
+    auto_merge: bool,
+    body: str | None = None,
+    head_sha: str | None = HEAD_A,
+) -> dict[str, object]:
     return {
         "number": number,
         "title": title,
         "draft": draft,
         "auto_merge": {"merge_method": "merge"} if auto_merge else None,
         "labels": [],
-        "body": None,
+        "body": body,
         "html_url": f"https://example.invalid/pull/{number}",
+        "head": {"sha": head_sha} if head_sha is not None else None,
     }
 
 
@@ -421,7 +755,7 @@ def test_report_issues_only_get_requests_to_listing_endpoints(
     gh = RecordingGh(_routes())
     assert report.main(["--repo", REPO], reader=report.GhApiReader(gh)) == 0
 
-    assert len(gh.calls) == 7
+    assert len(gh.calls) == 10
     for argv in gh.calls:
         assert argv[:2] == ["gh", "api"]
         assert argv[argv.index("--method") + 1] == "GET"

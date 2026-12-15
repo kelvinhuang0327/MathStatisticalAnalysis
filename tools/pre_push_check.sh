@@ -109,11 +109,29 @@ if (( diff_status > 1 )); then
 fi
 
 changed_files=()
+changed_test_files=()
 full_project_pyright=false
+changed_paths_file=$(mktemp "${TMPDIR:-/tmp}/msa-pre-push-paths.XXXXXX") || {
+    printf 'ERROR: could not create a temporary file for the changed-file list.\n' >&2
+    exit 2
+}
+if git -C "$repo_root" diff --no-renames --name-only --diff-filter=ACM -z \
+    'origin/main...HEAD' -- >"$changed_paths_file"; then
+    :
+else
+    changed_path_status=$?
+    printf 'ERROR: could not list changed files relative to origin/main (exit code %d).\n' \
+        "$changed_path_status" >&2
+    rm -f -- "$changed_paths_file"
+    exit 2
+fi
 while IFS= read -r -d '' path; do
     case "$path" in
         *.py)
             changed_files+=("$path")
+            case "$path" in
+                tests/*.py) changed_test_files+=("$path") ;;
+            esac
             case "$path" in
                 src/*|tests/*) full_project_pyright=true ;;
             esac
@@ -122,7 +140,107 @@ while IFS= read -r -d '' path; do
             full_project_pyright=true
             ;;
     esac
-done < <(git -C "$repo_root" diff --no-renames --name-only --diff-filter=ACM -z 'origin/main...HEAD')
+done < "$changed_paths_file"
+if ! rm -f -- "$changed_paths_file"; then
+    printf 'ERROR: could not remove the temporary changed-file list %s.\n' \
+        "$changed_paths_file" >&2
+    exit 2
+fi
+
+if (( ${#changed_test_files[@]} > 0 )); then
+    printf 'Checking local-path rules in committed test file(s):\n'
+    for path in "${changed_test_files[@]}"; do
+        printf '  %s\n' "$path"
+    done
+
+    if "$python" - "$repo_root" "${changed_test_files[@]}" <<'PY'
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+repository = Path(sys.argv[1])
+changed_paths = sys.argv[2:]
+scanner_path = "tests/architecture/test_tests_have_no_local_paths.py"
+
+
+def read_committed_blob(path: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repository), "show", f"HEAD:{path}"],
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        print(f"ERROR: could not read committed file {path}: {detail}", file=sys.stderr)
+        raise SystemExit(2)
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+try:
+    scanner_source = read_committed_blob(scanner_path)
+    scanner_globals: dict[str, object] = {
+        "__file__": str(repository / scanner_path),
+        "__name__": "pre_push_local_path_architecture_scanner",
+    }
+    exec(compile(scanner_source, str(repository / scanner_path), "exec"), scanner_globals)
+    scan_files = scanner_globals["files_with_local_paths"]
+    frozen_files = scanner_globals["FROZEN_LOCAL_PATH_FILES"]
+except SystemExit:
+    raise
+except Exception as error:  # report scanner import or execution failures, never a false pass
+    print(
+        f"ERROR: could not load committed local-path scanner {scanner_path}: "
+        f"{type(error).__name__}: {error}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+
+try:
+    with tempfile.TemporaryDirectory(prefix="msa-pre-push-local-paths-") as temp_directory:
+        scan_root = Path(temp_directory)
+        committed_files = []
+        for path in changed_paths:
+            committed_file = scan_root / path
+            committed_file.parent.mkdir(parents=True, exist_ok=True)
+            committed_file.write_text(read_committed_blob(path), encoding="utf-8")
+            committed_files.append(committed_file)
+        found = scan_files(scan_root, committed_files)
+        violations = sorted(found - frozen_files)
+except Exception as error:
+    print(
+        f"ERROR: local-path scanner failed: {type(error).__name__}: {error}",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+if violations:
+    print(
+        "ERROR: these changed test files reference the laptop home directory; "
+        "build paths under tmp_path or pytest.skip when the path is absent: "
+        f"{violations}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+print(f"Local-path architecture check passed for {len(committed_files)} committed test file(s).")
+PY
+    then
+        :
+    else
+        local_path_status=$?
+        if (( local_path_status == 1 )); then
+            exit 1
+        fi
+        printf 'ERROR: committed local-path architecture check failed with exit code %d.\n' \
+            "$local_path_status" >&2
+        exit 2
+    fi
+fi
 
 if (( ${#changed_files[@]} == 0 )) && [[ "$full_project_pyright" != true ]]; then
     printf 'No changed .py files relative to origin/main; skipping Ruff and Pyright.\n'

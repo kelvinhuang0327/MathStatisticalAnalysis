@@ -90,6 +90,7 @@ msa_start() (
 
 - 正式庫放在主 checkout 的 `data/`，只有 G1 可以寫。雲端備份和還原的做法見 `data/databases/CLOUD_BACKUP_RESTORE.md`。
 - 任務產生的資料庫和暫存檔，放在 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/<名稱>/`。名稱不能含 `B649`（不分大小寫），路徑裡不能有叫 `LotteryNew` 的目錄。產品程式只放行這個子目錄。
+- 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，並在回報附上 `msa_delete` 指令。
 - 不在專案外建新資料。專案外現有的路徑，沒有發布計畫就不搬。
 
 ## 舊規則

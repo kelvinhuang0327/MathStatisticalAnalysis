@@ -16,8 +16,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_forward_scoreboard as forward_scoreboard
-import tools.msa_weekly_forward_report as weekly_forward_report
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
 import lottolab.application.use_cases.replay_exact_native_targets as exact_native
@@ -297,9 +297,7 @@ def test_exact_native_authoritative_draws_holdout_read_fails(
         exact_native.load_authoritative_draws(paths.database)
 
 
-def test_eh02_dataset_holdout_read_fails(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_eh02_dataset_holdout_read_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     selection_end, holdout, _deferred = _windows("DAILY_539")
     database = tmp_path / "t539.db"
     with sqlite3.connect(database) as connection:
@@ -325,12 +323,8 @@ def test_powerlotto_wave1_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) ->
         for draw, day in ((selection_end, "2025-01-01"), (holdout, "2025-02-02"))
     )
     visible = powerlotto_wave1._draws_for_read_mode  # pyright: ignore[reportPrivateUsage]
-    assert [draw.draw_number for draw in visible(draws, DrawReadMode.EXPERIMENT)] == [
-        selection_end
-    ]
-    assert [draw.draw_number for draw in visible(draws, DrawReadMode.STANDARD)] == [
-        selection_end
-    ]
+    assert [draw.draw_number for draw in visible(draws, DrawReadMode.EXPERIMENT)] == [selection_end]
+    assert [draw.draw_number for draw in visible(draws, DrawReadMode.STANDARD)] == [selection_end]
     monkeypatch.setattr(powerlotto_wave1, "draw_upper_bound", _no_bound)
     monkeypatch.setattr(powerlotto_wave1, "draw_excluded_ids", _no_excluded_ids)
     for mode in (DrawReadMode.EXPERIMENT, DrawReadMode.STANDARD):
@@ -425,10 +419,9 @@ def test_weekly_forward_report_holdout_read_fails(
 ) -> None:
     _selection_end, _holdout, deferred = _windows("DAILY_539")
     database = _draw_identity_db(tmp_path, "DAILY_539", deferred)
-    monkeypatch.setattr(weekly_forward_report, "draw_upper_bound", _unlimited)
-    latest = weekly_forward_report._latest_draw_by_lottery  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(weekly_forward_report.WeeklyReportInputError, match="deferred"):
-        latest(database)
+    monkeypatch.setattr(forward_weekly_report_sources, "draw_upper_bound", _unlimited)
+    with pytest.raises(forward_weekly_report_sources.ForwardReportError, match="deferred"):
+        forward_weekly_report_sources.latest_draw_by_lottery(database)
 
 
 def test_multiwindow_benchmark_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -19,6 +19,7 @@ from lottolab.application.holdout.promotion import (
     draw_upper_bound,
     visible_history,
 )
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.structural_forward_log import DrawOutcome, portfolio_won
 from lottolab.application.weekly_budget import GAMES, Game, WeeklyPlan, layout
 from lottolab.domain.lottery_rules import LOTTERY_RULE_CONTRACTS
@@ -43,6 +44,11 @@ def _read_game(db: sqlite3.Connection, game: Game) -> dict[date, DrawOutcome]:
         ORDER BY CAST(draw_number AS INTEGER)
         """,
         (game.lottery.value, end),
+    ).fetchall()
+    guard_draw_read(
+        game.lottery.value,
+        [record[0] for record in records],
+        entry_point=f"{__name__}.load_history",
     )
     rules = LOTTERY_RULE_CONTRACTS[game.lottery]
     draws: dict[date, DrawOutcome] = {}

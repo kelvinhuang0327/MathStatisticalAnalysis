@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.other_lottery_searched_layouts_r1 import (
     SEARCHED_POWER_LAYOUTS,
     SEARCHED_T539_LAYOUTS,
@@ -145,6 +146,12 @@ def load_draws(database: Path) -> dict[LotteryType, tuple[DrawRecord, ...]]:
                         """,
                         (lottery.value, end),
                     )
+                )
+            for lottery in _LOTTERIES:
+                guard_draw_read(
+                    lottery.value,
+                    [row["draw_number"] for row in rows if row["lottery_type"] == lottery.value],
+                    entry_point=f"{__name__}.load_draws",
                 )
             for row in rows:
                 lottery = LotteryType(_text(row["lottery_type"], "lottery_type"))

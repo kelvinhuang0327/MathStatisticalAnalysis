@@ -122,7 +122,15 @@ def verified_argv(log_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         return 999_999_999
 
     monkeypatch.setattr(sources, "draw_upper_bound", wide_bound)
+    # The synthetic draw ids reuse real reserved (holdout) ids. This test checks that the
+    # alias and the kept command print the same output; the holdout guard has its own test
+    # in tests/unit/test_holdout_read_guard.py.
+    monkeypatch.setattr(sources, "assert_no_reserved_draws", _skip_reserved_check)
     return ["--log-dir", str(log_dir), "--research-db", str(research), "--draw-db", str(draws)]
+
+
+def _skip_reserved_check(*_args: object, **_kwargs: object) -> None:
+    return None
 
 
 def _run_both(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[str, str, str, str]:

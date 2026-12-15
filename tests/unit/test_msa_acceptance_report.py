@@ -147,17 +147,18 @@ class _Store:
         pass
 
 
+def _allow_copy(_: Path) -> None:
+    pass
+
+
 def _patch_store(monkeypatch: pytest.MonkeyPatch, snapshot: dict[str, Any]) -> None:
     monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", _Store)
 
     def fake_snapshot(*_: object) -> dict[str, Any]:
         return snapshot
 
-    def no_registry(_: object) -> dict[str, str]:
-        return {}
-
     monkeypatch.setattr(acceptance, "take_snapshot", fake_snapshot)
-    monkeypatch.setattr(project_database_paths, "project_database_environment", no_registry)
+    monkeypatch.setattr(acceptance, "_refuse_official_database", _allow_copy)
 
 
 def test_main_writes_report_and_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,6 +175,92 @@ def test_main_writes_report_and_snapshot(tmp_path: Path, monkeypatch: pytest.Mon
         == "a"
     )
     assert "# 真實資料驗收報告" in (out / "report.md").read_text()
+    assert "已產出\uff0c未比較" in (out / "report.md").read_text()
+
+
+def test_strict_report_without_base_is_incomparable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "copy.db"
+    database.touch()
+    _patch_store(monkeypatch, _snapshot(_item("a", 1)))
+
+    def fake_strict(*_: object) -> dict[str, Any]:
+        return _snapshot(_item("a", 1))
+
+    monkeypatch.setattr(acceptance, "take_strict_snapshot", fake_strict)
+    out = tmp_path / "out"
+    code = report.main(
+        [
+            "--db",
+            str(database),
+            "--out-dir",
+            str(out),
+            "--skip-structural",
+            "--strict",
+            "--window",
+            "FULL",
+        ]
+    )
+    assert code == 2
+    assert "無法比較" in (out / "report.md").read_text()
+    assert "已產出\uff0c未比較" in (out / "report.md").read_text()
+
+
+def test_strict_report_uses_shared_regression_comparator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "copy.db"
+    database.touch()
+    rows = [
+        _item(
+            str(i),
+            i + 1,
+            execution_version="e",
+            dataset_identity="d",
+            run_id="r",
+            scope_status="MANIFEST",
+        )
+        for i in range(6)
+    ]
+    before = _snapshot(*rows)
+    before["provenance"] = {
+        "version": 1,
+        "revision": "a" * 40,
+        "mode": "experiment",
+        "bounds": {"BIG_LOTTO": 123},
+        "fingerprints": {"BIG_LOTTO/FULL": "b" * 64},
+    }
+    after = json.loads(json.dumps(before))
+    for row in after["rankings"]["BIG_LOTTO/FULL"][1:]:
+        row.update(rank=None, rate=None, unknown_reason="synthetic withholding")
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps(before))
+    _patch_store(monkeypatch, after)
+
+    def fake_strict(*_: object) -> dict[str, Any]:
+        return after
+
+    monkeypatch.setattr(acceptance, "take_strict_snapshot", fake_strict)
+    out = tmp_path / "out"
+    assert (
+        report.main(
+            [
+                "--db",
+                str(database),
+                "--out-dir",
+                str(out),
+                "--skip-structural",
+                "--strict",
+                "--window",
+                "FULL",
+                "--base",
+                str(base),
+            ]
+        )
+        == 1
+    )
+    assert "FAIL:" in (out / "report.md").read_text()
 
 
 def test_main_exit_code_follows_base_comparison(
@@ -192,10 +279,13 @@ def test_main_exit_code_follows_base_comparison(
     assert report.main([*args, "--base", str(base)]) == 2
 
 
-def test_main_rejects_missing_database_and_bad_base(tmp_path: Path) -> None:
+def test_main_rejects_missing_database_and_bad_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert report.main(["--db", str(tmp_path / "nope.db"), "--out-dir", str(tmp_path)]) == 2
     database = tmp_path / "copy.db"
     database.write_bytes(b"")
+    monkeypatch.setattr(acceptance, "_refuse_official_database", _allow_copy)
     bad = tmp_path / "bad.json"
     bad.write_text("{not json")
     assert report.main(["--db", str(database), "--out-dir", str(tmp_path), "--base", str(bad)]) == 2

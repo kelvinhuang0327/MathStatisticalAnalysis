@@ -829,3 +829,120 @@ def test_identical_overlap_refuses_mismatched_child_rows(
 
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "value"),
+    [
+        ("replay_backfill_tickets", "main_numbers_json", "[8,9,10,11,12,13]"),
+        ("replay_backfill_tickets", "special_numbers_json", "[42]"),
+        ("replay_backfill_tickets", "prize_tier", "different-prize"),
+        ("replay_backfill_tickets", "main_hit_count", 99),
+        ("replay_backfill_training", "training_cutoff", "different-cutoff"),
+        ("replay_backfill_training", "input_source_hash", "different-source"),
+        ("replay_backfill_training", "model_version", "different-model"),
+        ("replay_backfill_training", "training_artifact_id", "different-artifact"),
+    ],
+)
+def test_source_preflight_overlap_rejects_changed_child_values(
+    case: MergeCase, capsys: pytest.CaptureFixture[str], table: str, column: str, value: object
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    with sqlite3.connect(case.target) as connection:
+        before_value = connection.execute(
+            f'SELECT "{column}" FROM "{table}" ORDER BY rowid LIMIT 1'
+        ).fetchone()
+        assert before_value is not None and before_value[0] != value
+        if column == "training_cutoff":
+            assert before_value[0] is None
+        connection.execute(
+            f'UPDATE "{table}" SET "{column}"=? WHERE rowid=(SELECT MIN(rowid) FROM "{table}")',
+            (value,),
+        )
+    before = case.target.read_bytes()
+
+    assert merge.main(["--source", str(case.source), "--check", "--allow-identical-overlap"]) == 1
+
+    output = capsys.readouterr().out
+    assert "FAIL six-column key overlap:" in output
+    assert "Owner command" not in output
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
+
+
+def test_source_preflight_overlap_accepts_reordered_rows_and_mapped_identities(
+    case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    with sqlite3.connect(case.target) as connection:
+        for table in ("replay_backfill_tickets", "replay_backfill_training"):
+            rows = connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid DESC').fetchall()
+            assert len(rows) > 1
+            connection.execute(f'DELETE FROM "{table}"')
+            placeholders = ",".join("?" for _ in rows[0])
+            connection.executemany(f'INSERT INTO "{table}" VALUES ({placeholders})', rows)
+        old_identity = connection.execute(
+            "SELECT cell_identity FROM replay_backfill_cells ORDER BY cell_identity LIMIT 1"
+        ).fetchone()[0]
+        new_identity = old_identity + "-mapped"
+        for table in (
+            "replay_backfill_cells", "replay_backfill_run_cells",
+            "replay_backfill_tickets", "replay_backfill_training",
+        ):
+            connection.execute(
+                f'UPDATE "{table}" SET cell_identity=? WHERE cell_identity=?',
+                (new_identity, old_identity),
+            )
+    before = case.target.read_bytes()
+
+    assert merge.main(["--source", str(case.source), "--check", "--allow-identical-overlap"]) == 0
+    assert "identical overlapping cell keys allowed" in capsys.readouterr().out
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+
+
+@pytest.mark.parametrize("table", ["replay_backfill_tickets", "replay_backfill_training"])
+@pytest.mark.parametrize("change", ["missing", "extra"])
+def test_source_preflight_overlap_rejects_missing_or_extra_child_rows(
+    case: MergeCase, capsys: pytest.CaptureFixture[str], table: str, change: str
+) -> None:
+    extra_training: tuple[Any, ...] | None = None
+    if table == "replay_backfill_training" and change == "extra":
+        with sqlite3.connect(case.source) as connection:
+            extra_training = connection.execute(
+                "SELECT * FROM replay_backfill_training ORDER BY rowid LIMIT 1"
+            ).fetchone()
+            assert extra_training is not None
+            connection.execute(
+                "DELETE FROM replay_backfill_training WHERE cell_identity=?", (extra_training[0],)
+            )
+        case.manifest.rename(case.manifest.with_name("original-manifest.json"))
+        write_stage_merge_manifest(
+            case.source, case.manifest, task_id="G1_TEST", store_commit="a" * 40
+        )
+    replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    with sqlite3.connect(case.target) as connection:
+        if change == "missing":
+            connection.execute(
+                f'DELETE FROM "{table}" WHERE rowid=(SELECT MIN(rowid) FROM "{table}")'
+            )
+        elif table == "replay_backfill_tickets":
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets SELECT cell_identity, 999, "
+                "main_numbers_json, special_numbers_json, main_hit_count, special_hit, prize_tier "
+                "FROM replay_backfill_tickets WHERE rowid=(SELECT MIN(rowid) "
+                "FROM replay_backfill_tickets)"
+            )
+        else:
+            assert extra_training is not None
+            connection.execute(
+                "INSERT INTO replay_backfill_training VALUES (?,?,?,?,?,?,?,?)", extra_training
+            )
+    before = case.target.read_bytes()
+    assert merge.main(["--source", str(case.source), "--check", "--allow-identical-overlap"]) == 1
+    output = capsys.readouterr().out
+    assert "FAIL six-column key overlap:" in output
+    assert "Owner command" not in output
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()

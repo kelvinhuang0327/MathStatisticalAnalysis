@@ -5,7 +5,6 @@ import plistlib
 import sqlite3
 import sys
 import textwrap
-import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -195,7 +194,7 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
     (paths["_archive"] / ".pytest_cache").mkdir()
     (paths["_archive"] / ".pytest_cache" / "nodeids").write_text("[]", encoding="utf-8")
 
-    now_ns = time.time_ns()
+    now_ns = 1_800_000_000_000_000_000
     stale_ns = now_ns - 8 * 24 * 60 * 60 * 1_000_000_000
     for name, path in paths.items():
         if name == "20261213":
@@ -230,7 +229,10 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
     )
     guard = scratch / "run-guard-20261215/task-a"
     guard.mkdir(parents=True)
-    (guard / "guard.json").write_text(str(paths["20261103"]), encoding="utf-8")
+    guard_record = guard / "guard.json"
+    guard_record.write_text(str(paths["20261103"]), encoding="utf-8")
+    recent_ns = now_ns - 24 * 60 * 60 * 1_000_000_000
+    os.utime(guard_record, ns=(recent_ns, recent_ns))
     related = scratch / "task-a-20261215"
     related.mkdir()
     (related / "run-result.json").write_text(str(paths["20261104"]), encoding="utf-8")
@@ -622,7 +624,7 @@ def test_delete_recheck_requires_fresh_evidence_and_blocks_new_references(
     source.mkdir(parents=True)
     payload = source / "payload.txt"
     payload.write_text("preserved content\n", encoding="utf-8")
-    stale_ns = time.time_ns() - 8 * 24 * 60 * 60 * 1_000_000_000
+    stale_ns = 1_700_000_000_000_000_000
     os.utime(payload, ns=(stale_ns, stale_ns))
     os.utime(source, ns=(stale_ns, stale_ns))
 

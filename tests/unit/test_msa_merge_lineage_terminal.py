@@ -1,0 +1,397 @@
+# pyright: reportPrivateUsage=false
+"""Terminal-evidence chain mode (#759): only the terminal execution needs
+selection-window evidence; earlier executions are retired identity-only."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TextIO, cast
+
+import pytest
+import tools.msa_merge as merge_module
+from tools.msa_merge_lineage_chain import record_latest_complete_chains
+from tools.msa_merge_lineage_terminal import (
+    plan_terminal_evidence_chains,
+    record_terminal_evidence_chains,
+)
+
+from lottolab.application.holdout import promotion
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionLineageDecision,
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    record_execution_lineage_decision,
+    resolve_execution_lineage_groups,
+    retired_execution_marker,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    SCHEMA_CHECKSUM,
+    SCHEMA_SQL,
+    SCHEMA_VERSION,
+)
+
+COHORT = ("DAILY_539", "multi", "v1")
+
+
+@pytest.fixture(autouse=True)
+def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "115000102"}}
+    )
+
+
+def _connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.executescript(SCHEMA_SQL)
+    connection.execute(
+        "INSERT INTO replay_backfill_schema(version,checksum) VALUES(?,?)",
+        (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+    )
+    connection.commit()
+    for install in (install_cell_lineage_schema, install_execution_lineage_schema):
+        connection.execute("BEGIN IMMEDIATE")
+        assert install(connection)
+        connection.commit()
+    return connection
+
+
+def _seed_run(
+    connection: sqlite3.Connection,
+    *,
+    run_id: str,
+    created_at: str,
+    execution_version: str,
+    strategy_id: str = "multi",
+    statuses: Sequence[str] = ("COMPLETE",),
+    targets: Sequence[str] | None = None,
+    valid_manifest: bool = True,
+) -> None:
+    draw_ids = (
+        list(targets) if targets is not None else [str(115000001 + i) for i in range(len(statuses))]
+    )
+    manifest: dict[str, object] = (
+        {
+            "run_id": run_id,
+            "lottery_type": "DAILY_539",
+            "target_draw_ids": draw_ids,
+            "strategies": [
+                {
+                    "strategy_id": strategy_id,
+                    "strategy_version": "v1",
+                    "execution_version": execution_version,
+                }
+            ],
+        }
+        if valid_manifest
+        else {}
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+        "VALUES(?,?,?,?)",
+        (run_id, json.dumps(manifest, separators=(",", ":")), len(statuses), created_at),
+    )
+    for index, status in enumerate(statuses):
+        cell_identity = f"cell:{run_id}:{index}"
+        connection.execute(
+            "INSERT INTO replay_backfill_cells("
+            "cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+            "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+            "payload_json,attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                cell_identity,
+                "DAILY_539",
+                strategy_id,
+                "v1",
+                execution_version,
+                f"dataset:{run_id}",
+                draw_ids[index],
+                "2026-01-01",
+                status,
+                f"result:{run_id}:{index}",
+                "{}",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+            (run_id, cell_identity),
+        )
+
+
+def _seed_prior_and_terminal(connection: sqlite3.Connection, strategy_id: str = "multi") -> None:
+    # Earlier execution ran into the holdout / has no usable manifest: exactly the
+    # shape that made the default chain preview return 0 cohorts.
+    _seed_run(
+        connection,
+        run_id=f"run-old-{strategy_id}",
+        created_at="2026-01-01T00:00:00Z",
+        execution_version="exec-old",
+        strategy_id=strategy_id,
+        targets=("115000101", "115000103"),
+        statuses=("COMPLETE", "COMPLETE"),
+        valid_manifest=False,
+    )
+    _seed_run(
+        connection,
+        run_id=f"run-new-{strategy_id}",
+        created_at="2026-02-01T00:00:00Z",
+        execution_version="exec-new",
+        strategy_id=strategy_id,
+    )
+
+
+def test_85_cohorts_preview_all_chainable(tmp_path: Path) -> None:
+    """Acceptance: 85 multi-version cohorts preview as 85 plans, not 0."""
+    connection = _connection()
+    try:
+        for index in range(85):
+            _seed_prior_and_terminal(connection, strategy_id=f"strategy-{index:02d}")
+        connection.commit()
+        plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
+        assert len(plan.candidates) == 85
+        assert not plan.skipped
+        assert all(item.activate_terminal for item in plan.candidates)
+        assert all(item.effective_execution_version == "exec-new" for item in plan.candidates)
+        assert sum(len(item.priors) for item in plan.candidates) == 85
+        assert not (tmp_path / "evidence").exists()  # preview writes nothing
+    finally:
+        connection.close()
+
+
+def test_record_activates_terminal_and_retires_prior(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_terminal_evidence_chains(
+            connection, evidence, decision_actor="test-owner"
+        )
+        connection.commit()
+        assert len(recorded.candidates) == 1
+
+        rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version,"
+            "source_locator,source_sha256 FROM replay_backfill_execution_lineage "
+            "ORDER BY decision_type"
+        ).fetchall()
+        assert [(row[0], row[1], row[2]) for row in rows] == [
+            ("ACTIVATE", "exec-new", None),
+            ("SUPERSEDE", "exec-old", retired_execution_marker("exec-old")),
+        ]
+        for row in rows:
+            source_path = Path(cast(str, row[3]))
+            assert source_path.is_file()
+            assert hashlib.sha256(source_path.read_bytes()).hexdigest() == row[4]
+
+        resolutions = {
+            item.cohort_key: item for item in resolve_execution_lineage_groups(connection)
+        }
+        assert resolutions[COHORT].lineage_status == "RESOLVED"
+        assert resolutions[COHORT].effective_execution_version == "exec-new"
+
+        # Idempotent: a second pass plans nothing new.
+        repeated = plan_terminal_evidence_chains(connection, evidence)
+        assert not repeated.candidates
+        assert [item.reason for item in repeated.skipped] == ["EXISTING_LINEAGE_DECISION"]
+    finally:
+        connection.close()
+
+
+def test_existing_chain_keeps_decisions_and_retires_outside_version(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_run(
+            connection,
+            run_id="run-a",
+            created_at="2026-01-01T00:00:00Z",
+            execution_version="exec-a",
+        )
+        _seed_run(
+            connection,
+            run_id="run-b",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-b",
+        )
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_latest_complete_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        before = connection.execute(
+            "SELECT decision_id FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+
+        # A version outside the explicit chain appears (older, no usable manifest).
+        _seed_run(
+            connection,
+            run_id="run-outside",
+            created_at="2025-12-01T00:00:00Z",
+            execution_version="exec-outside",
+            valid_manifest=False,
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert not candidate.activate_terminal
+        assert candidate.effective_execution_version == "exec-b"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-outside"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        after = connection.execute(
+            "SELECT decision_id FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert set(before) < set(after)  # existing rows kept, one retirement added
+        assert len(after) == len(before) + 1
+        resolutions = {
+            item.cohort_key: item for item in resolve_execution_lineage_groups(connection)
+        }
+        assert resolutions[COHORT].lineage_status == "RESOLVED"
+        assert resolutions[COHORT].effective_execution_version == "exec-b"
+    finally:
+        connection.close()
+
+
+def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_run(
+            connection,
+            run_id="run-old",
+            created_at="2026-01-01T00:00:00Z",
+            execution_version="exec-old",
+        )
+        # Newest complete execution has no selection-window evidence: it cannot
+        # become the terminal on identity evidence alone.
+        _seed_run(
+            connection,
+            run_id="run-new",
+            created_at="2026-02-01T00:00:00Z",
+            execution_version="exec-new",
+            valid_manifest=False,
+        )
+        connection.commit()
+        plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+    finally:
+        connection.close()
+
+
+def test_prior_identity_evidence_has_counts_only(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
+        prior = plan.candidates[0].priors[0]
+        payload = json.loads(prior.evidence_bytes)
+        assert payload["cells"] == 2
+        assert payload["cells_within_selection"] == 1  # 115000103 is past the bound
+        assert payload["has_selection_window_run_evidence"] is False
+        text = prior.evidence_bytes.decode("utf-8")
+        assert "115000103" not in text  # no holdout draw number leaks into evidence
+        assert "score" not in text
+        assert hashlib.sha256(prior.evidence_bytes).hexdigest() == prior.source_sha256
+    finally:
+        connection.close()
+
+
+def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connection = _connection()
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    target.parent.mkdir(parents=True)
+    _seed_prior_and_terminal(connection)
+    connection.commit()
+    destination = sqlite3.connect(target)
+    try:
+        connection.backup(destination)
+    finally:
+        destination.close()
+        connection.close()
+
+    def freshness_pass(
+        _name: str,
+        _argv: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del _name, _argv, repo_path, stdout, stderr
+        return 0
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+
+    def scratch_target(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", scratch_target)
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    result = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--terminal-evidence-only",
+            "--clone-target",
+            str(target),
+        ]
+    )
+    assert result == 0
+    output = capsys.readouterr().out
+    assert "Terminal-evidence lineage plans: 1" in output
+    assert "RETIRE DAILY_539|multi|v1|exec-old" in output
+    assert "EFFECTIVE DAILY_539|multi|v1|exec-new" in output
+    assert "Preview only; no database or evidence files were written." in output
+    assert not (target.parent / "lineage-terminal-evidence").exists()
+    readback = sqlite3.connect(target)
+    try:
+        assert readback.execute(
+            "SELECT COUNT(*) FROM replay_backfill_execution_lineage"
+        ).fetchone() == (0,)
+    finally:
+        readback.close()
+
+    with pytest.raises(SystemExit):
+        merge_module.main(["--terminal-evidence-only"])
+
+
+def test_mismatched_retirement_edge_is_refused() -> None:
+    connection = _connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(ValueError, match="retirement edge must name"):
+            record_execution_lineage_decision(
+                connection,
+                ExecutionLineageDecision(
+                    decision_id="bad-retirement",
+                    decision_type="SUPERSEDE",
+                    lottery_type="DAILY_539",
+                    strategy_id="multi",
+                    strategy_version="v1",
+                    execution_version="exec-old",
+                    replacement_execution_version=retired_execution_marker("exec-other"),
+                    decision_actor="test-owner",
+                    decision_basis="test",
+                    source_locator="test",
+                ),
+            )
+        connection.rollback()
+    finally:
+        connection.close()

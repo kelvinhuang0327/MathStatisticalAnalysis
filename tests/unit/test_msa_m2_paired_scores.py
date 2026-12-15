@@ -96,6 +96,11 @@ def _insert_cell(
     run_id = run_id_override or f"run-{side}"
     cell_id = f"{cell_prefix or f'cell-{side}'}-{draw_id}"
     ticket_count = 2 if int(draw_id) < 103000081 else 1
+    selected = tickets or (
+        [[1, 2, 7, 8, 9, 10]] * ticket_count
+        if side == "left"
+        else [[20, 21, 22, 23, 24, 25]] * ticket_count
+    )
     payload: dict[str, Any] = {
         "cell_identity": cell_id,
         "strategy_id": strategy,
@@ -109,6 +114,18 @@ def _insert_cell(
         "history_fingerprint": "synthetic-history-sha256",
         "history_count": 100,
         "expected_native_ticket_count": ticket_count,
+        "predicted_tickets": (
+            [
+                {
+                    "ticket_position": position,
+                    "main_numbers": numbers,
+                    "special_number": None,
+                }
+                for position, numbers in enumerate(selected, start=1)
+            ]
+            if status == "COMPLETE"
+            else []
+        ),
         "winning_numbers": {"main_numbers": [1, 2, 3, 4, 5, 6], "special_number": 7},
     }
     connection.execute(
@@ -132,11 +149,6 @@ def _insert_cell(
         (run_id, "BIG_LOTTO", draw_id, draw_date, json.dumps([1, 2, 3, 4, 5, 6]), json.dumps([7])),
     )
     if status == "COMPLETE":
-        selected = tickets or (
-            [[1, 2, 7, 8, 9, 10]] * ticket_count
-            if side == "left"
-            else [[20, 21, 22, 23, 24, 25]] * ticket_count
-        )
         connection.executemany(
             "INSERT INTO replay_backfill_tickets VALUES(?,?,?,?)",
             [
@@ -144,6 +156,167 @@ def _insert_cell(
                 for position, ticket in enumerate(selected, start=1)
             ],
         )
+
+
+def test_ticket_table_payload_mismatch_is_not_counted_as_a_loss(tmp_path: Path) -> None:
+    database = tmp_path / "synthetic.sqlite3"
+    _make_db(database)
+    with sqlite3.connect(database) as connection:
+        _insert_cell(
+            connection,
+            side="left",
+            strategy="candidate",
+            draw_id="103000081",
+            draw_date="2020-01-02",
+            tickets=[[1, 2, 7, 8, 9, 10]],
+        )
+        _insert_cell(
+            connection,
+            side="right",
+            strategy="control",
+            draw_id="103000081",
+            draw_date="2020-01-02",
+            tickets=[[20, 21, 22, 23, 24, 25]],
+        )
+        connection.execute(
+            "UPDATE replay_backfill_tickets SET main_numbers_json=? "
+            "WHERE cell_identity='cell-left-103000081' AND ticket_position=1",
+            (json.dumps([20, 21, 22, 23, 24, 25]),),
+        )
+
+    spec = load_spec(
+        _spec(
+            tmp_path,
+            periods=[{"target_draw_id": "103000081", "target_draw_date": "2020-01-02"}],
+            ticket_counts={"103000081": 1},
+        )
+    )
+    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as connection:
+        result = analyze(connection, spec)
+
+    pair = result["pairs"][0]
+    left = pair["sides"]["left"]
+    right = pair["sides"]["right"]
+    assert left["non_evaluable_statuses"] == {"TICKET_PAYLOAD_MISMATCH": 1}
+    assert left["non_evaluable_draw_ids"] == {"TICKET_PAYLOAD_MISMATCH": ["103000081"]}
+    assert left["current_any_prize"]["evaluated_periods"] == 0
+    assert left["current_any_prize"]["successes"] == 0
+    assert left["period_results"][0]["success_current"] is None
+    assert right["current_any_prize"]["evaluated_periods"] == 1
+    assert pair["paired_evaluable_periods"] == 0
+    assert pair["paired_comparison"]["current_any_prize"]["left_only"] == 0
+    assert pair["expected_periods"] == 1
+    assert left["current_any_prize"]["expected_periods"] == 1
+    assert result["status"] == "READ_ONLY_ANALYSIS_COMPLETE_WITH_GAPS"
+
+
+def test_missing_prediction_payload_is_explicitly_not_crosschecked(tmp_path: Path) -> None:
+    database = tmp_path / "synthetic.sqlite3"
+    _db_with_complete_pair(database)
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM replay_backfill_cells "
+            "WHERE cell_identity='cell-left-103000081'"
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row[0])
+        del payload["predicted_tickets"]
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? "
+            "WHERE cell_identity='cell-left-103000081'",
+            (json.dumps(payload),),
+        )
+
+    result = analyze(
+        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
+        load_spec(
+            _spec(
+                tmp_path,
+                periods=[{"target_draw_id": "103000081", "target_draw_date": "2020-01-02"}],
+                ticket_counts={"103000081": 1},
+            )
+        ),
+    )
+    pair = result["pairs"][0]
+    left = pair["sides"]["left"]
+    assert left["non_evaluable_statuses"] == {
+        "PREDICTED_TICKETS_MISSING_NOT_CROSSCHECKED": 1
+    }
+    assert left["period_results"][0]["success_current"] is None
+    assert left["current_any_prize"]["evaluated_periods"] == 0
+    assert pair["paired_evaluable_periods"] == 0
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_status"),
+    [
+        ("duplicate_position", "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"),
+        ("missing_ticket", "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"),
+        ("extra_ticket", "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"),
+        ("boolean_position", "PREDICTED_TICKETS_INVALID"),
+        ("boolean_number", "PREDICTED_TICKETS_INVALID"),
+        ("special_number", "PREDICTED_TICKETS_INVALID"),
+        ("illegal_number", "PREDICTED_TICKETS_INVALID"),
+        ("missing_main_numbers", "PREDICTED_TICKETS_INVALID"),
+    ],
+)
+def test_malformed_payload_ticket_groups_are_excluded(
+    tmp_path: Path, mutation: str, expected_status: str
+) -> None:
+    database = tmp_path / "synthetic.sqlite3"
+    _db_with_complete_pair(database)
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM replay_backfill_cells "
+            "WHERE cell_identity='cell-left-103000081'"
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row[0])
+        raw_tickets = payload["predicted_tickets"]
+        if mutation == "duplicate_position":
+            extra = raw_tickets[0].copy()
+            extra["main_numbers"] = [20, 21, 22, 23, 24, 25]
+            raw_tickets.append(extra)
+        elif mutation == "missing_ticket":
+            raw_tickets.clear()
+        elif mutation == "extra_ticket":
+            extra = raw_tickets[0].copy()
+            extra["ticket_position"] = 2
+            raw_tickets.append(extra)
+        elif mutation == "boolean_position":
+            raw_tickets[0]["ticket_position"] = True
+        elif mutation == "boolean_number":
+            raw_tickets[0]["main_numbers"][0] = True
+        elif mutation == "special_number":
+            raw_tickets[0]["special_number"] = 7
+        elif mutation == "illegal_number":
+            raw_tickets[0]["main_numbers"][-1] = 50
+        elif mutation == "missing_main_numbers":
+            del raw_tickets[0]["main_numbers"]
+        else:
+            pytest.fail(f"unknown test mutation: {mutation}")
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? "
+            "WHERE cell_identity='cell-left-103000081'",
+            (json.dumps(payload),),
+        )
+
+    result = analyze(
+        sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True),
+        load_spec(
+            _spec(
+                tmp_path,
+                periods=[{"target_draw_id": "103000081", "target_draw_date": "2020-01-02"}],
+                ticket_counts={"103000081": 1},
+            )
+        ),
+    )
+    pair = result["pairs"][0]
+    left = pair["sides"]["left"]
+    assert left["non_evaluable_statuses"] == {expected_status: 1}
+    assert left["current_any_prize"]["evaluated_periods"] == 0
+    assert left["period_results"][0]["success_current"] is None
+    assert pair["paired_evaluable_periods"] == 0
 
 
 def _db_with_complete_pair(
@@ -422,6 +595,18 @@ def test_weighted_denominator_and_per_k_aggregates_are_hand_calculable(tmp_path:
             connection.execute(
                 "UPDATE replay_backfill_tickets SET main_numbers_json=? WHERE cell_identity=?",
                 (json.dumps([20, 21, 22, 23, 24, 25]), cell_id),
+            )
+            row = connection.execute(
+                "SELECT payload_json FROM replay_backfill_cells WHERE cell_identity=?",
+                (cell_id,),
+            ).fetchone()
+            assert row is not None
+            payload = json.loads(row[0])
+            for ticket in payload["predicted_tickets"]:
+                ticket["main_numbers"] = [20, 21, 22, 23, 24, 25]
+            connection.execute(
+                "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+                (json.dumps(payload), cell_id),
             )
         for draw_id, draw_date in (
             ("103000079", "2019-12-31"),

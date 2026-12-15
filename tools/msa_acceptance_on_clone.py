@@ -183,7 +183,9 @@ def run(args: argparse.Namespace, *, root: Path) -> int:
             report_args.extend(("--base", str(args.base)))
         if args.skip_structural:
             report_args.append("--skip-structural")
-        if args.base is None:
+        if args.strict:
+            report_args.append("--strict")
+        if args.base is None and not args.strict:
             print("Report only: no baseline comparison was requested.")
         return msa_acceptance_report.main(report_args)
 
@@ -195,7 +197,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lottery", choices=msa_ranking_acceptance.LOTTERIES, action="append")
     parser.add_argument("--window", choices=msa_ranking_acceptance.WINDOWS, action="append")
     parser.add_argument("--skip-structural", action="store_true")
+    parser.add_argument("--strict", action="store_true")
     args = parser.parse_args(argv)
+    if args.strict and not args.window:
+        print("NOT COMPARABLE: --strict requires an explicit --window", file=sys.stderr)
+        return 2
     try:
         return run(args, root=canonical_project_root())
     except (OSError, RuntimeError, sqlite3.Error, ValueError, RegistryError) as exc:

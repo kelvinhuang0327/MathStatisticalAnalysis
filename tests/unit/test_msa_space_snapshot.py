@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -10,12 +12,14 @@ from typing import Any, cast
 import pytest
 import tools.msa_space_snapshot as msa_space_snapshot
 from tools.msa_space_snapshot import (
+    calculate_set_reclaim,
     compare_snapshots,
     default_roots,
     format_diff,
     parse_swapusage,
     private_size_for_path,
     pytest_temp_roots,
+    read_file_physical_extents,
     scan_root,
 )
 
@@ -206,6 +210,24 @@ def test_default_roots_derives_sibling_worktree_root_from_main_checkout(
     assert str(main_checkout.parent / ".task-worktrees") in roots
 
 
+def test_default_reclaim_keep_roots_cover_project_and_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_checkout = tmp_path / "MathStatisticalAnalysis"
+    monkeypatch.setattr(msa_space_snapshot, "MAIN_CHECKOUT", main_checkout)
+
+    roots = msa_space_snapshot.default_reclaim_keep_roots()
+
+    assert roots == [
+        main_checkout / "data/databases",
+        main_checkout / ".task-data",
+        main_checkout / ".task-worktrees",
+        main_checkout / ".worktrees",
+        tmp_path / ".task-data",
+        tmp_path / ".task-worktrees",
+    ]
+
+
 def test_pytest_temp_roots_only_lists_direct_children_and_skips_symlinks(
     tmp_path: Path,
 ) -> None:
@@ -300,6 +322,226 @@ def test_diff_subtracts_swap_total_when_vm_root_is_not_scanned() -> None:
     assert result["swap_used_delta_bytes"] == 12
     assert result["swap_adjustment_bytes"] == 40
     assert result["unattributed_after_swap_bytes"] == 50
+
+
+def _extent_file(path: Path, size: int = 100) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    return path
+
+
+def _inode_extent_reader(
+    paths_and_extents: list[tuple[Path, list[tuple[int, int]]]],
+) -> Any:
+    extents_by_inode = {
+        path.stat().st_ino: extents for path, extents in paths_and_extents
+    }
+
+    def read(file_descriptor: int, _file_size: int) -> list[tuple[int, int]]:
+        inode = os.fstat(file_descriptor).st_ino
+        return extents_by_inode[inode]
+
+    return read
+
+
+def _no_snapshots() -> tuple[int, None]:
+    return 0, None
+
+
+def _two_snapshots() -> tuple[int, None]:
+    return 2, None
+
+
+def test_set_reclaim_reports_zero_when_all_target_extents_are_kept(
+    tmp_path: Path,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "clone.db")
+    keeper = _extent_file(tmp_path / "keepers" / "kept.db")
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper.parent)],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader(
+            [(target, [(1_000, 100)]), (keeper, [(1_000, 100)])]
+        ),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["target_extent_union_bytes"] == 100
+    assert result["target_shared_with_keep_bytes"] == 100
+    assert result["exact_reclaim_bytes"] == 0
+    assert result["targets"][0]["unique_bytes"] == 100
+    assert result["targets"][0]["shared_with_keep_bytes"] == 100
+
+
+def test_set_reclaim_subtracts_only_partial_keeper_overlap(tmp_path: Path) -> None:
+    target = _extent_file(tmp_path / "targets" / "clone.db")
+    keeper = _extent_file(tmp_path / "keepers" / "kept.db")
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper.parent)],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader(
+            [(target, [(1_000, 100)]), (keeper, [(1_050, 100)])]
+        ),
+        snapshot_counter=_two_snapshots,
+    )
+
+    assert result["target_extent_union_bytes"] == 100
+    assert result["target_shared_with_keep_bytes"] == 50
+    assert result["exact_reclaim_bytes"] == 50
+    assert result["targets"][0]["shared_with_keep_bytes"] == 50
+    assert result["snapshot_note"] == "快照仍會釘住區塊，實收可能較少"  # noqa: RUF001
+
+
+def test_set_reclaim_unions_targets_that_share_blocks(tmp_path: Path) -> None:
+    target_one = _extent_file(tmp_path / "targets" / "one.db")
+    target_two = _extent_file(tmp_path / "targets" / "two.db")
+    result = calculate_set_reclaim(
+        [str(target_one), str(target_two)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader(
+            [(target_one, [(2_000, 100)]), (target_two, [(2_050, 100)])]
+        ),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["target_extent_union_bytes"] == 150
+    assert result["target_shared_with_keep_bytes"] == 0
+    assert result["exact_reclaim_bytes"] == 150
+    assert [row["unique_bytes"] for row in result["targets"]] == [50, 50]
+
+
+def test_read_file_physical_extents_skips_negative_offsets_and_hole_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fcntl_module = msa_space_snapshot.fcntl
+    if fcntl_module is None:
+        pytest.skip("Python fcntl module is unavailable")
+    responses = [(-1, 10), (500, 10), (900, 10)]
+    requested_offsets: list[int] = []
+
+    def fake_fcntl(
+        _file_descriptor: int, command: int, request: bytes
+    ) -> bytes:
+        assert command == 65
+        _flags, _length, offset = struct.unpack("=Iqq", request)
+        requested_offsets.append(offset)
+        physical_offset, length = responses[len(requested_offsets) - 1]
+        flags = 1 if offset == 20 else 0
+        return struct.pack("=Iqq", flags, length, physical_offset)
+
+    monkeypatch.setattr(fcntl_module, "fcntl", fake_fcntl)
+
+    extents = read_file_physical_extents(123, 30)
+
+    assert requested_offsets == [0, 10, 20]
+    assert extents == [(500, 10)]
+
+
+def test_set_reclaim_marks_extent_failures_unknown_and_partial(
+    tmp_path: Path,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "clone.db")
+
+    def failed_reader(_file_descriptor: int, _file_size: int) -> list[tuple[int, int]]:
+        raise OSError("synthetic fcntl failure")
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [],
+        extent_reader=failed_reader,
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["unknown_target_count"] == 1
+    assert result["unknown_targets"][0]["reason"] == (
+        "extent lookup failed: synthetic fcntl failure"
+    )
+
+
+def test_set_reclaim_marks_compressed_target_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "compressed.db")
+
+    def always_compressed(_file_flags: int) -> bool:
+        return True
+
+    monkeypatch.setattr(msa_space_snapshot, "is_compressed_file", always_compressed)
+    result = calculate_set_reclaim(
+        [str(target)],
+        [],
+        extent_reader=_inode_extent_reader([]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["unknown_target_count"] == 1
+    assert result["unknown_targets"][0]["reason"] == "compressed file (UF_COMPRESSED)"
+
+
+def test_set_reclaim_expands_directories_without_following_symlinks(
+    tmp_path: Path,
+) -> None:
+    target_root = tmp_path / "targets"
+    target = _extent_file(target_root / "nested" / "target.db")
+    outside = _extent_file(tmp_path / "outside" / "not-a-target.db")
+    (target_root / "linked.db").symlink_to(outside)
+
+    result = calculate_set_reclaim(
+        [str(target_root), str(tmp_path / "missing.db")],
+        [],
+        extent_reader=_inode_extent_reader([(target, [(3_000, 100)])]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["target_file_count"] == 1
+    assert result["skipped_symlink_count"] == 1
+    assert result["missing_count"] == 1
+    assert result["targets"][0]["path"] == str(target)
+    assert str(outside) not in {row["path"] for row in result["targets"]}
+
+
+def test_set_reclaim_reports_unsupported_without_numbers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("/synthetic/target.db\n", encoding="utf-8")
+    monkeypatch.setattr(msa_space_snapshot.sys, "platform", "linux")
+
+    exit_code = msa_space_snapshot.main(
+        ["set-reclaim", "--from-list", str(target_list), "--json"]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert exit_code != 0
+    assert output["status"] == "UNSUPPORTED"
+    assert "exact_reclaim_bytes" not in output
+    assert "target_extent_union_bytes" not in output
+
+
+def test_read_file_physical_extents_on_local_apfs_file(tmp_path: Path) -> None:
+    _require_apfs(tmp_path)
+    if msa_space_snapshot.fcntl is None:
+        pytest.skip("Python fcntl module is unavailable")
+    source = tmp_path / "extent-probe.bin"
+    source.write_bytes(os.urandom(1024 * 1024))
+    file_descriptor = os.open(source, os.O_RDONLY)
+    try:
+        extents = read_file_physical_extents(file_descriptor, source.stat().st_size)
+    finally:
+        os.close(file_descriptor)
+
+    assert extents
+    assert sum(length for _offset, length in extents) == source.stat().st_size
 
 
 def test_diff_does_not_subtract_swap_twice_when_vm_root_is_scanned() -> None:

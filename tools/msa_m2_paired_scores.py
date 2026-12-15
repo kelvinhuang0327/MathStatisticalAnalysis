@@ -250,6 +250,56 @@ def _special_json(value: object) -> int:
     return result
 
 
+def _predicted_ticket_status(
+    payload: dict[str, Any], sql_tickets: dict[int, tuple[int, ...]], expected_k: int
+) -> str | None:
+    """Require the scoreable ticket rows to match the original replay payload."""
+    if "predicted_tickets" not in payload:
+        return "PREDICTED_TICKETS_MISSING_NOT_CROSSCHECKED"
+    raw_tickets = payload["predicted_tickets"]
+    if type(raw_tickets) is not list:
+        return "PREDICTED_TICKETS_INVALID"
+    tickets = cast(list[object], raw_tickets)
+    if len(tickets) != expected_k:
+        return "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"
+
+    payload_tickets: dict[int, tuple[int, ...]] = {}
+    for raw_ticket in tickets:
+        if type(raw_ticket) is not dict:
+            return "PREDICTED_TICKETS_INVALID"
+        ticket = cast(dict[str, object], raw_ticket)
+        if not {"ticket_position", "main_numbers", "special_number"} <= ticket.keys():
+            return "PREDICTED_TICKETS_INVALID"
+        position = ticket["ticket_position"]
+        if type(position) is not int or position < 1:
+            return "PREDICTED_TICKETS_INVALID"
+        if position in payload_tickets:
+            return "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"
+        raw_main = ticket["main_numbers"]
+        if type(raw_main) is not list:
+            return "PREDICTED_TICKETS_INVALID"
+        main = cast(list[object], raw_main)
+        if (
+            len(main) != 6
+            or any(type(number) is not int or not 1 <= number <= 49 for number in main)
+        ):
+            return "PREDICTED_TICKETS_INVALID"
+        main_numbers = tuple(cast(int, number) for number in main)
+        if len(set(main_numbers)) != 6 or main_numbers != tuple(sorted(main_numbers)):
+            return "PREDICTED_TICKETS_INVALID"
+        # BIG_LOTTO's special number is drawn, not selected on an individual ticket.
+        if ticket["special_number"] is not None:
+            return "PREDICTED_TICKETS_INVALID"
+        payload_tickets[position] = main_numbers
+
+    expected_positions = set(range(1, expected_k + 1))
+    if set(payload_tickets) != expected_positions or set(sql_tickets) != expected_positions:
+        return "PREDICTED_TICKET_COUNT_OR_POSITION_MISMATCH"
+    if payload_tickets != sql_tickets:
+        return "TICKET_PAYLOAD_MISMATCH"
+    return None
+
+
 def _metric(wins: int, evaluated: int, expected: int) -> dict[str, Any]:
     return {
         "successes": wins,
@@ -571,8 +621,10 @@ def _read_side(
             (cell_id,),
         ).fetchall()
         expected_k = pair["expected_ticket_counts_by_target"][draw_id]
-        if len(ticket_rows) != expected_k or [row[0] for row in ticket_rows] != list(
-            range(1, expected_k + 1)
+        if (
+            len(ticket_rows) != expected_k
+            or any(type(row[0]) is not int for row in ticket_rows)
+            or [row[0] for row in ticket_rows] != list(range(1, expected_k + 1))
         ):
             missing["TICKET_COUNT_OR_POSITION_MISMATCH"] += 1
             missing_ids.setdefault("TICKET_COUNT_OR_POSITION_MISMATCH", []).append(draw_id)
@@ -584,17 +636,30 @@ def _read_side(
             }
             continue
         tickets: list[tuple[int, ...]] = []
+        tickets_by_position: dict[int, tuple[int, ...]] = {}
         historical_wins = False
-        for _, main_text, special_text in ticket_rows:
+        for position, main_text, special_text in ticket_rows:
             ticket = _numbers_json(main_text, "ticket main numbers", 6)
             if type(special_text) is not str or json.loads(special_text) != []:
                 raise ValueError(
                     "BIG_LOTTO predicted ticket must not contain a special-number pick"
                 )
             tickets.append(ticket)
+            tickets_by_position[cast(int, position)] = ticket
             historical_wins = historical_wins or bool(
                 score_ticket(draw_id, ticket, winning_main, winning_special)["is_winner"]
             )
+        payload_ticket_status = _predicted_ticket_status(payload, tickets_by_position, expected_k)
+        if payload_ticket_status is not None:
+            missing[payload_ticket_status] += 1
+            missing_ids.setdefault(payload_ticket_status, []).append(draw_id)
+            periods[draw_id] = {
+                "status": payload_ticket_status,
+                "success_current": None,
+                "success_historical": None,
+                "ticket_count": len(tickets),
+            }
+            continue
         declared_k = payload.get("expected_native_ticket_count")
         if type(declared_k) is not int or declared_k != expected_k:
             missing["PAYLOAD_TICKET_COUNT_MISMATCH"] += 1

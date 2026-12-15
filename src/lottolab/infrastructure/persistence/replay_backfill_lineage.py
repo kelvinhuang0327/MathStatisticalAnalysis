@@ -212,6 +212,11 @@ EXECUTION_LINEAGE_SCHEMA_DDL = (
 )
 EXECUTION_LINEAGE_SCHEMA_SQL = ";\n".join(EXECUTION_LINEAGE_SCHEMA_DDL) + ";"
 EXECUTION_LINEAGE_SCHEMA_VERSION = 1
+# A retirement edge removes an earlier execution from a cohort without making it part of
+# the effective chain. The schema has only ACTIVATE and SUPERSEDE and forbids superseding
+# into an activation root, so a retirement is a SUPERSEDE edge whose replacement is this
+# reserved, non-execution value followed by the retired execution version itself.
+RETIRED_EXECUTION_PREFIX = "retired-before-terminal:"
 EXECUTION_LINEAGE_SCHEMA_CHECKSUM = identity(EXECUTION_LINEAGE_SCHEMA_SQL)
 _EXECUTION_LINEAGE_OBJECT_NAMES = {
     "replay_backfill_execution_lineage_schema",
@@ -291,6 +296,11 @@ class ExecutionLineageResolution:
     lineage_status: Literal["RESOLVED", "AMBIGUOUS"]
     effective_execution_version: str | None
     reason: str
+
+
+def retired_execution_marker(execution_version: str) -> str:
+    """The reserved replacement value of the retirement edge for one execution version."""
+    return RETIRED_EXECUTION_PREFIX + execution_version
 
 
 def verify_cell_lineage_schema(connection: sqlite3.Connection) -> None:
@@ -542,8 +552,25 @@ def _resolve_execution_group(
             )
         )
 
+    # Retirement edges (see RETIRED_EXECUTION_PREFIX) only cover observed executions; they
+    # never join the chain. Without any of them the chain rows are all decisions, unchanged.
+    retired: set[str] = set()
+    chain_decisions: list[ExecutionDecisionRow] = []
+    for decision in validated_decisions:
+        kind, version, replacement = decision[:3]
+        if (
+            kind == "SUPERSEDE"
+            and replacement is not None
+            and replacement.startswith(RETIRED_EXECUTION_PREFIX)
+        ):
+            if replacement != retired_execution_marker(version) or version in retired:
+                return _ambiguous_execution(key, observed, "INVALID_RETIREMENT_EDGE")
+            retired.add(version)
+            continue
+        chain_decisions.append(decision)
+
     activations = [
-        version for kind, version, *_ in validated_decisions if kind == "ACTIVATE"
+        version for kind, version, *_ in chain_decisions if kind == "ACTIVATE"
     ]
     if len(activations) != 1:
         reason = "NO_ACTIVATION_ROOT" if not activations else "MULTIPLE_ACTIVATION_ROOTS"
@@ -553,7 +580,7 @@ def _resolve_execution_group(
     outgoing: dict[str, str] = {}
     incoming: dict[str, str] = {}
     nodes = {root}
-    for kind, prior, replacement, *_ in validated_decisions:
+    for kind, prior, replacement, *_ in chain_decisions:
         if kind != "SUPERSEDE":
             continue
         if replacement is None or prior == replacement:
@@ -590,7 +617,9 @@ def _resolve_execution_group(
         cursor = successor
     if set(chain) != nodes:
         return _ambiguous_execution(key, observed, "DISCONNECTED_LINEAGE_COMPONENT")
-    if not observed_versions.issubset(set(chain)):
+    if retired & set(chain):
+        return _ambiguous_execution(key, observed, "RETIRED_EXECUTION_IN_CHAIN")
+    if not observed_versions.issubset(set(chain) | retired):
         return _ambiguous_execution(key, observed, "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN")
 
     return ExecutionLineageResolution(
@@ -599,7 +628,11 @@ def _resolve_execution_group(
         lineage_execution_versions=tuple(chain),
         lineage_status="RESOLVED",
         effective_execution_version=chain[-1],
-        reason="EXPLICIT_SINGLE_ROOT_UNBRANCHED_CHAIN_COVERS_OBSERVED_EXECUTIONS",
+        reason=(
+            "EXPLICIT_CHAIN_AND_RETIRED_EXECUTIONS_COVER_OBSERVED_EXECUTIONS"
+            if retired
+            else "EXPLICIT_SINGLE_ROOT_UNBRANCHED_CHAIN_COVERS_OBSERVED_EXECUTIONS"
+        ),
     )
 
 
@@ -925,6 +958,10 @@ def _validate_execution_decision_fields(decision: ExecutionLineageDecision) -> N
             raise ValueError("SUPERSEDE decisions require a replacement execution version")
         if replacement == decision.execution_version:
             raise ValueError("an execution version cannot supersede itself")
+        if replacement.startswith(RETIRED_EXECUTION_PREFIX) and replacement != (
+            retired_execution_marker(decision.execution_version)
+        ):
+            raise ValueError("a retirement edge must name the execution it retires")
     else:
         raise ValueError("unsupported execution lineage decision type")
     source_sha256: object = decision.source_sha256

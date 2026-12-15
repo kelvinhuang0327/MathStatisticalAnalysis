@@ -54,17 +54,30 @@ def check_base(
     if base == default_branch:
         return GuardResult(True, f"base is {default_branch}")
     retarget = f"retarget this pull request to {default_branch} before merging"
-    if git(["ls-remote", "--exit-code", "--heads", remote, base]) != 0:
+    listed = git(["ls-remote", "--exit-code", "--heads", remote, base])
+    if listed == 2:
         return GuardResult(False, f"base branch {base} no longer exists; {retarget}")
+    if listed != 0:
+        return GuardResult(
+            False, f"could not query base branch {base}; ls-remote exited with code {listed}"
+        )
     fetch = git(["fetch", "--quiet", remote, default_branch, base])
     if fetch != 0:
-        return GuardResult(False, f"could not fetch {default_branch} and {base}")
+        return GuardResult(
+            False, f"could not fetch {default_branch} and {base}; fetch exited with code {fetch}"
+        )
     merged = git(["merge-base", "--is-ancestor", f"{remote}/{base}", f"{remote}/{default_branch}"])
     if merged == 0:
         return GuardResult(
             False, f"base branch {base} is already merged into {default_branch}; {retarget}"
         )
-    return GuardResult(True, f"base branch {base} is still open; stacked PR allowed")
+    if merged == 1:
+        return GuardResult(True, f"base branch {base} is still open; stacked PR allowed")
+    failure = (
+        f"could not check whether base branch {base} is merged; "
+        f"merge-base exited with code {merged}"
+    )
+    return GuardResult(False, failure)
 
 
 def main(argv: Sequence[str] | None = None, *, git: GitRunner = _run_git) -> int:

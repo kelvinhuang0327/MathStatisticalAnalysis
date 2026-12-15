@@ -173,11 +173,22 @@ def test_latest_main_checkout_allows_merge_command(
 
 
 def test_stale_source_merge_suggests_shell_safe_read_only_preflight(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     primary, origin = init_repo(tmp_path)
     advance_origin(tmp_path, origin)
     git("fetch", "origin", cwd=primary)
+    simulated_main_checkout = tmp_path / "main checkout" / "owner's main"
+    simulated_main_checkout.mkdir(parents=True)
+    simulated_python = simulated_main_checkout / ".venv" / "bin" / "python"
+    simulated_python.parent.mkdir(parents=True)
+    simulated_python.touch()
+    monkeypatch.setattr(
+        msa_main_freshness, "MAIN_CHECKOUT", str(simulated_main_checkout)
+    )
+    monkeypatch.setattr(msa_main_freshness, "MAIN_PYTHON", str(simulated_python))
     source = tmp_path / "scratch area" / "owner's stage.sqlite3"
 
     result = msa_main_freshness.check_main_freshness(
@@ -193,9 +204,9 @@ def test_stale_source_merge_suggests_shell_safe_read_only_preflight(
     command_args = shlex.split(preflight_line.removeprefix(READ_ONLY_PREFLIGHT_PREFIX))
     assert command_args == [
         "cd",
-        str(Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")),
+        str(simulated_main_checkout),
         "&&",
-        "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python",
+        str(simulated_python),
         "tools/msa_merge.py",
         f"--source={source}",
         "--check",

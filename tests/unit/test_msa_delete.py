@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -914,6 +915,64 @@ def test_clean_pushed_worktree_can_be_removed_without_force(tmp_path: Path) -> N
     assert _log_records(context)[0]["result"] == "WORKTREE_REMOVED"
 
 
+def test_worktree_remove_timeout_scales_and_reports_read_only_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "timeout-worktree")
+    for index in range(3):
+        (worktree / f"extra-{index}.txt").write_text("extra\n", encoding="utf-8")
+    _git(worktree, "add", "extra-0.txt", "extra-1.txt", "extra-2.txt")
+    _git(worktree, "commit", "-m", "add timeout fixtures")
+    _git(worktree, "push")
+    _age_pushed_worktree(context, worktree)
+    file_count = sum(
+        1 for path in worktree.rglob("*") if path.is_file() or path.is_symlink()
+    )
+    expected_timeout = min(
+        msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
+        msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
+        + file_count * msa_delete.WORKTREE_REMOVE_SECONDS_PER_FILE,
+    )
+    observed_timeouts: list[int] = []
+    original_runner = context.external.run
+
+    def timeout_runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        if "worktree" in argv and "remove" in argv:
+            context.external.calls.append(argv)
+            observed_timeouts.append(timeout)
+            return subprocess.CompletedProcess(
+                argv, msa_delete.COMMAND_TIMEOUT_RETURN_CODE, "", "timed out"
+            )
+        return original_runner(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(context.external, "run", timeout_runner)
+    output = io.StringIO()
+    status = context.manager().run(
+        str(worktree), execute=True, stdin=FakeInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status == 1
+    assert observed_timeouts == [expected_timeout]
+    assert expected_timeout > msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
+    assert min(
+        msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
+        + 10_000 * msa_delete.WORKTREE_REMOVE_SECONDS_PER_FILE,
+        msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
+    ) == msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS
+    assert "部分移除" in output.getvalue()
+    assert "git worktree list：仍列出目標登記" in output.getvalue()
+    assert "git worktree prune --dry-run --verbose：dry-run 沒有可修剪登記" in output.getvalue()
+    assert "未執行 prune" in output.getvalue()
+    assert worktree.is_dir()
+    prune_calls = [call for call in context.external.calls if "prune" in call]
+    assert prune_calls
+    assert all("--dry-run" in call for call in prune_calls)
+    assert _log_records(context)[0]["result"] == "WORKTREE_REMOVE_TIMED_OUT"
+
+
 def test_file_moves_to_trash_after_confirmation_and_is_logged(tmp_path: Path) -> None:
     context = _context(tmp_path)
     target = tmp_path / "remove-me.txt"
@@ -933,6 +992,46 @@ def test_file_moves_to_trash_after_confirmation_and_is_logged(tmp_path: Path) ->
     assert len(records) == 1
     assert records[0]["result"] == "MOVED_TO_TRASH"
     assert records[0]["target"] == str(target)
+
+
+def test_trash_permission_preflight_fails_before_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "permission-probe-target.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    def deny_mkstemp(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(msa_delete.tempfile, "mkstemp", deny_mkstemp)
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=FakeInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status == 1
+    assert "Trash 寫入預檢失敗（終端機權限問題）" in output.getvalue()
+    assert "macOS「終端機」App" in output.getvalue()
+    assert "請輸入 y 確認執行" not in output.getvalue()
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert not context.trash.exists()
+    assert _log_records(context)[0]["result"] == "BLOCKED"
+
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{target}\n", encoding="utf-8")
+    batch_output = io.StringIO()
+    batch_status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=batch_output,
+    )
+
+    assert batch_status == 1
+    assert "Trash 寫入預檢失敗（終端機權限問題）" in batch_output.getvalue()
+    assert "請輸入一次小寫 y 確認執行整批" not in batch_output.getvalue()
+    assert target.read_text(encoding="utf-8") == "keep"
 
 
 def test_confirmation_timeout_cancels_without_moving_target(
@@ -2061,10 +2160,20 @@ def _merge_pending_fixture(
     stage_folder = scratch_root / "pending-stage"
     marker_parent = stage_folder / "nested" if nested_marker else stage_folder
     marker_parent.mkdir(parents=True, exist_ok=True)
-    marker = marker_parent / "MERGE_PENDING.json"
-    marker.write_text('{"status":"MERGE_PENDING"}\n', encoding="utf-8")
     stage_db = stage_folder / "stage.sqlite"
     stage_db.write_bytes(b"synthetic stage database")
+    marker = marker_parent / "MERGE_PENDING.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "status": "MERGE_PENDING",
+                "db_path": str(stage_db),
+                "db_sha256": hashlib.sha256(stage_db.read_bytes()).hexdigest(),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     return stage_folder, marker, stage_db
 
 
@@ -2256,6 +2365,11 @@ def _write_merge_pending_audit(
 ) -> Path:
     formal_db = context.repo / "formal.db"
     formal_db.write_bytes(b"synthetic formal database")
+    generated_at = "2026-12-10T12:00:00+08:00"
+    generated_at_ns = int(
+        datetime.fromisoformat(generated_at).timestamp() * 1_000_000_000
+    )
+    os.utime(formal_db, ns=(generated_at_ns, generated_at_ns))
     entry: dict[str, object] = {
         "merge_pending_json": str(marker.resolve()),
         "stage_db": str(stage_db.resolve()),
@@ -2271,7 +2385,7 @@ def _write_merge_pending_audit(
         "format_version": 1,
         "formal_db": str(formal_db.resolve()),
         "formal_db_sha256": hashlib.sha256(formal_db.read_bytes()).hexdigest(),
-        "generated_at": "2026-12-10T12:00:00+08:00",
+        "generated_at": generated_at,
         "entries": [entry],
     }
     payload.update(top_overrides or {})
@@ -2326,6 +2440,46 @@ def test_matching_merge_pending_audit_preserves_original_delete_decision(
         "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
         "均已檢查，沒有重疊；將移到 Trash。"
     )
+
+
+def test_stale_merge_pending_audit_blocks_and_names_marker(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    audit_path = _write_merge_pending_audit(context, marker, stage_db)
+    audit_payload = json.loads(audit_path.read_text(encoding="utf-8"))
+    generated_at = datetime.fromisoformat(audit_payload["generated_at"])
+    formal_db = Path(audit_payload["formal_db"])
+    formal_db.write_bytes(b"updated synthetic formal database")
+    updated_ns = int(generated_at.timestamp() * 1_000_000_000) + 1_000_000_000
+    os.utime(formal_db, ns=(updated_ns, updated_ns))
+    _age_merge_pending_folder(stage_folder)
+
+    decision = context.manager().evaluate(str(stage_folder))
+    generated_ns = int(generated_at.timestamp() * 1_000_000_000)
+
+    assert not decision.allowed
+    assert str(marker.resolve()) in decision.reason
+    assert formal_db.stat().st_mtime_ns > generated_ns
+
+
+def test_merge_pending_changelog_matches_stage_hash_without_audit(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    changelog = context.repo / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+    changelog.parent.mkdir(parents=True)
+    stage_sha256 = hashlib.sha256(stage_db.read_bytes()).hexdigest()
+    changelog.write_text(
+        json.dumps({"stage_sha256": stage_sha256}) + "\n", encoding="utf-8"
+    )
+    _age_merge_pending_folder(stage_folder)
+
+    decision = context.manager().evaluate(str(stage_folder))
+
+    assert decision.allowed
+    assert decision.action == "trash_directory"
+    assert marker.is_file()
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,9 @@ from pathlib import Path
 
 import pytest
 
+import lottolab.application.replay_official_ranking as ranking_aggregation
+import lottolab.infrastructure.persistence.replay_backfill_store as replay_store
+import lottolab.infrastructure.persistence.replay_official_ranking_reads as ranking_reads
 from lottolab.application.historical_replay_adapters import (
     BigLottoReplayAdapter,
     Daily539ReplayAdapter,
@@ -29,6 +32,10 @@ from lottolab.application.use_cases.replay_backfill import (
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw, ReplayStrategy
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from lottolab.interfaces.cli.replay_backfill import (
+    execution_source_files,
+    execution_source_identity,
+)
 from lottolab.strategies.adapters.base import CausalDrawRow
 
 GOLDEN_WRITE_DIGESTS: dict[LotteryType, tuple[int, str, str]] = {
@@ -178,3 +185,35 @@ def test_replay_write_path_persists_byte_identical_cells(
             body = {k: v for k, v in json.loads(payload_json).items() if k != "result_identity"}
             assert identity(body) == result_identity
     assert _persisted_write_digests(database) == GOLDEN_WRITE_DIGESTS[lottery]
+
+
+def test_execution_identity_files_exclude_official_ranking_reads() -> None:
+    files = {path.resolve() for path in execution_source_files()}
+
+    assert Path(replay_store.__file__).resolve() in files
+    assert Path(ranking_reads.__file__).resolve() not in files
+    assert Path(ranking_aggregation.__file__).resolve() not in files
+    store_source = Path(replay_store.__file__).read_text(encoding="utf-8")
+    assert "def _official_ranking_snapshot(" not in store_source
+    assert "lottolab.application.replay_official_ranking" not in store_source
+
+
+@pytest.mark.parametrize(
+    ("module_file", "identity_changes"),
+    [(ranking_reads.__file__, False), (replay_store.__file__, True)],
+    ids=["ranking-reads-edit", "store-edit-control"],
+)
+def test_execution_identity_ignores_ranking_only_edits(
+    monkeypatch: pytest.MonkeyPatch, module_file: str, identity_changes: bool
+) -> None:
+    baseline = execution_source_identity()
+    edited_path = Path(module_file).resolve()
+    original_read_bytes = Path.read_bytes
+
+    def read_bytes_with_edit(path: Path) -> bytes:
+        data = original_read_bytes(path)
+        return data + b"\n# simulated edit\n" if path.resolve() == edited_path else data
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes_with_edit)
+
+    assert (execution_source_identity() != baseline) is identity_changes

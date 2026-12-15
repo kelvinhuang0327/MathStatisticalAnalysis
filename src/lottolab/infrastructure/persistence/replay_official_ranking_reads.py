@@ -1,0 +1,799 @@
+"""Official ranking reads over the replay backfill store.
+
+These reads live outside ``replay_backfill_store.py`` on purpose:
+``execution_source_identity()`` hashes that store because replay writes,
+cell computation and manifests run through it. Ranking reads never change what
+a replay persists, so keeping them here lets ranking-only changes ship without
+changing the execution identity of new or resumable replays.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import date
+from typing import TYPE_CHECKING, Any, cast
+
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.replay_official_ranking import ranking_target_sort_key
+from lottolab.domain.historical_replay import (
+    SourceHistoryProvenanceStatus,
+    parse_source_history_provenance_status,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    JsonObject,
+    saved_ticket_group_details,
+)
+
+if TYPE_CHECKING:
+    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+        ExecutionLineageResolution,
+    )
+    from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+
+
+def _as_json_object(value: object) -> JsonObject | None:
+    if type(value) is not dict:
+        return None
+    entries = cast(dict[object, object], value)
+    normalized: JsonObject = {}
+    for key, item in entries.items():
+        if not isinstance(key, str):
+            return None
+        normalized[key] = item
+    return normalized
+
+
+@contextmanager
+def official_ranking_data(
+    store: SQLiteBackfillStore, lottery_type: str, window: str = "FULL"
+) -> Generator[tuple[list[JsonObject], Generator[JsonObject]]]:
+    """Retain the legacy two-value ranking-data view for existing callers.
+
+    Rule 13 consumers must use ``official_ranking_snapshot`` so execution
+    lineage is present and validated rather than inferred from these rows.
+    """
+    with _official_ranking_snapshot(
+        store, lottery_type, window, include_execution_lineage=False
+    ) as (targets, cells, _lineage_resolutions):
+        yield targets, cells
+
+@contextmanager
+def official_ranking_snapshot(
+    store: SQLiteBackfillStore, lottery_type: str, window: str = "FULL"
+) -> Generator[
+    tuple[
+        list[JsonObject],
+        Generator[JsonObject],
+        tuple[ExecutionLineageResolution, ...],
+    ]
+]:
+    """Read ranking rows and Rule 13 resolutions from one fail-closed snapshot.
+
+    The returned target list, cell iterator, and cohort execution resolutions
+    are prepared on the same read-only connection and remain inside its single
+    read transaction until the context manager exits. Missing or invalid
+    execution-lineage schema raises instead of returning a permissive result.
+    """
+    with _official_ranking_snapshot(
+        store, lottery_type, window, include_execution_lineage=True
+    ) as (targets, cells, lineage_resolutions):
+        if lineage_resolutions is None:
+            raise RuntimeError("execution lineage snapshot was not resolved")
+        yield targets, cells, lineage_resolutions
+
+@contextmanager
+def _official_ranking_snapshot(
+    store: SQLiteBackfillStore,
+    lottery_type: str,
+    window: str,
+    *,
+    include_execution_lineage: bool,
+) -> Generator[
+    tuple[
+        list[JsonObject],
+        Generator[JsonObject],
+        tuple[ExecutionLineageResolution, ...] | None,
+    ]
+]:
+    """Share the ranking read transaction between legacy and Rule 13 views."""
+    window_sizes = {"FULL": None, "RECENT_750": 750, "RECENT_300": 300, "RECENT_50": 50}
+    if window not in window_sizes:
+        raise ValueError("unsupported ranking window")
+    with store.read_connection() as connection:
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("BEGIN")
+        try:
+            upper_bound = (
+                draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+                if store.ranking_read_mode is DrawReadMode.EXPERIMENT
+                else None
+            )
+            safe_run_ids: set[str] | None = None
+            if upper_bound is not None:
+                # Check identities inside SQLite before fetching a manifest:
+                # manifests can embed both target and history outcomes.
+                safe_run_ids = {
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT run_id FROM replay_backfill_runs WHERE "
+                        "CASE WHEN json_valid(manifest_json) THEN "
+                        "json_extract(manifest_json,'$.lottery_type')=? "
+                        "AND json_type(manifest_json,'$.target_draw_ids')='array' "
+                        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,"
+                        "'$.target_draw_ids') WHERE typeof(value)!='text' OR value='' "
+                        "OR value GLOB '*[^0-9]*' OR CAST(value AS INTEGER)>?) "
+                        "AND (json_type(manifest_json,'$.targets') IS NULL OR "
+                        "json_type(manifest_json,'$.targets')='array') "
+                        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,'$.targets') "
+                        "WHERE json_type(value,'$.draw_number') IS NOT 'text' OR "
+                        "json_extract(value,'$.draw_number')='' OR "
+                        "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+                        "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+                        "AND (json_type(manifest_json,'$.source_targets') IS NULL OR "
+                        "json_type(manifest_json,'$.source_targets')='array') "
+                        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,"
+                        "'$.source_targets') WHERE "
+                        "json_type(value,'$.draw_number') IS NOT 'text' "
+                        "OR json_extract(value,'$.draw_number')='' OR "
+                        "json_extract(value,'$.draw_number') GLOB '*[^0-9]*' OR "
+                        "CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+                        "ELSE 0 END",
+                        (lottery_type, upper_bound, upper_bound, upper_bound),
+                    )
+                }
+            # A run can store source history in targets; its manifest defines
+            # the actual evaluation IDs. Never treat source history as missing.
+            manifest_ids: dict[str, set[str]] = {}
+            invalid_runs: set[str] = set()
+            manifest_dates: dict[tuple[str, str], str] = {}
+            manifest_targets: dict[tuple[str, str], JsonObject] = {}
+            manifest_expected_identities: dict[str, set[tuple[str, str, str, str]]] = {}
+            manifest_matrix_errors: dict[str, list[str]] = {}
+            manifest_scoring_metadata: dict[str, JsonObject] = {}
+            run_expected_cells: dict[str, int] = {}
+            inventory_identities: dict[str, set[tuple[str, str]]] = {}
+            for run_id, strategy_id, strategy_version in connection.execute(
+                "SELECT run_id,strategy_id,strategy_version "
+                "FROM replay_backfill_strategy_inventory WHERE lottery_type=?",
+                (lottery_type,),
+            ):
+                inventory_identities.setdefault(run_id, set()).add(
+                    (strategy_id, strategy_version)
+                )
+
+            def matrix_error(run_id: str, reason: str) -> None:
+                errors = manifest_matrix_errors.setdefault(run_id, [])
+                if reason not in errors:
+                    errors.append(reason)
+
+            if safe_run_ids is None:
+                manifest_rows = connection.execute(
+                    "SELECT run_id,manifest_json,expected_cells FROM replay_backfill_runs"
+                )
+            else:
+                manifest_rows = (
+                    row
+                    for safe_id in sorted(safe_run_ids)
+                    for row in connection.execute(
+                        "SELECT run_id,manifest_json,expected_cells "
+                        "FROM replay_backfill_runs WHERE run_id=?",
+                        (safe_id,),
+                    )
+                )
+            for run_id, raw_manifest, stored_expected_cells in manifest_rows:
+                try:
+                    manifest: JsonObject = json.loads(raw_manifest)
+                    if manifest.get("lottery_type") != lottery_type:
+                        continue
+                    run_expected_cells[run_id] = stored_expected_cells
+                    manifest_scoring_metadata[run_id] = {
+                        "manifest_rule": manifest.get("rule"),
+                        "manifest_rule_boundary_exclusive": manifest.get(
+                            "rule_boundary_exclusive"
+                        ),
+                        "manifest_scorer_identity": manifest.get("scorer_sha256"),
+                        "manifest_prize_rule_version": manifest.get("prize_rule_version"),
+                    }
+                    raw_ids: Any = manifest.get("target_draw_ids")
+                    raw_targets: Any = manifest.get("targets")
+                    target_values: list[Any] = (
+                        cast(list[Any], raw_targets) if isinstance(raw_targets, list) else []
+                    )
+                    if "target_draw_ids" not in manifest and isinstance(raw_targets, list):
+                        raw_ids = [
+                            cast(JsonObject, t).get("draw_number")
+                            for t in target_values
+                            if isinstance(t, dict)
+                        ]
+                    if not isinstance(raw_ids, list) or not raw_ids:
+                        invalid_runs.add(run_id)
+                        manifest_ids[run_id] = set()
+                        matrix_error(run_id, "invalid_target_ids")
+                        id_values: list[Any] = []
+                    else:
+                        id_values = cast(list[Any], raw_ids)
+                    valid_ids = [v for v in id_values if isinstance(v, str) and v]
+                    if len(valid_ids) != len(id_values):
+                        invalid_runs.add(run_id)
+                        matrix_error(run_id, "invalid_target_identity")
+                    if len(set(valid_ids)) != len(valid_ids):
+                        invalid_runs.add(run_id)
+                        matrix_error(run_id, "duplicate_target_identity")
+                    manifest_ids[run_id] = set(valid_ids)
+                    if "targets" in manifest:
+                        if not isinstance(raw_targets, list):
+                            invalid_runs.add(run_id)
+                            matrix_error(run_id, "invalid_manifest_targets")
+                        else:
+                            listed: list[Any] = [
+                                cast(JsonObject, t).get("draw_number")
+                                if isinstance(t, dict)
+                                else None
+                                for t in target_values
+                            ]
+                            if (
+                                len(listed) != len(set(v for v in listed if isinstance(v, str)))
+                                or set(v for v in listed if isinstance(v, str))
+                                != set(valid_ids)
+                                or any(
+                                    not isinstance(t, dict)
+                                    or not isinstance(cast(JsonObject, t).get("draw_date"), str)
+                                    for t in target_values
+                                )
+                            ):
+                                invalid_runs.add(run_id)
+                                matrix_error(run_id, "manifest_target_records_mismatch")
+                    for target_value in target_values:
+                        if isinstance(target_value, dict):
+                            target = cast(JsonObject, target_value)
+                            if isinstance(target.get("draw_date"), str):
+                                key = (run_id, str(target.get("draw_number")))
+                                manifest_dates[key] = target["draw_date"]
+                                manifest_targets[key] = target
+
+                    raw_strategies: Any = manifest.get("strategies")
+                    strategy_pairs: set[tuple[str, str]] = set()
+                    if not isinstance(raw_strategies, list) or not raw_strategies:
+                        matrix_error(run_id, "invalid_manifest_strategies")
+                        strategies: list[Any] = []
+                    else:
+                        strategies = cast(list[Any], raw_strategies)
+                    execution_version = manifest.get("execution_version")
+                    dataset_identity = manifest.get("dataset_identity")
+                    if not isinstance(execution_version, str) or not execution_version:
+                        matrix_error(run_id, "invalid_execution_version")
+                        execution_version = "UNKNOWN"
+                    if not isinstance(dataset_identity, str) or not dataset_identity:
+                        matrix_error(run_id, "invalid_dataset_identity")
+                        dataset_identity = "UNKNOWN"
+                    expected_identities: set[tuple[str, str, str, str]] = set()
+                    for strategy_value in strategies:
+                        if not isinstance(strategy_value, dict):
+                            matrix_error(run_id, "invalid_manifest_strategy_identity")
+                            continue
+                        strategy = cast(JsonObject, strategy_value)
+                        strategy_id = strategy.get("strategy_id")
+                        strategy_version = strategy.get("strategy_version")
+                        if (
+                            not isinstance(strategy_id, str)
+                            or not strategy_id
+                            or not isinstance(strategy_version, str)
+                            or not strategy_version
+                        ):
+                            matrix_error(run_id, "invalid_manifest_strategy_identity")
+                            continue
+                        pair = (strategy_id, strategy_version)
+                        if pair in strategy_pairs:
+                            matrix_error(run_id, "duplicate_strategy_identity")
+                        strategy_pairs.add(pair)
+                        expected_identities.add(
+                            (strategy_id, strategy_version, execution_version, dataset_identity)
+                        )
+                    manifest_expected_identities[run_id] = expected_identities
+                    if inventory_identities.get(run_id, set()) != strategy_pairs:
+                        matrix_error(run_id, "strategy_inventory_mismatch")
+
+                    expected_count = len(set(valid_ids)) * len(strategy_pairs)
+                    manifest_expected_count = manifest.get("expected_cells")
+                    if (
+                        type(stored_expected_cells) is not int
+                        or stored_expected_cells != expected_count
+                        or type(manifest_expected_count) is not int
+                        or manifest_expected_count != expected_count
+                    ):
+                        matrix_error(run_id, "expected_cells_mismatch")
+                except (ValueError, TypeError, AttributeError):
+                    invalid_runs.add(run_id)
+                    manifest_ids.setdefault(run_id, set())
+                    manifest_expected_identities.setdefault(run_id, set())
+                    matrix_error(run_id, "invalid_manifest_json")
+                    continue
+            source: dict[tuple[str, str], JsonObject] = {}
+            target_bound = (
+                " AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
+                "AND CAST(target_draw_id AS INTEGER)<=?"
+                if upper_bound is not None
+                else ""
+            )
+            for row in connection.execute(
+                "SELECT run_id,target_draw_id,target_draw_date,actual_main_numbers_json,"
+                "actual_special_numbers_json,source_identity FROM replay_backfill_targets "
+                "WHERE lottery_type=?" + target_bound,
+                (lottery_type,) if upper_bound is None else (lottery_type, upper_bound),
+            ):
+                run_id, draw_id, draw_date, main, special, source_identity = row
+                if draw_id in manifest_ids.get(run_id, set()):
+                    source[(run_id, draw_id)] = {
+                        "run_id": run_id,
+                        "target_draw_id": draw_id,
+                        "target_draw_date": draw_date,
+                        "main": main,
+                        "special": special,
+                        "source_identity": source_identity,
+                    }
+            # Verify target rows against every manifest field that exists.
+            # A dated manifest need not duplicate the draw numbers if the
+            # formal target row has complete, source-bound evidence.
+            for (run_id, draw_id), manifest_target in manifest_targets.items():
+                if draw_id not in manifest_ids.get(run_id, set()):
+                    continue
+                old = source.get((run_id, draw_id))
+                candidate = {
+                    "run_id": run_id,
+                    "target_draw_id": draw_id,
+                    "target_draw_date": manifest_target["draw_date"],
+                    "main": None,
+                    "special": None,
+                    "target_unverified": True,
+                }
+                if old is not None:
+                    try:
+                        date.fromisoformat(manifest_target["draw_date"])
+                        main: Any = json.loads(old["main"])
+                        special: Any = json.loads(old["special"])
+                        main_items: list[Any] = (
+                            cast(list[Any], main) if isinstance(main, list) else []
+                        )
+                        special_items: list[Any] = (
+                            cast(list[Any], special) if isinstance(special, list) else []
+                        )
+                        limit, count = (
+                            (39, 5)
+                            if lottery_type == "DAILY_539"
+                            else ((49, 6) if lottery_type == "BIG_LOTTO" else (38, 6))
+                        )
+                        valid = (
+                            isinstance(main, list)
+                            and len(main_items) == count
+                            and all(type(n) is int and 1 <= n <= limit for n in main_items)
+                            and len(set(main_items)) == count
+                            and isinstance(special, list)
+                            and all(type(n) is int for n in special_items)
+                            and old["target_draw_date"] == manifest_target["draw_date"]
+                            and isinstance(old["source_identity"], str)
+                            and bool(old["source_identity"])
+                        )
+                        if lottery_type == "DAILY_539":
+                            valid = valid and special_items == []
+                        elif lottery_type == "BIG_LOTTO":
+                            valid = (
+                                valid
+                                and len(special_items) == 1
+                                and 1 <= special_items[0] <= 49
+                                and special_items[0] not in main_items
+                            )
+                        else:
+                            valid = (
+                                valid and len(special_items) == 1 and 1 <= special_items[0] <= 8
+                            )
+                        if "main_numbers" in manifest_target:
+                            valid = valid and sorted(manifest_target["main_numbers"]) == sorted(
+                                main_items
+                            )
+                        if "special_numbers" in manifest_target:
+                            valid = valid and sorted(
+                                manifest_target["special_numbers"]
+                            ) == sorted(special_items)
+                        if "source_identity" in manifest_target:
+                            valid = (
+                                valid
+                                and manifest_target["source_identity"] == old["source_identity"]
+                            )
+                        if valid:
+                            candidate.update(
+                                {
+                                    "main": json.dumps(main),
+                                    "special": json.dumps(special),
+                                    "target_unverified": False,
+                                }
+                            )
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        pass
+                source[(run_id, draw_id)] = candidate
+            # A target row without a matching manifest draw record is not
+            # independently source-bound. Do not infer validity from IDs alone.
+            for key, value in source.items():
+                if key not in manifest_targets:
+                    value.update({"main": None, "special": None, "target_unverified": True})
+            # Missing target evidence stays UNKNOWN. Dates from persisted cells
+            # let old manifests with IDs only participate in window selection.
+            for run_id, ids in manifest_ids.items():
+                missing_ids = ids - {draw for r, draw in source if r == run_id}
+                undated = {draw for draw in missing_ids if (run_id, draw) not in manifest_dates}
+                if undated:
+                    for draw_id, draw_date in connection.execute(
+                        "SELECT c.target_draw_id,c.target_draw_date "
+                        "FROM replay_backfill_run_cells r "
+                        "JOIN replay_backfill_cells c USING(cell_identity) "
+                        "WHERE r.run_id=? AND c.lottery_type=?",
+                        (run_id, lottery_type),
+                    ):
+                        if draw_id in undated:
+                            manifest_dates[(run_id, draw_id)] = draw_date
+                for draw_id in missing_ids:
+                    source[(run_id, draw_id)] = {
+                        "run_id": run_id,
+                        "target_draw_id": draw_id,
+                        "target_draw_date": manifest_dates.get((run_id, draw_id), ""),
+                        "main": None,
+                        "special": None,
+                        "target_unverified": True,
+                    }
+            targets: list[JsonObject] = []
+            unresolved_runs: set[str] = set(invalid_runs)
+            for run_id in manifest_ids:
+                rows = [v for (r, _), v in source.items() if r == run_id]
+                for target in rows:
+                    try:
+                        date.fromisoformat(target["target_draw_date"])
+                    except (TypeError, ValueError):
+                        unresolved_runs.add(run_id)
+                rows.sort(
+                    key=lambda t: ranking_target_sort_key(
+                        t["target_draw_date"], t["target_draw_id"]
+                    )
+                )
+                size = window_sizes[window]
+                if run_id in unresolved_runs:
+                    selected = rows if size is None else rows[-size:]
+                    for target in selected:
+                        target["window_unresolved"] = True
+                    targets.extend(selected)
+                else:
+                    targets.extend(rows if size is None else rows[-size:])
+            target_ids_by_run_lists: dict[str, list[str]] = {}
+            for target in targets:
+                target_ids_by_run_lists.setdefault(target["run_id"], []).append(
+                    target["target_draw_id"]
+                )
+            target_ids_by_run = {
+                run_id: tuple(target_ids)
+                for run_id, target_ids in target_ids_by_run_lists.items()
+            }
+
+            del source, manifest_targets, manifest_dates
+
+            def cells() -> Generator[JsonObject]:
+                columns = (
+                    "cell_identity",
+                    "run_id",
+                    "strategy_id",
+                    "strategy_version",
+                    "execution_version",
+                    "dataset_identity",
+                    "target_draw_id",
+                    "target_draw_date",
+                    "execution_status",
+                )
+
+                def source_history_provenance_value(payload_value: object) -> str:
+                    try:
+                        payload = _as_json_object(payload_value)
+                        if payload is None:
+                            return SourceHistoryProvenanceStatus.UNKNOWN.value
+                        payload_fields = cast(dict[str, object], payload)
+                        return parse_source_history_provenance_status(
+                            payload_fields.get(
+                                "source_history_provenance_status",
+                                SourceHistoryProvenanceStatus.UNKNOWN.value,
+                            )
+                        ).value
+                    except (ValueError, TypeError, AttributeError):
+                        return SourceHistoryProvenanceStatus.UNKNOWN.value
+
+                def source_history_provenance(payload_json: object) -> str:
+                    try:
+                        return source_history_provenance_value(
+                            json.loads(cast(str, payload_json))
+                        )
+                    except (ValueError, TypeError, AttributeError):
+                        return SourceHistoryProvenanceStatus.UNKNOWN.value
+
+                def emit_joined_cells(
+                    cursor: sqlite3.Cursor, run_id: str
+                ) -> Generator[JsonObject]:
+                    def finish(cell: JsonObject, saved: list[tuple[object, ...]]) -> JsonObject:
+                        try:
+                            payload_value = json.loads(cell.pop("payload_json"))
+                            payload = _as_json_object(payload_value)
+                            if payload is None:
+                                raise ValueError("invalid persisted cell payload")
+                            payload_fields = cast(dict[str, object], payload)
+                            cell["source_history_provenance_status"] = (
+                                source_history_provenance_value(payload_fields)
+                            )
+                            expected: object = payload_fields.get(
+                                "expected_native_ticket_count"
+                            )
+                            cell["payload_winning_present"] = (
+                                "winning_numbers" in payload_fields
+                            )
+                            cell["payload_winning_numbers"] = payload_fields.get(
+                                "winning_numbers"
+                            )
+                            details = saved_ticket_group_details(
+                                cast(JsonObject, payload_fields),
+                                saved,
+                                lottery_type=lottery_type,
+                            )
+                            cell["ticket_evidence_valid"] = (
+                                details["valid"]
+                                and type(expected) is int
+                                and expected > 0
+                                and expected == len(saved)
+                            )
+                        except (ValueError, TypeError, AttributeError, KeyError):
+                            cell["source_history_provenance_status"] = (
+                                SourceHistoryProvenanceStatus.UNKNOWN.value
+                            )
+                            cell["ticket_evidence_valid"] = False
+                        cell["tickets"] = saved
+                        cell["ranking_window_included"] = True
+                        cell.update(manifest_scoring_metadata.get(run_id, {}))
+                        return cell
+
+                    while batch := cursor.fetchmany(1000):
+                        for row in batch:
+                            if (
+                                include_execution_lineage
+                                and tuple(row[2:6]) not in expected_identities
+                            ):
+                                continue
+                            cell: JsonObject = dict(zip(columns, row[:9], strict=True))
+                            cell["run_id"] = run_id
+                            if run_id in unresolved_runs:
+                                cell["scope_status"] = "WINDOW_UNDETERMINED"
+                            cell["payload_json"] = row[9]
+                            ticket_value: object = json.loads(cast(str, row[10]))
+                            if not isinstance(ticket_value, list):
+                                raise ValueError("invalid saved ticket aggregate")
+                            ticket_rows = cast(list[object], ticket_value)
+                            tickets: list[tuple[object, ...]] = []
+                            for ticket in ticket_rows:
+                                if not isinstance(ticket, list):
+                                    raise ValueError("invalid saved ticket row")
+                                tickets.append(tuple(cast(list[object], ticket)))
+                            yield finish(cell, tickets)
+
+                # First stream unlinked cells, using only exact IDs during
+                # this pass; discard the membership set before per-run work.
+                linked_ids: set[str] = set()
+                run_ids: set[str] = set()
+                for run_id, cell_id in connection.execute(
+                    "SELECT run_id,cell_identity FROM replay_backfill_run_cells"
+                ):
+                    linked_ids.add(cell_id)
+                    if safe_run_ids is None or run_id in safe_run_ids:
+                        run_ids.add(run_id)
+                run_ids.update(manifest_ids)
+                cell_bound = (
+                    " AND c.target_draw_id<>'' "
+                    "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                    "AND CAST(c.target_draw_id AS INTEGER)<=?"
+                    if upper_bound is not None
+                    else ""
+                )
+                cell_parameters = (
+                    (lottery_type,) if upper_bound is None else (lottery_type, upper_bound)
+                )
+                unlinked_cell_ids = [
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT c.cell_identity FROM replay_backfill_cells c "
+                        "NOT INDEXED WHERE c.lottery_type=?" + cell_bound,
+                        cell_parameters,
+                    )
+                    if row[0] not in linked_ids
+                ]
+                del linked_ids
+                for start in range(0, len(unlinked_cell_ids), 400):
+                    cell_id_chunk = unlinked_cell_ids[start : start + 400]
+                    placeholders = ",".join("?" for _ in cell_id_chunk)
+                    rows_by_cell = {
+                        str(row[0]): row
+                        for row in connection.execute(
+                            "SELECT c.cell_identity,NULL,c.strategy_id,c.strategy_version,"
+                            "c.execution_version,c.dataset_identity,c.target_draw_id,"
+                            "c.target_draw_date,c.execution_status,c.payload_json,"
+                            "(SELECT COUNT(*) FROM replay_backfill_tickets t "
+                            "WHERE t.cell_identity=c.cell_identity) "
+                            "FROM replay_backfill_cells c "
+                            f"WHERE c.cell_identity IN ({placeholders}) " + cell_bound,
+                            (*cell_id_chunk, *cell_parameters[1:]),
+                        )
+                    }
+                    for cell_id in cell_id_chunk:
+                        row = rows_by_cell[cell_id]
+                        item: JsonObject = dict(
+                            zip(columns, row[: len(columns)], strict=True)
+                        )
+                        item.update(
+                            {
+                                "run_id": "UNLINKED",
+                                "scope_status": "UNLINKED",
+                                "tickets": [],
+                                "ticket_count": row[10],
+                                "ranking_window_included": True,
+                            }
+                        )
+                        item["source_history_provenance_status"] = (
+                            source_history_provenance(row[len(columns)])
+                        )
+                        yield item
+
+                # Run groups are contiguous, allowing aggregation to release
+                # period objects as soon as each run finishes.
+                for run_id in sorted(run_ids):
+                    expected_identities = manifest_expected_identities.get(run_id, set())
+                    matrix_errors = manifest_matrix_errors.get(run_id, [])
+                    matrix_valid = not matrix_errors
+                    matrix_reason = "; ".join(matrix_errors) or None
+                    rows = connection.execute(
+                        "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                        "c.execution_version,c.dataset_identity,c.target_draw_id "
+                        "FROM replay_backfill_run_cells rc "
+                        "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+                        "WHERE rc.run_id=? AND c.lottery_type=?" + cell_bound
+                        + " ORDER BY rc.cell_identity",
+                        (run_id, *cell_parameters),
+                    )
+                    scope_status_by_cell: dict[str, str] = {}
+                    for row in rows:
+                        cell_id = row[0]
+                        cell_identity = tuple(row[1:5])
+                        if run_id not in manifest_ids or (
+                            run_id in invalid_runs and not manifest_ids[run_id]
+                        ):
+                            scope_status = "WINDOW_UNDETERMINED"
+                        elif (
+                            row[5] not in manifest_ids.get(run_id, set())
+                            or cell_identity not in expected_identities
+                        ):
+                            scope_status = "OUTSIDE_MANIFEST"
+                        else:
+                            continue
+                        scope_status_by_cell[str(cell_id)] = scope_status
+                    scope_cell_ids = list(scope_status_by_cell)
+                    for start in range(0, len(scope_cell_ids), 400):
+                        cell_id_chunk = scope_cell_ids[start : start + 400]
+                        placeholders = ",".join("?" for _ in cell_id_chunk)
+                        for row in connection.execute(
+                            "SELECT c.cell_identity,?,c.strategy_id,c.strategy_version,"
+                            "c.execution_version,c.dataset_identity,c.target_draw_id,"
+                            "c.target_draw_date,c.execution_status,c.payload_json,"
+                            "(SELECT COUNT(*) FROM replay_backfill_tickets t "
+                            "WHERE t.cell_identity=c.cell_identity) "
+                            "FROM replay_backfill_cells c "
+                            f"WHERE c.cell_identity IN ({placeholders}) "
+                            + cell_bound
+                            + " ORDER BY c.cell_identity",
+                            (run_id, *cell_id_chunk, *cell_parameters[1:]),
+                        ):
+                            item: JsonObject = dict(
+                                zip(columns, row[: len(columns)], strict=True)
+                            )
+                            item.update(
+                                {
+                                    "scope_status": scope_status_by_cell[str(row[0])],
+                                    "tickets": [],
+                                    "ticket_count": row[10],
+                                    "ranking_window_included": True,
+                                }
+                            )
+                            if include_execution_lineage:
+                                try:
+                                    payload_value = json.loads(row[len(columns)])
+                                    payload = _as_json_object(payload_value)
+                                    item["payload_winning_present"] = (
+                                        payload is not None and "winning_numbers" in payload
+                                    )
+                                    item["payload_winning_numbers"] = (
+                                        None
+                                        if payload is None
+                                        else payload.get("winning_numbers")
+                                    )
+                                except (ValueError, TypeError, AttributeError):
+                                    item["payload_winning_present"] = False
+                                    item["payload_winning_numbers"] = None
+                            item.update(manifest_scoring_metadata.get(run_id, {}))
+                            item["source_history_provenance_status"] = (
+                                source_history_provenance(row[len(columns)])
+                            )
+                            yield item
+                    for strategy, version, execution, dataset in sorted(expected_identities):
+                        yield {
+                            "cell_identity": (
+                                f"MANIFEST_EXPECTED:{run_id}:{strategy}:{version}:"
+                                f"{execution}:{dataset}"
+                            ),
+                            "run_id": run_id,
+                            "scope_status": (
+                                "WINDOW_UNDETERMINED"
+                                if run_id in unresolved_runs
+                                else "MANIFEST"
+                            ),
+                            "strategy_id": strategy,
+                            "strategy_version": version,
+                            "execution_version": execution,
+                            "dataset_identity": dataset,
+                            "target_draw_id": "",
+                            "target_draw_date": "",
+                            "execution_status": "MISSING",
+                            "tickets": [],
+                            "ranking_window_included": False,
+                            "manifest_expected": True,
+                            "manifest_matrix_valid": matrix_valid,
+                            "manifest_matrix_reason": matrix_reason,
+                            "manifest_expected_cells": run_expected_cells.get(run_id),
+                            **manifest_scoring_metadata.get(run_id, {}),
+                        }
+                    if not expected_identities and matrix_errors:
+                        yield {
+                            "run_id": run_id,
+                            "run_diagnostic": "INVALID_MANIFEST_NO_STRATEGY_IDENTITY",
+                            "manifest_matrix_reason": matrix_reason or "unknown reason",
+                        }
+                    target_ids = target_ids_by_run.get(run_id, ())
+                    for start in range(0, len(target_ids), 700):
+                        target_chunk = target_ids[start : start + 700]
+                        if not target_chunk:
+                            continue
+                        target_placeholders = ",".join("?" for _ in target_chunk)
+                        cursor = connection.execute(
+                            "SELECT c.cell_identity,rc.run_id,c.strategy_id,c.strategy_version,"
+                            "c.execution_version,c.dataset_identity,c.target_draw_id,"
+                            "c.target_draw_date,c.execution_status,c.payload_json,"
+                            "COALESCE((SELECT json_group_array(json_array("
+                            "ticket_data.ticket_position,ticket_data.main_numbers_json,"
+                            "ticket_data.special_numbers_json)) FROM (SELECT t.ticket_position,"
+                            "t.main_numbers_json,t.special_numbers_json "
+                            "FROM replay_backfill_tickets t WHERE "
+                            "t.cell_identity=c.cell_identity "
+                            "ORDER BY t.ticket_position) AS ticket_data),'[]') "
+                            "FROM replay_backfill_run_cells rc "
+                            "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+                            "WHERE rc.run_id=? AND c.lottery_type=? "
+                            f"AND c.target_draw_id IN ({target_placeholders}) "
+                            + cell_bound
+                            + " ORDER BY rc.cell_identity",
+                            (
+                                (run_id, lottery_type, *target_chunk)
+                                if upper_bound is None
+                                else (run_id, lottery_type, *target_chunk, upper_bound)
+                            ),
+                        )
+                        yield from emit_joined_cells(cursor, run_id)
+
+            lineage_resolutions: tuple[ExecutionLineageResolution, ...] | None = None
+            if include_execution_lineage:
+                from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                    resolve_execution_lineage_groups,
+                )
+
+                lineage_resolutions = resolve_execution_lineage_groups(connection)
+            yield targets, cells(), lineage_resolutions
+        finally:
+            connection.rollback()

@@ -253,6 +253,12 @@ def _load_selection(
     if type(selection["index_complete"]) is not bool:
         raise EvidenceError("selection index_complete must be boolean")
 
+    experiment_upper_bound = draw_upper_bound(
+        LotteryType.BIG_LOTTO, DrawReadMode("experiment")
+    )
+    if experiment_upper_bound is None:
+        raise EvidenceError("BIG_LOTTO experiment selection upper bound is not configured")
+
     connection = _open_read_only(path)
     issues: list[str] = []
     try:
@@ -261,8 +267,9 @@ def _load_selection(
         rows = connection.execute(
             "SELECT draw_number,draw_date FROM draws "
             "WHERE lottery_type=? AND draw_date>=? AND draw_date<=? "
+            "AND CAST(draw_number AS INTEGER) <= ? "
             "ORDER BY draw_date,draw_number",
-            ("BIG_LOTTO", start_text, end_text),
+            ("BIG_LOTTO", start_text, end_text, experiment_upper_bound),
         ).fetchall()
     finally:
         connection.close()

@@ -16,6 +16,8 @@ import pytest
 from tools import msa_biglotto_selection_batches as batches
 from tools import msa_biglotto_selection_evidence as evidence
 
+from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import WEIGHTED_SUBSET_IDS
 
 _EXECUTION = batches.execution_source_identity()
@@ -405,6 +407,31 @@ def test_gaps_duplicates_and_upper_bound_fail_closed(tmp_path: Path) -> None:
     upper_payload, upper_diagnostics = emit(upper_manifest, upper_path, selection_end=100_000_000)
     assert upper_payload["index_complete"] is False
     assert upper_diagnostics["selection_index"]["upper_bound_violation_count"] == 1
+
+
+def test_selection_query_applies_canonical_experiment_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, manifest_path, _, _ = make_manifest(tmp_path)
+
+    def synthetic_experiment_bound(_lottery: LotteryType, _mode: DrawReadMode) -> int:
+        return 100_000_000
+
+    monkeypatch.setattr(
+        evidence,
+        "draw_upper_bound",
+        synthetic_experiment_bound,
+    )
+
+    draws, complete, diagnostics = evidence._load_selection(
+        manifest["selection_index"], manifest_path.parent, 100_000_000
+    )
+
+    assert [row["draw_number"] for row in draws] == ["99000099"]
+    assert complete is False
+    assert diagnostics["observed_count"] == 1
+    assert "selection_count_mismatch" in diagnostics["issues"]
+    assert "selection_id_digest_mismatch" in diagnostics["issues"]
 
 
 @pytest.mark.parametrize("mismatch", ["id_digest", "row_count"])

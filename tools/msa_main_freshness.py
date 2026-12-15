@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
-MAIN_CHECKOUT_COMMAND = (
-    "cd /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis && "
-    "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python "
-    "tools/msa_update_main.py"
-)
+MAIN_CHECKOUT = "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
+MAIN_PYTHON = f"{MAIN_CHECKOUT}/.venv/bin/python"
+MAIN_CHECKOUT_COMMAND = f"cd {MAIN_CHECKOUT} && {MAIN_PYTHON} tools/msa_update_main.py"
 ORIGIN_MAIN = "refs/remotes/origin/main"
 
 
@@ -58,6 +57,53 @@ def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         return "--execute" in args
     # Every valid promotion run can append a holdout check to the ledger.
     return tool_name == "msa_promote"
+
+
+def _source_check_command(args: Sequence[str]) -> str | None:
+    """Build a read-only source preflight command only for known arguments."""
+    source: str | None = None
+    allow_identical_overlap = False
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if argument == "--source":
+            if source is not None or index + 1 >= len(args):
+                return None
+            source = args[index + 1]
+            index += 2
+            continue
+        if argument.startswith("--source="):
+            if source is not None:
+                return None
+            source = argument.partition("=")[2]
+            index += 1
+            continue
+        if argument == "--allow-identical-overlap":
+            if allow_identical_overlap:
+                return None
+            allow_identical_overlap = True
+            index += 1
+            continue
+        if argument == "--check":
+            index += 1
+            continue
+        return None
+
+    if source is None or not source or any(not character.isprintable() for character in source):
+        return None
+    source_path = Path(source)
+    if not source_path.is_absolute() or ".." in source_path.parts:
+        return None
+
+    command = [
+        MAIN_PYTHON,
+        "tools/msa_merge.py",
+        f"--source={source}",
+        "--check",
+    ]
+    if allow_identical_overlap:
+        command.append("--allow-identical-overlap")
+    return f"{shlex.join(['cd', MAIN_CHECKOUT])} && {shlex.join(command)}"
 
 
 def _ref_timestamp(repo_path: Path) -> str:
@@ -142,6 +188,13 @@ def check_main_freshness(
         f"(origin/main ahead by {behind} commit(s); local ahead by {ahead}). "
         f"Run: {MAIN_CHECKOUT_COMMAND}"
     )
+    if writes and tool_name == "msa_merge":
+        source_check = _source_check_command(action_args)
+        if source_check is not None:
+            message += (
+                "\nAfter the update completes, rerun the read-only source preflight with: "
+                f"{source_check}"
+            )
     print(message, file=errors if writes else output)
     if writes:
         print("refusing write because the main checkout is outdated", file=errors)

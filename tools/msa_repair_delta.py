@@ -226,9 +226,23 @@ def _ordered_primary_key(connection: sqlite3.Connection, table_name: str) -> tup
     return _primary_key_columns(connection, table_name)
 
 
+def _big_lotto_selection_end() -> int:
+    repository_root = Path(__file__).resolve().parents[1]
+    source_root = str(repository_root / "src")
+    if source_root not in sys.path:
+        sys.path.insert(0, source_root)
+    from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+
+    selection_end = draw_upper_bound("BIG_LOTTO", DrawReadMode.EXPERIMENT)
+    if selection_end is None:
+        raise ValueError("BIG_LOTTO experiment selection_end is unavailable")
+    return int(selection_end)
+
+
 def read_scope_fingerprints(connection: sqlite3.Connection) -> dict[str, dict[str, object]]:
-    """Hash Big Lotto rows read by the main-hit recount, in each table's PK order."""
+    """Hash selected-period Big Lotto rows read by the main-hit recount."""
     result: dict[str, dict[str, object]] = {}
+    selection_end = _big_lotto_selection_end()
     for table_name in READ_SCOPE_TABLES:
         columns = _table_columns(connection, table_name)
         primary_key = _ordered_primary_key(connection, table_name)
@@ -236,26 +250,36 @@ def read_scope_fingerprints(connection: sqlite3.Connection) -> dict[str, dict[st
         quoted_columns = ",".join(f'{alias}.{_quote_identifier(column)}' for column in columns)
         if table_name == "replay_backfill_cells":
             from_sql = f"{_quote_identifier(table_name)} AS {alias}"
-            predicate = f'{alias}."lottery_type"=?'
+            predicate = (
+                f'{alias}."lottery_type"=? AND '
+                f'CAST({alias}."target_draw_id" AS INTEGER)<=?'
+            )
         else:
             from_sql = (
                 f"{_quote_identifier(table_name)} AS {alias} "
                 f'JOIN "replay_backfill_cells" AS owner '
                 'ON owner."cell_identity"=item."cell_identity"'
             )
-            predicate = 'owner."lottery_type"=?'
+            predicate = (
+                'owner."lottery_type"=? AND '
+                'CAST(owner."target_draw_id" AS INTEGER)<=?'
+            )
         ordering = ",".join(f'{alias}.{_quote_identifier(column)}' for column in primary_key)
         query = f"SELECT {quoted_columns} FROM {from_sql} WHERE {predicate} ORDER BY {ordering}"
         digest = hashlib.sha256()
         digest.update(table_name.encode("utf-8"))
         digest.update(b"\0")
         count = 0
-        for row in connection.execute(query, (_BIG_LOTTO,)):
+        for row in connection.execute(query, (_BIG_LOTTO, selection_end)):
             row_payload = _canonical_json(dict(zip(columns, row, strict=True))).encode("utf-8")
             digest.update(len(row_payload).to_bytes(8, "big"))
             digest.update(row_payload)
             count += 1
-        result[table_name] = {"sha256": digest.hexdigest(), "rows": count}
+        result[table_name] = {
+            "sha256": digest.hexdigest(),
+            "rows": count,
+            "selection_end": selection_end,
+        }
     return result
 
 

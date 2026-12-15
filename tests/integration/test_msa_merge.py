@@ -155,7 +155,11 @@ def install_lineage_direct(target: Path, *, cell: bool, execution: bool) -> None
             install_execution_lineage_schema(connection)
 
 
-def prepare_repair_delta(case: MergeCase) -> Path:
+def prepare_repair_delta(
+    case: MergeCase,
+    *,
+    big_lotto_target_draw_id: str = "1000001",
+) -> Path:
     with sqlite3.connect(case.target) as connection:
         connection.execute(
             "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
@@ -179,7 +183,7 @@ def prepare_repair_delta(case: MergeCase) -> Path:
                 "1",
                 "1",
                 "test_dataset",
-                "1000001",
+                big_lotto_target_draw_id,
                 "2026-01-01",
                 "COMPLETE",
                 "test_result",
@@ -434,6 +438,46 @@ def test_repair_delta_repin_rejects_changed_big_lotto_tickets_without_manifest_w
             changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
         )
     assert manifest_path.read_bytes() == manifest_before
+
+
+def test_repair_delta_repin_read_scope_stops_at_experiment_selection_end(
+    case: MergeCase,
+) -> None:
+    source = prepare_repair_delta(case, big_lotto_target_draw_id="999999999")
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cell_scope = manifest["read_scope_sha256"]["replay_backfill_cells"]
+    assert cell_scope["selection_end"] < 999999999
+    before_hash = merge._sha256(case.target)
+    with sqlite3.connect(case.target) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_tickets SET main_hit_count=1 WHERE cell_identity=?",
+            ("G1_TEST_BIG_CELL",),
+        )
+    after_hash = merge._sha256(case.target)
+    with (case.database_dir / "MERGE_CHANGELOG.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "time_utc": "2026-01-02T00:00:02Z",
+                    "operation": "synthetic_future_big_lotto_write",
+                    "target": str(case.target.resolve()),
+                    "before_sha256": before_hash,
+                    "after_sha256": after_hash,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+
+    result = repin_delta(
+        source,
+        target_path=case.target,
+        changelog_path=case.database_dir / "MERGE_CHANGELOG.jsonl",
+    )
+    assert result["new_target_sha256"] == after_hash
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["target_sha256"] == after_hash
 
 
 def test_repair_delta_repin_rejects_schema_change_without_manifest_write(case: MergeCase) -> None:

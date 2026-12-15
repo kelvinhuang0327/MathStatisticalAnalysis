@@ -122,6 +122,35 @@ def _complete_payload_prize_version(payload: JsonObject) -> str | None:
     return next(iter(versions))
 
 
+def _replay_cell_semantics_match(
+    previous: JsonObject,
+    strategy: ReplayStrategy,
+    *,
+    expected_native_ticket_count: int,
+) -> bool:
+    """Check stored identity against this target's resolved native ticket count.
+
+    ``strategy.native_ticket_count`` is the fixed count for legacy adapters and
+    the declared maximum for bounded variable-budget adapters. The adapter's
+    per-target resolver is therefore authoritative when present; comparing a
+    stored variable count to the strategy maximum would reject valid reuse.
+    """
+
+    if previous.get("strategy_fingerprint") != strategy.fingerprint:
+        return False
+    if (
+        type(expected_native_ticket_count) is not int
+        or not 1 <= expected_native_ticket_count <= strategy.native_ticket_count
+    ):
+        return False
+    previous_count = previous.get("expected_native_ticket_count")
+    # Legacy rows without the count remain compatible. Present values must be
+    # exact integers and match the current target contract; bool is not a count.
+    return previous_count is None or (
+        type(previous_count) is int and previous_count == expected_native_ticket_count
+    )
+
+
 def _require_compatible_historical_scoring_identity(
     lottery_type: LotteryType,
     target_draw_id: str,
@@ -265,7 +294,7 @@ class _OutcomeBlindAdapter:
         resolver = getattr(self._adapter, "expected_native_ticket_count", None)
         if callable(resolver):
             count = resolver(strategy, history, self._redact(target))
-            if type(count) is not int or count < 1:
+            if type(count) is not int or not 1 <= count <= strategy.native_ticket_count:
                 raise ValueError("invalid native ticket count")
             return count
         return strategy.native_ticket_count
@@ -470,9 +499,10 @@ class ReplayBackfill:
                     expected_k = strategy.native_ticket_count
                 previous_fingerprint = previous.get("strategy_fingerprint")
                 previous_k = previous.get("expected_native_ticket_count")
-                if previous_fingerprint != strategy.fingerprint or (
-                    previous_k is not None
-                    and (previous_k != expected_k or previous_k != strategy.native_ticket_count)
+                if not _replay_cell_semantics_match(
+                    previous,
+                    strategy,
+                    expected_native_ticket_count=expected_k,
                 ):
                     raise ValueError(
                         f"CONFLICT: replay identity semantic mismatch for "
@@ -543,12 +573,10 @@ class ReplayBackfill:
                         expected_k = self._blind_adapter.expected_native_ticket_count(
                             strategy, history, target
                         )
-                        if previous_fingerprint != strategy.fingerprint or (
-                            previous_k is not None
-                            and (
-                                previous_k != expected_k
-                                or previous_k != strategy.native_ticket_count
-                            )
+                        if not _replay_cell_semantics_match(
+                            previous,
+                            strategy,
+                            expected_native_ticket_count=expected_k,
                         ):
                             raise ValueError(
                                 f"CONFLICT: replay identity semantic mismatch for "

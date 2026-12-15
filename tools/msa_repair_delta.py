@@ -295,6 +295,7 @@ def _delta_scope_rows(
 ) -> tuple[tuple[str, ...], ScopeRowOverrides]:
     cell_identities: set[str] = set()
     overrides: ScopeRowOverrides = {}
+    primary_key_cache: dict[str, tuple[str, ...]] = {}
     for table_value, raw_key, operation_value, before_value in delta.execute(
         "SELECT table_name,key_json,operation,before_sha256 "
         "FROM replay_repair_changes ORDER BY sequence"
@@ -319,7 +320,10 @@ def _delta_scope_rows(
         before_hash = str(before_value)
         if operation not in ("UPDATE", "DELETE") or not _SHA256.fullmatch(before_hash):
             raise ValueError("repair delta has an invalid read-scope before image")
-        key_columns = _primary_key_columns(target, table_name)
+        key_columns = primary_key_cache.get(table_name)
+        if key_columns is None:
+            key_columns = _primary_key_columns(target, table_name)
+            primary_key_cache[table_name] = key_columns
         key_tuple = tuple(key[column] for column in key_columns)
         overrides.setdefault(table_name, {}).setdefault(cell_identity, {})[key_tuple] = (
             before_hash,
@@ -390,9 +394,10 @@ def _scope_rows_by_cell(
     cell_identity: str,
     *,
     run_cells_index: sqlite3.Connection,
+    columns: tuple[str, ...],
+    primary_key: tuple[str, ...],
+    cell_index: str | None,
 ) -> tuple[tuple[str, ...], list[tuple[object, ...]]]:
-    columns = _table_columns(connection, table_name)
-    primary_key = _ordered_primary_key(connection, table_name)
     if table_name == "replay_backfill_run_cells":
         rows = run_cells_index.execute(
             "SELECT run_id,cell_identity FROM scoped_run_cells "
@@ -401,12 +406,13 @@ def _scope_rows_by_cell(
             (cell_identity,),
         ).fetchall()
     else:
-        index_name = _cell_identity_index(connection, table_name)
+        if cell_index is None:
+            raise ValueError(f"cell_identity index is unavailable for {table_name}")
         selected_columns = ",".join(_quote_identifier(column) for column in columns)
         ordering = ",".join(_quote_identifier(column) for column in primary_key)
         query = (
             f"SELECT {selected_columns} FROM {_quote_identifier(table_name)} "
-            f"INDEXED BY {_quote_identifier(index_name)} "
+            f"INDEXED BY {_quote_identifier(cell_index)} "
             'WHERE "cell_identity"=? '
             f"ORDER BY {ordering}"
         )
@@ -425,6 +431,13 @@ def read_scope_fingerprints(
     selection_end = _big_lotto_selection_end()
     selected_cells = _selected_scope_cells(connection, cell_identities, selection_end)
     for table_name in READ_SCOPE_TABLES:
+        columns = _table_columns(connection, table_name)
+        key_columns = _ordered_primary_key(connection, table_name)
+        cell_index = (
+            None
+            if table_name == "replay_backfill_run_cells"
+            else _cell_identity_index(connection, table_name)
+        )
         table_digest = hashlib.sha256()
         table_digest.update(table_name.encode("utf-8"))
         table_digest.update(b"\0")
@@ -440,8 +453,10 @@ def read_scope_fingerprints(
                     table_name,
                     cell_identity,
                     run_cells_index=run_cells_index,
+                    columns=columns,
+                    primary_key=key_columns,
+                    cell_index=cell_index,
                 )
-                key_columns = _ordered_primary_key(connection, table_name)
                 key_indexes = tuple(columns.index(column) for column in key_columns)
                 cell_rows: dict[tuple[object, ...], tuple[dict[str, object], str]] = {}
                 for row in rows:

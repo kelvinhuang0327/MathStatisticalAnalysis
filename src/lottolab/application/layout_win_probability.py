@@ -4,13 +4,13 @@ For each lottery and ticket count this reports two exact numbers:
 
 * the best-known layout's probability that at least one ticket wins any
   prize (Big Lotto includes 普獎), taken from the repository's layout tables;
-* the proven ceiling: the optimum where it is proven, otherwise the chained
+* the proven ceiling: the optimum where it is proven, otherwise a certified
   upper bound from the research certificates.
 
 The gap between them is the most a better layout could still add. Big Lotto
 optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
-proven for 1-7 and bounded for 8-10; Power Lotto optima are proven for 1-6 and
-bounded for 7-9. Outside those ranges there is no ceiling. Nothing here reads
+proven for 1-10; Power Lotto optima are proven for 1-8 and bounded for 9.
+Outside those ranges there is no ceiling. Nothing here reads
 draw history or predicts numbers.
 """
 
@@ -58,6 +58,20 @@ BIG_LOTTO_DISJOINT_MAX: Final = 8
 # Proven by the K9 global-optimality certificate.
 BIG_LOTTO_K9_OPTIMUM_OUTCOMES: Final = 161_337_120
 BIG_LOTTO_PROVEN_MAX: Final = 10
+
+# Exact results from the frozen exhaustive and tree-bound research certificates.
+# These values are separate from the disjoint-ticket proof and require no search.
+POWER_K9_UPPER_BOUND: Final = Fraction(2610143, 3155064)
+CERTIFIED_OTHER_CEILINGS: Final[
+    dict[tuple[LayoutLottery, int], tuple[Fraction, LayoutCeilingKind]]
+] = {
+    ("DAILY_539", 8): (Fraction(432632, 575757), "PROVEN_OPTIMUM"),
+    ("DAILY_539", 9): (Fraction(150244, 191919), "PROVEN_OPTIMUM"),
+    ("DAILY_539", 10): (Fraction(156697, 191919), "PROVEN_OPTIMUM"),
+    ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
+    ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
+    ("POWER_LOTTO", 9): (POWER_K9_UPPER_BOUND, "UPPER_BOUND"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +137,9 @@ def _ceiling(
         if ticket_count <= game.max_disjoint:
             optimum = Fraction(disjoint_optimum(game, ticket_count), game.outcomes)
             return optimum, "PROVEN_OPTIMUM"
+        certified = CERTIFIED_OTHER_CEILINGS.get((lottery, ticket_count))
+        if certified is not None:
+            return certified
         bound = _other_upper_bounds(game).get(ticket_count)
     return (bound, "UPPER_BOUND") if bound is not None else (None, None)
 

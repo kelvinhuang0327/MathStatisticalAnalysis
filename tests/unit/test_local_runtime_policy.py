@@ -358,6 +358,8 @@ def test_smoke_accepts_exact_authorized_openapi_surface_with_path_metadata() -> 
 def authorized_openapi_paths() -> dict[str, dict[str, object]]:
     return {
         "/api/health": {"get": {}},
+        "/api/experiment-results": {"get": {}},
+        "/api/experiment-results/ranking-exclusions": {"post": {}},
         "/api/b649/canonical-forecast/current": {"get": {}},
         "/api/b649/native-forecast/current": {"get": {}},
         "/api/v1/b649/sealed-084-replays/status": {"get": {}},
@@ -530,7 +532,7 @@ def test_smoke_accepts_exact_replay_backfill_and_inventory_get_operations() -> N
         or path == "/api/v1/replay-strategy-inventory"
     } == expected_replay_paths
     assert all(paths[path] == {"get": {}} for path in expected_replay_paths)
-    assert len(paths) == 98
+    assert len(paths) == 100
     validate_openapi_payload({"paths": paths})
 
 
@@ -626,6 +628,8 @@ def test_smoke_rejects_path_item_references(path: str, path_item: dict[str, obje
     ("path", "method"),
     [
         ("/api/health", "get"),
+        ("/api/experiment-results", "get"),
+        ("/api/experiment-results/ranking-exclusions", "post"),
         ("/api/v1/strategies", "get"),
         ("/api/v1/strategy-overview", "get"),
         ("/api/v1/strategy-evidence", "get"),

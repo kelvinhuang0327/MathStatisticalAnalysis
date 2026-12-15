@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+import tools.msa_space_lease as lease
+
+
+@pytest.fixture(autouse=True)
+def isolated_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
+    monkeypatch.setattr(
+        lease,
+        "_now_taipei",
+        lambda: dt.datetime(2026, 1, 1, tzinfo=lease.TAIPEI),
+    )
+
+
+def acquire(code: str, need: str = "1", *extra: str) -> int:
+    return lease.main(["acquire", "--code", code, "--need-gib", need, *extra])
+
+
+def preview(code: str, need: str = "1", *extra: str) -> int:
+    return lease.main(["preview", "--code", code, "--need-gib", need, *extra])
+
+
+def write_lease(
+    root: Path,
+    code: str,
+    need_gib: float = 1,
+    *,
+    pid: int | None = None,
+    expires_at: str = "2030-01-01T00:00:00+08:00",
+) -> Path:
+    path = root / f"{code}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "code": code,
+                "need_gib": need_gib,
+                "pid": pid,
+                "created_at": "2025-01-01T00:00:00+08:00",
+                "expires_at": expires_at,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def file_snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_enough_space_creates_lease(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert acquire("one", "2") == 0
+    data = json.loads((tmp_path / "one.json").read_text())
+    assert data["code"] == "one" and data["need_gib"] == 2 and data["pid"] is None
+    assert dt.datetime.fromisoformat(data["created_at"]).utcoffset() == dt.timedelta(hours=8)
+    assert lease.main(["status"]) == 0
+    assert "ACTIVE one" in capsys.readouterr().out
+
+
+def test_reserved_space_blocks(capsys: pytest.CaptureFixture[str]) -> None:
+    assert acquire("one", "7") == 0
+    assert acquire("two", "4") == 4
+    output = capsys.readouterr().out
+    assert "available_gib=10.000" in output and "reserved_gib=7.000" in output
+    assert "ACTIVE one need_gib=7.0" in output
+
+
+def test_active_count_blocks() -> None:
+    assert acquire("one") == 0
+    assert acquire("two") == 0
+    assert acquire("three") == 4
+
+
+def test_duplicate_even_when_expired(tmp_path: Path) -> None:
+    assert acquire("one") == 0
+    p = tmp_path / "one.json"
+    data = json.loads(p.read_text())
+    data["expires_at"] = "2000-01-01T00:00:00+08:00"
+    p.write_text(json.dumps(data))
+    assert acquire("one") == 3
+
+
+def test_expired_and_missing_pid_do_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert acquire("expired", "9") == 0
+    p = tmp_path / "expired.json"
+    data = json.loads(p.read_text())
+    data["expires_at"] = "2000-01-01T00:00:00+08:00"
+    p.write_text(json.dumps(data))
+    assert acquire("gone", "9", "--pid", "123456") == 0
+
+    def gone(pid: int, signal: int) -> None:
+        assert (pid, signal) == (123456, 0)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(lease.os, "kill", gone)
+    assert acquire("new", "10") == 0
+    assert lease.main(["status"]) == 0
+    output = capsys.readouterr().out
+    assert "EXPIRED expired" in output and "PID_GONE gone" in output
+    assert (tmp_path / "expired.json").exists() and (tmp_path / "gone.json").exists()
+
+
+def test_release_allows_reacquire() -> None:
+    assert acquire("one") == 0
+    assert lease.main(["release", "--code", "one"]) == 0
+    assert acquire("one") == 0
+
+
+def test_concurrent_acquisitions_cannot_oversubscribe() -> None:
+    def run_job(i: int) -> int:
+        return acquire(f"job-{i}", "6")
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(run_job, range(8)))
+    assert results.count(0) == 1
+    assert results.count(4) == 7
+
+
+def test_invalid_lease_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "bad.json").write_text("{")
+    assert acquire("new") == 1
+    assert not (tmp_path / "new.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("available_bytes", "expected_rc", "expected_shortfall"),
+    [
+        (0, 4, lease.GIB),
+        (lease.GIB, 0, 0),
+        (lease.GIB - 1, 4, 1),
+        (lease.GIB + 1, 0, 0),
+    ],
+)
+def test_preview_byte_boundaries_are_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    available_bytes: int,
+    expected_rc: int,
+    expected_shortfall: int,
+) -> None:
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: available_bytes)
+    before = file_snapshot(tmp_path)
+
+    assert preview("new", "1") == expected_rc
+
+    output = capsys.readouterr().out
+    assert f"available_bytes={available_bytes}" in output
+    assert f"insufficient_bytes={expected_shortfall}" in output
+    assert "active_count=0 max_heavy=2" in output
+    assert "snapshot=INSTANTANEOUS_NOT_RESERVED" in output
+    assert file_snapshot(tmp_path) == before
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_preview_missing_root_does_not_create_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "absent"
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(root))
+
+    assert preview("new", "1") == 0
+
+    assert "active_count=0" in capsys.readouterr().out
+    assert not root.exists()
+
+
+def test_preview_reports_active_reservations_and_parallel_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_lease(tmp_path, "active", 1)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 2 * lease.GIB)
+    before = file_snapshot(tmp_path)
+
+    assert preview("new", "1") == 0
+    output = capsys.readouterr().out
+    assert f"reserved_bytes={lease.GIB}" in output
+    assert f"remaining_bytes={lease.GIB}" in output
+    assert "active_count=1 max_heavy=2 reason=AVAILABLE" in output
+    assert file_snapshot(tmp_path) == before
+
+    assert preview("new", "1", "--max-heavy", "1") == 4
+    assert "reason=MAX_PARALLEL" in capsys.readouterr().out
+    assert file_snapshot(tmp_path) == before
+
+
+def test_preview_warns_for_expired_and_pid_gone_without_releasing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expired = write_lease(
+        tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00"
+    )
+    gone = write_lease(tmp_path, "gone", pid=123456)
+
+    def missing_pid(pid: int, signal: int) -> None:
+        assert (pid, signal) == (123456, 0)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(lease.os, "kill", missing_pid)
+    before = file_snapshot(tmp_path)
+
+    assert preview("new", "1") == 0
+
+    output = capsys.readouterr().out
+    assert "MANUAL_CONFIRMATION_REQUIRED expired state=EXPIRED" in output
+    assert "MANUAL_CONFIRMATION_REQUIRED gone state=PID_GONE" in output
+    assert "active_count=0 max_heavy=2 reason=AVAILABLE" in output
+    assert file_snapshot(tmp_path) == before
+    assert expired.exists() and gone.exists()
+
+
+def test_preview_same_name_returns_duplicate_even_when_expired(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "same", expires_at="2025-12-31T23:59:59+08:00")
+    before = file_snapshot(tmp_path)
+
+    assert preview("same", "1") == 3
+
+    output = capsys.readouterr().out
+    assert "reason=DUPLICATE_NAME" in output
+    assert "MANUAL_CONFIRMATION_REQUIRED same state=EXPIRED" in output
+    assert file_snapshot(tmp_path) == before
+
+
+def test_preview_corrupt_input_fails_closed_without_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text("{", encoding="utf-8")
+    before = file_snapshot(tmp_path)
+
+    assert preview("new", "1") == 1
+
+    assert "ERROR" in capsys.readouterr().err
+    assert file_snapshot(tmp_path) == before
+
+
+def test_preview_root_disappearing_during_read_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def disappear(root: Path) -> list[lease.Lease]:
+        root.rmdir()
+        return []
+
+    monkeypatch.setattr(lease, "_read_leases", disappear)
+
+    assert preview("new", "1") == 1
+
+    assert "ERROR" in capsys.readouterr().err
+    assert not tmp_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("available_bytes", "seed_active", "need", "max_heavy", "expected_rc"),
+    [
+        (0, 0, "1", 2, 4),
+        (lease.GIB, 0, "1", 2, 0),
+        (lease.GIB - 1, 0, "1", 2, 4),
+        (2 * lease.GIB, 1, "1", 2, 0),
+        (2 * lease.GIB - 1, 1, "1", 2, 4),
+        (2 * lease.GIB, 1, "1", 1, 4),
+    ],
+)
+def test_preview_and_acquire_share_capacity_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    available_bytes: int,
+    seed_active: int,
+    need: str,
+    max_heavy: int,
+    expected_rc: int,
+) -> None:
+    preview_root = tmp_path / "preview"
+    acquire_root = tmp_path / "acquire"
+    preview_root.mkdir()
+    acquire_root.mkdir()
+    for root in (preview_root, acquire_root):
+        for index in range(seed_active):
+            write_lease(root, f"active-{index}", 1)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: available_bytes)
+
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(preview_root))
+    preview_before = file_snapshot(preview_root)
+    preview_rc = lease.main(
+        ["preview", "--code", "new", "--need-gib", need, "--max-heavy", str(max_heavy)]
+    )
+    assert file_snapshot(preview_root) == preview_before
+
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(acquire_root))
+    acquire_rc = lease.main(
+        ["acquire", "--code", "new", "--need-gib", need, "--max-heavy", str(max_heavy)]
+    )
+
+    assert preview_rc == acquire_rc == expected_rc
+
+
+def test_acquire_refuses_when_space_changes_after_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    available = lease.GIB
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: available)
+    assert preview("new", "1") == 0
+    assert "reason=AVAILABLE" in capsys.readouterr().out
+
+    available = lease.GIB - 1
+    assert acquire("new", "1") == 4
+    assert not (tmp_path / "new.json").exists()
+    assert "BLOCKED" in capsys.readouterr().out
+
+
+def test_permission_denied_pid_is_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(pid: int, signal: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", denied)
+    assert acquire("one", "9", "--pid", "99") == 0
+    assert acquire("two", "2") == 4

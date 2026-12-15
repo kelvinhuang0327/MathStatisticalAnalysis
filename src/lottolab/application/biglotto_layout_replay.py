@@ -1,10 +1,10 @@
-"""Causal Big Lotto replay wrappers for the ranked-prize structural variants."""
+"""Causal Big Lotto replay wrappers for official-prize structural variants."""
 
 from __future__ import annotations
 
 from typing import ClassVar
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_RANKED_PRIZE
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE
 from lottolab.application.biglotto_structural_variants import (
     structural_strategy_id,
     structural_variant,
@@ -48,7 +48,7 @@ class BigLottoLayoutAdapter(PortfolioBetAdapter):
         self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
     ) -> tuple[tuple[int, ...], ...]:
         tickets = self._parent.get_bets(history, lottery_type)
-        return structural_variant(self.parent_strategy_id, tickets, OFFICIAL_RANKED_PRIZE).tickets
+        return structural_variant(self.parent_strategy_id, tickets, OFFICIAL_ANY_PRIZE).tickets
 
 
 class BigLottoAutoDiscoveryLayoutAdapter(BigLottoLayoutAdapter):

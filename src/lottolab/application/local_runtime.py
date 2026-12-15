@@ -36,6 +36,8 @@ _FORBIDDEN_ROUTE_WORDS = (
 )
 _ALLOWED_OPENAPI_OPERATIONS = {
     "/api/health": frozenset({"get"}),
+    "/api/experiment-results": frozenset({"get"}),
+    "/api/experiment-results/ranking-exclusions": frozenset({"post"}),
     "/api/b649/canonical-forecast/current": frozenset({"get"}),
     "/api/b649/native-forecast/current": frozenset({"get"}),
     "/api/v1/b649/sealed-084-replays/status": frozenset({"get"}),

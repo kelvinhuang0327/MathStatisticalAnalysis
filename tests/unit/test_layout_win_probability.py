@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from fractions import Fraction
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -9,10 +12,11 @@ from lottolab.application.layout_win_probability import (
     big_lotto_proven_optimum,
     layout_win_probability,
 )
+from lottolab.research.other_lottery_bounds_r1 import POWER, T539
 
 
 def test_proven_optima_match_the_best_known_layouts() -> None:
-    proven_max = {"BIG_LOTTO": 10, "DAILY_539": 7, "POWER_LOTTO": 6}
+    proven_max = {"BIG_LOTTO": 10, "DAILY_539": 10, "POWER_LOTTO": 8}
     for lottery in LOTTERIES:
         for ticket_count in range(1, proven_max[lottery] + 1):
             result = layout_win_probability(lottery, ticket_count)
@@ -37,10 +41,6 @@ def test_big_lotto_optima_are_the_certified_outcome_counts() -> None:
         ("BIG_LOTTO", 11, Fraction(839067, 2603048)),
         ("BIG_LOTTO", 12, Fraction(35220589, 100217348)),
         ("BIG_LOTTO", 34, Fraction(596724805, 601304088)),
-        ("DAILY_539", 8, Fraction(444844, 575757)),
-        ("DAILY_539", 10, Fraction(551155, 575757)),
-        ("POWER_LOTTO", 7, Fraction(8163101, 11042724)),
-        ("POWER_LOTTO", 9, Fraction(5875, 6216)),
     ],
 )
 def test_upper_bounds_come_from_the_chained_certificates(
@@ -52,13 +52,67 @@ def test_upper_bounds_come_from_the_chained_certificates(
 
 
 def test_best_known_never_exceeds_the_upper_bound() -> None:
-    bounded = {"BIG_LOTTO": range(11, 26), "DAILY_539": range(8, 11), "POWER_LOTTO": range(7, 10)}
-    for lottery, ticket_counts in bounded.items():
-        for ticket_count in ticket_counts:
-            result = layout_win_probability(lottery, ticket_count)  # type: ignore[arg-type]
-            assert result.best_known is not None
-            assert result.gap is not None
-            assert result.gap > 0
+    # Outside these ranges there is no certified ceiling to compare.
+    counts = {"BIG_LOTTO": 34, "DAILY_539": 10, "POWER_LOTTO": 9}
+    for lottery in LOTTERIES:
+        for ticket_count in range(1, counts[lottery] + 1):
+            result = layout_win_probability(lottery, ticket_count)
+            if result.best_known is not None and result.ceiling is not None:
+                assert result.best_known <= result.ceiling
+
+
+@pytest.mark.parametrize(
+    ("lottery", "ticket_count", "ceiling", "best", "kind"),
+    [
+        ("DAILY_539", 8, Fraction(432632, 575757), Fraction(432632, 575757), "PROVEN_OPTIMUM"),
+        ("DAILY_539", 9, Fraction(150244, 191919), Fraction(150244, 191919), "PROVEN_OPTIMUM"),
+        ("DAILY_539", 10, Fraction(156697, 191919), Fraction(156697, 191919), "PROVEN_OPTIMUM"),
+        (
+            "POWER_LOTTO", 7, Fraction(1319525, 1840454), Fraction(1319525, 1840454),
+            "PROVEN_OPTIMUM",
+        ),
+        ("POWER_LOTTO", 8, Fraction(725988, 920227), Fraction(725988, 920227), "PROVEN_OPTIMUM"),
+        ("POWER_LOTTO", 9, Fraction(2610143, 3155064), Fraction(1292633, 1577532), "UPPER_BOUND"),
+    ],
+)
+def test_certified_other_ceilings(
+    lottery: str, ticket_count: int, ceiling: Fraction, best: Fraction, kind: str
+) -> None:
+    result = layout_win_probability(lottery, ticket_count)  # type: ignore[arg-type]
+    assert (result.ceiling, result.best_known, result.ceiling_kind) == (ceiling, best, kind)
+    assert result.gap == ceiling - best
+    if kind == "PROVEN_OPTIMUM":
+        assert result.gap == 0
+    else:
+        assert ceiling > best
+
+
+def test_certified_ceilings_match_frozen_certificate_values() -> None:
+    root = Path(__file__).resolve().parents[2] / "docs/research/matrix-native-results"
+
+    def certificate(name: str) -> dict[str, Any]:
+        return cast(dict[str, Any], json.loads((root / name).read_text(encoding="utf-8")))
+
+    t539 = certificate("t539-k8-k10-exhaustive-optimum-r1.json")["payload"]["counts"]
+    for count in (8, 10):
+        assert layout_win_probability("DAILY_539", count).ceiling == Fraction(
+            t539[str(count)]["optimum_probability"]
+        )
+    t539_k9 = certificate("t539-k9-exhaustive-optimum-r1.json")["payload"]
+    assert layout_win_probability("DAILY_539", 9).ceiling == Fraction(
+        t539_k9["optimum_probability"]
+    )
+    power = certificate("p638-k7-k9-optimality-r1.json")
+    for count in (7, 8):
+        assert layout_win_probability("POWER_LOTTO", count).ceiling == Fraction(
+            power[f"k{count}"]["optimum_probability"]
+        )
+    tree = certificate("p638-k9-tree-bound-r1.json")
+    result = layout_win_probability("POWER_LOTTO", 9)
+    assert result.ceiling == Fraction(tree["bound"]["probability"])
+    assert result.best_known == Fraction(tree["catalog"]["probability"])
+    assert result.best_known == Fraction(power["k9"]["catalog_probability"])
+    assert (T539.max_disjoint, POWER.max_disjoint) == (7, 6)
 
 
 def test_counts_without_a_layout_or_a_bound_report_none() -> None:

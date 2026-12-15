@@ -61,10 +61,26 @@ function nonNegativeCount(value: unknown): number {
 }
 
 export async function fetchOfficialRanking(lottery: LotteryType, window: RankingWindow): Promise<OfficialRankingResponse> {
-  const query = new URLSearchParams({ lottery_type: lottery, window })
+  const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
   const response = await fetch(`/api/v1/replay-backfill/official-ranking?${query}`)
   if (!response.ok) throw new Error(`正式庫排行載入失敗（${response.status}）`)
   const payload = await response.json() as OfficialRankingResponse
+  const exclusions = (payload.excluded_items ?? []).flatMap((row) => {
+    const reason = row.ranking_exclusion_reason
+    return reason === null || reason === undefined
+      ? []
+      : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
+  })
+  if (exclusions.length > 0) {
+    const saved = await fetch('/api/experiment-results/ranking-exclusions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: exclusions }),
+    })
+    if (!saved.ok) {
+      throw new Error(`排行排除紀錄寫入實驗結果區失敗（${saved.status}）`)
+    }
+  }
   return {
     ...payload,
     run_diagnostics: payload.run_diagnostics ?? [],

@@ -457,6 +457,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "merged_into",
         "zero_predictive_gain",
         "unknown_reason",
+        "ranking_exclusion_reason",
         "rank",
     }
     assert readonly_store.read_only is True

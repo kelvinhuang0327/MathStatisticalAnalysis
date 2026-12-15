@@ -14,14 +14,17 @@
 
 ## 工作方式
 
-- 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、開 PR、回報。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。
+- 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。
+- 純資料任務（回放、建暫存庫、入庫準備）不開 PR、不推空提交；交付物是 .task-data/_scratch 下的暫存 DB、驗收結果，以及給 Owner 執行的 tools/msa_merge.py 指令。
 - 新 worktree 一律建在主 checkout 外的 `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/<名稱>`。主 checkout 內已有 102 個（`.task-worktrees` 47、`.task-data` 35、`.worktrees` 11、`.claude` 5、`.fable` 2、`build` 2），不得增加；既有 worktree 只能用 `tools/msa_delete.py` 處理。
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
+- PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；主 checkout 落後時，官方指令會拒絕寫入。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
+- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，退出 4 就回報 BLOCKED；結束或停下時 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
-- 開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。驗收未過時保持 Draft，標題加上「[驗收未完成]」。
+- 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
 - 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
@@ -54,7 +57,9 @@ msa_start() (
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
 2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
+   - 有未提交或未推送改動的 worktree，用 `tools/msa_worktree_salvage.py` 先保存再移除（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）。
    - 以下路徑一律不動：正式排程 launchd `com.lottolab.b649-goalc-r1` 和它的 worktree `B649_PRODUCTION_56c9715c…`、`~/Library/Application Support/LottoLab/`、`/Users/kelvin/VibeCoding-WorkSpace/.task-data/*_OPERATIONAL_PREDICTION_LOOP_R1/`、產品程式有引用的專案外路徑、`data/` 和所有備份。例外：msa_merge 寫入前建立的 APFS clone 備份只保留最新一份，較舊的用 tools/msa_backup_retention.py（預設預覽；--execute 由 Owner 在終端機輸入 y）處理。
+   - 窄例外：`data/databases/legacy/`、`imported/`、`backups/` 中，本機 SHA-256 等於雲端 SHA256SUMS、雲端物件大小／雜湊相符、無引用且未被開啟的檔，可用 `tools/msa_cloud_verified_delete.py`（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）移到 Trash；msa_merge 最新 clone 與其他 `data/` 路徑照舊不動。
    - 主 checkout 不准執行 `git clean -x` 或 `git clean -X`。
 3. **實驗與正式分開**：實驗結果和正式結果分開存放、分開顯示。同一個策略重跑時，用同一個識別碼覆寫。這道護欄生效之前，實驗結果只寫進 `_scratch`。
 4. **封存保留期**：
@@ -66,6 +71,7 @@ msa_start() (
 
 ## 環境
 
+- 未經 Owner 明示，不得修改測試釘住的凍結基準雜湊、挑選期終點、保留期邊界、統計門檻或安全護欄；測試失敗時修程式，不改這些斷言。
 - Python 一律用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python`（3.13）。系統的 `python3` 是 3.9，不要用。
 - zsh 指令包裝器不要對 `status`、`path` 賦值；結束碼存成 `rc`。
 - 只讀 Git 狀態時用 `git --no-optional-locks -c core.fsmonitor=false status`。
@@ -84,6 +90,7 @@ msa_start() (
 
 - 正式庫放在主 checkout 的 `data/`，只有 G1 可以寫。雲端備份和還原的做法見 `data/databases/CLOUD_BACKUP_RESTORE.md`。
 - 任務產生的資料庫和暫存檔，放在 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/<名稱>/`。名稱不能含 `B649`（不分大小寫），路徑裡不能有叫 `LotteryNew` 的目錄。產品程式只放行這個子目錄。
+- 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，並在回報附上 `msa_delete` 指令。
 - 不在專案外建新資料。專案外現有的路徑，沒有發布計畫就不搬。
 
 ## 舊規則

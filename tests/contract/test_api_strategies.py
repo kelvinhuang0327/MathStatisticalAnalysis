@@ -294,6 +294,8 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
     }
     assert operations == {
         ("get", "/api/health"),
+        ("get", "/api/experiment-results"),
+        ("post", "/api/experiment-results/ranking-exclusions"),
         ("get", "/api/b649/canonical-forecast/current"),
         ("get", "/api/b649/native-forecast/current"),
         ("get", "/api/v1/b649/sealed-084-replays/status"),
@@ -464,7 +466,7 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
         ("get", "/api/v1/research/backtests/identity-crosswalk"),
         ("get", "/api/v1/replay-strategy-inventory"),
     }
-    assert len(operations) == 98
+    assert len(operations) == 100
 
 
 def test_replay_ranking_openapi_requires_exact_persisted_scoring_sha() -> None:

@@ -36,6 +36,12 @@ it('resets the ticket filter when lottery or window changes', async () => {
   const fetchMock = vi.fn(async (url: string) => ({
     ok: true,
     json: async () => ({
+      eligibility_summary: {
+        strategy_versions: 4,
+        included: 2,
+        excluded: 2,
+        excluded_by_reason: { NO_MANIFEST: 1, CUTOFF_UNKNOWN: 1, SOURCE_UNKNOWN: 0 },
+      },
       items: url.includes('POWER_LOTTO')
         ? [row('power-2', 2), row('power-5', 5)]
         : [row('big-2', 2), row('big-30', 30)],
@@ -47,6 +53,8 @@ it('resets the ticket filter when lottery or window changes', async () => {
   const window = wrapper.get('[data-testid="official-window"]')
   const ticket = wrapper.get('select:not([data-testid])')
   await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('排除 2 個')
+  expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('無 manifest 1')
 
   await ticket.setValue('30')
   expect(wrapper.findAll('tbody tr')).toHaveLength(1)
@@ -63,6 +71,49 @@ it('resets the ticket filter when lottery or window changes', async () => {
   await flushPromises()
   expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
   expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+})
+
+it('imports excluded ranking records into the separate experiment results store', async () => {
+  const requests: Array<[string, RequestInit | undefined]> = []
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    requests.push([url, init])
+    if (url === '/api/experiment-results/ranking-exclusions') {
+      return { ok: true, json: async () => ({ written: 1 }) } as Response
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        eligibility_summary: {
+          strategy_versions: 1,
+          included: 0,
+          excluded: 1,
+          excluded_by_reason: { NO_MANIFEST: 0, CUTOFF_UNKNOWN: 0, SOURCE_UNKNOWN: 1 },
+        },
+        items: [],
+        excluded_items: [{
+          strategy_id: 'unknown-source',
+          strategy_version: 'v0.5',
+          run_id: 'replay-run',
+          ranking_exclusion_reason: 'SOURCE_UNKNOWN',
+        }],
+      }),
+    } as Response
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(requests[0]?.[0]).toContain('include_excluded=true')
+  const persistCall = requests.find(([url]) => url === '/api/experiment-results/ranking-exclusions')
+  expect(persistCall?.[1]?.method).toBe('POST')
+  const body = JSON.parse(String(persistCall?.[1]?.body)) as { items: Array<Record<string, unknown>> }
+  expect(body.items[0]).toMatchObject({
+    strategy_id: 'unknown-source',
+    strategy_version: 'v0.5',
+    lottery_type: 'BIG_LOTTO',
+    evaluation_window: 'RECENT_300',
+    exclusion_reason: 'SOURCE_UNKNOWN',
+  })
 })
 
 it('switches lottery and window and displays Power Lotto success-rate results', async () => {
@@ -93,6 +144,7 @@ it('switches lottery and window and displays Power Lotto success-rate results', 
     'UNKNOWN',
     'UNKNOWN',
   ])
+  expect(wrapper.get('[data-testid="gain-fallback"]').text()).toContain('照舊看「成功率 vs 基準」')
 })
 
 it('does not display zero successes when a cohort has no evaluated periods', async () => {
@@ -169,11 +221,39 @@ it('shows exact expectation and both gains, using UNKNOWN for null values', asyn
   await flushPromises()
 
   expect(wrapper.get('thead').text()).toContain('精確期望')
-  expect(wrapper.get('thead').text()).toContain('排法增益')
+  expect(wrapper.get('thead').text()).toContain('結構增益')
   expect(wrapper.get('thead').text()).toContain('預測增益')
+  expect(wrapper.get('thead').text()).not.toContain('排法增益')
   const rows = wrapper.findAll('tbody tr')
   expect(rows[0]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['42.00%', '7.00 pp', '13.00 pp'])
   expect(rows[1]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN', 'UNKNOWN'])
+  expect(rows[1]?.findAll('td').slice(13, 16).map(cell => cell.text())).toEqual(['55.00%', '35.00%', '20.00 pp'])
+  expect(wrapper.get('[data-testid="gain-fallback"]').text()).toBe('1 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。')
+})
+
+it('shows both gain columns for every Big Lotto row with #689 hand-checked values and no fallback note', async () => {
+  // PR #689: 5-ticket zone balance layout, 345/2092 hits, exact 547495/3579191, random 14.5471%.
+  const exact = 547495 / 3579191
+  const rate = 345 / 2092
+  const baseline = 0.14547073573011
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ items: [{
+      strategy_id: 'zone_balance_layout', strategy_name: 'zone balance', registered: true,
+      strategy_version: 'v1', execution_version: 'e1', dataset_identity: 'd1', run_id: 'r',
+      scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0,
+      ticket_count: 5, target_ids: ['1'], start_date: '2007-01-01', end_date: '2026-01-01',
+      successes: 345, evaluated: 2092, missing: 0, unknown: 0, failed_count: 0, not_eligible_count: 0,
+      rate, baseline, delta: rate - baseline, exact_expectation: exact,
+      structural_gain: exact - baseline, predictive_gain: rate - exact, unknown_reason: null, rank: 1,
+    }] }),
+  } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const headers = wrapper.findAll('thead th').map(cell => cell.text())
+  expect(headers.slice(16, 19)).toEqual(['精確期望', '結構增益', '預測增益'])
+  expect(wrapper.get('tbody tr').findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['15.30%', '0.75 pp', '1.19 pp'])
+  expect(wrapper.find('[data-testid="gain-fallback"]').exists()).toBe(false)
 })
 
 it('shows read-only reliability columns without changing the server rank order', async () => {

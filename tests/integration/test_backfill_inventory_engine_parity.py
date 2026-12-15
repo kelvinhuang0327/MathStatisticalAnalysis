@@ -105,11 +105,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
     assert other_lottery_layouts <= exposed
-    assert len(expected_new_identities) == 26
+    assert len(expected_new_identities) == 165
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 26
-    assert len(expected_new_identities & set(engine)) == 26
+    assert len(expected_new_identities & exposed) == 165
+    assert len(expected_new_identities & set(engine)) == 165
     assert len(exposed) == 211 + len(expected_new_identities) + len(other_lottery_layouts)
     assert len(exposed - expected_new_identities - other_lottery_layouts) == 211
     for identity, binding in engine.items():

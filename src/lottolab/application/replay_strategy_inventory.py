@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.biglotto_selection_layout import BigLottoSelectionLayout
 from lottolab.application.historical_replay_adapters import (
     BigLottoReplayAdapter,
     Daily539ReplayAdapter,
@@ -949,6 +950,11 @@ def _add_replay_binding_item(
             status="UNREGISTERED_REPLAY_ADAPTER",
         ),
         adapter_mapping=adapter_mapping,
+        native_ticket_count=(
+            strategy.native_ticket_count
+            if isinstance(binding.implementation, BigLottoSelectionLayout)
+            else None
+        ),
         source_statuses=("UNREGISTERED_REPLAY_ADAPTER",),
     )
 

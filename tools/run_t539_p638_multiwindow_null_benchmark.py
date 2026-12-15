@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.multiwindow_success_windows import (
     MultiWindowAnalysis,
     MultiWindowSuccessResultsUnavailableError,
@@ -99,6 +100,19 @@ def _load_analysis(database: Path, lottery_type: str, run_id: str) -> MultiWindo
         raise MultiWindowSuccessResultsUnavailableError(
             f"{lottery_type} run was not found: {run_id}"
         )
+    # Research benchmark: archived target outcomes are experiment reads, so a
+    # run covering holdout or deferred targets is refused (AGENTS.md 封存保留期).
+    guard_draw_read(
+        lottery_type,
+        [
+            draw
+            for strategy in source.strategies
+            for observation in strategy.observations
+            for draw in (observation.target_id, observation.cutoff_draw_id)
+            if draw is not None
+        ],
+        entry_point="tools/run_t539_p638_multiwindow_null_benchmark.py",
+    )
     return analyze_multiwindow_success_windows(source)
 
 

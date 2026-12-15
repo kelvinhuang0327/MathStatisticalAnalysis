@@ -148,9 +148,22 @@ def load_spec(path: Path) -> Cohort:
         if pair_id in names:
             raise ValueError("duplicate pair_id")
         names.add(pair_id)
-        ticket_count = item.get("expected_ticket_count")
-        if type(ticket_count) is not int or ticket_count < 1:
-            raise ValueError(f"pairs[{index}].expected_ticket_count must be a positive integer")
+        raw_counts = item.get("expected_ticket_counts_by_target")
+        if type(raw_counts) is not dict:
+            raise ValueError(
+                f"pairs[{index}].expected_ticket_counts_by_target must map every target to K"
+            )
+        counts = cast(dict[str, object], raw_counts)
+        if set(counts) != {draw_id for draw_id, _ in periods}:
+            raise ValueError(
+                f"pairs[{index}].expected_ticket_counts_by_target must match the exact cohort"
+            )
+        ticket_counts: dict[str, int] = {}
+        for draw_id, _ in periods:
+            count = counts[draw_id]
+            if type(count) is not int or count < 1:
+                raise ValueError(f"pairs[{index}] has invalid K for draw {draw_id}")
+            ticket_counts[draw_id] = count
         sides: dict[str, dict[str, str]] = {}
         for side in ("left", "right"):
             value_object = item.get(side)
@@ -168,7 +181,13 @@ def load_spec(path: Path) -> Cohort:
             }
         if sides["left"] == sides["right"]:
             raise ValueError("paired sides must have distinct identities")
-        pairs.append({"pair_id": pair_id, "expected_ticket_count": ticket_count, **sides})
+        pairs.append(
+            {
+                "pair_id": pair_id,
+                "expected_ticket_counts_by_target": ticket_counts,
+                **sides,
+            }
+        )
     return Cohort(
         lottery,
         execution,
@@ -233,6 +252,7 @@ def _metric(wins: int, evaluated: int, expected: int) -> dict[str, Any]:
         "expected_periods": expected,
         "success_rate": wins / evaluated if evaluated else None,
         "coverage_rate": evaluated / expected if expected else None,
+        "confirmed_successes_per_expected_period": wins / expected if expected else None,
     }
 
 
@@ -249,6 +269,70 @@ def _paired(left: list[bool], right: list[bool]) -> dict[str, int | float | None
         "neither": neither,
         "paired_success_difference": (left_only - right_only) / n if n else None,
     }
+
+
+def _new_k_aggregate() -> dict[str, Any]:
+    return {
+        "expected_pair_periods": 0,
+        "sides": {
+            side: {
+                method: {"successes": 0, "evaluated_periods": 0, "expected_periods": 0}
+                for method in ("current_any_prize", "historical_era_award")
+            }
+            for side in ("left", "right")
+        },
+        "paired": {
+            method: {
+                "left_only": 0,
+                "right_only": 0,
+                "both": 0,
+                "neither": 0,
+                "evaluable_periods": 0,
+            }
+            for method in ("current_any_prize", "historical_era_award")
+        },
+    }
+
+
+def _finish_k_aggregate(raw: dict[str, Any]) -> dict[str, Any]:
+    paired: dict[str, Any] = {}
+    for method, counts in raw["paired"].items():
+        n = counts["evaluable_periods"]
+        paired[method] = {
+            **counts,
+            "paired_success_difference": (
+                (counts["left_only"] - counts["right_only"]) / n if n else None
+            ),
+        }
+    return {
+        "expected_pair_periods": raw["expected_pair_periods"],
+        "sides": {
+            side: {
+                method: _metric(
+                    counts["successes"],
+                    counts["evaluated_periods"],
+                    counts["expected_periods"],
+                )
+                for method, counts in methods.items()
+            }
+            for side, methods in raw["sides"].items()
+        },
+        "paired": paired,
+    }
+
+
+def _sum_k_aggregates(values: list[dict[str, Any]]) -> dict[str, Any]:
+    total = _new_k_aggregate()
+    for value in values:
+        total["expected_pair_periods"] += value["expected_pair_periods"]
+        for side in ("left", "right"):
+            for method in ("current_any_prize", "historical_era_award"):
+                for metric in ("successes", "evaluated_periods", "expected_periods"):
+                    total["sides"][side][method][metric] += value["sides"][side][method][metric]
+        for method in ("current_any_prize", "historical_era_award"):
+            for metric in ("left_only", "right_only", "both", "neither", "evaluable_periods"):
+                total["paired"][method][metric] += value["paired"][method][metric]
+    return total
 
 
 def _eligible_cutoff(
@@ -286,6 +370,7 @@ def _read_side(
     periods: dict[str, dict[str, Any]] = {}
     missing: Counter[str] = Counter()
     missing_ids: dict[str, list[str]] = {}
+    identity_variants: dict[str, list[dict[str, str]]] = {}
     for draw_id, draw_date in cohort.periods:
         rows = connection.execute(
             "SELECT c.cell_identity,c.strategy_id,c.strategy_version,c.execution_version,"
@@ -307,7 +392,35 @@ def _read_side(
             ),
         ).fetchall()
         if len(rows) != 1:
-            status = "MISSING" if not rows else "DUPLICATE_SIX_KEY"
+            variants: list[dict[str, str]] = []
+            if not rows:
+                variants = [
+                    {
+                        "strategy_version": str(row[0]),
+                        "execution_version": str(row[1]),
+                        "dataset_identity": str(row[2]),
+                    }
+                    for row in connection.execute(
+                        "SELECT c.strategy_version,c.execution_version,c.dataset_identity "
+                        "FROM replay_backfill_cells c JOIN replay_backfill_run_cells rc "
+                        "ON rc.cell_identity=c.cell_identity WHERE rc.run_id=? "
+                        "AND c.lottery_type=? AND c.strategy_id=? AND c.target_draw_id=? "
+                        "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                        "AND CAST(c.target_draw_id AS INTEGER)<=?",
+                        (
+                            identity["run_id"],
+                            cohort.lottery_type,
+                            identity["strategy_id"],
+                            draw_id,
+                            cohort.selection_end_draw_id,
+                        ),
+                    ).fetchall()
+                ]
+                status = "IDENTITY_MISMATCH" if variants else "MISSING"
+                if variants:
+                    identity_variants[draw_id] = variants
+            else:
+                status = "DUPLICATE_SIX_KEY"
             missing[status] += 1
             missing_ids.setdefault(status, []).append(draw_id)
             periods[draw_id] = {
@@ -438,7 +551,7 @@ def _read_side(
             "WHERE cell_identity=? ORDER BY ticket_position",
             (cell_id,),
         ).fetchall()
-        expected_k = pair["expected_ticket_count"]
+        expected_k = pair["expected_ticket_counts_by_target"][draw_id]
         if len(ticket_rows) != expected_k or [row[0] for row in ticket_rows] != list(
             range(1, expected_k + 1)
         ):
@@ -520,6 +633,8 @@ def _read_side(
             cohort.selection_end_draw_id,
         ),
     ).fetchall()
+    for draw_id, expected_k in pair["expected_ticket_counts_by_target"].items():
+        periods[draw_id]["expected_ticket_count"] = expected_k
     expected_ids = {draw_id for draw_id, _ in cohort.periods}
     outside_ids = sorted({str(row[0]) for row in linked if str(row[0]) not in expected_ids})
     return {
@@ -527,6 +642,7 @@ def _read_side(
         "non_evaluable_statuses": dict(sorted(missing.items())),
         "non_evaluable_draw_ids": {key: value for key, value in sorted(missing_ids.items())},
         "out_of_cohort_draw_ids": outside_ids,
+        "identity_mismatch_variants": identity_variants,
     }
 
 
@@ -534,6 +650,7 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
     connection.execute("PRAGMA query_only=ON")
     connection.execute("BEGIN")
     pair_rows: list[dict[str, Any]] = []
+    aggregate_by_k: dict[int, dict[str, Any]] = {}
     try:
         validate_schema(connection)
         expected_runs = {
@@ -556,8 +673,21 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
             pair_exclusions: Counter[str] = Counter()
             pair_exclusion_ids: dict[str, list[str]] = {}
             for draw_id, _ in cohort.periods:
+                ticket_count = pair["expected_ticket_counts_by_target"][draw_id]
+                bucket = aggregate_by_k.setdefault(ticket_count, _new_k_aggregate())
+                bucket["expected_pair_periods"] += 1
                 left_period = sides["left"]["periods"][draw_id]
                 right_period = sides["right"]["periods"][draw_id]
+                for side, period in (("left", left_period), ("right", right_period)):
+                    for method, success_key in (
+                        ("current_any_prize", "success_current"),
+                        ("historical_era_award", "success_historical"),
+                    ):
+                        counts = bucket["sides"][side][method]
+                        counts["expected_periods"] += 1
+                        if period["status"] == "EVALUATED":
+                            counts["evaluated_periods"] += 1
+                            counts["successes"] += int(period[success_key])
                 if left_period["status"] != "EVALUATED" or right_period["status"] != "EVALUATED":
                     continue
                 if left_period["target_identity"] != right_period["target_identity"]:
@@ -566,6 +696,22 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
                     reason = "PAIRED_HISTORY_CUTOFF_OR_FINGERPRINT_MISMATCH"
                 else:
                     evaluated.append(draw_id)
+                    for method, success_key in (
+                        ("current_any_prize", "success_current"),
+                        ("historical_era_award", "success_historical"),
+                    ):
+                        pair_counts = bucket["paired"][method]
+                        pair_counts["evaluable_periods"] += 1
+                        left_success = left_period[success_key]
+                        right_success = right_period[success_key]
+                        if left_success and right_success:
+                            pair_counts["both"] += 1
+                        elif left_success:
+                            pair_counts["left_only"] += 1
+                        elif right_success:
+                            pair_counts["right_only"] += 1
+                        else:
+                            pair_counts["neither"] += 1
                     continue
                 pair_exclusions[reason] += 1
                 pair_exclusion_ids.setdefault(reason, []).append(draw_id)
@@ -590,7 +736,23 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
                     ),
                     "non_evaluable_statuses": sides[side]["non_evaluable_statuses"],
                     "non_evaluable_draw_ids": sides[side]["non_evaluable_draw_ids"],
+                    "identity_mismatch_variants": sides[side]["identity_mismatch_variants"],
                     "out_of_cohort_draw_ids": sides[side]["out_of_cohort_draw_ids"],
+                    "expected_ticket_counts_by_target": pair["expected_ticket_counts_by_target"],
+                    "expected_ticket_count_total": sum(
+                        pair["expected_ticket_counts_by_target"].values()
+                    ),
+                    "expected_cost_total_minor_units": (
+                        sum(pair["expected_ticket_counts_by_target"].values())
+                        * cohort.ticket_cost_minor_units
+                    ),
+                    "observed_evaluable_ticket_count": sum(
+                        sides[side]["periods"][draw_id]["ticket_count"] for draw_id in usable
+                    ),
+                    "observed_evaluable_cost_minor_units": (
+                        sum(sides[side]["periods"][draw_id]["ticket_count"] for draw_id in usable)
+                        * cohort.ticket_cost_minor_units
+                    ),
                     "period_results": [
                         {
                             "target_draw_id": draw_id,
@@ -611,6 +773,16 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
                 paired_rows.append(
                     {
                         "target_draw_id": draw_id,
+                        "expected_ticket_count": pair["expected_ticket_counts_by_target"][draw_id],
+                        "strategy_cost_minor_units": (
+                            pair["expected_ticket_counts_by_target"][draw_id]
+                            * cohort.ticket_cost_minor_units
+                        ),
+                        "paired_cost_minor_units": (
+                            2
+                            * pair["expected_ticket_counts_by_target"][draw_id]
+                            * cohort.ticket_cost_minor_units
+                        ),
                         "left_current": sides["left"]["periods"][draw_id]["success_current"],
                         "right_current": sides["right"]["periods"][draw_id]["success_current"],
                         "left_historical": sides["left"]["periods"][draw_id]["success_historical"],
@@ -622,16 +794,34 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
             pair_rows.append(
                 {
                     "pair_id": pair["pair_id"],
-                    "expected_ticket_count": pair["expected_ticket_count"],
+                    "expected_ticket_counts_by_target": pair["expected_ticket_counts_by_target"],
                     "cost_basis": {
                         "currency": cohort.cost_currency,
                         "ticket_cost_minor_units": cohort.ticket_cost_minor_units,
-                        "strategy_cost_per_period_minor_units": (
-                            pair["expected_ticket_count"] * cohort.ticket_cost_minor_units
+                        "per_period": [
+                            {
+                                "target_draw_id": draw_id,
+                                "ticket_count_per_strategy": ticket_count,
+                                "strategy_cost_minor_units": ticket_count
+                                * cohort.ticket_cost_minor_units,
+                                "pair_cost_minor_units": 2
+                                * ticket_count
+                                * cohort.ticket_cost_minor_units,
+                            }
+                            for draw_id, ticket_count in pair[
+                                "expected_ticket_counts_by_target"
+                            ].items()
+                        ],
+                        "expected_ticket_count_per_strategy_total": sum(
+                            pair["expected_ticket_counts_by_target"].values()
                         ),
-                        "pair_cost_per_period_minor_units": (
-                            2 * pair["expected_ticket_count"] * cohort.ticket_cost_minor_units
-                        ),
+                        "strategy_cost_total_minor_units": sum(
+                            pair["expected_ticket_counts_by_target"].values()
+                        )
+                        * cohort.ticket_cost_minor_units,
+                        "pair_cost_total_minor_units": 2
+                        * sum(pair["expected_ticket_counts_by_target"].values())
+                        * cohort.ticket_cost_minor_units,
                         "expected_periods": len(cohort.periods),
                     },
                     "expected_periods": len(cohort.periods),
@@ -648,6 +838,11 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
             )
     finally:
         connection.rollback()
+    finished_by_k = {
+        str(ticket_count): _finish_k_aggregate(bucket)
+        for ticket_count, bucket in sorted(aggregate_by_k.items())
+    }
+    weighted_overall = _finish_k_aggregate(_sum_k_aggregates(list(aggregate_by_k.values())))
     return {
         "status": "READ_ONLY_ANALYSIS_COMPLETE_WITH_GAPS"
         if any(row["paired_evaluable_periods"] != row["expected_periods"] for row in pair_rows)
@@ -668,6 +863,8 @@ def analyze(connection: sqlite3.Connection, cohort: Cohort) -> dict[str, Any]:
             "award_boundary_inclusive_draw_id": BOUNDARY,
         },
         "pairs": pair_rows,
+        "weighted_aggregate_by_ticket_count": finished_by_k,
+        "weighted_aggregate_overall": weighted_overall,
     }
 
 

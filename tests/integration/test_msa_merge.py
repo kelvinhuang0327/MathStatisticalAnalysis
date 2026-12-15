@@ -73,6 +73,80 @@ class MergeCase:
     database_dir: Path
 
 
+def test_terminal_preview_accepts_registered_readonly_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "copy.sqlite3"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE synthetic (id INTEGER)")
+    registered = tmp_path / "registered.sqlite3"
+    registered.write_bytes(target.read_bytes())
+    counter, pages, size = merge._sqlite_header_version(target)
+    sidecar = Path(f"{target}.holder.json")
+    holder = {
+        "holder": "synthetic", "pid": 1, "created_at": "2026-12-15T00:00:00Z",
+        "source_path": str(registered), "source_change_counter": counter,
+        "source_page_count": pages, "source_size_bytes": size,
+    }
+    sidecar.write_text(json.dumps(holder))
+    monkeypatch.setattr(merge, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(merge, "_registered_backfill_database", lambda: registered)
+    def allow_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    def verify_schema(_conn: sqlite3.Connection) -> None:
+        return None
+
+    def empty_plan(_conn: sqlite3.Connection, _path: Path) -> Any:
+        return merge.TerminalEvidencePlan((), ())
+
+    def deny_access(_path: Any, _mode: int) -> bool:
+        return False
+
+    def allow_recovery(_path: Path, _lease: Path | None) -> None:
+        return None
+
+    monkeypatch.setattr(merge, "is_project_scratch_database_boundary", allow_scratch)
+    monkeypatch.setattr(merge, "verify_execution_lineage_schema", verify_schema)
+    monkeypatch.setattr(
+        merge, "plan_terminal_evidence_chains", empty_plan
+    )
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    assert merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target) == 0
+    writable_output = capsys.readouterr().out
+    monkeypatch.setattr(merge.os, "access", deny_access)
+    assert merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target) == 0
+    assert capsys.readouterr().out == writable_output
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    sidecar.unlink()
+    with pytest.raises(ValueError, match="holder"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    sidecar.write_text("{}")
+    with pytest.raises(ValueError, match="holder"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    sidecar.write_text(json.dumps({**holder, "released_at": "2026-12-15T01:00:00Z"}))
+    with pytest.raises(ValueError, match="holder"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    sidecar.write_text(json.dumps({**holder, "source_size_bytes": size + 1}))
+    with pytest.raises(ValueError, match="version"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    sidecar.write_text(json.dumps({**holder, "source_path": str(tmp_path / "other.sqlite3")}))
+    with pytest.raises(ValueError, match="source"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    sidecar.write_text(json.dumps(holder))
+    with pytest.raises(ValueError, match="registered formal database"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=registered)
+    monkeypatch.setattr(merge, "_check_recovery_needed", allow_recovery)
+    with pytest.raises(PermissionError, match="not writable"):
+        merge._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+    journal = Path(f"{target}-journal")
+    journal.touch()
+    with pytest.raises(ValueError, match="sidecars"):
+        merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
+    with pytest.raises(ValueError, match="sidecars"):
+        merge._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+
+
 @pytest.fixture
 def case(monkeypatch: pytest.MonkeyPatch) -> Generator[MergeCase]:
     SCRATCH.mkdir(parents=True, exist_ok=True)

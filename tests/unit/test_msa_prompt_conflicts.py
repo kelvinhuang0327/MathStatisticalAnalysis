@@ -76,6 +76,68 @@ def test_quote_masking_preserves_line_numbers() -> None:
     assert result.findings[0].line == 2
 
 
+def test_two_distinct_actions_in_one_sentence_are_both_reported() -> None:
+    result = scan_text(
+        "prompt.txt",
+        "開 Draft PR，並執行 gh pr ready 725 --undo。",
+    )
+    assert [finding.rule for finding in result.findings] == [
+        "unconditional_draft",
+        "revert_owner_pr_state",
+    ]
+    assert [finding.line for finding in result.findings] == [1, 1]
+
+
+def test_bulleted_instruction_uses_its_own_line_number() -> None:
+    result = scan_text("prompt.txt", "第一行是說明。\n- 開 Draft PR\n")
+    assert len(result.findings) == 1
+    assert result.findings[0].rule == "unconditional_draft"
+    assert result.findings[0].line == 2
+
+
+def test_legal_draft_condition_does_not_hide_following_bullet() -> None:
+    result = scan_text(
+        "prompt.txt",
+        "只有改成功率或排行且真實資料驗收未過的 PR 保持 Draft\n"
+        "- 開 Draft PR\n",
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].rule == "unconditional_draft"
+    assert result.findings[0].line == 2
+
+
+def test_negated_action_does_not_hide_contradictory_following_action() -> None:
+    result = scan_text("prompt.txt", "不要開 Draft PR，但每個 PR 都保持 Draft。")
+    assert len(result.findings) == 1
+    assert result.findings[0].rule == "unconditional_draft"
+    assert result.findings[0].line == 1
+
+
+def test_historical_legal_and_prohibited_instructions_stay_scoped() -> None:
+    result = scan_text(
+        "prompt.txt",
+        "舊版曾要求開一張 base main 的 Draft PR。\n"
+        "只有改成功率或排行且真實資料驗收未過的 PR 保持 Draft。\n"
+        "禁止批次修改其他人的 PR。\n"
+        "開 Draft PR。",
+    )
+    assert len(result.findings) == 1
+    assert result.findings[0].rule == "unconditional_draft"
+    assert result.findings[0].line == 4
+
+
+def test_rule_names_lines_and_order_are_deterministic() -> None:
+    text = "執行 gh pr ready 725 --undo，並開 Draft PR。\n- 批次修改其他 PR。"
+    first = scan_text("prompt.txt", text)
+    second = scan_text("prompt.txt", text)
+    assert first.findings == second.findings
+    assert [(finding.rule, finding.line) for finding in first.findings] == [
+        ("revert_owner_pr_state", 1),
+        ("unconditional_draft", 1),
+        ("bulk_other_pr_mutation", 2),
+    ]
+
+
 def test_input_must_be_explicit_regular_txt_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

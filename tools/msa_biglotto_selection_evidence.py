@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.domain.draws import LotteryType
 from tools import msa_biglotto_selection_batches as batches
@@ -271,6 +272,15 @@ def _load_selection(
             "ORDER BY draw_date,draw_number",
             ("BIG_LOTTO", start_text, end_text, experiment_upper_bound),
         ).fetchall()
+        read_ids = [str(row[0]) for row in rows]
+        guarded_ids = guard_draw_read(
+            LotteryType.BIG_LOTTO.value,
+            read_ids,
+            entry_point="tools/msa_biglotto_selection_evidence.py",
+            mode=DrawReadMode("experiment"),
+        )
+        if guarded_ids != read_ids:
+            raise EvidenceError("holdout read guard changed selection draw identities")
     finally:
         connection.close()
     _finish_db(path, source_hash, sidecars)

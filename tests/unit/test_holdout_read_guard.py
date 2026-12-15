@@ -10,6 +10,7 @@ returning holdout or deferred draws.
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from typing import Any, cast
 
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
+import tools.msa_biglotto_selection_evidence as selection_evidence
 import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
@@ -440,3 +442,37 @@ def test_multiwindow_benchmark_holdout_read_fails(monkeypatch: pytest.MonkeyPatc
     load = multiwindow_benchmark._load_analysis  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(HoldoutReadError, match="holdout draw"):
         load(Path("unused.db"), "POWER_LOTTO", "run")
+
+
+def test_selection_evidence_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    database = tmp_path / "selection.db"
+    year = int(holdout) // 1_000_000 + 1911
+    draw_date = f"{year}-01-01"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
+            "main_numbers_json TEXT, special_numbers_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES ('BIG_LOTTO',?,?,?,?)",
+            (holdout, draw_date, '[1,2,3,4,5,6]', '[7]'),
+        )
+    source_hash = hashlib.sha256(database.read_bytes()).hexdigest()
+    selection = {
+        "database": {"path": str(database), "sha256": source_hash},
+        "start_date": draw_date,
+        "end_date": draw_date,
+        "expected_count": 1,
+        "expected_draw_ids_sha256": hashlib.sha256(f"{holdout}\n".encode()).hexdigest(),
+        "index_complete": True,
+        "completeness_evidence_sha256": "a" * 64,
+    }
+    monkeypatch.setattr(selection_evidence, "draw_upper_bound", _unlimited)
+
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        selection_evidence._load_selection(  # pyright: ignore[reportPrivateUsage]
+            selection, tmp_path, _UnlimitedBound()
+        )

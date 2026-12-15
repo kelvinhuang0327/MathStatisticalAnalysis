@@ -239,33 +239,71 @@ def _big_lotto_selection_end() -> int:
     return int(selection_end)
 
 
+def _primary_key_index(connection: sqlite3.Connection, table_name: str) -> str:
+    primary_key = _ordered_primary_key(connection, table_name)
+    indexes = connection.execute(
+        f"PRAGMA main.index_list({_quote_identifier(table_name)})"
+    ).fetchall()
+    matching: list[tuple[bool, str]] = []
+    for index in indexes:
+        index_name = str(index[1])
+        index_columns = tuple(
+            str(row[2])
+            for row in sorted(
+                connection.execute(
+                    f"PRAGMA main.index_xinfo({_quote_identifier(index_name)})"
+                ).fetchall(),
+                key=lambda row: int(row[0]),
+            )
+            if int(row[5]) == 1 and int(row[1]) >= 0 and row[2] is not None
+        )
+        if index_columns == primary_key:
+            matching.append((str(index[3]) == "pk", index_name))
+    if not matching:
+        raise ValueError(f"primary key index is unavailable for {table_name}")
+    matching.sort(key=lambda item: not item[0])
+    return matching[0][1]
+
+
+def _read_scope_query(connection: sqlite3.Connection, table_name: str) -> str:
+    if table_name not in READ_SCOPE_TABLES:
+        raise ValueError(f"table is outside the repair read scope: {table_name}")
+    columns = _table_columns(connection, table_name)
+    primary_key = _ordered_primary_key(connection, table_name)
+    index_name = _primary_key_index(connection, table_name)
+    alias = "item"
+    quoted_columns = ",".join(f'{alias}.{_quote_identifier(column)}' for column in columns)
+    if table_name == "replay_backfill_cells":
+        from_sql = (
+            f'{_quote_identifier(table_name)} AS {alias} '
+            f'INDEXED BY {_quote_identifier(index_name)}'
+        )
+        predicate = (
+            f'{alias}."lottery_type"=? AND '
+            f'CAST({alias}."target_draw_id" AS INTEGER)<=?'
+        )
+    else:
+        from_sql = (
+            f'{_quote_identifier(table_name)} AS {alias} '
+            f'INDEXED BY {_quote_identifier(index_name)} '
+            'CROSS JOIN "replay_backfill_cells" AS owner '
+            'ON owner."cell_identity"=item."cell_identity"'
+        )
+        predicate = (
+            'owner."lottery_type"=? AND '
+            'CAST(owner."target_draw_id" AS INTEGER)<=?'
+        )
+    ordering = ",".join(f'{alias}.{_quote_identifier(column)}' for column in primary_key)
+    return f"SELECT {quoted_columns} FROM {from_sql} WHERE {predicate} ORDER BY {ordering}"
+
+
 def read_scope_fingerprints(connection: sqlite3.Connection) -> dict[str, dict[str, object]]:
     """Hash selected-period Big Lotto rows read by the main-hit recount."""
     result: dict[str, dict[str, object]] = {}
     selection_end = _big_lotto_selection_end()
     for table_name in READ_SCOPE_TABLES:
         columns = _table_columns(connection, table_name)
-        primary_key = _ordered_primary_key(connection, table_name)
-        alias = "item"
-        quoted_columns = ",".join(f'{alias}.{_quote_identifier(column)}' for column in columns)
-        if table_name == "replay_backfill_cells":
-            from_sql = f"{_quote_identifier(table_name)} AS {alias}"
-            predicate = (
-                f'{alias}."lottery_type"=? AND '
-                f'CAST({alias}."target_draw_id" AS INTEGER)<=?'
-            )
-        else:
-            from_sql = (
-                f"{_quote_identifier(table_name)} AS {alias} "
-                f'JOIN "replay_backfill_cells" AS owner '
-                'ON owner."cell_identity"=item."cell_identity"'
-            )
-            predicate = (
-                'owner."lottery_type"=? AND '
-                'CAST(owner."target_draw_id" AS INTEGER)<=?'
-            )
-        ordering = ",".join(f'{alias}.{_quote_identifier(column)}' for column in primary_key)
-        query = f"SELECT {quoted_columns} FROM {from_sql} WHERE {predicate} ORDER BY {ordering}"
+        query = _read_scope_query(connection, table_name)
         digest = hashlib.sha256()
         digest.update(table_name.encode("utf-8"))
         digest.update(b"\0")

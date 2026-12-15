@@ -23,6 +23,9 @@ from typing import Any
 import pytest
 from tools import msa_merge_safety
 from tools.msa_repair_delta import (
+    READ_SCOPE_TABLES,
+    _big_lotto_selection_end,  # pyright: ignore[reportPrivateUsage]
+    _read_scope_query,  # pyright: ignore[reportPrivateUsage]
     capture_target_baseline,
     create_repair_delta,
     make_repair_manifest,
@@ -478,6 +481,24 @@ def test_repair_delta_repin_read_scope_stops_at_experiment_selection_end(
     )
     assert result["new_target_sha256"] == after_hash
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["target_sha256"] == after_hash
+
+
+def test_read_scope_fingerprints_scan_primary_key_indexes_without_temp_sort(
+    case: MergeCase,
+) -> None:
+    with closing(merge._readonly(case.target)) as target:
+        selection_end = _big_lotto_selection_end()
+        for table_name in READ_SCOPE_TABLES:
+            query = _read_scope_query(target, table_name)
+            plan = target.execute(
+                "EXPLAIN QUERY PLAN " + query,
+                ("BIG_LOTTO", selection_end),
+            ).fetchall()
+            descriptions = [str(row[3]).upper() for row in plan]
+            assert not any("TEMP B-TREE FOR ORDER BY" in item for item in descriptions), (
+                table_name,
+                descriptions,
+            )
 
 
 def test_repair_delta_repin_rejects_schema_change_without_manifest_write(case: MergeCase) -> None:

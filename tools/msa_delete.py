@@ -223,6 +223,21 @@ class TargetListSnapshot:
     size: int
     inode: int
     sha256: str
+    device: int = 0
+    mode: int = 0
+    links: int = 0
+    ctime_ns: int = 0
+
+
+@dataclass(frozen=True)
+class FilesOnlyTargetSnapshot:
+    device: int
+    inode: int
+    mode: int
+    links: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
 
 
 @dataclass(frozen=True)
@@ -397,6 +412,12 @@ class DeleteManager:
         self.recent_conversation_error: str | None = None
         self.recent_use_assessments: dict[str, RecentUseAssessment] = {}
         self.private_sizes: dict[str, PrivateSize] = {}
+        self._files_only_scan_roots: tuple[tuple[Path, str], ...] | None = None
+        self._files_only_scan_roots_error: str | None = None
+        self._files_only_scan_aliases: tuple[Path, ...] | None = None
+        self._files_only_scan_aliases_error: str | None = None
+        self._files_only_worktree_roots: tuple[Path, ...] | None = None
+        self._files_only_worktree_error: str | None = None
 
     def cache_recent_use_assessment(
         self, target: str, assessment: RecentUseAssessment
@@ -432,6 +453,260 @@ class DeleteManager:
         self, argv: list[str], *, cwd: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         return self._run(argv, cwd=cwd)
+
+    def _files_only_scan_source_reason(self, target: Path) -> str | None:
+        if self._files_only_scan_roots_error:
+            return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+        target_aliases = _path_aliases(target)
+
+        def blocked_by_root(
+            roots_to_check: Iterable[tuple[Path, str]],
+        ) -> str | None:
+            for root, source in roots_to_check:
+                if any(
+                    _paths_overlap(target_alias, root_alias)
+                    for target_alias in target_aliases
+                    for root_alias in _path_aliases(root)
+                ):
+                    return (
+                        f"目標位於 {source} 讀取範圍；"
+                        "純檔案預覽拒絕讀取目標內容。"
+                    )
+            return None
+
+        roots = self._files_only_scan_roots
+        if roots is None:
+            main_checkout = self.runtime.main_checkout or CANONICAL_REPO
+            roots_list = [
+                (self.runtime.repo / "src/lottolab", "產品程式掃描"),
+                (self.runtime.repo / "tools", "工具程式掃描"),
+                (main_checkout / "data/databases", "資料庫保護映射掃描"),
+                (
+                    self.runtime.home / "Library/LaunchAgents",
+                    "LaunchAgent 保護掃描",
+                ),
+                (self.runtime.protected_file, "保護清單讀取"),
+            ]
+            known_source_reason = blocked_by_root(roots_list)
+            if known_source_reason:
+                return known_source_reason
+
+            for source_root, source in (
+                (self.runtime.repo / "src/lottolab", "產品程式掃描"),
+                (self.runtime.repo / "tools", "工具程式掃描"),
+                (
+                    main_checkout / "data/databases",
+                    "資料庫保護映射掃描",
+                ),
+                (
+                    self.runtime.home / "Library/LaunchAgents",
+                    "LaunchAgent 保護掃描",
+                ),
+            ):
+                try:
+                    source_info = _lstat_without_symlink_components(source_root)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    self._files_only_scan_roots_error = (
+                        f"無法檢查 {source} 路徑：{exc}"
+                    )
+                    return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+                if not stat.S_ISDIR(source_info.st_mode):
+                    self._files_only_scan_roots_error = (
+                        f"保護掃描來源不是一般目錄：{source_root}"
+                    )
+                    return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+
+            try:
+                protected_info = _lstat_without_symlink_components(
+                    self.runtime.protected_file
+                )
+            except FileNotFoundError:
+                protected_info = None
+            except (OSError, ValueError) as exc:
+                self._files_only_scan_roots_error = (
+                    f"無法安全檢查保護清單：{exc}"
+                )
+                return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+            if protected_info is not None and (
+                not stat.S_ISREG(protected_info.st_mode) or protected_info.st_nlink != 1
+            ):
+                self._files_only_scan_roots_error = (
+                    f"保護清單不是唯一的一般檔案：{self.runtime.protected_file}"
+                )
+                return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+
+            locations_path = (
+                main_checkout / "data/databases/database-locations.json"
+            )
+            try:
+                locations_info = _lstat_without_symlink_components(locations_path)
+                if (
+                    not stat.S_ISREG(locations_info.st_mode)
+                    or locations_info.st_nlink != 1
+                ):
+                    self._files_only_scan_roots_error = (
+                        f"資料庫保護映射不是唯一的一般檔案：{locations_path}"
+                    )
+                    return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+                locations_payload: object = json.loads(
+                    locations_path.read_text(encoding="utf-8")
+                )
+            except FileNotFoundError:
+                locations_payload = None
+            except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+                self._files_only_scan_roots_error = (
+                    f"無法確認資料庫保護映射讀取路徑：{exc}"
+                )
+                return self._files_only_scan_roots_error
+
+            map_path: Path | None = None
+            if locations_payload is not None:
+                if not _is_string_keyed_dict(locations_payload):
+                    self._files_only_scan_roots_error = (
+                        f"資料庫保護映射格式無效：{locations_path}"
+                    )
+                    return self._files_only_scan_roots_error
+                map_reference = locations_payload.get("source_to_target_map")
+                if not isinstance(map_reference, str) or not map_reference:
+                    self._files_only_scan_roots_error = (
+                        f"source_to_target_map 無效：{locations_path}"
+                    )
+                    return self._files_only_scan_roots_error
+                map_path = (
+                    self.runtime.home / map_reference[2:]
+                    if map_reference.startswith("~/")
+                    else Path(map_reference)
+                )
+                if not map_path.is_absolute():
+                    map_path = locations_path.parent / map_path
+                roots_list.append((map_path, "資料庫映射檔讀取"))
+            map_source_reason = blocked_by_root(roots_list)
+            if map_source_reason:
+                return map_source_reason
+            if map_path is not None:
+                try:
+                    map_info = _lstat_without_symlink_components(map_path)
+                except (OSError, ValueError) as exc:
+                    self._files_only_scan_roots_error = (
+                        f"無法安全檢查資料庫映射檔：{exc}"
+                    )
+                    return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+                if not stat.S_ISREG(map_info.st_mode) or map_info.st_nlink != 1:
+                    self._files_only_scan_roots_error = (
+                        f"資料庫映射檔不是唯一的一般檔案：{map_path}"
+                    )
+                    return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
+            roots = tuple(roots_list)
+            self._files_only_scan_roots = roots
+
+        source_reason = blocked_by_root(roots)
+        if source_reason:
+            return source_reason
+
+        if self._files_only_scan_aliases_error:
+            return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
+        aliases = self._files_only_scan_aliases
+        if aliases is None:
+            aliases_list: list[Path] = []
+            for source_root in (
+                self.runtime.repo / "src/lottolab",
+                self.runtime.repo / "tools",
+                self.runtime.home / "Library/LaunchAgents",
+            ):
+                try:
+                    source_info = _lstat_without_symlink_components(source_root)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    self._files_only_scan_aliases_error = str(exc)
+                    return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
+                if not stat.S_ISDIR(source_info.st_mode):
+                    self._files_only_scan_aliases_error = (
+                        f"不是一般目錄：{source_root}"
+                    )
+                    return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
+                pending = [source_root]
+                try:
+                    while pending:
+                        current = pending.pop()
+                        with os.scandir(current) as entries:
+                            for entry in entries:
+                                entry_path = Path(entry.path)
+                                entry_info = entry.stat(follow_symlinks=False)
+                                if stat.S_ISLNK(entry_info.st_mode):
+                                    aliases_list.extend(_path_aliases(entry_path))
+                                elif stat.S_ISDIR(entry_info.st_mode):
+                                    pending.append(entry_path)
+                except OSError as exc:
+                    self._files_only_scan_aliases_error = str(exc)
+                    return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
+            aliases = tuple(aliases_list)
+            self._files_only_scan_aliases = aliases
+
+        if any(
+            _paths_overlap(target_alias, alias)
+            for target_alias in target_aliases
+            for alias in aliases
+        ):
+            return "目標與保護掃描中的符號連結別名重疊；拒絕讀取目標內容。"
+        return None
+
+    def _files_only_worktree_reason(self, target: Path) -> str | None:
+        if self._files_only_worktree_error:
+            return "無法確認 worktree 路徑：" + self._files_only_worktree_error
+        roots = self._files_only_worktree_roots
+        if roots is None:
+            result = self._run(
+                [
+                    "git",
+                    "-C",
+                    str(self.runtime.repo),
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                ],
+                cwd=self.runtime.repo,
+            )
+            if result.returncode != 0:
+                self._files_only_worktree_error = _command_error(result)
+                return "無法確認 worktree 路徑：" + self._files_only_worktree_error
+            parsed: list[Path] = []
+            for line in result.stdout.splitlines():
+                if line.startswith("worktree "):
+                    raw_path = line.removeprefix("worktree ")
+                    worktree_path = Path(raw_path)
+                    if not worktree_path.is_absolute():
+                        self._files_only_worktree_error = (
+                            f"worktree 路徑不是絕對路徑：{raw_path}"
+                        )
+                        return "無法確認 worktree 路徑：" + self._files_only_worktree_error
+                    parsed.append(worktree_path)
+            if not parsed:
+                self._files_only_worktree_error = "git worktree list 沒有回傳路徑。"
+                return "無法確認 worktree 路徑：" + self._files_only_worktree_error
+            roots = tuple(parsed)
+            self._files_only_worktree_roots = roots
+
+        if self._files_only_worktree_error:
+            return "無法確認 worktree 路徑：" + self._files_only_worktree_error
+
+        main_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        target_aliases = _path_aliases(target)
+        for root in roots:
+            root_aliases = _path_aliases(root)
+            if root_aliases & main_aliases:
+                continue
+            if any(
+                _paths_overlap(target_alias, root_alias)
+                for target_alias in target_aliases
+                for root_alias in root_aliases
+            ):
+                return (
+                    f"目標位於 Git worktree {root}；純檔案預覽不讀取 worktree 檔案狀態。"
+                )
+        return None
 
     def record(
         self, decision: Decision, result: str, *, extra: dict[str, str] | None = None
@@ -592,7 +867,7 @@ class DeleteManager:
         self._print_result(completed, output_stream)
         return self._record(completed, outcome, extra={"detail": detail})
 
-    def evaluate(self, target: str) -> Decision:
+    def evaluate(self, target: str, *, files_only_preview: bool = False) -> Decision:
         if not target or "\n" in target or "\r" in target:
             return Decision(
                 False, target, None, "none", None, "目標必須是單一非空路徑或 launchd label。"
@@ -617,8 +892,32 @@ class DeleteManager:
         if not requested.is_absolute():
             requested = self.runtime.repo / requested
         path = _lexical_absolute(requested)
-        if not os.path.lexists(path):
+        files_only_snapshot: FilesOnlyTargetSnapshot | None = None
+        if files_only_preview:
+            try:
+                files_only_snapshot = _files_only_target_snapshot(path)
+            except (OSError, ValueError) as exc:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    None,
+                    f"純檔案預覽拒絕不安全目標：{exc}",
+                )
+        elif not os.path.lexists(path):
             return Decision(False, target, path, "none", None, "目標不存在。")
+
+        def files_only_changed() -> str | None:
+            if files_only_snapshot is None:
+                return None
+            try:
+                current = _files_only_target_snapshot(path)
+            except (OSError, ValueError) as exc:
+                return f"純檔案預覽期間目標改變或無法確認：{exc}"
+            if current != files_only_snapshot:
+                return "純檔案預覽期間目標中繼資料改變；拒絕使用。"
+            return None
 
         size_bytes: int | None = None
         target_aliases = _path_aliases(path)
@@ -636,11 +935,16 @@ class DeleteManager:
         scratch_root = (
             self.runtime.main_checkout or CANONICAL_REPO
         ) / ".task-data" / "_scratch"
+        changed_reason = files_only_changed()
+        if changed_reason:
+            return Decision(False, target, path, "none", size_bytes, changed_reason)
+
         merge_pending_reason, merge_pending_error = _merge_pending_guard(
             path,
             scratch_root,
             scratch_root / "merge_pending_audit" / "merged_verified.json",
             runtime=self.runtime,
+            files_only_preview=files_only_preview,
         )
         if merge_pending_reason:
             return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
@@ -680,11 +984,21 @@ class DeleteManager:
         if any(part == ".git" for part in path.parts):
             return Decision(False, target, path, "none", size_bytes, "Git 管理資料受保護。")
 
-        cached_recent_reason = _recent_use_block(self, str(path), cached_only=True)
-        if cached_recent_reason:
-            return Decision(False, target, path, "none", size_bytes, cached_recent_reason)
+        if files_only_preview:
+            scan_source_reason = self._files_only_scan_source_reason(path)
+            if scan_source_reason:
+                return Decision(False, target, path, "none", None, scan_source_reason)
 
-        snapshot = self._collect_protections(path)
+        if not files_only_preview:
+            cached_recent_reason = _recent_use_block(self, str(path), cached_only=True)
+            if cached_recent_reason:
+                return Decision(False, target, path, "none", size_bytes, cached_recent_reason)
+
+        changed_reason = files_only_changed()
+        if changed_reason:
+            return Decision(False, target, path, "none", size_bytes, changed_reason)
+
+        snapshot = self._collect_protections(None if files_only_preview else path)
         if snapshot.errors:
             return Decision(
                 False,
@@ -711,6 +1025,11 @@ class DeleteManager:
                 size_bytes,
                 f"目標與保護項重疊：{protected.path}（來源：{protected.source}）。",
             )
+
+        if files_only_preview:
+            worktree_reason = self._files_only_worktree_reason(path)
+            if worktree_reason:
+                return Decision(False, target, path, "none", None, worktree_reason)
 
         matching_worktree = next(
             (worktree for worktree in snapshot.worktrees if _same_path(path, worktree.path)),
@@ -750,9 +1069,10 @@ class DeleteManager:
                     size_bytes,
                     f"分支 {matching_worktree.branch} 有開啟中的 PR。",
                 )
-            recent_reason = _recent_use_block(self, str(path))
-            if recent_reason:
-                return Decision(False, target, path, "none", size_bytes, recent_reason)
+            if not files_only_preview:
+                recent_reason = _recent_use_block(self, str(path))
+                if recent_reason:
+                    return Decision(False, target, path, "none", size_bytes, recent_reason)
             size_bytes, file_count, size_error = _measure_size_and_file_count(path)
             if size_error:
                 return Decision(
@@ -810,9 +1130,45 @@ class DeleteManager:
                     f"目標位於開啟中的 PR 分支 worktree：{worktree.branch}。",
                 )
 
-        recent_reason = _recent_use_block(self, str(path))
-        if recent_reason:
-            return Decision(False, target, path, "none", size_bytes, recent_reason)
+        if not files_only_preview:
+            recent_reason = _recent_use_block(self, str(path))
+            if recent_reason:
+                return Decision(False, target, path, "none", size_bytes, recent_reason)
+
+        changed_reason = files_only_changed()
+        if changed_reason:
+            return Decision(False, target, path, "none", size_bytes, changed_reason)
+
+        if files_only_preview:
+            try:
+                final_snapshot = _files_only_target_snapshot(path)
+            except (OSError, ValueError) as exc:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    None,
+                    f"純檔案預覽拒絕已變更目標：{exc}",
+                )
+            if final_snapshot != files_only_snapshot:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    None,
+                    "純檔案預覽期間目標型態或中繼資料改變；拒絕使用。",
+                )
+            size_bytes = final_snapshot.size
+            return Decision(
+                True,
+                target,
+                path,
+                "trash_file",
+                size_bytes,
+                "保護路徑、產品引用、worktree 與待合併狀態均已檢查；目標仍是一般檔案。",
+            )
 
         action = "trash_directory" if path.is_dir() and not path.is_symlink() else "trash_file"
         size_bytes, size_error = _measure_size(path)
@@ -1697,7 +2053,11 @@ def _merge_pending_guard(
     audit_path: Path,
     *,
     runtime: Runtime | None = None,
+    files_only_preview: bool = False,
 ) -> tuple[str | None, str | None]:
+    if files_only_preview:
+        return _merge_pending_guard_for_file(target, scratch_root, audit_path, runtime)
+
     pytest_temp_candidate = target.name.startswith("msa-pytest")
     markers, scan_error = _find_merge_pending_markers(
         target,
@@ -1755,6 +2115,48 @@ def _merge_pending_guard(
                 continue
             return f"含待合併暫存庫：{marker}", None
     return None, scan_error
+
+
+def _merge_pending_guard_for_file(
+    target: Path,
+    scratch_root: Path,
+    audit_path: Path,
+    runtime: Runtime | None,
+) -> tuple[str | None, str | None]:
+    """Check marker ancestors for one regular file without walking directories."""
+    try:
+        _files_only_target_snapshot(target)
+    except (OSError, ValueError) as exc:
+        return None, f"無法確認純檔案目標：{exc}"
+
+    markers: list[Path] = []
+    if target.name == _MERGE_PENDING_NAME:
+        markers.append(target)
+
+    scratch = _resolved(scratch_root)
+    candidate = _lexical_absolute(target)
+    if _is_ancestor_or_same(scratch, candidate):
+        current = candidate.parent
+        while _is_ancestor_or_same(scratch, current):
+            marker = current / _MERGE_PENDING_NAME
+            try:
+                marker_info = marker.lstat()
+            except FileNotFoundError:
+                marker_info = None
+            except OSError as exc:
+                return None, f"無法檢查待合併標記 {marker}：{exc}"
+            if marker_info is not None:
+                if not stat.S_ISREG(marker_info.st_mode):
+                    return None, f"待合併標記不是一般檔案：{marker}"
+                markers.append(marker)
+            if current == scratch:
+                break
+            current = current.parent
+
+    del audit_path, runtime  # Never open an audit file in files-only mode.
+    if not markers:
+        return None, None
+    return f"含待合併暫存庫：{markers[0]}", None
 
 
 def _pytest_temp_merge_pending_exception_error(
@@ -2015,6 +2417,230 @@ def _snapshot_target_list(path: Path) -> tuple[TargetListSnapshot, bytes]:
         sha256=hashlib.sha256(contents).hexdigest(),
     )
     return snapshot, contents
+
+
+def _lstat_without_symlink_components(path: Path) -> os.stat_result:
+    if not path.is_absolute():
+        raise ValueError(f"路徑必須是絕對路徑：{path}")
+    current = Path(path.anchor)
+    parts = path.parts[1:]
+    info = current.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"路徑元件是符號連結：{current}")
+    for index, part in enumerate(parts):
+        current = current / part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"路徑元件是符號連結：{current}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"路徑中間元件不是一般目錄：{current}")
+    return info
+
+
+def _files_only_target_snapshot(path: Path) -> FilesOnlyTargetSnapshot:
+    info = _lstat_without_symlink_components(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"目標不是一般檔案：{path}")
+    if info.st_nlink != 1:
+        raise ValueError(f"目標有硬連結，別名狀態不明：{path}")
+    return FilesOnlyTargetSnapshot(
+        device=info.st_dev,
+        inode=info.st_ino,
+        mode=info.st_mode,
+        links=info.st_nlink,
+        size=info.st_size,
+        mtime_ns=info.st_mtime_ns,
+        ctime_ns=info.st_ctime_ns,
+    )
+
+
+def _files_only_list_path(
+    path: Path, runtime: Runtime
+) -> tuple[Path, os.stat_result]:
+    raw_path = os.fspath(path)
+    if not path.is_absolute():
+        raise ValueError("純檔案預覽的清單必須使用絕對路徑。")
+    if "\x00" in raw_path or any(part == ".." for part in raw_path.split(os.sep)):
+        raise ValueError("清單路徑含有非法元件。")
+
+    checkout = runtime.main_checkout or runtime.repo
+    scratch_root = checkout / ".task-data" / "_scratch"
+    scratch_info = _lstat_without_symlink_components(scratch_root)
+    if not stat.S_ISDIR(scratch_info.st_mode):
+        raise ValueError("專案 _scratch 不是一般目錄。")
+
+    try:
+        path.relative_to(scratch_root)
+    except ValueError as exc:
+        raise ValueError("清單必須位於專案 _scratch 內。") from exc
+    if path == scratch_root:
+        raise ValueError("_scratch 目錄本身不能當清單。")
+
+    info = _lstat_without_symlink_components(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("清單必須是一般檔案，不能是目錄、符號連結或特殊檔案。")
+    if info.st_nlink != 1:
+        raise ValueError("清單有硬連結；拒絕使用別名不明的檔案。")
+
+    manager = DeleteManager(runtime)
+    scan_source_reason = manager._files_only_scan_source_reason(  # pyright: ignore[reportPrivateUsage]
+        path
+    )
+    if scan_source_reason:
+        raise ValueError(f"清單路徑受保護：{scan_source_reason}")
+    list_aliases = _path_aliases(path)
+    for item in (
+        ProtectedPath(runtime.protected_file, "tools/protected_paths.txt"),
+        ProtectedPath(runtime.log_root, "刪除紀錄目錄"),
+    ):
+        item_aliases = _path_aliases(item.path)
+        overlaps = any(
+            _paths_overlap(candidate, protected_alias)
+            for candidate in list_aliases
+            for protected_alias in item_aliases
+        )
+        if overlaps:
+            raise ValueError(f"清單路徑受保護：{item.path}（來源：{item.source}）。")
+
+    merge_reason, merge_error = _merge_pending_guard(
+        path,
+        scratch_root,
+        scratch_root / "merge_pending_audit" / "merged_verified.json",
+        runtime=runtime,
+        files_only_preview=True,
+    )
+    if merge_reason:
+        raise ValueError(f"清單位於待合併目錄：{merge_reason}")
+    if merge_error:
+        raise ValueError(f"無法檢查清單待合併標記：{merge_error}")
+    return path, info
+
+
+def _read_files_only_target_list(
+    path: Path, runtime: Runtime
+) -> tuple[list[str], TargetListSnapshot, dict[str, FilesOnlyTargetSnapshot]]:
+    path, path_info = _files_only_list_path(path, runtime)
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    if no_follow is None:
+        raise ValueError("此平台不支援安全開啟清單的 O_NOFOLLOW。")
+    flags = os.O_RDONLY | no_follow | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("清單開啟後型態或硬連結狀態改變。")
+        if (before.st_dev, before.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise ValueError("清單在檢查和開啟間被替換。")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1024 * 1024):
+            chunks.append(chunk)
+        contents = b"".join(chunks)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+
+    path_after = _lstat_without_symlink_components(path)
+    if (
+        not stat.S_ISREG(after.st_mode)
+        or after.st_nlink != 1
+        or path_after.st_dev != before.st_dev
+        or path_after.st_ino != before.st_ino
+        or _files_only_stat_identity(before) != _files_only_stat_identity(after)
+        or _files_only_stat_identity(after) != _files_only_stat_identity(path_after)
+    ):
+        raise ValueError("讀取期間清單型態或中繼資料改變；拒絕使用。")
+
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"清單不是 UTF-8：{exc}") from exc
+
+    targets: list[str] = []
+    seen: set[str] = set()
+    target_snapshots: dict[str, FilesOnlyTargetSnapshot] = {}
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        if "\x00" in value:
+            raise ValueError(f"第 {line_number} 行含有 NUL 字元。")
+        if not Path(value).is_absolute():
+            raise ValueError(f"第 {line_number} 行不是絕對路徑：{value}")
+        if any(part in {".", ".."} for part in value.split(os.sep)):
+            raise ValueError(f"第 {line_number} 行含有非法路徑元件：{value}")
+        normalized = os.path.normpath(value)
+        if normalized in seen:
+            continue
+        snapshot = _files_only_target_snapshot(Path(normalized))
+        seen.add(normalized)
+        targets.append(normalized)
+        target_snapshots[normalized] = snapshot
+
+    if not targets:
+        raise ValueError("純檔案預覽清單不可為空。")
+
+    protection_manager = DeleteManager(runtime)
+    for target in targets:
+        scan_source_reason = protection_manager._files_only_scan_source_reason(  # pyright: ignore[reportPrivateUsage]
+            Path(target)
+        )
+        if scan_source_reason:
+            raise ValueError(f"清單含有不可安全掃描的目標：{scan_source_reason}")
+    if _files_only_stat_identity(after) != _files_only_stat_identity(
+        _lstat_without_symlink_components(path)
+    ):
+        raise ValueError("清單在保護來源檢查期間被替換或改動；拒絕使用。")
+    for target in targets:
+        if _files_only_target_snapshot(Path(target)) != target_snapshots[target]:
+            raise ValueError("目標在保護來源檢查期間改變；拒絕使用。")
+    protected = protection_manager._collect_protections()  # pyright: ignore[reportPrivateUsage]
+    if protected.errors:
+        raise ValueError("無法完整檢查清單保護來源：" + "; ".join(protected.errors))
+    list_aliases = _path_aliases(path)
+    for item in protected.paths:
+        item_aliases = _path_aliases(item.path)
+        if item.container:
+            overlaps = any(
+                _is_ancestor_or_same(candidate, protected_alias)
+                for candidate in list_aliases
+                for protected_alias in item_aliases
+            )
+        else:
+            overlaps = any(
+                _paths_overlap(candidate, protected_alias)
+                for candidate in list_aliases
+                for protected_alias in item_aliases
+            )
+        if overlaps:
+            raise ValueError(f"清單路徑受保護：{item.path}（來源：{item.source}）。")
+
+    final_path_info = _lstat_without_symlink_components(path)
+    if _files_only_stat_identity(after) != _files_only_stat_identity(final_path_info):
+        raise ValueError("清單在讀取後被替換或改動；拒絕使用。")
+    snapshot = TargetListSnapshot(
+        mtime_ns=after.st_mtime_ns,
+        size=after.st_size,
+        inode=after.st_ino,
+        sha256=hashlib.sha256(contents).hexdigest(),
+        device=after.st_dev,
+        mode=after.st_mode,
+        links=after.st_nlink,
+        ctime_ns=after.st_ctime_ns,
+    )
+    return targets, snapshot, target_snapshots
+
+
+def _files_only_stat_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def _read_target_list(path: Path) -> tuple[list[str], TargetListSnapshot]:
@@ -2655,20 +3281,30 @@ def _run_batch(
     list_path: Path,
     *,
     execute: bool,
+    files_only_preview: bool = False,
     runtime: Runtime,
     execution_guard: ExecutionGuardSnapshot,
     stdin: TextIO,
     stdout: TextIO,
 ) -> int:
-    targets, list_snapshot = _read_target_list(list_path)
-    manager = DeleteManager(runtime, execution_guard)
-    manager.prepare_recent_conversation_paths(targets)
-    recency_observed_ns = time.time_ns()
-    for target in targets:
-        manager.cache_recent_use_assessment(
-            target,
-            assess_recent_use(manager, target, now_ns=recency_observed_ns),
+    if files_only_preview and execute:
+        raise ValueError("--files-only-preview 僅支援預覽，不能搭配 --execute。")
+    target_snapshots: dict[str, FilesOnlyTargetSnapshot] = {}
+    if files_only_preview:
+        targets, list_snapshot, target_snapshots = _read_files_only_target_list(
+            list_path, runtime
         )
+    else:
+        targets, list_snapshot = _read_target_list(list_path)
+    manager = DeleteManager(runtime, execution_guard)
+    if not files_only_preview:
+        manager.prepare_recent_conversation_paths(targets)
+        recency_observed_ns = time.time_ns()
+        for target in targets:
+            manager.cache_recent_use_assessment(
+                target,
+                assess_recent_use(manager, target, now_ns=recency_observed_ns),
+            )
     decisions: list[Decision] = []
     preview_error: str | None = None
 
@@ -2679,7 +3315,28 @@ def _run_batch(
         for index, target in enumerate(targets, start=1):
             stdout.write(f"[{index}/{len(targets)}] ")
             try:
-                decision = manager.evaluate(target)
+                if files_only_preview:
+                    expected = target_snapshots[target]
+                    current = _files_only_target_snapshot(Path(target))
+                    if current != expected:
+                        raise ValueError("目標在整批預檢後改變；拒絕使用。")
+                if files_only_preview:
+                    decision = manager.evaluate(target, files_only_preview=True)
+                else:
+                    decision = manager.evaluate(target)
+                if (
+                    files_only_preview
+                    and _files_only_target_snapshot(Path(target))
+                    != target_snapshots[target]
+                ):
+                    decision = Decision(
+                        False,
+                        target,
+                        Path(target),
+                        "none",
+                        None,
+                        "純檔案預覽期間目標型態或中繼資料改變；拒絕使用。",
+                    )
             except Exception as exc:
                 preview_error = f"{type(exc).__name__}: {exc}"
                 decision = Decision(
@@ -2695,8 +3352,11 @@ def _run_batch(
                 decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED"
             )
             decisions.append(decision)
+            if files_only_preview:
+                stdout.flush()
             if record_status == 2:
                 stdout.write("紀錄失敗；停止批次預覽。\n")
+                stdout.flush()
                 _write_batch_summary(
                     targets[: len(decisions)], decisions, stdout, manager.private_sizes
                 )
@@ -2737,7 +3397,31 @@ def _main(
     active_runtime = runtime or default_runtime()
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
-    execution_guard = _capture_execution_guard(active_runtime)
+    parser = argparse.ArgumentParser(
+        description="預覽或安全移到 Trash／移除乾淨的 worktree",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
+    parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
+    parser.add_argument(
+        "--files-only-preview",
+        action="store_true",
+        help="僅預覽清單中的一般檔案，不掃描近期對話工作目錄",
+    )
+    parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
+    args = parser.parse_args(action_args)
+    if args.files_only_preview:
+        if args.execute:
+            parser.error("--files-only-preview 不能搭配 --execute。")
+        if args.from_list is None:
+            parser.error("--files-only-preview 必須搭配 --from-list。")
+        if args.target is not None:
+            parser.error("--files-only-preview 不接受單一目標。")
+    execution_guard = (
+        ExecutionGuardSnapshot(None, None, None)
+        if args.files_only_preview
+        else _capture_execution_guard(active_runtime)
+    )
     freshness_status = check_main_freshness(
         "msa_delete",
         action_args,
@@ -2747,13 +3431,6 @@ def _main(
     )
     if freshness_status:
         return freshness_status
-    parser = argparse.ArgumentParser(
-        description="預覽或安全移到 Trash／移除乾淨的 worktree", allow_abbrev=False
-    )
-    parser.add_argument("--execute", action="store_true", help="互動確認後才執行；必須輸入 y")
-    parser.add_argument("--from-list", type=Path, help="從檔案讀取絕對路徑清單")
-    parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
-    args = parser.parse_args(action_args)
     if args.from_list is not None:
         if args.target is not None:
             parser.error("不能同時使用 --from-list 和單一目標。")
@@ -2761,6 +3438,7 @@ def _main(
             return _run_batch(
                 args.from_list,
                 execute=args.execute,
+                files_only_preview=args.files_only_preview,
                 runtime=active_runtime,
                 execution_guard=execution_guard,
                 stdin=input_stream,
@@ -2798,7 +3476,7 @@ def main(
     stdout: TextIO | None = None,
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
-    if "--execute" not in action_args:
+    if "--execute" not in action_args or "--files-only-preview" in action_args:
         return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
     output = stdout or sys.stdout
     active_runtime = runtime or default_runtime()

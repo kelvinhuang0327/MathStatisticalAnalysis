@@ -18,6 +18,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+from lottolab.application.holdout.promotion import draw_upper_bound
 from lottolab.application.replay_official_ranking import score_period
 from lottolab.domain.era_scorer import BOUNDARY, score_ticket
 
@@ -112,6 +113,10 @@ def load_spec(path: Path) -> Cohort:
         raise ValueError("ticket_cost_minor_units must be a positive integer")
     end_id = _draw_id(raw.get("selection_end_draw_id"), "selection_end_draw_id")
     end_date = _iso_date(raw.get("selection_end_date"), "selection_end_date")
+    # draw_upper_bound defaults to EXPERIMENT mode; keep that policy cap explicit in SQL.
+    experiment_upper_bound = draw_upper_bound(LOTTERY)
+    if experiment_upper_bound is None or int(end_id) > experiment_upper_bound:
+        raise ValueError("selection_end_draw_id exceeds the configured experiment draw boundary")
     raw_periods_value = raw.get("expected_periods")
     if type(raw_periods_value) is not list or not raw_periods_value:
         raise ValueError("expected_periods must be a non-empty list")
@@ -367,6 +372,9 @@ def _read_side(
     connection: sqlite3.Connection, cohort: Cohort, pair: dict[str, Any], side: str
 ) -> dict[str, Any]:
     identity = pair[side]
+    experiment_upper_bound = draw_upper_bound(LOTTERY)
+    if experiment_upper_bound is None:
+        raise ValueError("experiment draw boundary is unavailable")
     periods: dict[str, dict[str, Any]] = {}
     missing: Counter[str] = Counter()
     missing_ids: dict[str, list[str]] = {}
@@ -380,6 +388,7 @@ def _read_side(
             "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
             "AND c.dataset_identity=? AND c.target_draw_id=? "
             "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+            "AND CAST(c.target_draw_id AS INTEGER)<=? "
             "AND CAST(c.target_draw_id AS INTEGER)<=?",
             (
                 cohort.lottery_type,
@@ -389,6 +398,7 @@ def _read_side(
                 cohort.dataset_identity,
                 draw_id,
                 cohort.selection_end_draw_id,
+                experiment_upper_bound,
             ),
         ).fetchall()
         if len(rows) != 1:
@@ -406,6 +416,7 @@ def _read_side(
                         "ON rc.cell_identity=c.cell_identity WHERE rc.run_id=? "
                         "AND c.lottery_type=? AND c.strategy_id=? AND c.target_draw_id=? "
                         "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                        "AND CAST(c.target_draw_id AS INTEGER)<=? "
                         "AND CAST(c.target_draw_id AS INTEGER)<=?",
                         (
                             identity["run_id"],
@@ -413,6 +424,7 @@ def _read_side(
                             identity["strategy_id"],
                             draw_id,
                             cohort.selection_end_draw_id,
+                            experiment_upper_bound,
                         ),
                     ).fetchall()
                 ]
@@ -507,8 +519,15 @@ def _read_side(
             "SELECT target_draw_date,actual_main_numbers_json,actual_special_numbers_json "
             "FROM replay_backfill_targets WHERE run_id=? AND lottery_type=? AND target_draw_id=? "
             "AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
+            "AND CAST(target_draw_id AS INTEGER)<=? "
             "AND CAST(target_draw_id AS INTEGER)<=?",
-            (identity["run_id"], cohort.lottery_type, draw_id, cohort.selection_end_draw_id),
+            (
+                identity["run_id"],
+                cohort.lottery_type,
+                draw_id,
+                cohort.selection_end_draw_id,
+                experiment_upper_bound,
+            ),
         ).fetchall()
         if len(target) != 1 or target[0][0] != draw_date:
             missing["TARGET_MISSING_OR_AMBIGUOUS"] += 1
@@ -622,6 +641,7 @@ def _read_side(
         "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
         "AND c.dataset_identity=? AND c.target_draw_id<>'' "
         "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=? "
         "AND CAST(c.target_draw_id AS INTEGER)<=?",
         (
             identity["run_id"],
@@ -631,6 +651,7 @@ def _read_side(
             cohort.execution_version,
             cohort.dataset_identity,
             cohort.selection_end_draw_id,
+            experiment_upper_bound,
         ),
     ).fetchall()
     for draw_id, expected_k in pair["expected_ticket_counts_by_target"].items():

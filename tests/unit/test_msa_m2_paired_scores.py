@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from tools.msa_m2_paired_scores import analyze, load_spec
 
+from lottolab.application.holdout.promotion import draw_upper_bound
 from lottolab.domain.era_scorer import score_ticket
 
 
@@ -531,6 +532,20 @@ def test_spec_rejects_period_after_inclusive_selection_end(tmp_path: Path) -> No
         load_spec(path)
 
 
+def test_spec_cannot_widen_selection_end_past_experiment_holdout_boundary(
+    tmp_path: Path,
+) -> None:
+    experiment_upper_bound = draw_upper_bound("BIG_LOTTO")
+    assert experiment_upper_bound is not None
+    path = _spec(
+        tmp_path,
+        selection_end_draw_id=str(experiment_upper_bound + 1),
+        selection_end_date="2099-12-31",
+    )
+    with pytest.raises(ValueError, match="configured experiment draw boundary"):
+        load_spec(path)
+
+
 def test_selection_end_period_is_included_and_later_rows_are_sql_excluded(
     tmp_path: Path,
 ) -> None:
@@ -567,6 +582,11 @@ def test_selection_end_period_is_included_and_later_rows_are_sql_excluded(
     assert pair["sides"]["left"]["out_of_cohort_draw_ids"] == []
     assert any(
         "CAST(c.target_draw_id AS INTEGER)<=" in sql and "103000081" in sql for sql in traced_sql
+    )
+    experiment_upper_bound = draw_upper_bound("BIG_LOTTO")
+    assert experiment_upper_bound is not None
+    assert any(
+        f"CAST(target_draw_id AS INTEGER)<={experiment_upper_bound}" in sql for sql in traced_sql
     )
 
 

@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -734,10 +735,19 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
             return False, "synthetic open file"
         return True, None
 
+    observation_calls: list[tuple[tuple[Path, ...], Path]] = []
+
+    def lsof_status_checker(
+        paths: Sequence[Path], output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        observation_calls.append((tuple(paths), output_dir))
+        return {path: (False, None) for path in paths}
+
     report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
         scratch_dir,
         pid_checker=pid_checker,
         lsof_checker=lsof_checker,
+        lsof_status_checker=lsof_status_checker,
     )
     items = {Path(item["path"]).name: item for item in report["items"]}
     assert items["active.sqlite3"]["status"] == "ACTIVE"
@@ -762,6 +772,249 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
     assert Path(report["delete_list_path"]).read_text(encoding="utf-8").splitlines() == report[
         "delete_list"
     ]
+    assert len(observation_calls) == 1
+    observed_paths, output_dir = observation_calls[0]
+    assert output_dir == scratch_dir
+    assert set(observed_paths) == {orphan_clone, orphan_sidecar, released_clone, released_sidecar}
+
+
+@pytest.mark.parametrize(
+    ("observation_case", "expected_candidate", "reason_text"),
+    [
+        ("closed", True, None),
+        ("missing", False, "缺漏"),
+        ("clone-open", False, "仍開啟"),
+        ("holder-open", False, "仍開啟"),
+        ("unknown", False, "sentinel missing"),
+        ("warning", False, "warning"),
+        ("exception", False, "觀察失敗"),
+    ],
+)
+def test_holder_candidates_require_complete_sentinel_observation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observation_case: str,
+    expected_candidate: bool,
+    reason_text: str | None,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+    calls: list[tuple[Path, ...]] = []
+
+    def lsof_status_checker(
+        paths: Sequence[Path], output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        assert output_dir == scratch_dir
+        calls.append(tuple(paths))
+        if observation_case == "exception":
+            raise RuntimeError("synthetic lsof failure")
+        if observation_case == "missing":
+            return {}
+        if observation_case == "clone-open":
+            return {clone: (True, "321"), holder: (False, None)}
+        if observation_case == "holder-open":
+            return {clone: (False, None), holder: (True, "321")}
+        if observation_case == "unknown":
+            return {clone: (None, "sentinel missing"), holder: (False, None)}
+        if observation_case == "warning":
+            return {clone: (False, "warning from lsof"), holder: (False, None)}
+        return {path: (False, None) for path in paths}
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lsof_status_checker,
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is expected_candidate
+    assert report["delete_list"] == (
+        sorted([str(clone), str(holder)]) if expected_candidate else []
+    )
+    assert len(calls) == 1
+    assert set(calls[0]) == {clone, holder}
+    if reason_text is not None:
+        assert any(reason_text in error for error in item["errors"])
+
+
+def test_holder_candidate_does_not_trust_rc1_empty_low_level_lsof_without_sentinel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+
+    def rc_one_empty(
+        args: list[str], *, capture_output: bool, text: bool, timeout: int, check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, timeout, check
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+    def fake_which(_name: str) -> str:
+        return "/usr/bin/lsof"
+
+    monkeypatch.setattr(guard.shutil, "which", fake_which)
+    monkeypatch.setattr(guard.subprocess, "run", rc_one_empty)
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_status_checker=lambda _paths, _output_dir: {},
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert any("缺漏" in error for error in item["errors"])
+    assert clone.exists() and holder.exists()
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_holder_candidate_is_blocked_by_any_extra_sqlite_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+    extra = Path(f"{clone}{suffix}")
+    extra.write_bytes(b"synthetic sqlite sidecar")
+    observation_calls: list[tuple[Path, ...]] = []
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lambda paths, _output_dir: observation_calls.append(
+            tuple(paths)
+        )
+        or {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert any("額外 SQLite sidecar" in error for error in item["errors"])
+    assert observation_calls == []
+    assert clone.exists() and holder.exists() and extra.exists()
+
+
+@pytest.mark.parametrize(
+    "mutation", ["replace-clone", "replace-holder", "symlink-clone", "add-wal"]
+)
+def test_holder_candidate_is_blocked_when_observation_changes_the_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+
+    def lsof_status_checker(
+        paths: Sequence[Path], _output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        if mutation == "replace-clone":
+            replacement = scratch_dir / "replacement.tmp"
+            replacement.write_bytes(clone.read_bytes())
+            replacement.replace(clone)
+        elif mutation == "replace-holder":
+            replacement = scratch_dir / "holder-replacement.tmp"
+            replacement.write_bytes(holder.read_bytes())
+            replacement.replace(holder)
+        elif mutation == "symlink-clone":
+            clone.unlink()
+            clone.symlink_to(source)
+        else:
+            Path(f"{clone}-wal").write_bytes(b"new wal")
+        return {path: (False, None) for path in paths}
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lsof_status_checker,
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert any("整組保留" in error for error in item["errors"])
+    assert clone.exists() and holder.exists()
+
+
+def test_holder_candidate_is_blocked_when_pid_status_changes_during_observation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+    pid_checks = 0
+
+    def pid_checker(_pid: int) -> bool:
+        nonlocal pid_checks
+        pid_checks += 1
+        return pid_checks > 1
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=pid_checker,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {
+            path: (False, None) for path in paths
+        },
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert pid_checks == 2
+    assert any("狀態在觀察前後不同" in error for error in item["errors"])
+    assert clone.exists() and holder.exists()
+
+
+def test_holder_candidate_rejects_unsupported_clone_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "candidate.sqlite3"
+    holder = _write_holder_clone(source, clone, holder="candidate", pid=909)
+    clone.unlink()
+    clone.mkdir()
+    observation_calls: list[tuple[Path, ...]] = []
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_status_checker=lambda paths, _output_dir: observation_calls.append(
+            tuple(paths)
+        )
+        or {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert any("類型不支援" in error for error in item["errors"])
+    assert observation_calls == []
+    assert clone.is_dir() and holder.exists()
 
 
 def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(

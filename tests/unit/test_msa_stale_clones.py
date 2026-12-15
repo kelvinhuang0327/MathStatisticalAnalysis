@@ -170,6 +170,29 @@ def test_lsof_status_requires_evidence_for_process_clear(
         assert detail is None
 
 
+def test_shared_lsof_status_entry_point_keeps_sentinel_visible_during_observation(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "synthetic.sqlite3"
+    target.write_bytes(b"candidate")
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    calls: list[list[str]] = []
+
+    def fake_run(
+        args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, check, timeout
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, _valid_lsof_output(output_dir), "")
+
+    observed = sweep.lsof_status([target], output_dir, executor=fake_run)
+
+    assert len(calls) == 1
+    assert observed == {target: (False, None)}
+    assert list(output_dir.glob(".msa-lsof-sentinel-*")) == []
+
+
 def test_lsof_status_timeout_and_missing_tool_are_unknown(
     tmp_path: Path,
 ) -> None:

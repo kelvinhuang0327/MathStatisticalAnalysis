@@ -10,8 +10,12 @@ Expected prize money is a secondary column only.
 ``--format record`` prints one JSON line per purchased draw in the forward
 scoreboard's settlement shape (PR #679), ready to save as a pre-draw record.
 It needs ``--db``, a read-only copy of the draw database, to number the draws,
-and refuses draws that are already drawn or past 20:00 Taipei time. Nothing is
-written; redirect stdout to keep the records.
+and refuses draws that are already drawn or past 20:00 Taipei time. By default
+it only previews. ``--write --log FILE.jsonl`` appends the records to that
+forward log (a .jsonl file outside data/, for example in the directory given to
+``msa_forward_weekly_report.py --log-dir``); a draw already in the log for the
+same budget keeps its first record. After the draw, ``msa_forward_settle.py
+--records FILE.jsonl`` settles them. No database is written.
 """
 
 # ruff: noqa: RUF001 (Traditional Chinese punctuation)
@@ -19,12 +23,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
+from typing import cast
 
 if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +41,7 @@ else:
     from . import msa_forward_next, msa_forward_structural_log
 
 from lottolab.application.weekly_budget import BIG, DAILY, POWER, Game
+from lottolab.application.weekly_plan_settlement import record_sha256
 from lottolab.application.weekly_purchase_plan import (
     POWER_K9_UPPER_BOUND,
     DrawPurchase,
@@ -44,6 +51,7 @@ from lottolab.application.weekly_purchase_plan import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.infrastructure.persistence.draw_schema import LocalDataError
 from lottolab.infrastructure.persistence.project_database_paths import (
     project_database_directory,
 )
@@ -186,6 +194,40 @@ def draw_numbers(
     return numbers
 
 
+def _record_key(record: dict[str, object]) -> str:
+    return json.dumps(record["key"], sort_keys=True)
+
+
+def append_records(log: Path, records: Sequence[dict[str, object]]) -> tuple[int, int]:
+    """Append records whose key is not yet in the log; return (written, skipped)."""
+    existing: set[str] = set()
+    if log.exists():
+        for line_number, line in enumerate(log.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                old = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise InputError(f"invalid JSON at {log}:{line_number}") from error
+            if not isinstance(old, dict) or "key" not in old:
+                raise InputError(f"{log}:{line_number} is not a forward record")
+            old_record = cast(dict[str, object], old)
+            if old_record.get("settlement_sha256") != record_sha256(old_record):
+                raise InputError(f"{log}:{line_number} fails its settlement hash")
+            existing.add(_record_key(old_record))
+    fresh = [r for r in records if _record_key(r) not in existing]
+    if fresh:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as handle:
+            for record in fresh:
+                handle.write(
+                    json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+                )
+            handle.flush()
+            os.fsync(handle.fileno())
+    return len(fresh), len(records) - len(fresh)
+
+
 def _git_head() -> str | None:
     try:
         result = subprocess.run(
@@ -230,6 +272,12 @@ def main(
         default=[],
         help="officially closed draw date (record format; repeat for several)",
     )
+    parser.add_argument("--log", type=Path, help="forward log .jsonl to append to (with --write)")
+    parser.add_argument(
+        "--write",
+        action="store_true",
+        help="append the records to --log; without it, record format only previews",
+    )
     args = parser.parse_args(argv)
     observed = datetime.now(UTC) if now is None else now
     if observed.tzinfo is None or observed.utcoffset() is None:
@@ -239,10 +287,15 @@ def main(
     week_day: date = args.week or today + timedelta(days=(7 - today.weekday()) % 7)
     try:
         weeks = [build_week_plan(budget, week_day) for budget in args.budget]
+        if args.write and (args.format != "record" or args.log is None):
+            raise InputError("--write needs --format record and --log")
         if args.format == "record":
             if args.db is None:
                 raise InputError("--format record needs --db to number the draws")
             msa_forward_next.refuse_formal_database(args.db, project_database_directory())
+            if args.log is not None:
+                msa_forward_next.refuse_formal_database(args.log, project_database_directory())
+                msa_forward_structural_log.refuse_protected_log(args.log, args.db)
             numbers = draw_numbers(
                 args.db,
                 weeks,
@@ -252,13 +305,30 @@ def main(
             )
             recorded_at = observed.astimezone(UTC).isoformat()
             commit = commit_reader()
-            for week in weeks:
+            records = [
+                record
+                for week in weeks
                 for record in forward_records(
                     week, numbers, recorded_at=recorded_at, source_commit=commit
-                ):
-                    print(json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False))
+                )
+            ]
+            if args.write:
+                written, skipped = append_records(cast(Path, args.log), records)
+                print(f"wrote {written} records to {args.log}; {skipped} already recorded")
+                return 0
+            for record in records:
+                print(json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False))
+            if args.log is not None:
+                print("preview only: add --write to append to --log", file=sys.stderr)
             return 0
-    except (InputError, msa_forward_next.InputError, OSError, ValueError) as error:
+    except (
+        InputError,
+        msa_forward_next.InputError,
+        msa_forward_structural_log.InputError,
+        LocalDataError,
+        OSError,
+        ValueError,
+    ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.format == "json":

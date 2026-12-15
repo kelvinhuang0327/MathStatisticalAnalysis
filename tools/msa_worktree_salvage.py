@@ -596,6 +596,239 @@ def read_meta(directory: Path) -> dict[str, Any]:
     return meta
 
 
+@dataclasses.dataclass(frozen=True)
+class BatchAssessment:
+    executable: list[dict[str, Any]]
+    skipped: list[dict[str, Any]]
+    new_candidates: list[dict[str, Any]]
+    executable_bytes: int
+    skipped_bytes: int
+    skipped_unknown_sizes: int
+    new_candidate_bytes: int
+
+
+def _safe_saved_directory(root: Path, row: dict[str, Any]) -> Path | None:
+    value = row.get("directory")
+    if not isinstance(value, str):
+        return None
+    directory = Path(value)
+    try:
+        resolved_root = root.resolve()
+        resolved_directory = directory.resolve()
+        if (
+            directory.is_symlink()
+            or not directory.is_dir()
+            or resolved_directory == resolved_root
+            or not resolved_directory.is_relative_to(resolved_root)
+        ):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return directory
+
+
+def _recorded_size(directory: Path | None) -> int | None:
+    if directory is None:
+        return None
+    meta_path = directory / "meta.json"
+    try:
+        info = meta_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    size = cast(dict[str, Any], raw).get("du_bytes")
+    return size if isinstance(size, int) and size >= 0 else None
+
+
+def _json_roundtrip(value: Any) -> Any:
+    return json.loads(json.dumps(value))
+
+
+def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAssessment:
+    """Read a salvage manifest and classify eligible, stale, and newly found rows."""
+    if manifest_path.is_dir():
+        manifest_path = manifest_path / "manifest.json"
+    root = manifest_path.parent
+    manifest_value: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest_value, dict):
+        raise RuntimeError("invalid manifest")
+    manifest = cast(dict[str, Any], manifest_value)
+    candidate_value: Any = manifest.get("candidates")
+    if manifest.get("format") != 1 or not isinstance(candidate_value, list):
+        raise RuntimeError("invalid manifest")
+    prepared: list[dict[str, Any]] = []
+    for row_value in cast(list[object], candidate_value):
+        if not isinstance(row_value, dict):
+            raise RuntimeError("invalid manifest candidate")
+        row = cast(dict[str, Any], row_value)
+        if not isinstance(row.get("path"), str):
+            raise RuntimeError("invalid manifest candidate")
+        prepared.append(row)
+    prepared_paths = [row["path"] for row in prepared]
+    if len(prepared_paths) != len(set(prepared_paths)):
+        raise RuntimeError("duplicate candidate path in manifest")
+
+    assessed = preview(runtime)
+    current: dict[str, dict[str, Any]] = {}
+    current_rows = cast(list[dict[str, Any]], assessed["candidates"])
+    for item in current_rows:
+        path_value = item.get("path")
+        if isinstance(path_value, str):
+            current[path_value] = item
+    executable: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    executable_bytes = 0
+    skipped_bytes = 0
+    skipped_unknown_sizes = 0
+
+    def skip(row: dict[str, Any], reason: str, size: int | None) -> None:
+        nonlocal skipped_bytes, skipped_unknown_sizes
+        skipped.append({"path": row["path"], "reason": reason, "estimated_bytes": size})
+        if size is None:
+            skipped_unknown_sizes += 1
+        else:
+            skipped_bytes += size
+
+    for row in prepared:
+        path = row["path"]
+        directory = _safe_saved_directory(root, row)
+        item = current.get(path)
+        if item is None:
+            skip(row, "不再是候選", _recorded_size(directory))
+            continue
+        candidate_size = item.get("size")
+        estimated_size = (
+            candidate_size
+            if isinstance(candidate_size, int) and candidate_size >= 0
+            else _recorded_size(directory)
+        )
+        if directory is None:
+            skip(row, "狀態已改變: 保存目錄不合法", estimated_size)
+            continue
+        meta_path = directory / "meta.json"
+        try:
+            meta_info = meta_path.lstat()
+            if not stat.S_ISREG(meta_info.st_mode) or sha(meta_path) != row.get("meta_sha256"):
+                skip(row, "狀態已改變: meta 雜湊不符", estimated_size)
+                continue
+            raw_meta: object = json.loads(meta_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            skip(row, "狀態已改變: meta 遺失", estimated_size)
+            continue
+        except (OSError, ValueError):
+            skip(row, "狀態已改變: meta 無法讀取", estimated_size)
+            continue
+
+        if not isinstance(raw_meta, dict):
+            skip(row, "狀態已改變: meta 格式不符", estimated_size)
+            continue
+        meta_value = cast(dict[str, Any], raw_meta)
+        artifacts_value = meta_value.get("artifacts")
+        required = {"tracked.patch", "index.patch", "unstaged.patch", "untracked.tar.gz"}
+        if not isinstance(artifacts_value, dict):
+            skip(row, "成品遺失: 必要 patch 不完整", estimated_size)
+            continue
+        artifacts = cast(dict[str, Any], artifacts_value)
+        if not required <= set(artifacts):
+            skip(row, "成品遺失: 必要 patch 不完整", estimated_size)
+            continue
+        missing_artifact = False
+        for name in artifacts:
+            if Path(name).name != name:
+                skip(row, "狀態已改變: 成品路徑不合法", estimated_size)
+                missing_artifact = False
+                break
+            artifact = directory / name
+            try:
+                artifact_info = artifact.lstat()
+            except FileNotFoundError:
+                missing_artifact = True
+                break
+            except OSError:
+                skip(row, "狀態已改變: 成品無法讀取", estimated_size)
+                missing_artifact = False
+                break
+            if not stat.S_ISREG(artifact_info.st_mode):
+                skip(row, "狀態已改變: 成品類型不合法", estimated_size)
+                missing_artifact = False
+                break
+        else:
+            try:
+                meta = read_meta(directory)
+            except FileNotFoundError:
+                skip(row, "成品遺失", estimated_size)
+                continue
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                skip(row, "狀態已改變: 成品雜湊不符", estimated_size)
+                continue
+            if meta.get("path") != path or _json_roundtrip(meta.get("snapshot")) != _json_roundtrip(
+                item.get("snapshot")
+            ):
+                skip(row, "狀態已改變: worktree snapshot 不符", estimated_size)
+                continue
+            if estimated_size is None:
+                recorded_size = meta.get("du_bytes")
+                if not isinstance(recorded_size, int) or recorded_size < 0:
+                    skip(row, "狀態已改變: meta 大小不符", None)
+                    continue
+                estimated_size = recorded_size
+            executable.append(row)
+            executable_bytes += estimated_size
+            continue
+        if missing_artifact:
+            skip(row, "成品遺失", estimated_size)
+
+    prepared_set = set(prepared_paths)
+    new_candidates: list[dict[str, Any]] = [
+        item for path, item in current.items() if path not in prepared_set
+    ]
+    new_candidate_bytes = 0
+    for item in new_candidates:
+        size = item.get("size")
+        if isinstance(size, int) and size >= 0:
+            new_candidate_bytes += size
+    return BatchAssessment(
+        executable=executable,
+        skipped=skipped,
+        new_candidates=new_candidates,
+        executable_bytes=executable_bytes,
+        skipped_bytes=skipped_bytes,
+        skipped_unknown_sizes=skipped_unknown_sizes,
+        new_candidate_bytes=new_candidate_bytes,
+    )
+
+
+def verify_batch(
+    runtime: msa_delete.Runtime, manifest_path: Path
+) -> tuple[list[dict[str, Any]], int]:
+    """Compatibility wrapper returning only the rows that remain executable."""
+    assessment = assess_batch(runtime, manifest_path)
+    return assessment.executable, assessment.executable_bytes
+
+
+def print_batch_assessment(assessment: BatchAssessment, phase: str) -> None:
+    print(
+        f"{phase}: 可執行 {len(assessment.executable)} 個 / "
+        f"{assessment.executable_bytes / GIB:.3f} GiB; "
+        f"跳過 {len(assessment.skipped)} 個 / {assessment.skipped_bytes / GIB:.3f} GiB "
+        f"({assessment.skipped_unknown_sizes} 個大小未知); "
+        f"新候選 {len(assessment.new_candidates)} 個 / "
+        f"{assessment.new_candidate_bytes / GIB:.3f} GiB (需重新 prepare)"
+    )
+    for row in assessment.skipped:
+        size = row["estimated_bytes"]
+        size_text = "大小未知" if size is None else f"{size / GIB:.3f} GiB"
+        print(f"跳過: {row['path']}; {row['reason']}; {size_text}")
+    for row in assessment.new_candidates:
+        size = row.get("size")
+        size_text = "大小未知" if not isinstance(size, int) else f"{size / GIB:.3f} GiB"
+        print(f"需重新 prepare: {row['path']}; {size_text}")
+
+
 def restore(repo: Path, directory: Path, destination: Path) -> None:
     meta = read_meta(directory)
     if destination.exists() or destination.is_symlink():
@@ -647,45 +880,6 @@ def restore(repo: Path, directory: Path, destination: Path) -> None:
         raise RuntimeError("restore verification failed")
 
 
-def verify_batch(
-    runtime: msa_delete.Runtime, manifest_path: Path
-) -> tuple[list[dict[str, Any]], int]:
-    if manifest_path.is_dir():
-        manifest_path = manifest_path / "manifest.json"
-    root = manifest_path.parent
-    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("format") != 1 or not isinstance(manifest.get("candidates"), list):
-        raise RuntimeError("invalid manifest")
-    assessed = preview(runtime)
-    current = {item["path"]: item for item in assessed["candidates"]}
-    prepared: list[dict[str, Any]] = manifest["candidates"]
-    prepared_paths = [row.get("path") for row in prepared]
-    if (
-        not prepared
-        or len(prepared_paths) != len(current)
-        or set(prepared_paths) != set(current)
-    ):
-        raise RuntimeError("candidate set changed; entire batch invalid")
-    size = 0
-    resolved_root = root.resolve()
-    for row in prepared:
-        directory = Path(row["directory"])
-        resolved_directory = directory.resolve()
-        if (
-            directory.is_symlink()
-            or not resolved_directory.is_relative_to(resolved_root)
-            or resolved_directory == resolved_root
-        ):
-            raise RuntimeError("invalid salvage directory")
-        if sha(directory / "meta.json") != row["meta_sha256"]:
-            raise RuntimeError("metadata hash changed")
-        meta = read_meta(directory)
-        if meta["path"] != row["path"] or meta["snapshot"] != current[row["path"]]["snapshot"]:
-            raise RuntimeError("worktree state changed; entire batch invalid")
-        size += int(meta["du_bytes"])
-    return prepared, size
-
-
 def main_is_current(repo: Path) -> None:
     head = git(repo, "rev-parse", "HEAD").decode().strip()
     local = git(repo, "rev-parse", "refs/remotes/origin/main").decode().strip()
@@ -711,9 +905,12 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             raise RuntimeError("owner confirmation requires an interactive terminal")
         source = runtime.main_checkout or runtime.repo
         main_is_current(source)
-        prepared, size = verify_batch(runtime, manifest_path)
+        before = assess_batch(runtime, manifest_path)
+        print_batch_assessment(before, "確認前核對")
+        prepared = before.executable
         if not prepared:
-            raise RuntimeError("no candidates")
+            print("沒有可執行項目, 未移除")
+            return 1
         save_size = sum(
             p.stat().st_size
             for row in prepared
@@ -724,7 +921,8 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             save_size += manifest_path.stat().st_size
         deadline = dt.datetime.now(TAIPEI) + dt.timedelta(minutes=30)
         print(
-            f"候選 {len(prepared)} 個, 預估回收 {size / GIB:.3f} GiB, "
+            f"確認前可執行 {len(prepared)} 個, 預估回收 "
+            f"{before.executable_bytes / GIB:.3f} GiB, "
             f"保存 {save_size / 1024**2:.2f} MiB"
         )
         print(f"期限 (台北): {deadline.isoformat(timespec='seconds')}; 輸入 y 才移除:", flush=True)
@@ -733,11 +931,16 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             print("未確認, 未移除")
             return 1
         main_is_current(source)
-        verified, _ = verify_batch(runtime, manifest_path)
-        if verified != prepared:
-            raise RuntimeError("manifest changed during confirmation")
+        after = assess_batch(runtime, manifest_path)
+        print_batch_assessment(after, "確認後核對")
+        after_rows = [_json_roundtrip(row) for row in after.executable]
+        verified = [_json_roundtrip(row) for row in prepared if _json_roundtrip(row) in after_rows]
+        print(f"兩次核對皆可執行 {len(verified)} 個, 僅處理交集")
+        if not verified:
+            print("確認後沒有仍可執行的交集, 未移除")
+            return 1
         # Recheck each source and artifact immediately before removal; fail closed.
-        for row in prepared:
+        for row in verified:
             directory = Path(row["directory"])
             if sha(directory / "meta.json") != row["meta_sha256"]:
                 raise RuntimeError("metadata changed")

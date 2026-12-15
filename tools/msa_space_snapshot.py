@@ -22,6 +22,11 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, cast
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - fcntl is unavailable on some platforms.
+    fcntl = None  # type: ignore[assignment]
+
 MAIN_CHECKOUT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
 )
@@ -43,10 +48,25 @@ _SWAP_FIELD_RE = re.compile(
     r"\b(?P<field>total|used)\s*=\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[MG])\b",
     re.IGNORECASE,
 )
+_F_LOG2PHYS_EXT = 65
+_LOG2PHYS_STRUCT = struct.Struct("=Iqq")
+_LOG2PHYS_HOLE_FLAG = 0x1
+_UF_COMPRESSED = getattr(stat, "UF_COMPRESSED", 0x20)
 
 
 class LowSpaceError(RuntimeError):
     """Raised when the data volume is below the configured safety threshold."""
+
+
+@dataclass(slots=True)
+class _ReclaimFile:
+    path: str
+    device: int
+    inode: int
+    size_bytes: int
+    file_flags: int
+    extents: list[tuple[int, int]] | None = None
+    unknown_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -813,6 +833,432 @@ def _read_snapshots(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def default_reclaim_keep_roots() -> list[Path]:
+    """Return the project and workspace roots whose files must be retained."""
+    workspace = MAIN_CHECKOUT.parent
+    return [
+        MAIN_CHECKOUT / "data/databases",
+        MAIN_CHECKOUT / ".task-data",
+        MAIN_CHECKOUT / ".task-worktrees",
+        MAIN_CHECKOUT / ".worktrees",
+        workspace / ".task-data",
+        workspace / ".task-worktrees",
+    ]
+
+
+def _reclaim_supported() -> bool:
+    return sys.platform == "darwin" and callable(
+        getattr(fcntl, "fcntl", None) if fcntl is not None else None
+    )
+
+
+def is_compressed_file(file_flags: int) -> bool:
+    """Return whether Darwin file flags report UF_COMPRESSED."""
+    return bool(file_flags & _UF_COMPRESSED)
+
+
+def read_file_physical_extents(
+    file_descriptor: int, file_size: int
+) -> list[tuple[int, int]]:
+    """Return physical (device offset, length) extents without reading file data."""
+    if fcntl is None or not callable(getattr(fcntl, "fcntl", None)):
+        raise OSError("fcntl is unavailable")
+    if file_size < 0:
+        raise ValueError("file size cannot be negative")
+
+    extents: list[tuple[int, int]] = []
+    file_offset = 0
+    while file_offset < file_size:
+        remaining = file_size - file_offset
+        request = _LOG2PHYS_STRUCT.pack(0, remaining, file_offset)
+        response = fcntl.fcntl(file_descriptor, _F_LOG2PHYS_EXT, request)
+        if len(response) < _LOG2PHYS_STRUCT.size:
+            raise OSError("F_LOG2PHYS_EXT returned a truncated result")
+
+        flags, contiguous_bytes, device_offset = _LOG2PHYS_STRUCT.unpack_from(
+            response
+        )
+        if contiguous_bytes <= 0 or contiguous_bytes > remaining:
+            raise OSError(
+                "F_LOG2PHYS_EXT returned an invalid contiguous length "
+                f"({contiguous_bytes}) at file offset {file_offset}"
+            )
+        if flags & ~_LOG2PHYS_HOLE_FLAG:
+            raise OSError(f"F_LOG2PHYS_EXT returned unknown flags 0x{flags:x}")
+        if device_offset >= 0 and not (flags & _LOG2PHYS_HOLE_FLAG):
+            extents.append((device_offset, contiguous_bytes))
+        # A negative device offset or the hole flag represents an unallocated
+        # logical range. Advance by the kernel-reported range either way.
+        file_offset += contiguous_bytes
+    return extents
+
+
+def _collect_regular_files(
+    paths: list[str], *, device_filter: set[int] | None = None
+) -> tuple[dict[str, _ReclaimFile], list[str], list[dict[str, str]], int]:
+    files: dict[str, _ReclaimFile] = {}
+    missing: list[str] = []
+    issues: list[dict[str, str]] = []
+    skipped_symlinks = 0
+    pending = [_absolute_path(path) for path in reversed(paths)]
+    visited_paths: set[str] = set()
+    visited_directories: set[tuple[int, int]] = set()
+
+    while pending:
+        path = pending.pop()
+        if path in visited_paths:
+            continue
+        visited_paths.add(path)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            missing.append(path)
+            continue
+        except OSError as exc:
+            issues.append({"path": path, "error": str(exc)})
+            continue
+
+        if stat.S_ISLNK(info.st_mode):
+            skipped_symlinks += 1
+            continue
+        if device_filter is not None and info.st_dev not in device_filter:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            directory_identity = (info.st_dev, info.st_ino)
+            if directory_identity in visited_directories:
+                continue
+            visited_directories.add(directory_identity)
+            try:
+                with os.scandir(path) as directory:
+                    children = sorted(
+                        (entry.path for entry in directory), reverse=True
+                    )
+            except OSError as exc:
+                issues.append({"path": path, "error": str(exc)})
+                continue
+            pending.extend(children)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+
+        files[path] = _ReclaimFile(
+            path=path,
+            device=info.st_dev,
+            inode=info.st_ino,
+            size_bytes=info.st_size,
+            file_flags=int(getattr(info, "st_flags", 0)),
+        )
+
+    return files, sorted(set(missing)), issues, skipped_symlinks
+
+
+def _read_entry_extents(
+    entry: _ReclaimFile,
+    extent_reader: Callable[[int, int], list[tuple[int, int]]],
+) -> None:
+    if is_compressed_file(entry.file_flags):
+        entry.unknown_reason = "compressed file (UF_COMPRESSED)"
+        return
+
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    open_flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        file_descriptor = os.open(entry.path, open_flags)
+    except OSError as exc:
+        entry.unknown_reason = f"open failed: {exc}"
+        return
+
+    try:
+        info = os.fstat(file_descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            entry.unknown_reason = "file changed type during scan"
+            return
+        if (info.st_dev, info.st_ino) != (entry.device, entry.inode):
+            entry.unknown_reason = "file identity changed during scan"
+            return
+        if info.st_size != entry.size_bytes:
+            entry.unknown_reason = "file size changed during scan"
+            return
+        if is_compressed_file(int(getattr(info, "st_flags", 0))):
+            entry.unknown_reason = "compressed file (UF_COMPRESSED)"
+            return
+
+        physical_extents = extent_reader(file_descriptor, info.st_size)
+        ranges: list[tuple[int, int]] = []
+        for device_offset, length in physical_extents:
+            if device_offset < 0 or length <= 0:
+                raise OSError("extent reader returned an invalid physical extent")
+            ranges.append((device_offset, device_offset + length))
+        entry.extents = _merge_physical_ranges(ranges)
+    except (OSError, ValueError, OverflowError) as exc:
+        entry.unknown_reason = f"extent lookup failed: {exc}"
+    finally:
+        os.close(file_descriptor)
+
+
+def _merge_physical_ranges(
+    ranges: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if start < 0 or end <= start:
+            raise ValueError("physical ranges must have a non-negative start and length")
+        if merged and start <= merged[-1][1]:
+            old_start, old_end = merged[-1]
+            merged[-1] = (old_start, max(old_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _range_bytes(ranges: list[tuple[int, int]]) -> int:
+    return sum(end - start for start, end in ranges)
+
+
+def _intersection_bytes(
+    left: list[tuple[int, int]], right: list[tuple[int, int]]
+) -> int:
+    left_union = _merge_physical_ranges(left)
+    right_union = _merge_physical_ranges(right)
+    total = 0
+    left_index = 0
+    right_index = 0
+    while left_index < len(left_union) and right_index < len(right_union):
+        left_start, left_end = left_union[left_index]
+        right_start, right_end = right_union[right_index]
+        total += max(0, min(left_end, right_end) - max(left_start, right_start))
+        if left_end <= right_end:
+            left_index += 1
+        else:
+            right_index += 1
+    return total
+
+
+def _difference_bytes(
+    left: list[tuple[int, int]], right: list[tuple[int, int]]
+) -> int:
+    left_union = _merge_physical_ranges(left)
+    right_union = _merge_physical_ranges(right)
+    return _range_bytes(left_union) - _intersection_bytes(left_union, right_union)
+
+
+def _ranges_by_device(
+    files: dict[str, _ReclaimFile],
+) -> dict[int, list[tuple[int, int]]]:
+    ranges: dict[int, list[tuple[int, int]]] = {}
+    for entry in files.values():
+        if entry.extents is None:
+            continue
+        ranges.setdefault(entry.device, []).extend(entry.extents)
+    return {
+        device: _merge_physical_ranges(device_ranges)
+        for device, device_ranges in ranges.items()
+    }
+
+
+def _local_snapshot_count() -> tuple[int | None, str | None]:
+    try:
+        result = subprocess.run(
+            ["tmutil", "listlocalsnapshots", "/"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    count = sum(
+        line.strip().startswith("com.apple.TimeMachine.")
+        for line in result.stdout.splitlines()
+    )
+    return count, None
+
+
+def _read_target_list(path: Path) -> list[str]:
+    if not path.is_absolute():
+        raise ValueError("--from-list must be an absolute path")
+    target_paths: list[str] = []
+    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        item = raw_line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if not os.path.isabs(item):
+            raise ValueError(
+                f"target list line {line_number} is not an absolute path: {item}"
+            )
+        target_paths.append(_absolute_path(item))
+    return list(dict.fromkeys(target_paths))
+
+
+def calculate_set_reclaim(
+    target_paths: list[str],
+    keep_roots: list[str],
+    *,
+    min_keeper_mib: int = 512,
+    extent_reader: Callable[[int, int], list[tuple[int, int]]] | None = None,
+    snapshot_counter: Callable[[], tuple[int | None, str | None]] | None = None,
+) -> dict[str, Any]:
+    """Measure the union of target extents not shared with retained files."""
+    if min_keeper_mib < 0:
+        raise ValueError("--min-keeper-mib must be zero or greater")
+    if not target_paths:
+        raise ValueError("target list contains no paths")
+    read_extents = extent_reader or read_file_physical_extents
+    count_snapshots = snapshot_counter or _local_snapshot_count
+
+    targets, target_missing, target_issues, target_symlinks = _collect_regular_files(
+        target_paths
+    )
+    target_devices = {entry.device for entry in targets.values()}
+
+    keeper_roots_missing: list[str] = []
+    keeper_issues: list[dict[str, str]] = []
+    keeper_symlinks = 0
+    keepers: dict[str, _ReclaimFile] = {}
+    if target_devices:
+        all_keepers, keeper_roots_missing, keeper_issues, keeper_symlinks = (
+            _collect_regular_files(keep_roots, device_filter=target_devices)
+        )
+        target_path_set = set(targets)
+        min_keeper_bytes = min_keeper_mib * 1024**2
+        keepers = {
+            path: entry
+            for path, entry in all_keepers.items()
+            if path not in target_path_set and entry.size_bytes >= min_keeper_bytes
+        }
+
+    for entry in (*targets.values(), *keepers.values()):
+        _read_entry_extents(entry, read_extents)
+
+    target_ranges = _ranges_by_device(targets)
+    keeper_ranges = _ranges_by_device(keepers)
+    total_target_union = sum(_range_bytes(ranges) for ranges in target_ranges.values())
+    shared_with_keepers = sum(
+        _intersection_bytes(target_ranges.get(device, []), ranges)
+        for device, ranges in keeper_ranges.items()
+    )
+    known_reclaim = total_target_union - shared_with_keepers
+
+    unknown_targets = [entry for entry in targets.values() if entry.extents is None]
+    unknown_keepers = [entry for entry in keepers.values() if entry.extents is None]
+    target_unknown_devices = {entry.device for entry in unknown_targets}
+    keeper_unknown_devices = {entry.device for entry in unknown_keepers}
+    partial = bool(
+        target_issues
+        or keeper_issues
+        or unknown_targets
+        or unknown_keepers
+    )
+
+    target_rows: list[dict[str, Any]] = []
+    known_target_devices: dict[int, list[tuple[str, list[tuple[int, int]]]]] = {}
+    for path, entry in targets.items():
+        ranges = entry.extents or []
+        known_target_devices.setdefault(entry.device, []).append((path, ranges))
+    for path, entry in sorted(targets.items()):
+        ranges = entry.extents or []
+        row: dict[str, Any] = {
+            "path": path,
+            "device": entry.device,
+            "size_bytes": entry.size_bytes,
+            "status": "UNKNOWN" if entry.extents is None else "KNOWN",
+            "unknown_reason": entry.unknown_reason,
+            "extent_bytes": (
+                None if entry.extents is None else _range_bytes(entry.extents)
+            ),
+        }
+        if (
+            entry.extents is None
+            or entry.device in target_unknown_devices
+            or target_issues
+        ):
+            row["unique_bytes"] = None
+        else:
+            other_ranges = [
+                item_range
+                for other_path, other_ranges_for_file in known_target_devices.get(
+                    entry.device, []
+                )
+                if other_path != path
+                for item_range in other_ranges_for_file
+            ]
+            row["unique_bytes"] = _difference_bytes(ranges, other_ranges)
+        if (
+            entry.extents is None
+            or entry.device in keeper_unknown_devices
+            or keeper_issues
+        ):
+            row["shared_with_keep_bytes"] = None
+        else:
+            row["shared_with_keep_bytes"] = _intersection_bytes(
+                ranges, keeper_ranges.get(entry.device, [])
+            )
+        target_rows.append(row)
+
+    missing = sorted(set(target_missing))
+    snapshot_count, snapshot_error = count_snapshots()
+    snapshot_note = None
+    if snapshot_count is not None and snapshot_count > 0:
+        snapshot_note = "快照仍會釘住區塊，實收可能較少"  # noqa: RUF001
+    result = {
+        "status": "PARTIAL" if partial else "COMPLETE",
+        "target_file_count": len(targets),
+        "keeper_file_count": len(keepers),
+        "missing_count": len(missing),
+        "missing": missing,
+        "skipped_symlink_count": target_symlinks + keeper_symlinks,
+        "target_extent_union_bytes": total_target_union,
+        "target_shared_with_keep_bytes": shared_with_keepers,
+        "known_extent_reclaim_bytes": known_reclaim,
+        "exact_reclaim_bytes": None if partial else known_reclaim,
+        "unknown_target_count": len(unknown_targets),
+        "unknown_keeper_count": len(unknown_keepers),
+        "unknown_targets": [
+            {"path": entry.path, "reason": entry.unknown_reason}
+            for entry in unknown_targets
+        ],
+        "unknown_keepers": [
+            {"path": entry.path, "reason": entry.unknown_reason}
+            for entry in unknown_keepers
+        ],
+        "scan_issues": target_issues + keeper_issues,
+        "keeper_roots_missing": keeper_roots_missing,
+        "targets": target_rows,
+        "local_snapshot_count": snapshot_count,
+        "local_snapshot_error": snapshot_error,
+        "snapshot_note": snapshot_note,
+    }
+    return cast(dict[str, Any], json.loads(json.dumps(result, sort_keys=True)))
+
+
+def _format_set_reclaim(result: dict[str, Any]) -> str:
+    status = result["status"]
+    exact = result["exact_reclaim_bytes"]
+    lines = [
+        f"狀態: {status}",
+        f"目標檔 {result['target_file_count']} | 缺漏 {result['missing_count']}",
+        f"保留檔: {result['keeper_file_count']}",
+        "目標 extent 聯集: "
+        f"{_format_size(result['target_extent_union_bytes'])}",
+        "與保留檔共用: "
+        f"{_format_size(result['target_shared_with_keep_bytes'])}",
+        "精確可回收: "
+        f"{_format_size(exact) if exact is not None else 'UNKNOWN'}",
+    ]
+    if result["local_snapshot_count"] is not None:
+        lines.append(f"本機快照: {result['local_snapshot_count']}")
+    if result["snapshot_note"]:
+        lines.append(str(result["snapshot_note"]))
+    elif result["local_snapshot_error"]:
+        lines.append(f"快照數量無法讀取: {result['local_snapshot_error']}")
+    if result["unknown_target_count"] or result["unknown_keeper_count"]:
+        lines.append(
+            "未知檔案: "
+            f"目標 {result['unknown_target_count']} | 保留 {result['unknown_keeper_count']}"
+        )
+    return "\n".join(lines)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -830,6 +1276,27 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_parser.add_argument("--before", type=int, help="zero-based snapshot index")
     diff_parser.add_argument("--after", type=int, help="zero-based snapshot index")
     diff_parser.add_argument("--limit", type=int, default=30)
+
+    reclaim_parser = subparsers.add_parser(
+        "set-reclaim", help="estimate exact reclaimable APFS blocks for a target set"
+    )
+    reclaim_parser.add_argument(
+        "--from-list", type=Path, required=True, help="absolute path list of targets"
+    )
+    reclaim_parser.add_argument(
+        "--keep-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="add a directory whose files should be retained",
+    )
+    reclaim_parser.add_argument(
+        "--min-keeper-mib",
+        type=int,
+        default=512,
+        help="minimum logical file size to count as a keeper (default: 512 MiB)",
+    )
+    reclaim_parser.add_argument("--json", action="store_true", help="emit JSON")
     return parser
 
 
@@ -857,6 +1324,41 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "set-reclaim":
+        if not _reclaim_supported():
+            unsupported = {
+                "status": "UNSUPPORTED",
+                "reason": "exact extent lookup requires Darwin with fcntl support",
+            }
+            if args.json:
+                print(json.dumps(unsupported, ensure_ascii=False, sort_keys=True))
+            else:
+                print("UNSUPPORTED: exact extent lookup requires Darwin fcntl support")
+            return 2
+        try:
+            targets = _read_target_list(args.from_list)
+            keep_roots = [str(path) for path in default_reclaim_keep_roots()]
+            keep_roots.extend(str(path) for path in args.keep_root)
+            result = calculate_set_reclaim(
+                targets,
+                keep_roots,
+                min_keeper_mib=args.min_keeper_mib,
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            failure = {"status": "ERROR", "error": str(exc)}
+            if args.json:
+                print(json.dumps(failure, ensure_ascii=False, sort_keys=True))
+            else:
+                print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if args.json:
+            result = cast(dict[str, Any], json.loads(json.dumps(result, sort_keys=True)))
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print(_format_set_reclaim(result))
+        return 1 if result["status"] == "PARTIAL" else 0
 
     records = _read_snapshots(args.file)
     if args.before is None and args.after is None:

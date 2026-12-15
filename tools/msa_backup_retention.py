@@ -5,10 +5,10 @@ records it in ``data/databases/MERGE_CHANGELOG.jsonl``. Clones that stay around 
 blocks alive, so this tool keeps the newest ``--keep`` clone(s) and lists the rest.
 
 The default run only previews. ``--execute`` needs an interactive terminal and a lowercase
-``y``; deleted files cannot be recovered. A file is a candidate only when all hold:
-the changelog says ``backup_kind == "apfs_clone"``, it sits directly in
-``data/databases/backups/``, it is a regular file (not a symlink), and its name matches one
-of the two names ``msa_merge`` writes. Everything else is listed with the reason it is kept.
+``y``; deleted files cannot be recovered. Recorded candidates must be APFS clones with
+matching backup names. Unlisted timed replay backups additionally require an older SQLite
+header than each retained backup, no sidecars or open handles, and no active merge lock or
+lease. Everything else is listed with the reason it is kept.
 """
 
 # ruff: noqa: RUF001
@@ -16,6 +16,7 @@ of the two names ``msa_merge`` writes. Everything else is listed with the reason
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -24,7 +25,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, TextIO, cast
@@ -36,6 +37,9 @@ if __package__:
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
     from .msa_main_freshness import check_main_freshness
+    from .msa_scratch_clone_guard import (
+        _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
+    )
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -45,6 +49,9 @@ else:
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
     from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_scratch_clone_guard import (
+        _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
+    )
     from tools.msa_space_snapshot import private_size_for_path
 
 TOOL_NAME = "msa_backup_retention"
@@ -61,6 +68,10 @@ _TIMED_BACKUP_NAME = re.compile(
 _ACTIVATION_BACKUP_NAME = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*\.[0-9a-f]{32}\.pre-explicit-activation\.sqlite3$"
 )
+_ORPHAN_NAME = re.compile(
+    r"replay-backfill\.sqlite3\.(\d{8}T\d{6}Z)\.[0-9a-f]{32}\.sqlite3"
+)
+_LOCKS = Path("data/databases/locks")
 
 Action = Literal["KEEP", "DELETE", "SKIP"]
 
@@ -79,6 +90,7 @@ class Runtime:
     freshness: Callable[[Sequence[str]], int]
     free_bytes: Callable[[Path], int]
     now: Callable[[], datetime]
+    lock_check: Callable[[Path], str | None] | None = None
 
     @property
     def backups_dir(self) -> Path:
@@ -104,6 +116,8 @@ class Row:
     changelog_time_utc: str | None
     mtime_ns: int | None
     inode: int | None
+    change_counter: int | None = None
+    page_count: int | None = None
 
     def as_log(self) -> dict[str, object]:
         return {
@@ -114,6 +128,8 @@ class Row:
             "private_bytes": self.private_bytes,
             "created_utc": self.created_utc,
             "changelog_time_utc": self.changelog_time_utc,
+            "change_counter": self.change_counter,
+            "page_count": self.page_count,
         }
 
 
@@ -327,6 +343,84 @@ def _classify_unlisted(path: Path, runtime: Runtime) -> Row:
     return _row(path, "SKIP", reason, runtime, info=info)
 
 
+def _merge_lock_reason(root: Path) -> str | None:
+    locks = root / _LOCKS
+    lease = locks / "replay-backfill.sqlite3.lease.json"
+    lock = locks / "replay-backfill.sqlite3.writer.lock"
+    if locks.is_symlink():
+        return "merge 鎖目錄是符號連結，無法確認狀態，不處理"
+    if os.path.lexists(lease):
+        return "msa_merge lease 存在，不處理"
+    try:
+        descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"無法檢查 writer.lock（{exc}），不處理"
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return "writer.lock 不是一般檔案，不處理"
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "writer.lock 被持有，不處理"
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except OSError as exc:
+        return f"無法檢查 writer.lock（{exc}），不處理"
+    finally:
+        os.close(descriptor)
+    return "msa_merge lease 存在，不處理" if os.path.lexists(lease) else None
+
+
+def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
+    fallback = _classify_unlisted(path, runtime)
+    info = _lstat(path)
+    if _name_skip_reason(path.name) is not None or info is None or not stat.S_ISREG(info.st_mode):
+        return fallback
+    match = _ORPHAN_NAME.fullmatch(path.name)
+    if match is None:
+        reason = "不在 MERGE_CHANGELOG.jsonl；檔名不符合中斷 merge 備份格式，不處理"
+        return _row(path, "SKIP", reason, runtime, info=info)
+
+    def skip(reason: str) -> Row:
+        return _row(path, "SKIP", reason + "，不處理", runtime, info=info)
+
+    try:
+        stamp = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return skip("備份檔名時間無效")
+    if not retained:
+        return skip("沒有可比較的 changelog 保留備份")
+    try:
+        retained_stamps: list[datetime] = []
+        retained_counters: list[int] = []
+        for row in retained:
+            kept_match = _ORPHAN_NAME.fullmatch(row.path.name)
+            if kept_match is None:
+                return skip("保留備份檔名不是可比較的時間格式")
+            kept_stamp = datetime.strptime(kept_match.group(1), "%Y%m%dT%H%M%SZ")
+            retained_stamps.append(kept_stamp.replace(tzinfo=UTC))
+            retained_counters.append(_sqlite_header_version(row.path)[0])
+        if stamp >= min(retained_stamps):
+            return skip("檔名時間不早於保留備份")
+        counter, pages, _ = _sqlite_header_version(path)
+    except (OSError, ValueError) as exc:
+        return skip(f"無法讀取有效 SQLite 檔頭或保留備份時間（{exc}）")
+    if counter >= min(retained_counters):
+        return skip("檔頭變更計數不小於保留備份")
+    for suffix in ("-wal", "-journal", "-shm"):
+        if os.path.lexists(str(path) + suffix):
+            return skip(f"存在 SQLite 旁檔 {suffix}")
+    open_reason = runtime.open_check(path)
+    if open_reason is not None:
+        return skip(open_reason)
+    lock_reason = (runtime.lock_check or _merge_lock_reason)(runtime.root)
+    if lock_reason is not None:
+        return skip(lock_reason)
+    row = _row(path, "DELETE", "中斷的 merge 留下的未登記備份", runtime, info=info)
+    return replace(row, change_counter=counter, page_count=pages)
+
+
 def build_plan(runtime: Runtime, keep: int) -> Plan:
     """Classify every file in the backups folder; nothing is changed."""
     if keep < 1:
@@ -346,12 +440,6 @@ def build_plan(runtime: Runtime, keep: int) -> Plan:
             eligible.append((entry, row))
         else:
             rows.append(row)
-
-    for name in sorted(os.listdir(backups_dir)):
-        path = backups_dir / name
-        if str(path) in listed:
-            continue
-        rows.append(_classify_unlisted(path, runtime))
 
     newest_first = sorted(eligible, key=lambda pair: _order_key(pair[0]), reverse=True)
     ranked: list[Row] = []
@@ -376,12 +464,24 @@ def build_plan(runtime: Runtime, keep: int) -> Plan:
             )
         )
     ranked.reverse()  # oldest first, so the kept (newest) file is listed last
+    retained = [row for row in ranked if row.action == "KEEP"]
+    listed_normalized = {
+        os.path.normpath(name if os.path.isabs(name) else str(runtime.root / name))
+        for name in listed
+    }
+    orphaned: list[Row] = []
+    for name in sorted(os.listdir(backups_dir)):
+        path = backups_dir / name
+        if str(path) in listed_normalized:
+            continue
+        row = _orphan_row(path, runtime, retained)
+        (orphaned if row.action == "DELETE" else rows).append(row)
     skipped = sorted(rows, key=lambda item: str(item.path))
     return Plan(
         backups_dir=backups_dir,
         keep=keep,
         changelog_rows=changelog_rows,
-        rows=tuple(ranked + skipped),
+        rows=tuple(ranked + orphaned + skipped),
     )
 
 
@@ -402,6 +502,8 @@ def print_plan(plan: Plan, output: TextIO) -> None:
         f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
     )
     for row in plan.rows:
+        if row.change_counter is not None:
+            output.write("[中斷 merge 的未登記備份]\n")
         label = {"KEEP": "保留", "DELETE": "可刪", "SKIP": "不處理"}[row.action]
         output.write(f"[{label}] {row.path}\n")
         missing = "—" if row.action == "SKIP" else "未知"
@@ -412,6 +514,8 @@ def print_plan(plan: Plan, output: TextIO) -> None:
             f"changelog 時間 {row.changelog_time_utc or '—'}\n"
         )
         output.write(f"    原因：{row.reason}\n")
+        if row.change_counter is not None:
+            output.write(f"    檔頭變更計數 {row.change_counter}；頁數 {row.page_count}\n")
     known, unknown = plan.reclaim_estimate()
     note = f"（另有 {unknown} 筆私有大小未知，未計入）" if unknown else ""
     output.write(

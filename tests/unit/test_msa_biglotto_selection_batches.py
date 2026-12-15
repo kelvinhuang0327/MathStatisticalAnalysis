@@ -216,6 +216,9 @@ def test_failed_identity_is_not_rescheduled() -> None:
         for b in result["batches"]["ordinary"]
         if b["strategy_id"] == "parent"
     )
+    payload["latest"] = 1
+    payload["failed"] = [key("parent", "115000005")]
+    assert run(payload)["results"][0]["category"] == "evidence_insufficient"
 
 
 def test_unknown_pair_limit_and_missing_evidence_lists() -> None:

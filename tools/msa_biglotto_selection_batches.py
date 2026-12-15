@@ -334,7 +334,12 @@ def plan(
         elif states.get("pending"):
             category = "ordinary_executable"
         elif len(states) == 1:
-            category = next(iter(states))
+            sole_state = next(iter(states))
+            category = (
+                "evidence_insufficient"
+                if sole_state in {"failed", "identity_conflict"}
+                else sole_state
+            )
         else:
             category = "evidence_insufficient"
         results.append(

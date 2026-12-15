@@ -1112,13 +1112,27 @@ def _stdev(values: list[float]) -> float:
 def _evo_fourier_phase(
     draws: list[list[int]], top_k: int = 3
 ) -> tuple[list[list[float]], list[list[float]]]:
-    bmat = _evo_build_binary_matrix(draws)
     n = len(draws)
     phases = [[0.0] * top_k for _ in range(_MAX_NUM)]
     magnitudes = [[0.0] * top_k for _ in range(_MAX_NUM)]
     max_bin = n // 2
     if n == 0 or max_bin < 1:
         return phases, magnitudes
+
+    # The dense matrix contains exactly one 1 for each distinct number in a
+    # draw. Keep the same column semantics, including Python's negative-index
+    # behavior, while recording only the nonzero positions for each number.
+    occurrence_indices: list[list[int]] = [[] for _ in range(_MAX_NUM)]
+    for t, draw in enumerate(draws):
+        seen: set[int] = set()
+        for number in draw:
+            column = number - 1
+            if column < 0:
+                column += _MAX_NUM
+            occurrence_indices[column]
+            if column not in seen:
+                occurrence_indices[column].append(t)
+                seen.add(column)
 
     # Trig values depend only on (k, t), never on which number's series is
     # being transformed -- hoisted out of the per-number loop (an exact
@@ -1133,15 +1147,21 @@ def _evo_fourier_phase(
             sin_table[k][t] = math.sin(angle)
 
     for j in range(_MAX_NUM):
-        series = [float(bmat[t][j]) for t in range(n)]
+        indices = occurrence_indices[j]
         bin_real = [0.0] * (max_bin + 1)
         bin_imag = [0.0] * (max_bin + 1)
         bin_mag = [0.0] * (max_bin + 1)
         for k in range(1, max_bin + 1):
             cos_row = cos_table[k]
             sin_row = sin_table[k]
-            real = sum(series[t] * cos_row[t] for t in range(n))
-            imag = -sum(series[t] * sin_row[t] for t in range(n))
+            if indices:
+                real = sum(1.0 * cos_row[t] for t in indices)
+                imag = -sum(1.0 * sin_row[t] for t in indices)
+            else:
+                # Dense sum over zero terms is +0.0, so the negated imaginary
+                # sum must retain -0.0 for atan2's signed-zero behavior.
+                real = 0.0
+                imag = -0.0
             bin_real[k] = real
             bin_imag[k] = imag
             bin_mag[k] = math.hypot(real, imag)

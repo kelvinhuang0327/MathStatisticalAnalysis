@@ -42,6 +42,24 @@ def _copy_clone(source: Path, destination: Path) -> None:
     shutil.copyfile(source, destination)
 
 
+def _write_holder_clone(
+    source: Path,
+    clone: Path,
+    *,
+    holder: str,
+    pid: int,
+    released: bool = False,
+) -> Path:
+    shutil.copyfile(source, clone)
+    record = guard._holder_record(source, holder, None)  # pyright: ignore[reportPrivateUsage]
+    record["pid"] = pid
+    if released:
+        record["released_at"] = "2026-12-15T00:00:00Z"
+    sidecar = guard._holder_sidecar(clone)  # pyright: ignore[reportPrivateUsage]
+    guard._atomic_write_json(sidecar, record)  # pyright: ignore[reportPrivateUsage]
+    return sidecar
+
+
 def _scratch_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     project_root = tmp_path / "project"
     scratch_dir = project_root / ".task-data" / "_scratch" / "clone-tests"
@@ -113,6 +131,7 @@ def test_normal_exit_removes_clone_and_preserves_report_and_source(
             )
 
     assert not clone_path.exists()
+    assert not Path(f"{clone_path}{guard._HOLDER_SUFFIX}").exists()  # pyright: ignore[reportPrivateUsage]
     assert report.read_bytes() == report_bytes
     assert _sha256(source) == original_hash
 
@@ -132,6 +151,7 @@ def test_exception_exit_removes_clone_and_sqlite_sidecars(
         raise RuntimeError("synthetic failure")
 
     assert not clone_path.exists()
+    assert not Path(f"{clone_path}{guard._HOLDER_SUFFIX}").exists()  # pyright: ignore[reportPrivateUsage]
     assert all(
         not Path(f"{clone_path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")
     )
@@ -141,6 +161,7 @@ def test_apfs_readonly_clone_uses_reserve_only_and_removes_its_clone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    monkeypatch.delenv("MSA_TASK_CODE", raising=False)
     source = tmp_path / "source.sqlite3"
     _make_database(source)
     original_hash = _sha256(source)
@@ -172,6 +193,10 @@ def test_apfs_readonly_clone_uses_reserve_only_and_removes_its_clone(
     )
     with clone_context as clone_path:
         assert clone_path.is_file()
+        holder_path = Path(f"{clone_path}{guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+        holder = json.loads(holder_path.read_text(encoding="utf-8"))
+        assert holder["holder"] == "UNKNOWN"
+        assert holder["pid"] == os.getpid()
         assert stat.S_IMODE(clone_path.stat().st_mode) == 0o444
         assert clone_context.uri == f"{clone_path.as_uri()}?mode=ro&immutable=1"
         assert _sha256(clone_path) == original_hash
@@ -181,6 +206,7 @@ def test_apfs_readonly_clone_uses_reserve_only_and_removes_its_clone(
             )
 
     assert not clone_path.exists()
+    assert not Path(f"{clone_path}{guard._HOLDER_SUFFIX}").exists()  # pyright: ignore[reportPrivateUsage]
     assert not clone_path.parent.exists()
     assert _sha256(source) == original_hash
 
@@ -611,3 +637,206 @@ def test_cli_check_reports_json_and_exit_status(
         source.stat().st_size * 2 + guard.DEFAULT_MIN_RESERVE_BYTES
     )
     assert exit_code == expected_code
+
+
+def test_holder_record_is_atomic_and_create_does_not_replace_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    target = scratch_dir / "clone.sqlite3.holder.json"
+    original_link = guard.os.link
+    observed: list[bool] = []
+    payload: dict[str, object] = {"holder": "atomic-test", "pid": 101}
+
+    def observe_link(
+        source_path: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
+        temporary = Path(source_path)
+        final = Path(destination)
+        assert not final.exists()
+        assert json.loads(temporary.read_text(encoding="utf-8")) == payload
+        observed.append(True)
+        original_link(source_path, destination)
+
+    monkeypatch.setattr(guard.os, "link", observe_link)
+    identity = guard._atomic_write_json(target, payload)  # pyright: ignore[reportPrivateUsage]
+    assert observed == [True]
+    assert _file_identity(target) == identity
+    original_bytes = target.read_bytes()
+    monkeypatch.setattr(guard.os, "link", original_link)
+    with pytest.raises(FileExistsError):
+        guard._atomic_write_json(target, {"holder": "must-not-replace"})  # pyright: ignore[reportPrivateUsage]
+    assert target.read_bytes() == original_bytes
+    assert project_root.is_dir()
+
+
+def test_holder_record_contains_source_header_and_removes_on_context_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setenv("MSA_TASK_CODE", "from-env")
+    clone_context = guard.TemporaryScratchDbClone(source, scratch_dir, min_reserve_bytes=1)
+
+    with clone_context as clone_path:
+        sidecar = Path(f"{clone_path}{guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+        counter, pages, source_bytes = guard._sqlite_header_version(source)  # pyright: ignore[reportPrivateUsage]
+        assert record["holder"] == "from-env"
+        assert record["pid"] == os.getpid()
+        assert record["source_path"] == str(source.resolve())
+        assert record["source_change_counter"] == counter
+        assert record["source_page_count"] == pages
+        assert record["source_size_bytes"] == source_bytes
+        assert record["created_at"].endswith("Z")
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+
+    assert not clone_path.exists()
+    assert not sidecar.exists()
+
+
+def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+
+    active_clone = scratch_dir / "active.sqlite3"
+    orphan_clone = scratch_dir / "orphan.sqlite3"
+    released_clone = scratch_dir / "released.sqlite3"
+    open_clone = scratch_dir / "open.sqlite3"
+    active_sidecar = _write_holder_clone(source, active_clone, holder="active", pid=101)
+    orphan_sidecar = _write_holder_clone(source, orphan_clone, holder="orphan", pid=202)
+    released_sidecar = _write_holder_clone(
+        source, released_clone, holder="released", pid=303, released=True
+    )
+    open_sidecar = _write_holder_clone(source, open_clone, holder="open", pid=404, released=True)
+
+    with sqlite3.connect(source) as connection:
+        connection.execute("INSERT INTO sample VALUES ('later source version')")
+    current_clone = scratch_dir / "current.sqlite3"
+    current_sidecar = _write_holder_clone(source, current_clone, holder="current", pid=505)
+
+    legacy_directory = scratch_dir / ".msa-apfs-clone-no-record"
+    legacy_directory.mkdir()
+    _make_database(legacy_directory / "snapshot.sqlite3")
+
+    def pid_checker(pid: int) -> bool | None:
+        return {101: True, 202: False, 303: False, 404: True, 505: True}.get(pid)
+
+    def lsof_checker(path: Path) -> tuple[bool, str | None]:
+        if path in {open_clone, open_sidecar}:
+            return False, "synthetic open file"
+        return True, None
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=pid_checker,
+        lsof_checker=lsof_checker,
+    )
+    items = {Path(item["path"]).name: item for item in report["items"]}
+    assert items["active.sqlite3"]["status"] == "ACTIVE"
+    assert items["orphan.sqlite3"]["status"] == "ORPHAN"
+    assert items["orphan.sqlite3"]["version_status"] == "OLD_VERSION"
+    assert items["released.sqlite3"]["status"] == "RELEASED"
+    assert items["open.sqlite3"]["status"] == "RELEASED"
+    assert items["open.sqlite3"]["open_state"] == "NOT_CONFIRMED"
+    assert items["current.sqlite3"]["version_status"] == "CURRENT_VERSION"
+    assert items[legacy_directory.name]["status"] == "UNKNOWN"
+    assert items[legacy_directory.name]["source_version"]["source_path"] is None
+    assert items[legacy_directory.name]["source_version"]["page_count"] > 0
+    assert report["version_counts"]["OLD_VERSION"] >= 1
+    assert report["groups"]
+    assert active_sidecar.exists() and orphan_sidecar.exists() and released_sidecar.exists()
+    assert current_sidecar.exists()
+    assert report["delete_list"] == sorted(
+        [str(orphan_clone), str(orphan_sidecar), str(released_clone), str(released_sidecar)]
+    )
+    assert str(open_clone) not in report["delete_list"]
+    assert str(legacy_directory) not in report["delete_list"]
+    assert Path(report["delete_list_path"]).read_text(encoding="utf-8").splitlines() == report[
+        "delete_list"
+    ]
+
+
+def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch, 4 * 1024**3)
+    destination = scratch_dir / "persistent.sqlite3"
+
+    result = guard._persistent_apfs_clone(  # pyright: ignore[reportPrivateUsage]
+        source,
+        destination,
+        holder="task-code",
+        purpose="unit-test",
+        clone_file=_copy_clone,
+    )
+    sidecar = Path(str(destination) + guard._HOLDER_SUFFIX)  # pyright: ignore[reportPrivateUsage]
+    assert result["path"] == str(destination)
+    assert destination.is_file() and sidecar.is_file()
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o444
+    original_record = sidecar.read_bytes()
+
+    wrong_holder_code = guard._release_cli(destination, "different-task")  # pyright: ignore[reportPrivateUsage]
+    assert wrong_holder_code == 2
+    assert sidecar.read_bytes() == original_record
+    assert destination.exists()
+
+    release_code = guard._release_cli(destination, "task-code")  # pyright: ignore[reportPrivateUsage]
+    output = capsys.readouterr()
+    assert release_code == 0
+    assert "RELEASED" in output.out
+    assert str(destination) in output.out
+    assert str(sidecar) in output.out
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert record["released_at"].endswith("Z")
+    assert destination.exists() and sidecar.exists()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected"),
+    [
+        (0, "", "", True),
+        (1, "", "", True),
+        (0, "open file\n", "", False),
+        (1, "", "warning", False),
+    ],
+)
+def test_lsof_requires_empty_streams_and_expected_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected: bool,
+) -> None:
+    path = tmp_path / "clone.sqlite3"
+    path.write_bytes(b"clone")
+
+    def fake_which(_name: str) -> str | None:
+        return "/fake/lsof"
+
+    def fake_run(
+        args: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(guard.shutil, "which", fake_which)
+    monkeypatch.setattr(
+        guard.subprocess,
+        "run",
+        fake_run,
+    )
+    is_clear, _ = guard._lsof_clear(path)  # pyright: ignore[reportPrivateUsage]
+    assert is_clear is expected

@@ -8,21 +8,27 @@ import errno
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 DEFAULT_MIN_RESERVE_BYTES = 10 * 1024**3
 DEFAULT_APFS_MIN_RESERVE_BYTES = 3 * 1024**3
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 CloneFile = Callable[[Path, Path], None]
+PidChecker = Callable[[int], bool | None]
+LsofChecker = Callable[[Path], tuple[bool, str | None]]
+_HOLDER_SUFFIX = ".holder.json"
 
 
 @dataclass(frozen=True)
@@ -323,6 +329,139 @@ def _clonefile(source: Path, destination: Path) -> None:
     raise ApfsCloneUnavailableError(f"{detail} ({error_name}); use backup mode instead")
 
 
+def _sqlite_header_version(path: Path) -> tuple[int, int, int]:
+    """Return the SQLite change counter, database page count, and file size."""
+    metadata = path.lstat()
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"SQLite path is not a regular, non-symlink file: {path}")
+    with path.open("rb") as stream:
+        header = stream.read(100)
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        raise ValueError(f"invalid SQLite file header: {path}")
+    change_counter = int.from_bytes(header[24:28], "big")
+    page_count = int.from_bytes(header[28:32], "big")
+    if page_count < 1:
+        raise ValueError(f"invalid SQLite page count in header: {path}")
+    return change_counter, page_count, metadata.st_size
+
+
+def _holder_name(holder: str | None) -> str:
+    value = holder if holder is not None else os.environ.get("MSA_TASK_CODE")
+    normalized = value.strip() if value is not None else ""
+    return normalized or "UNKNOWN"
+
+
+def _holder_record(source_db: Path, holder: str, purpose: str | None) -> dict[str, Any]:
+    change_counter, page_count, source_size = _sqlite_header_version(source_db)
+    record: dict[str, Any] = {
+        "holder": holder,
+        "pid": os.getpid(),
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "source_path": str(source_db.resolve(strict=True)),
+        "source_change_counter": change_counter,
+        "source_page_count": page_count,
+        "source_size_bytes": source_size,
+    }
+    if purpose is not None:
+        record["purpose"] = purpose
+    return record
+
+
+def _fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_write_json(
+    path: Path, value: dict[str, Any], *, replace: bool = False
+) -> tuple[int, int]:
+    """Publish a complete JSON sidecar atomically without clobbering on create."""
+    safe_value = json.loads(json.dumps(value, ensure_ascii=False))
+    encoded = (json.dumps(safe_value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode(
+        "utf-8"
+    )
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    published_identity: tuple[int, int] | None = None
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary_identity = _identity(temporary)
+        if temporary_identity is None:
+            raise RuntimeError("temporary holder record disappeared before publication")
+        if replace:
+            os.replace(temporary, path)
+            published_identity = _identity(path)
+        else:
+            os.link(temporary, path)
+            published_identity = _identity(path)
+            temporary.unlink()
+        if published_identity is None:
+            raise RuntimeError("published holder record is not a regular file")
+        _fsync_directory(path.parent)
+        return published_identity
+    except BaseException:
+        if not replace and published_identity is not None and _identity(path) == published_identity:
+            path.unlink()
+        raise
+    finally:
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def _holder_sidecar(clone_path: Path) -> Path:
+    return Path(f"{clone_path}{_HOLDER_SUFFIX}")
+
+
+def _remove_owned_sidecar(path: Path | None, identity: tuple[int, int] | None) -> None:
+    if path is not None and identity is not None and _identity(path) == identity:
+        path.unlink()
+
+
+def _pid_alive(pid: int) -> bool | None:
+    if pid < 1:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        if exc.errno == errno.EPERM:
+            return True
+        return None
+    return True
+
+
+def _lsof_clear(path: Path) -> tuple[bool, str | None]:
+    executable = shutil.which("lsof")
+    if executable is None:
+        return False, "lsof is unavailable"
+    args = (
+        [executable, "-nP", "+D", str(path)]
+        if path.is_dir()
+        else [executable, "-nPw", "--", str(path)]
+    )
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"lsof could not complete: {exc}"
+    if result.returncode not in {0, 1} or result.stdout != "" or result.stderr != "":
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        return False, f"lsof could not confirm the path is closed: {detail}"
+    return True, None
+
+
 class TemporaryScratchDbClone:
     """Create a verified read-only SQLite clone and remove only its own files."""
 
@@ -334,6 +473,8 @@ class TemporaryScratchDbClone:
         multiplier: int = 2,
         min_reserve_bytes: int = DEFAULT_MIN_RESERVE_BYTES,
         use_sqlite_backup: bool = True,
+        holder: str | None = None,
+        purpose: str | None = None,
     ) -> None:
         if not use_sqlite_backup:
             raise ValueError("only SQLite Online Backup API clones are supported")
@@ -341,8 +482,12 @@ class TemporaryScratchDbClone:
         self.scratch_dir = Path(scratch_dir)
         self.multiplier = multiplier
         self.min_reserve_bytes = min_reserve_bytes
+        self.holder = _holder_name(holder)
+        self.purpose = purpose
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
+        self._holder_path: Path | None = None
+        self._holder_identity: tuple[int, int] | None = None
         self._active = False
 
     @property
@@ -378,6 +523,7 @@ class TemporaryScratchDbClone:
             current_identity = _identity(self.path)
             if current_identity != self._clone_identity:
                 raise RuntimeError("scratch clone file identity changed during creation")
+            self._write_holder_record()
             os.chmod(self.path, 0o444)
             return self.path
         except BaseException as exc:
@@ -388,6 +534,13 @@ class TemporaryScratchDbClone:
             finally:
                 self._active = False
             raise
+
+    def _write_holder_record(self) -> None:
+        self._holder_path = _holder_sidecar(self.path)
+        self._holder_identity = _atomic_write_json(
+            self._holder_path,
+            _holder_record(self.source_db, self.holder, self.purpose),
+        )
 
     def _backup_and_verify(self) -> None:
         with closing(sqlite3.connect(_sqlite_readonly_uri(self.source_db), uri=True)) as source:
@@ -405,6 +558,7 @@ class TemporaryScratchDbClone:
     def _cleanup_owned_files(self) -> None:
         if self.clone_path is None:
             return
+        _remove_owned_sidecar(self._holder_path, self._holder_identity)
         sidecars = (Path(f"{self.clone_path}{suffix}") for suffix in _SIDECAR_SUFFIXES)
         paths = (self.clone_path, *sidecars)
         for path in paths:
@@ -446,16 +600,22 @@ class TemporaryApfsReadonlyScratchDbClone:
         *,
         min_reserve_bytes: int = DEFAULT_APFS_MIN_RESERVE_BYTES,
         clone_file: CloneFile | None = None,
+        holder: str | None = None,
+        purpose: str | None = None,
     ) -> None:
         self.source_db = Path(source_db)
         self.scratch_dir = Path(scratch_dir)
         self.min_reserve_bytes = min_reserve_bytes
         self.clone_file = clone_file or _clonefile
+        self.holder = _holder_name(holder)
+        self.purpose = purpose
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
         self._source_snapshot: tuple[int, int, int, int, int, int] | None = None
         self._clone_directory: Path | None = None
         self._clone_directory_identity: tuple[int, int] | None = None
+        self._holder_path: Path | None = None
+        self._holder_identity: tuple[int, int] | None = None
         self._active = False
 
     @property
@@ -520,6 +680,7 @@ class TemporaryApfsReadonlyScratchDbClone:
             journal_issue = _active_journal_issue(self.source_db)
             if journal_issue is not None:
                 raise ActiveSQLiteJournalError(journal_issue)
+            self._write_holder_record()
             return self.path
         except BaseException as exc:
             try:
@@ -529,6 +690,13 @@ class TemporaryApfsReadonlyScratchDbClone:
             finally:
                 self._active = False
             raise
+
+    def _write_holder_record(self) -> None:
+        self._holder_path = _holder_sidecar(self.path)
+        self._holder_identity = _atomic_write_json(
+            self._holder_path,
+            _holder_record(self.source_db, self.holder, self.purpose),
+        )
 
     def _verify_clone(self) -> None:
         source_before = _sqlite_file_snapshot(self.source_db)
@@ -563,6 +731,7 @@ class TemporaryApfsReadonlyScratchDbClone:
             raise ValueError("APFS clone changed during verification")
 
     def _cleanup_owned_files(self) -> None:
+        _remove_owned_sidecar(self._holder_path, self._holder_identity)
         if (
             self.clone_path is not None
             and self._clone_identity is not None
@@ -591,6 +760,507 @@ class TemporaryApfsReadonlyScratchDbClone:
         finally:
             self._active = False
         return False
+
+
+def _lexists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _persistent_apfs_clone(
+    source_db: Path,
+    destination: Path,
+    *,
+    holder: str,
+    purpose: str | None,
+    clone_file: CloneFile | None = None,
+) -> dict[str, object]:
+    if not destination.is_absolute() or ".." in destination.parts:
+        raise ValueError("dest must be an absolute path without parent traversal")
+    _validate_scratch_dir(destination.parent)
+    sidecar = _holder_sidecar(destination)
+    if _lexists(destination) or _lexists(sidecar):
+        raise FileExistsError(f"clone destination or holder record already exists: {destination}")
+
+    context = TemporaryApfsReadonlyScratchDbClone(
+        source_db,
+        destination.parent,
+        clone_file=clone_file,
+        holder=holder,
+        purpose=purpose,
+    )
+    clone_identity: tuple[int, int] | None = None
+    holder_identity: tuple[int, int] | None = None
+    published = False
+    try:
+        with context as temporary_clone:
+            temporary_holder = _holder_sidecar(temporary_clone)
+            clone_identity = _identity(temporary_clone)
+            holder_identity = _identity(temporary_holder)
+            if clone_identity is None or holder_identity is None:
+                raise RuntimeError("verified clone or holder record disappeared before publication")
+            try:
+                os.link(temporary_clone, destination)
+                if _identity(destination) != clone_identity:
+                    raise RuntimeError("published clone identity changed")
+                os.link(temporary_holder, sidecar)
+                if _identity(sidecar) != holder_identity:
+                    raise RuntimeError("published holder record identity changed")
+                _fsync_directory(destination.parent)
+                published = True
+            except BaseException:
+                _remove_owned_sidecar(sidecar, holder_identity)
+                _remove_owned_sidecar(destination, clone_identity)
+                raise
+    except BaseException:
+        if published:
+            _remove_owned_sidecar(sidecar, holder_identity)
+            _remove_owned_sidecar(destination, clone_identity)
+        raise
+
+    record = json.loads(sidecar.read_text(encoding="utf-8"))
+    return {"path": str(destination), "holder_path": str(sidecar), "holder": record}
+
+
+def _record_from_sidecar(sidecar: Path) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        metadata = sidecar.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return None, "holder record is not a regular, non-symlink file"
+        raw_value: Any = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return None, f"holder record cannot be read: {exc}"
+    if not isinstance(raw_value, dict):
+        return None, "holder record is not a JSON object"
+    value = cast(dict[str, Any], raw_value)
+    required_strings = ("holder", "created_at", "source_path")
+    if any(not isinstance(value.get(key), str) or not value[key] for key in required_strings):
+        return None, "holder record is missing required text fields"
+    pid = value.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+        return None, "holder record has an invalid pid"
+    if not Path(value["source_path"]).is_absolute():
+        return None, "holder record source_path is not absolute"
+    for key in ("source_change_counter", "source_page_count", "source_size_bytes"):
+        number = value.get(key)
+        if not isinstance(number, int) or isinstance(number, bool) or number < 0:
+            return None, f"holder record has an invalid {key}"
+    if value["source_page_count"] < 1:
+        return None, "holder record has an invalid source_page_count"
+    released_at = value.get("released_at")
+    if "released_at" in value and (not isinstance(released_at, str) or not released_at):
+        return None, "holder record has an invalid released_at"
+    normalized: Any = json.loads(json.dumps(value, ensure_ascii=False))
+    return cast(dict[str, Any], normalized), None
+
+
+def _record_version(record: dict[str, Any]) -> dict[str, Any]:
+    version: dict[str, Any] = {
+        "source_path": record["source_path"],
+        "change_counter": record["source_change_counter"],
+        "page_count": record["source_page_count"],
+        "size_bytes": record["source_size_bytes"],
+    }
+    normalized: Any = json.loads(json.dumps(version, ensure_ascii=False))
+    return cast(dict[str, Any], normalized)
+
+
+def _clone_size(path: Path) -> int:
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return 0
+    if stat.S_ISREG(metadata.st_mode):
+        return metadata.st_size
+    if not stat.S_ISDIR(metadata.st_mode):
+        return 0
+    total = 0
+    for current, directories, files in os.walk(path, followlinks=False):
+        current_path = Path(current)
+        directories[:] = [name for name in directories if not (current_path / name).is_symlink()]
+        for name in files:
+            candidate = current_path / name
+            try:
+                candidate_metadata = candidate.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(candidate_metadata.st_mode):
+                total += candidate_metadata.st_size
+    return total
+
+
+def _observed_directory_versions(path: Path) -> list[dict[str, Any]]:
+    versions: list[dict[str, Any]] = []
+    for current, directories, files in os.walk(path, followlinks=False):
+        current_path = Path(current)
+        directories[:] = [name for name in directories if not (current_path / name).is_symlink()]
+        for name in files:
+            candidate = current_path / name
+            try:
+                counter, page_count, size_bytes = _sqlite_header_version(candidate)
+            except (OSError, ValueError):
+                continue
+            version = {
+                "source_path": None,
+                "change_counter": counter,
+                "page_count": page_count,
+                "size_bytes": size_bytes,
+            }
+            if version not in versions:
+                versions.append(version)
+    return versions
+
+
+def _safe_asset(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    finally:
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def _validate_delete_list_path(root: Path, list_path: Path | None) -> Path:
+    target = list_path or root / ".msa-holder-delete-list.txt"
+    if not target.is_absolute() or ".." in target.parts:
+        raise ValueError("delete list path must be absolute and cannot contain parent traversal")
+    parent = (
+        _validate_holders_root(target.parent)
+        if target.parent == root
+        else _validate_scratch_dir(target.parent)
+    )
+    root_real = root.resolve(strict=True)
+    parent_real = parent.resolve(strict=True)
+    if not parent_real.is_relative_to(root_real):
+        raise ValueError("delete list path must be below the holders scan root")
+    if _lexists(target):
+        metadata = target.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("delete list path must not be a symlink or non-file")
+    return target
+
+
+def _validate_holders_root(root_path: str | os.PathLike[str]) -> Path:
+    target = Path(root_path)
+    project_root = _canonical_project_root()
+    scratch_root = project_root / ".task-data" / "_scratch"
+    if target == scratch_root:
+        for directory in (project_root / ".task-data", target):
+            try:
+                metadata = directory.lstat()
+            except OSError as exc:
+                raise ValueError(f"holders scan root is unavailable: {directory}") from exc
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                raise ValueError("holders scan root must be a real directory")
+        return target
+    return _validate_scratch_dir(target)
+
+
+def scan_holders(
+    root_path: str | os.PathLike[str],
+    *,
+    pid_checker: PidChecker | None = None,
+    lsof_checker: LsofChecker | None = None,
+    delete_list_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Inventory holder sidecars and legacy clone directories without deleting them."""
+    root = _validate_holders_root(root_path)
+    check_pid = pid_checker or _pid_alive
+    check_lsof = lsof_checker or _lsof_clear
+    requested_list = Path(delete_list_path) if delete_list_path is not None else None
+    list_path = _validate_delete_list_path(root, requested_list)
+
+    sidecars: list[Path] = []
+    clone_directories: list[Path] = []
+    for current, directories, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        directories[:] = [name for name in directories if not (current_path / name).is_symlink()]
+        for name in files:
+            if name.endswith(_HOLDER_SUFFIX):
+                sidecars.append(current_path / name)
+        for name in directories:
+            if name.casefold().startswith(".msa-") and "clone" in name.casefold():
+                clone_directories.append(current_path / name)
+
+    items: list[dict[str, Any]] = []
+    record_directories = {sidecar.parent for sidecar in sidecars}
+    for sidecar in sorted(sidecars):
+        clone_path = Path(str(sidecar)[: -len(_HOLDER_SUFFIX)])
+        record, record_error = _record_from_sidecar(sidecar)
+        clone_exists = _safe_asset(clone_path)
+        lifecycle_status = "UNKNOWN"
+        version_status = "UNKNOWN"
+        version: dict[str, Any] | None = _record_version(record) if record is not None else None
+        holder_value: str | None = None
+        pid_value: int | None = None
+        created_at: str | None = None
+        released_at: str | None = None
+        size_bytes = _clone_size(clone_path) if clone_exists else 0
+        errors: list[str] = [record_error] if record_error is not None else []
+
+        if record is not None:
+            holder_value = str(record["holder"])
+            pid_value = int(record["pid"])
+            created_at = str(record["created_at"])
+            released_value = record.get("released_at")
+            released_at = str(released_value) if isinstance(released_value, str) else None
+            if released_at is not None:
+                lifecycle_status = "RELEASED"
+            else:
+                alive = check_pid(pid_value)
+                if alive is True:
+                    lifecycle_status = "ACTIVE"
+                elif alive is False:
+                    lifecycle_status = "ORPHAN"
+                else:
+                    lifecycle_status = "UNKNOWN"
+                if alive is None:
+                    errors.append("pid liveness could not be determined")
+            if clone_exists:
+                try:
+                    source_path = Path(str(record["source_path"]))
+                    current_source_version = _sqlite_header_version(source_path)
+                    clone_version = _sqlite_header_version(clone_path)
+                    recorded_version = (
+                        int(record["source_change_counter"]),
+                        int(record["source_page_count"]),
+                        int(record["source_size_bytes"]),
+                    )
+                    version_status = (
+                        "CURRENT_VERSION"
+                        if current_source_version == recorded_version == clone_version
+                        else "OLD_VERSION"
+                    )
+                except (OSError, ValueError) as exc:
+                    version_status = "UNKNOWN"
+                    errors.append(f"version could not be checked: {exc}")
+            else:
+                errors.append("clone path is missing or not a regular file/directory")
+
+        status = lifecycle_status
+        delete_assets: list[Path] = []
+        open_reasons: list[str] = []
+        eligible = (
+            lifecycle_status in {"ORPHAN", "RELEASED"}
+            and clone_exists
+            and record is not None
+        )
+        if eligible:
+            assets = [clone_path, sidecar]
+            if all(_safe_asset(asset) for asset in assets):
+                for asset in assets:
+                    is_closed, reason = check_lsof(asset)
+                    if is_closed:
+                        delete_assets.append(asset)
+                    else:
+                        open_reasons.append(reason or f"lsof did not verify {asset}")
+            else:
+                open_reasons.append("clone and holder record are not both safe existing files")
+        confirmed_closed = eligible and not open_reasons and len(delete_assets) == 2
+        if not confirmed_closed:
+            delete_assets = []
+        items.append(
+            {
+                "path": str(clone_path),
+                "holder_path": str(sidecar),
+                "holder": holder_value,
+                "pid": pid_value,
+                "created_at": created_at,
+                "released_at": released_at,
+                "status": status,
+                "lifecycle_status": lifecycle_status,
+                "version_status": version_status,
+                "source_version": version,
+                "clone_size_bytes": size_bytes,
+                "clone_exists": clone_exists,
+                "open_state": "CLOSED" if confirmed_closed else "NOT_CONFIRMED",
+                "delete_candidate": confirmed_closed,
+                "delete_assets": [str(asset) for asset in delete_assets],
+                "errors": errors + open_reasons,
+            }
+        )
+
+    for directory in sorted(set(clone_directories)):
+        if directory in record_directories:
+            continue
+        observed_versions = _observed_directory_versions(directory)
+        observed_version = observed_versions[0] if len(observed_versions) == 1 else None
+        items.append(
+            {
+                "path": str(directory),
+                "holder_path": None,
+                "holder": None,
+                "pid": None,
+                "created_at": None,
+                "released_at": None,
+                "status": "UNKNOWN",
+                "lifecycle_status": "UNKNOWN",
+                "version_status": "UNKNOWN",
+                "source_version": observed_version,
+                "observed_clone_versions": observed_versions,
+                "clone_size_bytes": _clone_size(directory),
+                "clone_exists": True,
+                "open_state": "NOT_CHECKED",
+                "delete_candidate": False,
+                "delete_assets": [],
+                "errors": ["legacy clone directory has no holder record"],
+            }
+        )
+
+    items.sort(key=lambda item: (str(item["status"]), str(item["path"])))
+    delete_assets = sorted({asset for item in items for asset in item["delete_assets"]})
+    _atomic_write_text(list_path, "".join(f"{asset}\n" for asset in delete_assets))
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in items:
+        version_value: Any = json.loads(json.dumps(item["source_version"], ensure_ascii=False))
+        key = json.dumps(version_value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        group = grouped.setdefault(
+            key,
+            {
+                "source_version": version_value,
+                "clone_count": 0,
+                "clone_size_bytes": 0,
+                "status_counts": {},
+                "version_counts": {},
+                "paths": [],
+            },
+        )
+        group["clone_count"] = int(group["clone_count"]) + 1
+        group["clone_size_bytes"] = int(group["clone_size_bytes"]) + int(item["clone_size_bytes"])
+        group_status_counts = cast(dict[str, int], group["status_counts"])
+        status = str(item["status"])
+        group_status_counts[status] = group_status_counts.get(status, 0) + 1
+        version_status = str(item["version_status"])
+        group_version_counts = cast(dict[str, int], group["version_counts"])
+        group_version_counts[version_status] = group_version_counts.get(version_status, 0) + 1
+        group_paths = cast(list[str], group["paths"])
+        group_paths.append(str(item["path"]))
+
+    statuses = ("ACTIVE", "ORPHAN", "RELEASED", "UNKNOWN")
+    status_counts: dict[str, int] = {status: 0 for status in statuses}
+    version_counts: dict[str, int] = {
+        status: 0 for status in ("CURRENT_VERSION", "OLD_VERSION", "UNKNOWN")
+    }
+    for item in items:
+        lifecycle_status = str(item["lifecycle_status"])
+        if lifecycle_status in status_counts:
+            status_counts[lifecycle_status] += 1
+        version_status = str(item["version_status"])
+        if version_status in version_counts:
+            version_counts[version_status] += 1
+    return {
+        "scan_root": str(root),
+        "item_count": len(items),
+        "status_counts": status_counts,
+        "version_counts": version_counts,
+        "groups": [grouped[key] for key in sorted(grouped)],
+        "items": items,
+        "delete_list_path": str(list_path),
+        "delete_list": delete_assets,
+    }
+
+
+def _holders_table(report: dict[str, Any]) -> str:
+    rows = [
+        "STATUS      VERSION        HOLDER                         PID       SIZE_BYTES  PATH",
+        "----------  -------------  -----------------------------  --------  ----------  ----",
+    ]
+    items = cast(list[dict[str, Any]], report["items"])
+    for item_value in items:
+        holder_value = cast(str | None, item_value["holder"])
+        pid_value = cast(int | None, item_value["pid"])
+        status_value = cast(str, item_value["status"])
+        version_value = item_value["source_version"]
+        if isinstance(version_value, dict):
+            version_dict = cast(dict[str, Any], version_value)
+            version = (
+                f"cc={version_dict.get('change_counter', '?')} "
+                f"p={version_dict.get('page_count', '?')}"
+            )
+        else:
+            version = cast(str, item_value["version_status"])
+        size_bytes = str(cast(int, item_value["clone_size_bytes"]))
+        path = cast(str, item_value["path"])
+        holder = (holder_value or "-")[:29]
+        pid = str(pid_value or "-")
+        rows.append(
+            f"{status_value:10}  {version:13}  {holder:29}  {pid:8}  "
+            f"{size_bytes:10}  {path}"
+        )
+    delete_list_path = cast(str, report["delete_list_path"])
+    delete_list = cast(list[str], report["delete_list"])
+    rows.append(f"DELETE_LIST {delete_list_path} ({len(delete_list)} paths)")
+    return "\n".join(rows)
+
+
+def _clone_cli(source: Path, destination: Path, holder: str, purpose: str | None) -> int:
+    try:
+        result = _persistent_apfs_clone(source, destination, holder=holder, purpose=purpose)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(json.dumps({"created": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"created": True, **result}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _release_cli(clone_path: Path, holder: str) -> int:
+    try:
+        if not clone_path.is_absolute() or ".." in clone_path.parts:
+            raise ValueError("clone must be an absolute path without parent traversal")
+        _validate_scratch_dir(clone_path.parent)
+        metadata = clone_path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("clone must be an existing regular, non-symlink file")
+        sidecar = _holder_sidecar(clone_path)
+        record, error = _record_from_sidecar(sidecar)
+        if record is None:
+            raise ValueError(error or "holder record is invalid")
+        if str(record["holder"]) != holder:
+            raise ValueError(
+                f"holder mismatch: recorded={record['holder']!r}, requested={holder!r}"
+            )
+        record["released_at"] = datetime.now(UTC).isoformat(timespec="seconds").replace(
+            "+00:00", "Z"
+        )
+        _atomic_write_json(sidecar, record, replace=True)
+    except (OSError, ValueError) as exc:
+        print(f"RELEASE REFUSED: {exc}", file=sys.stderr)
+        return 2
+
+    project_root = _canonical_project_root()
+    python = project_root / ".venv" / "bin" / "python"
+    delete_tool = project_root / "tools" / "msa_delete.py"
+    print("RELEASED; files were not deleted.")
+    print("Owner preview commands:")
+    print(
+        f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
+        f"{shlex.quote(str(clone_path))}"
+    )
+    print(
+        f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
+        f"{shlex.quote(str(_holder_sidecar(clone_path)))}"
+    )
+    return 0
 
 
 def _check_cli(source_path: Path, dest_dir: Path) -> int:
@@ -662,16 +1332,47 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
     check_parser = subparsers.add_parser(
         "check", help="compare backup and APFS read-only clone headroom"
     )
     check_parser.add_argument("--source", type=Path, required=True)
     check_parser.add_argument("--dest", type=Path, required=True)
+    clone_parser = subparsers.add_parser("clone", help="create a persistent APFS read-only clone")
+    clone_parser.add_argument("--source", type=Path, required=True)
+    clone_parser.add_argument("--dest", type=Path, required=True)
+    clone_parser.add_argument("--holder", required=True)
+    clone_parser.add_argument("--purpose")
+    holders_parser = subparsers.add_parser(
+        "holders", help="inventory holder records and old clones"
+    )
+    holders_parser.add_argument(
+        "--root", type=Path, default=_canonical_project_root() / ".task-data" / "_scratch"
+    )
+    holders_parser.add_argument("--delete-list", type=Path)
+    release_parser = subparsers.add_parser("release", help="mark a clone holder as released")
+    release_parser.add_argument("--clone", type=Path, required=True)
+    release_parser.add_argument("--holder", required=True)
     args = parser.parse_args(argv)
     if args.command == "check":
         return _check_cli(args.source, args.dest)
+    if args.command == "clone":
+        return _clone_cli(args.source, args.dest, args.holder, args.purpose)
+    if args.command == "holders":
+        try:
+            report = scan_holders(args.root, delete_list_path=args.delete_list)
+        except (OSError, ValueError) as exc:
+            print(f"HOLDERS ERROR: {exc}", file=sys.stderr)
+            return 2
+        safe_report = json.loads(json.dumps(report, ensure_ascii=False))
+        print("JSON")
+        print(json.dumps(safe_report, ensure_ascii=False, sort_keys=True, indent=2))
+        print("TABLE")
+        print(_holders_table(safe_report))
+        return 0
+    if args.command == "release":
+        return _release_cli(args.clone, args.holder)
     return 2
 
 

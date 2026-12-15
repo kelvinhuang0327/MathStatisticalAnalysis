@@ -9,7 +9,7 @@ import plistlib
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -2365,6 +2365,11 @@ def _write_merge_pending_audit(
 ) -> Path:
     formal_db = context.repo / "formal.db"
     formal_db.write_bytes(b"synthetic formal database")
+    generated_at = "2026-12-10T12:00:00+08:00"
+    generated_at_ns = int(
+        datetime.fromisoformat(generated_at).timestamp() * 1_000_000_000
+    )
+    os.utime(formal_db, ns=(generated_at_ns, generated_at_ns))
     entry: dict[str, object] = {
         "merge_pending_json": str(marker.resolve()),
         "stage_db": str(stage_db.resolve()),
@@ -2380,7 +2385,7 @@ def _write_merge_pending_audit(
         "format_version": 1,
         "formal_db": str(formal_db.resolve()),
         "formal_db_sha256": hashlib.sha256(formal_db.read_bytes()).hexdigest(),
-        "generated_at": datetime.now(UTC).isoformat(),
+        "generated_at": generated_at,
         "entries": [entry],
     }
     payload.update(top_overrides or {})

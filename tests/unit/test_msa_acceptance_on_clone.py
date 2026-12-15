@@ -6,14 +6,22 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from tools import msa_acceptance_on_clone as cli
 from tools import msa_scratch_clone_guard as guard
+
+from lottolab.infrastructure.persistence import (
+    project_database_paths,
+    replay_backfill_lineage,
+    replay_backfill_store,
+)
 
 
 @pytest.fixture
@@ -62,6 +70,7 @@ def args(output: Path, **kwargs: object) -> argparse.Namespace:
         "lottery": None,
         "window": None,
         "skip_structural": False,
+        "strict": False,
     }
     values.update(kwargs)
     return argparse.Namespace(**values)
@@ -92,6 +101,7 @@ def test_unlocked_file_clone_lifetime_and_exit_code(
         assert passed[passed.index("--lottery") + 1] == "BIG_LOTTO"
         assert passed[passed.index("--window") + 1] == "all"
         assert "--skip-structural" in passed
+        assert "--strict" not in passed
         return 7
 
     monkeypatch.setattr(cli.msa_acceptance_report, "main", report)
@@ -101,6 +111,102 @@ def test_unlocked_file_clone_lifetime_and_exit_code(
     )
     assert result == 7
     assert not captured[0].exists()
+
+
+def test_main_strict_requires_window_before_project_or_source_access(
+    setup_project: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, scratch = setup_project
+    out = scratch / "strict-without-window"
+
+    def unexpected(*_: object, **__: object) -> Any:
+        pytest.fail("strict validation must stop before project or source access")
+
+    monkeypatch.setattr(cli, "canonical_project_root", unexpected)
+    monkeypatch.setattr(cli, "run", unexpected)
+    assert cli.main(["--out-dir", str(out), "--strict"]) == 2
+    assert not out.exists()
+    assert "NOT COMPARABLE: --strict requires an explicit --window" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "value"), [("--lottery", "UNSUPPORTED"), ("--window", "UNSUPPORTED")]
+)
+def test_main_rejects_unsupported_report_choices_before_project_access(
+    setup_project: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    value: str,
+) -> None:
+    _, _, scratch = setup_project
+    out = scratch / "unsupported-choice"
+
+    def unexpected(*_: object, **__: object) -> Any:
+        pytest.fail("argparse choices must reject unsupported report inputs")
+
+    monkeypatch.setattr(cli, "canonical_project_root", unexpected)
+    monkeypatch.setattr(cli, "run", unexpected)
+    arguments = ["--out-dir", str(out), "--strict"]
+    arguments.extend(["--lottery", "BIG_LOTTO"] if option == "--window" else ["--window", "FULL"])
+    arguments.extend([option, value])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(arguments)
+    assert exc_info.value.code == 2
+    assert not out.exists()
+
+
+def test_main_strict_forwards_arguments_once_and_preserves_report_exit_code(
+    setup_project: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, source, scratch = setup_project
+    lock = root / "data/databases/locks" / f"{source.name}.writer.lock"
+    base = scratch / "base.json"
+    base.write_text("{}")
+    monkeypatch.setattr(cli, "canonical_project_root", lambda: root)
+    clone_calls: list[Path] = []
+
+    def counted_clone(src: Path, dst: Path) -> None:
+        clone_calls.append(dst)
+        assert writer(lock) == 3
+        shutil.copyfile(src, dst)
+
+    monkeypatch.setattr(guard, "_clonefile", counted_clone)
+    received: list[str] = []
+
+    def report(argv: object) -> int:
+        passed = cast(list[str], argv)
+        received.extend(passed)
+        clone = Path(passed[passed.index("--db") + 1])
+        assert clone != source and clone.is_file()
+        assert stat.S_IMODE(clone.stat().st_mode) & 0o222 == 0
+        assert writer(lock) == 0
+        assert passed.count("--strict") == 1
+        assert passed[passed.index("--base") + 1] == str(base)
+        assert passed[passed.index("--lottery") + 1] == "BIG_LOTTO"
+        assert passed[passed.index("--window") + 1] == "FULL"
+        assert "--skip-structural" in passed
+        return 1
+
+    monkeypatch.setattr(cli.msa_acceptance_report, "main", report)
+    assert cli.main(
+        [
+            "--out-dir",
+            str(scratch / "strict-forward"),
+            "--base",
+            str(base),
+            "--lottery",
+            "BIG_LOTTO",
+            "--window",
+            "FULL",
+            "--skip-structural",
+            "--strict",
+        ]
+    ) == 1
+    assert received.count("--strict") == 1
+    assert len(clone_calls) == 1
+    assert not list((scratch / "strict-forward").glob(".msa-apfs-clone-*"))
 
 
 def test_writer_excluded_during_clone(
@@ -162,8 +268,134 @@ def test_report_exception_cleans_clone(
 
     monkeypatch.setattr(cli.msa_acceptance_report, "main", report)
     with pytest.raises(RuntimeError, match="report failed"):
-        cli.run(args(scratch / "out"), root=root)
+        cli.run(args(scratch / "out", strict=True, window=["FULL"]), root=root)
     assert not list((scratch / "out").glob(".msa-apfs-clone-*"))
+
+
+def _strict_row(number: int, *, ranked: bool) -> dict[str, Any]:
+    return {
+        "strategy_id": f"synthetic-{number}",
+        "strategy_version": "v1",
+        "execution_version": "e1",
+        "dataset_identity": "d1",
+        "run_id": "r1",
+        "ticket_count": 3,
+        "scope_status": "MANIFEST",
+        "rank": number + 1 if ranked else None,
+        "successes": 1,
+        "evaluated": 2,
+        "missing": 0,
+        "rate": 0.5 if ranked else None,
+        "baseline": 0.25,
+        "delta": 0.25,
+        "exact_expectation": 0.2,
+        "structural_gain": -0.05,
+        "predictive_gain": 0.3,
+        "unknown_reason": None if ranked else "synthetic withholding",
+    }
+
+
+def test_wrapper_to_real_strict_report_compares_synthetic_rankings(
+    setup_project: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application import replay_official_ranking
+
+    root, source, scratch = setup_project
+    with sqlite3.connect(source) as database:
+        database.execute("DROP TABLE sample")
+        database.executescript(replay_backfill_store.SCHEMA_SQL)
+        database.execute(
+            "INSERT INTO replay_backfill_schema(version,checksum) VALUES(?,?)",
+            (replay_backfill_store.SCHEMA_VERSION, replay_backfill_store.SCHEMA_CHECKSUM),
+        )
+        database.commit()
+        database.execute("PRAGMA foreign_keys=ON")
+        database.execute("BEGIN")
+        replay_backfill_lineage.install_cell_lineage_schema(database)
+        replay_backfill_lineage.install_execution_lineage_schema(database)
+        database.commit()
+
+    monkeypatch.setattr(cli, "canonical_project_root", lambda: root)
+
+    def synthetic_registry(_environment: Mapping[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(source)}
+
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: root)
+    monkeypatch.setattr(project_database_paths, "project_database_environment", synthetic_registry)
+    aggregate_mode = "ranked"
+
+    def synthetic_aggregate(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        return [_strict_row(index, ranked=aggregate_mode == "ranked") for index in range(6)]
+
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", synthetic_aggregate)
+    clone_calls: list[Path] = []
+    lock = root / "data/databases/locks" / f"{source.name}.writer.lock"
+
+    def counted_clone(src: Path, dst: Path) -> None:
+        clone_calls.append(dst)
+        assert writer(lock) == 3
+        shutil.copyfile(src, dst)
+
+    monkeypatch.setattr(guard, "_clonefile", counted_clone)
+
+    def run_report(name: str, *extra: str) -> int:
+        return cli.main(
+            [
+                "--out-dir",
+                str(scratch / name),
+                "--lottery",
+                "BIG_LOTTO",
+                "--window",
+                "FULL",
+                "--skip-structural",
+                "--strict",
+                *extra,
+            ]
+        )
+
+    seed_out = scratch / "seed"
+    assert run_report("seed") == 2
+    base = seed_out / "snapshot.json"
+    assert base.is_file()
+    seed_report = (seed_out / "report.md").read_text()
+    assert "NOT COMPARABLE: strict comparison requires --base" in seed_report
+
+    assert run_report("same", "--base", str(base)) == 0
+    same_snapshot = json.loads((scratch / "same" / "snapshot.json").read_text())
+    base_snapshot = json.loads(base.read_text())
+    assert (
+        same_snapshot["provenance"]["fingerprints"]
+        == base_snapshot["provenance"]["fingerprints"]
+    )
+    assert "結論:比較通過" in (scratch / "same" / "report.md").read_text()
+
+    aggregate_mode = "withheld"
+    assert run_report("dropped", "--base", str(base)) == 1
+    dropped_report = (scratch / "dropped" / "report.md").read_text()
+    assert "valid ranks 6 -> 0" in dropped_report
+    assert "結論:比較未通過" in dropped_report
+    dropped_snapshot = json.loads((scratch / "dropped" / "snapshot.json").read_text())
+    assert (
+        dropped_snapshot["provenance"]["fingerprints"]
+        == base_snapshot["provenance"]["fingerprints"]
+    )
+
+    mismatched = json.loads(base.read_text())
+    mismatched["rankings"] = {"BIG_LOTTO/RECENT_50": mismatched["rankings"]["BIG_LOTTO/FULL"]}
+    mismatched["provenance"]["fingerprints"] = {
+        "BIG_LOTTO/RECENT_50": mismatched["provenance"]["fingerprints"]["BIG_LOTTO/FULL"]
+    }
+    mismatched_base = scratch / "mismatched-base.json"
+    mismatched_base.write_text(json.dumps(mismatched))
+    aggregate_mode = "ranked"
+    assert run_report("incomparable", "--base", str(mismatched_base)) == 2
+    incomparable_report = (scratch / "incomparable" / "report.md").read_text()
+    assert "結論:無法比較" in incomparable_report
+    assert "snapshots cover different rankings" in incomparable_report
+
+    assert len(clone_calls) == 4
+    for name in ("seed", "same", "dropped", "incomparable"):
+        assert not list((scratch / name).glob(".msa-apfs-clone-*"))
 
 
 def test_output_refuses_existing_and_symlink(setup_project: tuple[Path, Path, Path]) -> None:
@@ -271,22 +503,21 @@ def test_synthetic_apfs_smoke(
 ) -> None:
     if sys.platform != "darwin":
         pytest.skip("macOS APFS clonefile is unavailable")
-    root, _, scratch = setup_project
+    root, source, scratch = setup_project
     # Load the genuine clonefile implementation, while keeping the fake project root.
     import importlib
 
     real_guard = importlib.reload(guard)
     monkeypatch.setattr(real_guard, "_canonical_project_root", lambda: root)
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: root)
     monkeypatch.setattr(
         cli, "TemporaryApfsReadonlyScratchDbClone", real_guard.TemporaryApfsReadonlyScratchDbClone
     )
 
     from tools import msa_ranking_acceptance as acceptance
 
-    from lottolab.infrastructure.persistence import project_database_paths, replay_backfill_store
-
     def synthetic_registry(_environment: object) -> dict[str, str]:
-        return {}
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(source)}
 
     def synthetic_snapshot(
         store: object, _lotteries: object, _windows: object

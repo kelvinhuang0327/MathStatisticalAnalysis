@@ -84,6 +84,11 @@ from tools.msa_merge_lineage_decisions import (
     record_explicit_run_activations,
     record_single_version_activations,
 )
+from tools.msa_merge_lineage_terminal import (
+    TerminalEvidencePlan,
+    plan_terminal_evidence_chains,
+    record_terminal_evidence_chains,
+)
 
 if __package__:
     from .msa_repair_delta import (
@@ -1597,9 +1602,191 @@ def _print_chain_plan(plan: ChainPlan) -> None:
         print(f"EFFECTIVE {cohort}|{item.effective_execution_version}")
 
 
+def _terminal_plan_identity(plan: TerminalEvidencePlan) -> tuple[object, ...]:
+    return (
+        tuple(
+            (
+                item.cohort_key,
+                item.activate_terminal,
+                item.terminal.execution_version,
+                item.terminal.run_id,
+                item.terminal.source_sha256,
+                tuple((prior.execution_version, prior.source_sha256) for prior in item.priors),
+            )
+            for item in plan.candidates
+        ),
+        tuple((item.cohort_key, item.reason) for item in plan.skipped),
+    )
+
+
+def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
+    print(f"Terminal-evidence lineage plans: {len(plan.candidates)}")
+    print(f"Skipped multi-version cohorts: {len(plan.skipped)}")
+    for item in plan.skipped:
+        lottery_type, strategy_id, strategy_version = item.cohort_key
+        print(f"SKIPPED {lottery_type}|{strategy_id}|{strategy_version}|{item.reason}")
+    for item in plan.candidates:
+        cohort = "|".join(item.cohort_key)
+        terminal = item.terminal
+        action = "ACTIVATE" if item.activate_terminal else "KEEP-EXISTING"
+        print(
+            f"{action} {cohort}|{terminal.execution_version}|run={terminal.run_id}|"
+            f"sha256={terminal.source_sha256}"
+        )
+        for prior in item.priors:
+            within = prior.cells_within_selection
+            print(
+                f"RETIRE {cohort}|{prior.execution_version}|cells={prior.cells}|"
+                f"within_selection={within}|"
+                f"earliest_in_selection={'yes' if within > 0 else 'no'}|"
+                f"latest_in_selection={'yes' if prior.cells and within == prior.cells else 'no'}|"
+                f"sha256={prior.source_sha256}"
+            )
+        print(f"EFFECTIVE {cohort}|{item.effective_execution_version}")
+
+
+def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None) -> int:
+    root = canonical_project_root()
+    registry_sha256: str | None = None
+    if clone_target is None:
+        registry = verify_registry(root)
+        if registry.status != "OK":
+            raise ValueError(f"registry verification is {registry.status}")
+        registry_sha256 = registry.registry_sha256
+        target = _registered_backfill_database()
+        require_project_database_write_ready(target)
+        evidence_directory = (
+            root / ".task-data" / "_scratch" / "replay-lineage-terminal-evidence"
+        )
+        backup_directory = root / "data" / "databases" / "backups"
+        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+    else:
+        target = validate_database_path(clone_target)
+        if not is_project_scratch_database_boundary(target, root):
+            raise ValueError("--clone-target must be inside the ignored project scratch directory")
+        if not target.is_file():
+            raise FileNotFoundError(f"clone target is missing: {target}")
+        if target == _registered_backfill_database():
+            raise ValueError("--clone-target must not name the registered formal database")
+        evidence_directory = target.parent / "lineage-terminal-evidence"
+        backup_directory = target.parent
+        lease = target.parent / f"{target.name}.lease.json"
+
+    if execute:
+        _check_recovery_needed(target, lease)
+    if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
+    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
+        raise PermissionError(f"target is not writable: {target}")
+    with closing(_readonly(target)) as connection:
+        verify_execution_lineage_schema(connection)
+        plan = plan_terminal_evidence_chains(connection, evidence_directory)
+    print(f"Target: {target}")
+    _print_terminal_plan(plan)
+    if not execute:
+        print("Preview only; no database or evidence files were written.")
+        return 0
+    if not plan.candidates:
+        print("No new lineage chains are required.")
+        return 0
+    required_space = clone_space_requirement(0)
+    available_space = shutil.disk_usage(target.parent).free
+    if available_space < required_space:
+        raise ValueError(
+            f"insufficient clone-backup space: available {available_space}, "
+            f"required {required_space} bytes"
+        )
+    if not sys.stdin.isatty():
+        print("interactive terminal confirmation is required", file=sys.stderr)
+        return 1
+    if input("Write terminal-evidence lineage decisions? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+
+    if clone_target is None:
+        backup_directory.mkdir(parents=True, exist_ok=True)
+        backup = backup_directory / (
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
+            f"{uuid.uuid4().hex}.sqlite3"
+        )
+    else:
+        backup = backup_directory / (
+            f"{target.name}.{uuid.uuid4().hex}.pre-lineage-terminal.sqlite3"
+        )
+    if backup.exists():
+        raise FileExistsError(f"backup already exists: {backup}")
+
+    with (
+        _interrupt_to_exception(),
+        _lease(lease, "chain-multi-version-cohorts-terminal-evidence"),
+        _acquire_writer_lock(target),
+    ):
+        _check_recovery_needed(target)
+        if clone_target is None:
+            verified = verify_registry(root)
+            if (
+                registry_sha256 is None
+                or verified.status != "OK"
+                or verified.registry_sha256 != registry_sha256
+            ):
+                raise ValueError("registry changed after confirmation")
+        with closing(_readonly(target)) as connection:
+            verify_execution_lineage_schema(connection)
+            locked_plan = plan_terminal_evidence_chains(connection, evidence_directory)
+        if _terminal_plan_identity(locked_plan) != _terminal_plan_identity(plan):
+            raise ValueError("terminal-evidence plan changed after confirmation")
+
+        backup_artifact = _backup(
+            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+        )
+        try:
+            store = SQLiteBackfillStore(target)
+            with store._open_connection(target, write=True) as connection:
+                recorded = record_terminal_evidence_chains(
+                    connection,
+                    evidence_directory,
+                    decision_actor="msa_merge",
+                )
+            if _terminal_plan_identity(recorded) != _terminal_plan_identity(plan):
+                raise ValueError("terminal-evidence readback differs from the approved plan")
+            _append_log(
+                root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                if clone_target is None
+                else target.parent / "clone-merge-changelog.jsonl",
+                {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "task_id": "chain-multi-version-cohorts-terminal-evidence",
+                    "operation": "chain_multi_version_cohorts_terminal_evidence",
+                    "target": str(target),
+                    "backup": str(backup),
+                    "backup_kind": backup_artifact.kind,
+                    "chained_cohorts": len(recorded.candidates),
+                    "activated_terminals": sum(
+                        1 for item in recorded.candidates if item.activate_terminal
+                    ),
+                    "retired_versions": sum(len(item.priors) for item in recorded.candidates),
+                    "skipped_cohorts": len(recorded.skipped),
+                    "authorization": "interactive terminal confirmation",
+                },
+            )
+        except BaseException:
+            _restore(backup, target, backup_artifact.original_sha256)
+            raise
+
+    print(
+        f"Terminal-evidence lineage recorded: {len(recorded.candidates)}; "
+        f"retired versions: {sum(len(item.priors) for item in recorded.candidates)}; "
+        f"skipped cohorts: {len(recorded.skipped)}; "
+        f"backup: {backup} ({backup_artifact.kind})"
+    )
+    return 0
+
+
 def _chain_multi_version_cohorts(
-    *, execute: bool, clone_target: Path | None
+    *, execute: bool, clone_target: Path | None, terminal_evidence_only: bool = False
 ) -> int:
+    if terminal_evidence_only:
+        return _chain_terminal_evidence_cohorts(execute=execute, clone_target=clone_target)
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -1759,6 +1946,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     mode.add_argument("--activate-run", help="Explicitly activate the executions in one run")
+    parser.add_argument(
+        "--terminal-evidence-only",
+        action="store_true",
+        help=(
+            "With --chain-multi-version-cohorts: require complete selection-window evidence "
+            "only from each cohort's terminal (latest complete) execution; earlier executions "
+            "are retired with identity-only evidence"
+        ),
+    )
     parser.add_argument("--lottery-type", choices=("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"))
     parser.add_argument(
         "--check",
@@ -1803,6 +1999,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--allow-identical-overlap applies only to --source merges")
     if args.accept_activated_holds and args.source is None:
         parser.error(f"{ACCEPT_ACTIVATED_HOLDS_FLAG} applies only to --source merges")
+    if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
+        parser.error("--terminal-evidence-only requires --chain-multi-version-cohorts")
     cohort_mode = args.activate_single_version_cohorts or args.chain_multi_version_cohorts
     clone_target_mode = (
         args.source is not None
@@ -1883,6 +2081,7 @@ def main(argv: list[str] | None = None) -> int:
             return _chain_multi_version_cohorts(
                 execute=args.execute,
                 clone_target=args.clone_target,
+                terminal_evidence_only=args.terminal_evidence_only,
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)

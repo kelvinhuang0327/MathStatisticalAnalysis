@@ -119,6 +119,7 @@ _RUN_CELL_STREAM_SQL = (
 def _latest_run_by_cohort(
     connection: sqlite3.Connection,
     eligible_cohorts: set[ExecutionCohortKey],
+    newest_runs: dict[tuple[ExecutionCohortKey, str], tuple[bool, str, str]] | None = None,
 ) -> dict[tuple[ExecutionCohortKey, str], _RunEvidence]:
     """Select each cohort/version's best run from one ordered cell pass.
 
@@ -126,6 +127,10 @@ def _latest_run_by_cohort(
     per run and cell rows are consumed as a stream. CROSS JOIN keeps SQLite on
     the ``runs -> run_cells -> cells`` index path and avoids a temporary sort.
     Only the best evidence row per cohort/version is retained in memory.
+
+    When ``newest_runs`` is given it also receives, per cohort/version, the best
+    ``(complete, created_at, run_id)`` of any run, inside the selection or not.
+    That is identity metadata only: no manifest, target, or result is read for it.
     """
     if not eligible_cohorts:
         return {}
@@ -158,6 +163,13 @@ def _latest_run_by_cohort(
                     and cell_row[5] == "COMPLETE"
                 )
             cell_row = next(cell_rows, None)
+
+        if newest_runs is not None and isinstance(run_id, str):
+            for version_key, complete in complete_by_version.items():
+                run_key = (complete, str(created_at), run_id)
+                newest = newest_runs.get(version_key)
+                if newest is None or run_key > newest:
+                    newest_runs[version_key] = run_key
 
         # Dropping individual cells could turn an incomplete run into a complete one.
         # Reject the run as a whole and check embedded history before returning JSON.

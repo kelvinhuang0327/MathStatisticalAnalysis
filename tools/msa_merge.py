@@ -1619,6 +1619,19 @@ def _terminal_plan_identity(plan: TerminalEvidencePlan) -> tuple[object, ...]:
 def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
     print(f"Terminal-evidence lineage plans: {len(plan.candidates)}")
     print(f"Skipped multi-version cohorts: {len(plan.skipped)}")
+    chained_by_lottery = Counter(item.cohort_key[0] for item in plan.candidates)
+    skipped_by_lottery = Counter(item.cohort_key[0] for item in plan.skipped)
+    skipped_reasons = Counter((item.cohort_key[0], item.reason) for item in plan.skipped)
+    for lottery_type in sorted(chained_by_lottery.keys() | skipped_by_lottery.keys()):
+        reasons = ", ".join(
+            f"{reason}:{count}"
+            for (lottery, reason), count in sorted(skipped_reasons.items())
+            if lottery == lottery_type
+        ) or "none"
+        print(
+            f"LOTTERY {lottery_type}: will_chain={chained_by_lottery[lottery_type]}, "
+            f"skipped={skipped_by_lottery[lottery_type]}, skip_reasons={reasons}"
+        )
     for item in plan.skipped:
         lottery_type, strategy_id, strategy_version = item.cohort_key
         print(f"SKIPPED {lottery_type}|{strategy_id}|{strategy_version}|{item.reason}")

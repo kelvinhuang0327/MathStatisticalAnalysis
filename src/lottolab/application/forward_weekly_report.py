@@ -13,12 +13,17 @@ one-sided binomial test in ``docs/research/forward-power-sample-size-r1.json`` n
 to detect a +1 or +2 percentage-point gain.
 
 The theoretical probability is the mean exact probability of the evaluated forecasts:
-each record's own ``exact_portfolio_probability`` when present, otherwise the
-sample-size table's best-known-layout probability p0 for that lottery and K. The
+each record's own ``exact_portfolio_probability`` when present, otherwise the exact
+probability of the record's own tickets (``tickets`` or ``archived_tickets``), otherwise
+the sample-size table's best-known-layout probability p0 for that lottery and K. The
 remaining-draw counts come from the table, whose sample sizes assume the
 best-known-layout p0; when a forecast's own probability differs they are a guide only.
+Each week row also gives that week's own (non-cumulative) win rate, theoretical
+probability and gap.
 
-Each (lottery, target draw, forecast stream) counts once, using its highest version.
+Each (lottery, target draw, forecast stream) counts once, using its highest version, and
+each (lottery, target draw, K) may come from one forecast stream only; pick one with
+``forecast_stream_id`` when several streams cover the same draw and K.
 Records with status ``OUTCOME_UNAVAILABLE`` are counted as missing, never as evaluated.
 Forward results are descriptive only; nothing here tests or declares an effect.
 Nothing is written anywhere: the report goes to the caller as a dictionary or text.
@@ -34,6 +39,12 @@ from datetime import date, timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Final, cast
+
+from lottolab.application.replay_official_ranking import (
+    exact_daily_539_portfolio_probability,
+    exact_portfolio_probability,
+    exact_power_lotto_portfolio_probability,
+)
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 SAMPLE_SIZE_PATH: Final = REPO_ROOT / "docs/research/forward-power-sample-size-r1.json"
@@ -77,6 +88,7 @@ class ForwardObservation:
     scored: bool
     won: bool
     exact_probability: Fraction | None
+    exact_probability_source: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -190,9 +202,62 @@ def _exact_probability(value: object) -> Fraction | None:
 def _iso_date(value: object, field: str) -> date:
     text = _as_text(value, field)
     try:
-        return date.fromisoformat(text[:10])
+        parsed = date.fromisoformat(text)
     except ValueError as error:
         raise ForwardReportError(f"{field} is not an ISO date") from error
+    if parsed.isoformat() != text:
+        raise ForwardReportError(f"{field} must use YYYY-MM-DD format")
+    return parsed
+
+
+def _ticket_rows(record: dict[str, object]) -> list[dict[str, object]]:
+    for field in ("tickets", "archived_tickets"):
+        value = record.get(field)
+        if isinstance(value, list) and value:
+            return [_as_object(item, f"{field}[]") for item in cast(list[object], value)]
+    return []
+
+
+def _ticket_numbers(ticket: dict[str, object]) -> tuple[int, ...]:
+    value = ticket.get("main_numbers", ticket.get("numbers"))
+    if not isinstance(value, list):
+        raise ForwardReportError("ticket.main_numbers must be a list")
+    numbers = cast(list[object], value)
+    if any(type(number) is not int for number in numbers):
+        raise ForwardReportError("ticket.main_numbers must contain integers")
+    return tuple(cast(list[int], numbers))
+
+
+def _zone2(ticket: dict[str, object]) -> int | None:
+    zone = ticket.get(
+        "special_number", ticket.get("predicted_special_number", ticket.get("zone2_number"))
+    )
+    return zone if type(zone) is int else None
+
+
+def ticket_probability(record: dict[str, object], lottery_type: str) -> Fraction | None:
+    """Exact any-prize probability of the record's own tickets, or ``None`` without tickets."""
+    tickets = _ticket_rows(record)
+    if not tickets:
+        return None
+    portfolio = [(_ticket_numbers(ticket), _zone2(ticket)) for ticket in tickets]
+    try:
+        if lottery_type == "BIG_LOTTO":
+            return exact_portfolio_probability(tuple(numbers for numbers, _ in portfolio))
+        if lottery_type == "DAILY_539":
+            return exact_daily_539_portfolio_probability(tuple(numbers for numbers, _ in portfolio))
+        power: list[tuple[tuple[int, ...], int]] = []
+        for numbers, zone in portfolio:
+            if zone is None:
+                raise ForwardReportError("Power Lotto ticket requires a zone 2 number")
+            power.append((numbers, zone))
+        return exact_power_lotto_portfolio_probability(tuple(power))
+    except ForwardReportError:
+        raise
+    except (ValueError, ZeroDivisionError) as error:
+        raise ForwardReportError(
+            f"could not calculate exact probability for {lottery_type}"
+        ) from error
 
 
 def observation_from_record(record_value: object, source: str) -> ForwardObservation:
@@ -221,25 +286,41 @@ def observation_from_record(record_value: object, source: str) -> ForwardObserva
     if ticket_count < 1:
         raise ForwardReportError(f"{source}: ticket_count must be positive")
     scored = status == "SCORED"
+    target_date = _iso_date(record.get("target_draw_date"), "target_draw_date")
+    probability: Fraction | None = None
+    probability_source: str | None = None
     if scored:
         won_value = record.get("any_prize")
         if type(won_value) is not bool:
             raise ForwardReportError(f"{source}: SCORED record needs a boolean any_prize")
         won = won_value
-        draw_date = _iso_date(record.get("draw_date"), "draw_date")
+        if _iso_date(record.get("draw_date"), "draw_date") != target_date:
+            raise ForwardReportError(f"{source}: draw_date does not match target_draw_date")
+        probability = _exact_probability(record.get("exact_portfolio_probability"))
+        if probability is not None:
+            probability_source = "record_exact"
+        else:
+            probability = ticket_probability(record, lottery_type)
+            probability_source = None if probability is None else "record_tickets"
     else:
+        if record.get("any_prize") is not None or record.get("draw_date") is not None:
+            raise ForwardReportError(
+                f"{source}: OUTCOME_UNAVAILABLE record must not contain a scored result"
+            )
         won = False
-        draw_date = _iso_date(record.get("target_draw_date"), "target_draw_date")
+        probability = _exact_probability(record.get("exact_portfolio_probability"))
+        probability_source = None if probability is None else "record_exact"
     return ForwardObservation(
         lottery_type=lottery_type,
         ticket_count=ticket_count,
         target_draw_number=target,
         forecast_stream_id=stream_id,
         version=version,
-        draw_date=draw_date,
+        draw_date=target_date,
         scored=scored,
         won=won,
-        exact_probability=_exact_probability(record.get("exact_portfolio_probability")),
+        exact_probability=probability,
+        exact_probability_source=probability_source,
     )
 
 
@@ -291,10 +372,17 @@ def load_observations(log_dir: Path) -> list[ForwardObservation]:
 
 def latest_versions(
     observations: Iterable[ForwardObservation],
+    forecast_stream_id: str | None = None,
 ) -> tuple[list[ForwardObservation], int]:
-    """Keep the highest version per (lottery, target draw, stream); count the rest."""
+    """Keep the highest version per (lottery, target draw, stream); count the rest.
+
+    With ``forecast_stream_id`` only that stream is kept. Two streams may not both
+    cover one (lottery, target draw, K): each draw counts at most once per cell.
+    """
     by_identity: dict[tuple[str, str, str, int], ForwardObservation] = {}
     for item in observations:
+        if forecast_stream_id is not None and item.forecast_stream_id != forecast_stream_id:
+            continue
         identity = (
             item.lottery_type,
             item.target_draw_number,
@@ -318,6 +406,15 @@ def latest_versions(
         current = latest.get(stream_key)
         if current is None or item.version > current.version:
             latest[stream_key] = item
+    by_cell: dict[tuple[str, str, int], str] = {}
+    for item in latest.values():
+        cell = (item.lottery_type, item.target_draw_number, item.ticket_count)
+        other = by_cell.setdefault(cell, item.forecast_stream_id)
+        if other != item.forecast_stream_id:
+            raise ForwardReportError(
+                f"forecast streams {other!r} and {item.forecast_stream_id!r} both cover "
+                f"{cell[0]}/{cell[1]} K={cell[2]}; select one with --forecast-stream-id"
+            )
     kept = sorted(
         latest.values(),
         key=lambda o: (
@@ -349,6 +446,49 @@ def _fraction_text(value: Fraction | None) -> str | None:
     return None if value is None else f"{value.numerator}/{value.denominator}"
 
 
+def _theoretical(
+    evaluated: Sequence[ForwardObservation], row: TableRow | None
+) -> tuple[Fraction | None, str | None]:
+    """Mean exact probability of the evaluated draws and where it came from."""
+    probabilities: list[Fraction] = []
+    sources: set[str] = set()
+    for item in evaluated:
+        if item.exact_probability is not None:
+            probabilities.append(item.exact_probability)
+            sources.add(item.exact_probability_source or "record_exact")
+        elif row is not None:
+            probabilities.append(row.p0)
+            sources.add("sample_size_table")
+    if not evaluated or len(probabilities) != len(evaluated):
+        return None, None
+    source = next(iter(sources)) if len(sources) == 1 else "mixed"
+    return sum(probabilities, Fraction(0)) / len(evaluated), source
+
+
+def _remaining(row: TableRow | None, evaluated_draws: int) -> list[dict[str, object]]:
+    remaining: list[dict[str, object]] = []
+    for gain_pp in GAINS_PP:
+        requirement = (
+            next((g for g in row.gains if g.gain_pp == gain_pp), None) if row is not None else None
+        )
+        remaining.append(
+            {
+                "gain_pp": gain_pp,
+                "n_required": None if requirement is None else requirement.n_exact,
+                "n_required_stable": None if requirement is None else requirement.n_exact_stable,
+                "remaining_draws": (
+                    None if requirement is None else max(0, requirement.n_exact - evaluated_draws)
+                ),
+                "remaining_draws_stable": (
+                    None
+                    if requirement is None
+                    else max(0, requirement.n_exact_stable - evaluated_draws)
+                ),
+            }
+        )
+    return remaining
+
+
 def cell_stats(
     lottery_type: str,
     ticket_count: int,
@@ -364,60 +504,37 @@ def cell_stats(
         "table_p0": _rate(row.p0) if row is not None else None,
     }
     if not cumulative:
-        return base | {"status": "NO_DATA", "display": NO_DATA}
+        return base | {"status": "NO_DATA", "display": NO_DATA, "remaining": _remaining(row, 0)}
     evaluated = [o for o in cumulative if o.scored]
     wins = sum(o.won for o in evaluated)
-    missing = len(cumulative) - len(evaluated)
     week_evaluated = [o for o in week if o.scored]
-    probabilities: list[Fraction] = []
-    sources: set[str] = set()
-    for item in evaluated:
-        if item.exact_probability is not None:
-            probabilities.append(item.exact_probability)
-            sources.add("record_exact")
-        elif row is not None:
-            probabilities.append(row.p0)
-            sources.add("sample_size_table")
-    theoretical: Fraction | None = None
-    if evaluated and len(probabilities) == len(evaluated):
-        theoretical = sum(probabilities, Fraction(0)) / len(evaluated)
+    week_wins = sum(o.won for o in week_evaluated)
+    theoretical, theoretical_source = _theoretical(evaluated, row)
     observed = Fraction(wins, len(evaluated)) if evaluated else None
     gap = observed - theoretical if observed is not None and theoretical is not None else None
-    remaining: list[dict[str, object]] = []
-    for gain_pp in GAINS_PP:
-        requirement = (
-            next((g for g in row.gains if g.gain_pp == gain_pp), None) if row is not None else None
-        )
-        remaining.append(
-            {
-                "gain_pp": gain_pp,
-                "n_required": None if requirement is None else requirement.n_exact,
-                "n_required_stable": None if requirement is None else requirement.n_exact_stable,
-                "remaining_draws": (
-                    None if requirement is None else max(0, requirement.n_exact - len(evaluated))
-                ),
-                "remaining_draws_stable": (
-                    None
-                    if requirement is None
-                    else max(0, requirement.n_exact_stable - len(evaluated))
-                ),
-            }
-        )
-    if theoretical is None:
-        theoretical_source = None
-    elif len(sources) == 1:
-        theoretical_source = next(iter(sources))
-    else:
-        theoretical_source = "mixed"
+    week_theoretical, _ = _theoretical(week_evaluated, row)
+    week_observed = Fraction(week_wins, len(week_evaluated)) if week_evaluated else None
+    week_gap = (
+        week_observed - week_theoretical
+        if week_observed is not None and week_theoretical is not None
+        else None
+    )
     return base | {
         "status": "OK" if evaluated else "ONLY_MISSING",
         "display": None if evaluated else NO_DATA,
         "settled_draws": len(cumulative),
         "evaluated_draws": len(evaluated),
         "wins": wins,
-        "missing_draws": missing,
+        "missing_draws": len(cumulative) - len(evaluated),
         "week_evaluated_draws": len(week_evaluated),
-        "week_wins": sum(o.won for o in week_evaluated),
+        "week_wins": week_wins,
+        "week_missing_draws": len(week) - len(week_evaluated),
+        "week_observed_rate": _rate(week_observed),
+        "week_observed_rate_exact": _fraction_text(week_observed),
+        "week_theoretical_rate": _rate(week_theoretical),
+        "week_theoretical_rate_exact": _fraction_text(week_theoretical),
+        "week_gap": _rate(week_gap),
+        "week_gap_exact": _fraction_text(week_gap),
         "observed_rate": _rate(observed),
         "observed_rate_exact": _fraction_text(observed),
         "theoretical_rate": _rate(theoretical),
@@ -425,15 +542,24 @@ def cell_stats(
         "theoretical_source": theoretical_source,
         "gap": _rate(gap),
         "gap_exact": _fraction_text(gap),
-        "remaining": remaining,
+        "remaining": _remaining(row, len(evaluated)),
     }
 
 
 def build_report(
-    observations: Iterable[ForwardObservation], table: dict[CellKey, TableRow]
+    observations: Iterable[ForwardObservation],
+    table: dict[CellKey, TableRow],
+    *,
+    forecast_stream_id: str | None = None,
+    input_source: str = "settlement_logs",
+    pre_draw_verified: bool = False,
 ) -> dict[str, object]:
-    """Weekly cumulative rows and an all-cells summary through the last week."""
-    kept, superseded = latest_versions(observations)
+    """Weekly cumulative rows and an all-cells summary through the last week.
+
+    ``input_source`` and ``pre_draw_verified`` only describe where the observations
+    came from (see ``tools/forward_weekly_report_sources.py``).
+    """
+    kept, superseded = latest_versions(observations, forecast_stream_id)
     weeks: dict[str, tuple[date, date]] = {}
     for item in kept:
         label, start, end = iso_week(item.draw_date)
@@ -469,6 +595,9 @@ def build_report(
         "event": "ANY_OFFICIAL_PRIZE_AT_LEAST_ONE_TICKET",
         "sample_size_source": "docs/research/forward-power-sample-size-r1.json",
         "status": "DESCRIPTIVE_ONLY" if kept else "NO_RECORDS",
+        "input_source": input_source,
+        "pre_draw_verified": pre_draw_verified,
+        "forecast_stream_id": forecast_stream_id,
         "records_used": len(kept),
         "superseded_versions": superseded,
         "through_week": last_week,
@@ -486,49 +615,63 @@ def _signed_pp(value: object) -> str:
     return "n/a" if value is None else f"{cast(float, value) * 100:+.2f}pp"
 
 
-def _remaining_text(row: dict[str, object], gain_pp: int) -> str:
-    for entry in cast(list[dict[str, object]], row["remaining"]):
+def _gain_text(row: dict[str, object], gain_pp: int, field: str) -> str:
+    entries = cast(list[dict[str, object]], row.get("remaining", []))
+    if row["ticket_count"] is None or not entries:
+        return ""
+    for entry in entries:
         if entry["gain_pp"] == gain_pp:
-            value = entry["remaining_draws"]
+            value = entry[field]
             return "表外" if value is None else str(value)
     return "表外"
 
 
 def _markdown_row(row: dict[str, object], *, weekly: bool) -> str:
-    lottery = row["lottery_type"]
+    lottery = str(row["lottery_type"])
     count = "—" if row["ticket_count"] is None else str(row["ticket_count"])
+    remaining = [_gain_text(row, 1, "remaining_draws"), _gain_text(row, 2, "remaining_draws")]
+    required = [_gain_text(row, 1, "n_required"), _gain_text(row, 2, "n_required")]
     if row["status"] == "NO_DATA" or row["status"] == "ONLY_MISSING":
         note = NO_DATA
         if row["status"] == "ONLY_MISSING":
             note = f"{NO_DATA}（缺漏 {row['missing_draws']}）"  # noqa: RUF001
-        blanks = 7 if weekly else 6
-        return f"| {lottery} | {count} | {note} |" + " |" * blanks
-    cells = [
-        str(lottery),
-        count,
-        f"{row['wins']}/{row['evaluated_draws']}",
-        str(row["missing_draws"]),
-    ]
+        cells = [lottery, count, note, ""] + [""] * (4 if weekly else 3) + remaining
+        cells += [""] * 3 if weekly else required
+        return "| " + " | ".join(cells) + " |"
+    cells = [lottery, count, f"{row['wins']}/{row['evaluated_draws']}", str(row["missing_draws"])]
     if weekly:
         cells.append(f"{row['week_wins']}/{row['week_evaluated_draws']}")
     cells += [
         _pct(row["observed_rate"]),
         _pct(row["theoretical_rate"]),
         _signed_pp(row["gap"]),
-        _remaining_text(row, 1),
-        _remaining_text(row, 2),
+        *remaining,
     ]
+    if weekly:
+        cells += [
+            _pct(row["week_observed_rate"]),
+            _pct(row["week_theoretical_rate"]),
+            _signed_pp(row["week_gap"]),
+        ]
+    else:
+        cells += required
     return "| " + " | ".join(cells) + " |"
 
 
 def render_markdown(report: dict[str, object]) -> str:
+    stream = report.get("forecast_stream_id")
     lines = [
         "# 前瞻追蹤週報（中獎率 vs 理論機率）",  # noqa: RUF001
         "",
         f"- 狀態：{report['status']}；使用紀錄 {report['records_used']} 筆，"  # noqa: RUF001
         f"被新版本取代 {report['superseded_versions']} 筆",
-        "- 中獎：至少一張中任一獎（大樂透含普獎）；勝率與差值為截至該週累計。",  # noqa: RUF001
-        "- 尚需期數：依 forward-power-sample-size-r1 精確二項檢定（α=0.05、檢定力 80%）。",  # noqa: RUF001
+        f"- 來源：{report.get('input_source', 'settlement_logs')}；"  # noqa: RUF001
+        f"開獎前提交已核對：{'是' if report.get('pre_draw_verified') else '否'}；"  # noqa: RUF001
+        f"預測串流：{'全部' if stream is None else stream}",  # noqa: RUF001
+        "- 中獎：至少一張中任一獎（大樂透含普獎）；勝率與差值為截至該週累計，"  # noqa: RUF001
+        "「本週」欄只算該週。",
+        "- 尚需期數：依 forward-power-sample-size-r1 精確二項檢定（α=0.05、檢定力 80%）"  # noqa: RUF001
+        "的 n_exact 扣除累計評估期數。",
         f"- {report['status_note']}",
         "",
     ]
@@ -539,8 +682,8 @@ def render_markdown(report: dict[str, object]) -> str:
         lines += [
             f"## {week['week']}（{week['start']} ~ {week['end']}）",  # noqa: RUF001
             "",
-            header + " 本週中獎/評估 |" + tail,
-            "|---|---|---|---|---|---|---|---|---|---|",
+            header + " 本週中獎/評估 |" + tail + " 本週中獎率 | 本週理論機率 | 本週差值 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for row in cast(list[dict[str, object]], week["rows"]):
             lines.append(_markdown_row(row, weekly=True))
@@ -549,8 +692,8 @@ def render_markdown(report: dict[str, object]) -> str:
     lines += [
         f"## 總覽（截至 {through}）",  # noqa: RUF001
         "",
-        header + tail,
-        "|---|---|---|---|---|---|---|---|---|",
+        header + tail + " n_exact +1pp | n_exact +2pp |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in cast(list[dict[str, object]], report["summary"]):
         lines.append(_markdown_row(row, weekly=False))

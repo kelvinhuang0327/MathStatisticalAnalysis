@@ -27,6 +27,7 @@ if not __package__:
     sys.path[:0] = [str(_ROOT / "src")]
 
 from lottolab.application.holdout.promotion import draw_upper_bound
+from lottolab.application.holdout.read_guard import HoldoutReadError, assert_no_reserved_draws
 from lottolab.application.holdout.sequential_e_value import sequential_e_value
 from lottolab.application.live_forecast_settlement import (
     ForecastSettlementError,
@@ -205,16 +206,23 @@ def _read_database_keys(
             upper_bound = draw_upper_bound(lottery_type)
             if upper_bound is None:
                 raise ScoreboardInputError(f"--db has no experiment draw bound for {lottery_type}")
-            draw_rows.extend(
-                connection.execute(
-                    """
-                    SELECT lottery_type, draw_number
-                    FROM draws
-                    WHERE lottery_type = ? AND CAST(draw_number AS INTEGER) <= ?
-                    """,
-                    (lottery_type, upper_bound),
-                ).fetchall()
-            )
+            lottery_rows = connection.execute(
+                """
+                SELECT lottery_type, draw_number
+                FROM draws
+                WHERE lottery_type = ? AND CAST(draw_number AS INTEGER) <= ?
+                """,
+                (lottery_type, upper_bound),
+            ).fetchall()
+            try:
+                assert_no_reserved_draws(
+                    lottery_type,
+                    [row["draw_number"] for row in lottery_rows],
+                    entry_point="tools/msa_forward_scoreboard.py",
+                )
+            except HoldoutReadError as error:
+                raise ScoreboardInputError(str(error)) from error
+            draw_rows.extend(lottery_rows)
         latest_draw_by_type: dict[str, int] = {}
         for row in draw_rows:
             lottery_value = row["lottery_type"]

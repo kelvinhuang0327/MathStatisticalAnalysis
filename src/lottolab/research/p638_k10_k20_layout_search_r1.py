@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.other_lottery_searched_layouts_r1 import SEARCHED_POWER_LAYOUTS
 from lottolab.application.power_lotto_best_layout import BEST_LAYOUT_TICKETS
 from lottolab.application.power_lotto_exact import (
@@ -491,6 +492,9 @@ def load_power_draws(database_path: Path) -> tuple[HistoricalDraw, ...]:
         ).fetchall()
     finally:
         connection.close()
+    guard_draw_read(
+        lottery, [row[0] for row in rows], entry_point=f"{__name__}.load_power_draws"
+    )
 
     draws: list[HistoricalDraw] = []
     for row in rows:

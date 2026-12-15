@@ -108,7 +108,9 @@ def synthetic_settlements(tmp_path: Path) -> Iterator[tuple[Path, dict[tuple[str
         ),
         _settlement(
             lottery_type="POWER_LOTTO",
-            draw_number="115000001",
+            # Outside the POWER_LOTTO holdout and deferred windows: the report's
+            # draw read refuses reserved draws even when the bound is widened.
+            draw_number="115000099",
             draw_date="2026-01-08",
             ticket_count=1,
             won=False,

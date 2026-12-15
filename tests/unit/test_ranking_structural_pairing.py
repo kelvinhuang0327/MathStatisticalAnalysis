@@ -65,6 +65,49 @@ def test_registered_pair_preserves_zero_rate_and_all_non_pairing_fields() -> Non
     assert json.loads(json.dumps(remaining)) == before
 
 
+def test_structural_pairing_ignores_matching_leading_warmup_ids():
+    targets = ["warmup-1", "warmup-2", "evaluated-1", "evaluated-2"]
+    parent = _row(
+        target_ids=targets,
+        evaluated=2,
+        warmup_excluded_count=2,
+        not_eligible_count=0,
+    )
+    child = _row(
+        layout=True,
+        target_ids=targets,
+        evaluated=2,
+        warmup_excluded_count=2,
+        not_eligible_count=0,
+    )
+
+    link_structural_variants([parent, child])
+
+    assert child["structural_parent_id"] == _PARENT.strategy_id
+    assert parent["structural_variant_id"] == _LAYOUT.strategy_id
+
+
+def test_structural_pairing_rejects_rows_with_different_warmup_periods():
+    targets = ["period-1", "period-2", "period-3", "period-4"]
+    parent = _row(
+        target_ids=targets,
+        evaluated=3,
+        warmup_excluded_count=1,
+        not_eligible_count=0,
+    )
+    child = _row(
+        layout=True,
+        target_ids=targets,
+        evaluated=2,
+        warmup_excluded_count=2,
+        not_eligible_count=0,
+    )
+
+    link_structural_variants([parent, child])
+
+    _assert_unlinked(parent, child)
+
+
 def test_disjoint_two_ticket_rows_do_not_hide_the_original() -> None:
     parent = _row(strategy_id="X", ticket_count=2)
     child = _row(layout=True, strategy_id="X_layout", ticket_count=2, target_ids=_OTHER_IDS)

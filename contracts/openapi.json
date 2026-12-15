@@ -18582,6 +18582,13 @@
             "title": "Not Eligible Count",
             "default": 0
           },
+          "warmup_excluded_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Warmup Excluded Count",
+            "description": "Leading NOT_ELIGIBLE periods excluded from the evaluable rate denominator.",
+            "default": 0
+          },
           "rate": {
             "anyOf": [
               {

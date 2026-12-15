@@ -247,6 +247,15 @@ class _ReaderScan(ast.NodeVisitor):
             mode = node.args[1]
         if mode is None or ast.unparse(mode).endswith("DrawReadMode.EXPERIMENT"):
             return True
+        if (
+            isinstance(mode, ast.Call)
+            and ast.unparse(mode.func).split(".")[-1] == "DrawReadMode"
+            and len(mode.args) == 1
+            and isinstance(mode.args[0], ast.Constant)
+            and mode.args[0].value == "experiment"
+            and not mode.keywords
+        ):
+            return True
         return (
             self.filename == "src/lottolab/research/b649_eh02_dataset.py"
             and self.scope in {"load_t539_history", "load_p638_zone1_history"}
@@ -386,6 +395,16 @@ def read(db):
     db.execute("SELECT d.* FROM draws d WHERE {condition}", {bindings})
 """
     assert _ReaderScan("new.py").scan(source) == ["new.py:read:draws"]
+
+
+def test_recognizes_constructed_experiment_mode_binding() -> None:
+    source = """
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+def read(db):
+    end = draw_upper_bound(game, DrawReadMode("experiment"))
+    db.execute("SELECT d.* FROM draws d WHERE CAST(d.draw_number AS INTEGER) <= ?", (end,))
+"""
+    assert _ReaderScan("new.py").scan(source) == []
 
 
 def test_run_count_and_results_need_separate_bounds() -> None:

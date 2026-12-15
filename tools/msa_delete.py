@@ -31,6 +31,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -65,6 +66,10 @@ _REGENERABLE_CACHE_DIRECTORIES = frozenset(
 _MERGE_PENDING_NAME = "MERGE_PENDING.json"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONFIRMATION_TIMEOUT_SECONDS = 30 * 60
+WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS = 30
+WORKTREE_REMOVE_SECONDS_PER_FILE = 1
+WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
+COMMAND_TIMEOUT_RETURN_CODE = 124
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -205,6 +210,11 @@ class Decision:
     action: str
     size_bytes: int | None
     reason: str
+    file_count: int | None = None
+
+
+class WorktreeRemovalTimedOut(Exception):
+    """A timed out worktree removal may have left a partially removed checkout."""
 
 
 @dataclass(frozen=True)
@@ -269,7 +279,11 @@ def _default_command_runner(
             check=False,
             timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            argv, COMMAND_TIMEOUT_RETURN_CODE, "", f"命令逾時（{timeout} 秒）：{exc}"
+        )
+    except OSError as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
@@ -708,12 +722,18 @@ class DeleteManager:
     def print_result(self, decision: Decision, output: TextIO) -> None:
         self._print_result(decision, output)
 
-    def _run(self, argv: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: int = 30,
+    ) -> subprocess.CompletedProcess[str]:
         command = list(argv)
         if command and command[0] == "git" and "-c" not in command:
             # Prevent global fsmonitor settings from launching one daemon per worktree.
             command[1:1] = ["-c", "core.fsmonitor=false"]
-        return self.command_runner(command, cwd=cwd or self.runtime.repo, timeout=30)
+        return self.command_runner(command, cwd=cwd or self.runtime.repo, timeout=timeout)
 
     def run(
         self,
@@ -737,6 +757,20 @@ class DeleteManager:
                 size_bytes=decision.size_bytes,
                 reason="--execute 拒絕：stdin 不是互動終端，無法確認。",
             )
+        elif execute and decision.allowed and decision.action in {
+            "trash_file",
+            "trash_directory",
+        }:
+            trash_error = _trash_write_preflight(self.runtime.trash)
+            if trash_error:
+                decision = Decision(
+                    allowed=False,
+                    target=decision.target,
+                    path=decision.path,
+                    action=decision.action,
+                    size_bytes=decision.size_bytes,
+                    reason=trash_error,
+                )
 
         self._print_decision(decision, output_stream)
         if not execute:
@@ -798,6 +832,18 @@ class DeleteManager:
 
         try:
             outcome, detail = self._execute(current)
+        except WorktreeRemovalTimedOut as exc:
+            timed_out = Decision(
+                allowed=False,
+                target=current.target,
+                path=current.path,
+                action=current.action,
+                size_bytes=current.size_bytes,
+                reason=str(exc),
+                file_count=current.file_count,
+            )
+            self._print_result(timed_out, output_stream)
+            return self._record(timed_out, "WORKTREE_REMOVE_TIMED_OUT")
         except (OSError, shutil.Error) as exc:
             failed = Decision(
                 allowed=False,
@@ -1027,7 +1073,7 @@ class DeleteManager:
                 recent_reason = _recent_use_block(self, str(path))
                 if recent_reason:
                     return Decision(False, target, path, "none", size_bytes, recent_reason)
-            size_bytes, size_error = _measure_size(path)
+            size_bytes, file_count, size_error = _measure_size_and_file_count(path)
             if size_error:
                 return Decision(
                     False,
@@ -1047,6 +1093,7 @@ class DeleteManager:
                     "worktree 乾淨、沒有未推送 commit、沒有開啟中的 PR；"
                     "將用一般 git worktree remove 移除。"
                 ),
+                file_count=file_count,
             )
 
         for worktree in snapshot.worktrees:
@@ -1518,6 +1565,7 @@ class DeleteManager:
         if decision.path is None:
             raise OSError("missing target path")
         if decision.action == "worktree_remove":
+            timeout = _worktree_remove_timeout_seconds(decision.file_count)
             result = self._run(
                 [
                     "git",
@@ -1530,7 +1578,41 @@ class DeleteManager:
                     str(decision.path),
                 ],
                 cwd=self.runtime.repo,
+                timeout=timeout,
             )
+            if result.returncode == COMMAND_TIMEOUT_RETURN_CODE:
+                list_result = self._run(
+                    [
+                        "git",
+                        "-C",
+                        str(self.runtime.repo),
+                        "worktree",
+                        "list",
+                        "--porcelain",
+                    ],
+                    cwd=self.runtime.repo,
+                )
+                prune_result = self._run(
+                    [
+                        "git",
+                        "-C",
+                        str(self.runtime.repo),
+                        "worktree",
+                        "prune",
+                        "--dry-run",
+                        "--verbose",
+                    ],
+                    cwd=self.runtime.repo,
+                )
+                list_status = _worktree_list_status(list_result, decision.path)
+                prune_status = _worktree_prune_status(prune_result)
+                raise WorktreeRemovalTimedOut(
+                    f"部分移除：git worktree remove 等待 {timeout} 秒後逾時；"
+                    f"git worktree list：{list_status}；"
+                    f"git worktree prune --dry-run --verbose：{prune_status}。"
+                    "未執行 prune，也沒有把目標移到 Trash。"
+                    "建議先由 Owner 核對目標目錄和 worktree 登記，再依 dry-run 結果決定後續處理。"
+                )
             if result.returncode != 0:
                 raise OSError(_command_error(result))
             if os.path.lexists(decision.path):
@@ -1615,6 +1697,30 @@ def _is_interactive(stream: TextIO) -> bool:
 def _command_error(result: subprocess.CompletedProcess[str]) -> str:
     detail = (result.stderr or result.stdout or "").strip()
     return detail or f"exit code {result.returncode}"
+
+
+def _worktree_list_status(
+    result: subprocess.CompletedProcess[str], target: Path
+) -> str:
+    if result.returncode != 0:
+        return f"查詢失敗：{_command_error(result)}"
+    for block in result.stdout.strip().split("\n\n"):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines or not lines[0].startswith("worktree "):
+            continue
+        listed_path = Path(lines[0].removeprefix("worktree "))
+        if _same_path(listed_path, target):
+            details = "；".join(lines[1:])
+            suffix = f"（{details}）" if details else ""
+            return f"仍列出目標登記{suffix}"
+    return "未列出目標登記"
+
+
+def _worktree_prune_status(result: subprocess.CompletedProcess[str]) -> str:
+    if result.returncode != 0:
+        return f"dry-run 查詢失敗：{_command_error(result)}"
+    details = result.stdout.strip()
+    return f"dry-run 候選：{details}" if details else "dry-run 沒有可修剪登記"
 
 
 def _branch_name(value: str | None) -> str | None:
@@ -1764,6 +1870,69 @@ def _find_merge_pending_markers(
     return sorted(markers, key=str), error
 
 
+def _load_merge_pending_stage(
+    marker: Path,
+) -> tuple[Path | None, str | None, str | None]:
+    try:
+        raw = json.loads(
+            marker.read_text(encoding="utf-8"),
+            parse_constant=lambda value: (_ for _ in ()).throw(
+                ValueError(f"非標準 JSON 常數：{value}")
+            ),
+        )
+        payload = json.loads(json.dumps(raw))
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return None, None, str(exc)
+    if not _is_string_keyed_dict(payload):
+        return None, None, "marker 頂層必須是 JSON 物件。"
+    stage_db = payload.get("db_path")
+    stage_sha256 = payload.get("db_sha256")
+    if (
+        not isinstance(stage_db, str)
+        or not Path(stage_db).is_absolute()
+        or not isinstance(stage_sha256, str)
+        or not _SHA256_RE.fullmatch(stage_sha256)
+    ):
+        return None, None, "marker 缺少有效的 db_path 或 db_sha256。"
+    stage_path = Path(stage_db)
+    if stage_path.is_symlink() or not stage_path.is_file():
+        return None, None, "marker 指向的 stage DB 不存在或不是一般檔案。"
+    try:
+        if _sha256_file(stage_path) != stage_sha256:
+            return None, None, "marker 的 stage SHA-256 與目前檔案不符。"
+    except OSError as exc:
+        return None, None, f"無法讀取 marker 指向的 stage DB：{exc}"
+    return stage_path, stage_sha256, None
+
+
+def _load_changelog_stage_hashes(
+    changelog_path: Path,
+) -> tuple[set[str] | None, str | None]:
+    if not changelog_path.exists():
+        return set(), None
+    hashes: set[str] = set()
+    try:
+        with changelog_path.open("r", encoding="utf-8") as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                raw = json.loads(
+                    line,
+                    parse_constant=lambda value: (_ for _ in ()).throw(
+                        ValueError(f"非標準 JSON 常數：{value}")
+                    ),
+                )
+                payload = json.loads(json.dumps(raw))
+                if not _is_string_keyed_dict(payload):
+                    return None, f"第 {line_number} 行不是 JSON 物件。"
+                stage_sha256 = payload.get("stage_sha256")
+                if isinstance(stage_sha256, str) and _SHA256_RE.fullmatch(stage_sha256):
+                    hashes.add(stage_sha256)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return None, str(exc)
+    return hashes, None
+
+
 def _load_merged_verified_entries(
     audit_path: Path,
 ) -> tuple[list[dict[str, object]] | None, str | None]:
@@ -1805,9 +1974,23 @@ def _load_merged_verified_entries(
     ):
         return None, "頂層欄位格式無效。"
     try:
-        datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+        generated_at_value = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
     except ValueError:
         return None, "generated_at 不是 ISO 時間。"
+    if generated_at_value.tzinfo is None:
+        return None, "generated_at 必須包含時區。"
+    formal_db_path = Path(formal_db)
+    if formal_db_path.is_symlink() or not formal_db_path.is_file():
+        return None, "merged_verified.json 指向的正式庫不存在或不是一般檔案。"
+    try:
+        formal_stat = formal_db_path.stat()
+        generated_at_ns = int(generated_at_value.timestamp() * 1_000_000_000)
+        if formal_stat.st_mtime_ns > generated_at_ns:
+            return None, "正式庫在 merged_verified.json 產生後有更新。"
+        if _sha256_file(formal_db_path) != formal_db_sha256:
+            return None, "正式庫 SHA-256 與 merged_verified.json 不符。"
+    except OSError as exc:
+        return None, f"無法核對 merged_verified.json 的正式庫：{exc}"
 
     required_entry_fields = {
         "merge_pending_json",
@@ -1846,21 +2029,22 @@ def _load_merged_verified_entries(
 
 
 def _merge_pending_entry_matches(
-    marker: Path, entry: dict[str, object]
+    marker: Path,
+    stage_db: Path,
+    stage_sha256: str,
+    entry: dict[str, object],
 ) -> bool:
     if entry["merge_pending_json"] != str(marker):
+        return False
+    if entry["stage_db"] != str(stage_db):
+        return False
+    if entry["stage_db_sha256"] != stage_sha256:
         return False
     if entry["all_cells_in_formal"] is not True:
         return False
     stage_cells = cast(int, entry["stage_cells"])
     cells_found_in_formal = cast(int, entry["cells_found_in_formal"])
-    if stage_cells <= 0 or stage_cells != cells_found_in_formal:
-        return False
-    stage_db = Path(cast(str, entry["stage_db"]))
-    try:
-        return _sha256_file(stage_db) == entry["stage_db_sha256"]
-    except OSError:
-        return False
+    return stage_cells > 0 and stage_cells == cells_found_in_formal
 
 
 def _merge_pending_guard(
@@ -1878,46 +2062,58 @@ def _merge_pending_guard(
     markers, scan_error = _find_merge_pending_markers(
         target,
         scratch_root,
-        stop_after_first=not audit_path.is_file() and not pytest_temp_candidate,
+        stop_after_first=False,
     )
     if not markers:
         return (None, scan_error)
-    if not audit_path.is_file():
-        blocked_marker = markers[0]
-    else:
-        entries, _ = _load_merged_verified_entries(audit_path)
-        if entries is None:
-            blocked_marker = markers[0]
-        else:
-            blocked_marker = next(
-                (
-                    marker
-                    for marker in markers
-                    if not any(
-                        _merge_pending_entry_matches(marker, entry)
-                        for entry in entries
-                    )
-                ),
-                None,
-            )
+    if pytest_temp_candidate and runtime is not None:
+        exception_error = _pytest_temp_merge_pending_exception_error(
+            target,
+            scratch_root,
+            markers,
+            scan_error,
+            runtime,
+        )
+        if exception_error is None:
+            return None, None
+        return (
+            f"含待合併暫存庫：{markers[0]}；"
+            f"msa-pytest 暫存資料夾例外條件不符：{exception_error}",
+            None,
+        )
 
-    if blocked_marker is not None:
-        if runtime is not None and pytest_temp_candidate:
-            exception_error = _pytest_temp_merge_pending_exception_error(
-                target,
-                scratch_root,
-                markers,
-                scan_error,
-                runtime,
-            )
-            if exception_error is None:
-                return None, None
-            return (
-                f"含待合併暫存庫：{blocked_marker}；"
-                f"msa-pytest 暫存資料夾例外條件不符：{exception_error}",
-                None,
-            )
-        return f"含待合併暫存庫：{blocked_marker}", None
+    stage_records: dict[Path, tuple[Path, str]] = {}
+    for marker in markers:
+        stage_db, stage_sha256, marker_error = _load_merge_pending_stage(marker)
+        if marker_error or stage_db is None or stage_sha256 is None:
+            return f"含待合併暫存庫：{marker}", None
+        stage_records[marker] = (stage_db, stage_sha256)
+
+    main_checkout = (
+        runtime.main_checkout
+        if runtime and runtime.main_checkout
+        else scratch_root.parent.parent
+    )
+    changelog_path = main_checkout / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+    changelog_hashes, _ = _load_changelog_stage_hashes(changelog_path)
+    usable_changelog_hashes = changelog_hashes or set()
+    unmatched_markers = [
+        marker
+        for marker, (_stage_db, stage_sha256) in stage_records.items()
+        if stage_sha256 not in usable_changelog_hashes
+    ]
+    if unmatched_markers:
+        entries: list[dict[str, object]] | None = None
+        if audit_path.is_file():
+            entries, _ = _load_merged_verified_entries(audit_path)
+        for marker in unmatched_markers:
+            stage_db, stage_sha256 = stage_records[marker]
+            if entries is not None and any(
+                _merge_pending_entry_matches(marker, stage_db, stage_sha256, entry)
+                for entry in entries
+            ):
+                continue
+            return f"含待合併暫存庫：{marker}", None
     return None, scan_error
 
 
@@ -2054,12 +2250,62 @@ def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> boo
     )
 
 
-def _measure_size(path: Path) -> tuple[int | None, str | None]:
+def _trash_write_preflight(trash: Path) -> str | None:
+    created_directory = False
+    descriptor: int | None = None
+    probe_path: Path | None = None
+    error: str | None = None
+    try:
+        try:
+            info = trash.lstat()
+        except FileNotFoundError:
+            trash.mkdir()
+            created_directory = True
+            info = trash.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise OSError("Trash 不是一般目錄。")
+        descriptor, raw_probe_path = tempfile.mkstemp(
+            prefix=".msa-delete-preflight-", dir=trash
+        )
+        probe_path = Path(raw_probe_path)
+        os.close(descriptor)
+        descriptor = None
+        probe_path.unlink()
+        probe_path = None
+    except OSError as exc:
+        error = (
+            "Trash 寫入預檢失敗（終端機權限問題）：目前終端機無法在 "
+            f"{trash} 建立並刪除測試檔；請改用 macOS「終端機」App 再執行。"
+            f"原因：{exc}"
+        )
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                error = error or f"Trash 預檢測試檔關閉失敗：{exc}"
+        if probe_path is not None and os.path.lexists(probe_path):
+            try:
+                probe_path.unlink()
+            except OSError as exc:
+                error = error or f"Trash 預檢測試檔清理失敗：{exc}"
+        if created_directory:
+            try:
+                trash.rmdir()
+            except OSError as exc:
+                error = error or f"Trash 預檢目錄清理失敗：{exc}"
+    return error
+
+
+def _measure_size_and_file_count(
+    path: Path,
+) -> tuple[int | None, int | None, str | None]:
     try:
         info = path.lstat()
-        if not path.is_dir() or path.is_symlink():
-            return info.st_size, None
+        if not stat.S_ISDIR(info.st_mode) or path.is_symlink():
+            return info.st_size, 1, None
         total = 0
+        file_count = 0
         pending = [path]
         while pending:
             directory = pending.pop()
@@ -2070,9 +2316,23 @@ def _measure_size(path: Path) -> tuple[int | None, str | None]:
                         pending.append(Path(entry.path))
                     else:
                         total += entry_info.st_size
-        return total, None
+                        file_count += 1
+        return total, file_count, None
     except OSError as exc:
-        return None, str(exc)
+        return None, None, str(exc)
+
+
+def _measure_size(path: Path) -> tuple[int | None, str | None]:
+    size_bytes, _file_count, error = _measure_size_and_file_count(path)
+    return size_bytes, error
+
+
+def _worktree_remove_timeout_seconds(file_count: int | None) -> int:
+    count = max(file_count or 0, 0)
+    return min(
+        WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
+        WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS + count * WORKTREE_REMOVE_SECONDS_PER_FILE,
+    )
 
 
 def measure_private_size(path: Path) -> PrivateSize:
@@ -2786,6 +3046,27 @@ def _execute_batch(
         output.flush()
         return 1
 
+    if any(
+        decision.action in {"trash_file", "trash_directory"}
+        for _target, decision in allowed_targets
+    ):
+        trash_error = _trash_write_preflight(manager.runtime.trash)
+        if trash_error:
+            for target, decision in allowed_targets:
+                if not _record_batch_block(
+                    manager,
+                    target,
+                    trash_error,
+                    output,
+                    result="BLOCKED",
+                    size_bytes=decision.size_bytes,
+                ):
+                    output.write("紀錄失敗；整批停止。\n")
+                    return 2
+            output.write(trash_error + "\n")
+            output.flush()
+            return 1
+
     _write_confirmation_summary(targets, decisions, output, manager.private_sizes)
     output.write("請輸入一次小寫 y 確認執行整批：")
     output.flush()
@@ -2934,6 +3215,32 @@ def _execute_batch(
                     "動作已完成，但無法寫入紀錄。",
                 )
                 return 2
+        except WorktreeRemovalTimedOut as exc:
+            failure = Decision(
+                False,
+                target,
+                Path(target),
+                "worktree_remove",
+                original_decision.size_bytes,
+                str(exc),
+                file_count=original_decision.file_count,
+            )
+            manager.print_result(failure, output)
+            if manager.record(failure, "WORKTREE_REMOVE_TIMED_OUT") == 2:
+                _batch_stop_report(
+                    output,
+                    completed,
+                    [item[0] for item in allowed_targets[index:]],
+                    "worktree 移除逾時，且無法寫入逾時紀錄。",
+                )
+                return 2
+            _batch_stop_report(
+                output,
+                completed,
+                [item[0] for item in allowed_targets[index:]],
+                str(exc),
+            )
+            return 1
         except Exception as exc:
             error_detail = f"{type(exc).__name__}: {exc}"
             failure = Decision(

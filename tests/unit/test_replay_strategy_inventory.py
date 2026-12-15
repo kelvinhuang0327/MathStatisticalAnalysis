@@ -147,8 +147,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert len(_LAYOUT_IDENTITIES) == 5
-    assert native_identity_count == 22
+    assert len(_LAYOUT_IDENTITIES) == 144
+    assert native_identity_count == 161
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(eh5_identities) == 5
     assert len(added_identities) == (

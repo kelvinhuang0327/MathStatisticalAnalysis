@@ -37,7 +37,12 @@ class ScanResult:
 _QUOTED: Final = re.compile(
     r"「[^」]*」|『[^』]*』|“[^”]*”|\"(?:\\.|[^\"\\])*\"|'[^'\n]*'"
 )
-_CLAUSE_END: Final = re.compile(r"[。！？；;]+")
+_INSTRUCTION_END: Final = re.compile(
+    r"[。！？；;]+|\n[ \t]*\n+|^[ \t]*(?:[-*•]|\d+[.)、])[ \t]+"
+    r"|(?<=[，,])\s*(?:但|可是|不過|不过|然而|並|并|同時|同时|"
+    r"然後|然后|接著|接着|and\b|but\b|then\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _DRAFT_DIRECT: Final = re.compile(
     r"(?:開(?:立|啟)?\s*(?:一張\s*)?.{0,48}?(?:Draft|草稿)\s*PR"
     r"|(?:Draft|草稿)\s*PR\s*(?:一律|都)?\s*(?:保持|維持|保留|設為|開成)\s*(?:Draft|草稿)"
@@ -92,24 +97,24 @@ def _mask_quotes(text: str) -> str:
     return _QUOTED.sub(replace, text)
 
 
-def _line_for_offset(text: str, offset: int, start_line: int) -> int:
-    return start_line + text.count("\n", 0, offset)
+def _line_for_offset(text: str, offset: int) -> int:
+    return 1 + text.count("\n", 0, offset)
 
 
-def _clauses(text: str, start_line: int) -> list[tuple[str, int]]:
+def _instructions(text: str) -> list[tuple[str, int]]:
+    """Return instruction scopes with their exact offsets in the source."""
+
     masked = _mask_quotes(text)
     result: list[tuple[str, int]] = []
     start = 0
-    for match in _CLAUSE_END.finditer(masked):
+    for match in _INSTRUCTION_END.finditer(masked):
         value = masked[start : match.start()]
         if value.strip():
-            leading = len(value) - len(value.lstrip())
-            result.append((value, _line_for_offset(masked, start + leading, start_line)))
+            result.append((value, start))
         start = match.end()
     value = masked[start:]
     if value.strip():
-        leading = len(value) - len(value.lstrip())
-        result.append((value, _line_for_offset(masked, start + leading, start_line)))
+        result.append((value, start))
     return result
 
 
@@ -127,25 +132,23 @@ def _is_legal_draft_condition(clause: str) -> bool:
 def scan_text(path: str, text: str) -> ScanResult:
     """Scan text already read by the caller; no path is opened here."""
 
-    findings: list[Finding] = []
-    paragraphs = re.split(r"\n[ \t]*\n", text)
-    search_offset = 0
-    for paragraph in paragraphs:
-        start_line = text.count("\n", 0, search_offset) + 1
-        for clause, line in _clauses(paragraph, start_line):
-            rules = (
-                ("unconditional_draft", _DRAFT_DIRECT),
-                ("revert_owner_pr_state", _UNDO_OWNER),
-                ("bulk_other_pr_mutation", _BULK_OTHER_PR),
-            )
-            for rule, pattern in rules:
-                match = pattern.search(clause)
-                if match is None or _is_prohibited_or_historical(clause, match.start()):
+    rules = (
+        ("unconditional_draft", _DRAFT_DIRECT),
+        ("revert_owner_pr_state", _UNDO_OWNER),
+        ("bulk_other_pr_mutation", _BULK_OTHER_PR),
+    )
+    ordered: list[tuple[int, int, Finding]] = []
+    seen: set[tuple[str, int, int]] = set()
+    for instruction, instruction_offset in _instructions(text):
+        for rule_index, (rule, pattern) in enumerate(rules):
+            for match in pattern.finditer(instruction):
+                key = (rule, instruction_offset + match.start(), instruction_offset + match.end())
+                if key in seen or _is_prohibited_or_historical(instruction, match.start()):
                     continue
                 if rule == "unconditional_draft":
-                    if _is_legal_draft_condition(clause):
+                    if _is_legal_draft_condition(instruction):
                         continue
-                    if _CONDITION.search(clause):
+                    if _CONDITION.search(instruction):
                         certainty = "REVIEW"
                         reason = "條件式 Draft 指示需對照目前規則確認"
                     else:
@@ -157,11 +160,20 @@ def scan_text(path: str, text: str) -> ScanResult:
                 else:
                     certainty = "ACTIONABLE"
                     reason = "可能要求跨對話批次修改其他 PR"
-                excerpt = " ".join(clause.split())[:220]
-                findings.append(Finding(rule, path, line, certainty, reason, excerpt))
-                break
-        search_offset += len(paragraph) + 2
-    return ScanResult(path, len(text.splitlines()), tuple(findings))
+                seen.add(key)
+                excerpt = " ".join(instruction.split())[:220]
+                offset = instruction_offset + match.start()
+                finding = Finding(
+                    rule,
+                    path,
+                    _line_for_offset(text, offset),
+                    certainty,
+                    reason,
+                    excerpt,
+                )
+                ordered.append((offset, rule_index, finding))
+    ordered.sort(key=lambda item: (item[0], item[1], item[2].rule))
+    return ScanResult(path, len(text.splitlines()), tuple(item[2] for item in ordered))
 
 
 def read_prompt_file(path_text: str) -> tuple[str, str]:

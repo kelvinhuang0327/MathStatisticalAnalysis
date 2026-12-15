@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES, BigLottoLayoutAdapter
+from lottolab.application.biglotto_selection_layout import (
+    MAX_LAYOUT_TICKETS,
+    BigLottoSelectionLayout,
+)
+from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
@@ -95,6 +100,13 @@ _REPLAY_DISJOINT_OVERRIDES: dict[
     BigLottoAprioriDisjointRepairAdapter: _ReplayAprioriDisjointRepairAdapter,
     BigLottoSevenBetClusterDisjointRepairAdapter: _ReplaySevenBetClusterDisjointRepairAdapter,
 }
+_LAYOUT_SOURCES = (
+    "src/lottolab/application/biglotto_structural_variants.py",
+    "src/lottolab/application/biglotto_layout_catalog.py",
+    "src/lottolab/application/biglotto_best_layout.py",
+    "src/lottolab/application/biglotto_searched_layouts.py",
+    "src/lottolab/application/b649_sealed_geometry_portfolio.py",
+)
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
@@ -103,11 +115,7 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     ),
     "layout": (
         "src/lottolab/application/biglotto_layout_replay.py",
-        "src/lottolab/application/biglotto_structural_variants.py",
-        "src/lottolab/application/biglotto_layout_catalog.py",
-        "src/lottolab/application/biglotto_best_layout.py",
-        "src/lottolab/application/biglotto_searched_layouts.py",
-        "src/lottolab/application/b649_sealed_geometry_portfolio.py",
+        *_LAYOUT_SOURCES,
     ),
     "disjoint_repair": (
         "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
@@ -363,6 +371,9 @@ def native_strategy_inventory(
                 runtime_dependencies
             )
         for layout_type in LAYOUT_ADAPTER_TYPES:
+            # Keep the larger ranked-prize wrappers and their fingerprints intact.
+            if layout_type.native_ticket_count <= MAX_LAYOUT_TICKETS:
+                continue
             layout = layout_type()
             fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
                 layout, algorithm="layout"
@@ -578,6 +589,8 @@ def native_strategy_inventory(
                 "reason": type(exc).__name__ + ": " + str(exc),
                 "catalog_provenance": provenance,
             }
+    if lottery_type is LotteryType.BIG_LOTTO:
+        _add_selection_layouts(bindings, accounts)
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)
@@ -589,9 +602,10 @@ def native_strategy_inventory(
         account["source_kind"] = (
             "PRODUCTION_CATALOG" if descriptor is not None else "TARGET_NATIVE_REPLAY"
         )
+        parent_id = account.get("parent_strategy_id", strategy_id)
         if (
-            strategy_id == "legacy_biglotto__evolution_engine__3df019c31ce4"
-            and binding.strategy.strategy_version in {"v0.2", "v0.3", "v0.4", "v0.5"}
+            parent_id == "legacy_biglotto__evolution_engine__3df019c31ce4"
+            and bindings[parent_id].strategy.strategy_version in {"v0.2", "v0.3", "v0.4", "v0.5"}
         ):
             account["training_status"] = "CAUSAL_FIT_PER_TARGET"
             account["training_holdout_size"] = 50
@@ -599,3 +613,59 @@ def native_strategy_inventory(
             account["training_status"] = "NOT_TRAINABLE"
         account["source_identity"] = account.get("source_sha256") or binding.strategy.fingerprint
     return tuple(bindings[k] for k in sorted(bindings)), accounts
+
+
+def _add_selection_layouts(
+    bindings: dict[str, ReplayStrategyBinding], accounts: JsonObject
+) -> None:
+    """Derive the layouts only after native and catalog parents are fully bound."""
+    root = Path(__file__).resolve().parents[3]
+    wrapper = "src/lottolab/application/biglotto_selection_layout.py"
+    sources = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in (
+            wrapper,
+            "src/lottolab/application/historical_replay_adapters.py",
+            "src/lottolab/research/b649_official_any_prize_exact.py",
+            *_LAYOUT_SOURCES,
+        )
+    }
+    for parent in tuple(bindings.values()):
+        strategy = parent.strategy
+        if (
+            strategy.strategy_id.endswith(STRUCTURAL_SUFFIX)
+            or strategy.native_ticket_count > MAX_LAYOUT_TICKETS
+            or strategy.behavior is ReplayBehavior.LEGACY_NONDETERMINISTIC
+        ):
+            continue
+        layout = BigLottoSelectionLayout(parent)
+        if layout.strategy_id in bindings:
+            raise ValueError(f"duplicate native BIG_LOTTO strategy id: {layout.strategy_id}")
+        fingerprint = identity(
+            {
+                "contract": "BIG_LOTTO_OFFICIAL_ANY_PRIZE_LAYOUT_V1",
+                "parent": asdict(strategy),
+                "source_sha256": sources,
+            }
+        )
+        bindings[layout.strategy_id] = binding_from_implementation(
+            layout,
+            behavior=strategy.behavior,
+            seed_contract=strategy.seed_contract,
+            fingerprint=fingerprint,
+        )
+        accounts[layout.strategy_id] = {
+            "status": "EXECUTABLE",
+            "strategy_version": layout.strategy_version,
+            "source": "EXISTING_TARGET_NATIVE_REPLAY_BINDING",
+            "source_module": type(layout).__module__,
+            "source_sha256": sources[wrapper],
+            "implementation_fingerprint_source_sha256": sources,
+            "parent_strategy_id": strategy.strategy_id,
+            "parent_strategy_version": strategy.strategy_version,
+            "parent_fingerprint": strategy.fingerprint,
+            "fingerprint": fingerprint,
+            "behavior": strategy.behavior.value,
+            "seed_contract": strategy.seed_contract,
+            "model_version_or_null": accounts[strategy.strategy_id].get("model_version_or_null"),
+        }

@@ -73,10 +73,14 @@
 
 執行中任何偏離本登記的情況（候選遞補、票檔重產、工具修正、門檻或期別變更）都必須在執行前以 amendment PR 記錄原因與影響；已看見保留期結果後提出的偏離一律不接受，該次核對作廢並記錄。保留期界線、空窗期歸屬與門檻不在可偏離範圍內。
 
-## 附錄：候選身分（待排行重算後以 amendment PR 填寫）
+## 附錄：候選身分（P5 amendment，2026-12-16）
 
-| 彩種 | 策略識別碼／版本 | 來源 commit | 參數／種子 | 票檔 SHA-256 | 選擇期成功／評估／缺漏 | 結構增益 | 登記日期 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 大樂透 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 |
-| 天天樂 539 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 |
-| 威力彩 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 | 待填 |
+| 彩種 | 策略識別碼／版本 | K | 來源 commit | 參數／種子 | 凍結票檔 SHA-256 | 選擇期成功期數／評估期數／缺漏 | 結構增益 | 預測增益（僅記錄） | 登記日期 |
+| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| 大樂透 | 待大樂透 stage 匯入與結構版回放後填寫 | — | — | — | — | — | — | — | — |
+| 天天樂 539 | t539_biglotto_backtest_10bet_layout／v0.1-t539-cross-lottery-r2+layout_v1 | 10 | 63173e574cd2960bb9ca17085dd7e108ba4f1516 | 父策略 t539_biglotto_backtest_10bet；公式為 MARKOV、DEVIATION、STATISTICAL、TREND、FREQUENCY、BAYESIAN、HOT_COLD_MIX 與 EWMA λ=0.03/0.10/0.15；history 截止 115000102，再以 best_known_t539(K=10)／remap_onto_t539_layout 產生一次固定票組；seed 0（確定性公式不使用） | [daily_539_tickets.jsonl](holdout_final_test/daily_539_tickets.jsonl)：db9e6b9319c932c654bc33feef944581dc73db6e6499d9ad758b477c36a09d4a | 4,822／5,845／0（82.497861%） | 0.11464706985353718（11.464707 pp） | +0.008503955620249349（+0.850396 pp） | 2026-12-16 |
+| 威力彩 | 無合格候選，處理方式待 Owner 裁定 | — | — | — | — | — | — | — | — |
+
+539 凍結票組的父策略只在 selection_end 115000102 以內的 5,846 期歷史上執行一次；結構轉換後的同一組 10 注逐期重複至完整 100 個 holdout_draw_ids。票組產生只讀 config 中的保留期期號，不讀任何保留期或 deferred selection 開獎。選擇期實際成功率 82.497861% 對照同 K 隨機票基準 70.182759%，差值 +12.315103 個百分點。供日後晉升指令讀取的 provenance 為 [daily_539_source.json](holdout_final_test/daily_539_source.json)。
+
+候選依正式排行快照 .task-data/_scratch/ov-chain-verify-20261216/after.json 的 DAILY_539/FULL 區段選出；其 run_id 為 7b312f952b695a368e152e23b3c98f73453fd3bf5899f570b89f9825cca68e6f，dataset_identity 為 df8feadf5b8f90281605658fa5e6b2cafb4bf05a27f5e7f0a09a1c049347ca48。同識別碼的 750 期短窗列因不覆蓋完整選擇期而排除。預測增益僅作選擇期描述統計，不作終測判定。

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from tools import msa_forward_settle as settle_cli
+from tools import msa_forward_weekly_report as weekly_report_cli
 from tools import msa_weekly_purchase_plan as plan_cli
 
 from lottolab.application.forward_weekly_report import (
@@ -381,6 +382,176 @@ def test_from_date_preserves_roc_draw_id_rollover_and_closed_date_guard(
         == 2
     )
     assert "already drawn or closed" in capsys.readouterr().err
+
+
+def test_project_numbering_crosses_one_week_and_records_its_start(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 14), (2, 9, 16, 23, 30), None
+    )
+    argv = [
+        "--format",
+        "record",
+        "--db",
+        str(_db(tmp_path)),
+        "--week",
+        MONDAY.isoformat(),
+        "--budget",
+        "2000",
+        "--project-numbering",
+    ]
+    assert (
+        plan_cli.main(
+            argv,
+            now=SUNDAY_NOON,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert records
+    assert records[0]["target_draw_date"] == "2026-12-21"
+    assert cast(dict[str, object], records[0]["key"])["target_draw_number"] == "115000306"
+    assert all(record["numbering_basis"] == "SCHEDULE_PROJECTED" for record in records)
+    assert all(
+        record["numbering_projection_start"]
+        == {"draw_number": "115000300", "draw_date": "2026-12-14"}
+        for record in records
+    )
+
+
+def test_project_numbering_steps_over_an_explicit_closed_date(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 14), (2, 9, 16, 23, 30), None
+    )
+    assert (
+        plan_cli.main(
+            [
+                "--format",
+                "record",
+                "--db",
+                str(_db(tmp_path)),
+                "--week",
+                MONDAY.isoformat(),
+                "--budget",
+                "2000",
+                "--project-numbering",
+                "--closed-date",
+                "2026-12-15",
+            ],
+            now=SUNDAY_NOON,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    monday = next(record for record in records if record["target_draw_date"] == "2026-12-21")
+    assert cast(dict[str, object], monday["key"])["target_draw_number"] == "115000305"
+
+
+def test_project_numbering_refuses_to_cross_more_than_four_weeks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    last = ReplayDraw(
+        LotteryType.DAILY_539, "115000300", date(2026, 12, 14), (2, 9, 16, 23, 30), None
+    )
+    assert (
+        plan_cli.main(
+            [
+                "--format",
+                "record",
+                "--db",
+                str(_db(tmp_path)),
+                "--week",
+                "2027-01-18",
+                "--budget",
+                "2000",
+                "--project-numbering",
+            ],
+            now=SUNDAY_NOON,
+            draw_loader=_history_loader(last),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 2
+    )
+    assert "maximum projection horizon of 28 days" in capsys.readouterr().err
+
+
+def test_projected_number_mismatches_are_missing_with_a_report_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log, records = _issued(tmp_path)
+    capsys.readouterr()
+    for record in records:
+        record["numbering_basis"] = "SCHEDULE_PROJECTED"
+        record["numbering_projection_start"] = {
+            "draw_number": "115000300",
+            "draw_date": "2026-12-19",
+        }
+        record["settlement_sha256"] = record_sha256(record)
+    projected = log.with_name("projected.jsonl")
+    projected.write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    settled = log.with_name("settled.jsonl")
+    actual = (
+        ReplayDraw(
+            LotteryType.DAILY_539,
+            "115000999",
+            date(2026, 12, 21),
+            (1, 3, 18, 29, 37),
+            None,
+        ),
+        ReplayDraw(
+            LotteryType.DAILY_539,
+            "115000302",
+            date(2026, 12, 25),
+            (1, 3, 18, 29, 37),
+            None,
+        ),
+    )
+    assert (
+        settle_cli.main(
+            [
+                "--records",
+                str(projected),
+                "--draw-db",
+                str(_db(tmp_path)),
+                "--output",
+                str(settled),
+            ],
+            draw_loader=lambda _db, lottery: actual if lottery is LotteryType.DAILY_539 else (),
+        )
+        == 0
+    )
+    capsys.readouterr()
+    mismatches = _lines(settled)
+    assert len(mismatches) == 3
+    assert {record["status"] for record in mismatches} == {"PROJECTED_NUMBER_MISMATCH"}
+    report = build_report(load_observations(log.parent), {})
+    rows = cast(list[dict[str, object]], report["summary"])
+    daily_rows = [
+        row for row in rows if row["lottery_type"] == "DAILY_539" and "missing_draws" in row
+    ]
+    assert sum(cast(int, row["missing_draws"]) for row in daily_rows) == 3
+    reasons = [
+        reason
+        for row in daily_rows
+        for reason in cast(list[dict[str, object]], row.get("missing_reasons", []))
+    ]
+    assert len(reasons) == 3
+    assert all(reason["status"] == "PROJECTED_NUMBER_MISMATCH" for reason in reasons)
+    assert all("no official draw has both" in cast(str, reason["reason"]) for reason in reasons)
+    assert weekly_report_cli.main(["--log-dir", str(log.parent)]) == 0
+    markdown = capsys.readouterr().out
+    assert "PROJECTED_NUMBER_MISMATCH" in markdown
+    assert "no official draw has both" in markdown
 
 
 @pytest.mark.parametrize(

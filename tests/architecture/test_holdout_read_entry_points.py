@@ -203,6 +203,12 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "imports the API app only to regenerate the OpenAPI and inventory snapshots; it "
         "queries no draw table"
     ),
+    "tools/msa_chain_summary.py": (
+        "read-only cohort chaining summary: queries only cohort identity, "
+        "execution_status and lineage decision types from the replay DB "
+        "(mode=ro); it queries no draw table and reads no target draw id, "
+        "payload, ticket or winning number"
+    ),
     "src/lottolab/interfaces/cli/main.py": (
         "root CLI dispatcher with no draw SQL of its own; every draw-reading subcommand "
         "module is classified on its own in this file"

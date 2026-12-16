@@ -1,6 +1,6 @@
 """Standalone G4 checks. Inputs must come from trusted, independently kept records.
 
-The success event is the official BIG_LOTTO any-prize event. Exact fair-draw
+The success event is the selected lottery's official any-prize event. Exact fair-draw
 probabilities are conditional on the supplied portfolios; the one-sided test
 assumes the complete 100-draw portfolio was fixed before any holdout outcome.
 
@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Any, cast
 
 from lottolab.application.holdout.sequential_e_value import shadow_report
+from lottolab.application.replay_official_ranking import (
+    exact_daily_539_portfolio_probability,
+    exact_power_lotto_portfolio_probability,
+)
 from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -104,8 +108,7 @@ def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
             raise ValueError("deferred next-selection draws must be configured")
         deferred_ids = [_draw_id(x) for x in cast(list[Any], deferred)]
         if any(
-            not _successor(a, b, ends)
-            for a, b in itertools.pairwise([ordered[-1], *deferred_ids])
+            not _successor(a, b, ends) for a, b in itertools.pairwise([ordered[-1], *deferred_ids])
         ):
             raise ValueError("deferred next-selection draws must follow the holdout contiguously")
         if (
@@ -348,23 +351,66 @@ def portfolio_probability(portfolio: tuple[tuple[int, ...], ...]) -> Fraction:
     return evaluate_portfolio(portfolio).official_any_prize
 
 
-def _numbers(value: object) -> tuple[int, ...]:
+def _numbers(value: object, size: int = 6, maximum: int = 49) -> tuple[int, ...]:
+    message = "invalid six-number set" if (size, maximum) == (6, 49) else "invalid number set"
     if not isinstance(value, list):
-        raise ValueError("invalid six-number set")
+        raise ValueError(message)
     numbers = cast(list[Any], value)
     if (
-        len(numbers) != 6
-        or any(type(x) is not int or not 1 <= x <= 49 for x in numbers)
-        or len(set(numbers)) != 6
+        len(numbers) != size
+        or any(type(x) is not int or not 1 <= x <= maximum for x in numbers)
+        or len(set(numbers)) != size
     ):
-        raise ValueError("invalid six-number set")
+        raise ValueError(message)
     return tuple(sorted(cast(list[int], numbers)))
 
 
-def _tickets(value: object) -> tuple[tuple[int, ...], ...]:
+def _tickets(value: object, lottery: str = "BIG_LOTTO") -> tuple[tuple[int, ...], ...]:
     if not isinstance(value, list) or not value:
         raise ValueError("tickets must be a nonempty list")
-    return tuple(sorted(_numbers(ticket) for ticket in cast(list[object], value)))
+    result: list[tuple[int, ...]] = []
+    for ticket in cast(list[object], value):
+        if lottery == "POWER_LOTTO":
+            if not isinstance(ticket, list):
+                raise ValueError("invalid power ticket")
+            power_ticket = cast(list[object], ticket)
+            if len(power_ticket) != 7:
+                raise ValueError("power ticket must have six zone-1 numbers and one zone-2 number")
+            zone = power_ticket[6]
+            if type(zone) is not int or not 1 <= zone <= 8:
+                raise ValueError("invalid zone-2 number")
+            result.append((*_numbers(power_ticket[:6], 6, 38), zone))
+        else:
+            result.append(_numbers(ticket, 5, 39) if lottery == "DAILY_539" else _numbers(ticket))
+    return tuple(sorted(result))
+
+
+def canonical_outcomes(draws: Sequence[Mapping[str, Any]], lottery: str) -> list[dict[str, Any]]:
+    """Validate and normalize outcomes identically for hash printing and checking."""
+    normalized: list[dict[str, Any]] = []
+    for row in draws:
+        size, maximum = (
+            (5, 39) if lottery == "DAILY_539" else (6, 38 if lottery == "POWER_LOTTO" else 49)
+        )
+        main = _numbers(row.get("main_numbers"), size, maximum)
+        special = row.get("special_number")
+        if lottery == "DAILY_539":
+            if special is not None:
+                raise ValueError("invalid draw outcome")
+        elif (
+            type(special) is not int
+            or not 1 <= special <= (8 if lottery == "POWER_LOTTO" else 49)
+            or (lottery == "BIG_LOTTO" and special in main)
+        ):
+            raise ValueError("invalid draw outcome")
+        normalized.append(
+            {
+                "draw_id": _draw_id(row.get("draw_id")),
+                "main_numbers": list(main),
+                "special_number": special,
+            }
+        )
+    return normalized
 
 
 def validate_inputs(
@@ -376,12 +422,13 @@ def validate_inputs(
     *,
     today: date,
     completed_checks: int,
+    lottery: str = "BIG_LOTTO",
 ) -> tuple[dict[str, Any], list[tuple[tuple[int, ...], ...]], list[bool]]:
     if not strategy.strip():
         raise ValueError("strategy required")
     if type(completed_checks) is not int or completed_checks < 0:
         raise ValueError("invalid completed check count")
-    b = load_boundaries()["BIG_LOTTO"]
+    b = load_boundaries()[lottery]
     if completed_checks >= b["renew_at_checks"] or today >= date(2027, 12, 9):
         raise ValueError("需換新")
     if today < CUTOVER:
@@ -391,7 +438,7 @@ def validate_inputs(
     except (TypeError, ValueError) as exc:
         raise ValueError("valid registration date required") from exc
     legacy: Any = json.loads(LEGACY.read_text(encoding="utf-8"))
-    if registered < CUTOVER or strategy in legacy["strategies"]["BIG_LOTTO"]:
+    if registered < CUTOVER or strategy in legacy["strategies"][lottery]:
         raise ValueError("舊策略只看前瞻追蹤")
     if registered > today:
         raise ValueError("registration date is in the future")
@@ -408,29 +455,30 @@ def validate_inputs(
         raise ValueError("ticket file must cover exactly the 100 holdout draws in order")
     if len(draws) != 100 or [_draw_id(row.get("draw_id")) for row in draws] != expected:
         raise ValueError("draw file must cover exactly the 100 holdout draws in order")
-    portfolios = [_tickets(row.get("tickets")) for row in tickets]
+    portfolios = [_tickets(row.get("tickets"), lottery) for row in tickets]
+    canonical_draws = canonical_outcomes(draws, lottery)
+    pinned = b.get("holdout_outcome_sha256")
+    if not isinstance(pinned, str):
+        raise ValueError(f"holdout outcomes are not pinned for {lottery}")
+    if canonical_sha256(json.loads(json.dumps(canonical_draws))) != pinned:
+        raise ValueError("draw outcomes do not match the pinned holdout hash")
     outcomes: list[bool] = []
-    canonical_draws: list[dict[str, Any]] = []
-    for row, portfolio in zip(draws, portfolios, strict=True):
-        main = _numbers(row.get("main_numbers"))
-        special = row.get("special_number")
-        if type(special) is not int or not 1 <= special <= 49 or special in main:
-            raise ValueError("invalid draw outcome")
-        canonical_draws.append(
-            {"draw_id": row["draw_id"], "main_numbers": list(main), "special_number": special}
-        )
-        main_set = set(main)
-        outcomes.append(
-            any(
+    for row, portfolio in zip(canonical_draws, portfolios, strict=True):
+        main_set = set(row["main_numbers"])
+        special = row["special_number"]
+        if lottery == "DAILY_539":
+            win = any(len(main_set.intersection(t)) >= 2 for t in portfolio)
+        elif lottery == "POWER_LOTTO":
+            win = any(
+                (hits := len(main_set.intersection(t[:6]))) >= 3 or (hits >= 1 and special == t[6])
+                for t in portfolio
+            )
+        else:
+            win = any(
                 (hits := len(main_set.intersection(t))) >= 3 or (hits == 2 and special in t)
                 for t in portfolio
             )
-        )
-    pinned = b.get("holdout_outcome_sha256")
-    if not isinstance(pinned, str):
-        raise ValueError("holdout outcomes are not pinned for BIG_LOTTO")
-    if canonical_sha256(canonical_draws) != pinned:
-        raise ValueError("draw outcomes do not match the pinned holdout hash")
+        outcomes.append(win)
     return b, portfolios, outcomes
 
 
@@ -443,6 +491,7 @@ def check_promotion(
     *,
     today: date,
     completed_checks: int,
+    lottery: str = "BIG_LOTTO",
 ) -> dict[str, Any]:
     b, portfolios, outcomes = validate_inputs(
         strategy,
@@ -452,14 +501,23 @@ def check_promotion(
         draws,
         today=today,
         completed_checks=completed_checks,
+        lottery=lottery,
     )
-    probs = [portfolio_probability(p) for p in portfolios]
+    if lottery == "DAILY_539":
+        probs = [exact_daily_539_portfolio_probability(p) for p in portfolios]
+    elif lottery == "POWER_LOTTO":
+        probs = [
+            exact_power_lotto_portfolio_probability(tuple((t[:6], t[6]) for t in p))
+            for p in portfolios
+        ]
+    else:
+        probs = [portfolio_probability(p) for p in portfolios]
     pvalue = poisson_binomial_tail(probs, sum(outcomes))
     k = completed_checks + 1
     threshold = check_threshold(b)
 
     return {
-        "lottery": "BIG_LOTTO",
+        "lottery": lottery,
         "holdout_id": b["pinned_date"],
         "k": k,
         "strategy": strategy,

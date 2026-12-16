@@ -68,16 +68,81 @@ _TIMED_BACKUP_NAME = re.compile(
 _ACTIVATION_BACKUP_NAME = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*\.[0-9a-f]{32}\.pre-explicit-activation\.sqlite3$"
 )
-_ORPHAN_NAME = re.compile(
-    r"replay-backfill\.sqlite3\.(\d{8}T\d{6}Z)\.[0-9a-f]{32}\.sqlite3"
-)
+_ORPHAN_NAME = re.compile(r"replay-backfill\.sqlite3\.(\d{8}T\d{6}Z)\.[0-9a-f]{32}\.sqlite3")
 _LOCKS = Path("data/databases/locks")
 
 Action = Literal["KEEP", "DELETE", "SKIP"]
+_MAX_LSOF_OUTPUT_BYTES = 1_048_576
 
 
 class RetentionError(Exception):
     """The backup set cannot be classified safely, so nothing may be deleted."""
+
+
+@dataclass(frozen=True)
+class _FileIdentity:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> _FileIdentity:
+        return cls(
+            device=info.st_dev,
+            inode=info.st_ino,
+            mode=info.st_mode,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            ctime_ns=info.st_ctime_ns,
+        )
+
+
+@dataclass(frozen=True)
+class _LsofCoverageEvidence:
+    """Independent, exact-scope proof needed before an empty listing is clear."""
+
+    executable: str
+    version: str
+    target: str
+    query_argv: tuple[str, ...]
+    return_code: int
+    identity: _FileIdentity
+    output_complete: bool
+    all_processes_visible: bool
+    target_scope_complete: bool
+    permission_errors_absent: bool
+
+    def validates(
+        self,
+        executable: str,
+        version: str,
+        target: Path,
+        argv: Sequence[str],
+        result: subprocess.CompletedProcess[str],
+        identity: _FileIdentity,
+    ) -> bool:
+        return (
+            self.executable == executable
+            and self.version == version
+            and self.target == str(target)
+            and self.query_argv == tuple(argv)
+            and self.return_code == result.returncode
+            and self.return_code in {0, 1}
+            and self.identity == identity
+            and self.output_complete
+            and self.all_processes_visible
+            and self.target_scope_complete
+            and self.permission_errors_absent
+        )
+
+
+LsofCoverageProbe = Callable[
+    [str, str, Path, Sequence[str], subprocess.CompletedProcess[str], _FileIdentity],
+    _LsofCoverageEvidence | None,
+]
 
 
 @dataclass(frozen=True)
@@ -116,6 +181,9 @@ class Row:
     changelog_time_utc: str | None
     mtime_ns: int | None
     inode: int | None
+    device: int | None = None
+    mode: int | None = None
+    ctime_ns: int | None = None
     change_counter: int | None = None
     page_count: int | None = None
 
@@ -128,6 +196,11 @@ class Row:
             "private_bytes": self.private_bytes,
             "created_utc": self.created_utc,
             "changelog_time_utc": self.changelog_time_utc,
+            "mtime_ns": self.mtime_ns,
+            "inode": self.inode,
+            "device": self.device,
+            "mode": self.mode,
+            "ctime_ns": self.ctime_ns,
             "change_counter": self.change_counter,
             "page_count": self.page_count,
         }
@@ -148,10 +221,37 @@ class Plan:
     def deletions(self) -> tuple[Row, ...]:
         return tuple(row for row in self.rows if row.action == "DELETE")
 
-    def signature(self) -> tuple[tuple[str, str, int | None, int | None, int | None], ...]:
+    def signature(
+        self,
+    ) -> tuple[
+        tuple[
+            str,
+            str,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+        ],
+        ...,
+    ]:
         """Identity of the KEEP/DELETE decisions; unrelated skipped files do not count."""
         return tuple(
-            (row.action, str(row.path), row.logical_bytes, row.mtime_ns, row.inode)
+            (
+                row.action,
+                str(row.path),
+                row.logical_bytes,
+                row.mtime_ns,
+                row.inode,
+                row.device,
+                row.mode,
+                row.ctime_ns,
+                row.change_counter,
+                row.page_count,
+            )
             for row in self.rows
             if row.action != "SKIP"
         )
@@ -283,6 +383,9 @@ def _row(
         changelog_time_utc=entry.time_text if entry is not None else None,
         mtime_ns=info.st_mtime_ns if info is not None else None,
         inode=info.st_ino if info is not None else None,
+        device=info.st_dev if info is not None else None,
+        mode=info.st_mode if info is not None else None,
+        ctime_ns=info.st_ctime_ns if info is not None else None,
     )
 
 
@@ -293,9 +396,7 @@ def _lstat(path: Path) -> os.stat_result | None:
         return None
 
 
-def _classify_changelog_entry(
-    entry: _ChangelogBackup, runtime: Runtime
-) -> tuple[Row, bool]:
+def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tuple[Row, bool]:
     """Return the row and whether it is an eligible candidate (before ranking)."""
     path = Path(entry.path)
     backups_dir = runtime.backups_dir
@@ -451,16 +552,11 @@ def build_plan(runtime: Runtime, keep: int) -> Plan:
             action = "DELETE"
             reason = f"可刪：changelog 時間排序第 {rank} 新，比保留的最新 {keep} 份舊"
         ranked.append(
-            Row(
-                path=row.path,
+            replace(
+                row,
                 action=action,
                 reason=reason,
-                logical_bytes=row.logical_bytes,
-                private_bytes=row.private_bytes,
-                created_utc=row.created_utc,
                 changelog_time_utc=entry.time_text,
-                mtime_ns=row.mtime_ns,
-                inode=row.inode,
             )
         )
     ranked.reverse()  # oldest first, so the kept (newest) file is listed last
@@ -536,26 +632,153 @@ def _append_log(path: Path, record: dict[str, object]) -> None:
         os.fsync(stream.fileno())
 
 
-def _lsof_open_reason(path: Path) -> str | None:
-    """None when no process has the file open; otherwise the reason to leave it alone."""
+def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
+    """Parse complete NUL-delimited ``-F0pfn`` output without printing it."""
+    if not stdout:
+        return ()
+    if not stdout.endswith("\0") or "\r" in stdout:
+        return None
+    fields = stdout[:-1].split("\0")
+    names: list[str] = []
+    have_pid = False
+    have_fd = False
+    have_name = False
+    for field in fields:
+        if not field:
+            return None
+        key, value = field[0], field[1:]
+        if key == "p":
+            if have_fd and not have_name:
+                return None
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                return None
+            have_pid = True
+            have_fd = False
+            have_name = False
+        elif key == "f":
+            if not have_pid or not value or (have_fd and not have_name):
+                return None
+            have_fd = True
+            have_name = False
+        elif key == "n":
+            if not have_fd or not value or not value.startswith("/"):
+                return None
+            if any(ord(character) < 32 for character in value):
+                return None
+            names.append(value)
+            have_name = True
+        else:
+            return None
+    if have_fd and not have_name:
+        return None
+    return tuple(names)
+
+
+def _identity_is_unchanged(path: Path, identity: _FileIdentity) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and _FileIdentity.from_stat(info) == identity
+
+
+def _row_identity_is_unchanged(info: os.stat_result, row: Row) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and row.device == info.st_dev
+        and row.inode == info.st_ino
+        and row.mode == info.st_mode
+        and row.logical_bytes == info.st_size
+        and row.mtime_ns == info.st_mtime_ns
+        and row.ctime_ns == info.st_ctime_ns
+    )
+
+
+def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = None) -> str | None:
+    """Return None only for a positively covered no-open observation.
+
+    The normal CLI has no independent process-coverage attestation, so an empty lsof
+    result remains UNKNOWN and is skipped. Positive, identity-matched observations are
+    sufficient to prove occupancy and are kept even if other coverage is incomplete.
+    """
+    try:
+        initial_info = path.lstat()
+        if not stat.S_ISREG(initial_info.st_mode):
+            return "目標不是一般檔案，無法核實占用狀態，不處理"
+        identity = _FileIdentity.from_stat(initial_info)
+        target = path.resolve(strict=True)
+        target_stat = target.stat()
+        if _FileIdentity.from_stat(target_stat) != identity:
+            return "目標路徑解析期間檔案身分改變，無法核實，不處理"
+    except OSError as exc:
+        return f"無法核實目標檔案身分（{exc}），不處理"
+
     lsof = shutil.which("lsof")
     if lsof is None:
         return "找不到 lsof，無法確認檔案沒有被開啟，不處理"
+    version_argv = [lsof, "-v"]
+    try:
+        version_result = subprocess.run(
+            version_argv,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"lsof 版本無法核實（{type(exc).__name__}），不處理"
+    version = version_result.stdout.strip()
+    if (
+        version_result.returncode != 0
+        or version_result.stderr.strip()
+        or len(version.encode("utf-8", errors="replace")) > 4096
+        or not version
+        or version_result.args != version_argv
+    ):
+        return "lsof 工具版本或版本輸出不完整，無法核實占用狀態，不處理"
+
+    argv = [lsof, "-nP", "-F0pfn", "--", str(target)]
     try:
         result = subprocess.run(
-            [lsof, "-nPw", "--", str(path)],
+            argv,
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"lsof 無法執行（{exc}），無法確認檔案沒有被開啟，不處理"
-    if result.stdout.strip():
-        return "lsof 顯示仍被開啟，不處理"
-    if result.returncode not in {0, 1} or result.stderr.strip():
-        detail = result.stderr.strip() or f"結束碼 {result.returncode}"
-        return f"lsof 無法完整檢查（{detail}），不處理"
+        return f"lsof 無法執行完整查詢（{type(exc).__name__}），不處理"
+    if result.args != argv:
+        return "lsof 查詢命令與預期不符，無法核實，不處理"
+    if result.stderr.strip():
+        return "lsof stderr 有警告或錯誤，結果不完整，不處理"
+    if len(result.stdout.encode("utf-8", errors="replace")) > _MAX_LSOF_OUTPUT_BYTES:
+        return "lsof 輸出超過安全上限，完整性 UNKNOWN，不處理"
+    names = _parse_lsof_names(result.stdout)
+    if names is None:
+        return "lsof 輸出格式無效或遭截斷，完整性 UNKNOWN，不處理"
+
+    if names:
+        for raw_name in names:
+            try:
+                alias_info = Path(raw_name).stat()
+            except OSError:
+                return "lsof 列出無法核對身分的路徑，完整性 UNKNOWN，不處理"
+            if _FileIdentity.from_stat(alias_info) != identity:
+                return "lsof 列出的檔案身分與目標不同，無法核實，不處理"
+        if not _identity_is_unchanged(path, identity):
+            return "目標在 lsof 查詢期間被替換或變更，不處理"
+        return "lsof 顯示目標檔案仍被開啟，不處理"
+
+    if result.returncode not in {0, 1}:
+        return f"lsof 結束碼 {result.returncode}，無法確認檔案沒有被開啟，不處理"
+    if not _identity_is_unchanged(path, identity):
+        return "目標在 lsof 查詢期間被替換或變更，不處理"
+    if coverage_probe is None:
+        return "lsof 沒有列出占用，但缺少完整程序可見性證據，狀態 UNKNOWN，不處理"
+    evidence = coverage_probe(lsof, version, target, argv, result, identity)
+    if evidence is None or not evidence.validates(lsof, version, target, argv, result, identity):
+        return "lsof 無占用結果缺少有效的完整涵蓋證據，狀態 UNKNOWN，不處理"
     return None
 
 
@@ -615,9 +838,7 @@ def _execute(
     output.flush()
     confirmation = _read_confirmation(input_stream)
     if confirmation is None:
-        output.write(
-            f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n"
-        )
+        output.write(f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n")
         _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
         return 1
     if confirmation.strip() != "y":
@@ -654,12 +875,14 @@ def _execute(
     for row in current.deletions:
         try:
             info = row.path.lstat()
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_ino != row.inode
-                or info.st_size != row.logical_bytes
-            ):
+            if not _row_identity_is_unchanged(info, row):
                 raise OSError("檔案在刪除前已改變")
+            open_reason = runtime.open_check(row.path)
+            if open_reason is not None:
+                raise OSError(f"刪除前占用狀態不安全：{open_reason}")
+            info = row.path.lstat()
+            if not _row_identity_is_unchanged(info, row):
+                raise OSError("占用檢查期間檔案身分或內容狀態改變")
             os.unlink(row.path)
         except OSError as exc:
             failure = f"{row.path}: {exc}"

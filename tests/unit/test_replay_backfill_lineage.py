@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 
 import lottolab.infrastructure.persistence.replay_backfill_lineage as lineage_module
-import lottolab.infrastructure.persistence.replay_backfill_store as store_module
+import lottolab.infrastructure.persistence.replay_official_ranking_reads as ranking_reads_module
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     EXECUTION_LINEAGE_SCHEMA_CHECKSUM,
@@ -936,7 +936,7 @@ def test_experiment_ranking_does_not_fetch_holdout_outcomes(
         assert lottery == "BIG_LOTTO" and mode is DrawReadMode.EXPERIMENT
         return 115000011
 
-    monkeypatch.setattr(store_module, "draw_upper_bound", selection_end)
+    monkeypatch.setattr(ranking_reads_module, "draw_upper_bound", selection_end)
     connection = _execution_connection()
     try:
         target = {

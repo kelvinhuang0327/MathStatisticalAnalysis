@@ -193,6 +193,29 @@ def test_shared_lsof_status_entry_point_keeps_sentinel_visible_during_observatio
     assert list(output_dir.glob(".msa-lsof-sentinel-*")) == []
 
 
+def test_lsof_status_can_match_open_paths_beneath_a_directory(tmp_path: Path) -> None:
+    target = tmp_path / "worktree"
+    target.mkdir()
+    opened_file = target / "nested" / "source.py"
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+
+    def fake_run(
+        args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, check, timeout
+        output = _valid_lsof_output(
+            output_dir, opened_paths={str(opened_file)}
+        )
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    observed = sweep.lsof_status(
+        [target], output_dir, executor=fake_run, match_descendants=True
+    )
+
+    assert observed == {target: (True, "413")}
+
+
 def test_lsof_status_timeout_and_missing_tool_are_unknown(
     tmp_path: Path,
 ) -> None:

@@ -177,6 +177,23 @@ def test_non_complete_variable_budget_result_uses_batch_identity_without_false_c
     assert second_adapter.generate_calls == 0
 
 
+def test_zero_ticket_run_keeps_prize_rule_version_unknown(tmp_path: Path) -> None:
+    store = _store(tmp_path, "zero-ticket")
+    adapter = VariableBudgetAdapter(expected_ticket_count=5, actual_ticket_count=0)
+    engine = _worker(store, adapter)
+
+    result = engine.execute(BackfillSelection(latest=1))
+
+    assert result["failed_count"] == 1
+    assert result["newly_calculated_count"] == 1
+    assert adapter.generate_calls == 1
+    assert store.run_manifest(result["run_id"])["prize_rule_version"] is None
+    (cell,) = store.query(run_id=result["run_id"])["items"]
+    assert cell["execution_status"] == "FAILED"
+    assert cell["predicted_tickets"] == []
+    assert cell["hit_details"] == []
+
+
 def test_complete_variable_budget_count_change_still_conflicts(tmp_path: Path) -> None:
     store = _store(tmp_path, "complete-variable-k-change")
     first = _worker(store, VariableBudgetAdapter(expected_ticket_count=5))

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import os
 import plistlib
 import sqlite3
@@ -146,9 +148,7 @@ def test_classification_precedence_and_rebuildable_cache(tmp_path: Path) -> None
     stats = archive.walk_tree(cache, space_check=lambda: 2 * archive.GIB)
     assert stats.cache_only is True
     assert stats.file_count == 1
-    assert archive.rebuild_method_for_record(stats, None).startswith(
-        "rerun the associated pytest"
-    )
+    assert archive.rebuild_method_for_record(stats, None).startswith("rerun the associated pytest")
 
 
 def test_ignored_reference_source_only_suppresses_its_own_reference(
@@ -171,22 +171,19 @@ def test_ignored_reference_source_only_suppresses_its_own_reference(
 
     baseline = archive.classify_record(**arguments)
     assert baseline == ("REFERENCED", f"path appears in {ignored_source}")
-    assert archive.classify_record(
-        **arguments, ignored_reference_sources=[ignored_source]
-    ) == (
+    assert archive.classify_record(**arguments, ignored_reference_sources=[ignored_source]) == (
         "REFERENCED_BY_IGNORED_SOURCE",
         f"path appears only in ignored reference sources: {ignored_source}",
     )
     arguments["opened"] = True
-    assert archive.classify_record(
-        **arguments, ignored_reference_sources=[ignored_source]
-    )[0] == "ACTIVE"
+    assert (
+        archive.classify_record(**arguments, ignored_reference_sources=[ignored_source])[0]
+        == "ACTIVE"
+    )
     arguments["opened"] = False
 
     arguments["references"] = [ignored_source, ordinary_source]
-    assert archive.classify_record(
-        **arguments, ignored_reference_sources=[ignored_source]
-    ) == (
+    assert archive.classify_record(**arguments, ignored_reference_sources=[ignored_source]) == (
         "REFERENCED",
         f"path appears in {ignored_source}, {ordinary_source}",
     )
@@ -345,12 +342,11 @@ def test_classify_index_bytes_are_unchanged_when_ignore_option_is_omitted_or_emp
         return {str(records[0]["path"]): [str(source)]}
 
     monkeypatch.setattr(archive, "scan_root", fake_scan)
+
     def no_worktrees(_repo: Path) -> list[Path]:
         return []
 
-    def no_open_handles(
-        _root: Path, _candidates: Sequence[Path], lsof: str = "lsof"
-    ) -> set[str]:
+    def no_open_handles(_root: Path, _candidates: Sequence[Path], lsof: str = "lsof") -> set[str]:
         del lsof
         return set()
 
@@ -365,9 +361,7 @@ def test_classify_index_bytes_are_unchanged_when_ignore_option_is_omitted_or_emp
     omitted_dir = tmp_path / "omitted"
     empty_dir = tmp_path / "empty"
 
-    def classify(
-        output_dir: Path, *, ignored_sources: Sequence[Path] | None = None
-    ) -> None:
+    def classify(output_dir: Path, *, ignored_sources: Sequence[Path] | None = None) -> None:
         if ignored_sources is None:
             archive.classify_roots(
                 [root],
@@ -447,9 +441,7 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
 
     protected_file = repo / "tools/protected_paths.txt"
     protected_file.write_text(f"{paths['20261101']}\n", encoding="utf-8")
-    (repo / "src/reference.py").write_text(
-        f"DATA = {str(paths['20261102'])!r}\n", encoding="utf-8"
-    )
+    (repo / "src/reference.py").write_text(f"DATA = {str(paths['20261102'])!r}\n", encoding="utf-8")
     (repo / "data/databases/database-locations.json").write_text(
         f'{{"path": {str(paths["20261110"])!r}}}', encoding="utf-8"
     )
@@ -462,13 +454,9 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
     scratch = root / "_scratch"
     next_round = scratch / "next-round-20261215"
     next_round.mkdir(parents=True)
-    (next_round / "owner-not-prompt-named.txt").write_text(
-        str(paths["20261106"]), encoding="utf-8"
-    )
+    (next_round / "owner-not-prompt-named.txt").write_text(str(paths["20261106"]), encoding="utf-8")
     (next_round / "README.md").write_text(str(paths["20261118"]), encoding="utf-8")
-    (next_round / "selection-notes.md").write_text(
-        str(paths["20261119"]), encoding="utf-8"
-    )
+    (next_round / "selection-notes.md").write_text(str(paths["20261119"]), encoding="utf-8")
     guard = scratch / "run-guard-20261215/task-a"
     guard.mkdir(parents=True)
     guard_record = guard / "guard.json"
@@ -482,8 +470,7 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
     replay_db = tmp_path / "replay.sqlite3"
     with sqlite3.connect(replay_db) as connection:
         connection.execute(
-            "CREATE TABLE run_records "
-            "(manifest_json TEXT, provenance TEXT, source_locator TEXT)"
+            "CREATE TABLE run_records (manifest_json TEXT, provenance TEXT, source_locator TEXT)"
         )
         connection.execute(
             "INSERT INTO run_records VALUES (?, ?, ?)",
@@ -496,16 +483,14 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
         connection.execute(
             "INSERT INTO run_records VALUES (?, ?, ?)",
             (
-                f'{paths["20261120"]}ish',
+                f"{paths['20261120']}ish",
                 "ordinary provenance without a task-data path",
                 "ordinary source locator",
             ),
         )
 
     private_sizes = {
-        name: 2 * archive.MIB
-        for name in candidate_names
-        if name not in {"20261108", "20261213"}
+        name: 2 * archive.MIB for name in candidate_names if name not in {"20261108", "20261213"}
     }
     private_sizes["20261108"] = archive.MIB - 1
 
@@ -525,6 +510,7 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
         }
 
     monkeypatch.setattr(archive, "scan_root", fake_scan)
+
     def no_worktrees(_repo: Path) -> list[Path]:
         return []
 
@@ -709,9 +695,7 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
     updated = archive.record_map(archive.load_index(index_path))[str(unique)]
     assert updated["verify_status"] == "PASS"
     assert updated["upload_status"] == "VERIFIED_EXISTING"
-    assert len(
-        list((cloud_root / plans[0]["batch_name"] / "files").glob("*.tar"))
-    ) == 1
+    assert len(list((cloud_root / plans[0]["batch_name"] / "files").glob("*.tar"))) == 1
 
 
 def test_interrupted_upload_retries_and_requires_fresh_verification(
@@ -917,9 +901,7 @@ def test_delete_recheck_requires_fresh_evidence_and_blocks_new_references(
     def no_worktrees(_repo: Path) -> list[Path]:
         return []
 
-    def no_open_handles(
-        _root: Path, _candidates: Sequence[Path], lsof: str = "lsof"
-    ) -> set[str]:
+    def no_open_handles(_root: Path, _candidates: Sequence[Path], lsof: str = "lsof") -> set[str]:
         del lsof
         return set()
 
@@ -1104,3 +1086,165 @@ def test_excluded_categories_never_enter_upload_or_delete_list(
     assert rows == sorted([paths[4], paths[5]])
     assert not set(rows).intersection(paths[:4])
     assert archive.read_json(output / "delete-list-all.json")["excluded_intersection_count"] == 0
+
+
+def _report_args(index: Path, output: Path) -> list[str]:
+    return [
+        "reference-report",
+        "--index",
+        str(index),
+        "--expected-index-sha256",
+        hashlib.sha256(index.read_bytes()).hexdigest(),
+        "--output",
+        str(output),
+    ]
+
+
+def test_reference_report_uses_full_list_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scratch = str(archive.MAIN_CHECKOUT) + "/.task-data/_scratch/"
+    summary = scratch + "gzip-net-plan-20261213/summary.csv"
+    plan = scratch + "run-guard-20261215/P0_SPACE_RECLAIM_20261215/dated-taskdata-candidates.txt"
+    other = "/elsewhere/summary.csv"
+    alias = summary.replace("/summary.csv", "/./summary.csv")
+    records = [
+        {
+            "path": "/b",
+            "reference_sources": [summary, plan, summary, other, alias],
+            "reason": "first three only",
+        },
+        {"path": "/a", "reference_sources": [plan, summary]},
+    ]
+    index = tmp_path / "index.json"
+    output = tmp_path / "out.json"
+    observed = "2026-12-15T20:28:21+08:00"
+    archive.write_json(
+        index,
+        {
+            "observed_at": observed,
+            "records": records,
+            "missing_reference_source_roots": ["/missing"],
+        },
+    )
+    args = _report_args(index, output)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("offline report attempted a scan or external access")
+
+    for name in ("collect_reference_matches", "scan_root", "walk_tree", "classify_roots"):
+        monkeypatch.setattr(archive, name, forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr("sqlite3.connect", forbidden)
+    monkeypatch.setattr("socket.socket", forbidden)
+    original_read = Path.read_bytes
+
+    def guarded_read(self: Path) -> bytes:
+        assert self in (index, output, tmp_path / "again.json")
+        return original_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read)
+    assert archive.main(args) == 0
+    report = archive.read_json(output)
+    assert report["observed_at"] == observed
+    assert report["missing_reference_source_roots"] == ["/missing"]
+    assert report["coverage"] == "UNKNOWN"
+    assert report["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert report["index_sha256"] == args[4]
+    a, b = report["candidates"]
+    assert a["path"] == "/a"
+    assert a["classification"] == "PLANNING_ONLY"
+    assert b["path"] == "/b"
+    assert b["classification"] == "HAS_OTHER_REFERENCES"
+    assert b["reference_sources"] == sorted({summary, plan, other, alias})
+    assert b["reference_source_count"] == 4
+    assert b["other_sources"] == sorted([other, alias])
+    assert b["beyond_first_three"] == sorted([other, alias])
+    again = tmp_path / "again.json"
+    assert archive.main(_report_args(index, again)) == 0
+    assert again.read_bytes() == output.read_bytes()
+
+
+def test_reference_report_preserves_uncertainty(tmp_path: Path) -> None:
+    index = tmp_path / "index.json"
+    output = tmp_path / "out.json"
+    records: list[dict[str, object]] = [
+        {"path": "/d", "reference_sources": ["/one"]},
+        {"path": "/a", "reference_sources": []},
+        {"path": "/c", "reference_sources": [None, "/real", ""]},
+        {"path": "/b"},
+        {"path": "/e", "reference_sources": "/file"},
+        {"path": "/d", "reference_sources": ["/two"]},
+    ]
+    archive.write_json(index, {"records": records})
+    assert archive.main(_report_args(index, output)) == 0
+    report = archive.read_json(output)
+    assert report["coverage"] == "UNKNOWN"
+    assert report["observed_at"] is None
+    assert report["missing_reference_source_roots"] is None
+    assert report["disposition"] == "NO_RELEASE_AUTHORIZED"
+    candidates = report["candidates"]
+    assert len(candidates) == 5
+    assert all(item["classification"] == "UNKNOWN" for item in candidates)
+    assert candidates[2]["other_sources"] == ["/real"]
+    assert candidates[3]["record_count"] == 2
+    assert candidates[3]["reference_sources"] == ["/one", "/two"]
+    assert "DUPLICATE_CANDIDATE" in candidates[3]["uncertainties"]
+    again = tmp_path / "again.json"
+    archive.write_json(index, {"records": list(reversed(records))})
+    assert archive.main(_report_args(index, again)) == 0
+    assert archive.read_json(again)["candidates"] == candidates
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "[]",
+        "{}",
+        '{"records": {}}',
+        '{"records": [false]}',
+        '{"records": [{"path": 1}]}',
+        '{"records": [{}]}',
+    ],
+)
+def test_reference_report_invalid_identity_has_no_output(tmp_path: Path, data: str) -> None:
+    index = tmp_path / "index.json"
+    output = tmp_path / "out.json"
+    archive.write_json(index, json.loads(data))
+    assert archive.main(_report_args(index, output)) == 1
+    assert not output.exists()
+
+
+def test_reference_report_pin_and_exclusive_output(tmp_path: Path) -> None:
+    index = tmp_path / "index.json"
+    output = tmp_path / "out.json"
+    archive.write_json(index, {"records": []})
+    args = _report_args(index, output)
+    archive.write_json(index, {"records": [], "missing_reference_source_roots": []})
+    assert archive.main(args) == 1
+    assert not output.exists()
+    assert archive.main(_report_args(index, output)) == 0
+    assert archive.read_json(output)["disposition"] == "NO_RELEASE_AUTHORIZED"
+    output.write_text("keep", encoding="utf-8")
+    assert archive.main(_report_args(index, output)) == 1
+    assert output.read_text(encoding="utf-8") == "keep"
+
+
+def test_reference_report_rejects_index_change_before_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = tmp_path / "index.json"
+    output = tmp_path / "out.json"
+    archive.write_json(index, {"records": [{"path": "/x", "reference_sources": ["/file"]}]})
+    args = _report_args(index, output)
+    versions = iter([index.read_bytes(), b'{"records": []}'])
+
+    def read_version(self: Path) -> bytes:
+        assert self == index
+        return next(versions)
+
+    monkeypatch.setattr(Path, "read_bytes", read_version)
+    assert archive.main(args) == 1
+    assert not output.exists()

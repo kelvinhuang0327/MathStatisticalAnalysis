@@ -46,9 +46,7 @@ MIB = 1024**2
 GIB = 1024**3
 MIN_FREE_BYTES = int(1.5 * GIB)
 MAX_BATCH_BYTES = 5 * GIB
-ARCHIVEABLE_CATEGORIES = frozenset(
-    {"UNIQUE", "REGENERABLE", "REFERENCED_BY_IGNORED_SOURCE"}
-)
+ARCHIVEABLE_CATEGORIES = frozenset({"UNIQUE", "REGENERABLE", "REFERENCED_BY_IGNORED_SOURCE"})
 RCLONE_TPS_LIMIT = "1"
 RCLONE_DRIVE_CHUNK_SIZE = "64M"
 OLD_TASKDATA_CUTOFF = dt.date(2026, 12, 9)
@@ -581,8 +579,7 @@ def _scan_replay_database(path: Path, matcher: ReferenceMatcher) -> set[str]:
             wanted = [
                 str(column[1])
                 for column in columns
-                if str(column[1]).casefold()
-                in {"manifest_json", "provenance", "source_locator"}
+                if str(column[1]).casefold() in {"manifest_json", "provenance", "source_locator"}
             ]
             for column in wanted:
                 scanned_columns += 1
@@ -634,9 +631,7 @@ def _load_protected_entries(path: Path) -> list[str]:
         raise ArchiveError(f"無法讀取 protected_paths.txt：{path}：{exc}") from exc
 
 
-def _lsof_open_candidates(
-    root: Path, candidates: Sequence[Path], lsof: str = "lsof"
-) -> set[str]:
+def _lsof_open_candidates(root: Path, candidates: Sequence[Path], lsof: str = "lsof") -> set[str]:
     """Mark candidates with any open descendant; incomplete lsof results are fatal."""
     absolute_root = Path(os.path.abspath(root))
     candidate_paths = {str(Path(os.path.abspath(path))) for path in candidates}
@@ -815,11 +810,7 @@ def make_batch_plan(
     batch_name_prefix: str = DEFAULT_BATCH_NAME,
 ) -> list[dict[str, Any]]:
     eligible = sorted(
-        (
-            item
-            for item in records
-            if item.get("category") in ARCHIVEABLE_CATEGORIES
-        ),
+        (item for item in records if item.get("category") in ARCHIVEABLE_CATEGORIES),
         key=lambda item: (-int(item["private_bytes"]), str(item["path"])),
     )
     groups: list[list[dict[str, Any]]] = []
@@ -851,9 +842,7 @@ def make_batch_plan(
             item["batch_name"] = batch_name
         regen = [item for item in group if item["category"] == "REGENERABLE"]
         unique = [
-            item
-            for item in group
-            if item["category"] in {"UNIQUE", "REFERENCED_BY_IGNORED_SOURCE"}
+            item for item in group if item["category"] in {"UNIQUE", "REFERENCED_BY_IGNORED_SOURCE"}
         ]
         private_bytes = sum(int(item["private_bytes"]) for item in group)
         if private_bytes > MAX_BATCH_BYTES:
@@ -1025,6 +1014,7 @@ def classify_roots(
     raw_records: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates, start=1):
         check_space()
+
         def candidate_space_check() -> None:
             check_space()
 
@@ -1144,10 +1134,7 @@ def classify_roots(
         "exclusions": exclusions,
         "missing_reference_source_roots": missing_source_roots,
     }
-    if (
-        archive_parent != DEFAULT_ARCHIVE_PARENT
-        or drive_root_folder_id != DEFAULT_DRIVE_ROOT_ID
-    ):
+    if archive_parent != DEFAULT_ARCHIVE_PARENT or drive_root_folder_id != DEFAULT_DRIVE_ROOT_ID:
         index_data["archive_parent"] = archive_parent
         index_data["drive_root_folder_id"] = drive_root_folder_id
     ignored_impacts = _ignored_reference_impacts(reference_sources, ignored_sources)
@@ -1164,8 +1151,7 @@ def classify_roots(
     _write_classification_csv(output_dir / "classification.csv", classified)
     write_json(output_dir / "exclusions.json", {"root": str(root), "exclusions": exclusions})
     progress.update(
-        f"CLASSIFY_COMPLETE dirs={len(classified)} batches={len(plans)} "
-        f"excluded={len(exclusions)}",
+        f"CLASSIFY_COMPLETE dirs={len(classified)} batches={len(plans)} excluded={len(exclusions)}",
         force=True,
     )
     return index_data
@@ -1261,6 +1247,107 @@ def load_index(path: Path) -> dict[str, Any]:
     if not isinstance(index.get("records"), list):
         raise ArchiveError(f"索引缺少 records：{path}")
     return index
+
+
+# Compare the original index strings. Never resolve or open these locations.
+_PLANNING_SOURCES = frozenset(
+    {
+        f"{MAIN_CHECKOUT}/.task-data/_scratch/gzip-net-plan-20261213/summary.csv",
+        f"{MAIN_CHECKOUT}/.task-data/_scratch/run-guard-20261215/"
+        "P0_SPACE_RECLAIM_20261215/dated-taskdata-candidates.txt",
+    }
+)
+
+
+def _candidate_references(path: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+    sources: set[str] = set()
+    beyond_preview: set[str] = set()
+    uncertainties: set[str] = set()
+    if len(records) > 1:
+        uncertainties.add("DUPLICATE_CANDIDATE")
+    for record in records:
+        raw = record.get("reference_sources")
+        if not isinstance(raw, list):
+            uncertainties.add("MISSING_OR_INVALID_SOURCES")
+            continue
+        if not raw:
+            uncertainties.add("EMPTY_SOURCES")
+        for position, source in enumerate(cast(list[object], raw)):
+            if not isinstance(source, str) or not source.strip():
+                uncertainties.add("INVALID_SOURCE")
+                continue
+            sources.add(source)
+            if position >= 3:
+                beyond_preview.add(source)
+    other = sources - _PLANNING_SOURCES
+    classification = "HAS_OTHER_REFERENCES" if other else "PLANNING_ONLY"
+    return {
+        "path": path,
+        "record_count": len(records),
+        "reference_sources": sorted(sources),
+        "reference_source_count": len(sources),
+        "planning_sources": sorted(sources & _PLANNING_SOURCES),
+        "other_sources": sorted(other),
+        "beyond_first_three": sorted(beyond_preview),
+        "classification": "UNKNOWN" if uncertainties else classification,
+        "uncertainties": sorted(uncertainties),
+    }
+
+
+def build_reference_report(index: object) -> dict[str, Any]:
+    """Explain only recorded references, without rechecking source files or eligibility."""
+    if not isinstance(index, dict):
+        raise ArchiveError("索引必須是 JSON 物件")
+    data = cast(dict[str, Any], index)
+    records = data.get("records")
+    if not isinstance(records, list):
+        raise ArchiveError("索引缺少 records 陣列")
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in cast(list[object], records):
+        if not isinstance(item, dict):
+            raise ArchiveError("索引 records 項目必須是物件")
+        record = cast(dict[str, Any], item)
+        path = record.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ArchiveError("索引候選缺少有效 path")
+        grouped.setdefault(path, []).append(record)
+
+    observed = data.get("observed_at")
+    roots = data.get("missing_reference_source_roots")
+    missing: list[str] | None = None
+    if isinstance(roots, list):
+        entries = cast(list[object], roots)
+        if all(isinstance(entry, str) and entry.strip() for entry in entries):
+            missing = sorted(set(cast(list[str], entries)))
+    return {
+        "scope": "INDEX_ONLY",
+        "observed_at": observed if isinstance(observed, str) and observed.strip() else None,
+        "missing_reference_source_roots": missing,
+        "coverage": "NO_MISSING_ROOTS_REPORTED" if missing == [] else "UNKNOWN",
+        "candidates": [
+            _candidate_references(path, group) for path, group in sorted(grouped.items())
+        ],
+        "disposition": "NO_RELEASE_AUTHORIZED",
+    }
+
+
+def write_reference_report(index: Path, expected_sha256: str, output: Path) -> None:
+    """Parse the exact bytes whose SHA was checked and create a new private report."""
+    try:
+        payload = index.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != expected_sha256:
+            raise ArchiveError("索引 SHA-256 不符")
+        report = build_reference_report(json.loads(payload))
+        report["index_sha256"] = digest
+        text = json.dumps(_json_safe(report), ensure_ascii=False, sort_keys=True, indent=2)
+        if hashlib.sha256(index.read_bytes()).hexdigest() != digest:
+            raise ArchiveError("產生報告期間索引已變動")
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text + "\n")
+    except (ValueError, OSError) as exc:
+        raise ArchiveError(f"無法產生離線引用報告：{exc}") from exc
 
 
 def record_map(index: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1502,9 +1589,7 @@ def upload_selection(
         selected_records.append(record)
     planned_private_bytes = sum(int(item["private_bytes"]) for item in selected_records)
     if planned_private_bytes > MAX_BATCH_BYTES:
-        raise ArchiveError(
-            f"批次私有大小超過 5 GiB：{planned_private_bytes} > {MAX_BATCH_BYTES}"
-        )
+        raise ArchiveError(f"批次私有大小超過 5 GiB：{planned_private_bytes} > {MAX_BATCH_BYTES}")
     for record in selected_records:
         record["verify_status"] = None
         record["upload_status"] = "RECHECKING"
@@ -1810,8 +1895,7 @@ def _write_batch_metadata(
     verified = [
         item
         for item in selection_records
-        if item.get("category") in ARCHIVEABLE_CATEGORIES
-        and item.get("verify_status") == "PASS"
+        if item.get("category") in ARCHIVEABLE_CATEGORIES and item.get("verify_status") == "PASS"
     ]
     output_dir.mkdir(parents=True, exist_ok=True)
     catalog_path = output_dir / "CATALOG.csv"
@@ -1943,9 +2027,7 @@ def recheck_selection(
             "outcomes": [],
         }
         if ignored_sources:
-            report["ignored_reference_sources"] = {
-                source: [] for source in ignored_sources
-            }
+            report["ignored_reference_sources"] = {source: [] for source in ignored_sources}
         write_json(output_dir / "recheck.json", report)
         return report
 
@@ -1988,17 +2070,18 @@ def recheck_selection(
     progress.update(f"DELETE_RECHECK_START selected={len(paths)}", force=True)
     try:
         opened: set[str] = _lsof_open_candidates(root, paths, lsof=lsof) if paths else set()
-        raw_records = [
-            {"path": str(path), "root_path": str(root)}
-            for path in paths
-        ]
-        references: dict[str, list[str]] = collect_reference_matches(
-            raw_records,
-            repo=repo_root,
-            launch_agents_dir=launch_agents_dir,
-            replay_db=replay_db,
-            excluded_scratch_roots=[output_dir],
-        ) if paths else {}
+        raw_records = [{"path": str(path), "root_path": str(root)} for path in paths]
+        references: dict[str, list[str]] = (
+            collect_reference_matches(
+                raw_records,
+                repo=repo_root,
+                launch_agents_dir=launch_agents_dir,
+                replay_db=replay_db,
+                excluded_scratch_roots=[output_dir],
+            )
+            if paths
+            else {}
+        )
     except ArchiveError as exc:
         message = f"重查來源不完整，阻擋所有待刪項目：{exc}"
         for record in eligible:
@@ -2014,9 +2097,7 @@ def recheck_selection(
             "outcomes": outcomes,
         }
         if ignored_sources:
-            report["ignored_reference_sources"] = {
-                source: [] for source in ignored_sources
-            }
+            report["ignored_reference_sources"] = {source: [] for source in ignored_sources}
         write_json(output_dir / "recheck.json", report)
         raise
 
@@ -2030,12 +2111,11 @@ def recheck_selection(
             if protected_matches(path_string, protected_entries) is not None:
                 reasons.append("路徑目前列於 protected_paths.txt")
             tree_stats = walk_tree(path, progress=progress)
+
             def candidate_space_check() -> None:
                 check_space()
 
-            size_result = cast(
-                dict[str, Any], scan_root(path, space_check=candidate_space_check)
-            )
+            size_result = cast(dict[str, Any], scan_root(path, space_check=candidate_space_check))
             if int(size_result.get("errors", 0)):
                 raise ArchiveError(f"APFS 私有大小重查失敗：{path}")
             size_items = cast(list[object], size_result.get("items", []))
@@ -2161,9 +2241,7 @@ def delete_lists(
     allowed_categories = set(ARCHIVEABLE_CATEGORIES)
     requested = set(categories)
     if not requested or not requested <= allowed_categories:
-        raise ArchiveError(
-            "delete-list 只接受 UNIQUE、REGENERABLE、REFERENCED_BY_IGNORED_SOURCE"
-        )
+        raise ArchiveError("delete-list 只接受 UNIQUE、REGENERABLE、REFERENCED_BY_IGNORED_SOURCE")
     index = load_index(index_path)
     records = record_map(index)
     selected = _selection_paths(batch_path)
@@ -2304,9 +2382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     recheck_parser.add_argument(
         "--protected-file", default=str(MAIN_CHECKOUT / "tools/protected_paths.txt")
     )
-    recheck_parser.add_argument(
-        "--launch-agents-dir", default="/Users/kelvin/Library/LaunchAgents"
-    )
+    recheck_parser.add_argument("--launch-agents-dir", default="/Users/kelvin/Library/LaunchAgents")
     recheck_parser.add_argument("--replay-db", required=True)
     recheck_parser.add_argument("--lsof", default="lsof")
     recheck_parser.add_argument(
@@ -2326,10 +2402,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     delete_parser.add_argument("--batch", required=True)
     delete_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
 
+    reference_parser = subparsers.add_parser(
+        "reference-report", help="Explain references from a pinned index offline"
+    )
+    reference_parser.add_argument("--index", required=True)
+    reference_parser.add_argument("--expected-index-sha256", required=True)
+    reference_parser.add_argument("--output", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "classify":
             _classify_command(args)
+        elif args.command == "reference-report":
+            write_reference_report(Path(args.index), args.expected_index_sha256, Path(args.output))
         elif args.command == "upload":
             upload_selection(
                 Path(args.selection),

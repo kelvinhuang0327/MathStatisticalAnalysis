@@ -294,6 +294,25 @@ def _run_files_only(
     return result, output
 
 
+def test_files_only_preflight_and_batch_share_protection_scan(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target_root = tmp_path / "targets"
+    target_root.mkdir()
+    targets = [target_root / "one", target_root / "two"]
+    for target in targets:
+        target.write_text("synthetic", encoding="utf-8")
+    list_path = _list_file(context, *targets)
+
+    code, output = _run_files_only(context, list_path)
+
+    assert code == 0
+    assert "總數 2，允許 2，擋下 0" in output.getvalue()
+    assert sum("grep" in call for call in context.command_calls) == 2
+    assert sum(
+        "worktree" in call and "list" in call for call in context.command_calls
+    ) == 1
+
+
 def test_121_synthetic_files_preview_has_zero_content_reads_and_flushes_each_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

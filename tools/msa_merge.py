@@ -299,26 +299,37 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
             raise ValueError("log is a symlink")
         lines = log.read_text(encoding="utf-8").splitlines()
         last: object = json.loads(lines[-1]) if lines else None
-        after = (cast(dict[str, object], last).get("after_sha256", "unavailable")
-                 if isinstance(last, dict) else "unavailable")
+        after = (
+            cast(dict[str, object], last).get("after_sha256", "unavailable")
+            if isinstance(last, dict)
+            else "unavailable"
+        )
         print(f"Last MERGE_CHANGELOG after_sha256: {after}")
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"Last MERGE_CHANGELOG after_sha256: unavailable ({exc})")
     try:
         if backups.is_symlink():
             raise ValueError("backup directory is a symlink")
-        candidates = [p for p in backups.glob(f"{target.name}.*.sqlite3")
-                      if p.is_file() and not p.is_symlink()]
+        candidates = [
+            p
+            for p in backups.glob(f"{target.name}.*.sqlite3")
+            if p.is_file() and not p.is_symlink()
+        ]
         latest = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
-        print(f"Latest backup: {latest} ({latest.stat().st_size} bytes)" if latest
-              else "Latest backup: unavailable")
+        print(
+            f"Latest backup: {latest} ({latest.stat().st_size} bytes)"
+            if latest
+            else "Latest backup: unavailable"
+        )
     except (OSError, ValueError) as exc:
         print(f"Latest backup: unavailable ({exc})")
-    print("Recovery guidance (manual only): ensure no writer holds the lock; allow SQLite "
-          "to recover the journal; verify the resulting hash against the appropriate "
-          "known pre-merge hash or verified backup and inspect the changelog; only then "
-          "have the Owner remove the stale lease using the prescribed procedure and retry. "
-          "Do not proceed if evidence conflicts. SIGKILL cannot be intercepted.")
+    print(
+        "Recovery guidance (manual only): ensure no writer holds the lock; allow SQLite "
+        "to recover the journal; verify the resulting hash against the appropriate "
+        "known pre-merge hash or verified backup and inspect the changelog; only then "
+        "have the Owner remove the stale lease using the prescribed procedure and retry. "
+        "Do not proceed if evidence conflicts. SIGKILL cannot be intercepted."
+    )
     return 0
 
 
@@ -366,9 +377,7 @@ def _lease(path: Path, task_id: str) -> Generator[None]:
             pass
 
 
-def _check_target(
-    target: Path, source: Path, *, allow_identical_overlap: bool = False
-) -> str:
+def _check_target(target: Path, source: Path, *, allow_identical_overlap: bool = False) -> str:
     """Refuse unsafe targets; return a summary of any cell-key overlap that is allowed.
 
     Without ``allow_identical_overlap`` any overlapping six-key cell is refused, as before.
@@ -417,8 +426,7 @@ def _check_target(
             if not child_columns:
                 raise ValueError(f"{table} has no comparable columns for identical overlap")
             identical_child = " AND ".join(
-                f'a."{c.replace(chr(34), chr(34) * 2)}" IS '
-                f'b."{c.replace(chr(34), chr(34) * 2)}"'
+                f'a."{c.replace(chr(34), chr(34) * 2)}" IS b."{c.replace(chr(34), chr(34) * 2)}"'
                 for c in child_columns
             )
             for left_db, left_cell, right_db, right_cell in (
@@ -427,10 +435,10 @@ def _check_target(
             ):
                 mismatch = connection.execute(
                     f'SELECT 1 {join} JOIN {left_db}."{table}" a '
-                    f'ON a.cell_identity = {left_cell}.cell_identity '
+                    f"ON a.cell_identity = {left_cell}.cell_identity "
                     f'WHERE NOT EXISTS (SELECT 1 FROM {right_db}."{table}" b '
-                    f'WHERE b.cell_identity = {right_cell}.cell_identity '
-                    f'AND {identical_child}) LIMIT 1'
+                    f"WHERE b.cell_identity = {right_cell}.cell_identity "
+                    f"AND {identical_child}) LIMIT 1"
                 ).fetchone()
                 if mismatch is not None:
                     raise ValueError(f"shared cell has different {table} rows")
@@ -537,10 +545,13 @@ def _is_repair_delta_source(source: Path) -> bool:
         return False
     try:
         with closing(_readonly(source)) as connection:
-            return connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='replay_repair_delta_schema'"
-            ).fetchone() is not None
+            return (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='replay_repair_delta_schema'"
+                ).fetchone()
+                is not None
+            )
     except sqlite3.Error:
         return False
 
@@ -708,9 +719,10 @@ def _merge_repair_delta(source: Path) -> int:
         if original_hash != manifest["target_sha256"]:
             raise ValueError("APFS backup does not match the pinned repair base")
         try:
-            with closing(sqlite3.connect(target, timeout=120.0)) as target_db, closing(
-                _readonly(source)
-            ) as delta:
+            with (
+                closing(sqlite3.connect(target, timeout=120.0)) as target_db,
+                closing(_readonly(source)) as delta,
+            ):
                 target_db.execute("PRAGMA foreign_keys=ON")
                 target_db.execute("PRAGMA busy_timeout=120000")
                 target_db.execute("BEGIN IMMEDIATE")
@@ -765,8 +777,12 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 
 
 def _readback(
-    source: Path, target: Path, manifest: dict[str, Any], result: dict[str, Any],
-    clone_only: bool = False, allow_identical_overlap: bool = False,
+    source: Path,
+    target: Path,
+    manifest: dict[str, Any],
+    result: dict[str, Any],
+    clone_only: bool = False,
+    allow_identical_overlap: bool = False,
 ) -> None:
     for table in _MERGE_TABLES:
         added = result["added_rows"][table]
@@ -1152,10 +1168,7 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
         print("已安裝")
         return 0
     fallback_required = full_copy_space_requirement(preflight.target_size)
-    if (
-        preflight.free_space < preflight.required_space
-        and preflight.free_space < fallback_required
-    ):
+    if preflight.free_space < preflight.required_space and preflight.free_space < fallback_required:
         print("insufficient space for clone-backed lineage installation", file=sys.stderr)
         return 1
     if check_only:
@@ -1286,10 +1299,7 @@ def _print_activation_plan(plan: ActivationPlan) -> None:
     for item in plan.multi_version_cohorts:
         lottery_type, strategy_id, strategy_version = item.cohort_key
         versions = ",".join(item.execution_versions)
-        print(
-            "MULTI_VERSION "
-            f"{lottery_type}|{strategy_id}|{strategy_version}|{versions}"
-        )
+        print(f"MULTI_VERSION {lottery_type}|{strategy_id}|{strategy_version}|{versions}")
     print(f"Skipped single-version cohorts: {len(plan.skipped)}")
     for item in plan.skipped:
         lottery_type, strategy_id, strategy_version = item.cohort_key
@@ -1303,9 +1313,7 @@ def _print_activation_plan(plan: ActivationPlan) -> None:
         )
 
 
-def _activate_single_version_cohorts(
-    *, execute: bool, clone_target: Path | None
-) -> int:
+def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None) -> int:
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -1315,9 +1323,7 @@ def _activate_single_version_cohorts(
         registry_sha256 = registry.registry_sha256
         target = _registered_backfill_database()
         require_project_database_write_ready(target)
-        evidence_directory = (
-            root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
-        )
+        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-activation-evidence"
         backup_directory = root / "data" / "databases" / "backups"
         lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
     else:
@@ -1374,8 +1380,7 @@ def _activate_single_version_cohorts(
     if clone_target is None:
         root_backup_directory.mkdir(parents=True, exist_ok=True)
         backup = root_backup_directory / (
-            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
-            f"{uuid.uuid4().hex}.sqlite3"
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
         )
     else:
         backup = root_backup_directory / (
@@ -1432,9 +1437,7 @@ def _activate_single_version_cohorts(
                     "backup": str(backup),
                     "backup_kind": backup_artifact.kind,
                     "activated_cohorts": len(recorded.candidates),
-                    "multi_version_cohorts_not_activated": len(
-                        recorded.multi_version_cohorts
-                    ),
+                    "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
                     "authorization": "interactive terminal confirmation",
                 },
             )
@@ -1568,8 +1571,7 @@ def _chain_plan_identity(plan: ChainPlan) -> tuple[object, ...]:
             (
                 item.cohort_key,
                 tuple(
-                    (link.execution_version, link.run_id, link.source_sha256)
-                    for link in item.links
+                    (link.execution_version, link.run_id, link.source_sha256) for link in item.links
                 ),
             )
             for item in plan.candidates
@@ -1611,6 +1613,7 @@ def _terminal_plan_identity(plan: TerminalEvidencePlan) -> tuple[object, ...]:
                 item.terminal.execution_version,
                 item.terminal.run_id,
                 item.terminal.source_sha256,
+                item.superseded_terminal,
                 tuple((prior.execution_version, prior.source_sha256) for prior in item.priors),
             )
             for item in plan.candidates
@@ -1633,6 +1636,12 @@ def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
             f"{action} {cohort}|{terminal.execution_version}|run={terminal.run_id}|"
             f"sha256={terminal.source_sha256}"
         )
+        if item.superseded_terminal is not None:
+            print(
+                f"SUPERSEDE {cohort}|{item.superseded_terminal}->"
+                f"{terminal.execution_version}|run={terminal.run_id}|"
+                f"sha256={terminal.source_sha256}"
+            )
         for prior in item.priors:
             within = prior.cells_within_selection
             print(
@@ -1655,9 +1664,7 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
         registry_sha256 = registry.registry_sha256
         target = _registered_backfill_database()
         require_project_database_write_ready(target)
-        evidence_directory = (
-            root / ".task-data" / "_scratch" / "replay-lineage-terminal-evidence"
-        )
+        evidence_directory = root / ".task-data" / "_scratch" / "replay-lineage-terminal-evidence"
         backup_directory = root / "data" / "databases" / "backups"
         lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
     else:
@@ -1706,8 +1713,7 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     if clone_target is None:
         backup_directory.mkdir(parents=True, exist_ok=True)
         backup = backup_directory / (
-            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
-            f"{uuid.uuid4().hex}.sqlite3"
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
         )
     else:
         backup = backup_directory / (
@@ -1846,8 +1852,7 @@ def _chain_multi_version_cohorts(
     if clone_target is None:
         root_backup_directory.mkdir(parents=True, exist_ok=True)
         backup = root_backup_directory / (
-            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}."
-            f"{uuid.uuid4().hex}.sqlite3"
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
         )
     else:
         backup = root_backup_directory / (
@@ -1901,9 +1906,7 @@ def _chain_multi_version_cohorts(
                     "backup": str(backup),
                     "backup_kind": backup_artifact.kind,
                     "chained_cohorts": len(recorded.candidates),
-                    "superseded_versions": sum(
-                        len(item.links) - 1 for item in recorded.candidates
-                    ),
+                    "superseded_versions": sum(len(item.links) - 1 for item in recorded.candidates),
                     "skipped_cohorts": len(recorded.skipped),
                     "authorization": "interactive terminal confirmation",
                 },
@@ -1970,8 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
         "--clone-target",
         type=Path,
         help=(
-            "Clone-only target under project scratch; never use the registered "
-            "formal database path"
+            "Clone-only target under project scratch; never use the registered formal database path"
         ),
     )
     parser.add_argument(
@@ -2026,15 +2028,26 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--recover-check cannot be combined with --check or --execute")
         try:
             root = canonical_project_root()
-            target = (_registered_backfill_database() if args.clone_target is None
-                      else _validated_clone_target(args.clone_target, root))
+            target = (
+                _registered_backfill_database()
+                if args.clone_target is None
+                else _validated_clone_target(args.clone_target, root)
+            )
             directory = root / "data" / "databases" if args.clone_target is None else target.parent
             locks = directory / "locks" if args.clone_target is None else directory
             backups = directory / "backups" if args.clone_target is None else directory
-            log = directory / ("MERGE_CHANGELOG.jsonl" if args.clone_target is None
-                               else "clone-merge-changelog.jsonl")
-            return _recover_check(target, locks / f"{target.name}.lease.json",
-                                  locks / f"{target.name}.writer.lock", log, backups)
+            log = directory / (
+                "MERGE_CHANGELOG.jsonl"
+                if args.clone_target is None
+                else "clone-merge-changelog.jsonl"
+            )
+            return _recover_check(
+                target,
+                locks / f"{target.name}.lease.json",
+                locks / f"{target.name}.writer.lock",
+                log,
+                backups,
+            )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1
@@ -2131,9 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
         fallback_required = full_copy_space_requirement(target.stat().st_size)
         available_space = shutil.disk_usage(target.parent).free
         backup_directory = (
-            root / "data" / "databases" / "backups"
-            if args.clone_target is None
-            else target.parent
+            root / "data" / "databases" / "backups" if args.clone_target is None else target.parent
         )
         backup = backup_directory / (
             f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
@@ -2173,9 +2184,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Cancelled")
             return 1
         lease_directory = (
-            root / "data" / "databases" / "locks"
-            if args.clone_target is None
-            else target.parent
+            root / "data" / "databases" / "locks" if args.clone_target is None else target.parent
         )
         lease = lease_directory / f"{target.name}.lease.json"
         lease_context = (
@@ -2207,7 +2216,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"full copy {locked_fallback_required} bytes"
                 )
             backup_artifact = _backup(
-                target, backup, workload_bytes=source.stat().st_size,
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
                 preserve_failed=args.clone_target is not None,
             )
             original_hash = backup_artifact.original_sha256

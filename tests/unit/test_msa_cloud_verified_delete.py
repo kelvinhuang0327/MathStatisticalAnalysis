@@ -3,15 +3,25 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CompletedProcess
+from typing import Any, cast
 
 import pytest
-from tools.msa_cloud_verified_delete import Decision, Runtime, build_plan, main
+import tools.msa_cloud_verified_delete as cloud_delete
+from tools.msa_cloud_verified_delete import (
+    Decision,
+    OpenCoverageProbe,
+    OpenObservation,
+    Runtime,
+    build_plan,
+    main,
+)
 
 
 class FakeRunner:
@@ -23,6 +33,8 @@ class FakeRunner:
         self.reference_paths: set[str] = set()
         self.reference_lines: list[tuple[str, str]] = []
         self.calls: list[list[str]] = []
+        self.lsof_response: tuple[int, str, str] | None = None
+        self.after_lsof: Callable[[], None] | None = None
 
     def __call__(
         self,
@@ -61,11 +73,34 @@ class FakeRunner:
         if argv[0].endswith("lsof") or argv[0] == "lsof":
             if "-F0n" in argv:
                 paths = argv[argv.index("--") + 1 :]
-                opened = [path for path in paths if path in self.open_paths]
-                lsof_output = "".join(f"p123\0f3\0n{path}\0" for path in opened)
-                if opened:
-                    return CompletedProcess(argv, 0, lsof_output, "")
-                return CompletedProcess(argv, 1, "", "")
+                if self.lsof_response is not None:
+                    code, stdout, stderr = self.lsof_response
+                    result = CompletedProcess(argv, code, stdout, stderr)
+                else:
+                    opened: set[str] = set()
+                    for target in paths:
+                        if target in self.open_paths:
+                            opened.add(target)
+                            continue
+                        try:
+                            target_info = Path(target).stat()
+                        except OSError:
+                            continue
+                        for handle in self.open_paths:
+                            try:
+                                handle_info = Path(handle).stat()
+                            except OSError:
+                                continue
+                            if (target_info.st_dev, target_info.st_ino) == (
+                                handle_info.st_dev,
+                                handle_info.st_ino,
+                            ):
+                                opened.add(handle)
+                    lsof_output = "".join(f"n{path}\0" for path in sorted(opened))
+                    result = CompletedProcess(argv, 0 if opened else 1, lsof_output, "")
+                if self.after_lsof is not None:
+                    self.after_lsof()
+                return result
             target = argv[-1]
             if target in self.open_paths:
                 return CompletedProcess(argv, 0, f"python {target}\n", "")
@@ -117,7 +152,28 @@ class Prompt(io.StringIO):
         return super().readline(size)
 
 
-def _runtime(tmp_path: Path, runner: FakeRunner) -> Runtime:
+def _synthetic_complete_coverage_probe(
+    executable: str,
+    paths: Sequence[Path],
+    argv: Sequence[str],
+    result: CompletedProcess[str],
+    identities: Mapping[str, tuple[int, int, int, int]],
+) -> object:
+    return cloud_delete._OpenCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
+        executable=executable,
+        paths=tuple(str(path) for path in paths),
+        argv=tuple(argv),
+        returncode=result.returncode,
+        identities=tuple(sorted(identities.items())),
+        stdout_sha256=hashlib.sha256(result.stdout.encode("utf-8")).hexdigest(),
+        output_complete=True,
+        all_processes_visible=True,
+        target_scope_complete=True,
+        permission_errors_absent=True,
+    )
+
+
+def _runtime(tmp_path: Path, runner: FakeRunner, *, attest_coverage: bool = False) -> Runtime:
     root = tmp_path / "repo"
     for name in ("src", "tools", "config", "scripts", ".github"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -145,6 +201,10 @@ def _runtime(tmp_path: Path, runner: FakeRunner) -> Runtime:
         private_size=lambda path: path.stat().st_size,
         now=lambda: datetime(2026, 12, 14, tzinfo=UTC),
         cloud_root_ids=(None,),
+        lsof_executable="fake-lsof",
+        open_coverage_probe=(
+            cast(OpenCoverageProbe, _synthetic_complete_coverage_probe) if attest_coverage else None
+        ),
     )
 
 
@@ -272,25 +332,281 @@ def _candidate(
     return path, evidence
 
 
+def _candidate_batch(
+    tmp_path: Path,
+    runtime: Runtime,
+    runner: FakeRunner,
+    relatives: Sequence[str],
+) -> tuple[list[Path], Path]:
+    paths: list[Path] = []
+    rows: list[tuple[dict[str, str], str, str, dict[str, object]]] = []
+    records: list[dict[str, object]] = []
+    for relative in relatives:
+        path = runtime.databases_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(relative.encode("utf-8"))
+        paths.append(path)
+        rows.append(_catalog_row(path, runtime))
+        records.append(_record(path, runtime))
+    _add_cloud(runner, "MSADBBK-20261214", rows)
+    evidence = tmp_path / f"evidence-{uuid.uuid4().hex}.jsonl"
+    _write_evidence(evidence, records)
+    return paths, evidence
+
+
 def _decisions(runtime: Runtime, evidence: Path, category: str) -> tuple[Decision, ...]:
     return build_plan(runtime, evidence, category).decisions
 
 
-def test_eligible_cloud_verified_file_is_allowed(tmp_path: Path) -> None:
+def _open_observations(runtime: Runtime, paths: Sequence[Path]) -> dict[str, OpenObservation]:
+    observations, _error = cloud_delete._open_reasons(  # pyright: ignore[reportPrivateUsage]
+        runtime, paths
+    )
+    return observations
+
+
+def _synthetic_file(tmp_path: Path, name: str = "candidate.sqlite3") -> Path:
+    path = tmp_path / name
+    path.write_bytes(b"synthetic database")
+    return path
+
+
+def _incomplete_coverage_probe(
+    executable: str,
+    paths: Sequence[Path],
+    argv: Sequence[str],
+    result: CompletedProcess[str],
+    identities: Mapping[str, tuple[int, int, int, int]],
+) -> object:
+    evidence: Any = _synthetic_complete_coverage_probe(executable, paths, argv, result, identities)
+    return replace(evidence, all_processes_visible=False)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "reason"),
+    [
+        (1, "", "", "exit 1"),
+        (1, "n/synthetic/candidate.sqlite3\0", "", "exit 1"),
+        (0, "", "", "格式無效"),
+        (0, "n/synthetic/candidate.sqlite3", "", "遭截斷"),
+        (0, "broken\0", "", "格式無效"),
+        (0, "", "warning: incomplete scan", "stderr"),
+        (0, "x" * (1_048_577), "", "安全上限"),
+    ],
+)
+def test_incomplete_lsof_results_are_unknown(
+    tmp_path: Path, returncode: int, stdout: str, stderr: str, reason: str
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path = _synthetic_file(tmp_path)
+    runner.lsof_response = (returncode, stdout, stderr)
+
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "UNKNOWN"
+    assert reason in observation.reason
+
+
+def test_missing_lsof_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner()
+    runtime = replace(_runtime(tmp_path, runner), lsof_executable=None)
+    path = _synthetic_file(tmp_path)
+
+    def no_lsof(_name: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(cloud_delete.shutil, "which", no_lsof)
+
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "UNKNOWN"
+    assert "找不到 lsof" in observation.reason
+    assert runner.calls == []
+
+
+def test_no_match_is_unknown_without_complete_independent_coverage(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path = _synthetic_file(tmp_path)
+
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "UNKNOWN"
+    assert "exit 1" in observation.reason
+    assert runner.calls[0][0] == "fake-lsof"
+
+
+def test_incomplete_coverage_attestation_cannot_clear_candidate(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner()
+    runtime = replace(
+        _runtime(tmp_path, runner, attest_coverage=True),
+        open_coverage_probe=cast(OpenCoverageProbe, _incomplete_coverage_probe),
+    )
+    paths = [
+        _synthetic_file(tmp_path, "candidate.sqlite3"),
+        _synthetic_file(tmp_path, "anchor.sqlite3"),
+    ]
+    runner.open_paths.add(str(paths[1]))
+
+    observation = _open_observations(runtime, paths)[str(paths[0])]
+
+    assert observation.state == "UNKNOWN"
+    assert "完整涵蓋證據" in observation.reason
+
+
+def test_open_file_record_preserves_whitespace_newline_and_non_ascii(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path = _synthetic_file(tmp_path, "資料 庫\n候選.sqlite3")
+    runner.open_paths.add(str(path))
+
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "OPEN"
+    assert "lsof 顯示" in observation.reason
+
+
+def test_hardlink_alias_is_classified_as_open(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path = _synthetic_file(tmp_path)
+    alias = tmp_path / "hardlink alias.sqlite3"
+    os.link(path, alias)
+    runner.open_paths.add(str(alias))
+
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "OPEN"
+
+
+def test_similar_prefix_path_does_not_match_candidate(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    candidate = _synthetic_file(tmp_path, "backup.sqlite3")
+    anchor = _synthetic_file(tmp_path, "open-anchor.sqlite3")
+    prefix = _synthetic_file(tmp_path, "backup.sqlite3.old")
+    runner.open_paths.update({str(anchor), str(prefix)})
+
+    observations = _open_observations(runtime, [candidate, anchor])
+
+    assert observations[str(candidate)].state == "CLEAR"
+    assert observations[str(anchor)].state == "OPEN"
+
+
+def test_lsof_query_detects_file_replacement_during_observation(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path = _synthetic_file(tmp_path)
+    replacement = _synthetic_file(tmp_path, "replacement.sqlite3")
+    runner.open_paths.add(str(path))
+
+    def replace_target() -> None:
+        os.replace(replacement, path)
+
+    runner.after_lsof = replace_target
+    observation = _open_observations(runtime, [path])[str(path)]
+
+    assert observation.state == "UNKNOWN"
+    assert "身分或狀態改變" in observation.reason
+
+
+def test_occupancy_batching_keeps_each_256_path_boundary(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths = [_synthetic_file(tmp_path, f"candidate-{index:03}.sqlite3") for index in range(258)]
+    runner.open_paths.update({str(paths[0]), str(paths[-1])})
+
+    observations = _open_observations(runtime, paths)
+
+    lsof_calls = [call for call in runner.calls if "-F0n" in call]
+    assert len(lsof_calls) == 2
+    assert len(lsof_calls[0][lsof_calls[0].index("--") + 1 :]) == 256
+    assert len(lsof_calls[1][lsof_calls[1].index("--") + 1 :]) == 2
+    assert observations[str(paths[0])].state == "OPEN"
+    assert observations[str(paths[1])].state == "CLEAR"
+    assert observations[str(paths[256])].state == "CLEAR"
+    assert observations[str(paths[-1])].state == "OPEN"
+
+
+def test_unknown_occupancy_never_moves_synthetic_candidate(tmp_path: Path) -> None:
     runner = FakeRunner()
     runtime = _runtime(tmp_path, runner)
     path, evidence = _candidate(tmp_path, runtime, runner)
 
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n"),
+        output=io.StringIO(),
+    )
+
+    assert result == 1
+    assert path.exists()
+    assert not runtime.trash.exists()
+
+
+def test_file_opened_after_cloud_verification_is_blocked_before_move(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
+
+    def open_target_after_preview() -> None:
+        runner.open_paths.add(str(path))
+
+    output = io.StringIO()
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n", before_read=open_target_after_preview),
+        output=output,
+    )
+
+    assert result == 1
+    assert path.exists()
+    assert not runtime.trash.exists()
+    assert "重驗擋下" in output.getvalue()
+
+
+def test_eligible_cloud_verified_file_is_allowed(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
+
     decisions = _decisions(runtime, evidence, "可回收")
 
-    assert len(decisions) == 1
+    assert len(decisions) == 2
     assert decisions[0].allowed is True
     assert decisions[0].path == path
+    assert decisions[1].allowed is False
+    assert "lsof 顯示" in decisions[1].reason
 
 
 def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
     records: list[dict[str, object]] = []
     catalog_rows: list[tuple[dict[str, str], str, str, dict[str, object]]] = []
     for name in ("first.sqlite3", "second.sqlite3"):
@@ -300,6 +616,7 @@ def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
         catalog_rows.append(_catalog_row(path, runtime))
         records.append(_record(path, runtime))
     _add_cloud(runner, "MSADBBK-20261214", catalog_rows)
+    runner.open_paths.add(str(runtime.databases_root / "legacy" / "group" / "first.sqlite3"))
     evidence = tmp_path / "two-candidates.jsonl"
     _write_evidence(evidence, records)
 
@@ -307,7 +624,9 @@ def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
 
     lsof_calls = [call for call in runner.calls if call[0].endswith("lsof") and "-F0n" in call]
     assert len(decisions) == 2
-    assert all(decision.allowed for decision in decisions)
+    assert decisions[0].allowed is False
+    assert "lsof 顯示" in decisions[0].reason
+    assert decisions[1].allowed is True
     assert len(lsof_calls) == 1
     assert set(lsof_calls[0][lsof_calls[0].index("--") + 1 :]) == {
         str(runtime.databases_root / "legacy" / "group" / "first.sqlite3"),
@@ -317,11 +636,17 @@ def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
 
 def test_preview_can_search_current_worktree_sources(tmp_path: Path) -> None:
     runner = FakeRunner()
-    base_runtime = _runtime(tmp_path, runner)
+    base_runtime = _runtime(tmp_path, runner, attest_coverage=True)
     code_root = tmp_path / "current-code"
     (code_root / "src").mkdir(parents=True)
     runtime = replace(base_runtime, reference_root=code_root)
-    _, evidence = _candidate(tmp_path, runtime, runner)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    runner.open_paths.add(str(paths[1]))
 
     decisions = _decisions(runtime, evidence, "可回收")
 
@@ -351,10 +676,18 @@ def test_unsafe_candidate_is_blocked(
     expected_reason: str,
 ) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
     relative = "data-root.sqlite3" if case == "database_root" else "legacy/group/sample.sqlite3"
-    path, evidence = _candidate(tmp_path, runtime, runner, relative=relative)
-    record = json.loads(evidence.read_text(encoding="utf-8"))
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        [relative, "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
+    records = [json.loads(line) for line in evidence.read_text(encoding="utf-8").splitlines()]
+    record = records[0]
     assert isinstance(record, dict)
     if case == "evidence_sha":
         record["sha256"] = "0" * 64
@@ -377,7 +710,8 @@ def test_unsafe_candidate_is_blocked(
             json.dumps({"read_databases": {"active": str(path)}, "writable_databases": []}),
             encoding="utf-8",
         )
-    _write_evidence(evidence, [record])
+    records[0] = record
+    _write_evidence(evidence, records)
     if case == "cloud_hash":
         runner.objects["MSADBBK-20261214"] = [
             {**item, "Hashes": {"sha256": "f" * 64}}
@@ -388,12 +722,12 @@ def test_unsafe_candidate_is_blocked(
 
     decisions = _decisions(runtime, evidence, "可回收")
 
-    assert len(decisions) == 1
+    assert len(decisions) == 2
     assert decisions[0].allowed is False
     assert expected_reason in decisions[0].reason
 
 
-def test_newest_msa_merge_clone_is_kept(tmp_path: Path) -> None:
+def test_unknown_clone_occupancy_blocks_backup_cleanup(tmp_path: Path) -> None:
     runner = FakeRunner()
     runtime = _runtime(tmp_path, runner)
     backup_root = runtime.databases_root / "backups"
@@ -429,14 +763,21 @@ def test_newest_msa_merge_clone_is_kept(tmp_path: Path) -> None:
 
     decisions = _decisions(runtime, evidence, "可回收")
 
-    assert [decision.allowed for decision in decisions] == [True, False]
-    assert "最新 msa_merge APFS clone" in decisions[1].reason
+    assert [decision.allowed for decision in decisions] == [False, False]
+    assert all("完整程序占用狀態" in decision.reason for decision in decisions)
 
 
 def test_execute_declines_value_other_than_lowercase_y(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    path, evidence = _candidate(tmp_path, runtime, runner)
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
     output = io.StringIO()
 
     result = main(
@@ -475,8 +816,15 @@ def test_second_execute_stops_when_lock_exists(tmp_path: Path) -> None:
 
 def test_file_changed_after_confirmation_is_skipped(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    path, evidence = _candidate(tmp_path, runtime, runner)
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
 
     def change_file() -> None:
         path.write_bytes(b"changed after the preview")
@@ -497,8 +845,15 @@ def test_file_changed_after_confirmation_is_skipped(tmp_path: Path) -> None:
 
 def test_lowercase_y_moves_file_and_writes_restore_receipt(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    path, evidence = _candidate(tmp_path, runtime, runner)
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/group/sample.sqlite3", "legacy/group/open-anchor.sqlite3"],
+    )
+    path, anchor = paths
+    runner.open_paths.add(str(anchor))
     output = io.StringIO()
 
     result = main(
@@ -536,18 +891,29 @@ def _index_keeper(runtime: Runtime, keeper: Path, original: Path) -> None:
 )
 def test_filename_substrings_do_not_block(tmp_path: Path, name: str, line: str) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    _, evidence = _candidate(tmp_path, runtime, runner, relative=f"imported/group/{name}")
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        [f"imported/group/{name}", "imported/group/open-anchor.sqlite3"],
+    )
+    runner.open_paths.add(str(paths[1]))
     runner.reference_lines.append(("src/reference.txt", line))
     assert _decisions(runtime, evidence, "可回收")[0].allowed
 
 
 def test_legacy_same_name_other_directory_is_not_a_reference(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    keeper, evidence = _candidate(
-        tmp_path, runtime, runner, relative="legacy/abcdef/lottolab_research.db"
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/abcdef/lottolab_research.db", "legacy/abcdef/open-anchor.sqlite3"],
     )
+    keeper = paths[0]
+    runner.open_paths.add(str(paths[1]))
     _index_keeper(runtime, keeper, tmp_path / "old" / keeper.name)
     runner.reference_lines.append(("src/reference.txt", "data/databases/lottolab_research.db"))
     assert _decisions(runtime, evidence, "可回收")[0].allowed
@@ -585,10 +951,15 @@ def test_split_python_original_path_blocks(tmp_path: Path) -> None:
 
 def test_indexed_legacy_bare_name_is_visible_but_does_not_block(tmp_path: Path) -> None:
     runner = FakeRunner()
-    runtime = _runtime(tmp_path, runner)
-    keeper, evidence = _candidate(
-        tmp_path, runtime, runner, relative="legacy/abcdef/sample.sqlite3"
+    runtime = _runtime(tmp_path, runner, attest_coverage=True)
+    paths, evidence = _candidate_batch(
+        tmp_path,
+        runtime,
+        runner,
+        ["legacy/abcdef/sample.sqlite3", "legacy/abcdef/open-anchor.sqlite3"],
     )
+    keeper = paths[0]
+    runner.open_paths.add(str(paths[1]))
     _index_keeper(runtime, keeper, tmp_path / "old" / keeper.name)
     runner.reference_lines.append(("src/reference.txt", f'output = "{keeper.name}"'))
     plan = build_plan(runtime, evidence, "可回收")

@@ -24,6 +24,10 @@ run is ``COMPLETE``). Earlier executions keep identity evidence only.
   outside it (``OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN``) keeps every
   existing decision row. When the chain's effective version is the terminal,
   each outside version receives a retirement edge; nothing else is written.
+* When a later, complete, selection-qualified execution is the terminal, an
+  existing explicit chain advances with one edge from its current terminal to
+  the new terminal. Earlier chain rows stay immutable; other outside versions
+  still receive retirement edges.
 * Every other cohort with a lineage decision is left alone.
 
 Evidence files never contain a draw number after the selection end, a winning
@@ -103,6 +107,7 @@ class TerminalEvidenceCandidate:
     terminal: ChainLink
     activate_terminal: bool  # False: an existing explicit chain already ends at the terminal
     priors: tuple[PriorIdentity, ...]  # oldest first
+    superseded_terminal: str | None = None  # existing chain tip advanced to terminal
 
     @property
     def effective_execution_version(self) -> str:
@@ -210,9 +215,6 @@ def _plan_in_snapshot(
             continue
         order = sorted(scope.versions, key=lambda v: (*order_keys[v], v))
         terminal_version = order[-1]
-        if scope.existing_terminal is not None and terminal_version != scope.existing_terminal:
-            skipped.append(SkippedCohort(key, "EXISTING_TERMINAL_NOT_LATEST_EXECUTION"))
-            continue
         terminal_run = evidence.get((key, terminal_version))
         if terminal_run is None:
             skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
@@ -230,6 +232,11 @@ def _plan_in_snapshot(
             continue
         terminal = _terminal_link(terminal_version, terminal_run, evidence_directory)
         statistics = _version_statistics(connection, key, bound)
+        superseded_terminal = (
+            scope.existing_terminal
+            if scope.existing_terminal is not None and terminal_version != scope.existing_terminal
+            else None
+        )
         priors = tuple(
             _prior_identity(
                 key,
@@ -242,6 +249,7 @@ def _plan_in_snapshot(
                 evidence_directory=evidence_directory,
             )
             for version in order[:-1]
+            if version != superseded_terminal
         )
         candidates.append(
             TerminalEvidenceCandidate(
@@ -249,6 +257,7 @@ def _plan_in_snapshot(
                 terminal=terminal,
                 activate_terminal=scope.existing_terminal is None,
                 priors=priors,
+                superseded_terminal=superseded_terminal,
             )
         )
     skipped.sort(key=lambda item: item.cohort_key)
@@ -359,6 +368,25 @@ def terminal_evidence_decisions(
                 strategy_version=strategy_version,
                 execution_version=terminal.execution_version,
                 replacement_execution_version=None,
+                decision_actor=decision_actor,
+                decision_basis=DECISION_BASIS_TERMINAL,
+                source_locator=str(terminal.source_path),
+                source_sha256=terminal.source_sha256,
+                source_timestamp=timestamp,
+            )
+        )
+    if candidate.superseded_terminal is not None:
+        decisions.append(
+            ExecutionLineageDecision(
+                decision_id=_decision_id(
+                    candidate.cohort_key, candidate.superseded_terminal, "ADVANCE"
+                ),
+                decision_type="SUPERSEDE",
+                lottery_type=lottery_type,
+                strategy_id=strategy_id,
+                strategy_version=strategy_version,
+                execution_version=candidate.superseded_terminal,
+                replacement_execution_version=terminal.execution_version,
                 decision_actor=decision_actor,
                 decision_basis=DECISION_BASIS_TERMINAL,
                 source_locator=str(terminal.source_path),

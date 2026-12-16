@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -19,9 +20,10 @@ import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
 try:
     from msa_stale_clones import lsof_status
@@ -34,11 +36,12 @@ _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 CloneFile = Callable[[Path, Path], None]
 PidChecker = Callable[[int], bool | None]
 LsofChecker = Callable[[Path], tuple[bool, str | None]]
-LsofStatusChecker = Callable[
-    [Sequence[Path], Path], dict[Path, tuple[bool | None, str | None]]
-]
+LsofStatusChecker = Callable[[Sequence[Path], Path], dict[Path, tuple[bool | None, str | None]]]
+LivenessEvidence = dict[str, str | int]
 FileSnapshot = tuple[int, int, int, int, int, int]
 _HOLDER_SUFFIX = ".holder.json"
+_TAIPEI = ZoneInfo("Asia/Taipei")
+_ORPHAN_MIN_AGE = timedelta(hours=24)
 
 
 @dataclass(slots=True)
@@ -438,7 +441,13 @@ def _holder_name(holder: str | None) -> str:
     return normalized or "UNKNOWN"
 
 
-def _holder_record(source_db: Path, holder: str, purpose: str | None) -> dict[str, Any]:
+def _holder_record(
+    source_db: Path,
+    holder: str,
+    purpose: str | None,
+    *,
+    owner_pid: int | None = None,
+) -> dict[str, Any]:
     change_counter, page_count, source_size = _sqlite_header_version(source_db)
     record: dict[str, Any] = {
         "holder": holder,
@@ -449,6 +458,10 @@ def _holder_record(source_db: Path, holder: str, purpose: str | None) -> dict[st
         "source_page_count": page_count,
         "source_size_bytes": source_size,
     }
+    if owner_pid is not None:
+        if owner_pid < 1:
+            raise ValueError("owner_pid must be a positive integer")
+        record["owner_pid"] = owner_pid
     if purpose is not None:
         record["purpose"] = purpose
     return record
@@ -689,6 +702,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         clone_file: CloneFile | None = None,
         holder: str | None = None,
         purpose: str | None = None,
+        owner_pid: int | None = None,
     ) -> None:
         self.source_db = Path(source_db)
         self.scratch_dir = Path(scratch_dir)
@@ -696,6 +710,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.clone_file = clone_file or _clonefile
         self.holder = _holder_name(holder)
         self.purpose = purpose
+        self.owner_pid = owner_pid
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
         self._source_snapshot: tuple[int, int, int, int, int, int] | None = None
@@ -788,7 +803,12 @@ class TemporaryApfsReadonlyScratchDbClone:
         self._holder_path = _holder_sidecar(self.path)
         self._holder_identity = _atomic_write_json(
             self._holder_path,
-            _holder_record(self.source_db, self.holder, self.purpose),
+            _holder_record(
+                self.source_db,
+                self.holder,
+                self.purpose,
+                owner_pid=self.owner_pid,
+            ),
         )
 
     def _verify_clone(self) -> None:
@@ -869,6 +889,7 @@ def _persistent_apfs_clone(
     *,
     holder: str,
     purpose: str | None,
+    owner_pid: int | None = None,
     clone_file: CloneFile | None = None,
 ) -> dict[str, object]:
     if not destination.is_absolute() or ".." in destination.parts:
@@ -884,6 +905,7 @@ def _persistent_apfs_clone(
         clone_file=clone_file,
         holder=holder,
         purpose=purpose,
+        owner_pid=owner_pid,
     )
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
@@ -935,6 +957,11 @@ def _record_from_sidecar(sidecar: Path) -> tuple[dict[str, Any] | None, str | No
     pid = value.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
         return None, "holder record has an invalid pid"
+    owner_pid = value.get("owner_pid")
+    if owner_pid is not None and (
+        not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid < 1
+    ):
+        return None, "holder record has an invalid owner_pid"
     if not Path(value["source_path"]).is_absolute():
         return None, "holder record source_path is not absolute"
     for key in ("source_change_counter", "source_page_count", "source_size_bytes"):
@@ -1050,17 +1077,231 @@ def _extra_sqlite_sidecar_error(clone_path: Path) -> str | None:
     return None
 
 
+def _aware_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
+def _holder_created_more_than_24_hours_ago(created_at: str, now: datetime) -> bool:
+    created = _aware_datetime(created_at)
+    return created is not None and now - created.astimezone(UTC) > _ORPHAN_MIN_AGE
+
+
+def _single_holder_component(holder: str) -> bool:
+    return (
+        bool(holder)
+        and holder not in {".", ".."}
+        and "\0" not in holder
+        and (os.sep not in holder and (os.altsep is None or os.altsep not in holder))
+    )
+
+
+def _run_guard_codes(holder: str) -> list[str]:
+    codes = [holder]
+    if len(holder) <= 9 or holder[-9] != "-" or not holder[-8:].isdigit():
+        return codes
+    try:
+        datetime.strptime(holder[-8:], "%Y%m%d")
+    except ValueError:
+        return codes
+    base_code = holder[:-9]
+    if base_code:
+        codes.append(base_code)
+    return codes
+
+
+def _run_guard_liveness_evidence(
+    holder: str,
+    created_at: str,
+    root: Path,
+    now: datetime,
+) -> tuple[list[LivenessEvidence], str | None]:
+    created = _aware_datetime(created_at)
+    if created is None:
+        return [], "holder created_at is not a timezone-aware timestamp"
+    if not _single_holder_component(holder):
+        return [], "holder is not a safe run-guard path component"
+    try:
+        metadata = root.lstat()
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], f"run-guard root cannot be checked: {exc}"
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        return [], "run-guard root is not a real directory"
+
+    first_day = created.astimezone(_TAIPEI).date()
+    last_day = now.astimezone(_TAIPEI).date()
+    if first_day > last_day:
+        return [], None
+    try:
+        run_guard_roots = list(root.iterdir())
+    except OSError as exc:
+        return [], f"run-guard root cannot be listed: {exc}"
+    for day_root in run_guard_roots:
+        if not day_root.name.startswith("run-guard-"):
+            continue
+        try:
+            guard_day = datetime.strptime(day_root.name.removeprefix("run-guard-"), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if guard_day < first_day or guard_day > last_day:
+            continue
+        for guard_code in _run_guard_codes(holder):
+            owner_path = day_root / guard_code / "owner.json"
+            release_path = day_root / guard_code / "RELEASED"
+            try:
+                owner_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return [], f"run-guard owner record cannot be checked: {exc}"
+            try:
+                release_path.lstat()
+            except FileNotFoundError:
+                if guard_code != holder:
+                    try:
+                        owner_value: object = json.loads(owner_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                        return [], f"run-guard owner record cannot be read: {exc}"
+                    if not isinstance(owner_value, dict):
+                        continue
+                    owner_record = cast(dict[str, object], owner_value)
+                    if owner_record.get("code") != guard_code:
+                        continue
+                return [
+                    {
+                        "source": "run_guard",
+                        "path": str(owner_path),
+                        "holder_code": guard_code,
+                    }
+                ], None
+            except OSError as exc:
+                return [], f"run-guard release marker cannot be checked: {exc}"
+    return [], None
+
+
+def _space_lease_liveness_evidence(
+    holder: str,
+    root: Path,
+    now: datetime,
+    pid_checker: PidChecker,
+) -> tuple[list[LivenessEvidence], str | None]:
+    if not _single_holder_component(holder):
+        return [], "holder is not a safe space-lease path component"
+    try:
+        root_metadata = root.lstat()
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], f"space-lease directory cannot be checked: {exc}"
+    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+        return [], "space-lease path is not a real directory"
+
+    lease_path = root / f"{holder}.json"
+    try:
+        lease_metadata = lease_path.lstat()
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return [], f"space lease cannot be checked: {exc}"
+    if stat.S_ISLNK(lease_metadata.st_mode) or not stat.S_ISREG(lease_metadata.st_mode):
+        return [], "space lease is not a regular, non-symlink file"
+    try:
+        raw_value: object = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return [], f"space lease cannot be read: {exc}"
+    if not isinstance(raw_value, dict):
+        return [], "space lease is not a JSON object"
+    lease = cast(dict[str, Any], raw_value)
+    need_gib = lease.get("need_gib")
+    created_at = _aware_datetime(lease.get("created_at"))
+    expires_at = _aware_datetime(lease.get("expires_at"))
+    lease_pid = lease.get("pid")
+    paths_value: object = lease.get("paths", [])
+    paths_are_strings = isinstance(paths_value, list) and all(
+        isinstance(path_value, str) for path_value in cast(list[object], paths_value)
+    )
+    if (
+        lease.get("code") != holder
+        or not isinstance(need_gib, (int, float))
+        or isinstance(need_gib, bool)
+        or not math.isfinite(need_gib)
+        or need_gib <= 0
+        or created_at is None
+        or expires_at is None
+        or (
+            lease_pid is not None
+            and (not isinstance(lease_pid, int) or isinstance(lease_pid, bool) or lease_pid < 1)
+        )
+        or not paths_are_strings
+    ):
+        return [], "space lease has invalid fields"
+    if expires_at.astimezone(UTC) <= now:
+        return [], None
+    if lease_pid is not None:
+        pid_status = pid_checker(lease_pid)
+        if pid_status is False:
+            return [], None
+        if pid_status is not True:
+            return [], "space-lease PID liveness could not be determined"
+    return [
+        {
+            "source": "space_lease",
+            "path": str(lease_path),
+            "holder": holder,
+        }
+    ], None
+
+
 def _holder_lifecycle_status(
-    record: dict[str, Any], pid_checker: PidChecker
-) -> str:
+    record: dict[str, Any],
+    pid_checker: PidChecker,
+    *,
+    run_guard_root: Path,
+    space_lease_root: Path,
+    now: datetime,
+) -> tuple[str, list[LivenessEvidence], list[str]]:
     if isinstance(record.get("released_at"), str):
-        return "RELEASED"
-    alive = pid_checker(int(record["pid"]))
-    if alive is True:
-        return "ACTIVE"
-    if alive is False:
-        return "ORPHAN"
-    return "UNKNOWN"
+        return "RELEASED", [], []
+
+    evidence: list[LivenessEvidence] = []
+    errors: list[str] = []
+    pid_unknown = False
+    for label in ("owner_pid", "pid"):
+        pid = record.get(label)
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            continue
+        alive = pid_checker(pid)
+        if alive is True:
+            evidence.append({"source": label, "pid": pid})
+        elif alive is None:
+            pid_unknown = True
+            errors.append(f"{label} liveness could not be determined")
+
+    run_guard_evidence, run_guard_error = _run_guard_liveness_evidence(
+        str(record["holder"]), str(record["created_at"]), run_guard_root, now
+    )
+    evidence.extend(run_guard_evidence)
+    if run_guard_error is not None:
+        errors.append(run_guard_error)
+    lease_evidence, lease_error = _space_lease_liveness_evidence(
+        str(record["holder"]), space_lease_root, now, pid_checker
+    )
+    evidence.extend(lease_evidence)
+    if lease_error is not None:
+        errors.append(lease_error)
+
+    if evidence:
+        return "ACTIVE", evidence, errors
+    if pid_unknown or errors:
+        return "UNKNOWN", [], errors
+    return "ORPHAN", [], []
 
 
 def _header_version_or_none(path: Path) -> tuple[int, int, int] | None:
@@ -1130,12 +1371,30 @@ def scan_holders(
     lsof_checker: LsofChecker | None = None,
     lsof_status_checker: LsofStatusChecker | None = None,
     delete_list_path: str | os.PathLike[str] | None = None,
+    run_guard_root: str | os.PathLike[str] | None = None,
+    space_lease_root: str | os.PathLike[str] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Inventory holder sidecars and legacy clone directories without deleting them."""
     root = _validate_holders_root(root_path)
     check_pid = pid_checker or _pid_alive
     check_lsof = lsof_checker or _lsof_clear
     check_lsof_status = lsof_status_checker or lsof_status
+    project_root = _canonical_project_root()
+    guard_root = (
+        Path(run_guard_root)
+        if run_guard_root is not None
+        else project_root / ".task-data" / "_scratch"
+    )
+    lease_root = (
+        Path(space_lease_root)
+        if space_lease_root is not None
+        else project_root / ".task-data" / "_scratch" / "space-leases"
+    )
+    observed_now = now or datetime.now(UTC)
+    if observed_now.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    observed_now = observed_now.astimezone(UTC)
     # The shared lsof helper creates its open sentinel under this validated scratch root.
     root_device = root.lstat().st_dev
     requested_list = Path(delete_list_path) if delete_list_path is not None else None
@@ -1165,29 +1424,29 @@ def scan_holders(
         version: dict[str, Any] | None = _record_version(record) if record is not None else None
         holder_value: str | None = None
         pid_value: int | None = None
+        owner_pid_value: int | None = None
         created_at: str | None = None
         released_at: str | None = None
+        liveness_evidence: list[LivenessEvidence] = []
         size_bytes = _clone_size(clone_path) if clone_exists else 0
         errors: list[str] = [record_error] if record_error is not None else []
 
         if record is not None:
             holder_value = str(record["holder"])
             pid_value = int(record["pid"])
+            owner_pid_raw = record.get("owner_pid")
+            owner_pid_value = int(owner_pid_raw) if isinstance(owner_pid_raw, int) else None
             created_at = str(record["created_at"])
             released_value = record.get("released_at")
             released_at = str(released_value) if isinstance(released_value, str) else None
-            if released_at is not None:
-                lifecycle_status = "RELEASED"
-            else:
-                alive = check_pid(pid_value)
-                if alive is True:
-                    lifecycle_status = "ACTIVE"
-                elif alive is False:
-                    lifecycle_status = "ORPHAN"
-                else:
-                    lifecycle_status = "UNKNOWN"
-                if alive is None:
-                    errors.append("pid liveness could not be determined")
+            lifecycle_status, liveness_evidence, liveness_errors = _holder_lifecycle_status(
+                record,
+                check_pid,
+                run_guard_root=guard_root,
+                space_lease_root=lease_root,
+                now=observed_now,
+            )
+            errors.extend(liveness_errors)
             if clone_exists:
                 try:
                     source_path = Path(str(record["source_path"]))
@@ -1214,8 +1473,15 @@ def scan_holders(
         open_reasons: list[str] = []
         clone_snapshot: FileSnapshot | None = None
         holder_snapshot: FileSnapshot | None = None
+        orphan_old_enough = (
+            lifecycle_status == "ORPHAN"
+            and created_at is not None
+            and (_holder_created_more_than_24_hours_ago(created_at, observed_now))
+        )
+        if lifecycle_status == "ORPHAN" and not orphan_old_enough:
+            errors.append("ORPHAN holder is not older than 24 hours; not eligible for deletion")
         eligible = (
-            lifecycle_status in {"ORPHAN", "RELEASED"}
+            (lifecycle_status == "RELEASED" or orphan_old_enough)
             and clone_exists
             and record is not None
         )
@@ -1253,10 +1519,12 @@ def scan_holders(
             "holder_path": str(sidecar),
             "holder": holder_value,
             "pid": pid_value,
+            "owner_pid": owner_pid_value,
             "created_at": created_at,
             "released_at": released_at,
             "status": status,
             "lifecycle_status": lifecycle_status,
+            "liveness_evidence": liveness_evidence,
             "version_status": version_status,
             "source_version": version,
             "clone_size_bytes": size_bytes,
@@ -1295,16 +1563,12 @@ def scan_holders(
         ]
         observation_error: str | None = None
         try:
-            raw_observations: object = cast(
-                object, check_lsof_status(observation_paths, root)
-            )
+            raw_observations: object = cast(object, check_lsof_status(observation_paths, root))
             if not isinstance(raw_observations, dict):
                 observations: dict[Path, tuple[bool | None, str | None]] = {}
                 observation_error = "正向哨兵觀察結果不是路徑對照表"
             else:
-                observations = cast(
-                    dict[Path, tuple[bool | None, str | None]], raw_observations
-                )
+                observations = cast(dict[Path, tuple[bool | None, str | None]], raw_observations)
             if observation_error is None and set(observations) != set(observation_paths):
                 observation_error = "正向哨兵觀察結果缺漏或含有額外路徑"
         except Exception as exc:
@@ -1318,9 +1582,7 @@ def scan_holders(
             else:
                 for asset in (candidate.clone_path, candidate.holder_path):
                     raw_observation_value: object = cast(object, observations[asset])
-                    raw_observation_tuple = cast(
-                        tuple[object, ...], raw_observation_value
-                    )
+                    raw_observation_tuple = cast(tuple[object, ...], raw_observation_value)
                     if (
                         not isinstance(raw_observation_value, tuple)
                         or len(raw_observation_tuple) != 2
@@ -1336,24 +1598,19 @@ def scan_holders(
                             + (f" (PID {detail})" if detail else "")
                         )
                     elif opened is not False or detail_value is not None:
-                        reasons.append(
-                            detail or f"正向哨兵無法確認檔案已關閉: {asset}"
-                        )
+                        reasons.append(detail or f"正向哨兵無法確認檔案已關閉: {asset}")
 
             clone_after, clone_after_error = _regular_file_snapshot(candidate.clone_path)
             holder_after, holder_after_error = _regular_file_snapshot(candidate.holder_path)
             if clone_after_error is not None:
                 reasons.append(clone_after_error)
             elif clone_after != candidate.clone_snapshot:
-                reasons.append(
-                    f"clone 在觀察前後狀態不同; 整組保留: {candidate.clone_path}"
-                )
+                reasons.append(f"clone 在觀察前後狀態不同; 整組保留: {candidate.clone_path}")
             if holder_after_error is not None:
                 reasons.append(holder_after_error)
             elif holder_after != candidate.holder_snapshot:
                 reasons.append(
-                    "holder record 在觀察前後狀態不同; "
-                    f"整組保留: {candidate.holder_path}"
+                    f"holder record 在觀察前後狀態不同; 整組保留: {candidate.holder_path}"
                 )
             sidecar_error = _extra_sqlite_sidecar_error(candidate.clone_path)
             if sidecar_error is not None:
@@ -1363,11 +1620,16 @@ def scan_holders(
             if current_record_error is not None or current_record != candidate.record:
                 reasons.append(
                     current_record_error
-                    or "holder record 在觀察前後內容不同; "
-                    f"整組保留: {candidate.holder_path}"
+                    or f"holder record 在觀察前後內容不同; 整組保留: {candidate.holder_path}"
                 )
             elif current_record is not None:
-                current_lifecycle = _holder_lifecycle_status(current_record, check_pid)
+                current_lifecycle, _current_evidence, _current_errors = _holder_lifecycle_status(
+                    current_record,
+                    check_pid,
+                    run_guard_root=guard_root,
+                    space_lease_root=lease_root,
+                    now=observed_now,
+                )
                 if current_lifecycle != candidate.lifecycle_status:
                     reasons.append(
                         "holder 狀態在觀察前後不同; 整組保留: "
@@ -1498,8 +1760,7 @@ def _holders_table(report: dict[str, Any]) -> str:
         holder = (holder_value or "-")[:29]
         pid = str(pid_value or "-")
         rows.append(
-            f"{status_value:10}  {version:13}  {holder:29}  {pid:8}  "
-            f"{size_bytes:10}  {path}"
+            f"{status_value:10}  {version:13}  {holder:29}  {pid:8}  {size_bytes:10}  {path}"
         )
     delete_list_path = cast(str, report["delete_list_path"])
     delete_list = cast(list[str], report["delete_list"])
@@ -1507,9 +1768,31 @@ def _holders_table(report: dict[str, Any]) -> str:
     return "\n".join(rows)
 
 
-def _clone_cli(source: Path, destination: Path, holder: str, purpose: str | None) -> int:
+def _positive_pid(value: str) -> int:
     try:
-        result = _persistent_apfs_clone(source, destination, holder=holder, purpose=purpose)
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive PID") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive PID")
+    return parsed
+
+
+def _clone_cli(
+    source: Path,
+    destination: Path,
+    holder: str,
+    purpose: str | None,
+    owner_pid: int | None = None,
+) -> int:
+    try:
+        result = _persistent_apfs_clone(
+            source,
+            destination,
+            holder=holder,
+            purpose=purpose,
+            owner_pid=owner_pid,
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"created": False, "error": str(exc)}, ensure_ascii=False))
         return 2
@@ -1533,8 +1816,8 @@ def _release_cli(clone_path: Path, holder: str) -> int:
             raise ValueError(
                 f"holder mismatch: recorded={record['holder']!r}, requested={holder!r}"
             )
-        record["released_at"] = datetime.now(UTC).isoformat(timespec="seconds").replace(
-            "+00:00", "Z"
+        record["released_at"] = (
+            datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         )
         _atomic_write_json(sidecar, record, replace=True)
     except (OSError, ValueError) as exc:
@@ -1547,8 +1830,7 @@ def _release_cli(clone_path: Path, holder: str) -> int:
     print("RELEASED; files were not deleted.")
     print("Owner preview commands:")
     print(
-        f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
-        f"{shlex.quote(str(clone_path))}"
+        f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} {shlex.quote(str(clone_path))}"
     )
     print(
         f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
@@ -1639,6 +1921,7 @@ def main(argv: list[str] | None = None) -> int:
     clone_parser.add_argument("--dest", type=Path, required=True)
     clone_parser.add_argument("--holder", required=True)
     clone_parser.add_argument("--purpose")
+    clone_parser.add_argument("--owner-pid", type=_positive_pid)
     holders_parser = subparsers.add_parser(
         "holders", help="inventory holder records and old clones"
     )
@@ -1653,7 +1936,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return _check_cli(args.source, args.dest)
     if args.command == "clone":
-        return _clone_cli(args.source, args.dest, args.holder, args.purpose)
+        return _clone_cli(args.source, args.dest, args.holder, args.purpose, args.owner_pid)
     if args.command == "holders":
         try:
             report = scan_holders(args.root, delete_list_path=args.delete_list)

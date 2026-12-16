@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import os
 import plistlib
 import sqlite3
@@ -150,11 +151,236 @@ def test_classification_precedence_and_rebuildable_cache(tmp_path: Path) -> None
     )
 
 
+def test_ignored_reference_source_only_suppresses_its_own_reference(
+    tmp_path: Path,
+) -> None:
+    ignored_source = str(tmp_path / "cleanup-candidates.txt")
+    ordinary_source = str(tmp_path / "task-report.md")
+    arguments: dict[str, Any] = {
+        "path": str(tmp_path / "old-task"),
+        "root_path": str(tmp_path),
+        "private_bytes": archive.MIB + 1,
+        "latest_mtime_ns": 1,
+        "opened": False,
+        "protected_by": None,
+        "references": [ignored_source],
+        "cache_only": False,
+        "snapshot_commit": None,
+        "cutoff_ns": 10,
+    }
+
+    baseline = archive.classify_record(**arguments)
+    assert baseline == ("REFERENCED", f"path appears in {ignored_source}")
+    assert archive.classify_record(
+        **arguments, ignored_reference_sources=[ignored_source]
+    ) == (
+        "REFERENCED_BY_IGNORED_SOURCE",
+        f"path appears only in ignored reference sources: {ignored_source}",
+    )
+    arguments["opened"] = True
+    assert archive.classify_record(
+        **arguments, ignored_reference_sources=[ignored_source]
+    )[0] == "ACTIVE"
+    arguments["opened"] = False
+
+    arguments["references"] = [ignored_source, ordinary_source]
+    assert archive.classify_record(
+        **arguments, ignored_reference_sources=[ignored_source]
+    ) == (
+        "REFERENCED",
+        f"path appears in {ignored_source}, {ordinary_source}",
+    )
+    assert archive.classify_record(**arguments) == (
+        "REFERENCED",
+        f"path appears in {ignored_source}, {ordinary_source}",
+    )
+
+
+def test_ignore_reference_source_cli_option_repeats_for_classify_and_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ignored_sources = [tmp_path / "cleanup.txt", tmp_path / "task-report.md"]
+    captured: dict[str, Sequence[str | Path]] = {}
+
+    def fake_classify_roots(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args
+        captured["classify"] = kwargs["ignore_reference_sources"]
+        return {}
+
+    def fake_recheck_selection(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args
+        captured["recheck"] = kwargs["ignore_reference_sources"]
+        return {"passed_count": 1, "blocked_count": 0}
+
+    monkeypatch.setattr(archive, "classify_roots", fake_classify_roots)
+    monkeypatch.setattr(archive, "recheck_selection", fake_recheck_selection)
+    common_flags = [
+        "--ignore-reference-source",
+        str(ignored_sources[0]),
+        "--ignore-reference-source",
+        str(ignored_sources[1]),
+    ]
+
+    classify_result = archive.main(
+        [
+            "--output-dir",
+            str(tmp_path / "output"),
+            "classify",
+            str(tmp_path / ".task-data"),
+            "--repo",
+            str(tmp_path),
+            "--protected-file",
+            str(tmp_path / "protected.txt"),
+            "--launch-agents-dir",
+            "",
+            "--replay-db",
+            str(tmp_path / "replay.sqlite3"),
+            *common_flags,
+        ]
+    )
+    recheck_result = archive.main(
+        [
+            "--output-dir",
+            str(tmp_path / "output"),
+            "recheck",
+            "--batch",
+            str(tmp_path / "batch.json"),
+            "--index",
+            str(tmp_path / "index.json"),
+            "--repo",
+            str(tmp_path),
+            "--protected-file",
+            str(tmp_path / "protected.txt"),
+            "--launch-agents-dir",
+            "",
+            "--replay-db",
+            str(tmp_path / "replay.sqlite3"),
+            *common_flags,
+        ]
+    )
+
+    assert classify_result == 0
+    assert recheck_result == 0
+    expected_sources = [str(path) for path in ignored_sources]
+    assert captured == {"classify": expected_sources, "recheck": expected_sources}
+
+
 def test_reference_matcher_requires_path_boundaries(tmp_path: Path) -> None:
     target = str(tmp_path / "old task")
     matcher = archive.ReferenceMatcher({target: {target}})
     assert matcher.search(f'path = "{target}/result.json";') == {target}
     assert matcher.search(f'path = "{target}-copy";') == set()
+
+
+def test_classify_index_bytes_are_unchanged_when_ignore_option_is_omitted_or_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _disable_real_space_checks(monkeypatch)
+    repo = tmp_path / "project"
+    root = repo / ".task-data"
+    candidate = root / "20261101"
+    candidate.mkdir(parents=True)
+    (candidate / "payload.txt").write_text("same input\n", encoding="utf-8")
+    source_root = repo / "src"
+    source_root.mkdir(parents=True)
+    source = source_root / "reference.py"
+    source.write_text("", encoding="utf-8")
+    for name in ("tools", "config", "scripts", ".github", "data/databases"):
+        (repo / name).mkdir(parents=True, exist_ok=True)
+    protected_file = repo / "tools/protected_paths.txt"
+    protected_file.write_text("", encoding="utf-8")
+    stale_ns = 1_790_000_000_000_000_000
+    os.utime(candidate / "payload.txt", ns=(stale_ns, stale_ns))
+    os.utime(candidate, ns=(stale_ns, stale_ns))
+    now_ns = 1_800_000_000_000_000_000
+
+    class FixedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> FixedDateTime:
+            return cls(2026, 12, 16, 12, tzinfo=tz or dt.UTC)
+
+    monkeypatch.setattr(archive.dt, "datetime", FixedDateTime)
+
+    def fake_scan(path: Path, *, space_check: Any = None) -> dict[str, Any]:
+        del space_check
+        return {
+            "errors": 0,
+            "items": [
+                {
+                    "path": str(path),
+                    "kind": "directory",
+                    "is_root": True,
+                    "private_bytes": archive.MIB + 1,
+                    "logical_bytes": 12,
+                }
+            ],
+        }
+
+    def fake_references(
+        records: Sequence[Mapping[str, Any]],
+        *,
+        repo: Path,
+        launch_agents_dir: Path | None,
+        replay_db: Path | None,
+        excluded_scratch_roots: Sequence[Path] = (),
+        now_ns: int | None = None,
+    ) -> dict[str, list[str]]:
+        del repo, launch_agents_dir, replay_db, excluded_scratch_roots, now_ns
+        return {str(records[0]["path"]): [str(source)]}
+
+    monkeypatch.setattr(archive, "scan_root", fake_scan)
+    def no_worktrees(_repo: Path) -> list[Path]:
+        return []
+
+    def no_open_handles(
+        _root: Path, _candidates: Sequence[Path], lsof: str = "lsof"
+    ) -> set[str]:
+        del lsof
+        return set()
+
+    def no_snapshot(_path: Path, _repo: Path) -> str | None:
+        return None
+
+    monkeypatch.setattr(archive, "_worktree_paths", no_worktrees)
+    monkeypatch.setattr(archive, "_lsof_open_candidates", no_open_handles)
+    monkeypatch.setattr(archive, "_snapshot_commit", no_snapshot)
+    monkeypatch.setattr(archive, "collect_reference_matches", fake_references)
+
+    omitted_dir = tmp_path / "omitted"
+    empty_dir = tmp_path / "empty"
+
+    def classify(
+        output_dir: Path, *, ignored_sources: Sequence[Path] | None = None
+    ) -> None:
+        if ignored_sources is None:
+            archive.classify_roots(
+                [root],
+                repo=repo,
+                output_dir=output_dir,
+                protected_file=protected_file,
+                launch_agents_dir=None,
+                replay_db=None,
+                now_ns=now_ns,
+            )
+        else:
+            archive.classify_roots(
+                [root],
+                repo=repo,
+                output_dir=output_dir,
+                protected_file=protected_file,
+                launch_agents_dir=None,
+                replay_db=None,
+                now_ns=now_ns,
+                ignore_reference_sources=ignored_sources,
+            )
+
+    classify(omitted_dir)
+    classify(empty_dir, ignored_sources=[])
+
+    assert (omitted_dir / "index.json").read_bytes() == (empty_dir / "index.json").read_bytes()
+    saved = archive.load_index(omitted_dir / "index.json")
+    assert "ignored_reference_sources" not in saved
+    assert saved["records"][0]["category"] == "REFERENCED"
 
 
 def test_only_scoped_candidates_are_classified_and_references_are_found(
@@ -314,13 +540,17 @@ def test_only_scoped_candidates_are_classified_and_references_are_found(
         replay_db=replay_db,
         lsof=str(lsof),
         now_ns=now_ns,
+        ignore_reference_sources=[next_round / "owner-not-prompt-named.txt"],
     )
     by_path = archive.record_map(index)
     assert by_path[str(paths["20261102"])]["category"] == "REFERENCED"
     assert by_path[str(paths["20261103"])]["category"] == "REFERENCED"
     assert by_path[str(paths["20261104"])]["category"] == "REFERENCED"
     assert by_path[str(paths["20261105"])]["category"] == "REFERENCED"
-    assert by_path[str(paths["20261106"])]["category"] == "REFERENCED"
+    assert by_path[str(paths["20261106"])]["category"] == "REFERENCED_BY_IGNORED_SOURCE"
+    assert index["ignored_reference_sources"] == {
+        str(next_round / "owner-not-prompt-named.txt"): [str(paths["20261106"])]
+    }
     assert by_path[str(paths["20261107"])]["category"] == "ACTIVE"
     assert by_path[str(paths["20261108"])]["category"] == "CLONE_ONLY"
     assert by_path[str(paths["20261110"])]["category"] == "REFERENCED"
@@ -356,8 +586,13 @@ def test_5gib_boundary_and_oversize_blocking(tmp_path: Path) -> None:
         "private_bytes": 5 * archive.GIB + 1,
     }
     records = [second, first, third, oversized]
-    plans = archive.make_batch_plan(records, tmp_path / "scratch")
+    plans = archive.make_batch_plan(
+        records,
+        tmp_path / "scratch",
+        batch_name_prefix="MSATASKDATA-20261216 AR2R task-data archive",
+    )
     assert len(plans) == 2
+    assert plans[0]["batch_name"].startswith("MSATASKDATA-20261216 AR2R")
     assert plans[0]["planned_private_bytes"] == 5 * archive.GIB
     assert plans[0]["paths"] == [first["path"], second["path"]]
     assert plans[1]["planned_private_bytes"] == 1
@@ -383,7 +618,7 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
         source.mkdir(parents=True)
         (source / "records.bin").write_bytes(payload)
     records = [
-        _make_record(unique, "UNIQUE", 4 * archive.GIB),
+        _make_record(unique, "REFERENCED_BY_IGNORED_SOURCE", 4 * archive.GIB),
         _make_record(regenerable, "REGENERABLE", 2 * archive.GIB),
     ]
     plans = archive.make_batch_plan(records, output)
@@ -413,6 +648,8 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
         record = saved[str(source)]
         assert record["verify_status"] == "PASS"
         assert record["upload_status"] == "VERIFIED"
+        if source == unique:
+            assert record["category"] == "REFERENCED_BY_IGNORED_SOURCE"
         assert record["stream_bytes"] > 0
         assert len(record["sha256"]) == 64
         assert record["file_count"] == 1
@@ -727,7 +964,13 @@ def test_delete_recheck_requires_fresh_evidence_and_blocks_new_references(
         replay_db=tmp_path / "replay.sqlite3",
     )
     assert report["passed_count"] == 1
-    references[str(source)] = [str(tmp_path / "next-round/selection.txt")]
+    ignored_source = tmp_path / "cleanup-candidates.txt"
+    ordinary_source = tmp_path / "completed-task-report.md"
+    references[str(source)] = [str(ignored_source)]
+    updated_index = archive.load_index(index_path)
+    updated_index["records"][0]["category"] = "REFERENCED_BY_IGNORED_SOURCE"
+    updated_index["ignored_reference_sources"] = {str(ignored_source): [str(source)]}
+    archive.write_json(index_path, updated_index)
     report = archive.recheck_selection(
         selection,
         index_path=index_path,
@@ -736,10 +979,35 @@ def test_delete_recheck_requires_fresh_evidence_and_blocks_new_references(
         protected_file=protected_file,
         launch_agents_dir=None,
         replay_db=tmp_path / "replay.sqlite3",
+        ignore_reference_sources=[ignored_source],
+    )
+    assert report["passed_count"] == 1
+    assert report["ignored_reference_sources"] == {str(ignored_source): [str(source)]}
+    allowed_list = archive.delete_lists(
+        ["REFERENCED_BY_IGNORED_SOURCE"],
+        batch_path=selection,
+        index_path=index_path,
+        output_dir=output,
+    )
+    assert allowed_list[0].read_text(encoding="utf-8") == f"{source}\n"
+
+    references[str(source)] = [str(ignored_source), str(ordinary_source)]
+    report = archive.recheck_selection(
+        selection,
+        index_path=index_path,
+        output_dir=output,
+        repo=repo,
+        protected_file=protected_file,
+        launch_agents_dir=None,
+        replay_db=tmp_path / "replay.sqlite3",
+        ignore_reference_sources=[ignored_source],
     )
     assert report["blocked_count"] == 1
     blocked_list = archive.delete_lists(
-        ["UNIQUE"], batch_path=selection, index_path=index_path, output_dir=output
+        ["REFERENCED_BY_IGNORED_SOURCE"],
+        batch_path=selection,
+        index_path=index_path,
+        output_dir=output,
     )
     assert blocked_list[0].read_text(encoding="utf-8") == ""
 

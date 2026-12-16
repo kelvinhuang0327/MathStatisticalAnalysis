@@ -24,6 +24,14 @@ def binding(sid: str, history: int = 1) -> Any:
     )
 
 
+def versioned_binding(sid: str, version: str, history: int = 1) -> Any:
+    return SimpleNamespace(
+        strategy=SimpleNamespace(
+            strategy_id=sid, strategy_version=version, min_history=history
+        )
+    )
+
+
 def sample() -> dict[str, Any]:
     start = date(2026, 2, 22)
     return {
@@ -252,7 +260,9 @@ def test_real_inventory_all_layouts_have_pairs() -> None:
     bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
     result = planner.plan(sample(), bindings, accounts, 115000005)
     ids = [entry["strategy_id"] for entry in result["results"]]
-    assert len(ids) == len(bindings) == len(set(ids))
+    assert len(ids) == result["plannable_inventory_count"] == len(set(ids))
+    assert result["source_inventory_count"] == len(bindings)
+    assert result["policy_excluded_count"] == 2
     layouts = {sid for sid in ids if sid.endswith("_layout")}
     assert {pair["layout_strategy_id"] for pair in result["pairs"]} == layouts
     assert all(pair.get("status") != "UNKNOWN" for pair in result["pairs"])
@@ -312,6 +322,13 @@ def test_cli_plans_without_database_or_network(
         planner.main()
     assert exc.value.code == 2
     assert "duplicate JSON key" in capsys.readouterr().err
+    stale_payload = sample()
+    stale_payload["execution_version"] = "stale-execution"
+    file.write_text(json.dumps(stale_payload), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        planner.main()
+    assert exc.value.code == 2
+    assert "does not match the current replay implementation" in capsys.readouterr().err
 
 
 def test_scope_summary_reconciles_layout_cross_dimension_and_batches() -> None:
@@ -451,3 +468,144 @@ def test_scope_summary_rejects_nonconserving_plan() -> None:
     result["scheduled_cells"] += 1
     with pytest.raises(ValueError, match="pending cells and batch targets"):
         planner.scope_summary(result, payload)
+
+
+@pytest.mark.parametrize(
+    "target_ids,expected_excluded",
+    [
+        (
+            [
+                "legacy_biglotto__evolution_engine__3df019c31ce4",
+                "legacy_biglotto__evolution_engine__3df019c31ce4_layout",
+            ],
+            2,
+        ),
+        (["legacy_biglotto__evolution_engine__3df019c31ce4"], 1),
+        (["legacy_biglotto__evolution_engine__3df019c31ce4_layout"], 1),
+        ([], 0),
+    ],
+)
+def test_policy_exclusion_is_exact_and_conserves_inventory(
+    target_ids: list[str], expected_excluded: int
+) -> None:
+    parent_id = "legacy_biglotto__evolution_engine__3df019c31ce4"
+    layout_id = f"{parent_id}_layout"
+    gum_id = "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0"
+    near_match_id = f"{parent_id}_candidate"
+    target_versions = {
+        parent_id: "v0.5",
+        layout_id: "v0.5+layout_v1",
+    }
+    items = tuple(
+        [
+            versioned_binding(sid, target_versions[sid])
+            for sid in target_ids
+        ]
+        + [binding(gum_id), binding(near_match_id)]
+    )
+    accounts: dict[str, Any] = {item.strategy.strategy_id: {} for item in items}
+    if layout_id in accounts:
+        accounts[layout_id] = {"parent_strategy_id": parent_id}
+
+    payload = sample()
+    result = planner.plan(payload, items, accounts, 115000005)
+    summary = planner.scope_summary(result, payload)
+    expected_ids = set(target_ids)
+
+    assert result["source_inventory_count"] == len(items)
+    assert result["policy_excluded_count"] == expected_excluded
+    assert result["plannable_inventory_count"] == len(items) - expected_excluded
+    assert result["inventory_count"] == result["plannable_inventory_count"]
+    assert {item["strategy_id"] for item in result["policy_exclusions"]} == expected_ids
+    assert {item["strategy_version"] for item in result["policy_exclusions"]} == {
+        target_versions[sid] for sid in target_ids
+    }
+    assert not ({row["strategy_id"] for row in result["results"]} & expected_ids)
+    assert not (
+        {
+            batch["strategy_id"]
+            for group in result["batches"].values()
+            for batch in group
+        }
+        & expected_ids
+    )
+    assert not (
+        {
+            value
+            for pair in result["pairs"]
+            for value in (pair.get("parent_strategy_id"), pair.get("layout_strategy_id"))
+            if value
+        }
+        & expected_ids
+    )
+    assert summary["strategy_inventory"]["source_strategy_bindings"] == len(items)
+    assert summary["strategy_inventory"]["policy_excluded_strategy_versions"] == expected_excluded
+    assert (
+        summary["strategy_inventory"]["plannable_strategy_versions"]
+        == len(items) - expected_excluded
+    )
+    assert summary["strategy_inventory"]["policy_counts_reconcile"] is True
+    assert summary["policy_exclusions"]["count"] == expected_excluded
+    assert summary["policy_exclusions"]["excluded_ids_absent_from_plan_batches_and_pairs"] is True
+
+
+def test_policy_exclusion_keeps_non_target_plan_and_schedule_unchanged() -> None:
+    parent_id = "legacy_biglotto__evolution_engine__3df019c31ce4"
+    layout_id = f"{parent_id}_layout"
+    gum_id = "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0"
+    near_match_id = f"{parent_id}_candidate"
+    items = (
+        versioned_binding(parent_id, "v0.5"),
+        versioned_binding(layout_id, "v0.5+layout_v1"),
+        binding(gum_id),
+        binding(near_match_id),
+    )
+    accounts: dict[str, Any] = {item.strategy.strategy_id: {} for item in items}
+    accounts[layout_id] = {"parent_strategy_id": parent_id}
+    payload = sample()
+
+    with_policy = planner.plan(payload, items, accounts, 115000005)
+    non_target_items = (binding(gum_id), binding(near_match_id))
+    without_targets = planner.plan(
+        payload,
+        non_target_items,
+        {gum_id: {}, near_match_id: {}},
+        115000005,
+    )
+
+    assert with_policy["results"] == without_targets["results"]
+    assert with_policy["batches"] == without_targets["batches"]
+    assert with_policy["scheduled_cells"] == without_targets["scheduled_cells"] == 8
+
+
+def test_policy_exclusion_ignores_history_and_incomplete_evidence() -> None:
+    parent_id = "legacy_biglotto__evolution_engine__3df019c31ce4"
+    layout_id = f"{parent_id}_layout"
+    gum_id = "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0"
+    items = (binding(parent_id), binding(layout_id), binding(gum_id))
+    accounts: dict[str, Any] = {item.strategy.strategy_id: {} for item in items}
+    accounts[layout_id] = {"parent_strategy_id": parent_id}
+    payload = sample()
+    payload["completed"] = [key(parent_id, "115000002")]
+    payload["failed"] = [key(layout_id, "115000003")]
+
+    result = planner.plan(payload, items, accounts, 115000005)
+    summary = planner.scope_summary(result, payload)
+
+    assert result["policy_excluded_count"] == 2
+    assert {row["strategy_id"] for row in result["results"]} == {gum_id}
+    observed = summary["input_evidence"][
+        "observed_evidence_rows_not_equivalent_to_current_plan_cells"
+    ]
+    assert observed == {
+        "completed": 1,
+        "in_flight": 0,
+        "failed": 1,
+    }
+
+    payload["evidence_complete"] = False
+    result = planner.plan(payload, items, accounts, 115000005)
+    summary = planner.scope_summary(result, payload)
+    assert result["policy_excluded_count"] == 2
+    assert {row["strategy_id"] for row in result["results"]} == {gum_id}
+    assert summary["strategy_inventory"]["policy_counts_reconcile"] is True

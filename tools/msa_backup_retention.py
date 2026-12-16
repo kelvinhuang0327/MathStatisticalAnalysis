@@ -674,6 +674,32 @@ def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
     return tuple(names)
 
 
+# macOS lsof 4.91 prints the entire -v banner on stderr. Match the full reply,
+# including the final line, so truncation between fields cannot look successful.
+_MACOS_LSOF_VERSION = re.compile(
+    "lsof version information:\n"
+    r"    revision: (4\.91)\n"
+    r"    latest revision: ftp://lsof\.itap\.purdue\.edu/pub/tools/unix/lsof/\n"
+    r"    latest FAQ: ftp://lsof\.itap\.purdue\.edu/pub/tools/unix/lsof/FAQ\n"
+    r"    latest man page: ftp://lsof\.itap\.purdue\.edu/pub/tools/unix/lsof/lsof_man\n"
+    "    configuration info: libproc-based\n"
+    "    Anyone can list all files.\n"
+    "    /dev warnings are disabled.\n"
+    "    Kernel ID check is disabled.\n"
+)
+
+
+def _parse_lsof_version(stdout: str, stderr: str) -> str | None:
+    """Recognize a single version stream. The banner says nothing about query coverage."""
+    if bool(stdout) == bool(stderr) or len((stdout or stderr).encode("utf-8")) > 4096:
+        return None
+    if stdout:
+        match = re.fullmatch(r"lsof version ([0-9]+(?:\.[0-9]+)+)\n?", stdout)
+    else:
+        match = _MACOS_LSOF_VERSION.fullmatch(stderr)
+    return match.group(1) if match else None
+
+
 def _identity_is_unchanged(path: Path, identity: _FileIdentity) -> bool:
     try:
         info = path.lstat()
@@ -725,16 +751,10 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
             timeout=15,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        version = _parse_lsof_version(version_result.stdout, version_result.stderr)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return f"lsof 版本無法核實（{type(exc).__name__}），不處理"
-    version = version_result.stdout.strip()
-    if (
-        version_result.returncode != 0
-        or version_result.stderr.strip()
-        or len(version.encode("utf-8", errors="replace")) > 4096
-        or not version
-        or version_result.args != version_argv
-    ):
+    if version_result.returncode != 0 or version is None or version_result.args != version_argv:
         return "lsof 工具版本或版本輸出不完整，無法核實占用狀態，不處理"
 
     argv = [lsof, "-nP", "-F0pfn", "--", str(target)]

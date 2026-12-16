@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
+import ssl
 import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 import tools.msa_sync_draws as sync
@@ -23,6 +26,7 @@ from lottolab.application.holdout.promotion import (
     visible_history,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.official_draw_sync import OfficialDraw
 from lottolab.infrastructure.persistence.draw_schema import LocalDataPaths, initialize_schema
 from lottolab.infrastructure.persistence.repositories import (
     SQLiteDrawDataRepository,
@@ -78,6 +82,20 @@ def _target(directory: Path) -> Path:
 
 def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _ssl_verification_error(verify_message: str) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED")
+    error.verify_message = verify_message
+    return error
+
+
+def _fake_page_urlopen(*_args: object, **_kwargs: object) -> io.BytesIO:
+    return io.BytesIO(b"page")
+
+
+def _empty_official_page(_source: str) -> dict[LotteryType, OfficialDraw]:
+    return {}
 
 
 def _keys(path: Path) -> set[tuple[str, str]]:
@@ -145,6 +163,62 @@ def test_official_preview_cli_on_database_copy(
     assert sync.main() == 0
     assert _digest(target) == before
     assert "DAILY_539: 4 new draws" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("transport_error", "expected_message"),
+    [
+        pytest.param(
+            URLError(
+                _ssl_verification_error(
+                    "CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate"
+                )
+            ),
+            "TLS 憑證驗證失敗",
+            id="tls-certificate-verification",
+        ),
+        pytest.param(
+            OSError("network down"),
+            "official Taiwan Lottery API is unavailable",
+            id="generic-connection-failure",
+        ),
+    ],
+)
+def test_official_cli_reports_provider_failures_and_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    transport_error: Exception,
+    expected_message: str,
+) -> None:
+    target = _target(tmp_path / "copy")
+    monkeypatch.setattr(sync, "_project_root", lambda: tmp_path / "project")
+    monkeypatch.setattr(sync, "urlopen", _fake_page_urlopen)
+    monkeypatch.setattr(sync, "parse_official_result_page", _empty_official_page)
+
+    def fail_transport(_url: str) -> bytes:
+        raise transport_error
+
+    monkeypatch.setattr(
+        sync,
+        "TaiwanLotteryDrawProvider",
+        lambda: TaiwanLotteryDrawProvider(transport=fail_transport),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "msa_sync_draws.py",
+            "--official",
+            "--database",
+            str(target),
+            "--as-of",
+            AS_OF.isoformat(),
+        ],
+    )
+
+    assert sync.main() == 1
+    assert expected_message in capsys.readouterr().err
 
 
 def test_offline_fixture_can_never_write(tmp_path: Path) -> None:

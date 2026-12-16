@@ -438,6 +438,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "unknown",
         "failed_count",
         "not_eligible_count",
+        "warmup_excluded_count",
         "rate",
         "baseline",
         "delta",

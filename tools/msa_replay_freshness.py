@@ -79,10 +79,19 @@ def _round_trip(value: Any) -> Any:
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise InputError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def _read_json(path: Path, label: str) -> tuple[Any, Source]:
     resolved = path.resolve(strict=True)
     raw = resolved.read_bytes()
-    value = _round_trip(json.loads(raw))
+    value = _round_trip(json.loads(raw, object_pairs_hook=_unique_pairs))
     source = Source(
         label=label,
         path=str(resolved),
@@ -144,9 +153,7 @@ def _identity(raw: JsonObject, *, lottery_fallback: str | None = None) -> Identi
     strategy_id = _string(raw.get("strategy_id"))
     strategy_version = _string(raw.get("strategy_version"))
     execution_version = _string(raw.get("execution_version"))
-    data_identity = _string(raw.get("data_identity")) or _string(
-        raw.get("dataset_identity")
-    )
+    data_identity = _string(raw.get("data_identity")) or _string(raw.get("dataset_identity"))
     run_id = _string(raw.get("run_id"))
     window = _string(raw.get("window"))
     ticket_count = _nonnegative_int(raw.get("ticket_count"))
@@ -209,12 +216,8 @@ def _parse_delivery_status(
         bases.add(base)
         values: JsonObject = {
             "formal_cell_count": _nonnegative_int(row.get("formal_cell_count")),
-            "active_complete_cell_count": _nonnegative_int(
-                row.get("active_complete_cell_count")
-            ),
-            "execution_version_count": _nonnegative_int(
-                row.get("execution_version_count")
-            ),
+            "active_complete_cell_count": _nonnegative_int(row.get("active_complete_cell_count")),
+            "execution_version_count": _nonnegative_int(row.get("execution_version_count")),
             "active_execution_version": _string(row.get("active_execution_version")),
             "rankable_windows": [
                 value for value in row.get("rankable_windows", []) if isinstance(value, str)
@@ -223,34 +226,77 @@ def _parse_delivery_status(
             else None,
             "ranking_row_count": _nonnegative_int(row.get("ranking_row_count")),
         }
-        aggregates.append(
-            Aggregate("formal_db", base, identity, values, source.path, generated_at)
-        )
+        aggregates.append(Aggregate("formal_db", base, identity, values, source.path, generated_at))
     return aggregates, bases, source
 
 
 def _parse_rank_snapshot(
-    document: Any, source: Source
+    document: Any, source: Source, ranking_key: str | None = None
 ) -> tuple[list[EvidenceRecord], list[Aggregate], set[BaseIdentity], Source]:
     root = _object(document, "ranking snapshot")
+    if "rankings" in root:
+        if any(k in root for k in ("lottery_type", "window", "items")):
+            raise InputError("ranking snapshot mixes single and multi-window formats")
+        rankings = _object(root["rankings"], "rankings")
+        if ranking_key is None or ranking_key not in rankings:
+            raise InputError("multi-window snapshot requires an exact --ranking-key")
+        lottery, separator, selected_window = ranking_key.partition("/")
+        if not separator or not lottery or not selected_window or "/" in selected_window:
+            raise InputError("ranking key must be LOTTERY/WINDOW")
+        provenance = root.get("provenance")
+        if provenance is not None:
+            prov = _object(provenance, "provenance")
+            bounds = _object(prov.get("bounds"), "provenance.bounds")
+            fingerprints = _object(prov.get("fingerprints"), "provenance.fingerprints")
+            revision = prov.get("revision")
+            names = set(rankings)
+            if (
+                type(prov.get("version")) is not int
+                or prov["version"] != 1
+                or prov.get("mode") != "experiment"
+                or not isinstance(revision, str)
+                or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+                or set(fingerprints) != names
+                or any(
+                    not isinstance(v, str) or re.fullmatch(r"[0-9a-f]{64}", v) is None
+                    for v in fingerprints.values()
+                )
+                or set(bounds) != {name.partition("/")[0] for name in names}
+                or any(type(v) is not int or v <= 0 for v in bounds.values())
+            ):
+                raise InputError("invalid ranking provenance")
+        root = {
+            "lottery_type": lottery,
+            "window": selected_window,
+            "items": rankings[ranking_key],
+            "observed_at": root.get("observed_at"),
+            "generated_at": root.get("generated_at"),
+        }
+    elif ranking_key is not None:
+        raise InputError("--ranking-key requires a multi-window snapshot")
     lottery_type = _string(root.get("lottery_type"))
     window = _string(root.get("window"))
     items = root.get("items")
     if lottery_type is None or window is None or not isinstance(items, list):
-        raise InputError(
-            "ranking snapshot must have lottery_type, window, and an items array"
-        )
-    observed_at = _timestamp(root.get("observed_at")) or _timestamp(
-        root.get("generated_at")
-    )
+        raise InputError("ranking snapshot must have lottery_type, window, and an items array")
+    observed_at = _timestamp(root.get("observed_at")) or _timestamp(root.get("generated_at"))
     source = _set_source_time(source, observed_at)
     records: list[EvidenceRecord] = []
     aggregates: list[Aggregate] = []
     bases: set[BaseIdentity] = set()
+    seen: set[Identity] = set()
     for index, raw_item in enumerate(cast(list[Any], items)):
         item = _object(raw_item, f"ranking snapshot.items[{index}]")
+        if ("lottery_type" in item and item["lottery_type"] != lottery_type) or (
+            "window" in item and item["window"] != window
+        ):
+            raise InputError("ranking item conflicts with its selected window")
         fallback: JsonObject = {"lottery_type": lottery_type, "window": window}
         identity = _identity({**fallback, **item})
+        if ranking_key is not None:
+            if identity in seen:
+                raise InputError("duplicate ranking identity in selected window")
+            seen.add(identity)
         base = _base(identity)
         if not all(isinstance(part, str) for part in base):
             continue
@@ -277,9 +323,7 @@ def _parse_rank_snapshot(
             "target_id_list_present": isinstance(target_ids, list),
             "target_id_count": target_count,
         }
-        aggregates.append(
-            Aggregate("ranking", base, identity, values, source.path, item_observed)
-        )
+        aggregates.append(Aggregate("ranking", base, identity, values, source.path, item_observed))
     return records, aggregates, bases, source
 
 
@@ -493,9 +537,7 @@ def _coverage(
                 minimum.append("explicit legal experiment roster for this lottery and window")
             base.update(
                 {
-                    "status": "UNKNOWN_NO_UI_EVIDENCE"
-                    if stage == "ui"
-                    else "UNKNOWN_NO_EVIDENCE",
+                    "status": "UNKNOWN_NO_UI_EVIDENCE" if stage == "ui" else "UNKNOWN_NO_EVIDENCE",
                     "minimum_input_needed": minimum,
                 }
             )
@@ -519,9 +561,7 @@ def _coverage(
         continuous = draw_id
     base.update(
         {
-            "status": "OBSERVED_WITH_DUPLICATE_KEYS"
-            if duplicate_count
-            else "COVERAGE_KNOWN",
+            "status": "OBSERVED_WITH_DUPLICATE_KEYS" if duplicate_count else "COVERAGE_KNOWN",
             "latest_expected_draw_id": roster.selection_end_draw_id,
             "continuous_through_draw_id": continuous,
             "missing_draw_count": len(missing_ids),
@@ -572,8 +612,7 @@ def _identity_comparison(
     missing = [
         field
         for field in fields
-        if left[IDENTITY_FIELDS.index(field)] is None
-        or right[IDENTITY_FIELDS.index(field)] is None
+        if left[IDENTITY_FIELDS.index(field)] is None or right[IDENTITY_FIELDS.index(field)] is None
     ]
     if mismatched:
         return {
@@ -602,11 +641,7 @@ def _observation_lag(
 ) -> JsonObject:
     def unique_by_draw(records: list[EvidenceRecord]) -> dict[str, EvidenceRecord]:
         counts = Counter(record.draw_id for record in records)
-        return {
-            record.draw_id: record
-            for record in records
-            if counts[record.draw_id] == 1
-        }
+        return {record.draw_id: record for record in records if counts[record.draw_id] == 1}
 
     up = unique_by_draw(upstream)
     down = unique_by_draw(downstream)
@@ -619,9 +654,7 @@ def _observation_lag(
             up_dt = datetime.fromisoformat(up_time)
             down_dt = datetime.fromisoformat(down_time)
             return {
-                "status": "MEASURED"
-                if down_dt >= up_dt
-                else "TIMESTAMP_ORDER_INCONSISTENT",
+                "status": "MEASURED" if down_dt >= up_dt else "TIMESTAMP_ORDER_INCONSISTENT",
                 "draw_id": draw_id,
                 "upstream_observed_at": up_time,
                 "downstream_observed_at": down_time,
@@ -701,9 +734,7 @@ def _format_layer(
         ]
     else:
         records = [
-            record
-            for record in records
-            if record.stage == stage and record.identity == identity
+            record for record in records if record.stage == stage and record.identity == identity
         ]
     same_base_alternatives = [
         record.identity
@@ -781,9 +812,9 @@ def _snapshot_alignment(left: Aggregate, right: Aggregate) -> JsonObject:
     missing = list(comparison.get("missing_fields", []))
     mismatched = list(comparison.get("mismatched_fields", []))
     left_windows = left.values.get("rankable_windows")
-    right_window = right.values.get("source_window") or right.identity[
-        IDENTITY_FIELDS.index("window")
-    ]
+    right_window = (
+        right.values.get("source_window") or right.identity[IDENTITY_FIELDS.index("window")]
+    )
     if isinstance(left_windows, list) and isinstance(right_window, str):
         if right_window not in left_windows:
             mismatched.append("window")
@@ -872,9 +903,7 @@ def _consecutive_comparisons(
             if allowed_ids is None or record.draw_id in allowed_ids
         ]
         downstream = [
-            record
-            for record in current
-            if allowed_ids is None or record.draw_id in allowed_ids
+            record for record in current if allowed_ids is None or record.draw_id in allowed_ids
         ]
         if comparison["status"] == "COMPARABLE" and upstream and downstream:
             up_ids = {record.draw_id for record in upstream}
@@ -945,6 +974,7 @@ def build_report(
     *,
     delivery_status_path: Path | None = None,
     ranking_snapshot_path: Path | None = None,
+    ranking_key: str | None = None,
     roster_path: Path | None = None,
     stage_evidence_paths: tuple[tuple[str, Path], ...] = (),
     strategy_ids: tuple[str, ...] = (),
@@ -966,7 +996,7 @@ def build_report(
     if ranking_snapshot_path is not None:
         document, source = _read_json(ranking_snapshot_path, "ranking_snapshot")
         found_records, found_aggregates, found_bases, source = _parse_rank_snapshot(
-            document, source
+            document, source, ranking_key
         )
         sources.append(source)
         records.extend(found_records)
@@ -1009,9 +1039,7 @@ def build_report(
         requested = set(strategy_ids)
         selected = {base for base in bases | non_aggregate_bases if base[1] in requested}
     elif roster is not None:
-        selected = {
-            base for base in selected if base[0] == roster.lottery_type
-        }
+        selected = {base for base in selected if base[0] == roster.lottery_type}
     selected = {base for base in selected if all(isinstance(part, str) for part in base)}
     if len(selected) > MAX_STRATEGIES:
         raise InputError(
@@ -1026,9 +1054,7 @@ def build_report(
             if record.stage != "draw_source" and _base(record.identity) == base
         }
         if not cohort_identities:
-            cohort_identities = {
-                cast(Identity, (*base, None, None, None, None, None))
-            }
+            cohort_identities = {cast(Identity, (*base, None, None, None, None, None))}
         for identity in sorted(cohort_identities, key=lambda values: tuple(str(v) for v in values)):
             layer_records: dict[str, list[EvidenceRecord]] = {}
             layers: JsonObject = {}
@@ -1041,8 +1067,7 @@ def build_report(
                         if record.stage == stage
                         and record.identity[0] == base[0]
                         and data_identity is not None
-                        and record.identity[IDENTITY_FIELDS.index("data_identity")]
-                        == data_identity
+                        and record.identity[IDENTITY_FIELDS.index("data_identity")] == data_identity
                     ]
                 else:
                     layer_records[stage] = [
@@ -1080,9 +1105,7 @@ def build_report(
             )
             ds1_aggregates = delivery_path_by_base.get(base, [])
             if ds1_aggregates:
-                layers["formal_db"]["aggregate_evidence"] = [
-                    item.values for item in ds1_aggregates
-                ]
+                layers["formal_db"]["aggregate_evidence"] = [item.values for item in ds1_aggregates]
                 layers["formal_db"]["evidence_sources"] = sorted(
                     set(layers["formal_db"].get("evidence_sources", []))
                     | {item.source for item in ds1_aggregates}
@@ -1120,6 +1143,8 @@ def build_report(
         "strategy_count": len(strategies),
         "strategies": strategies,
     }
+    if ranking_key is not None:
+        report["ranking_key"] = ranking_key
     return cast(JsonObject, _round_trip(report))
 
 
@@ -1166,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--delivery-status", type=Path)
     parser.add_argument("--ranking-snapshot", type=Path)
+    parser.add_argument("--ranking-key")
     parser.add_argument("--roster", type=Path)
     parser.add_argument(
         "--stage-evidence",
@@ -1177,20 +1203,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strategy-id", action="append", default=[])
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     args = parser.parse_args(argv)
+    if args.ranking_key is not None and args.ranking_snapshot is None:
+        parser.error("--ranking-key requires --ranking-snapshot")
     stage_paths: list[tuple[str, Path]] = []
     for value in args.stage_evidence:
         stage, separator, raw_path = value.partition("=")
         if not separator or not stage or not raw_path:
             parser.error("--stage-evidence must use STAGE=PATH")
         stage_paths.append((stage, Path(raw_path)))
-    if not any(
-        (args.delivery_status, args.ranking_snapshot, args.roster, stage_paths)
-    ):
+    if not any((args.delivery_status, args.ranking_snapshot, args.roster, stage_paths)):
         parser.error("provide at least one explicit input file")
     try:
         report = build_report(
             delivery_status_path=args.delivery_status,
             ranking_snapshot_path=args.ranking_snapshot,
+            ranking_key=args.ranking_key,
             roster_path=args.roster,
             stage_evidence_paths=tuple(stage_paths),
             strategy_ids=tuple(args.strategy_id),

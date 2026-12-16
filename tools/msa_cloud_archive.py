@@ -1,0 +1,2193 @@
+#!/usr/bin/env python3
+# ruff: noqa: RUF001
+"""Classify and stream-archive old task-data directories.
+
+This tool never deletes local files.  ``delete-list`` only writes path lists for
+``tools/msa_delete.py --from-list``; execution remains an Owner action.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+if __package__:
+    from .msa_space_snapshot import scan_root
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.msa_space_snapshot import scan_root
+
+
+MAIN_CHECKOUT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
+DEFAULT_OUTPUT = MAIN_CHECKOUT / ".task-data/_scratch/ar1r-taskdata-cloud-archive-20261215"
+DEFAULT_ARCHIVE_PARENT = "msa-gdrive:"
+DEFAULT_DRIVE_ROOT_ID = "1vMly7Qh_H9lVcqsWlWnxl0ZW0e--JC_i"
+DEFAULT_BATCH_NAME = "MSATASKDATA-20261215 MathStatisticalAnalysis old task-data archive"
+MIB = 1024**2
+GIB = 1024**3
+MIN_FREE_BYTES = int(1.5 * GIB)
+MAX_BATCH_BYTES = 5 * GIB
+RCLONE_TPS_LIMIT = "1"
+RCLONE_DRIVE_CHUNK_SIZE = "64M"
+OLD_TASKDATA_CUTOFF = dt.date(2026, 12, 9)
+REFERENCE_WINDOW_NS = 7 * 24 * 60 * 60 * 1_000_000_000
+_DATE_DIR_RE = re.compile(r"^\d{8}$")
+_SHA40_RE = re.compile(r"(?i)\b[0-9a-f]{40}\b")
+_CACHE_DIRS = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".venv",
+        "venv",
+        "node_modules",
+    }
+)
+_GENERATED_SUFFIXES = (".pyc", ".pyo")
+
+
+class ArchiveError(RuntimeError):
+    """An archive operation could not be completed safely."""
+
+
+@dataclass(slots=True)
+class Progress:
+    output_dir: Path
+    interval_seconds: float = 600.0
+    space_provider: Callable[[], int] = field(default_factory=lambda: available_bytes)
+    uploaded_bytes: int = 0
+    last_write: float = field(default_factory=time.monotonic)
+
+    def update(
+        self,
+        message: str,
+        *,
+        sent_bytes: int | None = None,
+        force: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_write < self.interval_seconds:
+            return
+        self.last_write = now
+        timestamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        uploaded = self.uploaded_bytes if sent_bytes is None else sent_bytes
+        free_bytes = self.space_provider()
+        line = f"{timestamp} {message} uploaded_bytes={uploaded} free_bytes={free_bytes}\n"
+        with (self.output_dir / "progress.log").open("a", encoding="utf-8") as stream:
+            stream.write(line)
+        print(line, end="", flush=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TreeStats:
+    file_count: int
+    member_count: int
+    latest_mtime_ns: int
+    cache_only: bool
+    signature: str
+    rebuild_kinds: tuple[str, ...]
+
+
+def _json_safe(value: Any) -> Any:
+    """Round-trip JSON before comparison or persistence, as required by MSA."""
+    return json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True))
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_value = _json_safe(value)
+    path.write_text(
+        json.dumps(safe_value, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ArchiveError(f"JSON 根節點不是物件：{path}")
+    return cast(dict[str, Any], value)
+
+
+def _run(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 300,
+    check: bool = False,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        result = subprocess.run(
+            list(argv),
+            cwd=cwd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ArchiveError(f"指令失敗：{shlex.join(argv)}：{exc}") from exc
+    if check and result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ArchiveError(f"指令回傳 {result.returncode}：{shlex.join(argv)}；{stderr}")
+    return result
+
+
+def _rclone_flags(*, upload: bool = False) -> list[str]:
+    flags = ["--tpslimit", RCLONE_TPS_LIMIT, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID]
+    if upload:
+        flags.extend(["--drive-chunk-size", RCLONE_DRIVE_CHUNK_SIZE])
+    return flags
+
+
+def available_bytes() -> int:
+    """Read free space for the APFS data volume."""
+    result = _run(["df", "-k", "/System/Volumes/Data"], timeout=30, check=True)
+    lines = result.stdout.decode("utf-8", errors="replace").splitlines()
+    if len(lines) < 2:
+        raise ArchiveError("df 沒有回傳資料磁碟用量")
+    header = lines[0].split()
+    row = lines[-1].split()
+    try:
+        return int(row[header.index("Available")]) * 1024
+    except (ValueError, IndexError) as exc:
+        raise ArchiveError("無法解析 df 可用空間") from exc
+
+
+def check_space() -> int:
+    free = available_bytes()
+    if free < MIN_FREE_BYTES:
+        raise ArchiveError(
+            f"BLOCKED_LOW_SPACE：可用空間 {free} bytes 低於 1.5 GiB；已暫停掃描／上傳"
+        )
+    return free
+
+
+def walk_tree(
+    path: Path,
+    *,
+    space_check: Callable[[], int] | None = check_space,
+    progress: Progress | None = None,
+) -> TreeStats:
+    """Inspect a directory without following symlinks."""
+    root_info = path.lstat()
+    if not path.is_dir() or path.is_symlink():
+        raise ArchiveError(f"分類目標不是實體目錄：{path}")
+    latest_mtime = root_info.st_mtime_ns
+    file_count = 0
+    member_count = 1  # The directory itself is the first tar member.
+    signature = hashlib.sha256()
+    signature.update(
+        f".{os.sep}{root_info.st_dev}:{root_info.st_ino}:{root_info.st_mode}:"
+        f"{root_info.st_size}:{root_info.st_mtime_ns}:{root_info.st_ctime_ns}\0".encode()
+    )
+    root_cache = path.name in _CACHE_DIRS or _is_pytest_temp(path.name)
+    cache_only = True
+    rebuildable_content = root_cache
+    rebuild_kinds: set[str] = set()
+    if root_cache:
+        rebuild_kinds.add(_rebuild_kind(path.name))
+    stack: list[tuple[Path, bool]] = [(path, root_cache)]
+    visited = 0
+    while stack:
+        directory, inherited_cache = stack.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise ArchiveError(f"無法讀取目錄：{directory}：{exc}") from exc
+        for entry in entries:
+            visited += 1
+            if space_check is not None and visited % 20_000 == 0:
+                space_check()
+                if progress is not None:
+                    progress.update(f"CLASSIFY_TREE_SCANNING path={path}")
+            if "\n" in entry.name or "\r" in entry.name:
+                raise ArchiveError(f"tar 清單無法安全核對含換行字元的名稱：{entry.path}")
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ArchiveError(f"無法讀取項目中繼資料：{entry.path}：{exc}") from exc
+            child = Path(entry.path)
+            latest_mtime = max(latest_mtime, info.st_mtime_ns)
+            member_count += 1
+            relative = child.relative_to(path).as_posix()
+            signature.update(
+                f"{relative}\0{info.st_dev}:{info.st_ino}:{info.st_mode}:"
+                f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\0".encode(
+                    "utf-8", errors="surrogateescape"
+                )
+            )
+            if entry.is_dir(follow_symlinks=False):
+                child_cache = inherited_cache or entry.name in _CACHE_DIRS
+                if entry.name in _CACHE_DIRS or _is_pytest_temp(entry.name):
+                    rebuildable_content = True
+                    rebuild_kinds.add(_rebuild_kind(entry.name))
+                stack.append((child, child_cache))
+                continue
+            file_count += 1
+            if inherited_cache or _generated_file(entry.name):
+                rebuildable_content = True
+                if _generated_file(entry.name):
+                    rebuild_kinds.add(_rebuild_kind(entry.name))
+            else:
+                cache_only = False
+    cache_only = cache_only and rebuildable_content
+    return TreeStats(
+        file_count,
+        member_count,
+        latest_mtime,
+        cache_only,
+        signature.hexdigest(),
+        tuple(sorted(rebuild_kinds)),
+    )
+
+
+def _is_pytest_temp(name: str) -> bool:
+    return name.startswith("pytest-") or bool(re.fullmatch(r"msa-pytest\.[A-Za-z0-9]{6}", name))
+
+
+def _generated_file(name: str) -> bool:
+    return (
+        name.endswith(_GENERATED_SUFFIXES) or name == ".coverage" or name.startswith(".coverage.")
+    )
+
+
+def _rebuild_kind(name: str) -> str:
+    folded = name.casefold()
+    if folded in {".pytest_cache"} or _is_pytest_temp(name):
+        return "pytest-cache"
+    if folded in {"__pycache__", ".pyc", ".pyo"} or name.endswith(_GENERATED_SUFFIXES):
+        return "python-bytecode"
+    if folded in {".venv", "venv"}:
+        return "python-virtualenv"
+    if folded == "node_modules":
+        return "node-modules"
+    if folded == ".ruff_cache":
+        return "ruff-cache"
+    if folded == ".mypy_cache":
+        return "mypy-cache"
+    if folded == ".coverage" or folded.startswith(".coverage."):
+        return "coverage-data"
+    return "generated-cache"
+
+
+def rebuild_method_for_record(stats: TreeStats, snapshot_commit: str | None) -> str:
+    if snapshot_commit is not None:
+        return f"recreate exact source snapshot from Git commit {snapshot_commit}"
+    instructions = {
+        "pytest-cache": "rerun the associated pytest command to regenerate pytest cache files",
+        "python-bytecode": "import or compile the preserved Python sources to regenerate bytecode",
+        "python-virtualenv": (
+            "recreate the environment from the repository's pinned dependency files"
+        ),
+        "node-modules": "run npm ci from the preserved package lockfile",
+        "ruff-cache": "run Ruff with its cache enabled to regenerate cache entries",
+        "mypy-cache": "rerun mypy for the same source tree to regenerate cache entries",
+        "coverage-data": "rerun the associated tests with coverage enabled",
+        "generated-cache": "rerun the generating test or tool for this cache",
+    }
+    methods = [instructions[kind] for kind in stats.rebuild_kinds]
+    if not methods:
+        raise ArchiveError("REGENERABLE 項目沒有可說明的重建方式")
+    return "; ".join(methods)
+
+
+class ReferenceMatcher:
+    """A small Aho-Corasick matcher for candidate directory path strings."""
+
+    def __init__(self, patterns: Mapping[str, set[str]]) -> None:
+        self.transitions: list[dict[str, int]] = [{}]
+        self.failures: list[int] = [0]
+        self.outputs: list[list[tuple[str, int]]] = [[]]
+        self.pattern_lengths: dict[str, int] = {}
+        for pattern, targets in patterns.items():
+            if not pattern:
+                continue
+            self.pattern_lengths[pattern] = len(pattern)
+            state = 0
+            for char in pattern:
+                next_state = self.transitions[state].get(char)
+                if next_state is None:
+                    next_state = len(self.transitions)
+                    self.transitions[state][char] = next_state
+                    self.transitions.append({})
+                    self.failures.append(0)
+                    self.outputs.append([])
+                state = next_state
+            self.outputs[state].append((pattern, len(targets)))
+        self.pattern_targets = {pattern: set(targets) for pattern, targets in patterns.items()}
+        self.max_pattern_length = max(self.pattern_lengths.values(), default=1)
+        queue: deque[int] = deque()
+        for state in self.transitions[0].values():
+            queue.append(state)
+        while queue:
+            state = queue.popleft()
+            for char, next_state in self.transitions[state].items():
+                queue.append(next_state)
+                failure = self.failures[state]
+                while failure and char not in self.transitions[failure]:
+                    failure = self.failures[failure]
+                self.failures[next_state] = self.transitions[failure].get(char, 0)
+                self.outputs[next_state].extend(self.outputs[self.failures[next_state]])
+
+    @staticmethod
+    def _path_boundary(char: str) -> bool:
+        return char.isalnum() or char in "_.-"
+
+    def search(self, text: str) -> set[str]:
+        found: set[str] = set()
+        state = 0
+        for index, char in enumerate(text):
+            while state and char not in self.transitions[state]:
+                state = self.failures[state]
+            state = self.transitions[state].get(char, 0)
+            for pattern, _target_count in self.outputs[state]:
+                start = index - self.pattern_lengths[pattern] + 1
+                previous = text[start - 1] if start > 0 else ""
+                following = text[index + 1] if index + 1 < len(text) else ""
+                if previous and self._path_boundary(previous):
+                    continue
+                if following and self._path_boundary(following):
+                    continue
+                found.update(self.pattern_targets[pattern])
+        return found
+
+
+def candidate_patterns(records: Sequence[Mapping[str, Any]]) -> dict[str, set[str]]:
+    patterns: dict[str, set[str]] = {}
+    for record in records:
+        target = str(record["path"])
+        variants = {target, target.rstrip("/") + "/"}
+        if " " in target:
+            variants.add(target.replace(" ", "\\ "))
+        if target.startswith(str(MAIN_CHECKOUT) + os.sep):
+            variants.add(Path(target).relative_to(MAIN_CHECKOUT).as_posix())
+        for variant in variants:
+            patterns.setdefault(variant, set()).add(target)
+    return patterns
+
+
+def _iter_files(root: Path) -> Iterator[Path]:
+    if not root.exists():
+        return
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name, reverse=True)
+        except OSError as exc:
+            raise ArchiveError(f"無法掃描參照來源：{current}：{exc}") from exc
+        for entry in entries:
+            path = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(path)
+            elif entry.is_file(follow_symlinks=False):
+                yield path
+
+
+def _scan_reference_file(path: Path, matcher: ReferenceMatcher) -> set[str]:
+    try:
+        with path.open("rb") as stream:
+            prefix = stream.read(4096)
+            if b"\x00" in prefix:
+                return set()
+            found: set[str] = set()
+            tail = ""
+            block = prefix
+            overlap = matcher.max_pattern_length - 1
+            while block:
+                text = tail + block.decode("utf-8", errors="ignore")
+                found.update(matcher.search(text))
+                tail = text[-overlap:] if overlap else ""
+                block = stream.read(1024 * 1024)
+    except OSError as exc:
+        raise ArchiveError(f"無法讀取參照來源：{path}：{exc}") from exc
+    return found
+
+
+def _collect_plist_strings(value: Any) -> str:
+    values: list[str] = []
+    if isinstance(value, str):
+        values.append(value)
+    elif isinstance(value, Mapping):
+        mapping_value = cast(Mapping[Any, Any], value)
+        for item in mapping_value.values():
+            values.append(_collect_plist_strings(item))
+    elif isinstance(value, list):
+        list_value = cast(list[Any], value)
+        for item in list_value:
+            values.append(_collect_plist_strings(item))
+    return "\n".join(values)
+
+
+def collect_reference_matches(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    repo: Path,
+    launch_agents_dir: Path | None,
+    replay_db: Path | None,
+    excluded_scratch_roots: Sequence[Path] = (),
+    now_ns: int | None = None,
+) -> dict[str, list[str]]:
+    """Search only the reference sources named by the task prompt."""
+    matcher = ReferenceMatcher(candidate_patterns(records))
+    matched: dict[str, set[str]] = {str(item["path"]): set() for item in records}
+
+    source_roots = [repo / name for name in ("src", "tools", "config", "scripts", ".github")]
+    for root in source_roots:
+        if not root.exists():
+            continue
+        if not root.is_dir():
+            raise ArchiveError(f"引用來源路徑不是目錄：{root}")
+        for path in _iter_files(root):
+            for target in _scan_reference_file(path, matcher):
+                matched[target].add(str(path))
+
+    locations = repo / "data/databases/database-locations.json"
+    if not locations.is_file():
+        raise ArchiveError(f"必要的資料庫位置設定不存在：{locations}")
+    for target in _scan_reference_file(locations, matcher):
+        matched[target].add(str(locations))
+
+    if launch_agents_dir is not None and not launch_agents_dir.is_dir():
+        raise ArchiveError(f"LaunchAgents 目錄不存在或無法讀取：{launch_agents_dir}")
+    if launch_agents_dir is not None:
+        for plist_path in sorted(launch_agents_dir.glob("*.plist")):
+            try:
+                plist_bytes = plist_path.read_bytes()
+                value = plistlib.loads(plist_bytes)
+                text = _collect_plist_strings(value)
+            except (plistlib.InvalidFileException, ValueError):
+                try:
+                    text = plist_path.read_bytes().decode("utf-8", errors="ignore")
+                except OSError as exc:
+                    raise ArchiveError(f"無法讀取 LaunchAgents plist：{plist_path}：{exc}") from exc
+            except OSError as exc:
+                raise ArchiveError(f"無法讀取 LaunchAgents plist：{plist_path}：{exc}") from exc
+            for target in matcher.search(text):
+                matched[target].add(str(plist_path))
+
+    task_scratch = repo / ".task-data/_scratch"
+    excluded_scratch = {Path(os.path.abspath(path)) for path in excluded_scratch_roots}
+
+    def scan_scratch_path(path: Path) -> None:
+        if any(path == excluded or excluded in path.parents for excluded in excluded_scratch):
+            return
+        for target in _scan_reference_file(path, matcher):
+            matched[target].add(str(path))
+
+    if task_scratch.is_dir():
+        for next_round in sorted(task_scratch.glob("next-round-*")):
+            if next_round.is_dir():
+                for path in _iter_files(next_round):
+                    suffix = path.suffix.casefold()
+                    if (
+                        path.name.casefold() == "readme.md"
+                        or path.name.casefold().startswith("prompt")
+                        or suffix in {".txt", ".md"}
+                    ):
+                        scan_scratch_path(path)
+
+        cutoff = (now_ns or time.time_ns()) - REFERENCE_WINDOW_NS
+        related_scratch_ids: set[str] = set()
+        for guard_dir in sorted(task_scratch.glob("run-guard-*")):
+            if not guard_dir.is_dir():
+                continue
+            for path in _iter_files(guard_dir):
+                try:
+                    recent = path.stat().st_mtime_ns >= cutoff
+                except OSError as exc:
+                    raise ArchiveError(f"無法讀取 run-guard 紀錄時間：{path}：{exc}") from exc
+                if recent:
+                    scan_scratch_path(path)
+                    relative = path.relative_to(guard_dir)
+                    if relative.parts:
+                        related_scratch_ids.add(relative.parts[0])
+
+        for task_id in sorted(related_scratch_ids):
+            related_dirs = [task_scratch / task_id]
+            related_dirs.extend(sorted(task_scratch.glob(f"{task_id}-*")))
+            for related_dir in related_dirs:
+                if related_dir.is_dir() and related_dir not in excluded_scratch:
+                    for path in _iter_files(related_dir):
+                        scan_scratch_path(path)
+
+    if replay_db is not None:
+        for target in _scan_replay_database(replay_db, matcher):
+            matched[target].add(str(replay_db))
+
+    return {path: sorted(sources) for path, sources in matched.items()}
+
+
+def _scan_replay_database(path: Path, matcher: ReferenceMatcher) -> set[str]:
+    if not path.is_file():
+        raise ArchiveError(f"唯讀 replay 資料庫複本不存在：{path}")
+    uri = f"file:{path.as_posix()}?mode=ro&immutable=1"
+    found: set[str] = set()
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+        connection.execute("PRAGMA query_only=ON")
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()
+        scanned_columns = 0
+        for table_row in tables:
+            table = str(table_row[0])
+            quoted_table = '"' + table.replace('"', '""') + '"'
+            columns = connection.execute(f"PRAGMA table_info({quoted_table})").fetchall()
+            wanted = [
+                str(column[1])
+                for column in columns
+                if str(column[1]).casefold()
+                in {"manifest_json", "provenance", "source_locator"}
+            ]
+            for column in wanted:
+                scanned_columns += 1
+                quoted_column = '"' + column.replace('"', '""') + '"'
+                # All candidate paths are under the project's .task-data tree.
+                # Filter in SQLite before returning large manifests to Python,
+                # then apply the exact boundary-aware matcher below.
+                cursor = connection.execute(
+                    f"SELECT {quoted_column} FROM {quoted_table} "
+                    f"WHERE instr(CAST({quoted_column} AS TEXT), '.task-data/') > 0"
+                )
+                for row in cursor:
+                    value = row[0]
+                    if isinstance(value, bytes):
+                        text = value.decode("utf-8", errors="ignore")
+                    elif value is None:
+                        continue
+                    else:
+                        text = str(value)
+                    found.update(matcher.search(text))
+        connection.close()
+    except sqlite3.Error as exc:
+        raise ArchiveError(f"唯讀 replay 資料庫查詢失敗：{path}：{exc}") from exc
+    if scanned_columns == 0:
+        raise ArchiveError(f"replay DB 找不到 manifest_json 或 provenance 欄位：{path}")
+    return found
+
+
+def protected_matches(path: str, protected_entries: Iterable[str]) -> str | None:
+    candidate = Path(os.path.abspath(path))
+    for raw in protected_entries:
+        entry = raw.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        entry = os.path.expanduser(entry)
+        protected = Path(os.path.abspath(entry))
+        try:
+            candidate.relative_to(protected)
+        except ValueError:
+            continue
+        return str(protected)
+    return None
+
+
+def _load_protected_entries(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ArchiveError(f"無法讀取 protected_paths.txt：{path}：{exc}") from exc
+
+
+def _lsof_open_candidates(
+    root: Path, candidates: Sequence[Path], lsof: str = "lsof"
+) -> set[str]:
+    """Mark candidates with any open descendant; incomplete lsof results are fatal."""
+    absolute_root = Path(os.path.abspath(root))
+    candidate_paths = {str(Path(os.path.abspath(path))) for path in candidates}
+    result = _run([lsof, "-nP", "-F", "n", "+D", str(absolute_root)], timeout=900)
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
+    if result.returncode not in {0, 1} or stderr:
+        detail = stderr or f"exit status {result.returncode}"
+        raise ArchiveError(f"lsof 檢查不完整，保留候選目錄：{absolute_root}：{detail}")
+    opened: set[str] = set()
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line.startswith("n"):
+            continue
+        try:
+            relative = Path(os.path.abspath(line[1:])).relative_to(absolute_root)
+        except ValueError:
+            continue
+        if relative.parts:
+            candidate = str(absolute_root / relative.parts[0])
+            if candidate in candidate_paths:
+                opened.add(candidate)
+    return opened
+
+
+def _snapshot_commit(path: Path, repo: Path) -> str | None:
+    candidate_commits: set[str] = set()
+    for file_path in _iter_files(path):
+        if file_path.suffix.casefold() not in {".json", ".md", ".txt", ".yaml", ".yml"}:
+            continue
+        try:
+            content = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            raise ArchiveError(f"無法讀取 snapshot metadata：{file_path}：{exc}") from exc
+        candidate_commits.update(match.group(0).lower() for match in _SHA40_RE.finditer(content))
+    if not candidate_commits:
+        return None
+
+    local_files: dict[str, str] = {}
+    for file_path in _iter_files(path):
+        if file_path.is_symlink():
+            return None
+        relative = file_path.relative_to(path).as_posix()
+        local_files[relative] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    if not local_files:
+        return None
+
+    for commit in sorted(candidate_commits):
+        probe = _run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(repo),
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                commit,
+            ],
+            timeout=120,
+        )
+        if probe.returncode != 0:
+            continue
+        git_paths: dict[str, str] = {}
+        for entry in probe.stdout.split(b"\0"):
+            if not entry:
+                continue
+            try:
+                metadata, raw_path = entry.split(b"\t", 1)
+                mode, kind, oid = metadata.decode("ascii").split(" ")
+                if kind == "blob" and mode != "120000":
+                    git_paths[raw_path.decode("utf-8", errors="surrogateescape")] = oid
+            except (ValueError, UnicodeDecodeError):
+                continue
+        for prefix in ("", "src", "tools", "config", "scripts", ".github"):
+            expected: dict[str, str] = {}
+            for git_path, oid in git_paths.items():
+                marker = prefix + "/" if prefix else ""
+                if not prefix or git_path.startswith(marker):
+                    relative = git_path[len(marker) :] if marker else git_path
+                    expected[relative] = oid
+            if set(expected) != set(local_files):
+                continue
+            matches = True
+            for relative, oid in expected.items():
+                content = _run(
+                    ["git", "-c", "core.fsmonitor=false", "-C", str(repo), "cat-file", "blob", oid],
+                    timeout=120,
+                )
+                if (
+                    content.returncode != 0
+                    or hashlib.sha256(content.stdout).hexdigest() != local_files[relative]
+                ):
+                    matches = False
+                    break
+            if matches:
+                return commit
+    return None
+
+
+def classify_record(
+    *,
+    path: str,
+    root_path: str,
+    private_bytes: int,
+    latest_mtime_ns: int,
+    opened: bool,
+    protected_by: str | None,
+    references: Sequence[str],
+    cache_only: bool,
+    snapshot_commit: str | None,
+    cutoff_ns: int,
+) -> tuple[str, str]:
+    if protected_by is not None:
+        return "PROTECTED", f"protected_paths.txt: {protected_by}"
+    if references:
+        return "REFERENCED", "path appears in " + ", ".join(references[:3])
+    if opened:
+        return "ACTIVE", "lsof reports an open handle"
+    if latest_mtime_ns >= cutoff_ns:
+        return "ACTIVE", "modified within the last 7 days"
+    if private_bytes < MIB:
+        return "CLONE_ONLY", "APFS private size is below 1 MiB"
+    if snapshot_commit is not None:
+        return "REGENERABLE", f"exact Git snapshot of commit {snapshot_commit}"
+    if cache_only:
+        return "REGENERABLE", "contents consist only of rebuildable caches"
+    return "UNIQUE", "no protected, reference, activity, clone-only, or cache evidence"
+
+
+def make_batch_plan(records: Sequence[dict[str, Any]], out_dir: Path) -> list[dict[str, Any]]:
+    eligible = sorted(
+        (
+            item
+            for item in records
+            if item.get("category") in {"UNIQUE", "REGENERABLE"}
+        ),
+        key=lambda item: (-int(item["private_bytes"]), str(item["path"])),
+    )
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    size = 0
+    for item in eligible:
+        item_size = int(item["private_bytes"])
+        if item_size > MAX_BATCH_BYTES:
+            item["upload_status"] = "BLOCKED_OVERSIZE"
+            item["blocked_reason"] = (
+                f"單一目錄私有大小 {item_size} bytes 超過 5 GiB；需拆成可還原分卷"
+            )
+            continue
+        if current and size + item_size > MAX_BATCH_BYTES:
+            groups.append(current)
+            current = []
+            size = 0
+        current.append(item)
+        size += item_size
+    if current:
+        groups.append(current)
+
+    plans: list[dict[str, Any]] = []
+    for index, group in enumerate(groups, start=1):
+        batch_id = f"batch-{index:02d}"
+        batch_name = f"{DEFAULT_BATCH_NAME} {batch_id}"
+        for item in group:
+            item["batch_id"] = batch_id
+            item["batch_name"] = batch_name
+        regen = [item for item in group if item["category"] == "REGENERABLE"]
+        unique = [item for item in group if item["category"] == "UNIQUE"]
+        private_bytes = sum(int(item["private_bytes"]) for item in group)
+        if private_bytes > MAX_BATCH_BYTES:
+            raise ArchiveError(f"內部錯誤：{batch_id} 超過 5 GiB 上限")
+        plan = {
+            "batch_id": batch_id,
+            "batch_name": batch_name,
+            "max_private_bytes": MAX_BATCH_BYTES,
+            "categories": sorted({str(item["category"]) for item in group}),
+            "paths": [str(item["path"]) for item in group],
+            "regenerable_paths": [str(item["path"]) for item in regen],
+            "unique_paths": [str(item["path"]) for item in unique],
+            "regenerable_private_bytes": sum(int(item["private_bytes"]) for item in regen),
+            "unique_private_bytes": sum(int(item["private_bytes"]) for item in unique),
+            "planned_private_bytes": private_bytes,
+        }
+        write_json(out_dir / "batches" / f"{batch_id}.json", plan)
+        plans.append(plan)
+    write_json(
+        out_dir / "batches" / "all-batches.json",
+        {
+            "batch_id": "all-batches",
+            "batch_name": DEFAULT_BATCH_NAME,
+            "paths": [str(item["path"]) for item in eligible if item.get("batch_id")],
+        },
+    )
+    return plans
+
+
+def _is_old_taskdata_candidate(name: str) -> bool:
+    if name == "_archive":
+        return True
+    if not _DATE_DIR_RE.fullmatch(name):
+        return False
+    try:
+        directory_date = dt.date(int(name[:4]), int(name[4:6]), int(name[6:8]))
+    except ValueError:
+        return False
+    return directory_date < OLD_TASKDATA_CUTOFF
+
+
+def _worktree_paths(repo: Path) -> list[Path]:
+    result = _run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            str(repo),
+            "worktree",
+            "list",
+            "--porcelain",
+        ],
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise ArchiveError("無法取得 Git worktree 清單；候選範圍檢查不完整")
+    return [
+        Path(os.path.abspath(line.removeprefix("worktree ")))
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines()
+        if line.startswith("worktree ")
+    ]
+
+
+def _uncommitted_worktree_for(candidate: Path, worktrees: Sequence[Path]) -> str | None:
+    absolute_candidate = Path(os.path.abspath(candidate))
+    for worktree in worktrees:
+        absolute_worktree = Path(os.path.abspath(worktree))
+        overlaps = (
+            absolute_candidate == absolute_worktree
+            or absolute_candidate in absolute_worktree.parents
+            or absolute_worktree in absolute_candidate.parents
+        )
+        if not overlaps:
+            continue
+        result = _run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(absolute_worktree),
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ],
+            timeout=60,
+        )
+        if result.returncode != 0:
+            return f"無法判定 worktree 狀態：{absolute_worktree}"
+        if result.stdout.strip():
+            return f"與未提交 worktree 重疊：{absolute_worktree}"
+    return None
+
+
+def classify_roots(
+    roots: Sequence[Path],
+    *,
+    repo: Path,
+    output_dir: Path,
+    protected_file: Path,
+    launch_agents_dir: Path | None,
+    replay_db: Path | None,
+    lsof: str = "lsof",
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    progress = Progress(output_dir)
+    check_space()
+    current_ns = time.time_ns() if now_ns is None else now_ns
+    cutoff_ns = current_ns - REFERENCE_WINDOW_NS
+    protected_entries = _load_protected_entries(protected_file)
+    repo_root = Path(os.path.realpath(repo))
+    if len(roots) != 1:
+        raise ArchiveError(f"本任務只接受一個專案內資料根目錄，收到 {len(roots)} 個")
+    root = Path(os.path.realpath(roots[0]))
+    expected_root = Path(os.path.realpath(repo_root / ".task-data"))
+    if root != expected_root or not root.is_dir() or root.is_symlink():
+        raise ArchiveError(f"候選根目錄必須是主庫專案內 .task-data：{root}")
+
+    progress.update(f"CLASSIFY_PREFILTER_START root={root}", force=True)
+    try:
+        with os.scandir(root) as iterator:
+            entries = sorted(iterator, key=lambda entry: entry.name)
+    except OSError as exc:
+        raise ArchiveError(f"無法列出候選根目錄：{root}：{exc}") from exc
+
+    worktrees = _worktree_paths(repo_root)
+    candidates: list[Path] = []
+    exclusions: list[dict[str, str]] = []
+    reserved_names = {"_scratch", "planner", "databases", "database-copies", "db-copies"}
+    for entry in entries:
+        candidate = Path(entry.path)
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        if entry.name.casefold() in reserved_names or "bk1" in entry.name.casefold():
+            exclusions.append({"path": str(candidate), "reason": "reserved_by_task_scope"})
+            continue
+        if not _is_old_taskdata_candidate(entry.name):
+            exclusions.append(
+                {"path": str(candidate), "reason": "not_old_date_directory_or_archive"}
+            )
+            continue
+        protected_by = protected_matches(str(candidate), protected_entries)
+        if protected_by:
+            exclusions.append({"path": str(candidate), "reason": f"protected_by:{protected_by}"})
+            continue
+        worktree_reason = _uncommitted_worktree_for(candidate, worktrees)
+        if worktree_reason:
+            exclusions.append({"path": str(candidate), "reason": worktree_reason})
+            continue
+        candidates.append(candidate)
+
+    if not candidates:
+        raise ArchiveError("過濾後沒有舊日期目錄或 _archive 候選；未寫出刪除清單")
+    progress.update(f"CLASSIFY_CANDIDATES count={len(candidates)}", force=True)
+
+    raw_records: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates, start=1):
+        check_space()
+        def candidate_space_check() -> None:
+            check_space()
+
+        result = cast(
+            dict[str, Any],
+            scan_root(candidate, space_check=candidate_space_check),
+        )
+        if int(result.get("errors", 0)):
+            raise ArchiveError(f"APFS 私有大小掃描有錯誤：{candidate}")
+        items_value = result.get("items", [])
+        if not isinstance(items_value, list):
+            raise ArchiveError(f"APFS 掃描結果格式錯誤：{candidate}")
+        items = cast(list[object], items_value)
+        root_item = next(
+            (
+                cast(dict[str, Any], item)
+                for item in items
+                if isinstance(item, dict) and cast(dict[str, Any], item).get("is_root")
+            ),
+            None,
+        )
+        if root_item is None or root_item.get("kind") != "directory":
+            raise ArchiveError(f"候選不是可量測的實體目錄：{candidate}")
+        private_bytes = root_item.get("private_bytes")
+        if not isinstance(private_bytes, int):
+            raise ArchiveError(f"APFS 私有大小無法量測：{candidate}")
+        raw_records.append(
+            {
+                "path": str(candidate),
+                "root_path": str(root),
+                "private_bytes": private_bytes,
+                "logical_bytes": root_item.get("logical_bytes"),
+            }
+        )
+        if index % 20 == 0:
+            progress.update(f"CLASSIFY_SIZE_MEASURED count={index}")
+
+    open_candidates = _lsof_open_candidates(root, candidates, lsof=lsof)
+    progress.update(f"CLASSIFY_LSOF_DONE open_candidates={len(open_candidates)}", force=True)
+    reference_sources = collect_reference_matches(
+        raw_records,
+        repo=repo_root,
+        launch_agents_dir=launch_agents_dir,
+        replay_db=replay_db,
+        excluded_scratch_roots=[output_dir],
+        now_ns=current_ns,
+    )
+
+    classified: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_records, start=1):
+        path = Path(item["path"])
+        stats = walk_tree(path, progress=progress)
+        protected_by = protected_matches(item["path"], protected_entries)
+        refs = reference_sources.get(item["path"], [])
+        snapshot_commit = _snapshot_commit(path, repo_root)
+        category, reason = classify_record(
+            path=item["path"],
+            root_path=item["root_path"],
+            private_bytes=int(item["private_bytes"]),
+            latest_mtime_ns=stats.latest_mtime_ns,
+            opened=item["path"] in open_candidates,
+            protected_by=protected_by,
+            references=refs,
+            cache_only=stats.cache_only,
+            snapshot_commit=snapshot_commit,
+            cutoff_ns=cutoff_ns,
+        )
+        rebuild_method = None
+        if category == "REGENERABLE":
+            rebuild_method = rebuild_method_for_record(stats, snapshot_commit)
+        classified.append(
+            {
+                **item,
+                "category": category,
+                "reason": reason,
+                "file_count": stats.file_count,
+                "tar_member_count": stats.member_count,
+                "latest_mtime_ns": stats.latest_mtime_ns,
+                "tree_signature": stats.signature,
+                "protected_by": protected_by,
+                "reference_sources": refs,
+                "open_in_lsof": item["path"] in open_candidates,
+                "snapshot_commit": snapshot_commit,
+                "rebuild_method": rebuild_method,
+                "rebuild_kinds": list(stats.rebuild_kinds),
+                "archive_filename": None,
+                "sha256": None,
+                "cloud_path": None,
+                "restore_command": None,
+                "upload_status": None,
+                "verify_status": None,
+            }
+        )
+        if index % 100 == 0:
+            progress.update(f"CLASSIFY_ASSIGNED count={index}")
+
+    plans = make_batch_plan(classified, output_dir)
+    missing_source_roots = [
+        str(repo_root / name)
+        for name in ("src", "tools", "config", "scripts", ".github")
+        if not (repo_root / name).exists()
+    ]
+    index_data = {
+        "schema_version": 2,
+        "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "root": str(root),
+        "repo": str(repo_root),
+        "reference_scan": {
+            "protected_file": str(protected_file),
+            "launch_agents_dir": str(launch_agents_dir) if launch_agents_dir else None,
+            "replay_db": str(replay_db) if replay_db else None,
+        },
+        "batch_name_prefix": DEFAULT_BATCH_NAME,
+        "batches": plans,
+        "records": classified,
+        "exclusions": exclusions,
+        "missing_reference_source_roots": missing_source_roots,
+    }
+    write_json(output_dir / "index.json", index_data)
+    write_json(
+        output_dir / "classification.json",
+        _classification_summary(classified, [root]),
+    )
+    _write_classification_csv(output_dir / "classification.csv", classified)
+    write_json(output_dir / "exclusions.json", {"root": str(root), "exclusions": exclusions})
+    progress.update(
+        f"CLASSIFY_COMPLETE dirs={len(classified)} batches={len(plans)} "
+        f"excluded={len(exclusions)}",
+        force=True,
+    )
+    return index_data
+
+
+def _classification_summary(
+    records: Sequence[Mapping[str, Any]], roots: Sequence[Path]
+) -> dict[str, Any]:
+    categories = ("PROTECTED", "REFERENCED", "ACTIVE", "CLONE_ONLY", "REGENERABLE", "UNIQUE")
+    by_root: dict[str, dict[str, dict[str, Any]]] = {}
+    for root in roots:
+        root_name = str(root)
+        by_root[root_name] = {}
+        for category in categories:
+            matches = [
+                item
+                for item in records
+                if item["root_path"] == root_name and item["category"] == category
+            ]
+            private_bytes = sum(int(item["private_bytes"]) for item in matches)
+            by_root[root_name][category] = {
+                "directory_count": len(matches),
+                "private_bytes": private_bytes,
+                "private_gib": round(private_bytes / GIB, 6),
+            }
+    samples = {
+        category: [
+            {
+                "path": str(item["path"]),
+                "evidence": str(item["reason"]),
+                "sources": list(item.get("reference_sources", []))[:3],
+            }
+            for item in records
+            if item["category"] == category
+        ][:10]
+        for category in ("PROTECTED", "REFERENCED", "ACTIVE")
+    }
+    return {
+        "root_summaries": by_root,
+        "total_directory_count": len(records),
+        "no_delete_evidence_samples": samples,
+    }
+
+
+def _write_classification_csv(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+    fields = [
+        "root_path",
+        "path",
+        "category",
+        "private_bytes",
+        "private_gib",
+        "file_count",
+        "tar_member_count",
+        "reason",
+        "snapshot_commit",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for record in records:
+            writer.writerow(
+                {
+                    **{name: record.get(name, "") for name in fields},
+                    "private_gib": round(int(record["private_bytes"]) / GIB, 6),
+                }
+            )
+
+
+def _selection_paths(path: Path) -> list[str]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [
+            line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+    if isinstance(value, dict):
+        json_object = cast(dict[str, Any], value)
+        paths = json_object.get("paths")
+        if isinstance(paths, list):
+            return [str(item) for item in cast(list[Any], paths)]
+    if isinstance(value, list):
+        return [str(item) for item in cast(list[Any], value)]
+    raise ArchiveError(f"清單需是 JSON paths 或逐行路徑：{path}")
+
+
+def load_index(path: Path) -> dict[str, Any]:
+    index = read_json(path)
+    if not isinstance(index.get("records"), list):
+        raise ArchiveError(f"索引缺少 records：{path}")
+    return index
+
+
+def record_map(index: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    records = index.get("records")
+    if not isinstance(records, list):
+        raise ArchiveError("索引 records 格式錯誤")
+    typed_records = cast(list[dict[str, Any]], records)
+    return {str(item["path"]): item for item in typed_records}
+
+
+def _remote_path(batch_name: str, child: str) -> str:
+    return f"{DEFAULT_ARCHIVE_PARENT}{batch_name}/{child}"
+
+
+def _tar_command(path: Path, tar: str = "tar") -> list[str]:
+    return [tar, "-cf", "-", "-C", str(path.parent), path.name]
+
+
+def _stream_to_rclone(
+    source_path: Path,
+    destination: str,
+    *,
+    rclone: str,
+    tar: str,
+    progress: Progress,
+) -> tuple[str, int]:
+    check_space()
+    tar_process = subprocess.Popen(_tar_command(source_path, tar), stdout=subprocess.PIPE)
+    if tar_process.stdout is None:
+        tar_process.kill()
+        raise ArchiveError("tar 沒有提供 stdout")
+    rclone_process = subprocess.Popen(
+        [rclone, "rcat", destination, *_rclone_flags(upload=True)],
+        stdin=subprocess.PIPE,
+    )
+    if rclone_process.stdin is None:
+        tar_process.kill()
+        rclone_process.kill()
+        raise ArchiveError("rclone rcat 沒有提供 stdin")
+    digest = hashlib.sha256()
+    sent_bytes = 0
+    last_space_check = time.monotonic()
+    try:
+        while block := tar_process.stdout.read(1024 * 1024):
+            digest.update(block)
+            rclone_process.stdin.write(block)
+            sent_bytes += len(block)
+            now = time.monotonic()
+            if now - last_space_check >= 60:
+                check_space()
+                progress.update(
+                    f"UPLOAD_STREAM path={source_path} remote={destination}",
+                    sent_bytes=progress.uploaded_bytes + sent_bytes,
+                )
+                last_space_check = now
+    except (BrokenPipeError, OSError, ArchiveError) as exc:
+        for process in (tar_process, rclone_process):
+            if process.poll() is None:
+                process.terminate()
+        for process in (tar_process, rclone_process):
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        raise ArchiveError(f"串流上傳中止：{source_path}：{exc}") from exc
+    finally:
+        rclone_process.stdin.close()
+        tar_process.stdout.close()
+    tar_rc = tar_process.wait()
+    rclone_rc = rclone_process.wait()
+    if tar_rc != 0 or rclone_rc != 0:
+        raise ArchiveError(
+            f"串流上傳失敗：tar_rc={tar_rc} rclone_rc={rclone_rc} path={source_path}"
+        )
+    return digest.hexdigest(), sent_bytes
+
+
+def _remote_list(rclone: str, remote: str) -> set[str]:
+    result = _run(
+        [
+            rclone,
+            "lsf",
+            remote,
+            "--files-only",
+            "--max-depth",
+            "1",
+            *_rclone_flags(),
+        ],
+        timeout=300,
+    )
+    if result.returncode not in {0, 3}:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ArchiveError(f"無法列出雲端批次內容：{remote}：{stderr}")
+    return {
+        line.strip()
+        for line in result.stdout.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    }
+
+
+def _ensure_batch_folder(rclone: str, batch_name: str, *, exists_ok: bool) -> None:
+    parent_list = _run(
+        [
+            rclone,
+            "lsf",
+            DEFAULT_ARCHIVE_PARENT,
+            "--dirs-only",
+            "--max-depth",
+            "1",
+            *_rclone_flags(),
+        ],
+        timeout=300,
+    )
+    if parent_list.returncode not in {0, 3}:
+        stderr = parent_list.stderr.decode("utf-8", errors="replace").strip()
+        raise ArchiveError(f"無法列出雲端封存根目錄：{stderr}")
+    folders = {
+        line.strip().rstrip("/")
+        for line in parent_list.stdout.decode("utf-8", errors="replace").splitlines()
+    }
+    if batch_name in folders:
+        if not exists_ok:
+            raise ArchiveError(f"雲端批次資料夾已存在，拒絕覆寫：{batch_name}")
+        return
+    remote = _remote_path(batch_name, "files")
+    result = _run(
+        [rclone, "mkdir", remote, *_rclone_flags()],
+        timeout=300,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ArchiveError(f"建立雲端目錄失敗：{remote}：{stderr}")
+
+
+def _verify_stream(
+    remote_path: str,
+    *,
+    rclone: str,
+    tar: str,
+    progress: Progress,
+) -> tuple[str, int, int, int]:
+    check_space()
+    rclone_process = subprocess.Popen(
+        [rclone, "cat", remote_path, *_rclone_flags()],
+        stdout=subprocess.PIPE,
+    )
+    if rclone_process.stdout is None:
+        rclone_process.kill()
+        raise ArchiveError("rclone cat 沒有提供 stdout")
+    tar_process = subprocess.Popen([tar, "-tf", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    if tar_process.stdin is None or tar_process.stdout is None:
+        rclone_process.kill()
+        tar_process.kill()
+        raise ArchiveError("tar -t 沒有建立標準串流")
+    tar_stdin = tar_process.stdin
+    tar_stdout = tar_process.stdout
+    rclone_stdout = rclone_process.stdout
+    digest = hashlib.sha256()
+    stream_bytes = 0
+    pump_error: list[Exception] = []
+    last_progress = time.monotonic()
+
+    def pump() -> None:
+        nonlocal stream_bytes, last_progress
+        try:
+            while block := rclone_stdout.read(1024 * 1024):
+                digest.update(block)
+                stream_bytes += len(block)
+                tar_stdin.write(block)
+                now = time.monotonic()
+                if now - last_progress >= 60:
+                    check_space()
+                    progress.update(
+                        f"VERIFY_STREAM remote={remote_path} remote_stream_bytes={stream_bytes}"
+                    )
+                    last_progress = now
+        except (BrokenPipeError, OSError) as exc:
+            pump_error.append(exc)
+        finally:
+            tar_stdin.close()
+            rclone_stdout.close()
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    member_count = 0
+    file_count = 0
+    while line := tar_stdout.readline():
+        member_count += 1
+        if not line.rstrip(b"\r\n").endswith(b"/"):
+            file_count += 1
+    thread.join()
+    tar_stdout.close()
+    rclone_rc = rclone_process.wait()
+    tar_rc = tar_process.wait()
+    if pump_error or rclone_rc != 0 or tar_rc != 0:
+        raise ArchiveError(
+            f"雲端串流核對失敗：rclone_rc={rclone_rc} tar_rc={tar_rc} "
+            f"error={pump_error[0] if pump_error else 'none'} remote={remote_path}"
+        )
+    progress.update(
+        f"VERIFY_STREAM_DONE remote={remote_path} "
+        f"remote_stream_bytes={stream_bytes} members={member_count}",
+        force=True,
+    )
+    return digest.hexdigest(), stream_bytes, file_count, member_count
+
+
+def upload_selection(
+    selection_path: Path,
+    *,
+    index_path: Path,
+    output_dir: Path,
+    rclone: str = "rclone",
+    tar: str = "tar",
+) -> dict[str, Any]:
+    index = load_index(index_path)
+    records = record_map(index)
+    selected_paths = _selection_paths(selection_path)
+    if not selected_paths:
+        raise ArchiveError(f"上傳清單是空的：{selection_path}")
+    if len(selected_paths) != len(set(selected_paths)):
+        raise ArchiveError(f"上傳清單有重複路徑：{selection_path}")
+    selection_doc = read_json(selection_path)
+    batch_id = str(selection_doc.get("batch_id", ""))
+    batch_name = str(selection_doc.get("batch_name", ""))
+    if not batch_id or not batch_name:
+        raise ArchiveError(f"批次清單缺少 batch_id 或 batch_name：{selection_path}")
+    selected_records: list[dict[str, Any]] = []
+    for path_string in selected_paths:
+        record = records.get(path_string)
+        if record is None or record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+            raise ArchiveError(f"上傳清單含不允許的分類：{path_string}")
+        if record.get("batch_id") != batch_id or record.get("batch_name") != batch_name:
+            raise ArchiveError(f"路徑不屬於指定批次：{path_string}")
+        selected_records.append(record)
+    planned_private_bytes = sum(int(item["private_bytes"]) for item in selected_records)
+    if planned_private_bytes > MAX_BATCH_BYTES:
+        raise ArchiveError(
+            f"批次私有大小超過 5 GiB：{planned_private_bytes} > {MAX_BATCH_BYTES}"
+        )
+    for record in selected_records:
+        record["verify_status"] = None
+        record["upload_status"] = "RECHECKING"
+    write_json(index_path, index)
+    _ensure_batch_folder(rclone, batch_name, exists_ok=True)
+    progress = Progress(output_dir)
+    progress.update(
+        f"UPLOAD_BATCH_START batch={batch_name} selected={len(selected_paths)}", force=True
+    )
+
+    for path_string in selected_paths:
+        record = records.get(path_string)
+        if record is None:
+            raise ArchiveError(f"清單路徑不在索引：{path_string}")
+        if record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+            raise ArchiveError(f"selection contains a forbidden category: {path_string}")
+        source_path = Path(path_string)
+        if not source_path.is_dir() or source_path.is_symlink():
+            record["upload_status"] = "BLOCKED_SOURCE_MISSING"
+            record["verify_status"] = None
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise ArchiveError(f"封存來源已不存在或不是實體目錄：{source_path}")
+        try:
+            source_stats_before = walk_tree(source_path, progress=progress)
+        except ArchiveError:
+            record["upload_status"] = "BLOCKED_SOURCE_UNREADABLE"
+            record["verify_status"] = None
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+        if (
+            source_stats_before.member_count != int(record.get("tar_member_count", -1))
+            or source_stats_before.file_count != int(record.get("file_count", -1))
+            or source_stats_before.latest_mtime_ns != int(record.get("latest_mtime_ns", -1))
+            or source_stats_before.signature != record.get("tree_signature")
+        ):
+            record["upload_status"] = "BLOCKED_SOURCE_CHANGED"
+            record["verify_status"] = None
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise ArchiveError(f"source changed since classification: {source_path}")
+        archive_filename = str(record.get("archive_filename") or "")
+        if not archive_filename:
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "_", source_path.name).strip("._") or "directory"
+            short = hashlib.sha256(path_string.encode("utf-8")).hexdigest()[:10]
+            root_label = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(str(record["root_path"])).name)
+            archive_filename = f"{root_label}__{slug}__{short}.tar"
+        files_remote = _remote_path(batch_name, "files")
+        existing = _remote_list(rclone, files_remote)
+        attempts = cast(list[dict[str, Any]], record.get("remote_attempts") or [])
+        remote_filename = archive_filename
+        if remote_filename in existing and record.get("sha256"):
+            remote_path = _remote_path(batch_name, f"files/{remote_filename}")
+            try:
+                found_sha, found_bytes, found_files, found_members = _verify_stream(
+                    remote_path, rclone=rclone, tar=tar, progress=progress
+                )
+            except ArchiveError:
+                found_sha = ""
+                found_bytes = found_files = found_members = -1
+            if (
+                found_sha == record.get("sha256")
+                and found_bytes == record.get("stream_bytes")
+                and found_files == record.get("file_count")
+                and found_members == record.get("tar_member_count")
+            ):
+                record.update(
+                    {
+                        "cloud_path": remote_path,
+                        "verify_status": "PASS",
+                        "upload_status": "VERIFIED_EXISTING",
+                    }
+                )
+                write_json(index_path, index)
+                progress.update(f"UPLOAD_SKIP_REVERIFIED path={path_string}", force=True)
+                continue
+        attempt = 0
+        while remote_filename in existing:
+            attempts.append({"filename": remote_filename, "status": "EXISTS_UNVERIFIED"})
+            attempt += 1
+            remote_filename = f"{Path(archive_filename).stem}.retry{attempt:02d}.tar"
+        remote_path = _remote_path(batch_name, f"files/{remote_filename}")
+        try:
+            digest, stream_bytes = _stream_to_rclone(
+                source_path, remote_path, rclone=rclone, tar=tar, progress=progress
+            )
+            source_stats_after = walk_tree(source_path, progress=progress)
+            if source_stats_after != source_stats_before:
+                raise ArchiveError(f"source changed during upload: {source_path}")
+        except ArchiveError:
+            record["upload_status"] = "UPLOAD_FAILED"
+            record["verify_status"] = None
+            record["remote_attempts"] = attempts
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+        record.update(
+            {
+                "archive_filename": remote_filename,
+                "sha256": digest,
+                "stream_bytes": stream_bytes,
+                "file_count": source_stats_before.file_count,
+                "tar_member_count": source_stats_before.member_count,
+                "cloud_path": remote_path,
+                "restore_command": _restore_command(remote_path, Path(str(record["root_path"]))),
+                "upload_status": "UPLOADED",
+                "verify_status": None,
+                "remote_attempts": attempts,
+            }
+        )
+        write_json(index_path, index)
+        try:
+            verify_sha, verify_bytes, verify_files, verify_members = _verify_stream(
+                remote_path, rclone=rclone, tar=tar, progress=progress
+            )
+        except ArchiveError:
+            record["verify_status"] = "FAIL"
+            record["upload_status"] = "VERIFY_FAILED"
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+        expected = {
+            "sha256": digest,
+            "stream_bytes": stream_bytes,
+            "file_count": source_stats_before.file_count,
+            "tar_member_count": source_stats_before.member_count,
+        }
+        observed = {
+            "sha256": verify_sha,
+            "stream_bytes": verify_bytes,
+            "file_count": verify_files,
+            "tar_member_count": verify_members,
+        }
+        if observed != expected:
+            record["verify_status"] = "FAIL"
+            record["upload_status"] = "VERIFY_FAILED"
+            record["verify_observed"] = observed
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise ArchiveError(
+                f"上傳後串流核對不符：{path_string} expected={expected} observed={observed}"
+            )
+        record["verify_status"] = "PASS"
+        record["upload_status"] = "VERIFIED"
+        write_json(index_path, index)
+        progress.uploaded_bytes += stream_bytes
+        progress.update(
+            f"UPLOAD_COMPLETE path={path_string} remote={remote_path}",
+            sent_bytes=progress.uploaded_bytes,
+            force=True,
+        )
+
+    if selected_records and all(item.get("verify_status") == "PASS" for item in selected_records):
+        try:
+            _write_batch_metadata(
+                output_dir=output_dir / "batches" / batch_id,
+                index=index,
+                selection_records=selected_records,
+                rclone=rclone,
+                batch_name=batch_name,
+            )
+        except ArchiveError:
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+    write_json(index_path, index)
+    return index
+
+
+def _restore_command(remote_path: str, original_parent: Path) -> str:
+    # ``-k`` keeps existing files, so a restore does not overwrite local data.
+    return (
+        f"rclone cat {shlex.quote(remote_path)} --drive-root-folder-id "
+        f"{DEFAULT_DRIVE_ROOT_ID} | tar -xkf - -C {shlex.quote(str(original_parent))}"
+    )
+
+
+def verify_selection(
+    selection_path: Path,
+    *,
+    index_path: Path,
+    rclone: str,
+    tar: str,
+    output_dir: Path,
+) -> dict[str, Any]:
+    index = load_index(index_path)
+    records = record_map(index)
+    selected_paths = _selection_paths(selection_path)
+    selection_doc = read_json(selection_path)
+    batch_id = str(selection_doc.get("batch_id", ""))
+    batch_name = str(selection_doc.get("batch_name", ""))
+    if not batch_id or not batch_name:
+        raise ArchiveError(f"批次清單缺少 batch_id 或 batch_name：{selection_path}")
+    if len(selected_paths) != len(set(selected_paths)):
+        raise ArchiveError(f"核對清單有重複路徑：{selection_path}")
+    selected_records: list[dict[str, Any]] = []
+    for path in selected_paths:
+        record = records.get(path)
+        if record is None or record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+            raise ArchiveError(f"核對清單含不允許的分類：{path}")
+        if record.get("batch_id") != batch_id or record.get("batch_name") != batch_name:
+            raise ArchiveError(f"路徑不屬於指定批次：{path}")
+        record["verify_status"] = "VERIFYING"
+        selected_records.append(record)
+    if not selected_paths:
+        raise ArchiveError(f"核對清單是空的：{selection_path}")
+    if sum(int(item["private_bytes"]) for item in selected_records) > MAX_BATCH_BYTES:
+        raise ArchiveError(f"核對批次超過 5 GiB：{batch_id}")
+    write_json(index_path, index)
+    progress = Progress(output_dir)
+    for path_string in selected_paths:
+        record = records.get(path_string)
+        if record is None:
+            raise ArchiveError(f"批次路徑不在索引：{path_string}")
+        remote_path = record.get("cloud_path")
+        if not isinstance(remote_path, str) or not remote_path:
+            record["verify_status"] = "FAIL_NO_CLOUD_PATH"
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise ArchiveError(f"索引沒有雲端路徑：{path_string}")
+        try:
+            digest, stream_bytes, file_count, member_count = _verify_stream(
+                remote_path, rclone=rclone, tar=tar, progress=progress
+            )
+        except ArchiveError:
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+        expected = {
+            "sha256": record.get("sha256"),
+            "stream_bytes": record.get("stream_bytes"),
+            "file_count": record.get("file_count"),
+            "tar_member_count": record.get("tar_member_count"),
+        }
+        observed = {
+            "sha256": digest,
+            "stream_bytes": stream_bytes,
+            "file_count": file_count,
+            "tar_member_count": member_count,
+        }
+        if observed != expected:
+            record["verify_status"] = "FAIL"
+            record["upload_status"] = "VERIFY_FAILED"
+            record["verify_observed"] = observed
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise ArchiveError(
+                f"串流核對不符：{path_string} expected={expected} observed={observed}"
+            )
+        record["verify_status"] = "PASS"
+        record["upload_status"] = "VERIFIED"
+        write_json(index_path, index)
+        progress.update(f"VERIFY_PASS path={path_string}", force=True)
+    if selected_records and all(item.get("verify_status") == "PASS" for item in selected_records):
+        try:
+            _write_batch_metadata(
+                output_dir=output_dir / "batches" / batch_id,
+                index=index,
+                selection_records=[records[path] for path in selected_paths if path in records],
+                rclone=rclone,
+                batch_name=batch_name,
+            )
+        except ArchiveError:
+            _invalidate_batch_passes(selected_records)
+            write_json(index_path, index)
+            raise
+    return index
+
+
+def _invalidate_batch_passes(records: Sequence[dict[str, Any]]) -> None:
+    for record in records:
+        if record.get("verify_status") == "PASS":
+            record["verify_status"] = "BATCH_FAILED"
+            record["upload_status"] = "BATCH_FAILED"
+        elif record.get("upload_status") == "RECHECKING":
+            record["verify_status"] = None
+            record["upload_status"] = "PENDING_RETRY"
+
+
+def _write_batch_metadata(
+    *,
+    output_dir: Path,
+    index: Mapping[str, Any],
+    selection_records: Sequence[Mapping[str, Any]],
+    rclone: str,
+    batch_name: str,
+) -> None:
+    verified = [
+        item
+        for item in selection_records
+        if item.get("category") in {"UNIQUE", "REGENERABLE"}
+        and item.get("verify_status") == "PASS"
+    ]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    catalog_path = output_dir / "CATALOG.csv"
+    fields = [
+        "original_path",
+        "category",
+        "private_bytes",
+        "archive_filename",
+        "sha256",
+        "file_count",
+        "tar_member_count",
+        "cloud_path",
+        "restore_command",
+        "snapshot_commit",
+        "rebuild_method",
+        "verify_status",
+    ]
+    with catalog_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for item in verified:
+            writer.writerow(
+                {
+                    "original_path": item.get("path"),
+                    **{name: item.get(name, "") for name in fields if name != "original_path"},
+                }
+            )
+    sums_path = output_dir / "SHA256SUMS"
+    sums_path.write_text(
+        "".join(f"{item['sha256']}  {item['archive_filename']}\n" for item in verified),
+        encoding="utf-8",
+    )
+    readme_path = output_dir / "README.md"
+    readme_path.write_text(
+        "\n".join(
+            [
+                f"# {batch_name}",
+                "",
+                f"Verified directories: {len(verified)}",
+                f"Verified stream bytes: {sum(int(item['stream_bytes']) for item in verified)}",
+                f"Planned private bytes: {sum(int(item['private_bytes']) for item in verified)}",
+                "",
+                "Each `files/*.tar` is a streamed tar archive. Restore a directory with its "
+                "`restore_command` from `CATALOG.csv`; `tar -k` preserves any existing "
+                "local files.",
+                "The SHA-256 values cover the exact tar byte streams. `file_count` excludes "
+                "directory entries; `tar_member_count` includes them.",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    for local_path in (readme_path, catalog_path, sums_path):
+        remote_path = _remote_path(batch_name, local_path.name)
+        remote_files = _remote_list(rclone, _remote_path(batch_name, ""))
+        if local_path.name in remote_files:
+            result = _run(
+                [rclone, "cat", remote_path, *_rclone_flags()],
+                timeout=300,
+            )
+            if result.returncode == 0 and result.stdout == local_path.read_bytes():
+                continue
+            raise ArchiveError(f"雲端 metadata 已存在且內容不同，拒絕覆寫：{remote_path}")
+        result = _run(
+            [
+                rclone,
+                "copyto",
+                str(local_path),
+                remote_path,
+                *_rclone_flags(upload=True),
+            ],
+            timeout=300,
+        )
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ArchiveError(f"metadata 上傳失敗：{remote_path}：{stderr}")
+        verify = _run(
+            [rclone, "cat", remote_path, *_rclone_flags()],
+            timeout=300,
+        )
+        if verify.returncode != 0 or verify.stdout != local_path.read_bytes():
+            raise ArchiveError(f"metadata 上傳後核對失敗：{remote_path}")
+
+
+def recheck_selection(
+    batch_path: Path,
+    *,
+    index_path: Path,
+    output_dir: Path,
+    repo: Path,
+    protected_file: Path,
+    launch_agents_dir: Path | None,
+    replay_db: Path,
+    lsof: str = "lsof",
+) -> dict[str, Any]:
+    """Refresh local identity, mutation, use, and reference evidence before deletion."""
+    index = load_index(index_path)
+    records = record_map(index)
+    selected_paths = _selection_paths(batch_path)
+    if len(selected_paths) != len(set(selected_paths)):
+        raise ArchiveError(f"重查清單有重複路徑：{batch_path}")
+    eligible = [
+        records[path]
+        for path in selected_paths
+        if path in records
+        and records[path].get("category") in {"UNIQUE", "REGENERABLE"}
+        and records[path].get("verify_status") == "PASS"
+        and records[path].get("upload_status") in {"VERIFIED", "VERIFIED_EXISTING"}
+    ]
+    for record in eligible:
+        record["recheck_status"] = "PENDING"
+        record["recheck_reason"] = None
+        record["rechecked_at"] = None
+    write_json(index_path, index)
+    if not eligible:
+        report: dict[str, Any] = {
+            "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "eligible_verified_count": 0,
+            "passed_count": 0,
+            "blocked_count": 0,
+            "outcomes": [],
+        }
+        write_json(output_dir / "recheck.json", report)
+        return report
+
+    repo_root = Path(os.path.realpath(repo))
+    root = Path(os.path.realpath(str(index.get("root", ""))))
+    expected_root = Path(os.path.realpath(repo_root / ".task-data"))
+    if root != expected_root or not root.is_dir() or root.is_symlink():
+        message = f"候選根目錄身分不符：{root}"
+        for record in eligible:
+            record.update({"recheck_status": "BLOCKED", "recheck_reason": message})
+        write_json(index_path, index)
+        raise ArchiveError(message)
+
+    protected_entries = _load_protected_entries(protected_file)
+    worktrees = _worktree_paths(repo_root)
+    paths: list[Path] = []
+    outcomes: dict[str, dict[str, Any]] = {}
+    for record in eligible:
+        path_string = str(record["path"])
+        path = Path(path_string)
+        reason: str | None = None
+        if (
+            not path.is_absolute()
+            or path.parent != root
+            or not _is_old_taskdata_candidate(path.name)
+            or path.is_symlink()
+            or not path.is_dir()
+            or str(record.get("root_path")) != str(root)
+        ):
+            reason = "候選路徑不再符合專案內第一層舊 task-data 身分"
+        if reason is None:
+            reason = _uncommitted_worktree_for(path, worktrees)
+        if reason is not None:
+            outcomes[path_string] = {"status": "BLOCKED", "reason": reason}
+            record.update({"recheck_status": "BLOCKED", "recheck_reason": reason})
+        else:
+            paths.append(path)
+
+    progress = Progress(output_dir)
+    progress.update(f"DELETE_RECHECK_START selected={len(paths)}", force=True)
+    try:
+        opened: set[str] = _lsof_open_candidates(root, paths, lsof=lsof) if paths else set()
+        raw_records = [
+            {"path": str(path), "root_path": str(root)}
+            for path in paths
+        ]
+        references: dict[str, list[str]] = collect_reference_matches(
+            raw_records,
+            repo=repo_root,
+            launch_agents_dir=launch_agents_dir,
+            replay_db=replay_db,
+            excluded_scratch_roots=[output_dir],
+        ) if paths else {}
+    except ArchiveError as exc:
+        message = f"重查來源不完整，阻擋所有待刪項目：{exc}"
+        for record in eligible:
+            if record.get("recheck_status") == "PENDING":
+                record.update({"recheck_status": "BLOCKED", "recheck_reason": message})
+                outcomes[str(record["path"])] = {"status": "BLOCKED", "reason": message}
+        write_json(index_path, index)
+        write_json(
+            output_dir / "recheck.json",
+            {
+                "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "eligible_verified_count": len(eligible),
+                "passed_count": 0,
+                "blocked_count": len(eligible),
+                "outcomes": outcomes,
+            },
+        )
+        raise
+
+    current_ns = time.time_ns()
+    cutoff_ns = current_ns - REFERENCE_WINDOW_NS
+    for path in paths:
+        path_string = str(path)
+        record = records[path_string]
+        reasons: list[str] = []
+        try:
+            if protected_matches(path_string, protected_entries) is not None:
+                reasons.append("路徑目前列於 protected_paths.txt")
+            tree_stats = walk_tree(path, progress=progress)
+            def candidate_space_check() -> None:
+                check_space()
+
+            size_result = cast(
+                dict[str, Any], scan_root(path, space_check=candidate_space_check)
+            )
+            if int(size_result.get("errors", 0)):
+                raise ArchiveError(f"APFS 私有大小重查失敗：{path}")
+            size_items = cast(list[object], size_result.get("items", []))
+            root_item = next(
+                (
+                    cast(dict[str, Any], item)
+                    for item in size_items
+                    if isinstance(item, dict) and cast(dict[str, Any], item).get("is_root")
+                ),
+                None,
+            )
+            if root_item is None or root_item.get("kind") != "directory":
+                raise ArchiveError(f"APFS 重查目標不是目錄：{path}")
+            private_bytes = root_item.get("private_bytes")
+            if not isinstance(private_bytes, int):
+                raise ArchiveError(f"APFS 私有大小無法重查：{path}")
+            if private_bytes != int(record.get("private_bytes", -1)):
+                reasons.append("APFS 私有大小自上次分類後改變")
+            if tree_stats.signature != record.get("tree_signature"):
+                reasons.append("目錄身分或內容自上次分類後改變")
+            if (
+                tree_stats.file_count != int(record.get("file_count", -1))
+                or tree_stats.member_count != int(record.get("tar_member_count", -1))
+                or tree_stats.latest_mtime_ns != int(record.get("latest_mtime_ns", -1))
+            ):
+                reasons.append("目錄檔案數、成員數或最新修改時間改變")
+            refs = references.get(path_string, [])
+            if refs:
+                reasons.append("目前有引用：" + ", ".join(refs[:3]))
+            if path_string in opened:
+                reasons.append("lsof 目前回報目錄有開啟中的檔案")
+            snapshot_commit = _snapshot_commit(path, repo_root)
+            fresh_category, fresh_reason = classify_record(
+                path=path_string,
+                root_path=str(root),
+                private_bytes=private_bytes,
+                latest_mtime_ns=tree_stats.latest_mtime_ns,
+                opened=path_string in opened,
+                protected_by=protected_matches(path_string, protected_entries),
+                references=refs,
+                cache_only=tree_stats.cache_only,
+                snapshot_commit=snapshot_commit,
+                cutoff_ns=cutoff_ns,
+            )
+            if fresh_category != record.get("category"):
+                reasons.append(f"重新分類為 {fresh_category}：{fresh_reason}")
+            if snapshot_commit != record.get("snapshot_commit"):
+                reasons.append("Git 快照身分改變")
+            if fresh_category == "REGENERABLE":
+                fresh_rebuild_method = rebuild_method_for_record(tree_stats, snapshot_commit)
+                if fresh_rebuild_method != record.get("rebuild_method"):
+                    reasons.append("可重建方式自上次分類後改變")
+            evidence = {
+                "private_bytes": private_bytes,
+                "tree_signature": tree_stats.signature,
+                "file_count": tree_stats.file_count,
+                "tar_member_count": tree_stats.member_count,
+                "latest_mtime_ns": tree_stats.latest_mtime_ns,
+                "fresh_category": fresh_category,
+                "snapshot_commit": snapshot_commit,
+                "reference_sources": refs,
+                "open_in_lsof": path_string in opened,
+            }
+            status = "PASS" if not reasons else "BLOCKED"
+            reason = (
+                "identity, change, occupancy, and reference recheck passed"
+                if not reasons
+                else "; ".join(reasons)
+            )
+            outcomes[path_string] = {"status": status, "reason": reason, **evidence}
+            record.update(
+                {
+                    "recheck_status": status,
+                    "recheck_reason": reason,
+                    "rechecked_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "recheck_evidence": evidence,
+                }
+            )
+        except (ArchiveError, OSError, ValueError) as exc:
+            reason = f"重查無法判明，保留：{exc}"
+            outcomes[path_string] = {"status": "BLOCKED", "reason": reason}
+            record.update(
+                {
+                    "recheck_status": "BLOCKED",
+                    "recheck_reason": reason,
+                    "rechecked_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                }
+            )
+        progress.update(
+            f"DELETE_RECHECK path={path_string} status={record['recheck_status']}",
+            force=True,
+        )
+
+    report = {
+        "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "eligible_verified_count": len(eligible),
+        "passed_count": sum(item.get("status") == "PASS" for item in outcomes.values()),
+        "blocked_count": sum(item.get("status") == "BLOCKED" for item in outcomes.values()),
+        "outcomes": outcomes,
+    }
+    write_json(index_path, index)
+    write_json(output_dir / "recheck.json", report)
+    return report
+
+
+def delete_lists(
+    categories: Sequence[str],
+    *,
+    batch_path: Path,
+    index_path: Path,
+    output_dir: Path,
+) -> list[Path]:
+    allowed_categories = {"UNIQUE", "REGENERABLE"}
+    requested = set(categories)
+    if not requested or not requested <= allowed_categories:
+        raise ArchiveError("delete-list 只接受 UNIQUE、REGENERABLE")
+    index = load_index(index_path)
+    records = record_map(index)
+    selected = _selection_paths(batch_path)
+    if len(selected) != len(set(selected)):
+        raise ArchiveError(f"總批次清單有重複路徑：{batch_path}")
+    excluded_paths = {str(item.get("path")) for item in index.get("exclusions", [])}
+    targets: list[str] = []
+    for path_string in selected:
+        record = records.get(path_string)
+        if record is None:
+            raise ArchiveError(f"批次路徑不在分類索引：{path_string}")
+        category = str(record.get("category"))
+        if category not in requested:
+            continue
+        if record.get("verify_status") != "PASS":
+            continue
+        if record.get("upload_status") not in {"VERIFIED", "VERIFIED_EXISTING"}:
+            continue
+        if record.get("recheck_status") != "PASS":
+            continue
+        if category == "REGENERABLE" and not record.get("rebuild_method"):
+            raise ArchiveError(f"REGENERABLE 缺少重建方式：{path_string}")
+        if category not in allowed_categories:
+            raise ArchiveError(f"安全分類遭拒：{path_string} {category}")
+        if not Path(path_string).is_absolute():
+            raise ArchiveError(f"刪除清單路徑不是絕對路徑：{path_string}")
+        if path_string in excluded_paths:
+            raise ArchiveError(f"排除集合出現在刪除候選：{path_string}")
+        targets.append(path_string)
+    targets = sorted(set(targets))
+    forbidden = {"PROTECTED", "REFERENCED", "ACTIVE", "CLONE_ONLY"}
+    for path_string in targets:
+        if records[path_string].get("category") in forbidden:
+            raise ArchiveError(f"禁止類別出現在刪除清單：{path_string}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "delete-list-all.txt"
+    path.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    out_paths = [path]
+    write_json(
+        output_dir / "delete-list-all.json",
+        {
+            "batch": str(batch_path),
+            "requested_categories": sorted(requested),
+            "path_count": len(targets),
+            "lists": [str(path) for path in out_paths],
+            "paths": targets,
+            "excluded_intersection_count": 0,
+        },
+    )
+    return out_paths
+
+
+def _classify_command(args: argparse.Namespace) -> None:
+    classify_roots(
+        [Path(root) for root in args.roots],
+        repo=Path(args.repo),
+        output_dir=Path(args.output_dir),
+        protected_file=Path(args.protected_file),
+        launch_agents_dir=Path(args.launch_agents_dir) if args.launch_agents_dir else None,
+        replay_db=Path(args.replay_db),
+        lsof=args.lsof,
+    )
+    print(f"CLASSIFICATION_INDEX={Path(args.output_dir) / 'index.json'}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT))
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    classify_parser = subparsers.add_parser("classify")
+    classify_parser.add_argument("roots", nargs="+")
+    classify_parser.add_argument("--repo", default=str(MAIN_CHECKOUT))
+    classify_parser.add_argument(
+        "--protected-file", default=str(MAIN_CHECKOUT / "tools/protected_paths.txt")
+    )
+    classify_parser.add_argument(
+        "--launch-agents-dir", default="/Users/kelvin/Library/LaunchAgents"
+    )
+    classify_parser.add_argument("--replay-db", required=True)
+    classify_parser.add_argument("--lsof", default="lsof")
+
+    upload_parser = subparsers.add_parser("upload")
+    upload_parser.add_argument("selection")
+    upload_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
+    upload_parser.add_argument("--rclone", default="rclone")
+    upload_parser.add_argument("--tar", default="tar")
+
+    verify_parser = subparsers.add_parser("verify")
+    verify_parser.add_argument("selection")
+    verify_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
+    verify_parser.add_argument("--rclone", default="rclone")
+    verify_parser.add_argument("--tar", default="tar")
+
+    recheck_parser = subparsers.add_parser("recheck")
+    recheck_parser.add_argument("--batch", required=True)
+    recheck_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
+    recheck_parser.add_argument("--repo", default=str(MAIN_CHECKOUT))
+    recheck_parser.add_argument(
+        "--protected-file", default=str(MAIN_CHECKOUT / "tools/protected_paths.txt")
+    )
+    recheck_parser.add_argument(
+        "--launch-agents-dir", default="/Users/kelvin/Library/LaunchAgents"
+    )
+    recheck_parser.add_argument("--replay-db", required=True)
+    recheck_parser.add_argument("--lsof", default="lsof")
+
+    delete_parser = subparsers.add_parser("delete-list")
+    delete_parser.add_argument("categories", nargs="+", choices=["UNIQUE", "REGENERABLE"])
+    delete_parser.add_argument("--batch", required=True)
+    delete_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "classify":
+            _classify_command(args)
+        elif args.command == "upload":
+            upload_selection(
+                Path(args.selection),
+                index_path=Path(args.index),
+                output_dir=Path(args.output_dir),
+                rclone=args.rclone,
+                tar=args.tar,
+            )
+            print(f"UPLOAD_INDEX={args.index}")
+        elif args.command == "verify":
+            verify_selection(
+                Path(args.selection),
+                index_path=Path(args.index),
+                rclone=args.rclone,
+                tar=args.tar,
+                output_dir=Path(args.output_dir),
+            )
+            print(f"VERIFY_INDEX={args.index}")
+        elif args.command == "recheck":
+            report = recheck_selection(
+                Path(args.batch),
+                index_path=Path(args.index),
+                output_dir=Path(args.output_dir),
+                repo=Path(args.repo),
+                protected_file=Path(args.protected_file),
+                launch_agents_dir=Path(args.launch_agents_dir) if args.launch_agents_dir else None,
+                replay_db=Path(args.replay_db),
+                lsof=args.lsof,
+            )
+            print(
+                "DELETE_RECHECK="
+                f"{report['passed_count']} passed / {report['blocked_count']} blocked"
+            )
+        elif args.command == "delete-list":
+            paths = delete_lists(
+                args.categories,
+                batch_path=Path(args.batch),
+                index_path=Path(args.index),
+                output_dir=Path(args.output_dir),
+            )
+            for path in paths:
+                print(path)
+        else:
+            parser.error(f"未知子命令：{args.command}")
+    except ArchiveError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

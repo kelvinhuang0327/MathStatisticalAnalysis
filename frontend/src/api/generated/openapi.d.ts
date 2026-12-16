@@ -4516,6 +4516,7 @@ export interface components {
           "unknown": number
           "failed_count"?: number
           "not_eligible_count"?: number
+          "warmup_excluded_count"?: number
           "rate": number | null
           "baseline": number | null
           "delta": number | null

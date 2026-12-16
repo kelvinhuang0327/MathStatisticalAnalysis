@@ -85,6 +85,7 @@ def _report(
     exclusions: tuple[coverage.Exclusion, ...] = (),
     *,
     statuses: dict[str, str] | None = None,
+    include_identities: bool = False,
 ) -> dict[str, object]:
     _install_inventory(monkeypatch, identities, statuses=statuses)
     return coverage._lottery_report(
@@ -94,6 +95,7 @@ def _report(
         snapshot_sha256="a" * 64,
         tool_revision="b" * 40,
         all_exclusions=exclusions,
+        include_identities=include_identities,
     )
 
 
@@ -287,15 +289,19 @@ def test_build_report_is_aggregate_only(monkeypatch: pytest.MonkeyPatch) -> None
         lottery: str,
         _rows: list[object],
         _missing: bool,
+        include_identities: bool = False,
         **_kwargs: Any,
     ) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "lottery_type": lottery,
             "executable_binding_denominator": 0,
             "policy_excluded_count": 0,
             "policy_denominator": 0,
             "valid_covered_identities": 0,
         }
+        if include_identities:
+            result["identity_dispositions"] = []
+        return result
 
     monkeypatch.setattr(
         coverage.subprocess,
@@ -319,3 +325,164 @@ def test_build_report_is_aggregate_only(monkeypatch: pytest.MonkeyPatch) -> None
     assert report["snapshot_binding"] == (
         "SUPPLIED_SNAPSHOT_ONLY; does not prove current serving identity"
     )
+    assert all(
+        "identity_dispositions" not in cast(dict[str, object], row)
+        for row in cast(dict[str, object], report["lotteries"]).values()
+    )
+
+    detailed = coverage.build_report(
+        snapshot, raw_bytes, include_identities=True
+    )
+    assert all(
+        cast(dict[str, object], row)["identity_dispositions"] == []
+        for row in cast(dict[str, object], detailed["lotteries"]).values()
+    )
+
+
+def test_cli_identity_flag_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
+    include_values: list[bool] = []
+
+    def fake_build_report(
+        _snapshot: dict[str, object],
+        _raw_bytes: bytes,
+        _exclusions: object,
+        *,
+        include_identities: bool = False,
+    ) -> dict[str, object]:
+        include_values.append(include_identities)
+        return {"include_identities": include_identities}
+
+    monkeypatch.setattr(coverage, "build_report", fake_build_report)
+    assert coverage.main(["--snapshot", str(snapshot_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"include_identities": False}
+    assert coverage.main(["--snapshot", str(snapshot_path), "--include-identities"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"include_identities": True}
+    assert include_values == [False, True]
+
+
+def test_identity_output_is_opt_in_and_stably_sorted(monkeypatch: pytest.MonkeyPatch) -> None:
+    identities = [("zeta", "v1"), ("alpha", "v2"), ("alpha", "v1")]
+    rows = [_row("zeta"), _row("alpha", version="v1")]
+
+    default = _report(monkeypatch, identities, rows)
+    assert "identity_dispositions" not in default
+
+    detailed = _report(monkeypatch, identities, rows, include_identities=True)
+    detail_rows = cast(list[dict[str, object]], detailed["identity_dispositions"])
+    assert [
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"])
+        for row in detail_rows
+    ] == [
+        ("BIG_LOTTO", "alpha", "v1"),
+        ("BIG_LOTTO", "alpha", "v2"),
+        ("BIG_LOTTO", "zeta", "v1"),
+    ]
+    assert [row["disposition"] for row in detail_rows] == [
+        "COVERED",
+        "VERSION_MISMATCH",
+        "COVERED",
+    ]
+    assert [row["valid_result_group_count"] for row in detail_rows] == [1, 0, 1]
+    assert detail_rows[1]["failure_reasons"] == ["VERSION_MISMATCH"]
+
+
+def test_identity_rows_are_independent_of_snapshot_input_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identities = [("a", "v1"), ("b", "v1"), ("c", "v1")]
+    rows = [_row("a"), _row("b", rank=None, rate=None), _row("c", version="v2")]
+
+    forward = _report(monkeypatch, identities, rows, include_identities=True)
+    reverse = _report(monkeypatch, identities, list(reversed(rows)), include_identities=True)
+
+    assert forward == reverse
+    details = cast(list[dict[str, object]], forward["identity_dispositions"])
+    dispositions = cast(dict[str, int], forward["denominator_dispositions"])
+    assert sum(dispositions.values()) == forward["executable_binding_denominator"]
+    assert sum(
+        count for key, count in dispositions.items() if key != "POLICY_EXCLUDED"
+    ) == forward["policy_denominator"]
+    assert len(details) == forward["executable_binding_denominator"]
+
+
+def test_same_strategy_identity_is_scoped_to_each_lottery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identities = [("shared", "v1")]
+    rows = [_row("shared")]
+    _install_inventory(monkeypatch, identities)
+
+    big = coverage._lottery_report(
+        "BIG_LOTTO", cast(list[object], rows), False, snapshot_sha256="a" * 64,
+        tool_revision="b" * 40, all_exclusions=(), include_identities=True,
+    )
+    daily = coverage._lottery_report(
+        "DAILY_539", cast(list[object], rows), False, snapshot_sha256="a" * 64,
+        tool_revision="b" * 40, all_exclusions=(), include_identities=True,
+    )
+
+    big_row = cast(list[dict[str, object]], big["identity_dispositions"])[0]
+    daily_row = cast(list[dict[str, object]], daily["identity_dispositions"])[0]
+    assert big_row["lottery_type"] == "BIG_LOTTO"
+    assert daily_row["lottery_type"] == "DAILY_539"
+    assert big_row["strategy_id"] == daily_row["strategy_id"] == "shared"
+
+
+def test_policy_exclusion_wrong_version_empty_input_and_zero_success_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exclusion = coverage.Exclusion("BIG_LOTTO", "excluded", "v1", "Owner policy")
+    identities = [("excluded", "v1"), ("zero", "v1"), ("wrong", "v1")]
+    rows = [_row("zero", successes=0, rate=0.0), _row("wrong", version="v2")]
+    result = _report(
+        monkeypatch,
+        identities,
+        rows,
+        (exclusion,),
+        include_identities=True,
+    )
+    detail_rows = cast(list[dict[str, object]], result["identity_dispositions"])
+    by_id = {cast(str, row["strategy_id"]): row for row in detail_rows}
+
+    assert by_id["excluded"]["disposition"] == "POLICY_EXCLUDED"
+    assert by_id["excluded"]["failure_reasons"] == ["POLICY_EXCLUDED"]
+    assert by_id["zero"]["disposition"] == "COVERED"
+    assert by_id["zero"]["valid_result_group_count"] == 1
+    assert by_id["wrong"]["disposition"] == "VERSION_MISMATCH"
+    assert by_id["wrong"]["failure_reasons"] == ["VERSION_MISMATCH"]
+
+    empty = _report(
+        monkeypatch,
+        [("empty", "v1")],
+        [],
+        include_identities=True,
+    )
+    empty_row = cast(list[dict[str, object]], empty["identity_dispositions"])[0]
+    assert empty_row["disposition"] == "NO_SNAPSHOT_ROW"
+    assert empty_row["valid_result_group_count"] == 0
+    assert empty_row["failure_reasons"] == ["NO_SNAPSHOT_ROW"]
+
+
+def test_conflicting_group_and_another_valid_group_cover_identity_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        _row("mixed"),
+        _row("mixed", successes=2, rate=0.2),
+        _row("mixed", execution="exec-v2", dataset="dataset-v2", run_id="run-v2"),
+    ]
+    result = _report(monkeypatch, [("mixed", "v1")], rows, include_identities=True)
+
+    assert result["valid_covered_identities"] == 1
+    assert result["conflicting_groups"] == 1
+    row = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+    assert row["disposition"] == "COVERED"
+    assert row["valid_result_group_count"] == 1
+    assert row["result_group_count"] == 2
+    assert row["failure_reasons"] == ["CONFLICTING_GROUP_VALUES"]

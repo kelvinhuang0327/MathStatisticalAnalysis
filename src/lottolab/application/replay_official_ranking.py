@@ -674,6 +674,11 @@ def _saved_numbers(encoded: str) -> tuple[int, ...]:
     return tuple(cast(list[int], values))
 
 
+def _stable_group_sort_key(key: tuple[Any, ...]) -> tuple[tuple[str, str], ...]:
+    """Order persisted group identities consistently, including nullable fields."""
+    return tuple((type(value).__name__, str(value)) for value in key)
+
+
 def _aggregate_ranking_materialized(
     lottery_type: str,
     window: str,
@@ -981,9 +986,11 @@ def _aggregate_ranking_materialized(
                         ticket_count=period.ticket_count,
                     )
     grouped_base_keys = {key[:-1] for key in groups}
-    for base_key in discovered - grouped_base_keys:
+    for base_key in sorted(
+        discovered - grouped_base_keys, key=_stable_group_sort_key
+    ):
         groups[(*base_key, None)] = {}
-    for base_key in discovered:
+    for base_key in sorted(discovered, key=_stable_group_sort_key):
         no_count_key = (*base_key, None)
         no_count_periods = groups.get(no_count_key)
         counted_keys = [

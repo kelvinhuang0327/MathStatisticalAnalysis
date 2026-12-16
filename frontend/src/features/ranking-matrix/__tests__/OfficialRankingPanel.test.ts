@@ -73,6 +73,54 @@ it('resets the ticket filter when lottery or window changes', async () => {
   expect(wrapper.findAll('tbody tr')).toHaveLength(2)
 })
 
+it('shows excluded warmup periods beside the displayed date range only when present', async () => {
+  const base = {
+    registered: true,
+    strategy_version: 'v1',
+    execution_version: 'exec-v1',
+    dataset_identity: 'dataset-v1',
+    run_id: 'run',
+    scope_status: 'MANIFEST',
+    missing_target_evidence: 0,
+    conflicting_target_evidence: 0,
+    ticket_count: 1,
+    target_ids: ['1', '2'],
+    start_date: '2008-01-24',
+    end_date: '2025-08-14',
+    successes: 1,
+    evaluated: 2,
+    missing: 0,
+    unknown: 0,
+    failed_count: 0,
+    not_eligible_count: 0,
+    rate: 0.5,
+    baseline: 0.1,
+    delta: 0.4,
+    exact_expectation: null,
+    structural_gain: null,
+    predictive_gain: null,
+    unknown_reason: null,
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({
+      items: [
+        { ...base, strategy_id: 'warm', strategy_name: 'Warm', warmup_excluded_count: 30, rank: 1 },
+        { ...base, strategy_id: 'plain', strategy_name: 'Plain', warmup_excluded_count: 0, rank: 2 },
+      ],
+    }),
+  } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const rows = wrapper.findAll('tbody tr')
+
+  expect(rows[0]?.text()).toContain('2008-01-24–2025-08-14')
+  expect(rows[0]?.text()).toContain('排除熱身 30 期')
+  expect(rows[1]?.text()).not.toContain('排除熱身')
+  expect(wrapper.findAll('[data-testid="warmup-excluded-count"]')).toHaveLength(1)
+})
+
 it('imports excluded ranking records into the separate experiment results store', async () => {
   const requests: Array<[string, RequestInit | undefined]> = []
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {

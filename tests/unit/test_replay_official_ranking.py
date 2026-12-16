@@ -78,6 +78,173 @@ def test_window_summary_preserves_incomplete_counts_and_suppresses_partial_rates
     assert (result["rate"], result["baseline"], result["delta"]) == (None, None, None)
 
 
+def test_full_window_excludes_only_a_leading_warmup_from_all_rate_denominators():
+    warmup = [
+        RankingPeriod(f"{i:04}", "2026-01-01", "NOT_ELIGIBLE", ticket_count=None)
+        for i in range(1, 31)
+    ]
+    evaluated = [
+        RankingPeriod(
+            f"{i + 31:04}",
+            "2026-01-01",
+            "EVALUATED",
+            i % 10 == 0,
+            1,
+        )
+        for i in range(1_803)
+    ]
+
+    result = summarize_periods("DAILY_539", [*warmup, *evaluated], "FULL")
+
+    successes = sum(period.success is True for period in evaluated)
+    assert (result["warmup_excluded_count"], result["not_eligible_count"]) == (30, 0)
+    assert (result["successes"], result["evaluated"], result["rate"]) == (
+        successes,
+        1_803,
+        Fraction(successes, 1_803),
+    )
+    assert result["baseline"] == single_ticket_probability("DAILY_539")
+    assert result["exact_expectation"] is None
+
+
+def test_exact_and_predictive_statistics_use_only_evaluated_periods():
+    result = summarize_periods(
+        "DAILY_539",
+        [
+            RankingPeriod("1", "2026-01-01", "NOT_ELIGIBLE"),
+            RankingPeriod(
+                "2", "2026-01-02", "EVALUATED", True, 1, exact_expectation=Fraction(1, 4)
+            ),
+            RankingPeriod(
+                "3", "2026-01-03", "EVALUATED", False, 1, exact_expectation=Fraction(3, 4)
+            ),
+        ],
+        "FULL",
+    )
+
+    assert (result["warmup_excluded_count"], result["evaluated"], result["successes"]) == (1, 2, 1)
+    assert result["rate"] == Fraction(1, 2)
+    assert result["baseline"] == single_ticket_probability("DAILY_539")
+    assert result["exact_expectation"] == Fraction(1, 2)
+    assert result["structural_gain"] == Fraction(1, 2) - result["baseline"]
+    assert result["predictive_gain"] == 0
+
+
+def test_not_eligible_after_evaluation_remains_incomplete():
+    result = summarize_periods(
+        "DAILY_539",
+        [
+            RankingPeriod("1", "2026-01-01", "EVALUATED", True, 1),
+            RankingPeriod("2", "2026-01-02", "NOT_ELIGIBLE"),
+            RankingPeriod("3", "2026-01-03", "EVALUATED", False, 1),
+        ],
+        "FULL",
+    )
+
+    assert (result["warmup_excluded_count"], result["not_eligible_count"]) == (0, 1)
+    assert (result["evaluated"], result["rate"], result["baseline"]) == (2, None, None)
+
+
+def test_warmup_does_not_make_a_window_complete_when_an_evaluated_target_is_missing():
+    result = summarize_periods(
+        "DAILY_539",
+        [
+            RankingPeriod("1", "2026-01-01", "NOT_ELIGIBLE"),
+            RankingPeriod("2", "2026-01-02", "NOT_ELIGIBLE"),
+            RankingPeriod("3", "2026-01-03", "EVALUATED", True, 1),
+            RankingPeriod("4", "2026-01-04", "MISSING"),
+        ],
+        "FULL",
+    )
+
+    assert (result["warmup_excluded_count"], result["evaluated"], result["missing"]) == (2, 1, 1)
+    assert (result["rate"], result["baseline"], result["exact_expectation"]) == (None, None, None)
+
+
+@pytest.mark.parametrize("window", ["RECENT_750", "RECENT_300", "RECENT_50"])
+def test_recent_window_is_unchanged_when_it_does_not_include_the_warmup(window: str):
+    warmup = [
+        RankingPeriod(f"{i:04}", "2026-01-01", "NOT_ELIGIBLE") for i in range(1, 11)
+    ]
+    evaluated = [
+        RankingPeriod(f"{i + 10:04}", "2026-01-01", "EVALUATED", i % 2 == 0, 1)
+        for i in range(1, 751)
+    ]
+
+    with_warmup = summarize_periods("DAILY_539", [*warmup, *evaluated], window)
+    without_warmup = summarize_periods("DAILY_539", evaluated, window)
+
+    assert with_warmup["warmup_excluded_count"] == 0
+    assert with_warmup == without_warmup
+
+
+def test_no_not_eligible_periods_preserve_the_existing_summary_golden():
+    expected_baseline = single_ticket_probability("DAILY_539")
+    assert expected_baseline is not None
+    result = summarize_periods(
+        "DAILY_539",
+        [
+            RankingPeriod("1", "2026-01-01", "EVALUATED", True, 1),
+            RankingPeriod("2", "2026-01-02", "EVALUATED", False, 1),
+        ],
+        "FULL",
+    )
+
+    assert result == {
+        "target_ids": ["1", "2"],
+        "start_date": "2026-01-01",
+        "end_date": "2026-01-02",
+        "successes": 1,
+        "evaluated": 2,
+        "missing": 0,
+        "unknown": 0,
+        "failed_count": 0,
+        "not_eligible_count": 0,
+        "warmup_excluded_count": 0,
+        "status_reasons": [],
+        "rate": Fraction(1, 2),
+        "baseline": expected_baseline,
+        "delta": Fraction(1, 2) - expected_baseline,
+        "exact_expectation": None,
+        "structural_gain": None,
+        "predictive_gain": None,
+        "predictive_gain_reliability": None,
+    }
+
+
+def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
+    target = {
+        "run_id": "r",
+        "target_draw_id": "1",
+        "target_draw_date": "2026-01-01",
+        "main": "[1,2,3,4,5]",
+        "special": "[]",
+    }
+    cell = {
+        "run_id": "r",
+        "target_draw_id": "1",
+        "target_draw_date": "2026-01-01",
+        "strategy_id": "daily",
+        "strategy_version": "v",
+        "execution_version": "e",
+        "dataset_identity": "d",
+        "execution_status": "COMPLETE",
+        "ticket_count": 1,
+        "ticket_evidence_valid": True,
+        "source_history_provenance_status": "VERIFIED",
+        "tickets": [(1, "[1,2,6,7,8]", "[]")],
+    }
+    expected_before_change = json.loads(
+        """{"baseline":0.11397342976290345,"conflicting_target_evidence":0,"dataset_identity":"d","delta":0.8860265702370965,"end_date":"2026-01-01","evaluated":1,"exact_expectation":0.11397342976290345,"execution_version":"e","failed_count":0,"merged_into":null,"minimum_detectable_gain":0.7901494721287147,"missing":0,"missing_target_evidence":0,"not_eligible_count":0,"original_evaluated":null,"original_rate":null,"predictive_gain":0.8860265702370965,"predictive_gain_ci_high":0.8860265702370965,"predictive_gain_ci_low":-0.08897342976290348,"predictive_gain_p_holm":0.11397342976290345,"predictive_gain_p_value":0.11397342976290345,"predictive_gain_shrunk":0.7720531404741932,"rank":1,"ranking_exclusion_reason":null,"rate":1.0,"registered":false,"run_id":"r","scope_status":"MANIFEST","start_date":"2026-01-01","strategy_id":"daily","strategy_name":"daily","strategy_version":"v","structural_gain":0.0,"structural_parent_id":null,"structural_variant_id":null,"successes":1,"target_ids":["1"],"ticket_count":1,"unknown":0,"unknown_reason":null,"zero_predictive_gain":false}"""
+    )
+
+    row = ranking.aggregate_ranking("DAILY_539", "FULL", [target], [cell], {})[0]
+
+    json_safe_row = json.loads(json.dumps(row))
+    assert json_safe_row.pop("warmup_excluded_count") == 0
+    assert json_safe_row == expected_before_change
+
+
 def test_summary_rejects_mixed_tickets_duplicates_and_unknown_scoring():
     first = RankingPeriod("1", "2026-01-01", "EVALUATED", True, 1)
     with pytest.raises(ValueError, match="ticket counts"):
@@ -381,6 +548,164 @@ def test_aggregate_separates_other_ticket_counts_and_execution_cohorts():
         {},
     )
     assert {row["strategy_id"]: row["rank"] for row in ranked} == {"s1": 1, "s2": 2, "s3": 1}
+
+
+def test_aggregate_merges_leading_countless_warmup_into_the_only_ticket_count_group():
+    from lottolab.application.replay_official_ranking import aggregate_ranking
+
+    targets = [
+        {
+            "run_id": "r",
+            "target_draw_id": str(i),
+            "target_draw_date": f"2026-01-0{i}",
+            "main": "[1,2,3,4,5,6]",
+            "special": "[7]",
+        }
+        for i in range(1, 5)
+    ]
+    common = {
+        "run_id": "r",
+        "strategy_id": "s",
+        "strategy_version": "v",
+        "execution_version": "e",
+        "dataset_identity": "d",
+        "source_history_provenance_status": "VERIFIED",
+    }
+    warmup_cells: list[JsonObject] = [
+        {
+            **common,
+            "target_draw_id": str(i),
+            "target_draw_date": f"2026-01-0{i}",
+            "execution_status": "NOT_ELIGIBLE",
+            "ticket_count": None,
+            "ticket_evidence_valid": False,
+            "tickets": [],
+        }
+        for i in range(1, 3)
+    ]
+    evaluated_cells: list[JsonObject] = [
+        {
+            **common,
+            "target_draw_id": str(i),
+            "target_draw_date": f"2026-01-0{i}",
+            "execution_status": "COMPLETE",
+            "ticket_count": 1,
+            "ticket_evidence_valid": True,
+            "tickets": [
+                (1, "[1,2,3,8,9,10]", "[]")
+                if i == 3
+                else (1, "[20,21,22,23,24,25]", "[]")
+            ],
+        }
+        for i in range(3, 5)
+    ]
+
+    rows = aggregate_ranking("BIG_LOTTO", "FULL", targets, [*warmup_cells, *evaluated_cells], {})
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["ticket_count"], row["successes"], row["evaluated"], row["rank"]) == (1, 1, 2, 1)
+    assert (row["warmup_excluded_count"], row["not_eligible_count"], row["missing"]) == (2, 0, 0)
+    assert row["rate"] == 0.5
+    assert row["unknown_reason"] is None
+
+
+def test_aggregate_keeps_countless_periods_when_multiple_ticket_counts_exist():
+    from lottolab.application.replay_official_ranking import aggregate_ranking
+
+    targets = [
+        {
+            "run_id": "r",
+            "target_draw_id": str(i),
+            "target_draw_date": f"2026-01-0{i}",
+            "main": "[1,2,3,4,5,6]",
+            "special": "[7]",
+        }
+        for i in range(1, 4)
+    ]
+    common = {
+        "run_id": "r",
+        "strategy_id": "s",
+        "strategy_version": "v",
+        "execution_version": "e",
+        "dataset_identity": "d",
+        "source_history_provenance_status": "VERIFIED",
+    }
+    cells: list[JsonObject] = [
+        {
+            **common,
+            "target_draw_id": "1",
+            "target_draw_date": "2026-01-01",
+            "execution_status": "NOT_ELIGIBLE",
+            "ticket_count": None,
+            "ticket_evidence_valid": False,
+            "tickets": [],
+        },
+        *[
+            {
+                **common,
+                "target_draw_id": str(ticket_count + 1),
+                "target_draw_date": f"2026-01-0{ticket_count + 1}",
+                "execution_status": "COMPLETE",
+                "ticket_count": ticket_count,
+                "ticket_evidence_valid": True,
+                "tickets": [
+                    (index, "[1,2,3,8,9,10]", "[]")
+                    for index in range(1, ticket_count + 1)
+                ],
+            }
+            for ticket_count in (1, 2)
+        ],
+    ]
+
+    rows = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+
+    assert {row["ticket_count"] for row in rows} == {None, 1, 2}
+    uncounted = next(row for row in rows if row["ticket_count"] is None)
+    assert (uncounted["warmup_excluded_count"], uncounted["not_eligible_count"]) == (0, 1)
+    assert "NOT_ELIGIBLE cells: 1" in uncounted["unknown_reason"]
+
+
+def test_aggregate_ranks_rows_only_with_the_same_evaluated_target_set():
+    from lottolab.application.replay_official_ranking import aggregate_ranking
+
+    targets = [
+        {
+            "run_id": "r",
+            "target_draw_id": str(i),
+            "target_draw_date": f"2026-01-0{i}",
+            "main": "[1,2,3,4,5,6]",
+            "special": "[7]",
+        }
+        for i in range(1, 6)
+    ]
+    cells: list[JsonObject] = []
+    for strategy, warmup_count in (("a", 1), ("b", 2)):
+        for i in range(1, 6):
+            warmup = i <= warmup_count
+            cells.append(
+                {
+                    "run_id": "r",
+                    "target_draw_id": str(i),
+                    "target_draw_date": f"2026-01-0{i}",
+                    "strategy_id": strategy,
+                    "strategy_version": "v",
+                    "execution_version": "e",
+                    "dataset_identity": "d",
+                    "execution_status": "NOT_ELIGIBLE" if warmup else "COMPLETE",
+                    "ticket_count": None if warmup else 1,
+                    "ticket_evidence_valid": not warmup,
+                    "source_history_provenance_status": "VERIFIED",
+                    "tickets": [] if warmup else [(1, "[1,2,3,8,9,10]", "[]")],
+                }
+            )
+
+    rows = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+
+    by_strategy = {row["strategy_id"]: row for row in rows}
+    assert (by_strategy["a"]["warmup_excluded_count"], by_strategy["a"]["evaluated"]) == (1, 4)
+    assert (by_strategy["b"]["warmup_excluded_count"], by_strategy["b"]["evaluated"]) == (2, 3)
+    assert (by_strategy["a"]["rank"], by_strategy["b"]["rank"]) == (1, 1)
 
 
 def test_numeric_draw_tiebreak_at_recent_window_boundary():

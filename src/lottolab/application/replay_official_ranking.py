@@ -541,6 +541,28 @@ class RankingPeriod:
     exact_expectation: Fraction | None = None
 
 
+def _leading_warmup_period_ids(periods: Iterable[RankingPeriod]) -> set[str]:
+    """Return the opening NOT_ELIGIBLE segment when every such period precedes evaluation."""
+    ordered = sorted(
+        periods, key=lambda p: ranking_target_sort_key(p.target_draw_date, p.target_draw_id)
+    )
+    first_evaluated = next(
+        (index for index, period in enumerate(ordered) if period.status == "EVALUATED"), None
+    )
+    if first_evaluated is None:
+        return set()
+    warmup_count = 0
+    for period in ordered:
+        if period.status != "NOT_ELIGIBLE":
+            break
+        warmup_count += 1
+    if warmup_count == 0 or any(
+        period.status == "NOT_ELIGIBLE" for period in ordered[warmup_count:]
+    ):
+        return set()
+    return {period.target_draw_id for period in ordered[:warmup_count]}
+
+
 def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: str) -> JsonObject:
     """Summarize one cohort; the caller must supply its complete target universe.
 
@@ -567,13 +589,22 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
     )
     size = sizes[window]
     selected = ordered if size is None else ordered[-size:]
+    warmup_ids = _leading_warmup_period_ids(ordered)
+    selected_warmup_ids = {p.target_draw_id for p in selected} & warmup_ids
     evaluated = [p for p in selected if p.status == "EVALUATED"]
     counts = {p.ticket_count for p in evaluated}
     if len(counts) > 1:
         raise ValueError("ticket counts must not be mixed in a cohort")
     successes = sum(p.success is True for p in evaluated)
+    warmup_excluded_count = len(selected_warmup_ids)
+    not_eligible_count = sum(p.status == "NOT_ELIGIBLE" for p in selected) - warmup_excluded_count
     baseline: Fraction | None = None
-    window_complete = bool(selected) and len(evaluated) == len(selected)
+    window_complete = (
+        bool(selected)
+        and len(evaluated) + warmup_excluded_count == len(selected)
+        and not_eligible_count == 0
+        and not any(p.status in ("MISSING", "UNKNOWN", "FAILED") for p in selected)
+    )
     if window_complete:
         probabilities: list[Fraction] = []
         for period in evaluated:
@@ -582,7 +613,7 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
             assert probability is not None
             probabilities.append(probability)
         baseline = sum(probabilities, Fraction()) / len(evaluated)
-    rate = Fraction(successes, len(selected)) if window_complete else None
+    rate = Fraction(successes, len(evaluated)) if window_complete else None
     exact_expectation: Fraction | None = None
     if (
         lottery_type in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -602,9 +633,14 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
         "missing": sum(p.status == "MISSING" for p in selected),
         "unknown": sum(p.status == "UNKNOWN" for p in selected),
         "failed_count": sum(p.status == "FAILED" for p in selected),
-        "not_eligible_count": sum(p.status == "NOT_ELIGIBLE" for p in selected),
+        "not_eligible_count": not_eligible_count,
+        "warmup_excluded_count": warmup_excluded_count,
         "status_reasons": sorted(
-            {p.status_reason for p in selected if p.status_reason is not None}
+            {
+                p.status_reason
+                for p in selected
+                if p.status_reason is not None and p.target_draw_id not in selected_warmup_ids
+            }
         ),
         "rate": rate,
         "baseline": baseline,
@@ -947,6 +983,43 @@ def _aggregate_ranking_materialized(
     grouped_base_keys = {key[:-1] for key in groups}
     for base_key in discovered - grouped_base_keys:
         groups[(*base_key, None)] = {}
+    for base_key in discovered:
+        no_count_key = (*base_key, None)
+        no_count_periods = groups.get(no_count_key)
+        counted_keys = [
+            key for key in groups if key[:-1] == base_key and key[-1] is not None
+        ]
+        if no_count_periods is None or len(counted_keys) != 1:
+            continue
+        counted_key = counted_keys[0]
+        counted_periods = groups[counted_key]
+        if any(draw_id in counted_periods for draw_id in no_count_periods):
+            continue
+        combined_periods = {**counted_periods, **no_count_periods}
+        run, scope = base_key[4], base_key[5]
+        scoped_targets = (
+            target_by_run.get(run, {}) if scope in ("MANIFEST", "WINDOW_UNDETERMINED") else {}
+        )
+        for draw_id, target in scoped_targets.items():
+            if draw_id not in combined_periods:
+                combined_periods[draw_id] = RankingPeriod(
+                    draw_id,
+                    target["target_draw_date"],
+                    "UNKNOWN"
+                    if (
+                        scope == "WINDOW_UNDETERMINED"
+                        or target.get("target_unverified")
+                        or (run, draw_id) in conflicting_draws
+                    )
+                    else "MISSING",
+                )
+        warmup_ids = _leading_warmup_period_ids(combined_periods.values())
+        moved_ids = warmup_ids & no_count_periods.keys()
+        if moved_ids:
+            for draw_id in moved_ids:
+                counted_periods[draw_id] = no_count_periods.pop(draw_id)
+            if not no_count_periods:
+                groups.pop(no_count_key)
     rows: list[JsonObject] = []
     reliability_by_row: dict[int, Any] = {}
     for (strategy, version, execution, dataset, run, scope, count), periods in groups.items():
@@ -994,9 +1067,10 @@ def _aggregate_ranking_materialized(
         status_reasons = summary.pop("status_reasons", [])
         failed_count = summary.pop("failed_count", 0)
         not_eligible_count = summary.pop("not_eligible_count", 0)
+        warmup_excluded_count = summary.pop("warmup_excluded_count", 0)
         incomplete_window = (
             not summary["target_ids"]
-            or summary["evaluated"] != len(summary["target_ids"])
+            or summary["evaluated"] + warmup_excluded_count != len(summary["target_ids"])
             or summary["missing"] > 0
             or summary["unknown"] > 0
             or failed_count > 0
@@ -1062,6 +1136,7 @@ def _aggregate_ranking_materialized(
                 **summary,
                 "failed_count": failed_count,
                 "not_eligible_count": not_eligible_count,
+                "warmup_excluded_count": warmup_excluded_count,
                 "rate": None if rate is None else float(rate),
                 "baseline": None if baseline is None else float(baseline),
                 "delta": None if delta is None else float(delta),
@@ -1095,7 +1170,9 @@ def _aggregate_ranking_materialized(
                     row["dataset_identity"],
                     row["execution_version"],
                     row["run_id"],
-                    tuple(row["target_ids"]),
+                    frozenset(
+                        row["target_ids"][row["warmup_excluded_count"] :]
+                    ),
                 ),
                 [],
             ).append(row)
@@ -1369,6 +1446,7 @@ def _layout_parents(lottery_type: str) -> dict[_StrategyKey, _StrategyKey]:
 def _comparable_targets(row: JsonObject) -> frozenset[str] | None:
     rate, count = row.get("rate"), row.get("ticket_count")
     ids, evaluated = row.get("target_ids"), row.get("evaluated")
+    warmup_excluded_count = row.get("warmup_excluded_count", 0)
     if (
         row.get("scope_status") != "MANIFEST"
         or row.get("merged_into") is not None
@@ -1379,6 +1457,8 @@ def _comparable_targets(row: JsonObject) -> frozenset[str] | None:
         or count <= 0
         or type(evaluated) is not int
         or evaluated <= 0
+        or type(warmup_excluded_count) is not int
+        or warmup_excluded_count < 0
         or not isinstance(ids, list)
         or any(
             row.get(k, 0) != 0
@@ -1398,11 +1478,14 @@ def _comparable_targets(row: JsonObject) -> frozenset[str] | None:
         if not isinstance(value, str) or not value.strip() or value == "UNKNOWN":
             return None
     targets = cast(list[object], ids)
-    if len(targets) != evaluated or any(
-        not isinstance(draw, str) or not draw.strip() for draw in targets
+    if warmup_excluded_count > len(targets):
+        return None
+    evaluated_targets = targets[warmup_excluded_count:]
+    if len(evaluated_targets) != evaluated or any(
+        not isinstance(draw, str) or not draw.strip() for draw in evaluated_targets
     ):
         return None
-    unique = frozenset(cast(list[str], targets))
+    unique = frozenset(cast(list[str], evaluated_targets))
     return unique if len(unique) == evaluated else None
 
 

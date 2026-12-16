@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -11,8 +12,21 @@ import tools.msa_space_lease as lease
 
 
 @pytest.fixture(autouse=True)
-def isolated_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def isolated_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
     monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
+    allowed_root = tmp_path.parent / f"{tmp_path.name}-allowed-paths"
+    scratch_root = allowed_root / "scratch"
+    worktree_root = allowed_root / "worktrees"
+    scratch_root.mkdir(parents=True)
+    worktree_root.mkdir(parents=True)
+    monkeypatch.setattr(
+        lease, "_ALLOWED_PATH_ROOTS", (scratch_root, worktree_root)
+    )
+    request.addfinalizer(lambda: shutil.rmtree(allowed_root))
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
     monkeypatch.setattr(
         lease,
@@ -27,6 +41,21 @@ def acquire(code: str, need: str = "1", *extra: str) -> int:
 
 def preview(code: str, need: str = "1", *extra: str) -> int:
     return lease.main(["preview", "--code", code, "--need-gib", need, *extra])
+
+
+def check(code: str, *extra: str) -> int:
+    return lease.main(["check", "--code", code, *extra])
+
+
+def allowed_scratch(tmp_path: Path) -> Path:
+    return tmp_path.parent / f"{tmp_path.name}-allowed-paths" / "scratch"
+
+
+def fixed_allocated_bytes(value: int) -> object:
+    def measure(paths: list[str]) -> int:
+        return value if paths else 0
+
+    return measure
 
 
 def write_lease(
@@ -338,3 +367,135 @@ def test_permission_denied_pid_is_active(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(os, "kill", denied)
     assert acquire("one", "9", "--pid", "99") == 0
     assert acquire("two", "2") == 4
+
+
+def test_acquire_records_repeatable_paths(tmp_path: Path) -> None:
+    scratch_root = allowed_scratch(tmp_path)
+    first = scratch_root / "task-one"
+    worktree_root = tmp_path.parent / f"{tmp_path.name}-allowed-paths" / "worktrees"
+    second = worktree_root / "task-two"
+    first.mkdir()
+    second.mkdir()
+
+    assert acquire("with-paths", "1", "--path", str(first), "--path", str(second)) == 0
+
+    data = json.loads((tmp_path / "with-paths.json").read_text(encoding="utf-8"))
+    assert data["paths"] == [str(first), str(second)]
+
+
+def test_acquire_rejects_paths_outside_allowed_roots(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    with pytest.raises(SystemExit) as result:
+        acquire("outside-path", "1", "--path", str(outside))
+
+    assert result.value.code == 2
+    assert "must be beneath" in capsys.readouterr().err
+    assert not (tmp_path / "outside-path.json").exists()
+
+
+def test_check_passes_within_need_and_space_floor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    (folder / "small.bin").write_bytes(b"small")
+    assert acquire("checked", "1", "--path", str(folder)) == 0
+
+    assert check("checked") == 0
+
+    output = capsys.readouterr().out
+    assert "CHECK checked USED_BYTES=" in output
+    assert "NEED_GIB=1.000" in output and "AVAILABLE_GIB=10.000" in output
+    assert "OVERRUN" not in output and "LOW_SPACE" not in output
+
+
+def test_check_reports_overrun_with_exit_code_five(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    assert acquire("checked", "0.01", "--path", str(folder)) == 0
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(20 * 1024**2))
+
+    assert check("checked") == 5
+
+    output = capsys.readouterr().out
+    assert "USED_GIB=0.020" in output and "NEED_GIB=0.010" in output
+    assert "OVERRUN" in output and "LOW_SPACE" not in output
+
+
+def test_check_reports_low_space_with_exit_code_five(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert acquire("checked", "1") == 0
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(1.49 * lease.GIB))
+
+    assert check("checked") == 5
+
+    output = capsys.readouterr().out
+    assert "AVAILABLE_GIB=1.490" in output
+    assert "LOW_SPACE" in output and "OVERRUN" not in output
+
+
+def test_reservation_counts_remaining_need_for_paths_and_full_need_for_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    measured_path = write_lease(tmp_path, "measured", 3)
+    measured = json.loads(measured_path.read_text(encoding="utf-8"))
+    measured["paths"] = [str(folder)]
+    measured_path.write_text(json.dumps(measured), encoding="utf-8")
+    legacy_path = write_lease(tmp_path, "legacy", 1)
+    monkeypatch.setattr(
+        lease, "_allocated_bytes", fixed_allocated_bytes(2 * lease.GIB)
+    )
+    leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+
+    decision = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        leases, 4 * lease.GIB, 1, 3
+    )
+
+    assert decision.reserved_gib == 2
+    assert decision.remaining_gib == 2
+    assert "paths" not in json.loads(legacy_path.read_text(encoding="utf-8"))
+
+
+def test_status_and_preview_report_path_usage_and_overrun(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    path = write_lease(tmp_path, "measured", 0.01)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["paths"] = [str(folder)]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(20 * 1024**2))
+
+    assert lease.main(["status"]) == 0
+    status_output = capsys.readouterr().out
+    assert "measured" in status_output and "used_gib=0.020 OVERRUN" in status_output
+
+    assert preview("new", "1") == 0
+    preview_output = capsys.readouterr().out
+    assert "LEASE_USAGE measured" in preview_output
+    assert "used_gib=0.020 OVERRUN" in preview_output
+
+
+def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "legacy", 2)
+
+    assert lease.main(["status"]) == 0
+
+    assert capsys.readouterr().out == (
+        "ACTIVE legacy need_gib=2 pid=None "
+        "expires_at=2030-01-01T00:00:00+08:00\n"
+    )

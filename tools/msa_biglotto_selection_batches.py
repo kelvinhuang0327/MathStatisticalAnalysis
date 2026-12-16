@@ -453,6 +453,210 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def scope_summary(plan_result: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Summarize existing plan rows without applying a second eligibility rule."""
+    results = cast(list[dict[str, Any]], plan_result["results"])
+    identities = [(row["strategy_id"], row["strategy_version"]) for row in results]
+    if len(set(identities)) != len(identities):
+        raise ValueError("plan contains duplicate strategy/version identity")
+
+    strategy_classes: Counter[str] = Counter()
+    class_layouts: dict[str, Counter[str]] = {}
+    cell_states: Counter[str] = Counter()
+    pending_cells: set[tuple[str, str, str]] = set()
+    total_cells = 0
+    target_counts: Counter[int] = Counter()
+    for row in results:
+        category = row["category"]
+        is_layout = row["strategy_id"].endswith(STRUCTURAL_SUFFIX)
+        strategy_classes[category] += 1
+        class_layouts.setdefault(category, Counter())["layout" if is_layout else "non_layout"] += 1
+        cells = cast(list[dict[str, Any]], row["cells"])
+        target_counts[len(cells)] += 1
+        total_cells += len(cells)
+        for cell in cells:
+            state = cell["state"]
+            cell_states[state] += 1
+            if state == "pending":
+                pending_cells.add(
+                    (row["strategy_id"], row["strategy_version"], cell["draw_number"])
+                )
+
+    if sum(strategy_classes.values()) != plan_result["inventory_count"]:
+        raise ValueError("strategy class counts do not reconcile with inventory")
+    if dict(sorted(strategy_classes.items())) != plan_result["category_counts"]:
+        raise ValueError("strategy class counts disagree with plan categories")
+    if (
+        sum(cell_states.values()) != total_cells
+        or dict(sorted(cell_states.items())) != plan_result["cell_counts"]
+    ):
+        raise ValueError("cell state counts disagree with plan rows")
+
+    scheduled_cells: set[tuple[str, str, str]] = set()
+    batch_counts: dict[str, int] = {}
+    for kind in ("ordinary", "cohort"):
+        batches = cast(list[dict[str, Any]], plan_result["batches"][kind])
+        kind_count = 0
+        for batch in batches:
+            for draw_id in batch["target_draw_ids"]:
+                key = (batch["strategy_id"], batch["strategy_version"], draw_id)
+                if key in scheduled_cells:
+                    raise ValueError("scheduled cell appears in more than one batch")
+                scheduled_cells.add(key)
+                kind_count += 1
+        batch_counts[kind] = kind_count
+    if scheduled_cells != pending_cells or len(scheduled_cells) != plan_result["scheduled_cells"]:
+        raise ValueError("pending cells and batch targets do not reconcile")
+
+    evidence_lists = {
+        name: cast(list[dict[str, Any]], payload.get(name, []))
+        for name in ("completed", "in_flight", "failed")
+    }
+    evidence_counts = {name: len(rows) for name, rows in evidence_lists.items()}
+    partial_evidence_count = sum(
+        not all(row.get(key) is not None for key in KEYS)
+        for rows in evidence_lists.values()
+        for row in rows
+    )
+
+    datasets = cast(dict[str, Any], payload.get("datasets", {}))
+    missing_inputs: list[str] = []
+    if not payload["index_complete"] or plan_result["index_gaps"]:
+        missing_inputs.append("complete_selection_index")
+    if not payload.get("execution_version"):
+        missing_inputs.append("execution_identity")
+    required_dataset_kinds = {
+        "cohort" if row["category"] == "fixed_cohort" else "ordinary" for row in results
+    }
+    for kind in sorted(required_dataset_kinds):
+        if not datasets.get(kind):
+            missing_inputs.append(f"{kind}_dataset_identity")
+    if not payload["evidence_complete"]:
+        missing_inputs.append("complete_run_state_and_six_key_evidence")
+    has_fixed_cohort = any(row["category"] == "fixed_cohort" for row in results)
+    cohort_ids_supplied = payload.get("cohort_ids") is not None
+    if has_fixed_cohort and not cohort_ids_supplied:
+        missing_inputs.append("pinned_fixed_cohort_draw_ids")
+
+    pending_count = len(pending_cells)
+    evidence_insufficient_count = cell_states["evidence_insufficient"]
+    if pending_count:
+        scope_status = "SCHEDULABLE_MISSING_CELLS_PRESENT"
+    elif evidence_insufficient_count or missing_inputs:
+        scope_status = "BLOCKED_OR_UNKNOWN_EVIDENCE"
+    elif not results:
+        scope_status = "EMPTY_SCOPE_REQUIRES_EXPLICIT_REVIEW"
+    else:
+        scope_status = "NO_PENDING_CELLS_IN_PLAN_SOURCE_COVERAGE_UNKNOWN"
+
+    known_states = {
+        "design_ineligible",
+        "cohort_ineligible",
+        "insufficient_history",
+        "evidence_insufficient",
+        "completed",
+        "in_flight",
+        "failed",
+        "identity_conflict",
+        "pending",
+    }
+    cell_groups = {
+        "design_ineligible": cell_states["design_ineligible"],
+        "warmup_or_period_limited": cell_states["cohort_ineligible"]
+        + cell_states["insufficient_history"],
+        "missing_identity_or_evidence": evidence_insufficient_count,
+        "completed": cell_states["completed"],
+        "in_flight": cell_states["in_flight"],
+        "failed_or_conflict": cell_states["failed"] + cell_states["identity_conflict"],
+        "schedulable_missing": cell_states["pending"],
+        "unclassified": sum(
+            count for state, count in cell_states.items() if state not in known_states
+        ),
+    }
+
+    strategy_class_summary = {
+        category: {
+            "strategy_versions": count,
+            "layouts": class_layouts.get(category, Counter())["layout"],
+            "non_layouts": class_layouts.get(category, Counter())["non_layout"],
+        }
+        for category, count in sorted(strategy_classes.items())
+    }
+    return {
+        "summary_version": 1,
+        "selection_end": plan_result["selection_end"],
+        "scope_status": scope_status,
+        "strategy_inventory": {
+            "unique_strategy_versions": len(identities),
+            "layout_strategy_versions": sum(
+                row["strategy_id"].endswith(STRUCTURAL_SUFFIX) for row in results
+            ),
+            "mutually_exclusive_classes_from_plan": strategy_class_summary,
+            "classes_reconcile": sum(strategy_classes.values()) == len(identities),
+            "layout_is_cross_dimension": True,
+            "fixed_cohort_not_added_to_ordinary_count": True,
+        },
+        "plan_cells": {
+            "total": total_cells,
+            "target_draws_per_strategy_version": {
+                str(count): strategies for count, strategies in sorted(target_counts.items())
+            },
+            "mutually_exclusive_state_counts": dict(sorted(cell_states.items())),
+            "mutually_exclusive_scope_groups": cell_groups,
+            "state_counts_reconcile": sum(cell_states.values()) == total_cells,
+            "scope_groups_reconcile": sum(cell_groups.values()) == total_cells,
+        },
+        "schedule": {
+            "ordinary_cells": batch_counts["ordinary"],
+            "fixed_cohort_cells": batch_counts["cohort"],
+            "total_missing_cells": len(scheduled_cells),
+            "matches_plan_pending_cells": len(scheduled_cells) == pending_count,
+            "empty_batches_do_not_prove_no_missing_work": pending_count == 0,
+        },
+        "input_evidence": {
+            "index_complete": payload["index_complete"],
+            "index_gap_count": len(plan_result["index_gaps"]),
+            "execution_identity_present": bool(payload.get("execution_version")),
+            "dataset_identity_present": {
+                "ordinary": bool(datasets.get("ordinary")),
+                "cohort": bool(datasets.get("cohort")),
+            },
+            "run_state_evidence_complete": payload["evidence_complete"],
+            "pinned_cohort_ids_supplied": cohort_ids_supplied,
+            "source_discovery_and_formal_inflight_coverage": (
+                "CALLER_ATTESTED_NOT_INDEPENDENTLY_VERIFIED"
+                if payload["evidence_complete"]
+                else "UNKNOWN"
+            ),
+            "required_dataset_kinds": sorted(required_dataset_kinds),
+            "missing_inputs": missing_inputs,
+            "observed_evidence_rows_not_equivalent_to_current_plan_cells": evidence_counts,
+            "partial_evidence_rows": partial_evidence_count,
+        },
+        "candidate_upper_bounds": {
+            "ordinary_selection_window": {
+                "target_draws_per_strategy_version_at_most": payload["latest"],
+                "condition": (
+                    "This is only the selected window; per-strategy design/history, exact "
+                    "source, dataset, execution, complete six-key and in-flight coverage "
+                    "still apply."
+                ),
+            },
+            "weighted_fixed_cohort": {
+                "cohort_draws": COHORT_COUNT,
+                "warmup_draws": _WARMUP_COUNT,
+                "evaluation_draws_at_most": max(COHORT_COUNT - _WARMUP_COUNT, 0),
+                "separate_from_ordinary_selection_window": True,
+                "condition": (
+                    "Requires the complete pinned cohort identity/hash and its warmup; never add "
+                    "these cells to the ordinary window or relax the cutoff."
+                ),
+                "pinned_cohort_ids_supplied_and_plan_validated": cohort_ids_supplied,
+            },
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -460,6 +664,11 @@ def main() -> int:
         required=True,
         type=Path,
         help="Outcome-free selection-only JSON index and identity evidence",
+    )
+    parser.add_argument(
+        "--scope-summary",
+        action="store_true",
+        help="Emit a compact, reconciled planning summary instead of the full plan",
     )
     args = parser.parse_args()
     try:
@@ -476,14 +685,9 @@ def main() -> int:
         if upper is None:
             raise ValueError("selection end is not configured")
         bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
-        print(
-            json.dumps(
-                plan(payload, bindings, accounts, upper),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
+        planned = plan(payload, bindings, accounts, upper)
+        output = scope_summary(planned, payload) if args.scope_summary else planned
+        print(json.dumps(output, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
         return 0
     except (ValueError, OSError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")

@@ -10,16 +10,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from tools import msa_delete
+from tools import msa_delete, msa_stale_clones
 from tools import msa_worktree_salvage as salvage
-
-
-def fake_lsof_path(_name: str) -> str | None:
-    return "/usr/sbin/lsof"
-
-
-def missing_lsof(_name: str) -> str | None:
-    return None
 
 
 def git(repo: Path, *args: str) -> str:
@@ -117,21 +109,20 @@ def test_recent_file_and_fake_lsof(
             if name != ".git":
                 os.utime(Path(root) / name, (old, old))
     assert not salvage.recent_file(tree)
-    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
-    monkeypatch.setattr(salvage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(salvage.os, "getuid", lambda: 501)
     calls: list[list[str]] = []
 
-    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        sentinel = next(tmp_path.glob(".msa-salvage-sentinel-*"))
+        sentinel = next(tmp_path.glob(".msa-lsof-sentinel-*"))
         output = (
-            f"p{os.getpid()}\0f1\0n{sentinel}\0".encode()
-            + f"p{os.getpid() + 1}\0f2\0n{tree / 'tracked.txt'}\0".encode()
+            f"p{os.getpid()}\nf1\nn{sentinel}\n"
+            f"p{os.getpid() + 1}\nf2\nn{tree / 'tracked.txt'}\n"
         )
-        return subprocess.CompletedProcess(argv, 0, output, b"")
+        return subprocess.CompletedProcess(argv, 0, output, "")
 
     assert salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
-    assert calls == [["/usr/sbin/lsof", "-nP", "-F0pfn"]]
+    assert calls == [["lsof", "-nP", "-w", "-F", "pn", "-u", "501"]]
 
 
 def _lsof_runner(
@@ -139,24 +130,24 @@ def _lsof_runner(
     *,
     names: list[tuple[int, Path]],
     returncode: int = 0,
-    stderr: bytes = b"",
+    stderr: str = "",
     terminate: bool = True,
     omit_sentinel: bool = False,
-) -> salvage.LsofRunner:
-    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        fields: list[bytes] = []
+) -> msa_stale_clones.LsofExecutor:
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        fields: list[str] = []
         if not omit_sentinel:
-            sentinel = next(tmp_path.glob(".msa-salvage-sentinel-*"))
+            sentinel = next(tmp_path.glob(".msa-lsof-sentinel-*"))
             fields.extend(
                 [
-                    f"p{os.getpid()}".encode(),
-                    b"f1",
-                    b"n" + os.fsencode(sentinel.resolve()),
+                    f"p{os.getpid()}",
+                    "f1",
+                    f"n{sentinel.resolve()}",
                 ]
             )
         for pid, name in names:
-            fields.extend([f"p{pid}".encode(), b"f2", b"n" + os.fsencode(name)])
-        output = b"\0".join(fields) + (b"\0" if terminate else b"")
+            fields.extend([f"p{pid}", "f2", f"n{name}"])
+        output = "\n".join(fields) + ("\n" if terminate and fields else "")
         return subprocess.CompletedProcess(argv, returncode, output, stderr)
 
     return run
@@ -165,11 +156,10 @@ def _lsof_runner(
 def _enable_complete_lsof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
-    monkeypatch.setattr(salvage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(salvage.os, "getuid", lambda: 501)
 
 
-def test_lsof_clear_requires_complete_root_listing_and_visible_sentinel(
+def test_nonroot_per_user_lsof_listing_with_visible_sentinel_authorizes_clear(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, tree = repos
@@ -182,23 +172,23 @@ def test_lsof_clear_requires_complete_root_listing_and_visible_sentinel(
 @pytest.mark.parametrize(
     ("result", "message"),
     [
-        (subprocess.CompletedProcess([], 1, b"", b""), "error or warning"),
-        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other\0", b"warning"), "error or warning"),
-        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other", b""), "malformed or incomplete"),
-        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other\0", b""), "sentinel is missing"),
+        (subprocess.CompletedProcess([], 1, "", ""), "非零退出碼"),
+        (subprocess.CompletedProcess([], 0, "p1\nf1\nn/other\n", "warning"), "stderr"),
+        (subprocess.CompletedProcess([], 0, "p1\nf1\nn/other", ""), "格式無效"),
+        (subprocess.CompletedProcess([], 0, "p1\nf1\nn/other\n", ""), "哨兵"),
     ],
 )
 def test_lsof_incomplete_or_ambiguous_result_is_unknown(
     repos: tuple[Path, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    result: subprocess.CompletedProcess[bytes],
+    result: subprocess.CompletedProcess[str],
     message: str,
 ) -> None:
     _, tree = repos
     _enable_complete_lsof(monkeypatch)
 
-    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
 
     with pytest.raises(RuntimeError, match=message):
@@ -222,28 +212,37 @@ def test_lsof_missing_binary_and_timeout_are_unknown(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, tree = repos
-    monkeypatch.setattr(salvage.shutil, "which", missing_lsof)
-    with pytest.raises(RuntimeError, match="lsof is unavailable"):
-        salvage.is_open(tree, runner=_lsof_runner(tmp_path, names=[]), sentinel_directory=tmp_path)
+    def missing(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("lsof")
+
+    with pytest.raises(RuntimeError, match="找不到 lsof"):
+        salvage.is_open(tree, runner=missing, sentinel_directory=tmp_path)
 
     _enable_complete_lsof(monkeypatch)
 
-    def timeout(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        raise subprocess.TimeoutExpired("lsof", 120)
+    def timeout(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired("lsof", 15)
 
-    with pytest.raises(RuntimeError, match="process state is unknown"):
+    with pytest.raises(RuntimeError, match="逾時"):
         salvage.is_open(tree, runner=timeout, sentinel_directory=tmp_path)
 
 
-def test_nonroot_lsof_scope_cannot_authorize_clear(
+def test_lsof_rechecks_worktree_identity_after_listing(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, tree = repos
-    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
-    monkeypatch.setattr(salvage.os, "geteuid", lambda: 501)
-    runner = _lsof_runner(tmp_path, names=[])
-    with pytest.raises(RuntimeError, match="without root privileges"):
-        salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+    _enable_complete_lsof(monkeypatch)
+    moved = tree.with_name("moved-worktree")
+
+    def replace_tree(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        tree.rename(moved)
+        tree.mkdir()
+        sentinel = next(tmp_path.glob(".msa-lsof-sentinel-*"))
+        output = f"p{os.getpid()}\nf1\nn{sentinel.resolve()}\n"
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    with pytest.raises(RuntimeError, match=r"查詢期間消失或被替換|path changed"):
+        salvage.is_open(tree, runner=replace_tree, sentinel_directory=tmp_path)
 
 
 def test_lsof_symlink_worktree_path_is_unknown(
@@ -835,7 +834,19 @@ def test_execute_removes_only_intersection_after_confirmation(
     assert "兩次核對皆可執行 1 個" in output
 
 
-@pytest.mark.parametrize("change", ["protected", "recent", "open_pr", "overlap", "non_root"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "protected",
+        "recent",
+        "open_pr",
+        "overlap",
+        "lsof_open",
+        "lsof_sentinel",
+        "lsof_truncated",
+        "lsof_timeout",
+    ],
+)
 def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
     change: str,
     repos: tuple[Path, Path],
@@ -916,10 +927,24 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
         return change == "recent"
 
     def fail_closed_open_check(_target: Path) -> bool:
-        if change == "non_root":
-            monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
-            monkeypatch.setattr(salvage.os, "geteuid", lambda: 501)
-            return original_is_open(_target)
+        if change.startswith("lsof_"):
+            monkeypatch.setattr(salvage.os, "getuid", lambda: 501)
+            if change == "lsof_open":
+                runner = _lsof_runner(
+                    tmp_path, names=[(os.getpid() + 1, tree / "tracked.txt")]
+                )
+            elif change == "lsof_sentinel":
+                runner = _lsof_runner(tmp_path, names=[], omit_sentinel=True)
+            elif change == "lsof_truncated":
+                runner = _lsof_runner(tmp_path, names=[], terminate=False)
+            else:
+                def timeout(
+                    _argv: list[str], **_kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    raise subprocess.TimeoutExpired("lsof", 15)
+
+                runner = timeout
+            return original_is_open(_target, runner=runner, sentinel_directory=tmp_path)
         return False
 
     def no_recent_use(*_args: object, **_kwargs: object) -> None:

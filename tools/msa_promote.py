@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive BIG_LOTTO promotion. See docs/holdout_promotion.md.
+"""Interactive lottery promotion. See docs/holdout_promotion.md.
 
 The command reads the 100 holdout outcomes from the project draw database
 itself and checks them against the hash pinned in config/holdout_boundaries.json.
@@ -30,6 +30,8 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lottolab.application.holdout.promotion import (
+    canonical_outcomes,
+    canonical_sha256,
     check_promotion,
     check_threshold,
     count_checks,
@@ -71,7 +73,7 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def fetch_holdout_draws(
-    connection: sqlite3.Connection, draw_ids: Sequence[str]
+    connection: sqlite3.Connection, draw_ids: Sequence[str], lottery: str = LOTTERY
 ) -> list[dict[str, Any]]:
     """Holdout outcomes in boundary order, shaped like the pinned hash input."""
 
@@ -79,7 +81,7 @@ def fetch_holdout_draws(
     rows = connection.execute(
         "SELECT draw_number, main_numbers_json, special_numbers_json FROM draws "
         f"WHERE lottery_type = ? AND draw_number IN ({placeholders})",
-        (LOTTERY, *draw_ids),
+        (lottery, *draw_ids),
     ).fetchall()
     by_id: dict[str, tuple[str, str]] = {}
     for draw_number, main_json, special_json in rows:
@@ -96,25 +98,27 @@ def fetch_holdout_draws(
             raise ValueError(f"invalid draw record in database: {draw_id}")
         numbers = cast(list[object], main)
         specials = cast(list[object], special)
-        if len(specials) != 1 or any(type(x) is not int for x in (*numbers, *specials)):
+        if len(specials) != (0 if lottery == "DAILY_539" else 1) or any(
+            type(x) is not int for x in (*numbers, *specials)
+        ):
             raise ValueError(f"invalid draw record in database: {draw_id}")
         outcomes.append(
             {
                 "draw_id": draw_id,
                 "main_numbers": sorted(cast(list[int], numbers)),
-                "special_number": cast(int, specials[0]),
+                "special_number": cast(int, specials[0]) if specials else None,
             }
         )
     return outcomes
 
 
-def read_holdout_draws(draw_ids: Sequence[str]) -> list[dict[str, Any]]:
+def read_holdout_draws(draw_ids: Sequence[str], lottery: str = LOTTERY) -> list[dict[str, Any]]:
     """Read the holdout from the project draw database, never from a caller file."""
 
     directory = project_database_directory()
     paths = LocalDataPaths(data_directory=directory, database=directory / DATABASE_FILENAME)
     with open_database(paths, read_only=True) as connection:
-        return fetch_holdout_draws(connection, draw_ids)
+        return fetch_holdout_draws(connection, draw_ids, lottery)
 
 
 def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/main") -> None:
@@ -131,11 +135,34 @@ def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/m
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--strategy", required=True)
-    parser.add_argument("--registration-date", required=True, help="YYYY-MM-DD")
-    parser.add_argument("--source", required=True, type=Path, help="JSON provenance object")
-    parser.add_argument("--tickets", required=True, type=Path, help="100-line JSONL")
+    parser.add_argument("--lottery", choices=(LOTTERY, "DAILY_539", "POWER_LOTTO"), default=LOTTERY)
+    parser.add_argument("--print-outcome-hash", action="store_true")
+    parser.add_argument("--strategy")
+    parser.add_argument("--registration-date", help="YYYY-MM-DD")
+    parser.add_argument("--source", type=Path, help="JSON provenance object")
+    parser.add_argument("--tickets", type=Path, help="100-line JSONL")
     args = parser.parse_args()
+    if args.print_outcome_hash:
+        if any((args.strategy, args.registration_date, args.source, args.tickets)):
+            parser.error("--print-outcome-hash cannot be combined with promotion arguments")
+        try:
+            boundary = load_boundaries()[args.lottery]
+            ids = cast(list[str], boundary["holdout_draw_ids"])
+            draws = read_holdout_draws(ids, args.lottery)
+            normalized = canonical_outcomes(draws, args.lottery)
+            print(canonical_sha256(json.loads(json.dumps(normalized))))
+            return 0
+        except (
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+            LocalDataError,
+            SchemaMigrationError,
+        ) as exc:
+            print(f"拒絕: {exc}", file=sys.stderr)
+            return 2
+    if not all((args.strategy, args.registration_date, args.source, args.tickets)):
+        parser.error("--strategy, --registration-date, --source and --tickets are required")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("拒絕: 需要互動終端", file=sys.stderr)
         return 2
@@ -145,19 +172,23 @@ def main() -> int:
     if freshness_status:
         return freshness_status
     try:
-        boundary = load_boundaries()[LOTTERY]
+        boundary = load_boundaries()[args.lottery]
         holdout_id = str(boundary["pinned_date"])
         source: Any = json.loads(args.source.read_text(encoding="utf-8"))
         if not isinstance(source, dict):
             raise ValueError("source must be an object")
         source = cast(dict[str, Any], source)
         tickets = read_rows(args.tickets)
-        draws = read_holdout_draws(cast(list[str], boundary["holdout_draw_ids"]))
+        draws = (
+            read_holdout_draws(cast(list[str], boundary["holdout_draw_ids"]))
+            if args.lottery == LOTTERY
+            else read_holdout_draws(cast(list[str], boundary["holdout_draw_ids"]), args.lottery)
+        )
         log_path = ledger_path()
         if not log_path.parent.is_dir():
             raise ValueError(f"shared log directory is missing: {log_path.parent}")
         before = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
-        completed, _ = count_checks(before, lottery=LOTTERY, holdout_id=holdout_id)
+        completed, _ = count_checks(before, lottery=args.lottery, holdout_id=holdout_id)
         today = date.today()
         validate_inputs(
             args.strategy,
@@ -167,6 +198,7 @@ def main() -> int:
             draws,
             today=today,
             completed_checks=completed,
+            lottery=args.lottery,
         )
         verify_source_commit(str(source["git_commit"]))
         threshold = check_threshold(boundary)
@@ -182,7 +214,7 @@ def main() -> int:
         with log_path.open("a+", encoding="utf-8") as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             log.seek(0)
-            recount, tip = count_checks(log.read(), lottery=LOTTERY, holdout_id=holdout_id)
+            recount, tip = count_checks(log.read(), lottery=args.lottery, holdout_id=holdout_id)
             if recount != completed:
                 raise ValueError("晉升紀錄已變更, 請重新執行並確認新的 k")
             result = check_promotion(
@@ -193,6 +225,7 @@ def main() -> int:
                 draws,
                 today=date.today(),
                 completed_checks=completed,
+                lottery=args.lottery,
             )
             log.write(ledger_line(result, tip) + "\n")
             log.flush()

@@ -201,6 +201,7 @@ def _lottery_report(
     snapshot_sha256: str,
     tool_revision: str,
     all_exclusions: tuple[Exclusion, ...],
+    include_identities: bool = False,
 ) -> dict[str, object]:
     lottery_type = LotteryType(lottery)
     bindings, account_values = native_strategy_inventory(lottery_type)
@@ -286,32 +287,53 @@ def _lottery_report(
 
     dispositions: Counter[str] = Counter()
     valid_identities = 0
-    for identity in bound_identities:
+    identity_rows: list[dict[str, object]] = []
+    for identity in sorted(bound_identities):
+        identity_groups = grouped.get(identity, {})
+        failure_reasons = sorted(
+            issue
+            for (group_identity, issue), count in issue_group_count.items()
+            if group_identity == identity and count > 0
+        )
         if identity in policy_excluded:
-            dispositions["POLICY_EXCLUDED"] += 1
-            continue
-        if valid_group_count[identity] > 0:
-            dispositions["COVERED"] += 1
+            disposition = "POLICY_EXCLUDED"
+            failure_reasons = ["POLICY_EXCLUDED"]
+        elif valid_group_count[identity] > 0:
+            disposition = "COVERED"
             valid_identities += 1
-            continue
-        if exact_rows_by_identity[identity] > 0:
-            issue_names = {
-                issue for (group_identity, issue), count in issue_group_count.items()
-                if group_identity == identity and count > 0
-            }
+        elif exact_rows_by_identity[identity] > 0:
+            issue_names = set(failure_reasons)
             if "CONFLICTING_GROUP_VALUES" in issue_names:
-                dispositions["CONFLICTING"] += 1
+                disposition = "CONFLICTING"
             elif "RANKING_EXCLUDED" in issue_names or "NOT_REGISTERED" in issue_names:
-                dispositions["RANKING_EXCLUDED"] += 1
+                disposition = "RANKING_EXCLUDED"
             elif "NO_RANK_OR_RATE" in issue_names:
-                dispositions["NO_RANK_OR_RATE"] += 1
+                disposition = "NO_RANK_OR_RATE"
             else:
-                dispositions["INVALID_OR_INCOMPLETE"] += 1
-            continue
-        if observed_versions.get(identity[1]):
-            dispositions["VERSION_MISMATCH"] += 1
+                disposition = "INVALID_OR_INCOMPLETE"
         else:
-            dispositions["NO_SNAPSHOT_ROW"] += 1
+            if observed_versions.get(identity[1]):
+                disposition = "VERSION_MISMATCH"
+                failure_reasons = ["VERSION_MISMATCH"]
+            else:
+                disposition = "NO_SNAPSHOT_ROW"
+                failure_reasons = ["NO_SNAPSHOT_ROW"]
+                if missing_snapshot_scope:
+                    failure_reasons.append("MISSING_SNAPSHOT_SCOPE")
+
+        dispositions[disposition] += 1
+        if include_identities:
+            identity_rows.append(
+                {
+                    "lottery_type": identity[0],
+                    "strategy_id": identity[1],
+                    "strategy_version": identity[2],
+                    "disposition": disposition,
+                    "valid_result_group_count": valid_group_count[identity],
+                    "result_group_count": len(identity_groups),
+                    "failure_reasons": sorted(set(failure_reasons)),
+                }
+            )
 
     bound_ids_by_id: dict[str, set[str]] = defaultdict(set)
     for identity in bound_identities:
@@ -336,7 +358,7 @@ def _lottery_report(
         str(account.get("status", "MISSING")) for account in accounts.values()
     )
     denominator = len(bound_identities)
-    return {
+    report: dict[str, object] = {
         "lottery_type": lottery,
         "window": "FULL",
         "snapshot_scope_present": not missing_snapshot_scope,
@@ -386,12 +408,19 @@ def _lottery_report(
         },
         "malformed_snapshot_rows": dict(sorted(malformed_rows.items())),
     }
+    if include_identities:
+        report["identity_dispositions"] = identity_rows
+    return report
 
 
 def build_report(
-    snapshot: Mapping[str, object], snapshot_bytes: bytes, exclusions: object = None
+    snapshot: Mapping[str, object],
+    snapshot_bytes: bytes,
+    exclusions: object = None,
+    *,
+    include_identities: bool = False,
 ) -> dict[str, object]:
-    """Build one aggregate report without returning per-strategy or draw detail."""
+    """Build aggregate coverage; optionally add stable per-binding dispositions."""
     parsed_exclusions = parse_exclusions(exclusions)
     rows_by_lottery, missing = _read_full_rows(dict(snapshot))
     revision = subprocess.run(
@@ -411,6 +440,7 @@ def build_report(
             snapshot_sha256=digest,
             tool_revision=revision,
             all_exclusions=parsed_exclusions,
+            include_identities=include_identities,
         )
     totals: Counter[str] = Counter()
     for result in results.values():
@@ -451,6 +481,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "{lottery_type,strategy_id,strategy_version,reason} exclusions"
         ),
     )
+    parser.add_argument(
+        "--include-identities",
+        action="store_true",
+        help="include sorted per-binding dispositions and group counts",
+    )
     args = parser.parse_args(argv)
     try:
         raw_bytes = args.snapshot.read_bytes()
@@ -458,7 +493,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not isinstance(raw_snapshot, dict):
             raise ValueError("snapshot root must be an object")
         exclusions = json.loads(args.exclude_json) if args.exclude_json is not None else None
-        report = build_report(cast(dict[str, object], raw_snapshot), raw_bytes, exclusions)
+        report = build_report(
+            cast(dict[str, object], raw_snapshot),
+            raw_bytes,
+            exclusions,
+            include_identities=args.include_identities,
+        )
     except (
         OSError,
         UnicodeDecodeError,

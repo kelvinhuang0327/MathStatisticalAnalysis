@@ -37,6 +37,8 @@ export type OfficialRankingRow = components['schemas']['OfficialRankingRow'] & {
   failed_count?: number
   /** Optional on the wire so older server responses remain consumable. */
   not_eligible_count?: number
+  /** Optional on the wire so older server responses remain consumable. */
+  warmup_excluded_count?: number
 }
 export type OfficialRankingRunDiagnostic = {
   kind: 'INVALID_MANIFEST_NO_STRATEGY_IDENTITY'
@@ -88,6 +90,7 @@ export async function fetchOfficialRanking(lottery: LotteryType, window: Ranking
       ...row,
       failed_count: nonNegativeCount(row.failed_count),
       not_eligible_count: nonNegativeCount(row.not_eligible_count),
+      warmup_excluded_count: nonNegativeCount(row.warmup_excluded_count),
     })),
   }
 }

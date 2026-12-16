@@ -95,6 +95,11 @@ class OfficialRankingRow(BaseModel):
     unknown: int
     failed_count: int = Field(default=0, ge=0)
     not_eligible_count: int = Field(default=0, ge=0)
+    warmup_excluded_count: int = Field(
+        default=0,
+        ge=0,
+        description="Leading NOT_ELIGIBLE periods excluded from the evaluable rate denominator.",
+    )
     rate: float | None
     baseline: float | None
     delta: float | None

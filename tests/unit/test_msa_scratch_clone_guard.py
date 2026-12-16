@@ -11,8 +11,10 @@ import sqlite3
 import stat
 import subprocess
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo
 
 import pytest
 from tools import msa_scratch_clone_guard as guard
@@ -50,11 +52,18 @@ def _write_holder_clone(
     *,
     holder: str,
     pid: int,
+    owner_pid: int | None = None,
+    created_at: str | None = None,
     released: bool = False,
 ) -> Path:
     shutil.copyfile(source, clone)
     record = guard._holder_record(source, holder, None)  # pyright: ignore[reportPrivateUsage]
     record["pid"] = pid
+    if created_at is None:
+        created_at = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
+    if owner_pid is not None:
+        record["owner_pid"] = owner_pid
+    record["created_at"] = created_at
     if released:
         record["released_at"] = "2026-12-15T00:00:00Z"
     sidecar = guard._holder_sidecar(clone)  # pyright: ignore[reportPrivateUsage]
@@ -79,6 +88,237 @@ def _allow_space(monkeypatch: pytest.MonkeyPatch, free_bytes: int = 1_000_000) -
         "disk_usage",
         fake_disk_usage,
     )
+
+
+def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    holder = "run-guard-holder"
+    created_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    clone = scratch_dir / "run-guarded.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder=holder, pid=111, created_at=created_at)
+    guard_day = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(
+        ZoneInfo("Asia/Taipei")
+    )
+    guard_dir = project_root / ".task-data" / "_scratch" / f"run-guard-{guard_day:%Y%m%d}" / holder
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(json.dumps({"code": holder}), encoding="utf-8")
+    lsof_calls: list[Path] = []
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda path: lsof_calls.append(path) or (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ACTIVE"
+    assert any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
+    assert report["delete_list"] == []
+    assert lsof_calls == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    holder = "task-holder-20261216"
+    guard_code = "task-holder"
+    created_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    clone = scratch_dir / "date-suffixed.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder=holder, pid=116, created_at=created_at)
+    guard_day = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(
+        ZoneInfo("Asia/Taipei")
+    )
+    guard_dir = (
+        project_root / ".task-data" / "_scratch" / f"run-guard-{guard_day:%Y%m%d}" / guard_code
+    )
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(json.dumps({"code": guard_code}), encoding="utf-8")
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ACTIVE"
+    assert any(
+        evidence.get("source") == "run_guard" and evidence.get("holder_code") == guard_code
+        for evidence in item["liveness_evidence"]
+    )
+    assert report["delete_list"] == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_recognizes_active_space_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    holder = "lease-holder"
+    clone = scratch_dir / "leased.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder=holder, pid=112)
+    lease_root = project_root / ".task-data" / "_scratch" / "space-leases"
+    lease_root.mkdir()
+    now = datetime.now(UTC)
+    (lease_root / f"{holder}.json").write_text(
+        json.dumps(
+            {
+                "code": holder,
+                "need_gib": 1,
+                "pid": None,
+                "created_at": now.isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ACTIVE"
+    assert any(evidence.get("source") == "space_lease" for evidence in item["liveness_evidence"])
+    assert report["delete_list"] == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_checks_owner_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "owner-pid.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder="owner-pid-holder", pid=113, owner_pid=613)
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda pid: pid == 613,
+        lsof_checker=lambda _path: (True, None),
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ACTIVE"
+    assert any(
+        evidence.get("source") == "owner_pid" and evidence.get("pid") == 613
+        for evidence in item["liveness_evidence"]
+    )
+    assert report["delete_list"] == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_recent_orphan_is_not_written_to_delete_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "recent-orphan.sqlite3"
+    sidecar = _write_holder_clone(
+        source,
+        clone,
+        holder="recent-orphan",
+        pid=114,
+        created_at=(datetime.now(UTC) - timedelta(hours=23)).isoformat(),
+    )
+    lsof_calls: list[Path] = []
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda path: lsof_calls.append(path) or (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert lsof_calls == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_old_orphan_is_listed_only_after_reliable_closed_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "old-orphan.sqlite3"
+    sidecar = _write_holder_clone(
+        source,
+        clone,
+        holder="old-orphan",
+        pid=115,
+        created_at=(datetime.now(UTC) - timedelta(hours=25)).isoformat(),
+    )
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda _path: (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["delete_candidate"] is True
+    assert report["delete_list"] == sorted([str(clone), str(sidecar)])
+
+
+def test_clone_cli_accepts_owner_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    captured: dict[str, int | None] = {}
+
+    def fake_persistent_clone(
+        _source: Path,
+        _destination: Path,
+        *,
+        holder: str,
+        purpose: str | None,
+        owner_pid: int | None = None,
+    ) -> dict[str, object]:
+        del holder, purpose
+        captured["owner_pid"] = owner_pid
+        return {"path": str(tmp_path / "clone.sqlite3")}
+
+    monkeypatch.setattr(guard, "_canonical_project_root", lambda: tmp_path / "project")
+    monkeypatch.setattr(guard, "_persistent_apfs_clone", fake_persistent_clone)
+
+    code = guard.main(
+        [
+            "clone",
+            "--source",
+            str(tmp_path / "source.sqlite3"),
+            "--dest",
+            str(tmp_path / "clone.sqlite3"),
+            "--holder",
+            "cli-holder",
+            "--owner-pid",
+            "613",
+        ]
+    )
+
+    assert code == 0
+    assert captured["owner_pid"] == 613
+    assert json.loads(capsys.readouterr().out)["created"] is True
 
 
 def test_insufficient_headroom_fails_before_creating_any_file(
@@ -377,14 +617,17 @@ def test_apfs_readonly_clone_fails_closed_when_formal_writer_lock_is_unreadable(
         clone_attempts += 1
         shutil.copyfile(source_path, destination)
 
-    with pytest.raises(
-        guard.ActiveMergeWriteError,
-        match="formal merge writer lock could not be read",
-    ), guard.TemporaryApfsReadonlyScratchDbClone(
-        source,
-        scratch_dir,
-        min_reserve_bytes=1,
-        clone_file=clone_file,
+    with (
+        pytest.raises(
+            guard.ActiveMergeWriteError,
+            match="formal merge writer lock could not be read",
+        ),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
     ):
         pytest.fail("an unreadable formal writer lock must block APFS cloning")
 
@@ -864,9 +1107,21 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
     active_sidecar = _write_holder_clone(source, active_clone, holder="active", pid=101)
     orphan_sidecar = _write_holder_clone(source, orphan_clone, holder="orphan", pid=202)
     released_sidecar = _write_holder_clone(
-        source, released_clone, holder="released", pid=303, released=True
+        source,
+        released_clone,
+        holder="released",
+        pid=303,
+        created_at=datetime.now(UTC).isoformat(),
+        released=True,
     )
-    open_sidecar = _write_holder_clone(source, open_clone, holder="open", pid=404, released=True)
+    open_sidecar = _write_holder_clone(
+        source,
+        open_clone,
+        holder="open",
+        pid=404,
+        created_at=datetime.now(UTC).isoformat(),
+        released=True,
+    )
 
     with sqlite3.connect(source) as connection:
         connection.execute("INSERT INTO sample VALUES ('later source version')")
@@ -919,9 +1174,10 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
     )
     assert str(open_clone) not in report["delete_list"]
     assert str(legacy_directory) not in report["delete_list"]
-    assert Path(report["delete_list_path"]).read_text(encoding="utf-8").splitlines() == report[
-        "delete_list"
-    ]
+    assert (
+        Path(report["delete_list_path"]).read_text(encoding="utf-8").splitlines()
+        == report["delete_list"]
+    )
     assert len(observation_calls) == 1
     observed_paths, output_dir = observation_calls[0]
     assert output_dir == scratch_dir
@@ -1044,10 +1300,9 @@ def test_holder_candidate_is_blocked_by_any_extra_sqlite_sidecar(
         scratch_dir,
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
-        lsof_status_checker=lambda paths, _output_dir: observation_calls.append(
-            tuple(paths)
-        )
-        or {path: (False, None) for path in paths},
+        lsof_status_checker=lambda paths, _output_dir: (
+            observation_calls.append(tuple(paths)) or {path: (False, None) for path in paths}
+        ),
     )
 
     item = report["items"][0]
@@ -1124,9 +1379,7 @@ def test_holder_candidate_is_blocked_when_pid_status_changes_during_observation(
         scratch_dir,
         pid_checker=pid_checker,
         lsof_checker=lambda _path: (True, None),
-        lsof_status_checker=lambda paths, _output_dir: {
-            path: (False, None) for path in paths
-        },
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
     )
 
     item = report["items"][0]
@@ -1153,10 +1406,9 @@ def test_holder_candidate_rejects_unsupported_clone_directory(
     report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
         scratch_dir,
         pid_checker=lambda _pid: False,
-        lsof_status_checker=lambda paths, _output_dir: observation_calls.append(
-            tuple(paths)
-        )
-        or {path: (False, None) for path in paths},
+        lsof_status_checker=lambda paths, _output_dir: (
+            observation_calls.append(tuple(paths)) or {path: (False, None) for path in paths}
+        ),
     )
 
     item = report["items"][0]
@@ -1183,12 +1435,14 @@ def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(
         destination,
         holder="task-code",
         purpose="unit-test",
+        owner_pid=613,
         clone_file=_copy_clone,
     )
     sidecar = Path(str(destination) + guard._HOLDER_SUFFIX)  # pyright: ignore[reportPrivateUsage]
     assert result["path"] == str(destination)
     assert destination.is_file() and sidecar.is_file()
     assert stat.S_IMODE(destination.stat().st_mode) == 0o444
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["owner_pid"] == 613
     original_record = sidecar.read_bytes()
 
     wrong_holder_code = guard._release_cli(destination, "different-task")  # pyright: ignore[reportPrivateUsage]
@@ -1230,9 +1484,7 @@ def test_lsof_requires_empty_streams_and_expected_exit_codes(
     def fake_which(_name: str) -> str | None:
         return "/fake/lsof"
 
-    def fake_run(
-        args: list[str], **_kwargs: Any
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)
 
     monkeypatch.setattr(guard.shutil, "which", fake_which)

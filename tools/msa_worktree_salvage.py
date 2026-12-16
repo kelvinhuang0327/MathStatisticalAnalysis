@@ -374,6 +374,99 @@ def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
     )
 
 
+def assess_worktree(
+    runtime: msa_delete.Runtime,
+    tree: Path,
+    *,
+    source: Path,
+    trees: list[Path],
+    aliases: dict[Path, set[Path]],
+    protections: msa_delete.ProtectionSnapshot,
+    protected_paths: list[tuple[msa_delete.ProtectedPath, set[Path]]],
+    busy: set[str],
+    roots: tuple[Path, ...],
+    original: msa_delete.DeleteManager,
+    reviewer: ReviewManager,
+) -> tuple[dict[str, Any] | None, list[str] | None]:
+    """Assess one worktree, returning its candidate or its retention reasons."""
+    if tree == source or not any(tree.is_relative_to(root) for root in roots):
+        return None, None
+    if tree not in trees or tree not in aliases:
+        return None, ["worktree unavailable"]
+
+    protected = msa_delete.protected_overlap(tree, protections, protected_paths)
+    if protected is not None:
+        return None, [f"msa_delete: protected: {protected.source}"]
+
+    tree_aliases = aliases[tree]
+    if any(
+        msa_delete._paths_overlap(left, right)  # pyright: ignore[reportPrivateUsage]
+        for other in trees
+        if other != source and other != tree
+        for left in tree_aliases
+        for right in aliases[other]
+    ):
+        return None, ["overlaps another registered worktree"]
+
+    if not tree.is_dir():
+        return None, ["worktree unavailable"]
+
+    states = original._worktree_states(tree)  # pyright: ignore[reportPrivateUsage]
+    state = next((item for item in states if item.path == tree), None)
+    if state is None or state.state_error:
+        raise RuntimeError("cannot determine worktree state")
+    not_main = not git_ok(tree, "merge-base", "--is-ancestor", "HEAD", "origin/main")
+    if not (state.dirty or state.unpushed or not_main):
+        return None, None
+
+    # A recent file is sufficient to retain the whole worktree. Check before
+    # invoking the more expensive full recent-use assessment.
+    if recent_file(tree):
+        return None, ["file modified within 48 hours"]
+
+    reviewer.current = states
+    reasons: list[str] = []
+    decision = reviewer.evaluate(str(tree))
+    if not decision.allowed:
+        reasons.append(f"msa_delete: {decision.reason}")
+    if state.branch in busy:
+        reasons.append("recent run guard")
+    if is_open(tree):
+        reasons.append("open files")
+    untracked = names(git(tree, "ls-files", "--others", "--exclude-standard", "-z"))
+    total = 0
+    for name in untracked:
+        target = tree / name
+        info = target.lstat()
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if info.st_size > 50 * 1024**2:
+                reasons.append("untracked file over 50 MiB")
+    if total > 200 * 1024**2:
+        reasons.append("untracked files over 200 MiB")
+    ignored = names(
+        git(
+            tree,
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        )
+    )
+    if reasons:
+        return None, sorted(set(reasons))
+
+    snap = snapshot(tree)
+    size = du_size(tree)
+    if size >= GIB:
+        return None, ["worktree exceeds 1 GiB; not saved"]
+    return (
+        {"path": str(tree), "snapshot": snap, "size": size, "ignored_count": len(ignored)},
+        None,
+    )
+
+
 def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     source = runtime.main_checkout or runtime.repo
     original = msa_delete.DeleteManager(runtime)
@@ -398,80 +491,24 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     for index, tree in enumerate(trees, start=1):
         if index == 1 or index % 5 == 0:
             print(f"preview progress {index}/{len(trees)}", file=sys.stderr, flush=True)
-        if tree == source:
-            continue
-        if not any(tree.is_relative_to(root) for root in roots):
-            continue
-        reasons: list[str] = []
         try:
-            protected = msa_delete.protected_overlap(tree, protections, protected_paths)
-            if protected is not None:
-                kept[str(tree)] = [f"msa_delete: protected: {protected.source}"]
-                continue
-            if any(
-                msa_delete._paths_overlap(left, right)  # pyright: ignore[reportPrivateUsage]
-                for other in secondary
-                if other != tree
-                for left in aliases[tree]
-                for right in aliases[other]
-            ):
-                kept[str(tree)] = ["overlaps another registered worktree"]
-                continue
-            if not tree.is_dir():
-                kept[str(tree)] = ["worktree unavailable"]
-                continue
-            states = original._worktree_states(tree)  # pyright: ignore[reportPrivateUsage]
-            state = next((item for item in states if item.path == tree), None)
-            if state is None or state.state_error:
-                raise RuntimeError("cannot determine worktree state")
-            not_main = not git_ok(tree, "merge-base", "--is-ancestor", "HEAD", "origin/main")
-            if not (state.dirty or state.unpushed or not_main):
-                continue
-            # A recent file is sufficient to retain the whole worktree. Check
-            # before invoking the more expensive full recent-use assessment.
-            if recent_file(tree):
-                kept[str(tree)] = ["file modified within 48 hours"]
-                continue
-            reviewer.current = states
-            decision = reviewer.evaluate(str(tree))
-            if not decision.allowed:
-                reasons.append(f"msa_delete: {decision.reason}")
-            if state.branch in busy:
-                reasons.append("recent run guard")
-            if is_open(tree):
-                reasons.append("open files")
-            untracked = names(git(tree, "ls-files", "--others", "--exclude-standard", "-z"))
-            total = 0
-            for name in untracked:
-                target = tree / name
-                info = target.lstat()
-                if stat.S_ISREG(info.st_mode):
-                    total += info.st_size
-                    if info.st_size > 50 * 1024**2:
-                        reasons.append("untracked file over 50 MiB")
-            if total > 200 * 1024**2:
-                reasons.append("untracked files over 200 MiB")
-            ignored = names(
-                git(
-                    tree,
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                )
+            candidate, reasons = assess_worktree(
+                runtime,
+                tree,
+                source=source,
+                trees=trees,
+                aliases=aliases,
+                protections=protections,
+                protected_paths=protected_paths,
+                busy=busy,
+                roots=roots,
+                original=original,
+                reviewer=reviewer,
             )
             if reasons:
-                kept[str(tree)] = sorted(set(reasons))
-                continue
-            snap = snapshot(tree)
-            size = du_size(tree)
-            if size >= GIB:
-                kept[str(tree)] = ["worktree exceeds 1 GiB; not saved"]
-                continue
-            candidates.append(
-                {"path": str(tree), "snapshot": snap, "size": size, "ignored_count": len(ignored)}
-            )
+                kept[str(tree)] = reasons
+            if candidate is not None:
+                candidates.append(candidate)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             kept[str(tree)] = [f"check failed: {exc}"]
     return {
@@ -1072,8 +1109,40 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             tree = Path(row["path"])
             if snapshot(tree) != meta["snapshot"]:
                 raise RuntimeError("worktree changed before removal")
-            decision = preview(runtime)
-            if str(tree) not in {item["path"] for item in decision["candidates"]}:
+            trees = worktrees(source)
+            first = next((item for item in trees if item != source), None)
+            if first is None:
+                raise RuntimeError("worktree protection changed before removal")
+            protections = ProtectionDiscovery(runtime)._collect_protections(first)  # pyright: ignore[reportPrivateUsage]
+            if protections.errors or protections.gh_error:
+                raise RuntimeError(
+                    f"protection checks failed: {protections.errors} {protections.gh_error}"
+                )
+            protected_paths = msa_delete.prepare_protected_paths(protections)
+            busy = busy_branches(source / ".task-data/_scratch")
+            secondary = [item for item in trees if item != source]
+            aliases = {
+                item: msa_delete._path_aliases(item)  # pyright: ignore[reportPrivateUsage]
+                for item in secondary
+            }
+            reviewer = ReviewManager(runtime, protections)
+            try:
+                candidate, _reasons = assess_worktree(
+                    runtime,
+                    tree,
+                    source=source,
+                    trees=trees,
+                    aliases=aliases,
+                    protections=protections,
+                    protected_paths=protected_paths,
+                    busy=busy,
+                    roots=candidate_roots(runtime),
+                    original=msa_delete.DeleteManager(runtime),
+                    reviewer=reviewer,
+                )
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise RuntimeError("worktree protection changed before removal") from exc
+            if candidate is None:
                 raise RuntimeError("worktree protection changed before removal")
             git(source, "worktree", "remove", "--force", str(tree))
             record = {

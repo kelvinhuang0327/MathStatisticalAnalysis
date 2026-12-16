@@ -1,0 +1,13 @@
+{
+  "git_commit": "63173e574cd2960bb9ca17085dd7e108ba4f1516",
+  "parameters": {
+    "freeze_policy": "run parent once using history through selection_end; repeat portfolio for all 100 holdout IDs",
+    "layout": "best_known_t539(K=10), remap_onto_t539_layout",
+    "parent_strategy_id": "t539_biglotto_backtest_10bet",
+    "seed_consumed": false,
+    "selection_end": "115000102",
+    "strategy_version": "v0.1-t539-cross-lottery-r2+layout_v1",
+    "ticket_count": 10
+  },
+  "seed": 0
+}

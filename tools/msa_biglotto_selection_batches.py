@@ -45,6 +45,16 @@ KEYS = (
     "target_draw_id",
 )
 
+SCHEDULING_EXCLUSION_REASONS = {
+    "legacy_biglotto__evolution_engine__3df019c31ce4": (
+        "Owner decision ADR-0006 (2026-12-15): Evolution Engine is formally excluded from replay."
+    ),
+    "legacy_biglotto__evolution_engine__3df019c31ce4_layout": (
+        "Owner decision ADR-0006 (2026-12-15): Evolution Engine structural layout is formally "
+        "excluded from replay."
+    ),
+}
+
 
 def _text(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
@@ -229,18 +239,36 @@ def plan(
         cohort_valid = True
         cohort_positions = {x: i for i, x in enumerate(cohort_ids)}
     targets = draws[-latest:]
+    ordered_bindings = tuple(
+        sorted(bindings, key=lambda b: (b.strategy.strategy_id, b.strategy.strategy_version))
+    )
+    source_ids = [binding.strategy.strategy_id for binding in ordered_bindings]
+    if len(set(source_ids)) != len(source_ids):
+        raise ValueError("duplicate inventory identity")
+    policy_exclusions = [
+        {
+            "strategy_id": binding.strategy.strategy_id,
+            "strategy_version": binding.strategy.strategy_version,
+            "reason": SCHEDULING_EXCLUSION_REASONS[binding.strategy.strategy_id],
+        }
+        for binding in ordered_bindings
+        if binding.strategy.strategy_id in SCHEDULING_EXCLUSION_REASONS
+    ]
+    excluded_ids = {item["strategy_id"] for item in policy_exclusions}
+    plannable_bindings = tuple(
+        binding for binding in ordered_bindings if binding.strategy.strategy_id not in excluded_ids
+    )
     results: list[dict[str, Any]] = []
     eligible_by_id: dict[str, set[str]] = {}
     unknown_by_id: dict[str, set[str]] = {}
     batches: dict[str, list[dict[str, Any]]] = {"ordinary": [], "cohort": []}
     seen_ids: set[str] = set()
-    inventory_ids = {binding.strategy.strategy_id for binding in bindings}
+    inventory_ids = {binding.strategy.strategy_id for binding in plannable_bindings}
     min_history_by_id = {
-        binding.strategy.strategy_id: binding.strategy.min_history for binding in bindings
+        binding.strategy.strategy_id: binding.strategy.min_history
+        for binding in plannable_bindings
     }
-    for binding in sorted(
-        bindings, key=lambda b: (b.strategy.strategy_id, b.strategy.strategy_version)
-    ):
+    for binding in plannable_bindings:
         strategy = binding.strategy
         sid, version = strategy.strategy_id, strategy.strategy_version
         if sid in seen_ids:
@@ -426,6 +454,10 @@ def plan(
         "selection_end": selection_end,
         "index_gaps": gaps,
         "inventory_count": len(results),
+        "source_inventory_count": len(ordered_bindings),
+        "policy_excluded_count": len(policy_exclusions),
+        "plannable_inventory_count": len(results),
+        "policy_exclusions": policy_exclusions,
         "layout_count": sum(r["strategy_id"].endswith(STRUCTURAL_SUFFIX) for r in results),
         "category_counts": dict(sorted(counts.items())),
         "cell_counts": dict(sorted(cell_counts.items())),
@@ -459,6 +491,35 @@ def scope_summary(plan_result: dict[str, Any], payload: dict[str, Any]) -> dict[
     identities = [(row["strategy_id"], row["strategy_version"]) for row in results]
     if len(set(identities)) != len(identities):
         raise ValueError("plan contains duplicate strategy/version identity")
+    policy_exclusions = cast(list[dict[str, str]], plan_result["policy_exclusions"])
+    excluded_ids = [item["strategy_id"] for item in policy_exclusions]
+    source_inventory_count = plan_result["source_inventory_count"]
+    policy_excluded_count = plan_result["policy_excluded_count"]
+    plannable_inventory_count = plan_result["plannable_inventory_count"]
+    if (
+        len(set(excluded_ids)) != len(excluded_ids)
+        or policy_excluded_count != len(policy_exclusions)
+        or plannable_inventory_count != plan_result["inventory_count"]
+        or source_inventory_count != policy_excluded_count + plannable_inventory_count
+    ):
+        raise ValueError(
+            "source inventory, policy exclusions and plannable inventory do not reconcile"
+        )
+    excluded_id_set = set(excluded_ids)
+    if any(row["strategy_id"] in excluded_id_set for row in results):
+        raise ValueError("policy-excluded strategy appears in plan rows")
+    if any(
+        batch["strategy_id"] in excluded_id_set
+        for kind in ("ordinary", "cohort")
+        for batch in cast(list[dict[str, Any]], plan_result["batches"][kind])
+    ):
+        raise ValueError("policy-excluded strategy appears in scheduled batches")
+    if any(
+        item.get(key) in excluded_id_set
+        for item in cast(list[dict[str, Any]], plan_result["pairs"])
+        for key in ("parent_strategy_id", "layout_strategy_id")
+    ):
+        raise ValueError("policy-excluded strategy appears in layout pairs")
 
     strategy_classes: Counter[str] = Counter()
     class_layouts: dict[str, Counter[str]] = {}
@@ -588,6 +649,11 @@ def scope_summary(plan_result: dict[str, Any], payload: dict[str, Any]) -> dict[
         "scope_status": scope_status,
         "strategy_inventory": {
             "unique_strategy_versions": len(identities),
+            "source_strategy_bindings": source_inventory_count,
+            "policy_excluded_strategy_versions": policy_excluded_count,
+            "plannable_strategy_versions": plannable_inventory_count,
+            "policy_counts_reconcile": source_inventory_count
+            == policy_excluded_count + plannable_inventory_count,
             "layout_strategy_versions": sum(
                 row["strategy_id"].endswith(STRUCTURAL_SUFFIX) for row in results
             ),
@@ -595,6 +661,11 @@ def scope_summary(plan_result: dict[str, Any], payload: dict[str, Any]) -> dict[
             "classes_reconcile": sum(strategy_classes.values()) == len(identities),
             "layout_is_cross_dimension": True,
             "fixed_cohort_not_added_to_ordinary_count": True,
+        },
+        "policy_exclusions": {
+            "count": policy_excluded_count,
+            "items": policy_exclusions,
+            "excluded_ids_absent_from_plan_batches_and_pairs": True,
         },
         "plan_cells": {
             "total": total_cells,

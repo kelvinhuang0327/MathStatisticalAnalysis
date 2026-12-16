@@ -46,6 +46,11 @@ STATUS_NOTE = "前瞻期僅作描述統計，不單獨宣稱顯著。"  # noqa: 
 LOTTERY_TYPES = frozenset({"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"})
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _GroupKey = tuple[str, str, str]
+_SETTLEMENT_STATUS_RANK = {
+    "OUTCOME_UNAVAILABLE": 0,
+    "PROJECTED_NUMBER_MISMATCH": 1,
+    "SCORED": 2,
+}
 
 
 class ScoreboardInputError(ValueError):
@@ -123,7 +128,7 @@ def _validate_settlement(record_value: object, source: str) -> dict[str, object]
     record = _object(record_value, source)
     identity = _record_identity(record)
     status = _text(record.get("status"), "status")
-    if status not in {"SCORED", "OUTCOME_UNAVAILABLE"}:
+    if status not in _SETTLEMENT_STATUS_RANK:
         raise ScoreboardInputError(f"unsupported settlement status {status!r}")
     settlement_hash = _text(record.get("settlement_sha256"), "settlement_sha256")
     if not _is_sha256(settlement_hash):
@@ -319,10 +324,12 @@ def _deduplicate_settlements(
             continue
         if previous["settlement_sha256"] == validated["settlement_sha256"]:
             continue
-        if previous["status"] == "OUTCOME_UNAVAILABLE" and validated["status"] == "SCORED":
+        previous_rank = _SETTLEMENT_STATUS_RANK[cast(str, previous["status"])]
+        validated_rank = _SETTLEMENT_STATUS_RANK[cast(str, validated["status"])]
+        if previous_rank < validated_rank:
             unique[identity] = validated
             continue
-        if previous["status"] == "SCORED" and validated["status"] == "OUTCOME_UNAVAILABLE":
+        if previous_rank > validated_rank:
             continue
         raise ScoreboardInputError(
             f"conflicting settlement records for {identity[0]}/{identity[1]}/v{identity[3]}"
@@ -448,7 +455,7 @@ def _periods_for_record(
     lottery_type, target_draw_number, _stream_id, _version = _record_identity(record)
     status = cast(str, record["status"])
     draw_date_value = record.get("draw_date")
-    if status == "OUTCOME_UNAVAILABLE":
+    if status != "SCORED":
         draw_date_value = record.get("target_draw_date")
     if type(draw_date_value) is not str:
         raise ScoreboardInputError("settled record has no draw date")
@@ -544,7 +551,7 @@ def _score_groups(records: list[dict[str, object]]) -> dict[str, object]:
                 "settled_draws": len(periods),
                 "evaluated_draws": len(evaluated),
                 "wins": wins,
-                "missing_draws": sum(period.status == "OUTCOME_UNAVAILABLE" for period in periods),
+                "missing_draws": sum(period.status != "SCORED" for period in periods),
                 "observed_rate": observed_rate,
                 "mean_exact_expected_rate": mean_expected,
                 "predictive_delta": predictive_delta,

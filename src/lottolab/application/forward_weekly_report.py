@@ -24,7 +24,8 @@ probability and gap.
 Each (lottery, target draw, forecast stream) counts once, using its highest version, and
 each (lottery, target draw, K) may come from one forecast stream only; pick one with
 ``forecast_stream_id`` when several streams cover the same draw and K.
-Records with status ``OUTCOME_UNAVAILABLE`` are counted as missing, never as evaluated.
+Records with status ``OUTCOME_UNAVAILABLE`` or ``PROJECTED_NUMBER_MISMATCH`` are counted as
+missing, never as evaluated.
 Forward results are descriptive only; nothing here tests or declares an effect.
 Nothing is written anywhere: the report goes to the caller as a dictionary or text.
 """
@@ -55,7 +56,14 @@ GAINS_PP: Final = (1, 2)
 NO_DATA: Final = "尚無資料"
 STATUS_NOTE: Final = "前瞻期僅作描述統計，不單獨宣稱顯著。"  # noqa: RUF001
 _HEX_DIGITS: Final = frozenset("0123456789abcdef")
-_STATUSES: Final = frozenset({"SCORED", "OUTCOME_UNAVAILABLE"})
+_STATUSES: Final = frozenset(
+    {"SCORED", "OUTCOME_UNAVAILABLE", "PROJECTED_NUMBER_MISMATCH"}
+)
+_STATUS_RANK: Final = {
+    "OUTCOME_UNAVAILABLE": 0,
+    "PROJECTED_NUMBER_MISMATCH": 1,
+    "SCORED": 2,
+}
 
 CellKey = tuple[str, int]
 
@@ -89,6 +97,8 @@ class ForwardObservation:
     won: bool
     exact_probability: Fraction | None
     exact_probability_source: str | None = None
+    status: str = "SCORED"
+    missing_reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +299,7 @@ def observation_from_record(record_value: object, source: str) -> ForwardObserva
     target_date = _iso_date(record.get("target_draw_date"), "target_draw_date")
     probability: Fraction | None = None
     probability_source: str | None = None
+    missing_reason: str | None = None
     if scored:
         won_value = record.get("any_prize")
         if type(won_value) is not bool:
@@ -302,6 +313,30 @@ def observation_from_record(record_value: object, source: str) -> ForwardObserva
         else:
             probability = ticket_probability(record, lottery_type)
             probability_source = None if probability is None else "record_tickets"
+    elif status == "PROJECTED_NUMBER_MISMATCH":
+        if record.get("numbering_basis") != "SCHEDULE_PROJECTED":
+            raise ForwardReportError(
+                f"{source}: projected mismatch has no schedule numbering basis"
+            )
+        if record.get("any_prize") is not None or record.get("draw_date") is not None:
+            raise ForwardReportError(
+                f"{source}: projected mismatch must not contain a scored result"
+            )
+        actual_draws = _as_list(record.get("actual_draws"), "actual_draws")
+        if not actual_draws:
+            raise ForwardReportError(f"{source}: projected mismatch needs actual_draws")
+        for raw_actual in actual_draws:
+            actual = _as_object(raw_actual, "actual_draws[]")
+            actual_number = _as_text(actual.get("draw_number"), "actual_draws[].draw_number")
+            if not actual_number.isascii() or not actual_number.isdecimal():
+                raise ForwardReportError(f"{source}: actual draw number must be decimal digits")
+            actual_date = _iso_date(actual.get("draw_date"), "actual_draws[].draw_date")
+            if (actual_number, actual_date) == (target, target_date):
+                raise ForwardReportError(f"{source}: projected mismatch contains an exact draw")
+        missing_reason = _as_text(record.get("mismatch_reason"), "mismatch_reason")
+        won = False
+        probability = _exact_probability(record.get("exact_portfolio_probability"))
+        probability_source = None if probability is None else "record_exact"
     else:
         if record.get("any_prize") is not None or record.get("draw_date") is not None:
             raise ForwardReportError(
@@ -317,10 +352,12 @@ def observation_from_record(record_value: object, source: str) -> ForwardObserva
         forecast_stream_id=stream_id,
         version=version,
         draw_date=target_date,
+        status=status,
         scored=scored,
         won=won,
         exact_probability=probability,
         exact_probability_source=probability_source,
+        missing_reason=missing_reason,
     )
 
 
@@ -392,9 +429,12 @@ def latest_versions(
         previous = by_identity.get(identity)
         if previous is None or previous == item:
             by_identity[identity] = item
-        elif previous.scored != item.scored:
-            # A later settlement of the same version supersedes OUTCOME_UNAVAILABLE.
-            by_identity[identity] = previous if previous.scored else item
+        elif _STATUS_RANK[item.status] != _STATUS_RANK[previous.status]:
+            by_identity[identity] = (
+                previous
+                if _STATUS_RANK[previous.status] > _STATUS_RANK[item.status]
+                else item
+            )
         else:
             lottery, target, stream, version = identity
             raise ForwardReportError(
@@ -519,7 +559,7 @@ def cell_stats(
         if week_observed is not None and week_theoretical is not None
         else None
     )
-    return base | {
+    result = base | {
         "status": "OK" if evaluated else "ONLY_MISSING",
         "display": None if evaluated else NO_DATA,
         "settled_draws": len(cumulative),
@@ -544,6 +584,31 @@ def cell_stats(
         "gap_exact": _fraction_text(gap),
         "remaining": _remaining(row, len(evaluated)),
     }
+    missing_reasons = [
+        {
+            "target_draw_number": item.target_draw_number,
+            "draw_date": item.draw_date.isoformat(),
+            "status": item.status,
+            "reason": item.missing_reason,
+        }
+        for item in cumulative
+        if item.missing_reason is not None
+    ]
+    week_missing_reasons = [
+        {
+            "target_draw_number": item.target_draw_number,
+            "draw_date": item.draw_date.isoformat(),
+            "status": item.status,
+            "reason": item.missing_reason,
+        }
+        for item in week
+        if item.missing_reason is not None
+    ]
+    if missing_reasons:
+        result["missing_reasons"] = missing_reasons
+    if week_missing_reasons:
+        result["week_missing_reasons"] = week_missing_reasons
+    return result
 
 
 def build_report(
@@ -687,6 +752,13 @@ def render_markdown(report: dict[str, object]) -> str:
         ]
         for row in cast(list[dict[str, object]], week["rows"]):
             lines.append(_markdown_row(row, weekly=True))
+        for row in cast(list[dict[str, object]], week["rows"]):
+            reasons = cast(list[dict[str, object]], row.get("week_missing_reasons", []))
+            for reason in reasons:
+                lines.append(
+                    f"- 缺漏原因：{row['lottery_type']} {reason['target_draw_number']} "  # noqa: RUF001
+                    f"（{reason['draw_date']}）{reason['status']}：{reason['reason']}"  # noqa: RUF001
+                )
         lines.append("")
     through = report["through_week"] or NO_DATA
     lines += [

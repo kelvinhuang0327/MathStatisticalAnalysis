@@ -157,8 +157,10 @@ def draw_numbers(
     loader: DrawLoader,
     closed_dates: Iterable[date],
     now: datetime,
+    project_numbering: bool = False,
+    projection_starts: dict[str, tuple[str, date]] | None = None,
 ) -> dict[tuple[str, date], str]:
-    """Number every purchased draw by stepping forward from the copy's latest draw."""
+    """Number every purchased draw from the copy's latest issue and official schedule."""
     closed = frozenset(closed_dates)
     wanted: dict[Game, set[date]] = {}
     for week in weeks:
@@ -176,11 +178,25 @@ def draw_numbers(
             raise InputError(f"the draw copy has no {game.lottery.value} draws")
         latest = max(draws, key=lambda row: (row.draw_date, int(row.draw_number)))
         monday = min(days) - timedelta(days=min(days).weekday())
-        if msa_forward_next.next_scheduled_date(latest.draw_date, closed, game.lottery) < monday:
+        if (
+            not project_numbering
+            and msa_forward_next.next_scheduled_date(latest.draw_date, closed, game.lottery)
+            < monday
+        ):
             raise InputError(
                 f"the draw copy misses {game.lottery.value} draws after {latest.draw_date}; "
                 "update the copy first"
             )
+        if project_numbering:
+            if projection_starts is None:
+                raise InputError("projected numbering needs a projection-start output")
+            projection_horizon = max(days) - latest.draw_date
+            if projection_horizon > timedelta(days=28):
+                raise InputError(
+                    f"{game.lottery.value} projection to {max(days)} exceeds the "
+                    "maximum projection horizon of 28 days"
+                )
+            projection_starts[game.lottery.value] = (latest.draw_number, latest.draw_date)
         number, day = latest.draw_number, latest.draw_date
         while day < max(days):
             following = msa_forward_next.next_scheduled_date(day, closed, game.lottery)
@@ -278,6 +294,11 @@ def main(
         default=[],
         help="officially closed draw date (record format; repeat for several)",
     )
+    parser.add_argument(
+        "--project-numbering",
+        action="store_true",
+        help="number up to 28 days ahead from the latest known draw using the official schedule",
+    )
     parser.add_argument("--log", type=Path, help="forward log .jsonl to append to (with --write)")
     parser.add_argument(
         "--write",
@@ -294,6 +315,8 @@ def main(
     try:
         if args.from_date is not None and (args.format != "record" or args.week is None):
             raise InputError("--from-date requires --format record and an explicit --week")
+        if args.project_numbering and args.format != "record":
+            raise InputError("--project-numbering requires --format record")
         weeks = [build_week_plan(budget, week_day) for budget in args.budget]
         if args.from_date is not None:
             filtered_weeks: list[WeekPurchasePlan] = []
@@ -327,12 +350,15 @@ def main(
             if args.log is not None:
                 msa_forward_next.refuse_formal_database(args.log, project_database_directory())
                 msa_forward_structural_log.refuse_protected_log(args.log, args.db)
+            projection_starts: dict[str, tuple[str, date]] = {}
             numbers = draw_numbers(
                 args.db,
                 weeks,
                 loader=draw_loader or msa_forward_structural_log.load_draws,
                 closed_dates=args.closed_date,
                 now=observed,
+                project_numbering=args.project_numbering,
+                projection_starts=projection_starts if args.project_numbering else None,
             )
             recorded_at = observed.astimezone(UTC).isoformat()
             commit = commit_reader()
@@ -340,7 +366,13 @@ def main(
                 record
                 for week in weeks
                 for record in forward_records(
-                    week, numbers, recorded_at=recorded_at, source_commit=commit
+                    week,
+                    numbers,
+                    recorded_at=recorded_at,
+                    source_commit=commit,
+                    numbering_projection_starts=(
+                        projection_starts if args.project_numbering else None
+                    ),
                 )
             ]
             if args.write:

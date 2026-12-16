@@ -35,8 +35,10 @@ from lottolab.application.live_forecast_settlement import (
     settle_live_forecast_version,
 )
 from lottolab.application.weekly_plan_settlement import (
+    SCHEDULE_PROJECTED,
     DrawnNumbers,
     SettlementInputError,
+    mark_projected_number_mismatch,
     read_pre_draw_record,
     settle_record,
 )
@@ -123,13 +125,58 @@ def settle_records(
         lottery = pre.lottery_type
         if lottery not in draws:
             draws[lottery] = loader(draw_db, lottery)
-        match = [d for d in draws[lottery] if d.draw_number == pre.target_draw_number]
+        number_matches = [d for d in draws[lottery] if d.draw_number == pre.target_draw_number]
+        date_matches = [d for d in draws[lottery] if d.draw_date == pre.target_draw_date]
+        if pre.numbering_basis == SCHEDULE_PROJECTED:
+            exact_matches = [d for d in number_matches if d.draw_date == pre.target_draw_date]
+            if exact_matches:
+                draw = exact_matches[0]
+                settled.append(
+                    settle_record(
+                        pre,
+                        DrawnNumbers(
+                            lottery,
+                            draw.draw_number,
+                            draw.draw_date,
+                            tuple(draw.main_numbers),
+                            draw.special_number,
+                        ),
+                    )
+                )
+                continue
+            candidates = {
+                (d.draw_number, d.draw_date): d for d in (*number_matches, *date_matches)
+            }
+            if not candidates:
+                later_draws = [d for d in draws[lottery] if d.draw_date > pre.target_draw_date]
+                if later_draws:
+                    nearest_later = min(later_draws, key=lambda d: d.draw_date)
+                    candidates[(nearest_later.draw_number, nearest_later.draw_date)] = nearest_later
+            if candidates:
+                settled.append(
+                    mark_projected_number_mismatch(
+                        pre,
+                        tuple(
+                            DrawnNumbers(
+                                lottery,
+                                draw.draw_number,
+                                draw.draw_date,
+                                tuple(draw.main_numbers),
+                                draw.special_number,
+                            )
+                            for draw in candidates.values()
+                        ),
+                    )
+                )
+                continue
+            waiting += 1
+            continue
+        match = number_matches
         if not match:
-            same_day = [d for d in draws[lottery] if d.draw_date == pre.target_draw_date]
-            if same_day:
+            if date_matches:
                 raise SettlementInputError(
                     f"{lottery.value} {pre.target_draw_date} was drawn as "
-                    f"{same_day[0].draw_number}, the record expects {pre.target_draw_number}"
+                    f"{date_matches[0].draw_number}, the record expects {pre.target_draw_number}"
                 )
             waiting += 1
             continue

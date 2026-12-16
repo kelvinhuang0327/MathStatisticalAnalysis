@@ -261,7 +261,7 @@ def test_lsof_symlink_worktree_path_is_unknown(
         )
 
 
-def test_execute_does_not_remove_when_final_preview_detects_open_worktree(
+def test_execute_does_not_remove_when_single_tree_recheck_detects_open_worktree(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, tree = repos
@@ -450,6 +450,70 @@ def test_preview_retains_large_recent_and_open_worktree(
     result = salvage.preview(runtime)
     assert result["kept"][str(tree)] == ["worktree exceeds 1 GiB; not saved"]
     assert result["candidates"] == []
+
+
+def test_preview_output_matches_pre_refactor_contract(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("synthetic dirty worktree", encoding="utf-8")
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def fixed_size(_target: Path) -> int:
+        return 123
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "du_size", fixed_size)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    result = salvage.preview(runtime)
+    observed_at = result["observed_at"]
+    result["observed_at"] = "<observed_at>"
+    assert result == {
+        "observed_at": "<observed_at>",
+        "candidates": [
+            {
+                "path": str(tree),
+                "snapshot": salvage.snapshot(tree),
+                "size": 123,
+                "ignored_count": 0,
+            }
+        ],
+        "kept": {},
+    }
+    assert isinstance(observed_at, str)
 
 
 def test_existing_protection_applies_to_dirty_worktree(
@@ -689,12 +753,54 @@ def test_execute_removes_only_intersection_after_confirmation(
         [first_item, new_item],
     ]
     calls = 0
+    assessed_trees: list[Path] = []
 
     def changing_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
         nonlocal calls
         result = candidate_sets[min(calls, len(candidate_sets) - 1)]
         calls += 1
         return {"candidates": result}
+
+    original_assess_worktree = salvage.assess_worktree
+
+    def record_single_tree_check(
+        _runtime: msa_delete.Runtime, checked_tree: Path, **kwargs: Any
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        assessed_trees.append(checked_tree)
+        return original_assess_worktree(_runtime, checked_tree, **kwargs)
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def not_recent(_manager: msa_delete.DeleteManager, _target: str, **_kwargs: object) -> None:
+        return None
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    monkeypatch.setattr(salvage, "assess_worktree", record_single_tree_check)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", not_recent)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
 
     class Terminal(io.StringIO):
         def isatty(self) -> bool:
@@ -719,13 +825,138 @@ def test_execute_removes_only_intersection_after_confirmation(
     assert salvage.execute(runtime, manifest) == 0
     assert not first_tree.exists()
     assert second_tree.exists()
-    assert calls == 3
+    assert calls == 2
+    assert assessed_trees == [first_tree]
     output = capsys.readouterr().out
     assert "確認前核對: 可執行 2 個" in output
     assert "確認後核對: 可執行 1 個" in output
     assert "不再是候選" in output
     assert "需重新 prepare" in output
     assert "兩次核對皆可執行 1 個" in output
+
+
+@pytest.mark.parametrize("change", ["protected", "recent", "open_pr", "overlap", "non_root"])
+def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
+    change: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("synthetic dirty worktree", encoding="utf-8")
+    _, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    directory = Path(cast(str, record["directory"]))
+    row: dict[str, Any] = {
+        "path": str(tree),
+        "directory": str(directory),
+        "meta_sha256": salvage.sha(directory / "meta.json"),
+    }
+    assessment = salvage.BatchAssessment(
+        executable=[row],
+        skipped=[],
+        new_candidates=[],
+        executable_bytes=1,
+        skipped_bytes=0,
+        skipped_unknown_sizes=0,
+        new_candidate_bytes=0,
+    )
+    checked_trees: list[Path] = []
+    removals: list[list[str]] = []
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def confirmed_batch(
+        _runtime: msa_delete.Runtime, _manifest: Path
+    ) -> salvage.BatchAssessment:
+        return assessment
+
+    def refreshed_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        if change == "protected":
+            return msa_delete.ProtectionSnapshot(
+                paths=[msa_delete.ProtectedPath(tree, "new protection")]
+            )
+        if change == "open_pr":
+            return msa_delete.ProtectionSnapshot(open_pr_branches={"task"})
+        return msa_delete.ProtectionSnapshot()
+
+    original_assess_worktree = salvage.assess_worktree
+    original_is_open = salvage.is_open
+
+    def record_single_tree_check(
+        _runtime: msa_delete.Runtime, checked_tree: Path, **kwargs: Any
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        checked_trees.append(checked_tree)
+        return original_assess_worktree(_runtime, checked_tree, **kwargs)
+
+    original_git = salvage.git
+
+    def record_git(
+        source: Path, *args: str, env: dict[str, str] | None = None
+    ) -> bytes:
+        if args[:2] == ("worktree", "remove"):
+            removals.append(list(args))
+            return b""
+        return original_git(source, *args, env=env)
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    def fail_if_full_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        pytest.fail("full preview called")
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def changed_recent_file(_target: Path) -> bool:
+        return change == "recent"
+
+    def fail_closed_open_check(_target: Path) -> bool:
+        if change == "non_root":
+            monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
+            monkeypatch.setattr(salvage.os, "geteuid", lambda: 501)
+            return original_is_open(_target)
+        return False
+
+    def no_recent_use(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def overlapping_worktrees(_source: Path) -> list[Path]:
+        return [repo, tree, tree / "nested"]
+
+    monkeypatch.setattr(salvage, "assess_batch", confirmed_batch)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    monkeypatch.setattr(salvage, "preview", fail_if_full_preview)
+    monkeypatch.setattr(salvage, "assess_worktree", record_single_tree_check)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", refreshed_protections)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", changed_recent_file)
+    monkeypatch.setattr(salvage, "is_open", fail_closed_open_check)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(salvage, "git", record_git)
+    if change == "overlap":
+        monkeypatch.setattr(salvage, "worktrees", overlapping_worktrees)
+
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+    with pytest.raises(RuntimeError, match="worktree protection changed before removal"):
+        salvage.execute(runtime, manifest)
+
+    assert checked_trees == [tree]
+    assert removals == []
+    assert tree.is_dir()
 
 
 def test_unsupported_index_flags_are_retained(repos: tuple[Path, Path]) -> None:

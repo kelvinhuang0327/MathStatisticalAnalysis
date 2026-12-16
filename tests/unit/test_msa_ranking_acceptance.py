@@ -36,6 +36,42 @@ def _run(**changes: Any) -> dict[str, Any]:
     }
 
 
+def _full_bytes_row(strategy: str, rank: int | None = 1, **changes: Any) -> dict[str, Any]:
+    row = _run(
+        strategy_id=strategy,
+        rank=rank,
+        successes=1,
+        evaluated=2,
+        missing=0,
+        rate=0.5,
+        baseline=0.25,
+        delta=0.25,
+    )
+    row.update(changes)
+    return row
+
+
+def _standard_full_snapshot(
+    *,
+    big_lotto: list[dict[str, Any]] | None = None,
+    daily_539: list[dict[str, Any]] | None = None,
+    power_lotto: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "rankings": {
+            "BIG_LOTTO/FULL": big_lotto
+            if big_lotto is not None
+            else [_full_bytes_row("big-a")],
+            "DAILY_539/FULL": daily_539
+            if daily_539 is not None
+            else [_full_bytes_row("daily-a")],
+            "POWER_LOTTO/FULL": power_lotto
+            if power_lotto is not None
+            else [_full_bytes_row("power-a")],
+        }
+    }
+
+
 def test_identical_order_with_new_field_passes() -> None:
     base = _snapshot([_item("a", "0.5"), _item("b", "0.4")])
     new = _snapshot([_item("a", "0.5", p_holm="0.1"), _item("b", "0.4", p_holm="0.2")])
@@ -321,6 +357,149 @@ def test_compare_command_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert capsys.readouterr().out.strip().endswith("OK: rank order identical")
     new.write_text(json.dumps(_snapshot([_item("b", "0.4"), _item("a", "0.5")])))
     assert acceptance.main(["compare", str(base), str(new)]) == 1
+
+
+@pytest.mark.parametrize("serialization", ["whitespace", "key-order"])
+def test_compare_full_bytes_reports_format_only_difference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], serialization: str
+) -> None:
+    base, new = tmp_path / "base.json", tmp_path / "new.json"
+    snapshot = _standard_full_snapshot()
+    base.write_text(json.dumps(snapshot, separators=(",", ":")))
+    if serialization == "whitespace":
+        new.write_text(json.dumps(snapshot, indent=2))
+    else:
+        new.write_text(json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 1
+    output = capsys.readouterr().out
+    assert "classification: pure formatting/serialization difference" in output
+
+
+def test_compare_full_bytes_identical_file_passes_and_reports_hashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = _standard_full_snapshot()
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
+
+    assert acceptance.main(["compare-full-bytes", str(path), str(path)]) == 0
+    output = capsys.readouterr().out
+    assert output.count("SHA-256:") == 2
+    assert "rows base=1 new=1; position-different rows=0" in output
+    assert "first byte difference: none" in output
+    assert "classification: byte-identical" in output
+
+
+def test_compare_full_bytes_null_score_row_swap_has_same_multiset(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _full_bytes_row("null-a", None, rate=None, successes=0, evaluated=0)
+    second = _full_bytes_row("null-b", None, rate=None, successes=0, evaluated=0)
+    base = tmp_path / "base.json"
+    new = tmp_path / "new.json"
+    base.write_text(json.dumps(_standard_full_snapshot(big_lotto=[first, second])))
+    new.write_text(json.dumps(_standard_full_snapshot(big_lotto=[second, first])))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 1
+    output = capsys.readouterr().out
+    assert "position-different rows=2" in output
+    assert "complete-row multiset removed=0 added=0" in output
+    assert "position shift/reordering; complete-row multisets identical" in output
+    assert "null-a" not in output and "null-b" not in output
+
+
+def test_compare_full_bytes_reports_missing_and_changed_rows_without_row_contents(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = tmp_path / "base.json"
+    new = tmp_path / "new.json"
+    base.write_text(
+        json.dumps(
+            _standard_full_snapshot(
+                big_lotto=[_full_bytes_row("a"), _full_bytes_row("b", 2)]
+            )
+        )
+    )
+    new.write_text(json.dumps(_standard_full_snapshot(big_lotto=[_full_bytes_row("a")])))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 1
+    output = capsys.readouterr().out
+    assert "rows base=2 new=1; position-different rows=1" in output
+    assert "complete-row multiset removed=1 added=0" in output
+    assert "\"strategy_id\"" not in output
+
+    before = _full_bytes_row("score")
+    after = _full_bytes_row("score", rate=1.0, successes=2, delta=0.75)
+    base.write_text(json.dumps(_standard_full_snapshot(big_lotto=[before])))
+    new.write_text(json.dumps(_standard_full_snapshot(big_lotto=[after])))
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 1
+    output = capsys.readouterr().out
+    assert "position-different rows=1" in output
+    assert "complete-row multiset removed=1 added=1" in output
+    assert "complete-row content/membership difference" in output
+
+
+@pytest.mark.parametrize(
+    ("raw", "diagnostic"),
+    [
+        ("{\"rankings\":", "invalid JSON"),
+        ("{\"rankings\":{},\"rankings\":{}}", "duplicate JSON key"),
+        (
+            json.dumps(_standard_full_snapshot()).replace(
+                '"rate": 0.5', '"rate": 0.5, "extra": 1e999', 1
+            ),
+            "non-finite JSON number",
+        ),
+    ],
+)
+def test_compare_full_bytes_rejects_invalid_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    raw: str,
+    diagnostic: str,
+) -> None:
+    base, new = tmp_path / "base.json", tmp_path / "new.json"
+    base.write_text(raw)
+    new.write_text(json.dumps(_standard_full_snapshot()))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 2
+    output = capsys.readouterr().out
+    assert diagnostic in output
+    assert "NOT COMPARABLE: input validation failed; exit=2" in output
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"rankings": {"BIG_LOTTO/FULL": [_full_bytes_row("a")]}},
+        _standard_full_snapshot(daily_539=[]),
+        _standard_full_snapshot(big_lotto=[{"strategy_id": "a"}]),
+        _standard_full_snapshot(big_lotto=[_full_bytes_row("a"), _full_bytes_row("a")]),
+    ],
+)
+def test_compare_full_bytes_rejects_missing_windows_or_invalid_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], snapshot: dict[str, Any]
+) -> None:
+    base, new = tmp_path / "base.json", tmp_path / "new.json"
+    base.write_text(json.dumps(snapshot))
+    new.write_text(json.dumps(_standard_full_snapshot()))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 2
+    assert "NOT COMPARABLE: input validation failed; exit=2" in capsys.readouterr().out
+
+
+def test_compare_full_bytes_missing_file_is_not_comparable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing.json"
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps(_standard_full_snapshot()))
+
+    assert acceptance.main(["compare-full-bytes", str(missing), str(valid)]) == 2
+    output = capsys.readouterr().out
+    assert "BASE SHA-256: unavailable" in output
+    assert "BASE: cannot read" in output
 
 
 def test_require_rate_cli_checks_only_new_snapshot(

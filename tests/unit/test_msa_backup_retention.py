@@ -15,7 +15,12 @@ from pathlib import Path
 
 import pytest
 from tools import msa_backup_retention
-from tools.msa_backup_retention import Plan, Row, Runtime
+from tools.msa_backup_retention import (
+    Plan,
+    Row,
+    Runtime,
+    make_lsof_coverage_probe,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024**3
@@ -650,25 +655,75 @@ def patch_lsof(
     return calls
 
 
-def test_macos_lsof_version_reaches_query_without_claiming_coverage(
+def patch_per_user_lsof(
+    monkeypatch: pytest.MonkeyPatch,
+    output_dir: Path,
+    listing: Callable[[Path], FakeProcess | Exception],
+    *,
+    version: FakeProcess | None = None,
+) -> list[Sequence[str]]:
+    calls: list[Sequence[str]] = []
+
+    def fake_which(_name: str) -> str:
+        return "/fake/lsof"
+
+    monkeypatch.setattr(msa_backup_retention.shutil, "which", fake_which)
+
+    def fake_run(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        if command[-1:] == ["-v"]:
+            response = version or FakeProcess(0, stderr=MACOS_LSOF_VERSION)
+            assert kwargs["timeout"] == 15
+        elif "-F0pfn" in command:
+            response = FakeProcess(1)
+            assert kwargs["timeout"] == 60
+        else:
+            sentinels = list(output_dir.glob(".msa-backup-retention-sentinel-*"))
+            assert len(sentinels) == 1
+            response = listing(sentinels[0].resolve())
+            assert kwargs["timeout"] == 15
+        if isinstance(response, Exception):
+            raise response
+        return subprocess.CompletedProcess(
+            args=list(command),
+            returncode=response.returncode,
+            stdout=response.stdout,
+            stderr=response.stderr,
+        )
+
+    monkeypatch.setattr(msa_backup_retention.subprocess, "run", fake_run)
+    return calls
+
+
+def test_macos_lsof_version_and_per_user_sentinel_prove_clear_status(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     target = tmp_path / "backup.sqlite3"
     target.write_bytes(b"synthetic")
     assert len(MACOS_LSOF_VERSION.encode()) == 392
-    calls = patch_lsof(
+    output_dir = tmp_path / ".task-data/_scratch/msa_backup_retention_log"
+
+    def listing(sentinel: Path) -> FakeProcess:
+        return FakeProcess(
+            0,
+            stdout=f"p{os.getpid()}\nn{sentinel}\np123\nn/private/other.db\n",
+        )
+
+    calls = patch_per_user_lsof(
         monkeypatch,
-        found=True,
-        result=FakeProcess(1),
-        version=FakeProcess(0, stderr=MACOS_LSOF_VERSION),
+        output_dir,
+        listing,
     )
     check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
-    reason = check(target)
+    probe = make_lsof_coverage_probe(output_dir)
+    reason = check(target, coverage_probe=probe)
     assert calls == [
         ["/fake/lsof", "-v"],
         ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())],
+        ["/fake/lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())],
     ]
-    assert "UNKNOWN" in (reason or "")
+    assert reason is None
+    assert list(output_dir.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -805,59 +860,144 @@ def test_lsof_clear_requires_complete_exact_scope_coverage(
 ) -> None:
     target = tmp_path / "backup.sqlite3"
     target.write_bytes(b"synthetic")
-    calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1), version=response)
+    output_dir = tmp_path / ".task-data/_scratch/msa_backup_retention_log"
+
+    def complete_listing(sentinel: Path) -> FakeProcess:
+        return FakeProcess(0, stdout=f"p{os.getpid()}\nn{sentinel}\n")
+
+    calls = patch_per_user_lsof(monkeypatch, output_dir, complete_listing, version=response)
     check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    probe = make_lsof_coverage_probe(output_dir)
+    assert check(target, coverage_probe=probe) is None
+    assert calls[-1] == ["/fake/lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())]
 
-    def complete_coverage(
-        executable: str,
-        version: str,
-        resolved_target: Path,
-        argv: Sequence[str],
-        result: subprocess.CompletedProcess[str],
-        identity: msa_backup_retention._FileIdentity,  # pyright: ignore[reportPrivateUsage]
-    ) -> msa_backup_retention._LsofCoverageEvidence:  # pyright: ignore[reportPrivateUsage]
-        assert version == "4.91"
-        assert resolved_target == target.resolve()
-        assert result.args == argv and not result.stdout and not result.stderr
-        assert identity.inode == target.stat().st_ino
-        return msa_backup_retention._LsofCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
-            executable=executable,
-            version=version,
-            target=str(resolved_target),
-            query_argv=tuple(argv),
-            return_code=result.returncode,
-            identity=identity,
-            output_complete=True,
-            all_processes_visible=True,
-            target_scope_complete=True,
-            permission_errors_absent=True,
+    patch_per_user_lsof(
+        monkeypatch,
+        output_dir,
+        lambda _sentinel: FakeProcess(0, stdout="p123\nn/private/other.db\n"),
+        version=response,
+    )
+    assert "UNKNOWN" in (check(target, coverage_probe=probe) or "")
+
+
+def test_per_user_sentinel_keeps_latest_and_compares_older_and_orphan_backups(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    older = env.add_backup(T1, "2026-12-12T13:14:39+00:00", data=sqlite_header(160))
+    newest = env.add_backup(T3, "2026-12-13T07:04:25+00:00", data=sqlite_header(166))
+    orphan = env.backups / T2
+    orphan.write_bytes(sqlite_header(163, 123))
+    output_dir = env.root / ".task-data/_scratch/msa_backup_retention_log"
+    calls = patch_per_user_lsof(
+        monkeypatch,
+        output_dir,
+        lambda sentinel: FakeProcess(0, stdout=f"p{os.getpid()}\nn{sentinel}\n"),
+    )
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    probe = make_lsof_coverage_probe(output_dir)
+
+    def open_check(path: Path) -> str | None:
+        return check(path, coverage_probe=probe)
+
+    runtime = dataclass_replace(
+        env.runtime(), open_check=open_check
+    )
+
+    plan = msa_backup_retention.build_plan(runtime, keep=1)
+    rows = by_name(plan)
+
+    assert rows[newest.name].action == "KEEP"
+    assert rows[older.name].action == "DELETE"
+    assert rows[orphan.name].action == "DELETE"
+    assert rows[orphan.name].change_counter == 163
+    assert rows[orphan.name].page_count == 123
+    assert calls.count(["/fake/lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())]) == 3
+    assert list(output_dir.iterdir()) == []
+
+
+def test_per_user_lsof_blocks_target_open_by_same_user_process(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    output_dir = env.root / ".task-data/_scratch/msa_backup_retention_log"
+
+    def listing(sentinel: Path) -> FakeProcess:
+        return FakeProcess(
+            0,
+            stdout=f"p{os.getpid()}\nn{sentinel}\np4242\nn{target.resolve()}\n",
         )
 
-    assert check(target, coverage_probe=complete_coverage) is None
-    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pfn", "--", str(target)]
+    patch_per_user_lsof(monkeypatch, output_dir, listing)
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    probe = make_lsof_coverage_probe(output_dir)
 
-    def incomplete_coverage(
-        executable: str,
-        version: str,
-        resolved_target: Path,
-        argv: Sequence[str],
-        result: subprocess.CompletedProcess[str],
-        identity: msa_backup_retention._FileIdentity,  # pyright: ignore[reportPrivateUsage]
-    ) -> msa_backup_retention._LsofCoverageEvidence:  # pyright: ignore[reportPrivateUsage]
-        return msa_backup_retention._LsofCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
-            executable=executable,
-            version=version,
-            target=str(resolved_target),
-            query_argv=tuple(argv),
-            return_code=result.returncode,
-            identity=identity,
-            output_complete=True,
-            all_processes_visible=False,
-            target_scope_complete=True,
-            permission_errors_absent=True,
+    assert "仍被開啟" in (check(target, coverage_probe=probe) or "")
+    assert list(output_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("sentinel_missing", "UNKNOWN"),
+        ("truncated", "UNKNOWN"),
+        ("timeout", "UNKNOWN"),
+        ("stderr_warning", "UNKNOWN"),
+    ],
+)
+def test_per_user_lsof_fail_closed_never_calls_delete(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    reason: str,
+) -> None:
+    backups = three_backups(env)
+    output_dir = env.root / ".task-data/_scratch/msa_backup_retention_log"
+
+    def listing(sentinel: Path) -> FakeProcess | Exception:
+        if case == "sentinel_missing":
+            return FakeProcess(0, stdout="p4242\nn/private/other.db\n")
+        if case == "truncated":
+            return FakeProcess(0, stdout=f"p{os.getpid()}\nn{sentinel}")
+        if case == "timeout":
+            return subprocess.TimeoutExpired("lsof per-user listing", 15)
+        return FakeProcess(
+            0,
+            stdout=f"p{os.getpid()}\nn{sentinel}\n",
+            stderr="lsof: WARNING: partial access",
         )
 
-    assert "UNKNOWN" in (check(target, coverage_probe=incomplete_coverage) or "")
+    patch_per_user_lsof(monkeypatch, output_dir, listing)
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    probe = make_lsof_coverage_probe(output_dir)
+
+    def open_check(path: Path) -> str | None:
+        return check(path, coverage_probe=probe)
+
+    runtime = dataclass_replace(
+        env.runtime(), open_check=open_check
+    )
+    real_unlink = os.unlink
+    deletion_calls: list[Path] = []
+
+    def mock_unlink(
+        path: str | os.PathLike[str], *, dir_fd: int | None = None
+    ) -> None:
+        candidate = Path(path)
+        if candidate.parent == env.backups:
+            deletion_calls.append(candidate)
+            return
+        real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", mock_unlink)
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert reason in output.getvalue()
+    assert deletion_calls == []
+    assert all(path.exists() for path in backups.values())
 
 
 def test_lsof_rejects_truncated_output_version_failure_and_replacement(

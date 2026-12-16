@@ -70,6 +70,7 @@ WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS = 30
 WORKTREE_REMOVE_SECONDS_PER_FILE = 1
 WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
 COMMAND_TIMEOUT_RETURN_CODE = 124
+PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -418,6 +419,80 @@ class DeleteManager:
         self._files_only_scan_aliases_error: str | None = None
         self._files_only_worktree_roots: tuple[Path, ...] | None = None
         self._files_only_worktree_error: str | None = None
+        self._batch_cache_enabled = False
+        self._batch_protections: ProtectionSnapshot | None = None
+        self._batch_snapshot_at = 0.0
+        self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
+        self._batch_worktree_entries: list[dict[str, str]] | None = None
+        self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
+
+    def _reset_batch_snapshot(self) -> None:
+        self._batch_protections = None
+        self._batch_snapshot_at = 0.0
+        self._batch_worktree_list = None
+        self._batch_worktree_entries = None
+        self._batch_path_index = None
+        self._files_only_worktree_roots = None
+        self._files_only_worktree_error = None
+        self._files_only_scan_roots = None
+        self._files_only_scan_roots_error = None
+        self._files_only_scan_aliases = None
+        self._files_only_scan_aliases_error = None
+
+    def _worktree_list(self) -> subprocess.CompletedProcess[str]:
+        if self._batch_cache_enabled and self._batch_worktree_list is not None:
+            return self._batch_worktree_list
+        result = self._run(
+            ["git", "-C", str(self.runtime.repo), "worktree", "list", "--porcelain"],
+            cwd=self.runtime.repo,
+        )
+        if self._batch_cache_enabled:
+            self._batch_worktree_list = result
+        return result
+
+    def _worktree_entries(self) -> list[dict[str, str]]:
+        if self._batch_cache_enabled and self._batch_worktree_entries is not None:
+            return self._batch_worktree_entries
+        result = self._worktree_list()
+        if result.returncode != 0:
+            raise RuntimeError(_command_error(result))
+        entries: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        for line in [*result.stdout.splitlines(), ""]:
+            if not line:
+                if current:
+                    entries.append(current)
+                    current = {}
+                continue
+            key, separator, value = line.partition(" ")
+            if separator:
+                current[key] = value
+        if self._batch_cache_enabled:
+            self._batch_worktree_entries = entries
+        return entries
+
+    def _protected_overlap(self, path: Path, snapshot: ProtectionSnapshot) -> ProtectedPath | None:
+        if not self._batch_cache_enabled:
+            return protected_overlap(path, snapshot)
+        if self._batch_path_index is None:
+            descendants: dict[Path, int] = {}
+            non_containers: dict[Path, int] = {}
+            for index, protected in enumerate(snapshot.paths):
+                for alias in _path_aliases(protected.path):
+                    for parent in (alias, *alias.parents):
+                        descendants.setdefault(parent, index)
+                    if not protected.container:
+                        non_containers.setdefault(alias, index)
+            self._batch_path_index = descendants, non_containers
+        descendants, non_containers = self._batch_path_index
+        matches: list[int] = []
+        for alias in _path_aliases(path):
+            if alias in descendants:
+                matches.append(descendants[alias])
+            for parent in (alias, *alias.parents):
+                if parent in non_containers:
+                    matches.append(non_containers[parent])
+        return snapshot.paths[min(matches)] if matches else None
 
     def cache_recent_use_assessment(
         self, target: str, assessment: RecentUseAssessment
@@ -658,17 +733,7 @@ class DeleteManager:
             return "無法確認 worktree 路徑：" + self._files_only_worktree_error
         roots = self._files_only_worktree_roots
         if roots is None:
-            result = self._run(
-                [
-                    "git",
-                    "-C",
-                    str(self.runtime.repo),
-                    "worktree",
-                    "list",
-                    "--porcelain",
-                ],
-                cwd=self.runtime.repo,
-            )
+            result = self._worktree_list()
             if result.returncode != 0:
                 self._files_only_worktree_error = _command_error(result)
                 return "無法確認 worktree 路徑：" + self._files_only_worktree_error
@@ -868,6 +933,13 @@ class DeleteManager:
         return self._record(completed, outcome, extra={"detail": detail})
 
     def evaluate(self, target: str, *, files_only_preview: bool = False) -> Decision:
+        if (
+            self._batch_cache_enabled
+            and self._batch_protections is not None
+            and time.monotonic() - self._batch_snapshot_at
+            >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+        ):
+            self._reset_batch_snapshot()
         if not target or "\n" in target or "\r" in target:
             return Decision(
                 False, target, None, "none", None, "目標必須是單一非空路徑或 launchd label。"
@@ -1015,7 +1087,7 @@ class DeleteManager:
                 False, target, path, "none", size_bytes, f"launchd label 受保護：{label_match}"
             )
 
-        protected = protected_overlap(path, snapshot)
+        protected = self._protected_overlap(path, snapshot)
         if protected is not None:
             return Decision(
                 False,
@@ -1189,6 +1261,29 @@ class DeleteManager:
         )
 
     def _collect_protections(self, target: Path | None = None) -> ProtectionSnapshot:
+        if self._batch_cache_enabled:
+            if (
+                self._batch_protections is None
+                or time.monotonic() - self._batch_snapshot_at
+                >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+            ):
+                self._reset_batch_snapshot()
+                self._batch_protections = self._collect_shared_protections()
+                self._batch_snapshot_at = time.monotonic()
+            shared = self._batch_protections
+            snapshot = ProtectionSnapshot(
+                paths=shared.paths,
+                labels=shared.labels,
+                errors=list(shared.errors),
+            )
+        else:
+            snapshot = self._collect_shared_protections()
+
+        if target is not None:
+            self._collect_target_protections(snapshot, target)
+        return snapshot
+
+    def _collect_shared_protections(self) -> ProtectionSnapshot:
         snapshot = ProtectionSnapshot()
         main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
         try:
@@ -1236,43 +1331,44 @@ class DeleteManager:
         except RuntimeError as exc:
             snapshot.errors.append(f"crontab 掃描失敗：{exc}")
 
-        if target is not None:
-            try:
-                snapshot.worktrees = self._worktree_states(target)
-            except RuntimeError as exc:
-                snapshot.errors.append(f"worktree 狀態掃描失敗：{exc}")
-
-            if snapshot.worktrees:
-                result = self._run(
-                    [
-                        "gh",
-                        "pr",
-                        "list",
-                        "--state",
-                        "open",
-                        "--json",
-                        "headRefName",
-                        "--limit",
-                        "1000",
-                    ]
-                )
-                if result.returncode != 0:
-                    snapshot.gh_error = _command_error(result)
-                else:
-                    try:
-                        rows: object = json.loads(result.stdout)
-                        if not _is_object_list(rows):
-                            raise ValueError("回傳不是 JSON 陣列")
-                        branches: set[str] = set()
-                        for row in rows:
-                            if _is_string_keyed_dict(row):
-                                branch = row.get("headRefName")
-                                if isinstance(branch, str):
-                                    branches.add(branch)
-                        snapshot.open_pr_branches = branches
-                    except (json.JSONDecodeError, ValueError) as exc:
-                        snapshot.gh_error = f"回傳格式無效：{exc}"
         return snapshot
+
+    def _collect_target_protections(self, snapshot: ProtectionSnapshot, target: Path) -> None:
+        try:
+            snapshot.worktrees = self._worktree_states(target)
+        except RuntimeError as exc:
+            snapshot.errors.append(f"worktree 狀態掃描失敗：{exc}")
+
+        if snapshot.worktrees:
+            result = self._run(
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--state",
+                    "open",
+                    "--json",
+                    "headRefName",
+                    "--limit",
+                    "1000",
+                ]
+            )
+            if result.returncode != 0:
+                snapshot.gh_error = _command_error(result)
+            else:
+                try:
+                    rows: object = json.loads(result.stdout)
+                    if not _is_object_list(rows):
+                        raise ValueError("回傳不是 JSON 陣列")
+                    branches: set[str] = set()
+                    for row in rows:
+                        if _is_string_keyed_dict(row):
+                            branch = row.get("headRefName")
+                            if isinstance(branch, str):
+                                branches.add(branch)
+                    snapshot.open_pr_branches = branches
+                except (json.JSONDecodeError, ValueError) as exc:
+                    snapshot.gh_error = f"回傳格式無效：{exc}"
 
     def _database_map_references(
         self, main_checkout_aliases: set[Path]
@@ -1430,21 +1526,7 @@ class DeleteManager:
     def _worktree_states(self, target: Path) -> list[Worktree]:
         target_aliases = _path_aliases(target)
         main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
-        result = self._run(["git", "-C", str(self.runtime.repo), "worktree", "list", "--porcelain"])
-        if result.returncode != 0:
-            raise RuntimeError(_command_error(result))
-        entries: list[dict[str, str]] = []
-        current: dict[str, str] = {}
-        for line in [*result.stdout.splitlines(), ""]:
-            if not line:
-                if current:
-                    entries.append(current)
-                    current = {}
-                continue
-            key, separator, value = line.partition(" ")
-            if separator:
-                current[key] = value
-
+        entries = self._worktree_entries()
         worktrees: list[Worktree] = []
         for entry in entries:
             raw_path = entry.get("worktree")
@@ -2517,7 +2599,7 @@ def _files_only_list_path(
 
 
 def _read_files_only_target_list(
-    path: Path, runtime: Runtime
+    path: Path, runtime: Runtime, manager: DeleteManager | None = None
 ) -> tuple[list[str], TargetListSnapshot, dict[str, FilesOnlyTargetSnapshot]]:
     path, path_info = _files_only_list_path(path, runtime)
     no_follow = getattr(os, "O_NOFOLLOW", None)
@@ -2580,7 +2662,7 @@ def _read_files_only_target_list(
     if not targets:
         raise ValueError("純檔案預覽清單不可為空。")
 
-    protection_manager = DeleteManager(runtime)
+    protection_manager = manager or DeleteManager(runtime)
     for target in targets:
         scan_source_reason = protection_manager._files_only_scan_source_reason(  # pyright: ignore[reportPrivateUsage]
             Path(target)
@@ -3152,13 +3234,22 @@ def _execute_batch(
         output.write(reason + "\n")
         return 1
 
+    manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+    manager.prepare_recent_conversation_paths(targets, refresh=True)
+    conversations_at = time.monotonic()
     completed: list[str] = []
     skipped: list[str] = []
     for index, (target, original_decision) in enumerate(allowed_targets):
         action_started = False
         try:
+            if time.monotonic() - conversations_at >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS:
+                manager.prepare_recent_conversation_paths(targets, refresh=True)
+                conversations_at = time.monotonic()
+            manager.recent_use_assessments.pop(
+                str(_lexical_absolute(Path(target).expanduser())), None
+            )
             stale_reason = _recent_use_block(
-                manager, target, refresh_conversations=True
+                manager, target
             )
             if stale_reason:
                 if not _record_batch_block(
@@ -3174,7 +3265,7 @@ def _execute_batch(
 
             current = manager.evaluate(target)
             stale_reason = _recent_use_block(
-                manager, target, refresh_conversations=True
+                manager, target
             )
             if stale_reason:
                 if not _record_batch_block(
@@ -3289,14 +3380,17 @@ def _run_batch(
 ) -> int:
     if files_only_preview and execute:
         raise ValueError("--files-only-preview 僅支援預覽，不能搭配 --execute。")
+    manager = DeleteManager(runtime, execution_guard)
+    # Shared protection data may be reused during preview only. Execute batches
+    # must collect fresh protections for every post-confirmation recheck.
+    manager._batch_cache_enabled = not execute  # pyright: ignore[reportPrivateUsage]
     target_snapshots: dict[str, FilesOnlyTargetSnapshot] = {}
     if files_only_preview:
         targets, list_snapshot, target_snapshots = _read_files_only_target_list(
-            list_path, runtime
+            list_path, runtime, manager
         )
     else:
         targets, list_snapshot = _read_target_list(list_path)
-    manager = DeleteManager(runtime, execution_guard)
     if not files_only_preview:
         manager.prepare_recent_conversation_paths(targets)
         recency_observed_ns = time.time_ns()

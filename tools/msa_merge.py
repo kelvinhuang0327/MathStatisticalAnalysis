@@ -827,6 +827,14 @@ def _readback(
 
 
 def _append_log(path: Path, record: dict[str, Any]) -> None:
+    for field in ("before_sha256", "after_sha256"):
+        value = record.get(field)
+        if (
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(character not in "0123456789abcdef" for character in value)
+        ):
+            raise ValueError(f"MERGE_CHANGELOG record requires a lowercase SHA-256 {field}")
     if path.is_symlink():
         raise ValueError("merge log is a symlink")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
@@ -1426,6 +1434,7 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
                 )
             if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
                 raise ValueError("ACTIVATE readback differs from the approved plan")
+            after_hash = _sha256(target)
             _append_log(
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -1435,6 +1444,8 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
                     "task_id": "activate-single-version-cohorts",
                     "operation": "activate_single_version_cohorts",
                     "target": str(target),
+                    "before_sha256": backup_artifact.original_sha256,
+                    "after_sha256": after_hash,
                     "backup": str(backup),
                     "backup_kind": backup_artifact.kind,
                     "activated_cohorts": len(recorded.candidates),
@@ -1540,6 +1551,7 @@ def _activate_explicit_run(
                 )
             if recorded != candidates:
                 raise ValueError("explicit activation readback differs from the approved plan")
+            after_hash = _sha256(target)
             log_path = (
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -1551,6 +1563,8 @@ def _activate_explicit_run(
                     "time_utc": datetime.now(UTC).isoformat(),
                     "operation": "activate_explicit_run",
                     "target": str(target),
+                    "before_sha256": backup_artifact.original_sha256,
+                    "after_sha256": after_hash,
                     "run_id": run_id,
                     "lottery_type": lottery_type,
                     "backup": str(backup),
@@ -1785,6 +1799,7 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
                 )
             if _terminal_plan_identity(recorded) != _terminal_plan_identity(plan):
                 raise ValueError("terminal-evidence readback differs from the approved plan")
+            after_hash = _sha256(target)
             _append_log(
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -1794,6 +1809,8 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
                     "task_id": "chain-multi-version-cohorts-terminal-evidence",
                     "operation": "chain_multi_version_cohorts_terminal_evidence",
                     "target": str(target),
+                    "before_sha256": backup_artifact.original_sha256,
+                    "after_sha256": after_hash,
                     "backup": str(backup),
                     "backup_kind": backup_artifact.kind,
                     "chained_cohorts": len(recorded.candidates),
@@ -1924,6 +1941,7 @@ def _chain_multi_version_cohorts(
                 )
             if _chain_plan_identity(recorded) != _chain_plan_identity(plan):
                 raise ValueError("lineage chain readback differs from the approved plan")
+            after_hash = _sha256(target)
             _append_log(
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -1933,6 +1951,8 @@ def _chain_multi_version_cohorts(
                     "task_id": "chain-multi-version-cohorts",
                     "operation": "chain_multi_version_cohorts",
                     "target": str(target),
+                    "before_sha256": backup_artifact.original_sha256,
+                    "after_sha256": after_hash,
                     "backup": str(backup),
                     "backup_kind": backup_artifact.kind,
                     "chained_cohorts": len(recorded.candidates),

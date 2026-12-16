@@ -595,6 +595,13 @@ def test_repair_delta_repin_after_unrelated_lottery_write_then_apply(
     assert merge.main(["--source", str(source), "--check"]) == 0
     capsys.readouterr()
     assert run_repair_interactive(monkeypatch, source, "y") == 0
+    repair_before_hash = after
+    repair_record = json.loads(
+        (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert repair_record["operation"] == "replay_repair_delta"
+    assert repair_record["before_sha256"] == repair_before_hash
+    assert repair_record["after_sha256"] == merge._sha256(case.target)
     with closing(merge._readonly(case.target)) as connection:
         row = connection.execute(
             "SELECT manifest_json FROM replay_backfill_runs WHERE run_id='G1_TEST_REPAIR'"
@@ -1065,6 +1072,8 @@ def test_merge_backup_readback_cleanup_and_log(
     lines = (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text().splitlines()
     assert len(lines) == 1
     log = json.loads(lines[0])
+    assert log["before_sha256"] == hashlib.sha256(before).hexdigest()
+    assert log["after_sha256"] == merge._sha256(case.target)
     assert log["run_ids"] == manifest["run_ids"]
     assert log["counts"]["added_rows"]["replay_backfill_cells"] == 2
     assert (

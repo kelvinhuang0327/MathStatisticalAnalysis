@@ -200,11 +200,14 @@ def test_ignore_reference_source_cli_option_repeats_for_classify_and_recheck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ignored_sources = [tmp_path / "cleanup.txt", tmp_path / "task-report.md"]
-    captured: dict[str, Sequence[str | Path]] = {}
+    captured: dict[str, Any] = {}
 
     def fake_classify_roots(*args: Any, **kwargs: Any) -> dict[str, Any]:
         del args
         captured["classify"] = kwargs["ignore_reference_sources"]
+        captured["archive_parent"] = kwargs["archive_parent"]
+        captured["drive_root_folder_id"] = kwargs["drive_root_folder_id"]
+        captured["batch_name_prefix"] = kwargs["batch_name_prefix"]
         return {}
 
     def fake_recheck_selection(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -219,6 +222,12 @@ def test_ignore_reference_source_cli_option_repeats_for_classify_and_recheck(
         str(ignored_sources[0]),
         "--ignore-reference-source",
         str(ignored_sources[1]),
+    ]
+    classify_configuration = [
+        "--batch-name-prefix",
+        "MSATASKDATA-20261216 AR2R task-data archive",
+        "--archive-parent",
+        "msa-gdrive:AI-Agent-Archive/MSA",
     ]
 
     classify_result = archive.main(
@@ -235,6 +244,7 @@ def test_ignore_reference_source_cli_option_repeats_for_classify_and_recheck(
             "",
             "--replay-db",
             str(tmp_path / "replay.sqlite3"),
+            *classify_configuration,
             *common_flags,
         ]
     )
@@ -262,7 +272,13 @@ def test_ignore_reference_source_cli_option_repeats_for_classify_and_recheck(
     assert classify_result == 0
     assert recheck_result == 0
     expected_sources = [str(path) for path in ignored_sources]
-    assert captured == {"classify": expected_sources, "recheck": expected_sources}
+    assert captured == {
+        "classify": expected_sources,
+        "recheck": expected_sources,
+        "archive_parent": "msa-gdrive:AI-Agent-Archive/MSA",
+        "drive_root_folder_id": None,
+        "batch_name_prefix": "MSATASKDATA-20261216 AR2R task-data archive",
+    }
 
 
 def test_reference_matcher_requires_path_boundaries(tmp_path: Path) -> None:
@@ -624,7 +640,16 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
     plans = archive.make_batch_plan(records, output)
     assert len(plans) == 2
     index_path = output / "index.json"
-    archive.write_json(index_path, {"schema_version": 2, "records": records, "exclusions": []})
+    archive.write_json(
+        index_path,
+        {
+            "schema_version": 2,
+            "archive_parent": "msa-gdrive:AI-Agent-Archive/MSA",
+            "drive_root_folder_id": None,
+            "records": records,
+            "exclusions": [],
+        },
+    )
 
     for plan in plans:
         selection = output / "batches" / f"{plan['batch_id']}.json"
@@ -656,6 +681,8 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
         assert record["tar_member_count"] == 2
         assert record["cloud_path"]
         assert record["restore_command"]
+        assert "msa-gdrive:AI-Agent-Archive/MSA/" in record["restore_command"]
+        assert "--drive-root-folder-id" not in record["restore_command"]
     batch_one = output / "batches/batch-01"
     batch_two = output / "batches/batch-02"
     assert (batch_one / "README.md").is_file()
@@ -668,8 +695,9 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
     assert str(regenerable) in (batch_two / "CATALOG.csv").read_text(encoding="utf-8")
     assert str(unique) not in (batch_two / "CATALOG.csv").read_text(encoding="utf-8")
     assert str(regenerable) not in (batch_one / "CATALOG.csv").read_text(encoding="utf-8")
-    assert (store / plans[0]["batch_name"] / "CATALOG.csv").is_file()
-    assert (store / plans[1]["batch_name"] / "CATALOG.csv").is_file()
+    cloud_root = store / "AI-Agent-Archive/MSA"
+    assert (cloud_root / plans[0]["batch_name"] / "CATALOG.csv").is_file()
+    assert (cloud_root / plans[1]["batch_name"] / "CATALOG.csv").is_file()
 
     first_selection = output / "batches/batch-01.json"
     archive.upload_selection(
@@ -681,7 +709,9 @@ def test_upload_verify_scopes_metadata_per_batch_and_rechecks_existing_content(
     updated = archive.record_map(archive.load_index(index_path))[str(unique)]
     assert updated["verify_status"] == "PASS"
     assert updated["upload_status"] == "VERIFIED_EXISTING"
-    assert len(list((store / plans[0]["batch_name"] / "files").glob("*.tar"))) == 1
+    assert len(
+        list((cloud_root / plans[0]["batch_name"] / "files").glob("*.tar"))
+    ) == 1
 
 
 def test_interrupted_upload_retries_and_requires_fresh_verification(

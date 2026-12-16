@@ -39,6 +39,8 @@ MAIN_CHECKOUT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis
 DEFAULT_OUTPUT = MAIN_CHECKOUT / ".task-data/_scratch/ar1r-taskdata-cloud-archive-20261215"
 DEFAULT_ARCHIVE_PARENT = "msa-gdrive:"
 DEFAULT_DRIVE_ROOT_ID = "1vMly7Qh_H9lVcqsWlWnxl0ZW0e--JC_i"
+_archive_parent = DEFAULT_ARCHIVE_PARENT
+_drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID
 DEFAULT_BATCH_NAME = "MSATASKDATA-20261215 MathStatisticalAnalysis old task-data archive"
 MIB = 1024**2
 GIB = 1024**3
@@ -156,10 +158,27 @@ def _run(
 
 
 def _rclone_flags(*, upload: bool = False) -> list[str]:
-    flags = ["--tpslimit", RCLONE_TPS_LIMIT, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID]
+    flags = ["--tpslimit", RCLONE_TPS_LIMIT]
+    if _drive_root_folder_id is not None:
+        flags.extend(["--drive-root-folder-id", _drive_root_folder_id])
     if upload:
         flags.extend(["--drive-chunk-size", RCLONE_DRIVE_CHUNK_SIZE])
     return flags
+
+
+def _configure_remote_from_index(index: Mapping[str, Any]) -> None:
+    global _archive_parent, _drive_root_folder_id
+
+    archive_parent = index.get("archive_parent", DEFAULT_ARCHIVE_PARENT)
+    drive_root_folder_id = index.get("drive_root_folder_id", DEFAULT_DRIVE_ROOT_ID)
+    if not isinstance(archive_parent, str) or not archive_parent.startswith("msa-gdrive:"):
+        raise ArchiveError(f"archive_parent 必須是 msa-gdrive: 路徑：{archive_parent}")
+    if drive_root_folder_id is not None and (
+        not isinstance(drive_root_folder_id, str) or not drive_root_folder_id
+    ):
+        raise ArchiveError(f"drive_root_folder_id 格式錯誤：{drive_root_folder_id}")
+    _archive_parent = archive_parent
+    _drive_root_folder_id = drive_root_folder_id
 
 
 def available_bytes() -> int:
@@ -944,10 +963,16 @@ def classify_roots(
     now_ns: int | None = None,
     ignore_reference_sources: Sequence[str | Path] = (),
     batch_name_prefix: str = DEFAULT_BATCH_NAME,
+    archive_parent: str = DEFAULT_ARCHIVE_PARENT,
+    drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     progress = Progress(output_dir)
     check_space()
+    if not archive_parent.startswith("msa-gdrive:"):
+        raise ArchiveError(f"archive_parent 必須是 msa-gdrive: 路徑：{archive_parent}")
+    if drive_root_folder_id == "":
+        raise ArchiveError("drive_root_folder_id 不可為空字串")
     current_ns = time.time_ns() if now_ns is None else now_ns
     ignored_sources = _normalize_ignored_reference_sources(ignore_reference_sources)
     cutoff_ns = current_ns - REFERENCE_WINDOW_NS
@@ -1119,6 +1144,12 @@ def classify_roots(
         "exclusions": exclusions,
         "missing_reference_source_roots": missing_source_roots,
     }
+    if (
+        archive_parent != DEFAULT_ARCHIVE_PARENT
+        or drive_root_folder_id != DEFAULT_DRIVE_ROOT_ID
+    ):
+        index_data["archive_parent"] = archive_parent
+        index_data["drive_root_folder_id"] = drive_root_folder_id
     ignored_impacts = _ignored_reference_impacts(reference_sources, ignored_sources)
     if ignored_sources:
         index_data["ignored_reference_sources"] = ignored_impacts
@@ -1241,7 +1272,9 @@ def record_map(index: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _remote_path(batch_name: str, child: str) -> str:
-    return f"{DEFAULT_ARCHIVE_PARENT}{batch_name}/{child}"
+    parent = _archive_parent.rstrip("/")
+    separator = "" if parent.endswith(":") else "/"
+    return f"{parent}{separator}{batch_name}/{child}"
 
 
 def _tar_command(path: Path, tar: str = "tar") -> list[str]:
@@ -1336,7 +1369,7 @@ def _ensure_batch_folder(rclone: str, batch_name: str, *, exists_ok: bool) -> No
         [
             rclone,
             "lsf",
-            DEFAULT_ARCHIVE_PARENT,
+            _archive_parent,
             "--dirs-only",
             "--max-depth",
             "1",
@@ -1447,6 +1480,7 @@ def upload_selection(
     tar: str = "tar",
 ) -> dict[str, Any]:
     index = load_index(index_path)
+    _configure_remote_from_index(index)
     records = record_map(index)
     selected_paths = _selection_paths(selection_path)
     if not selected_paths:
@@ -1576,7 +1610,11 @@ def upload_selection(
                 "file_count": source_stats_before.file_count,
                 "tar_member_count": source_stats_before.member_count,
                 "cloud_path": remote_path,
-                "restore_command": _restore_command(remote_path, Path(str(record["root_path"]))),
+                "restore_command": _restore_command(
+                    remote_path,
+                    Path(str(record["root_path"])),
+                    _drive_root_folder_id,
+                ),
                 "upload_status": "UPLOADED",
                 "verify_status": None,
                 "remote_attempts": attempts,
@@ -1641,11 +1679,20 @@ def upload_selection(
     return index
 
 
-def _restore_command(remote_path: str, original_parent: Path) -> str:
+def _restore_command(
+    remote_path: str,
+    original_parent: Path,
+    drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID,
+) -> str:
     # ``-k`` keeps existing files, so a restore does not overwrite local data.
+    root_flag = (
+        f" --drive-root-folder-id {drive_root_folder_id}"
+        if drive_root_folder_id is not None
+        else ""
+    )
     return (
-        f"rclone cat {shlex.quote(remote_path)} --drive-root-folder-id "
-        f"{DEFAULT_DRIVE_ROOT_ID} | tar -xkf - -C {shlex.quote(str(original_parent))}"
+        f"rclone cat {shlex.quote(remote_path)}{root_flag}"
+        f" | tar -xkf - -C {shlex.quote(str(original_parent))}"
     )
 
 
@@ -1658,6 +1705,7 @@ def verify_selection(
     output_dir: Path,
 ) -> dict[str, Any]:
     index = load_index(index_path)
+    _configure_remote_from_index(index)
     records = record_map(index)
     selected_paths = _selection_paths(selection_path)
     selection_doc = read_json(selection_path)
@@ -2169,6 +2217,14 @@ def delete_lists(
 
 
 def _classify_command(args: argparse.Namespace) -> None:
+    if args.no_drive_root_folder_id and args.drive_root_folder_id:
+        raise ArchiveError("--drive-root-folder-id 與 --no-drive-root-folder-id 不可同時使用")
+    if args.drive_root_folder_id:
+        drive_root_folder_id: str | None = args.drive_root_folder_id
+    elif args.no_drive_root_folder_id or args.archive_parent:
+        drive_root_folder_id = None
+    else:
+        drive_root_folder_id = DEFAULT_DRIVE_ROOT_ID
     classify_roots(
         [Path(root) for root in args.roots],
         repo=Path(args.repo),
@@ -2179,6 +2235,8 @@ def _classify_command(args: argparse.Namespace) -> None:
         lsof=args.lsof,
         ignore_reference_sources=args.ignore_reference_source or (),
         batch_name_prefix=args.batch_name_prefix or DEFAULT_BATCH_NAME,
+        archive_parent=args.archive_parent or DEFAULT_ARCHIVE_PARENT,
+        drive_root_folder_id=drive_root_folder_id,
     )
     print(f"CLASSIFICATION_INDEX={Path(args.output_dir) / 'index.json'}")
 
@@ -2203,6 +2261,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--batch-name-prefix",
         default=None,
         help="unique cloud batch name prefix; defaults to the historical prefix",
+    )
+    classify_parser.add_argument(
+        "--archive-parent",
+        default=None,
+        help="msa-gdrive: parent path for new archive batches",
+    )
+    classify_parser.add_argument(
+        "--drive-root-folder-id",
+        default=None,
+        help="Google Drive folder ID override; defaults to the historical archive root",
+    )
+    classify_parser.add_argument(
+        "--no-drive-root-folder-id",
+        action="store_true",
+        help="use the configured rclone remote root without a folder ID override",
     )
     classify_parser.add_argument(
         "--ignore-reference-source",

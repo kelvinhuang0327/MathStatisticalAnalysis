@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import ssl
 from datetime import date
+from urllib.error import URLError
 
 import pytest
 
@@ -14,6 +16,7 @@ from lottolab.application.draw_automation import (
 from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.taiwan_lottery_draw_provider import (
     API_BASE,
+    DrawProviderTLSVerificationError,
     TaiwanLotteryDrawProvider,
 )
 
@@ -177,12 +180,38 @@ def test_raises_unavailable_on_nonzero_rt_code() -> None:
 def test_raises_unavailable_on_transport_failure() -> None:
     provider = TaiwanLotteryDrawProvider(transport=_FakeTransport(OSError("network down")))
 
-    with pytest.raises(DrawProviderUnavailableError):
+    with pytest.raises(DrawProviderUnavailableError) as raised:
         provider.fetch_draws(
             lottery_type=LotteryType.BIG_LOTTO,
             date_from=date(2026, 7, 1),
             date_to=date(2026, 7, 31),
         )
+    assert str(raised.value) == "official Taiwan Lottery API is unavailable"
+
+
+def test_raises_tls_verification_error_with_network_guidance() -> None:
+    verification_error = ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED")
+    verification_error.verify_message = (
+        "CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate"
+    )
+    provider = TaiwanLotteryDrawProvider(
+        transport=_FakeTransport(URLError(verification_error))
+    )
+
+    with pytest.raises(DrawProviderTLSVerificationError) as raised:
+        provider.fetch_draws(
+            lottery_type=LotteryType.BIG_LOTTO,
+            date_from=date(2026, 7, 1),
+            date_to=date(2026, 7, 31),
+        )
+
+    message = str(raised.value)
+    assert verification_error.verify_message in message
+    assert "TLS 憑證驗證失敗" in message
+    assert "目前網路可能攔截 HTTPS" in message
+    assert "公司防火牆" in message
+    assert "請換網路後重跑" in message
+    assert "不要關閉驗證或加入根憑證" in message
 
 
 def test_raises_contract_error_on_missing_result_key() -> None:

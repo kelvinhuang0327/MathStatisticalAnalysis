@@ -17,6 +17,7 @@ requested range before returning them, because ``_validate_fetch`` in
 from __future__ import annotations
 
 import json
+import ssl
 from collections.abc import Callable
 from datetime import date
 from typing import NamedTuple, cast
@@ -80,6 +81,10 @@ SOURCE_CONFIG: dict[LotteryType, _SourceConfig] = {
 }
 
 Transport = Callable[[str], bytes]
+
+
+class DrawProviderTLSVerificationError(DrawProviderUnavailableError):
+    """The official endpoint's TLS certificate could not be verified."""
 
 
 class TaiwanLotteryDrawProvider:
@@ -177,6 +182,16 @@ class TaiwanLotteryDrawProvider:
         try:
             body = self._transport(url)
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            verification_error = _tls_verification_error(exc)
+            if verification_error is not None:
+                verify_message = getattr(verification_error, "verify_message", None)
+                if not verify_message:
+                    verify_message = str(verification_error)
+                raise DrawProviderTLSVerificationError(
+                    "TLS 憑證驗證失敗 "
+                    f"({verify_message}); 目前網路可能攔截 HTTPS (例如公司防火牆); "
+                    "請換網路後重跑, 不要關閉驗證或加入根憑證。"
+                ) from exc
             raise DrawProviderUnavailableError(
                 "official Taiwan Lottery API is unavailable"
             ) from exc
@@ -186,6 +201,14 @@ class TaiwanLotteryDrawProvider:
         if not isinstance(raw_rows, list):
             raise DrawProviderContractError("official API response is missing the result list")
         return config, cast(list[object], raw_rows)
+
+
+def _tls_verification_error(exc: BaseException) -> ssl.SSLCertVerificationError | None:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return exc
+    if isinstance(exc, URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError):
+        return exc.reason
+    return None
 
 
 def _default_transport(url: str) -> bytes:

@@ -235,6 +235,7 @@ def forward_records(
     *,
     recorded_at: str,
     source_commit: str | None,
+    numbering_projection_starts: Mapping[str, tuple[str, date]] | None = None,
 ) -> list[dict[str, object]]:
     """Pre-draw records, one per purchased draw, keyed like the forward scoreboard."""
     budget = week.plan.budget
@@ -285,6 +286,16 @@ def forward_records(
             "any_prize": None,
             "tickets": [],
         }
+        if numbering_projection_starts is not None:
+            try:
+                start_number, start_date = numbering_projection_starts[lottery]
+            except KeyError as error:
+                raise ValueError(f"missing numbering projection start for {lottery}") from error
+            record["numbering_basis"] = "SCHEDULE_PROJECTED"
+            record["numbering_projection_start"] = {
+                "draw_number": start_number,
+                "draw_date": start_date.isoformat(),
+            }
         record["settlement_sha256"] = _sha256(_canonical_json(record))
         records.append(record)
     return records

@@ -31,6 +31,8 @@ from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
 
 SCORED: Final = "SCORED"
+PROJECTED_NUMBER_MISMATCH: Final = "PROJECTED_NUMBER_MISMATCH"
+SCHEDULE_PROJECTED: Final = "SCHEDULE_PROJECTED"
 _MAIN_COUNT: Final = {
     LotteryType.BIG_LOTTO: 6,
     LotteryType.DAILY_539: 5,
@@ -98,6 +100,7 @@ class PreDrawRecord:
     target_draw_number: str
     target_draw_date: date
     recorded_at: datetime
+    numbering_basis: str | None = None
 
 
 def read_pre_draw_record(value: object, source: str = "record") -> PreDrawRecord:
@@ -130,6 +133,29 @@ def read_pre_draw_record(value: object, source: str = "record") -> PreDrawRecord
         require_pre_draw(recorded_at, target_date)
     except ValueError as error:
         raise SettlementInputError(f"{source}: {error}") from error
+    numbering_basis_value = record.get("numbering_basis")
+    numbering_basis: str | None = None
+    if numbering_basis_value is not None:
+        if numbering_basis_value != SCHEDULE_PROJECTED:
+            raise SettlementInputError(f"{source}: unsupported numbering_basis")
+        start = _object(record.get("numbering_projection_start"), "numbering_projection_start")
+        start_number = _text(start.get("draw_number"), "numbering_projection_start.draw_number")
+        if not start_number.isascii() or not start_number.isdecimal():
+            raise SettlementInputError(
+                f"{source}: numbering_projection_start.draw_number must be digits"
+            )
+        try:
+            start_date_text = _text(start.get("draw_date"), "numbering_projection_start.draw_date")
+            start_date = date.fromisoformat(start_date_text)
+        except ValueError as error:
+            raise SettlementInputError(
+                f"{source}: numbering_projection_start.draw_date is invalid"
+            ) from error
+        if start_date.isoformat() != start_date_text or start_date >= target_date:
+            raise SettlementInputError(
+                f"{source}: numbering_projection_start must precede target_draw_date"
+            )
+        numbering_basis = SCHEDULE_PROJECTED
     tickets = record.get("archived_tickets")
     if not isinstance(tickets, list) or not tickets:
         raise SettlementInputError(f"{source}: archived_tickets must not be empty")
@@ -138,7 +164,7 @@ def read_pre_draw_record(value: object, source: str = "record") -> PreDrawRecord
     for raw in cast(list[object], tickets):
         if _object(raw, "archived ticket").get("strategy_id") != STRATEGY_ID:
             raise SettlementInputError(f"{source}: ticket is not from {STRATEGY_ID}")
-    return PreDrawRecord(record, lottery, number, target_date, recorded_at)
+    return PreDrawRecord(record, lottery, number, target_date, recorded_at, numbering_basis)
 
 
 def _check_draw(pre: PreDrawRecord, draw: DrawnNumbers) -> None:
@@ -154,6 +180,42 @@ def _check_draw(pre: PreDrawRecord, draw: DrawnNumbers) -> None:
     needs_special = draw.lottery_type is not LotteryType.DAILY_539
     if (draw.special_number is not None) != needs_special:
         raise SettlementInputError("draw special number does not fit its lottery")
+
+
+def mark_projected_number_mismatch(
+    pre: PreDrawRecord, actual_draws: tuple[DrawnNumbers, ...]
+) -> dict[str, object]:
+    """Keep a projected record as an explicit, unscored mismatch with official identities."""
+    if pre.numbering_basis != SCHEDULE_PROJECTED:
+        raise SettlementInputError("only schedule-projected records can be marked as mismatched")
+    unique = {
+        (draw.draw_number, draw.draw_date): draw
+        for draw in actual_draws
+        if draw.lottery_type is pre.lottery_type
+    }
+    if not unique:
+        raise SettlementInputError("a projected-number mismatch needs an official draw")
+    observed = [
+        {"draw_number": number, "draw_date": drawn_date.isoformat()}
+        for (number, drawn_date), _draw in sorted(
+            unique.items(), key=lambda entry: (entry[0][1], int(entry[0][0]))
+        )
+    ]
+    expected = f"{pre.target_draw_number} on {pre.target_draw_date.isoformat()}"
+    actual = "; ".join(f"{item['draw_number']} on {item['draw_date']}" for item in observed)
+    record = {key: value for key, value in pre.record.items() if key != "settlement_sha256"}
+    record |= {
+        "status": PROJECTED_NUMBER_MISMATCH,
+        "draw_date": None,
+        "any_prize": None,
+        "tickets": [],
+        "actual_draws": observed,
+        "mismatch_reason": (
+            f"no official draw has both projected number/date {expected}; observed {actual}"
+        ),
+    }
+    record["settlement_sha256"] = record_sha256(record)
+    return record
 
 
 def settle_record(pre: PreDrawRecord, draw: DrawnNumbers) -> dict[str, object]:
@@ -201,10 +263,13 @@ def settle_record(pre: PreDrawRecord, draw: DrawnNumbers) -> dict[str, object]:
 
 
 __all__ = [
+    "PROJECTED_NUMBER_MISMATCH",
+    "SCHEDULE_PROJECTED",
     "SCORED",
     "DrawnNumbers",
     "PreDrawRecord",
     "SettlementInputError",
+    "mark_projected_number_mismatch",
     "read_pre_draw_record",
     "record_sha256",
     "settle_record",

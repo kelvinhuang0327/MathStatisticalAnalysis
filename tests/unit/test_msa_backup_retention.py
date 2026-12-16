@@ -9,6 +9,7 @@ import os
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -267,9 +268,7 @@ def snapshot(directory: Path) -> dict[str, tuple[int, int]]:
     return result
 
 
-def run_main(
-    env: Env, argv: Sequence[str], stdin: io.StringIO | None = None
-) -> tuple[int, str]:
+def run_main(env: Env, argv: Sequence[str], stdin: io.StringIO | None = None) -> tuple[int, str]:
     output = io.StringIO()
     code = msa_backup_retention.main(
         list(argv), runtime=env.runtime(), stdin=stdin or io.StringIO(), stdout=output
@@ -548,9 +547,7 @@ def test_execute_deletes_only_the_older_clones_and_logs_each_file(env: Env) -> N
     assert hashed.exists()
     assert "完成：刪除 2 份" in text
     assert "執行前可用空間 3.00 GiB；執行後 5.00 GiB" in text
-    records = [
-        json.loads(line) for line in env.log.read_text(encoding="utf-8").splitlines()
-    ]
+    records = [json.loads(line) for line in env.log.read_text(encoding="utf-8").splitlines()]
     assert [record["event"] for record in records] == [
         "EXECUTE_STARTED",
         "FILE_DELETED",
@@ -598,56 +595,256 @@ def test_missing_backups_directory_is_reported(env: Env) -> None:
     assert "備份資料夾不存在" in text
 
 
+@dataclass(frozen=True)
 class FakeProcess:
-    def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
 
 
 def patch_lsof(
     monkeypatch: pytest.MonkeyPatch, *, found: bool, result: FakeProcess | Exception
 ) -> list[Sequence[str]]:
     calls: list[Sequence[str]] = []
+
     def fake_which(_name: str) -> str | None:
         return "/fake/lsof" if found else None
 
     monkeypatch.setattr(msa_backup_retention.shutil, "which", fake_which)
 
-    def fake_run(command: Sequence[str], **_kwargs: object) -> FakeProcess:
+    def fake_run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
+        if command[-1:] == ["-v"]:
+            return subprocess.CompletedProcess(
+                args=list(command), returncode=0, stdout="lsof version 4.91\n", stderr=""
+            )
         if isinstance(result, Exception):
             raise result
-        return result
+        return subprocess.CompletedProcess(
+            args=list(command),
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
 
     monkeypatch.setattr(msa_backup_retention.subprocess, "run", fake_run)
     return calls
 
 
 def test_lsof_check_treats_open_unknown_and_failed_as_not_deletable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    target = Path("/not/read/backup.sqlite3")
+    target = tmp_path / "backup.sqlite3"
+    target.write_bytes(b"synthetic")
     check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
 
     calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1))
-    assert check(target) is None
-    assert calls == [["/fake/lsof", "-nPw", "--", str(target)]]
+    assert "UNKNOWN" in (check(target) or "")
+    assert calls == [
+        ["/fake/lsof", "-v"],
+        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target)],
+    ]
 
-    patch_lsof(monkeypatch, found=True, result=FakeProcess(0, stdout="Python 1 kelvin 3r REG"))
-    assert "被開啟" in (check(target) or "")
+    alias = tmp_path / "backup-alias.sqlite3"
+    os.link(target, alias)
+    open_output = f"p123\0f3r\0n{alias}\0"
+    patch_lsof(monkeypatch, found=True, result=FakeProcess(0, stdout=open_output))
+    assert "仍被開啟" in (check(target) or "")
 
-    patch_lsof(monkeypatch, found=True, result=FakeProcess(1, stderr="lsof: oops"))
-    assert "無法完整檢查" in (check(target) or "")
+    patch_lsof(
+        monkeypatch,
+        found=True,
+        result=FakeProcess(0, stdout=open_output, stderr="lsof: warning"),
+    )
+    assert "stderr" in (check(target) or "")
 
     patch_lsof(monkeypatch, found=True, result=FakeProcess(2))
-    assert "無法完整檢查" in (check(target) or "")
+    assert "結束碼 2" in (check(target) or "")
 
     patch_lsof(monkeypatch, found=False, result=FakeProcess(1))
     assert "找不到 lsof" in (check(target) or "")
 
     patch_lsof(monkeypatch, found=True, result=subprocess.TimeoutExpired("lsof", 60))
     assert "無法執行" in (check(target) or "")
+
+
+def test_lsof_clear_requires_complete_exact_scope_coverage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "backup.sqlite3"
+    target.write_bytes(b"synthetic")
+    calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1))
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+
+    def complete_coverage(
+        executable: str,
+        version: str,
+        resolved_target: Path,
+        argv: Sequence[str],
+        result: subprocess.CompletedProcess[str],
+        identity: msa_backup_retention._FileIdentity,  # pyright: ignore[reportPrivateUsage]
+    ) -> msa_backup_retention._LsofCoverageEvidence:  # pyright: ignore[reportPrivateUsage]
+        return msa_backup_retention._LsofCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
+            executable=executable,
+            version=version,
+            target=str(resolved_target),
+            query_argv=tuple(argv),
+            return_code=result.returncode,
+            identity=identity,
+            output_complete=True,
+            all_processes_visible=True,
+            target_scope_complete=True,
+            permission_errors_absent=True,
+        )
+
+    assert check(target, coverage_probe=complete_coverage) is None
+    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pfn", "--", str(target)]
+
+    def incomplete_coverage(
+        executable: str,
+        version: str,
+        resolved_target: Path,
+        argv: Sequence[str],
+        result: subprocess.CompletedProcess[str],
+        identity: msa_backup_retention._FileIdentity,  # pyright: ignore[reportPrivateUsage]
+    ) -> msa_backup_retention._LsofCoverageEvidence:  # pyright: ignore[reportPrivateUsage]
+        return msa_backup_retention._LsofCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
+            executable=executable,
+            version=version,
+            target=str(resolved_target),
+            query_argv=tuple(argv),
+            return_code=result.returncode,
+            identity=identity,
+            output_complete=True,
+            all_processes_visible=False,
+            target_scope_complete=True,
+            permission_errors_absent=True,
+        )
+
+    assert "UNKNOWN" in (check(target, coverage_probe=incomplete_coverage) or "")
+
+
+def test_lsof_rejects_truncated_output_version_failure_and_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "backup.sqlite3"
+    target.write_bytes(b"synthetic")
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+
+    patch_lsof(monkeypatch, found=True, result=FakeProcess(0, stdout="p123\0f3r\0n" + str(target)))
+    assert "截斷" in (check(target) or "")
+
+    def failed_version(
+        command: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=list(command), returncode=1, stdout="", stderr="")
+
+    def fake_which(_name: str) -> str:
+        return "/fake/lsof"
+
+    monkeypatch.setattr(msa_backup_retention.shutil, "which", fake_which)
+    monkeypatch.setattr(msa_backup_retention.subprocess, "run", failed_version)
+    assert "版本" in (check(target) or "")
+
+    calls: list[Sequence[str]] = []
+
+    def replace_during_query(
+        command: Sequence[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        if command[-1:] == ["-v"]:
+            return subprocess.CompletedProcess(
+                args=list(command), returncode=0, stdout="lsof version 4.91\n", stderr=""
+            )
+        target.rename(target.with_name(target.name + ".replaced"))
+        target.write_bytes(b"replacement")
+        return subprocess.CompletedProcess(args=list(command), returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(msa_backup_retention.subprocess, "run", replace_during_query)
+    assert "被替換" in (check(target) or "")
+
+
+def test_both_backup_sources_skip_unknown_open_status(env: Env) -> None:
+    listed = env.add_backup(T2, "2026-12-12T14:49:54+00:00")
+    orphan = orphan_setup(env)
+    runtime = env.runtime()
+
+    def open_check(path: Path) -> str | None:
+        return "占用狀態 UNKNOWN" if path in {listed, orphan} else None
+
+    runtime = dataclass_replace(runtime, open_check=open_check)
+
+    rows = by_name(msa_backup_retention.build_plan(runtime, keep=1))
+
+    assert rows[listed.name].action == "SKIP"
+    assert "UNKNOWN" in rows[listed.name].reason
+    assert rows[orphan.name].action == "SKIP"
+    assert "UNKNOWN" in rows[orphan.name].reason
+
+
+def test_execute_rechecks_open_state_and_identity_before_unlink(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = three_backups(env)
+    runtime = env.runtime()
+    open_calls = 0
+
+    def becomes_unknown(_path: Path) -> str | None:
+        nonlocal open_calls
+        open_calls += 1
+        return "占用狀態 UNKNOWN" if open_calls == 7 else None
+
+    runtime = dataclass_replace(runtime, open_check=becomes_unknown)
+    unlinks: list[Path] = []
+
+    def record_unlink(path: Path) -> None:
+        unlinks.append(path)
+
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", record_unlink)
+
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 1
+    assert "占用狀態不安全" in output.getvalue()
+    assert unlinks == []
+    assert all(path.exists() for path in paths.values())
+
+
+def test_execute_stops_if_candidate_changes_during_last_open_check(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = three_backups(env)
+    runtime = env.runtime()
+    open_calls = 0
+
+    def replace_before_unlink(path: Path) -> str | None:
+        nonlocal open_calls
+        open_calls += 1
+        if open_calls == 7:
+            paths[T1].rename(paths[T1].with_name(paths[T1].name + ".replaced"))
+            paths[T1].write_bytes(b"replacement")
+        return None
+
+    runtime = dataclass_replace(runtime, open_check=replace_before_unlink)
+    unlinks: list[Path] = []
+
+    def record_unlink(path: Path) -> None:
+        unlinks.append(path)
+
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", record_unlink)
+
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 1
+    assert "身分或內容狀態改變" in output.getvalue()
+    assert unlinks == []
+    assert all(path.exists() for path in paths.values())
 
 
 def test_merge_prints_retention_hint_after_a_successful_merge() -> None:

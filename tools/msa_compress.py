@@ -17,6 +17,7 @@ the original is only moved after a complete gzip readback and SHA-256 check.
 from __future__ import annotations
 
 import argparse
+import errno
 import gzip
 import hashlib
 import json
@@ -43,12 +44,8 @@ from tools import msa_delete  # noqa: E402
 
 MINIMUM_SIZE_BYTES = 10 * 1024 * 1024
 ALLOWED_EXTENSIONS = frozenset({".json", ".jsonl", ".csv", ".log", ".txt"})
-BLOCKED_FILENAMES = frozenset(
-    {"MERGE_PENDING.json", "packet.md", "result.json", "final_reply.md"}
-)
-PACKET_SECTION_RE = re.compile(
-    r"(?ms)^## 2\. Fixed source manifest\s*\n(.*?)(?=^## 3\.)"
-)
+BLOCKED_FILENAMES = frozenset({"MERGE_PENDING.json", "packet.md", "result.json", "final_reply.md"})
+PACKET_SECTION_RE = re.compile(r"(?ms)^## 2\. Fixed source manifest\s*\n(.*?)(?=^## 3\.)")
 PACKET_ORDINAL_RE = re.compile(r"^\d{3}$")
 LOG_PATH = msa_delete.CANONICAL_REPO / ".task-data/_scratch/msa_compress_log/msa_compress.jsonl"
 DF_PATH = "/System/Volumes/Data"
@@ -191,9 +188,7 @@ def _overlaps_protection(
         protected_aliases = _path_aliases(protected.path)
         if protected.container:
             overlaps = any(
-                _within(item, candidate)
-                for candidate in aliases
-                for item in protected_aliases
+                _within(item, candidate) for candidate in aliases for item in protected_aliases
             )
         else:
             overlaps = any(
@@ -330,9 +325,7 @@ def classify_path(
         )
     tracked, tracking_error = _is_tracked_by_git(path)
     if tracking_error is not None:
-        return Candidate(
-            source, False, details.st_size, "TRACKING_SCAN_FAILED", tracking_error
-        )
+        return Candidate(source, False, details.st_size, "TRACKING_SCAN_FAILED", tracking_error)
     if tracked:
         return Candidate(
             source, False, details.st_size, "TRACKED_BY_GIT", "file is tracked by a Git repository"
@@ -442,45 +435,288 @@ def _same_file_version(left: os.stat_result, right: os.stat_result) -> bool:
     )
 
 
+def _same_file_object(left: os.stat_result, right: os.stat_result) -> bool:
+    return left.st_dev == right.st_dev and left.st_ino == right.st_ino
+
+
+class TrashPreflightError(OSError):
+    def __init__(
+        self,
+        stage: str,
+        cause: OSError,
+        *,
+        cleanup_error: OSError | None = None,
+    ) -> None:
+        self.stage = stage
+        self.cleanup_error = cleanup_error
+        message = f"{cause.strerror or cause}"
+        if cleanup_error is not None:
+            message += f"; probe cleanup failed: {cleanup_error}"
+        super().__init__(cause.errno, message, cause.filename)
+
+
+def _probe_trash_writable(trash_root: Path, sources: tuple[Path, ...]) -> tuple[int, int]:
+    """Probe the configured Trash with an exclusive, identity-checked hard link."""
+    stage = "trash-lstat"
+    directory_fd: int | None = None
+    probe_fd: int | None = None
+    probe_name: str | None = None
+    linked_name: str | None = None
+    probe_identity: os.stat_result | None = None
+    cleanup_error: OSError | None = None
+    failure: tuple[str, OSError] | None = None
+    identity: tuple[int, int] | None = None
+    try:
+        root_stat = trash_root.lstat()
+        if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+            raise OSError(
+                errno.ENOTDIR, "Trash must be an existing real directory", str(trash_root)
+            )
+        stage = "trash-open"
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(trash_root, flags)
+        opened_root = os.fstat(directory_fd)
+        if not stat.S_ISDIR(opened_root.st_mode) or not _same_file_object(root_stat, opened_root):
+            raise OSError(errno.ESTALE, "Trash directory changed while opening", str(trash_root))
+        identity = (opened_root.st_dev, opened_root.st_ino)
+
+        for source in sources:
+            stage = "source-volume-check"
+            source_stat = source.lstat()
+            if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
+                raise OSError(errno.EINVAL, "source is not a regular non-symlink file", str(source))
+            if source_stat.st_dev != opened_root.st_dev:
+                raise OSError(
+                    errno.EXDEV, "source and Trash are on different filesystems", str(source)
+                )
+
+        stage = "probe-create"
+        probe_name = f".msa-compress-probe-{uuid.uuid4().hex}"
+        try:
+            probe_fd = os.open(
+                probe_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+        except OSError:
+            probe_name = None
+            raise
+        probe_identity = os.fstat(probe_fd)
+        if not stat.S_ISREG(probe_identity.st_mode):
+            raise OSError(errno.EINVAL, "probe is not a regular file", probe_name)
+        current_probe = os.stat(probe_name, dir_fd=directory_fd, follow_symlinks=False)
+        if not _same_file_object(probe_identity, current_probe):
+            raise OSError(errno.ESTALE, "probe path was replaced", probe_name)
+
+        stage = "probe-write"
+        payload = memoryview(b"msa compress Trash preflight\n")
+        while payload:
+            written = os.write(probe_fd, payload)
+            if written <= 0:
+                raise OSError(errno.EIO, "short write while probing Trash", probe_name)
+            payload = payload[written:]
+        os.fsync(probe_fd)
+
+        stage = "probe-link"
+        linked_name = f".msa-compress-probe-link-{uuid.uuid4().hex}"
+        try:
+            os.link(
+                probe_name,
+                linked_name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except OSError:
+            linked_name = None
+            raise
+        linked_stat = os.stat(linked_name, dir_fd=directory_fd, follow_symlinks=False)
+        if not _same_file_object(probe_identity, linked_stat):
+            raise OSError(errno.ESTALE, "linked probe identity changed", linked_name)
+
+        stage = "probe-cleanup"
+        os.unlink(probe_name, dir_fd=directory_fd)
+        probe_name = None
+        os.unlink(linked_name, dir_fd=directory_fd)
+        linked_name = None
+        os.fsync(directory_fd)
+
+        stage = "trash-identity-recheck"
+        final_root = trash_root.lstat()
+        if not stat.S_ISDIR(final_root.st_mode) or stat.S_ISLNK(final_root.st_mode):
+            raise OSError(errno.ESTALE, "Trash directory was replaced", str(trash_root))
+        if not _same_file_object(opened_root, final_root):
+            raise OSError(errno.ESTALE, "Trash directory identity changed", str(trash_root))
+    except OSError as exc:
+        failure = (stage, exc)
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except OSError as exc:
+                cleanup_error = exc
+        if directory_fd is not None:
+            for name in (probe_name, linked_name):
+                if name is None:
+                    continue
+                try:
+                    item = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if probe_identity is None or not _same_file_object(item, probe_identity):
+                        raise OSError(
+                            errno.ESTALE,
+                            f"probe path was replaced; left untouched: {trash_root / name}",
+                            str(trash_root / name),
+                        )
+                    os.unlink(name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    cleanup_error = OSError(
+                        errno.ESTALE,
+                        f"probe identity unavailable during cleanup: {trash_root / name}",
+                        str(trash_root / name),
+                    )
+                except OSError as exc:
+                    cleanup_error = exc
+            try:
+                os.fsync(directory_fd)
+            except OSError as exc:
+                cleanup_error = cleanup_error or exc
+            try:
+                os.close(directory_fd)
+            except OSError as exc:
+                cleanup_error = cleanup_error or exc
+    if cleanup_error is not None:
+        stage, cause = failure or ("probe-cleanup", cleanup_error)
+        raise TrashPreflightError(stage, cause, cleanup_error=cleanup_error) from cause
+    if failure is not None:
+        stage, cause = failure
+        raise TrashPreflightError(stage, cause) from cause
+    if identity is None:
+        raise TrashPreflightError(
+            "trash-identity",
+            OSError(errno.EIO, "Trash identity was not recorded", str(trash_root)),
+        )
+    return identity
+
+
 def _verify_gzip(path: Path) -> tuple[int, str]:
     with gzip.open(path, "rb") as stream:
         return _hash_stream(stream)
 
 
-def _unique_trash_path(trash_root: Path, source: Path) -> Path:
-    for _ in range(10):
-        target = trash_root / f"{source.name}.msa-compress-{uuid.uuid4().hex}"
-        if not os.path.lexists(target):
-            return target
-    raise FileExistsError("could not choose a unique Trash destination")
-
-
-def _move_to_trash(source: Path, trash_root: Path, expected: os.stat_result) -> Path:
-    trash_root.mkdir(parents=True, exist_ok=True)
-    trash_stat = trash_root.lstat()
-    if not stat.S_ISDIR(trash_stat.st_mode) or stat.S_ISLNK(trash_stat.st_mode):
-        raise OSError(f"Trash is not a normal directory: {trash_root}")
-    target = _unique_trash_path(trash_root, source)
-    os.link(source, target, follow_symlinks=False)
+def _move_to_trash(
+    source: Path,
+    trash_root: Path,
+    expected: os.stat_result,
+    expected_trash_identity: tuple[int, int],
+) -> Path:
+    root_stat = trash_root.lstat()
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise OSError(errno.ESTALE, "Trash is not an existing real directory", str(trash_root))
+    if (root_stat.st_dev, root_stat.st_ino) != expected_trash_identity:
+        raise OSError(errno.ESTALE, "Trash directory identity changed", str(trash_root))
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_fd = os.open(trash_root, flags)
+    linked_name: str | None = None
+    target: Path | None = None
     try:
+        opened_root = os.fstat(directory_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != expected_trash_identity:
+            raise OSError(errno.ESTALE, "Trash directory changed while opening", str(trash_root))
+        if expected.st_dev != opened_root.st_dev:
+            raise OSError(errno.EXDEV, "source and Trash are on different filesystems", str(source))
+
+        for _ in range(10):
+            linked_name = f"{source.name}.msa-compress-{uuid.uuid4().hex}"
+            target = trash_root / linked_name
+            try:
+                os.link(
+                    source,
+                    linked_name,
+                    dst_dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                break
+            except FileExistsError:
+                linked_name = None
+                target = None
+        else:
+            raise FileExistsError("could not choose a unique Trash destination")
+
         source_stat = source.lstat()
         if not _same_file_version(source_stat, expected):
             raise OSError("source changed immediately before Trash move")
-        file_descriptor = os.open(target, os.O_RDONLY)
+        target_stat = os.stat(linked_name, dir_fd=directory_fd, follow_symlinks=False)
+        if not _same_file_object(source_stat, target_stat):
+            raise OSError(
+                errno.ESTALE, "Trash destination identity differs from source", str(target)
+            )
+
+        current_root = trash_root.lstat()
+        if (
+            stat.S_ISLNK(current_root.st_mode)
+            or (
+                current_root.st_dev,
+                current_root.st_ino,
+            )
+            != expected_trash_identity
+        ):
+            raise OSError(
+                errno.ESTALE, "Trash directory was replaced before source move", str(trash_root)
+            )
+
+        file_descriptor = os.open(
+            linked_name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=directory_fd,
+        )
         try:
+            opened_target = os.fstat(file_descriptor)
+            if not _same_file_object(opened_target, expected):
+                raise OSError(errno.ESTALE, "Trash destination changed before fsync", str(target))
             os.fsync(file_descriptor)
         finally:
             os.close(file_descriptor)
-        _fsync_directory(trash_root)
+
+        os.fsync(directory_fd)
+        current_root = trash_root.lstat()
+        if (
+            stat.S_ISLNK(current_root.st_mode)
+            or (
+                current_root.st_dev,
+                current_root.st_ino,
+            )
+            != expected_trash_identity
+        ):
+            raise OSError(
+                errno.ESTALE, "Trash directory was replaced before source move", str(trash_root)
+            )
+        source_stat = source.lstat()
+        if not _same_file_version(source_stat, expected):
+            raise OSError("source changed immediately before Trash move")
         source.unlink()
+        if os.path.lexists(source):
+            raise OSError("Trash move did not pass source readback")
+        target_stat = os.stat(linked_name, dir_fd=directory_fd, follow_symlinks=False)
+        if not _same_file_object(target_stat, expected):
+            raise OSError("Trash destination identity changed after source move")
     except Exception:
-        if os.path.lexists(target):
-            target.unlink()
+        if linked_name is not None and os.path.lexists(source):
+            try:
+                linked_stat = os.stat(linked_name, dir_fd=directory_fd, follow_symlinks=False)
+                if _same_file_object(linked_stat, expected):
+                    os.unlink(linked_name, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+            except FileNotFoundError:
+                pass
         raise
+    finally:
+        os.close(directory_fd)
+
+    if os.path.lexists(source):
+        raise OSError("Trash move did not pass source/destination readback")
     with suppress(OSError):
         _fsync_directory(source.parent)
-    if os.path.lexists(source) or not os.path.lexists(target):
-        raise OSError("Trash move did not pass source/destination readback")
     return target
 
 
@@ -529,6 +765,46 @@ def _append_log(record: dict[str, object], log_path: Path = LOG_PATH) -> None:
         os.close(descriptor)
 
 
+def _log_preflight_failure(
+    candidate: Candidate,
+    exc: Exception,
+    *,
+    phase: str,
+    remaining_count: int,
+    output: TextIO,
+    result: str = "FAILED_TRASH_PREFLIGHT",
+    stage_override: str | None = None,
+) -> None:
+    stage = stage_override or (exc.stage if isinstance(exc, TrashPreflightError) else phase)
+    record: dict[str, object] = {
+        "path": str(candidate.source.path),
+        "original_size_bytes": candidate.size_bytes,
+        "original_sha256": None,
+        "gz_size_bytes": None,
+        "gz_sha256": None,
+        "result": result,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "failure_stage": stage,
+        "failure_errno": exc.errno if isinstance(exc, OSError) else None,
+        "failure_detail": str(exc),
+        "preflight_phase": phase,
+        "source_bytes_read": False,
+        "source_path_mutated": False,
+        "remaining_unprocessed_count": remaining_count,
+    }
+    try:
+        _append_log(record, LOG_PATH)
+    except OSError as log_error:
+        output.write(f"LOG_FAILED path={candidate.source.path} error={log_error}\n")
+    output.write(
+        f"{candidate.source.path}\t{result} "
+        f"stage={stage} errno="
+        f"{exc.errno if isinstance(exc, OSError) and exc.errno is not None else 'UNKNOWN'} "
+        f"source_bytes_read=false source_path_mutated=false "
+        f"remaining_unprocessed={remaining_count} detail={exc}\n"
+    )
+
+
 def _record_df(output: TextIO) -> None:
     try:
         result = subprocess.run(
@@ -554,6 +830,7 @@ def _compress_one(
     path: Path,
     *,
     trash_root: Path,
+    trash_identity: tuple[int, int],
     log_path: Path,
 ) -> tuple[bool, str]:
     original_size: int | None = None
@@ -567,11 +844,16 @@ def _compress_one(
     created_gzip = False
     original_version: os.stat_result | None = None
     trash_path: Path | None = None
+    stage = "source-stat"
+    source_bytes_read = False
+    source_path_mutated: bool | None = False
+    failure_errno: int | None = None
 
     try:
         original_version = path.lstat()
         if stat.S_ISLNK(original_version.st_mode) or not stat.S_ISREG(original_version.st_mode):
             raise OSError("source is no longer a non-symlink regular file")
+        stage = "temporary-create"
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".msa-compress.tmp", dir=path.parent
         )
@@ -583,6 +865,7 @@ def _compress_one(
                 opened_version = os.fstat(original_file.fileno())
                 if not _same_file_version(opened_version, original_version):
                     raise OSError("source changed before compression began")
+                stage = "source-read-and-gzip"
                 with gzip.GzipFile(
                     filename="",
                     mode="wb",
@@ -590,6 +873,7 @@ def _compress_one(
                     fileobj=compressed_file,
                     mtime=0,
                 ) as gzip_file:
+                    source_bytes_read = True
                     while True:
                         chunk = original_file.read(CHUNK_SIZE)
                         if not chunk:
@@ -606,11 +890,13 @@ def _compress_one(
             raise OSError("source changed during compression")
 
         gz_size, gz_sha256 = _hash_file(temporary_path)
+        stage = "gzip-readback-verify"
         decoded_size, decoded_sha256 = _verify_gzip(temporary_path)
         if decoded_size != original_size or decoded_sha256 != original_sha256:
             detail = "gzip readback size/SHA-256 differs from source"
             raise ValueError(detail)
 
+        stage = "source-readback-verify"
         current_size, current_sha256 = _hash_file(path)
         current_version = path.lstat()
         if (
@@ -621,18 +907,41 @@ def _compress_one(
             detail = "source changed after gzip verification"
             raise ValueError(detail)
 
+        stage = "gzip-destination-link"
         os.link(temporary_path, gzip_path, follow_symlinks=False)
         created_gzip = True
         temporary_path.unlink()
         temporary_path = None
         _fsync_directory(path.parent)
 
-        trash_path = _move_to_trash(path, trash_root, original_version)
+        stage = "trash-move"
+        trash_path = _move_to_trash(path, trash_root, original_version, trash_identity)
         result = "SUCCEEDED"
-        detail = f"verified gzip created; original moved to Trash: {trash_path}"
+        source_path_mutated = True
+        detail = (
+            f"verified gzip created; original moved to Trash: {trash_path}; "
+            "source_bytes_read=true source_path_mutated=true"
+        )
     except Exception as exc:
-        if detail == "unknown failure":
-            detail = f"{type(exc).__name__}: {exc}"
+        failure_errno = exc.errno if isinstance(exc, OSError) else None
+        try:
+            current_source = path.lstat()
+            source_path_mutated = original_version is not None and not _same_file_version(
+                current_source, original_version
+            )
+        except FileNotFoundError:
+            source_path_mutated = True
+        except OSError:
+            source_path_mutated = None
+        errno_text = f"errno={failure_errno}" if failure_errno is not None else "errno=UNKNOWN"
+        mutated_text = (
+            "UNKNOWN" if source_path_mutated is None else str(source_path_mutated).lower()
+        )
+        cause_detail = detail if detail != "unknown failure" else f"{type(exc).__name__}: {exc}"
+        detail = (
+            f"stage={stage} {errno_text} source_bytes_read={str(source_bytes_read).lower()} "
+            f"source_path_mutated={mutated_text} {cause_detail}"
+        )
         if created_gzip and os.path.lexists(path) and os.path.lexists(gzip_path):
             try:
                 gzip_path.unlink()
@@ -654,6 +963,11 @@ def _compress_one(
             "gz_sha256": gz_sha256,
             "result": result,
             "timestamp": datetime.now(UTC).isoformat(),
+            "failure_stage": None if result == "SUCCEEDED" else stage,
+            "failure_errno": failure_errno,
+            "failure_detail": None if result == "SUCCEEDED" else detail,
+            "source_bytes_read": source_bytes_read,
+            "source_path_mutated": source_path_mutated,
         }
     log_written = False
     try:
@@ -716,6 +1030,25 @@ def main(
     if not eligible:
         output.write("沒有可執行的 ELIGIBLE 檔案。\n")
         return 0
+    try:
+        initial_trash_identity = _probe_trash_writable(
+            trash_root,
+            tuple(candidate.source.path for candidate in eligible),
+        )
+    except OSError as exc:
+        for candidate in eligible:
+            _log_preflight_failure(
+                candidate,
+                exc,
+                phase="before-confirmation",
+                remaining_count=len(eligible),
+                output=output,
+            )
+        output.write(
+            f"STOPPED before confirmation; source_bytes_read=false "
+            f"source_path_mutated=false remaining_unprocessed={len(eligible)}\n"
+        )
+        return 2
     if not _confirmation(input_stream, output):
         output.write("已取消, 沒有變更任何檔案。\n")
         return 1
@@ -725,12 +1058,22 @@ def main(
         snapshot = _load_protection_snapshot()
     except (OSError, RuntimeError, ValueError) as exc:
         output.write(f"執行前保護檢查失敗, 未處理任何檔案: {exc}\n")
+        for candidate in eligible:
+            _log_preflight_failure(
+                candidate,
+                exc,
+                phase="protection-snapshot-recheck",
+                remaining_count=len(eligible),
+                output=output,
+                result="FAILED_PRECHECK_CHANGED",
+                stage_override="protection-snapshot-recheck",
+            )
         _record_df(output)
         output.write("清空垃圾桶後空間才會回來。\n")
         return 2
     succeeded = 0
     failed = 0
-    for candidate in eligible:
+    for index, candidate in enumerate(eligible):
         current = classify_path(
             candidate.source,
             snapshot,
@@ -738,29 +1081,61 @@ def main(
         )
         if not current.eligible:
             failed += 1
+            remaining = len(eligible) - index - 1
+            record: dict[str, object] = {
+                "path": str(candidate.source.path),
+                "original_size_bytes": current.size_bytes,
+                "original_sha256": None,
+                "gz_size_bytes": None,
+                "gz_sha256": None,
+                "result": "FAILED_PRECHECK_CHANGED",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "failure_stage": "source-protection-recheck",
+                "failure_errno": None,
+                "failure_detail": f"{current.reason_code}: {current.reason}",
+                "source_bytes_read": False,
+                "source_path_mutated": False,
+                "remaining_unprocessed_count": remaining,
+            }
             try:
-                _append_log(
-                    {
-                        "path": str(candidate.source.path),
-                        "original_size_bytes": current.size_bytes,
-                        "original_sha256": None,
-                        "gz_size_bytes": None,
-                        "gz_sha256": None,
-                        "result": "FAILED_PRECHECK_CHANGED",
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    },
-                    LOG_PATH,
-                )
+                _append_log(record, LOG_PATH)
             except OSError as exc:
                 output.write(f"{candidate.source.path}\tLOG_FAILED\t{exc}\n")
             output.write(
                 f"{candidate.source.path}\tFAILED\tprecheck changed: {current.reason_code} "
-                f"{current.reason}\n"
+                f"{current.reason}; source_bytes_read=false source_path_mutated=false "
+                f"remaining_unprocessed={remaining}\n"
             )
-            continue
+            break
+        try:
+            current_trash_identity = _probe_trash_writable(
+                trash_root,
+                (candidate.source.path,),
+            )
+            if current_trash_identity != initial_trash_identity:
+                raise TrashPreflightError(
+                    "trash-identity",
+                    OSError(
+                        errno.ESTALE,
+                        "Trash identity differs from initial preflight",
+                        str(trash_root),
+                    ),
+                )
+        except OSError as exc:
+            failed += 1
+            remaining = len(eligible) - index
+            _log_preflight_failure(
+                candidate,
+                exc,
+                phase="before-compression",
+                remaining_count=remaining,
+                output=output,
+            )
+            break
         ok, detail = _compress_one(
             candidate.source.path,
             trash_root=trash_root,
+            trash_identity=initial_trash_identity,
             log_path=LOG_PATH,
         )
         if ok:
@@ -769,8 +1144,18 @@ def main(
         else:
             failed += 1
             output.write(f"{candidate.source.path}\tFAILED\t{detail}\n")
+            remaining = len(eligible) - index - 1
+            output.write(
+                f"STOPPED at first compression failure; remaining_unprocessed={remaining}; "
+                f"earlier_successes_preserved={succeeded}\n"
+            )
+            break
     _record_df(output)
-    output.write(f"EXECUTION_SUMMARY succeeded={succeeded} failed={failed}\n")
+    remaining_unprocessed = max(0, len(eligible) - succeeded - failed)
+    output.write(
+        f"EXECUTION_SUMMARY succeeded={succeeded} failed={failed} "
+        f"remaining_unprocessed={remaining_unprocessed}\n"
+    )
     output.write("清空垃圾桶後空間才會回來。\n")
     return 0 if failed == 0 else 1
 

@@ -7,11 +7,19 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tools import msa_delete
 from tools import msa_worktree_salvage as salvage
+
+
+def fake_lsof_path(_name: str) -> str | None:
+    return "/usr/sbin/lsof"
+
+
+def missing_lsof(_name: str) -> str | None:
+    return None
 
 
 def git(repo: Path, *args: str) -> str:
@@ -109,15 +117,238 @@ def test_recent_file_and_fake_lsof(
             if name != ".git":
                 os.utime(Path(root) / name, (old, old))
     assert not salvage.recent_file(tree)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    lsof = bin_dir / "lsof"
-    lsof.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    lsof.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
-    assert salvage.is_open(tree)
-    lsof.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    assert not salvage.is_open(tree)
+    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
+    monkeypatch.setattr(salvage.os, "geteuid", lambda: 0)
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        sentinel = next(tmp_path.glob(".msa-salvage-sentinel-*"))
+        output = (
+            f"p{os.getpid()}\0f1\0n{sentinel}\0".encode()
+            + f"p{os.getpid() + 1}\0f2\0n{tree / 'tracked.txt'}\0".encode()
+        )
+        return subprocess.CompletedProcess(argv, 0, output, b"")
+
+    assert salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+    assert calls == [["/usr/sbin/lsof", "-nP", "-F0pfn"]]
+
+
+def _lsof_runner(
+    tmp_path: Path,
+    *,
+    names: list[tuple[int, Path]],
+    returncode: int = 0,
+    stderr: bytes = b"",
+    terminate: bool = True,
+    omit_sentinel: bool = False,
+) -> salvage.LsofRunner:
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        fields: list[bytes] = []
+        if not omit_sentinel:
+            sentinel = next(tmp_path.glob(".msa-salvage-sentinel-*"))
+            fields.extend(
+                [
+                    f"p{os.getpid()}".encode(),
+                    b"f1",
+                    b"n" + os.fsencode(sentinel.resolve()),
+                ]
+            )
+        for pid, name in names:
+            fields.extend([f"p{pid}".encode(), b"f2", b"n" + os.fsencode(name)])
+        output = b"\0".join(fields) + (b"\0" if terminate else b"")
+        return subprocess.CompletedProcess(argv, returncode, output, stderr)
+
+    return run
+
+
+def _enable_complete_lsof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
+    monkeypatch.setattr(salvage.os, "geteuid", lambda: 0)
+
+
+def test_lsof_clear_requires_complete_root_listing_and_visible_sentinel(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    _enable_complete_lsof(monkeypatch)
+    sibling = tree.with_name(tree.name + "-suffix") / "file with space.txt"
+    runner = _lsof_runner(tmp_path, names=[(os.getpid() + 1, sibling)])
+    assert not salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (subprocess.CompletedProcess([], 1, b"", b""), "error or warning"),
+        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other\0", b"warning"), "error or warning"),
+        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other", b""), "malformed or incomplete"),
+        (subprocess.CompletedProcess([], 0, b"p1\0f1\0n/other\0", b""), "sentinel is missing"),
+    ],
+)
+def test_lsof_incomplete_or_ambiguous_result_is_unknown(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: subprocess.CompletedProcess[bytes],
+    message: str,
+) -> None:
+    _, tree = repos
+    _enable_complete_lsof(monkeypatch)
+
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, result.stderr)
+
+    with pytest.raises(RuntimeError, match=message):
+        salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+
+
+def test_lsof_target_and_descendant_are_open_but_prefix_collision_is_clear(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    _enable_complete_lsof(monkeypatch)
+    for target in (tree, tree / "tracked.txt", tree / "folder with space" / "期別.txt"):
+        if target != tree and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("synthetic", encoding="utf-8")
+        runner = _lsof_runner(tmp_path, names=[(4321, target)])
+        assert salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+
+
+def test_lsof_missing_binary_and_timeout_are_unknown(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    monkeypatch.setattr(salvage.shutil, "which", missing_lsof)
+    with pytest.raises(RuntimeError, match="lsof is unavailable"):
+        salvage.is_open(tree, runner=_lsof_runner(tmp_path, names=[]), sentinel_directory=tmp_path)
+
+    _enable_complete_lsof(monkeypatch)
+
+    def timeout(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired("lsof", 120)
+
+    with pytest.raises(RuntimeError, match="process state is unknown"):
+        salvage.is_open(tree, runner=timeout, sentinel_directory=tmp_path)
+
+
+def test_nonroot_lsof_scope_cannot_authorize_clear(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    monkeypatch.setattr(salvage.shutil, "which", fake_lsof_path)
+    monkeypatch.setattr(salvage.os, "geteuid", lambda: 501)
+    runner = _lsof_runner(tmp_path, names=[])
+    with pytest.raises(RuntimeError, match="without root privileges"):
+        salvage.is_open(tree, runner=runner, sentinel_directory=tmp_path)
+
+
+def test_lsof_symlink_worktree_path_is_unknown(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    _enable_complete_lsof(monkeypatch)
+    alias = tmp_path / "worktree-alias"
+    alias.symlink_to(tree, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="worktree path is a symlink"):
+        salvage.is_open(
+            alias,
+            runner=_lsof_runner(tmp_path, names=[]),
+            sentinel_directory=tmp_path,
+        )
+
+
+def test_execute_does_not_remove_when_final_preview_detects_open_worktree(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("synthetic dirty worktree", encoding="utf-8")
+    _, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def no_main(_source: Path) -> None:
+        return None
+
+    assessment = salvage.BatchAssessment(
+        executable=[
+            {
+                "path": str(tree),
+                "directory": str(record["directory"]),
+                "meta_sha256": salvage.sha(Path(cast(str, record["directory"])) / "meta.json"),
+            }
+        ],
+        skipped=[],
+        new_candidates=[],
+        executable_bytes=1,
+        skipped_bytes=0,
+        skipped_unknown_sizes=0,
+        new_candidate_bytes=0,
+    )
+    assert (
+        salvage.snapshot(tree)
+        == salvage.read_meta(Path(cast(str, record["directory"])))["snapshot"]
+    )
+    removals: list[list[str]] = []
+
+    def assess(_runtime: msa_delete.Runtime, _root: Path) -> salvage.BatchAssessment:
+        return assessment
+
+    def protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def recent(_target: Path) -> bool:
+        return False
+
+    def open_worktree(_target: Path) -> bool:
+        return True
+
+    original_git = salvage.git
+
+    def record_git(source: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+        if args[:2] == ("worktree", "remove"):
+            removals.append(list(args))
+            return b""
+        return original_git(source, *args, env=env)
+
+    monkeypatch.setattr(salvage, "assess_batch", assess)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(salvage, "recent_file", recent)
+    monkeypatch.setattr(salvage, "is_open", open_worktree)
+    monkeypatch.setattr(salvage, "main_is_current", no_main)
+    monkeypatch.setattr(salvage, "git", record_git)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    with pytest.raises(RuntimeError, match="worktree protection changed before removal"):
+        salvage.execute(runtime, manifest)
+    assert removals == []
+    assert tree.is_dir()
 
 
 def test_prepare_rejects_changed_content(repos: tuple[Path, Path], tmp_path: Path) -> None:
@@ -207,6 +438,7 @@ def test_preview_retains_large_recent_and_open_worktree(
     assert result["candidates"] == []
 
     big.unlink()
+
     def not_open(_target: Path) -> bool:
         return False
 
@@ -270,9 +502,7 @@ def test_no_confirmation_never_removes(
         new_candidate_bytes=0,
     )
 
-    def saved_assessment(
-        _runtime: msa_delete.Runtime, _root: Path
-    ) -> salvage.BatchAssessment:
+    def saved_assessment(_runtime: msa_delete.Runtime, _root: Path) -> salvage.BatchAssessment:
         return assessment
 
     monkeypatch.setattr(salvage, "main_is_current", current)
@@ -392,9 +622,7 @@ def test_missing_saved_artifact_is_skipped_as_lost_product(
 
     assessment = salvage.assess_batch(runtime, manifest)
     assert assessment.executable == []
-    assert assessment.skipped == [
-        {"path": str(tree), "reason": "成品遺失", "estimated_bytes": 10}
-    ]
+    assert assessment.skipped == [{"path": str(tree), "reason": "成品遺失", "estimated_bytes": 10}]
 
 
 def test_execute_returns_nonzero_without_removing_when_every_row_is_invalid(
@@ -557,9 +785,7 @@ def test_preview_ignores_worktrees_outside_four_candidate_roots(
     ) -> msa_delete.ProtectionSnapshot:
         return msa_delete.ProtectionSnapshot()
 
-    def no_recent(
-        _manager: msa_delete.DeleteManager, _target: str, **_kwargs: object
-    ) -> None:
+    def no_recent(_manager: msa_delete.DeleteManager, _target: str, **_kwargs: object) -> None:
         return None
 
     def not_recent(_target: Path) -> bool:

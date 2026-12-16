@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,13 +227,16 @@ def test_snapshot_reads_each_lottery_and_window(monkeypatch: pytest.MonkeyPatch)
     assert result["rankings"]["DAILY_539/RECENT_50"][0]["strategy_id"] == "DAILY_539-RECENT_50"
 
 
+@pytest.mark.parametrize("clone_grew", [False, True])
 def test_snapshot_command_opens_copy_read_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clone_grew: bool
 ) -> None:
     scratch = tmp_path / ".task-data" / "_scratch" / "test"
     scratch.mkdir(parents=True)
     copy, out = scratch / "copy.db", tmp_path / "out.json"
-    copy.touch()
+    official = tmp_path / "official.db"
+    official.write_bytes(b"official-source")
+    copy.write_bytes(b"official-source" + (b"+lineage" if clone_grew else b""))
     copy.chmod(0o444)
 
     def open_copy(database: Path, *, read_only: bool) -> _FakeStore:
@@ -241,10 +244,10 @@ def test_snapshot_command_opens_copy_read_only(
         assert read_only is True
         return _FakeStore()
 
-    official = tmp_path / "official.db"
-    official.touch()
     Path(f"{copy}.holder.json").write_text(
-        json.dumps({"source_path": str(official), "source_size_bytes": 0})
+        json.dumps(
+            {"source_path": str(official), "source_size_bytes": official.stat().st_size}
+        )
     )
 
     def no_registry(_: object) -> dict[str, str]:
@@ -260,6 +263,34 @@ def test_snapshot_command_opens_copy_read_only(
     args = ["snapshot", "--db", str(copy), "--out", str(out), "--lottery", "BIG_LOTTO"]
     assert acceptance.main(args) == 0
     assert json.loads(out.read_text()) == _snapshot([_run()])
+
+
+def test_refuses_clone_when_registered_source_size_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / ".task-data" / "_scratch" / "test"
+    scratch.mkdir(parents=True)
+    copy, official = scratch / "copy.db", tmp_path / "official.db"
+    official.write_bytes(b"original source")
+    copy.write_bytes(b"original source+lineage")
+    copy.chmod(0o444)
+    Path(f"{copy}.holder.json").write_text(
+        json.dumps(
+            {"source_path": str(official), "source_size_bytes": official.stat().st_size}
+        )
+    )
+    official.write_bytes(b"source changed after cloning")
+
+    def changed_source(_: Mapping[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(official)}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", changed_source)
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: tmp_path)
+
+    with pytest.raises(SystemExit, match="registered source size changed since clone creation"):
+        acceptance.main(
+            ["snapshot", "--db", str(copy), "--out", str(tmp_path / "out.json")]
+        )
 
 
 def test_refuses_registered_official_database(

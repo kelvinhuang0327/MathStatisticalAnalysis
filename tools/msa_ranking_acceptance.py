@@ -167,8 +167,11 @@ def _refuse_official_database(database: Path) -> None:
             raise ValueError("invalid clone holder record")
         if not Path(record["source_path"]).samefile(Path(registered)):
             raise ValueError("clone source does not match registered database")
-        if record.get("source_size_bytes") != database.stat().st_size:
-            raise ValueError("clone size does not match holder record")
+        source_size_bytes = record.get("source_size_bytes")
+        if not isinstance(source_size_bytes, int) or isinstance(source_size_bytes, bool):
+            raise ValueError("invalid clone holder source size")
+        if Path(record["source_path"]).stat().st_size != source_size_bytes:
+            raise ValueError("registered source size changed since clone creation")
     except (OSError, ValueError, TypeError) as exc:
         raise SystemExit(f"cannot verify database copy: {exc}") from exc
 

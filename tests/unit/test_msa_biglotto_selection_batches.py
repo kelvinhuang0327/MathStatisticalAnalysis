@@ -149,6 +149,20 @@ def test_weighted_cohort_never_in_ordinary_batch_without_proof() -> None:
     assert result["category_counts"] == {"fixed_cohort": 4}
     assert not result["batches"]["ordinary"]
     assert not result["batches"]["cohort"]
+    summary = planner.scope_summary(result, payload)
+    assert summary["input_evidence"]["required_dataset_kinds"] == ["cohort"]
+    assert summary["input_evidence"]["missing_inputs"] == ["pinned_fixed_cohort_draw_ids"]
+    assert (
+        summary["candidate_upper_bounds"]["weighted_fixed_cohort"]["evaluation_draws_at_most"]
+        == 439
+    )
+    assert (
+        summary["candidate_upper_bounds"]["weighted_fixed_cohort"][
+            "separate_from_ordinary_selection_window"
+        ]
+        is True
+    )
+    assert summary["schedule"]["total_missing_cells"] == 0
 
 
 @pytest.mark.parametrize(
@@ -298,3 +312,142 @@ def test_cli_plans_without_database_or_network(
         planner.main()
     assert exc.value.code == 2
     assert "duplicate JSON key" in capsys.readouterr().err
+
+
+def test_scope_summary_reconciles_layout_cross_dimension_and_batches() -> None:
+    payload = sample()
+    payload["completed"] = [key("parent", "115000003")]
+    payload["in_flight"] = [key("parent", "115000005")]
+    summary = planner.scope_summary(run(payload), payload)
+
+    assert summary["strategy_inventory"]["unique_strategy_versions"] == 2
+    assert summary["strategy_inventory"]["layout_strategy_versions"] == 1
+    assert summary["strategy_inventory"]["layout_is_cross_dimension"] is True
+    assert summary["strategy_inventory"]["fixed_cohort_not_added_to_ordinary_count"] is True
+    assert summary["strategy_inventory"]["mutually_exclusive_classes_from_plan"][
+        "ordinary_executable"
+    ] == {"strategy_versions": 2, "layouts": 1, "non_layouts": 1}
+    assert summary["plan_cells"]["total"] == 8
+    assert summary["plan_cells"]["mutually_exclusive_state_counts"] == {
+        "completed": 1,
+        "in_flight": 1,
+        "insufficient_history": 1,
+        "pending": 5,
+    }
+    assert summary["plan_cells"]["scope_groups_reconcile"] is True
+    assert summary["schedule"] == {
+        "ordinary_cells": 5,
+        "fixed_cohort_cells": 0,
+        "total_missing_cells": 5,
+        "matches_plan_pending_cells": True,
+        "empty_batches_do_not_prove_no_missing_work": False,
+    }
+
+
+def test_scope_summary_separates_missing_evidence_from_empty_schedule() -> None:
+    payload = sample()
+    payload["datasets"] = {"ordinary": None, "cohort": None}
+    payload["evidence_complete"] = False
+    summary = planner.scope_summary(run(payload), payload)
+
+    assert summary["scope_status"] == "BLOCKED_OR_UNKNOWN_EVIDENCE"
+    assert summary["schedule"]["total_missing_cells"] == 0
+    assert summary["schedule"]["empty_batches_do_not_prove_no_missing_work"] is True
+    assert summary["input_evidence"]["dataset_identity_present"] == {
+        "ordinary": False,
+        "cohort": False,
+    }
+    assert summary["input_evidence"]["missing_inputs"] == [
+        "ordinary_dataset_identity",
+        "complete_run_state_and_six_key_evidence",
+    ]
+    assert summary["input_evidence"]["required_dataset_kinds"] == ["ordinary"]
+    assert (
+        summary["plan_cells"]["mutually_exclusive_scope_groups"]["missing_identity_or_evidence"]
+        == 7
+    )
+    assert (
+        summary["candidate_upper_bounds"]["ordinary_selection_window"][
+            "target_draws_per_strategy_version_at_most"
+        ]
+        == 4
+    )
+
+
+def test_scope_summary_keeps_fixed_cohort_upper_bound_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    payload = sample()
+    cohort = [item["draw_number"] for item in payload["draws"]]
+    monkeypatch.setattr(planner, "COHORT_COUNT", len(cohort))
+    monkeypatch.setattr(planner, "_WARMUP_COUNT", 3)
+    monkeypatch.setattr(
+        planner,
+        "COHORT_DRAW_IDS_SHA256",
+        hashlib.sha256("".join(f"{item}\n" for item in cohort).encode()).hexdigest(),
+    )
+    payload["cohort_ids"] = cohort
+    sid = sorted(WEIGHTED_SUBSET_IDS)[0]
+    items = (binding(sid), binding(sid + "_layout"))
+    accounts = {sid: {}, sid + "_layout": {"parent_strategy_id": sid}}
+    result = planner.plan(payload, items, accounts, 115000005)
+    summary = planner.scope_summary(result, payload)
+
+    assert summary["strategy_inventory"]["mutually_exclusive_classes_from_plan"][
+        "fixed_cohort"
+    ] == {"strategy_versions": 2, "layouts": 1, "non_layouts": 1}
+    assert (
+        summary["candidate_upper_bounds"]["weighted_fixed_cohort"]["evaluation_draws_at_most"] == 2
+    )
+    assert (
+        summary["candidate_upper_bounds"]["weighted_fixed_cohort"][
+            "separate_from_ordinary_selection_window"
+        ]
+        is True
+    )
+    assert summary["schedule"]["fixed_cohort_cells"] == 4
+    assert summary["schedule"]["ordinary_cells"] == 0
+
+
+def test_scope_summary_counts_failed_and_identity_conflict_without_rescheduling() -> None:
+    payload = sample()
+    payload["completed"] = [key("parent", "115000002")]
+    payload["in_flight"] = [key("parent", "115000003")]
+    payload["failed"] = [
+        key("parent", "115000004"),
+        key("parent", "115000005", dataset="historical-dataset"),
+    ]
+    summary = planner.scope_summary(run(payload, (binding("parent"),)), payload)
+
+    assert summary["plan_cells"]["mutually_exclusive_state_counts"] == {
+        "completed": 1,
+        "failed": 1,
+        "identity_conflict": 1,
+        "in_flight": 1,
+    }
+    assert summary["plan_cells"]["mutually_exclusive_scope_groups"]["failed_or_conflict"] == 2
+    assert summary["schedule"]["total_missing_cells"] == 0
+    assert summary["schedule"]["empty_batches_do_not_prove_no_missing_work"] is True
+    assert summary["scope_status"] == "NO_PENDING_CELLS_IN_PLAN_SOURCE_COVERAGE_UNKNOWN"
+
+
+def test_scope_summary_empty_inventory_stays_explicitly_empty() -> None:
+    payload = sample()
+    result = planner.plan(payload, (), {}, 115000005)
+    summary = planner.scope_summary(result, payload)
+
+    assert summary["scope_status"] == "EMPTY_SCOPE_REQUIRES_EXPLICIT_REVIEW"
+    assert summary["strategy_inventory"]["unique_strategy_versions"] == 0
+    assert summary["plan_cells"]["total"] == 0
+    assert summary["schedule"]["total_missing_cells"] == 0
+    assert summary["schedule"]["empty_batches_do_not_prove_no_missing_work"] is True
+
+
+def test_scope_summary_rejects_nonconserving_plan() -> None:
+    payload = sample()
+    result = run(payload)
+    result["scheduled_cells"] += 1
+    with pytest.raises(ValueError, match="pending cells and batch targets"):
+        planner.scope_summary(result, payload)

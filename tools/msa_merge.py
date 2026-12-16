@@ -89,6 +89,7 @@ from tools.msa_merge_lineage_terminal import (
     plan_terminal_evidence_chains,
     record_terminal_evidence_chains,
 )
+from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
 
 if __package__:
     from .msa_repair_delta import (
@@ -1625,6 +1626,19 @@ def _terminal_plan_identity(plan: TerminalEvidencePlan) -> tuple[object, ...]:
 def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
     print(f"Terminal-evidence lineage plans: {len(plan.candidates)}")
     print(f"Skipped multi-version cohorts: {len(plan.skipped)}")
+    chained_by_lottery = Counter(item.cohort_key[0] for item in plan.candidates)
+    skipped_by_lottery = Counter(item.cohort_key[0] for item in plan.skipped)
+    skipped_reasons = Counter((item.cohort_key[0], item.reason) for item in plan.skipped)
+    for lottery_type in sorted(chained_by_lottery.keys() | skipped_by_lottery.keys()):
+        reasons = ", ".join(
+            f"{reason}:{count}"
+            for (lottery, reason), count in sorted(skipped_reasons.items())
+            if lottery == lottery_type
+        ) or "none"
+        print(
+            f"LOTTERY {lottery_type}: will_chain={chained_by_lottery[lottery_type]}, "
+            f"skipped={skipped_by_lottery[lottery_type]}, skip_reasons={reasons}"
+        )
     for item in plan.skipped:
         lottery_type, strategy_id, strategy_version = item.cohort_key
         print(f"SKIPPED {lottery_type}|{strategy_id}|{strategy_version}|{item.reason}")
@@ -1683,7 +1697,21 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
         _check_recovery_needed(target, lease)
     if any(Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing an unsafe snapshot")
-    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK):
+    writable = os.access(target, os.W_OK) and os.access(target.parent, os.W_OK)
+    if clone_target is not None and not execute and not writable:
+        record, error = _record_from_sidecar(Path(f"{target}.holder.json"))
+        if error or record is None or record.get("released_at") is not None:
+            raise ValueError("clone holder is missing, invalid or released")
+        if record["source_path"] != str(_registered_backfill_database().resolve(strict=True)):
+            raise ValueError("clone holder source does not match registered database")
+        expected_header = (
+            record["source_change_counter"],
+            record["source_page_count"],
+            record["source_size_bytes"],
+        )
+        if _sqlite_header_version(target) != expected_header:
+            raise ValueError("clone holder version does not match target")
+    elif not writable:
         raise PermissionError(f"target is not writable: {target}")
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
@@ -1691,6 +1719,8 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     print(f"Target: {target}")
     _print_terminal_plan(plan)
     if not execute:
+        if clone_target is not None:
+            print("Clone freshness relative to the registered database: UNKNOWN.")
         print("Preview only; no database or evidence files were written.")
         return 0
     if not plan.candidates:

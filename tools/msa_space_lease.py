@@ -17,7 +17,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 if __package__:
     from .msa_space_snapshot import _read_available_bytes  # pyright: ignore[reportPrivateUsage]
@@ -27,6 +27,10 @@ else:
 DEFAULT_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
     "/.task-data/_scratch/space-leases"
+)
+_ALLOWED_PATH_ROOTS = (
+    DEFAULT_ROOT.parent,
+    Path("/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees"),
 )
 GIB = 1024**3
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
@@ -38,6 +42,7 @@ class Lease(TypedDict):
     pid: int | None
     created_at: str
     expires_at: str
+    paths: NotRequired[list[str]]
 
 
 @dataclass(frozen=True)
@@ -71,8 +76,11 @@ def _gib_bytes(value: float) -> int | None:
 def _reservation_decision(
     active_leases: list[Lease], available_bytes: int, need_gib: float, max_heavy: int
 ) -> ReservationDecision:
-    """Purely decide capacity from the already-read lease and disk snapshot."""
-    reserved_gib = sum(lease["need_gib"] for lease in active_leases)
+    """Decide capacity from the lease state and the latest disk snapshot."""
+    reserved_gib = sum(
+        max(lease["need_gib"] - _lease_used_gib(lease), 0.0)
+        for lease in active_leases
+    )
     available_gib = available_bytes / GIB
     remaining_gib = available_gib - reserved_gib
     enough_space = not (remaining_gib < need_gib)
@@ -134,6 +142,71 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _validated_path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("path must be an absolute path")
+    try:
+        resolved = path.resolve(strict=False)
+        allowed_roots = tuple(root.resolve(strict=False) for root in _ALLOWED_PATH_ROOTS)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve path: {value}") from exc
+    if not any(root in resolved.parents for root in allowed_roots):
+        raise ValueError(
+            "path must be beneath the project .task-data/_scratch or workspace .task-worktrees"
+        )
+    return resolved
+
+
+def _path_argument(value: str) -> str:
+    try:
+        return str(_validated_path(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _allocated_bytes(paths: list[str]) -> int:
+    """Sum filesystem-reported allocated blocks, without following symlinks."""
+    pending = [_validated_path(value) for value in paths]
+    seen: set[tuple[int, int]] = set()
+    allocated_bytes = 0
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        allocated_bytes += info.st_blocks * 512
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        with os.scandir(path) as entries:
+            pending.extend(Path(entry.path) for entry in entries)
+    return allocated_bytes
+
+
+def _lease_used_bytes(lease: Lease) -> int:
+    paths = lease.get("paths")
+    return _allocated_bytes(paths) if paths is not None else 0
+
+
+def _lease_used_gib(lease: Lease) -> float:
+    return _lease_used_bytes(lease) / GIB
+
+
+def _lease_usage_suffix(lease: Lease) -> str:
+    paths = lease.get("paths", [])
+    if not paths:
+        return ""
+    used_bytes = _lease_used_bytes(lease)
+    used_gib = used_bytes / GIB
+    overrun = " OVERRUN" if used_gib > lease["need_gib"] else ""
+    return f" used_bytes={used_bytes} used_gib={used_gib:.3f}{overrun}"
+
+
 @contextmanager
 def _locked(root: Path) -> Generator[None]:
     root.mkdir(parents=True, exist_ok=True)
@@ -154,14 +227,26 @@ def _read_leases(root: Path) -> list[Lease]:
         data = cast(dict[str, object], raw)
         code, need, pid = data.get("code"), data.get("need_gib"), data.get("pid")
         created, expires = data.get("created_at"), data.get("expires_at")
+        paths_value = data.get("paths", [])
         if (
             not isinstance(code, str) or code != entry.stem
             or not isinstance(need, (int, float)) or isinstance(need, bool)
             or not math.isfinite(need) or need <= 0
             or (pid is not None and (type(pid) is not int or pid <= 0))
             or not isinstance(created, str) or not isinstance(expires, str)
+            or not isinstance(paths_value, list)
         ):
             raise ValueError(f"invalid lease: {entry}")
+        paths: list[str] = []
+        for path_value in cast(list[object], paths_value):
+            if not isinstance(path_value, str):
+                raise ValueError(f"invalid lease: {entry}")
+            paths.append(path_value)
+        try:
+            for path in paths:
+                _validated_path(path)
+        except ValueError as exc:
+            raise ValueError(f"invalid lease path: {entry}") from exc
         if dt.datetime.fromisoformat(created).utcoffset() is None:
             raise ValueError(f"invalid timestamp: {entry}")
         if dt.datetime.fromisoformat(expires).utcoffset() is None:
@@ -213,6 +298,11 @@ def _print_preview(
         f"reason={reason}"
     )
     for lease, state in states:
+        if lease.get("paths"):
+            print(
+                f"LEASE_USAGE {lease['code']} need_gib={lease['need_gib']}"
+                f"{_lease_usage_suffix(lease)}"
+            )
         if state in {"EXPIRED", "PID_GONE"}:
             print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state}")
 
@@ -240,12 +330,16 @@ def _parser() -> argparse.ArgumentParser:
     acquire.add_argument("--max-heavy", type=_positive_int, default=2)
     acquire.add_argument("--hours", type=_positive_float, default=12)
     acquire.add_argument("--pid", type=_positive_int)
+    acquire.add_argument("--path", action="append", type=_path_argument, default=[])
     preview = commands.add_parser("preview")
     preview.add_argument("--code", required=True, type=_code)
     preview.add_argument("--need-gib", required=True, type=_positive_float)
     preview.add_argument("--max-heavy", type=_positive_int, default=2)
     release = commands.add_parser("release")
     release.add_argument("--code", required=True, type=_code)
+    check = commands.add_parser("check")
+    check.add_argument("--code", required=True, type=_code)
+    check.add_argument("--floor-gib", type=_positive_float, default=1.5)
     commands.add_parser("status")
     return parser
 
@@ -285,8 +379,40 @@ def main(argv: list[str] | None = None) -> int:
                 for lease in leases:
                     print(f"{_state(lease, now)} {lease['code']} "
                           f"need_gib={lease['need_gib']} pid={lease['pid']} "
-                          f"expires_at={lease['expires_at']}")
+                          f"expires_at={lease['expires_at']}"
+                          f"{_lease_usage_suffix(lease)}")
                 return 0
+
+            if args.command == "check":
+                target = next(
+                    (lease for lease in leases if lease["code"] == args.code), None
+                )
+                if target is None:
+                    print(f"NOT_FOUND {args.code}")
+                    return 2
+                used_bytes = _lease_used_bytes(target)
+                used_gib = used_bytes / GIB
+                available_bytes = _read_available_bytes()
+                available_gib = available_bytes / GIB
+                overrun = used_gib > target["need_gib"]
+                low_space = available_gib < args.floor_gib
+                print(
+                    f"CHECK {args.code} USED_BYTES={used_bytes} USED_GIB={used_gib:.3f} "
+                    f"NEED_GIB={target['need_gib']:.3f} "
+                    f"AVAILABLE_BYTES={available_bytes} AVAILABLE_GIB={available_gib:.3f} "
+                    f"FLOOR_GIB={args.floor_gib:.3f}"
+                )
+                if overrun:
+                    print(
+                        f"OVERRUN used_gib={used_gib:.3f} "
+                        f"need_gib={target['need_gib']:.3f}"
+                    )
+                if low_space:
+                    print(
+                        f"LOW_SPACE available_gib={available_gib:.3f} "
+                        f"floor_gib={args.floor_gib:.3f}"
+                    )
+                return 5 if overrun or low_space else 0
 
             if (root / f"{args.code}.json").exists():
                 print(f"DUPLICATE {args.code}")
@@ -309,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
                 "created_at": now.isoformat(),
                 "expires_at": (now + dt.timedelta(hours=args.hours)).isoformat(),
             }
+            if args.path:
+                lease["paths"] = list(dict.fromkeys(args.path))
             try:
                 fd = os.open(
                     root / f"{args.code}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600

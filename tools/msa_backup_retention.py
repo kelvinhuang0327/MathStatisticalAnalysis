@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -24,11 +25,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, TextIO, cast
+from typing import Literal, Protocol, TextIO, cast
 
 if __package__:
     from .msa_delete import (
@@ -41,6 +43,9 @@ if __package__:
         _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
     )
     from .msa_space_snapshot import private_size_for_path
+    from .msa_stale_clones import (
+        _parse_lsof_fields as _parse_user_lsof_fields,  # pyright: ignore[reportPrivateUsage]
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_delete import (
@@ -53,6 +58,9 @@ else:
         _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
     )
     from tools.msa_space_snapshot import private_size_for_path
+    from tools.msa_stale_clones import (
+        _parse_lsof_fields as _parse_user_lsof_fields,  # pyright: ignore[reportPrivateUsage]
+    )
 
 TOOL_NAME = "msa_backup_retention"
 LOG_RELATIVE_PATH = Path(".task-data/_scratch/msa_backup_retention_log/backup_retention.jsonl")
@@ -73,6 +81,7 @@ _LOCKS = Path("data/databases/locks")
 
 Action = Literal["KEEP", "DELETE", "SKIP"]
 _MAX_LSOF_OUTPUT_BYTES = 1_048_576
+_MAX_LSOF_COVERAGE_OUTPUT_BYTES = 16 * 1_048_576
 
 
 class RetentionError(Exception):
@@ -110,10 +119,20 @@ class _LsofCoverageEvidence:
     query_argv: tuple[str, ...]
     return_code: int
     identity: _FileIdentity
+    query_output_sha256: str
+    coverage_argv: tuple[str, ...]
+    coverage_return_code: int
+    coverage_stdout: str
+    coverage_stderr: str
+    coverage_output_sha256: str
+    sentinel_directory: str
+    sentinel_path: str
+    sentinel_pid: int
     output_complete: bool
     all_processes_visible: bool
     target_scope_complete: bool
     permission_errors_absent: bool
+    target_opened: bool
 
     def validates(
         self,
@@ -124,14 +143,45 @@ class _LsofCoverageEvidence:
         result: subprocess.CompletedProcess[str],
         identity: _FileIdentity,
     ) -> bool:
+        query_output = f"{result.stdout}\0{result.stderr}".encode()
+        coverage_output = f"{self.coverage_stdout}\0{self.coverage_stderr}".encode()
+        target_realpath = str(target)
+        matches = _parse_user_lsof_output(
+            self.coverage_stdout,
+            sentinel_realpath=self.sentinel_path,
+            target_realpaths={target_realpath},
+        )
+        expected_coverage_argv = (
+            executable,
+            "-nP",
+            "-w",
+            "-F",
+            "pn",
+            "-u",
+            str(os.getuid()),
+        )
         return (
             self.executable == executable
             and self.version == version
-            and self.target == str(target)
+            and self.target == target_realpath
             and self.query_argv == tuple(argv)
             and self.return_code == result.returncode
+            and result.args == list(argv)
             and self.return_code in {0, 1}
             and self.identity == identity
+            and self.query_output_sha256 == hashlib.sha256(query_output).hexdigest()
+            and self.coverage_argv == expected_coverage_argv
+            and self.coverage_return_code == 0
+            and self.coverage_stderr == ""
+            and len(coverage_output) <= _MAX_LSOF_COVERAGE_OUTPUT_BYTES
+            and self.coverage_output_sha256 == hashlib.sha256(coverage_output).hexdigest()
+            and self.sentinel_pid == os.getpid()
+            and Path(self.sentinel_path).parent == Path(self.sentinel_directory)
+            and Path(self.sentinel_directory).parts[-3:]
+            == (".task-data", "_scratch", LOG_RELATIVE_PATH.parent.name)
+            and matches is not None
+            and matches.sentinel_visible
+            and self.target_opened == bool(matches.target_pids[target_realpath])
             and self.output_complete
             and self.all_processes_visible
             and self.target_scope_complete
@@ -143,6 +193,11 @@ LsofCoverageProbe = Callable[
     [str, str, Path, Sequence[str], subprocess.CompletedProcess[str], _FileIdentity],
     _LsofCoverageEvidence | None,
 ]
+
+
+class _PerUserLsofMatches(Protocol):
+    sentinel_visible: bool
+    target_pids: dict[str, set[int]]
 
 
 @dataclass(frozen=True)
@@ -700,6 +755,127 @@ def _parse_lsof_version(stdout: str, stderr: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _parse_user_lsof_output(
+    stdout: str, *, sentinel_realpath: str, target_realpaths: set[str]
+) -> _PerUserLsofMatches | None:
+    """Parse a complete line-oriented per-user lsof listing with the shared parser."""
+    if not stdout or not stdout.endswith("\n") or "\r" in stdout or "\x00" in stdout:
+        return None
+    return _parse_user_lsof_fields(
+        stdout,
+        sentinel_realpath=sentinel_realpath,
+        target_realpaths=target_realpaths,
+    )
+
+
+def make_lsof_coverage_probe(output_dir: Path) -> LsofCoverageProbe:
+    """Return a sentinel-backed, single-user lsof visibility probe."""
+
+    def probe(
+        executable: str,
+        version: str,
+        target: Path,
+        query_argv: Sequence[str],
+        result: subprocess.CompletedProcess[str],
+        identity: _FileIdentity,
+    ) -> _LsofCoverageEvidence | None:
+        sentinel_path: Path | None = None
+        sentinel_realpath = ""
+        coverage_argv = [
+            executable,
+            "-nP",
+            "-w",
+            "-F",
+            "pn",
+            "-u",
+            str(os.getuid()),
+        ]
+        coverage_result: subprocess.CompletedProcess[str] | None = None
+        cleanup_failed = False
+        try:
+            task_scratch = output_dir.parent.parent
+            if (
+                output_dir.name != LOG_RELATIVE_PATH.parent.name
+                or output_dir.parent.name != "_scratch"
+                or task_scratch.name != ".task-data"
+            ):
+                return None
+            for directory in (task_scratch.parent, task_scratch, output_dir.parent, output_dir):
+                try:
+                    info = directory.lstat()
+                except FileNotFoundError:
+                    directory.mkdir(mode=0o700)
+                    info = directory.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+            with tempfile.NamedTemporaryFile(
+                mode="w+b",
+                prefix=".msa-backup-retention-sentinel-",
+                dir=output_dir,
+                delete=False,
+            ) as sentinel:
+                sentinel_path = Path(sentinel.name)
+                sentinel_realpath = str(sentinel_path.resolve(strict=True))
+                coverage_result = subprocess.run(
+                    coverage_argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+        finally:
+            if sentinel_path is not None:
+                try:
+                    sentinel_path.unlink(missing_ok=True)
+                except OSError:
+                    cleanup_failed = True
+
+        if cleanup_failed or sentinel_path is None:
+            return None
+        if coverage_result.args != coverage_argv or coverage_result.returncode != 0:
+            return None
+        if coverage_result.stderr:
+            return None
+        coverage_bytes = len(f"{coverage_result.stdout}\0{coverage_result.stderr}".encode())
+        if coverage_bytes > _MAX_LSOF_COVERAGE_OUTPUT_BYTES:
+            return None
+        matches = _parse_user_lsof_output(
+            coverage_result.stdout,
+            sentinel_realpath=sentinel_realpath,
+            target_realpaths={str(target)},
+        )
+        if matches is None or not matches.sentinel_visible:
+            return None
+        query_output = f"{result.stdout}\0{result.stderr}".encode()
+        coverage_output = f"{coverage_result.stdout}\0{coverage_result.stderr}".encode()
+        return _LsofCoverageEvidence(
+            executable=executable,
+            version=version,
+            target=str(target),
+            query_argv=tuple(query_argv),
+            return_code=result.returncode,
+            identity=identity,
+            query_output_sha256=hashlib.sha256(query_output).hexdigest(),
+            coverage_argv=tuple(coverage_argv),
+            coverage_return_code=coverage_result.returncode,
+            coverage_stdout=coverage_result.stdout,
+            coverage_stderr=coverage_result.stderr,
+            coverage_output_sha256=hashlib.sha256(coverage_output).hexdigest(),
+            sentinel_directory=str(output_dir.resolve(strict=True)),
+            sentinel_path=sentinel_realpath,
+            sentinel_pid=os.getpid(),
+            output_complete=True,
+            all_processes_visible=True,
+            target_scope_complete=True,
+            permission_errors_absent=True,
+            target_opened=bool(matches.target_pids[str(target)]),
+        )
+
+    return probe
+
+
 def _identity_is_unchanged(path: Path, identity: _FileIdentity) -> bool:
     try:
         info = path.lstat()
@@ -796,9 +972,16 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
         return "目標在 lsof 查詢期間被替換或變更，不處理"
     if coverage_probe is None:
         return "lsof 沒有列出占用，但缺少完整程序可見性證據，狀態 UNKNOWN，不處理"
-    evidence = coverage_probe(lsof, version, target, argv, result, identity)
+    try:
+        evidence = coverage_probe(lsof, version, target, argv, result, identity)
+    except Exception:
+        return "lsof 完整涵蓋探測失敗，狀態 UNKNOWN，不處理"
     if evidence is None or not evidence.validates(lsof, version, target, argv, result, identity):
         return "lsof 無占用結果缺少有效的完整涵蓋證據，狀態 UNKNOWN，不處理"
+    if not _identity_is_unchanged(path, identity):
+        return "目標在 lsof 查詢期間被替換或變更，不處理"
+    if evidence.target_opened:
+        return "lsof 顯示目標檔案仍被開啟，不處理"
     return None
 
 
@@ -810,10 +993,11 @@ def default_runtime() -> Runtime:
     )
 
     root = canonical_project_root()
+    coverage_probe = make_lsof_coverage_probe(root / LOG_RELATIVE_PATH.parent)
     return Runtime(
         root=root,
         private_size=private_size_for_path,
-        open_check=_lsof_open_reason,
+        open_check=lambda path: _lsof_open_reason(path, coverage_probe=coverage_probe),
         freshness=lambda args: check_main_freshness(TOOL_NAME, args, repo_path=root),
         free_bytes=lambda path: shutil.disk_usage(path).free,
         now=lambda: datetime.now(UTC),

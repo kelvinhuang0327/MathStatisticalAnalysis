@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tools.msa_replay_freshness import build_report
+import pytest
+from tools.msa_replay_freshness import InputError, build_report
 
 LOTTERY = "BIG_LOTTO"
 STRATEGY = "fixture_strategy"
@@ -14,6 +15,85 @@ DATA = "dataset-a"
 RUN = "run-a"
 WINDOW = "FULL"
 TICKETS = 3
+
+
+def test_rankings_window_requires_selection_and_preserves_identity(tmp_path: Path) -> None:
+    item = identity()
+    item["target_ids"] = ["110000001"]
+    source = write_json(
+        tmp_path / "multi.json", {"rankings": {"BIG_LOTTO/FULL": [item], "DAILY_539/FULL": []}}
+    )
+    with pytest.raises(InputError, match="ranking-key"):
+        build_report(ranking_snapshot_path=source)
+    report = build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/FULL")
+    assert report["ranking_key"] == "BIG_LOTTO/FULL"
+    assert report["strategy_count"] == 1
+    with pytest.raises(InputError, match="ranking-key"):
+        build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/OTHER")
+
+
+def test_rankings_rejects_conflicts_and_invalid_provenance(tmp_path: Path) -> None:
+    item = identity()
+    source = write_json(tmp_path / "multi.json", {"rankings": {"BIG_LOTTO/FULL": [item, item]}})
+    with pytest.raises(InputError, match="duplicate ranking identity"):
+        build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/FULL")
+    item["lottery_type"] = "DAILY_539"
+    write_json(source, {"rankings": {"BIG_LOTTO/FULL": [item]}})
+    with pytest.raises(InputError, match="conflicts"):
+        build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/FULL")
+    write_json(
+        source,
+        {
+            "rankings": {"BIG_LOTTO/FULL": []},
+            "provenance": {
+                "version": 1,
+                "mode": "standard",
+                "revision": "0" * 40,
+                "bounds": {"BIG_LOTTO": 10},
+                "fingerprints": {"BIG_LOTTO/FULL": "a" * 64},
+            },
+        },
+    )
+    with pytest.raises(InputError, match="provenance"):
+        build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/FULL")
+
+
+def test_strict_window_matches_legacy_projection(tmp_path: Path) -> None:
+    first = identity()
+    first["target_ids"] = ["110000001"]
+    first["success_rate"] = 0.8
+    second = identity(strategy_version="v2")
+    second["target_ids"] = ["110000002"]
+    legacy = write_json(
+        tmp_path / "legacy.json",
+        {"lottery_type": "BIG_LOTTO", "window": "FULL", "items": [first, second]},
+    )
+    multi = write_json(
+        tmp_path / "strict.json",
+        {
+            "rankings": {"BIG_LOTTO/FULL": [first, second]},
+            "provenance": {
+                "version": 1,
+                "mode": "experiment",
+                "revision": "0" * 40,
+                "bounds": {"BIG_LOTTO": 115000011},
+                "fingerprints": {"BIG_LOTTO/FULL": "a" * 64},
+            },
+        },
+    )
+    left = build_report(ranking_snapshot_path=legacy)
+    right = build_report(ranking_snapshot_path=multi, ranking_key="BIG_LOTTO/FULL")
+    assert [s["identity"] for s in left["strategies"]] == [
+        s["identity"] for s in right["strategies"]
+    ]
+    assert "success_rate" not in json.dumps(right)
+
+
+def test_rankings_reject_duplicate_json_keys(tmp_path: Path) -> None:
+    source = tmp_path / "dup.json"
+    source.write_text('{"rankings":{"BIG_LOTTO/FULL":[],"BIG_LOTTO/FULL":[]}}')
+    with pytest.raises(InputError, match="duplicate JSON key"):
+        build_report(ranking_snapshot_path=source, ranking_key="BIG_LOTTO/FULL")
 
 
 def identity(**overrides: Any) -> dict[str, Any]:
@@ -88,11 +168,7 @@ def report_for(
 
 
 def by_window(report: dict[str, Any], window: str = WINDOW) -> dict[str, Any]:
-    return next(
-        item
-        for item in report["strategies"]
-        if item["identity"]["window"] == window
-    )
+    return next(item for item in report["strategies"] if item["identity"]["window"] == window)
 
 
 def test_110_vs_106_counts_four_missing_roster_periods(tmp_path: Path) -> None:
@@ -168,9 +244,7 @@ def test_strategy_version_mismatch_stays_incomparable(tmp_path: Path) -> None:
         },
     )
     version_one = next(
-        item
-        for item in report["strategies"]
-        if item["identity"]["strategy_version"] == "v1"
+        item for item in report["strategies"] if item["identity"]["strategy_version"] == "v1"
     )
     comparison = version_one["layers"]["stage"]["identity_status"]
     assert comparison["status"] == "INCOMPARABLE"
@@ -200,14 +274,10 @@ def test_run_mismatch_is_incomparable_even_when_strategy_version_matches(
         roster=make_roster(["101", "102"]),
         evidence={
             "stage": stage_doc("stage", ["101", "102"], identity_overrides={"run_id": "run-a"}),
-            "ranking": stage_doc(
-                "ranking", ["101", "102"], identity_overrides={"run_id": "run-b"}
-            ),
+            "ranking": stage_doc("ranking", ["101", "102"], identity_overrides={"run_id": "run-b"}),
         },
     )
-    run_a = next(
-        item for item in report["strategies"] if item["identity"]["run_id"] == "run-a"
-    )
+    run_a = next(item for item in report["strategies"] if item["identity"]["run_id"] == "run-a")
     comparison = run_a["layers"]["ranking"]["identity_status"]
     assert comparison["status"] == "INCOMPARABLE"
     assert comparison["mismatched_fields"] == ["run_id"]
@@ -231,9 +301,7 @@ def test_observation_times_measure_pipeline_delay_for_same_draw(tmp_path: Path) 
         roster=make_roster(["101"]),
         evidence={
             "draw_source": draw_source,
-            "stage": stage_doc(
-                "stage", ["101"], observed_at="2026-12-01T00:05:00+00:00"
-            ),
+            "stage": stage_doc("stage", ["101"], observed_at="2026-12-01T00:05:00+00:00"),
         },
     )
     comparison = by_window(report)["consecutive_comparisons"]["draw_source->stage"]

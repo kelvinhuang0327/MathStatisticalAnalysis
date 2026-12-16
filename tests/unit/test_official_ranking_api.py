@@ -1,7 +1,10 @@
 # pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from datetime import date, timedelta
 from fractions import Fraction
 from math import comb
@@ -1889,6 +1892,122 @@ def test_only_verified_saved_provenance_can_contribute_to_ranking(
         assert "SOURCE_HISTORY_PROVENANCE_" in row["unknown_reason"]
     assert (rows["failed"]["failed_count"], rows["failed"]["rank"]) == (1, None)
     assert (rows["not-eligible"]["not_eligible_count"], rows["not-eligible"]["rank"]) == (1, None)
+
+
+def test_official_ranking_output_order_is_stable_across_hash_seeds() -> None:
+    target = {
+        "run_id": "rank-run",
+        "target_draw_id": "001",
+        "target_draw_date": "2026-01-01",
+        "main": "[1,2,3,4,5,6]",
+        "special": "[7]",
+        "target_unverified": False,
+    }
+    cells: list[dict[str, Any]] = []
+
+    def add_cell(
+        strategy_id: str,
+        run_id: str,
+        *,
+        provenance: str = "VERIFIED",
+        ticket: list[int] | None = None,
+    ) -> None:
+        cells.append(
+            {
+                "cell_identity": f"{run_id}:{strategy_id}",
+                "run_id": run_id,
+                "target_draw_id": "001",
+                "target_draw_date": "2026-01-01",
+                "strategy_id": strategy_id,
+                "strategy_version": "v1",
+                "execution_version": "execution-v1",
+                "dataset_identity": "dataset-v1",
+                "scope_status": "MANIFEST",
+                "execution_status": "COMPLETE",
+                "ranking_window_included": True,
+                "ticket_count": 1,
+                "tickets": (
+                    [[1, json.dumps(ticket), "[]"]] if ticket is not None else []
+                ),
+                "ticket_evidence_valid": ticket is not None,
+                "source_history_provenance_status": provenance,
+                "payload_winning_present": False,
+            }
+        )
+
+    # Keep input order explicit. Ranking values and existing ranked-row display
+    # order must remain unchanged by a fix to the unranked row order.
+    add_cell("rank-a", "rank-run", ticket=[20, 21, 22, 23, 24, 25])
+    add_cell("rank-z", "rank-run", ticket=[1, 2, 3, 4, 5, 6])
+    unknown_target = {**target, "run_id": "unknown-run"}
+    for index in range(16):
+        strategy_id = f"unknown-{index:02d}"
+        cells.append(
+            {
+                "cell_identity": f"unknown-run:{strategy_id}",
+                "run_id": "unknown-run",
+                "target_draw_id": "001",
+                "target_draw_date": "2026-01-01",
+                "strategy_id": strategy_id,
+                "strategy_version": "v1",
+                "execution_version": "execution-v1",
+                "dataset_identity": "dataset-v1",
+                "scope_status": "MANIFEST",
+                "execution_status": "MISSING",
+                "manifest_expected": True,
+                "manifest_matrix_valid": True,
+                "manifest_matrix_reason": None,
+                "lineage_withheld_reason": "NO_EXPLICIT_LINEAGE",
+            }
+        )
+
+    payload = json.dumps(
+        {"targets": [target, unknown_target], "cells": cells},
+        separators=(",", ":"),
+    )
+    script = (
+        "import json,sys; "
+        "from lottolab.application.replay_official_ranking import aggregate_ranking; "
+        "p=json.load(sys.stdin); "
+        "r=aggregate_ranking('BIG_LOTTO','FULL',p['targets'],p['cells'],{}); "
+        "sys.stdout.write(json.dumps(r,sort_keys=True,separators=(',',':')))"
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    outputs: list[str] = []
+    for seed in ("1", "2", "17", "91"):
+        environment = os.environ.copy()
+        environment.update(
+            PYTHONHASHSEED=seed,
+            PYTHONDONTWRITEBYTECODE="1",
+            PYTHONPATH=str(repo_root / "src"),
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            env=environment,
+            input=payload,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        outputs.append(completed.stdout)
+
+    assert len(set(outputs)) == 1
+    rows = json.loads(outputs[0])
+    ranked = [row for row in rows if row["run_id"] == "rank-run" and row["ticket_count"] == 1]
+    assert [(row["strategy_id"], row["rank"]) for row in ranked] == [
+        ("rank-a", 2),
+        ("rank-z", 1),
+    ]
+    assert [(row["successes"], row["rate"]) for row in ranked] == [(0, 0.0), (1, 1.0)]
+    unknown = [row for row in rows if row["run_id"] == "unknown-run"]
+    assert unknown
+    assert all(
+        (row["rate"], row["baseline"], row["delta"], row["rank"]) == (None,) * 4
+        and row["ranking_exclusion_reason"] == "SOURCE_UNKNOWN"
+        for row in unknown
+    )
 
 
 @pytest.mark.parametrize("rule_field", ["rule", "rule_boundary_exclusive"])

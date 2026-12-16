@@ -5,9 +5,12 @@ selection-window evidence; earlier executions are retired identity-only."""
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -157,6 +160,32 @@ def _seed_prior_and_terminal(
         strategy_id=strategy_id,
         lottery_type=lottery_type,
     )
+
+
+def _make_advanced_terminal_clone(target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    evidence = target.parent / "lineage-terminal-evidence"
+    connection = _connection()
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        _seed_run(
+            connection,
+            run_id="run-later",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-later",
+        )
+        connection.commit()
+        destination = sqlite3.connect(target)
+        try:
+            connection.backup(destination)
+        finally:
+            destination.close()
+    finally:
+        connection.close()
 
 
 def test_85_cohorts_preview_all_chainable(tmp_path: Path) -> None:
@@ -316,6 +345,133 @@ def test_existing_chain_keeps_decisions_and_retires_outside_version(
         connection.close()
 
 
+def test_existing_terminal_advances_without_reactivation_and_then_advances_again(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        original_rows = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert {(row[1], row[2], row[3]) for row in original_rows} == {
+            ("ACTIVATE", "exec-new", None),
+            ("SUPERSEDE", "exec-old", retired_execution_marker("exec-old")),
+        }
+
+        # An older outside execution is still retired, while a newer complete
+        # execution advances the existing terminal with a real chain edge.
+        _seed_run(
+            connection,
+            run_id="run-outside",
+            created_at="2025-12-01T00:00:00Z",
+            execution_version="exec-outside",
+            valid_manifest=False,
+        )
+        _seed_run(
+            connection,
+            run_id="run-later",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-later",
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert not candidate.activate_terminal
+        assert candidate.superseded_terminal == "exec-new"
+        assert candidate.effective_execution_version == "exec-later"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-outside"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        after_first_advance = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert set(original_rows).issubset(set(after_first_advance))
+        new_rows = set(after_first_advance) - set(original_rows)
+        assert {(row[1], row[2], row[3]) for row in new_rows} == {
+            ("SUPERSEDE", "exec-new", "exec-later"),
+            ("SUPERSEDE", "exec-outside", retired_execution_marker("exec-outside")),
+        }
+        resolutions = {
+            item.cohort_key: item for item in resolve_execution_lineage_groups(connection)
+        }
+        resolution = resolutions[COHORT]
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.lineage_execution_versions == ("exec-new", "exec-later")
+        assert resolution.effective_execution_version == "exec-later"
+        retired_rows = connection.execute(
+            "SELECT execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE decision_type='SUPERSEDE' "
+            "AND replacement_execution_version LIKE 'retired-before-terminal:%'"
+        ).fetchall()
+        assert set(retired_rows) == {
+            ("exec-old", retired_execution_marker("exec-old")),
+            ("exec-outside", retired_execution_marker("exec-outside")),
+        }
+
+        # Repeating the same input adds no decisions.
+        before_repeat = set(after_first_advance)
+        repeated = plan_terminal_evidence_chains(connection, evidence)
+        assert not repeated.candidates
+        assert (
+            set(
+                connection.execute(
+                    "SELECT decision_id,decision_type,execution_version,"
+                    "replacement_execution_version "
+                    "FROM replay_backfill_execution_lineage"
+                ).fetchall()
+            )
+            == before_repeat
+        )
+
+        # A subsequent qualified execution advances the same chain tip again.
+        _seed_run(
+            connection,
+            run_id="run-final",
+            created_at="2026-04-01T00:00:00Z",
+            execution_version="exec-final",
+        )
+        connection.commit()
+        second_plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(second_plan.candidates) == 1
+        assert second_plan.candidates[0].superseded_terminal == "exec-later"
+        assert second_plan.candidates[0].effective_execution_version == "exec-final"
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        final_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert final_resolution.lineage_status == "RESOLVED"
+        assert final_resolution.lineage_execution_versions == (
+            "exec-new",
+            "exec-later",
+            "exec-final",
+        )
+        assert final_resolution.effective_execution_version == "exec-final"
+        final_rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage"
+        ).fetchall()
+        assert final_rows.count(("SUPERSEDE", "exec-later", "exec-final")) == 1
+    finally:
+        connection.close()
+
+
 def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
     connection = _connection()
     try:
@@ -338,6 +494,112 @@ def test_terminal_without_selection_evidence_is_skipped(tmp_path: Path) -> None:
         plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
         assert not plan.candidates
         assert [item.reason for item in plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+    finally:
+        connection.close()
+
+
+def test_newer_incomplete_execution_does_not_advance_existing_terminal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        before = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+
+        _seed_run(
+            connection,
+            run_id="run-incomplete-newer",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-incomplete",
+            statuses=("FAILED",),
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert not candidate.activate_terminal
+        assert candidate.superseded_terminal is None
+        assert candidate.effective_execution_version == "exec-new"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-incomplete"]
+        merge_module._print_terminal_plan(plan)
+        rendered = capsys.readouterr().out
+        assert "KEEP-EXISTING DAILY_539|multi|v1|exec-new" in rendered
+        assert "EFFECTIVE DAILY_539|multi|v1|exec-new" in rendered
+        assert "SUPERSEDE " not in rendered
+        repeated = plan_terminal_evidence_chains(connection, evidence)
+        assert merge_module._terminal_plan_identity(
+            repeated
+        ) == merge_module._terminal_plan_identity(plan)
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "exec-new"
+        assert (
+            resolution.reason == "EXPLICIT_CHAIN_AND_RETIRED_EXECUTIONS_COVER_OBSERVED_EXECUTIONS"
+        )
+        after = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+        assert set(before).issubset(set(after))
+        assert ("SUPERSEDE", "exec-incomplete", retired_execution_marker("exec-incomplete")) in {
+            (row[1], row[2], row[3]) for row in after
+        }
+    finally:
+        connection.close()
+
+
+def test_newer_complete_execution_without_manifest_keeps_existing_terminal(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(connection, evidence, decision_actor="test-owner")
+        connection.commit()
+        before = connection.execute(
+            "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+        ).fetchall()
+
+        _seed_run(
+            connection,
+            run_id="run-without-manifest",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-without-manifest",
+            valid_manifest=False,
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence)
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+        assert (
+            connection.execute(
+                "SELECT decision_id,decision_type,execution_version,replacement_execution_version "
+                "FROM replay_backfill_execution_lineage ORDER BY decision_id"
+            ).fetchall()
+            == before
+        )
     finally:
         connection.close()
 
@@ -625,6 +887,130 @@ def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
 
     with pytest.raises(SystemExit):
         merge_module.main(["--terminal-evidence-only"])
+
+
+def test_cli_preview_displays_superseded_terminal_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    _make_advanced_terminal_clone(target)
+
+    def freshness_pass(
+        _name: str,
+        _argv: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del _name, _argv, repo_path, stdout, stderr
+        return 0
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+
+    def allow_synthetic_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        merge_module, "is_project_scratch_database_boundary", allow_synthetic_scratch
+    )
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    result = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--terminal-evidence-only",
+            "--clone-target",
+            str(target),
+        ]
+    )
+
+    assert result == 0
+    rendered = capsys.readouterr().out
+    assert "SUPERSEDE DAILY_539|multi|v1|exec-new->exec-later|run=run-later|sha256=" in rendered
+    assert "EFFECTIVE DAILY_539|multi|v1|exec-later" in rendered
+    assert "Preview only; no database or evidence files were written." in rendered
+
+
+def test_locked_plan_rejects_superseded_terminal_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    _make_advanced_terminal_clone(target)
+    actual_plan = merge_module.plan_terminal_evidence_chains
+    identities: list[tuple[object, ...]] = []
+    calls = 0
+
+    def plan_with_old_tip_drift(connection: sqlite3.Connection, evidence: Path):
+        nonlocal calls
+        plan = actual_plan(connection, evidence)
+        if calls == 0:
+            identities.append(merge_module._terminal_plan_identity(plan))
+        else:
+            changed = replace(plan.candidates[0], superseded_terminal="exec-drifted")
+            plan = replace(plan, candidates=(changed, *plan.candidates[1:]))
+            identities.append(merge_module._terminal_plan_identity(plan))
+        calls += 1
+        return plan
+
+    monkeypatch.setattr(merge_module, "plan_terminal_evidence_chains", plan_with_old_tip_drift)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+
+    def allow_synthetic_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        merge_module, "is_project_scratch_database_boundary", allow_synthetic_scratch
+    )
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    def no_recovery_needed(_target: Path, _lease: Path | None = None) -> None:
+        return None
+
+    @contextmanager
+    def no_lease(_path: Path, _task_id: str) -> Generator[None]:
+        yield
+
+    @contextmanager
+    def no_writer_lock(_target: Path) -> Generator[None]:
+        yield
+
+    def backup_must_not_run(
+        _target: Path,
+        _backup: Path,
+        *,
+        workload_bytes: int = 0,
+        preserve_failed: bool = False,
+    ) -> merge_module.BackupArtifact:
+        del _target, _backup, workload_bytes, preserve_failed
+        pytest.fail("backup must not run after plan drift")
+
+    class InteractiveInput(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def confirm_yes(_prompt: str = "") -> str:
+        return "y"
+
+    monkeypatch.setattr(merge_module, "_check_recovery_needed", no_recovery_needed)
+    monkeypatch.setattr(merge_module, "_lease", no_lease)
+    monkeypatch.setattr(merge_module, "_acquire_writer_lock", no_writer_lock)
+    monkeypatch.setattr(merge_module.sys, "stdin", InteractiveInput())
+    monkeypatch.setattr("builtins.input", confirm_yes)
+    monkeypatch.setattr(merge_module, "_backup", backup_must_not_run)
+
+    with pytest.raises(ValueError, match="terminal-evidence plan changed after confirmation"):
+        merge_module._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+
+    assert calls == 2
+    assert len(identities) == 2
+    assert identities[0] != identities[1]
+    assert not list(target.parent.glob("*.pre-lineage-terminal.sqlite3"))
 
 
 def test_mismatched_retirement_edge_is_refused() -> None:

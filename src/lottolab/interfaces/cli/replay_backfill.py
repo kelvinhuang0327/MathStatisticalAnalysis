@@ -133,8 +133,12 @@ def weighted_subset_provenance(record_evidence: JsonObject) -> JsonObject:
     }
 
 
-def execution_source_identity() -> str:
-    """Pin the local code used by adapters, their helpers, scoring and this worker."""
+def execution_source_files() -> tuple[Path, ...]:
+    """List the local code used by adapters, their helpers, scoring and this worker.
+
+    Official-ranking reads live in ``replay_official_ranking_reads`` and are
+    deliberately not listed: they never change what a replay persists.
+    """
     package = Path(__file__).resolve().parents[2]
     files = [
         *(package / "domain").rglob("*.py"),
@@ -146,8 +150,14 @@ def execution_source_identity() -> str:
         package / "infrastructure/persistence/replay_backfill_store.py",
         Path(__file__),
     ]
+    return tuple(sorted(set(files)))
+
+
+def execution_source_identity() -> str:
+    """Pin the local code used by adapters, their helpers, scoring and this worker."""
+    package = Path(__file__).resolve().parents[2]
     digest = hashlib.sha256()
-    for file in sorted(set(files)):
+    for file in execution_source_files():
         digest.update(str(file.relative_to(package)).encode() + b"\x00" + file.read_bytes())
     return digest.hexdigest()
 

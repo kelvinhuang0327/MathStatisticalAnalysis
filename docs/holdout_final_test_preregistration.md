@@ -66,7 +66,7 @@
 1. #759 串接工具合併，85 組 539／威力彩進正式排行；大樂透 v2 暫存庫由 Owner 在 Mac 寫入並啟用；正式排行以新資料重算完成。
 2. 候選身分附錄 amendment PR 已合併（第 2 節欄位齊全）。
 3. #768 護欄測試在當時 main 全綠；除 `tools/msa_promote.py` 外無入口可讀保留期。
-4. 工具支援範圍確認：目前 `msa_promote.py` 的精確晉升核對以大樂透為範圍，且只有大樂透在 `config/holdout_boundaries.json` 釘死 `holdout_outcome_sha256`；539／威力彩尚無 outcome 雜湊。539／威力彩核對前，須先以同等程序（指令自讀正式庫、雜湊釘死、來源 commit 為 main 祖先、共用紀錄與 k 上限）補齊工具與雜湊，並以 PR 合併；在此之前只執行大樂透 1 次核對，其餘 2 個候選維持登記待執行，不得以其他方式讀保留期代替。
+4. 工具支援範圍確認（2026-12-16 更新）：`msa_promote.py` 已支援三彩種精確晉升核對與 `--print-outcome-hash` 唯讀雜湊輸出，且三彩種皆已在 `config/holdout_boundaries.json` 釘死 `holdout_outcome_sha256`。原「539／威力彩尚無 outcome 雜湊、只執行大樂透 1 次」的限制已解除；三彩種核對仍須符合本節其餘前置條件，並由 Owner 輸入 `y` 執行，不得以其他方式讀保留期代替。
 5. 執行由 Owner 在互動終端輸入 `y` 進行（P7）；本登記不授權自動執行。
 
 ## 6. 偏離處理

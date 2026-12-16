@@ -602,8 +602,26 @@ class FakeProcess:
     stderr: str = ""
 
 
+STDOUT_VERSION = FakeProcess(0, stdout="lsof version 4.91\n")
+MACOS_LSOF_VERSION = (
+    "lsof version information:\n"
+    "    revision: 4.91\n"
+    "    latest revision: ftp://lsof.itap.purdue.edu/pub/tools/unix/lsof/\n"
+    "    latest FAQ: ftp://lsof.itap.purdue.edu/pub/tools/unix/lsof/FAQ\n"
+    "    latest man page: ftp://lsof.itap.purdue.edu/pub/tools/unix/lsof/lsof_man\n"
+    "    configuration info: libproc-based\n"
+    "    Anyone can list all files.\n"
+    "    /dev warnings are disabled.\n"
+    "    Kernel ID check is disabled.\n"
+)
+
+
 def patch_lsof(
-    monkeypatch: pytest.MonkeyPatch, *, found: bool, result: FakeProcess | Exception
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    found: bool,
+    result: FakeProcess | Exception | Callable[[], FakeProcess],
+    version: FakeProcess | Exception = STDOUT_VERSION,
 ) -> list[Sequence[str]]:
     calls: list[Sequence[str]] = []
 
@@ -612,23 +630,133 @@ def patch_lsof(
 
     monkeypatch.setattr(msa_backup_retention.shutil, "which", fake_which)
 
-    def fake_run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
-        if command[-1:] == ["-v"]:
-            return subprocess.CompletedProcess(
-                args=list(command), returncode=0, stdout="lsof version 4.91\n", stderr=""
-            )
-        if isinstance(result, Exception):
-            raise result
+        is_version = command[-1:] == ["-v"]
+        assert kwargs["timeout"] == (15 if is_version else 60)
+        response = version if is_version else result
+        if isinstance(response, Exception):
+            raise response
+        if callable(response):
+            response = response()
         return subprocess.CompletedProcess(
             args=list(command),
-            returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
+            returncode=response.returncode,
+            stdout=response.stdout,
+            stderr=response.stderr,
         )
 
     monkeypatch.setattr(msa_backup_retention.subprocess, "run", fake_run)
     return calls
+
+
+def test_macos_lsof_version_reaches_query_without_claiming_coverage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "backup.sqlite3"
+    target.write_bytes(b"synthetic")
+    assert len(MACOS_LSOF_VERSION.encode()) == 392
+    calls = patch_lsof(
+        monkeypatch,
+        found=True,
+        result=FakeProcess(1),
+        version=FakeProcess(0, stderr=MACOS_LSOF_VERSION),
+    )
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    reason = check(target)
+    assert calls == [
+        ["/fake/lsof", "-v"],
+        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())],
+    ]
+    assert "UNKNOWN" in (reason or "")
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        FakeProcess(0),
+        FakeProcess(1, stderr=MACOS_LSOF_VERSION),
+        subprocess.TimeoutExpired("lsof -v", 15),
+        FakeProcess(0, stdout="lsof version 4.91\n", stderr=MACOS_LSOF_VERSION),
+        FakeProcess(0, stdout="lsof version 4.91\nlsof version 4.91\n"),
+        FakeProcess(0, stdout="lsof version 4.91\nwarning\n"),
+        FakeProcess(0, stdout="lsof version 4.\n"),
+        FakeProcess(0, stdout="lsof version 4." + "9" * 4096 + "\n"),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION + "lsof: WARNING: partial access\n"),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION + "    unknown field\n"),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION.replace("    revision: 4.91\n", "")),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION.replace("4.91", "4.91\n    revision: 4.91")),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION.replace("4.91", "4.91\n    revision: 4.92")),
+        FakeProcess(0, stderr=MACOS_LSOF_VERSION[:-1]),
+        # Even a prefix ending on a clean line boundary is incomplete.
+        *[
+            FakeProcess(0, stderr=MACOS_LSOF_VERSION[:i])
+            for i in range(1, len(MACOS_LSOF_VERSION))
+            if MACOS_LSOF_VERSION[i - 1] == "\n"
+        ],
+    ],
+)
+def test_lsof_invalid_version_stops_before_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, version: FakeProcess | Exception
+) -> None:
+    target = tmp_path / "backup.sqlite3"
+    target.write_bytes(b"synthetic")
+    calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1), version=version)
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    assert "版本" in (check(target) or "")
+    assert calls == [["/fake/lsof", "-v"]]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("warning", "stderr"),
+        ("rc1_empty", "UNKNOWN"),
+        ("rc0_no_probe", "UNKNOWN"),
+        ("alias", "仍被開啟"),
+        ("replacement", "被替換"),
+        ("truncated", "截斷"),
+    ],
+)
+def test_macos_version_does_not_clear_unsafe_backup(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+) -> None:
+    target = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    newest = env.add_backup(T3, "2026-12-13T07:04:25+00:00")
+    alias = env.root / "alias.sqlite3"
+    if case == "alias":
+        os.link(target, alias)
+
+    def query() -> FakeProcess:
+        if case == "replacement":
+            target.rename(env.root / "original")
+            target.write_bytes(b"replacement")
+        if case == "alias":
+            return FakeProcess(0, stdout=f"p123\0f3r\0n{alias}\0")
+        if case == "warning":
+            return FakeProcess(0, stderr="lsof: warning")
+        if case == "truncated":
+            return FakeProcess(0, stdout="p123\0f3r\0n")
+        return FakeProcess(0 if case == "rc0_no_probe" else 1)
+
+    calls = patch_lsof(
+        monkeypatch, found=True, result=query, version=FakeProcess(0, stderr=MACOS_LSOF_VERSION)
+    )
+    check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    unlinks: list[Path] = []
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", unlinks.append)
+
+    def open_check(path: Path) -> str | None:
+        return check(path) if path == target else None
+
+    runtime = dataclass_replace(env.runtime(), open_check=open_check)
+    plan = msa_backup_retention.build_plan(runtime, keep=1)
+    rows = by_name(plan)
+    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())]
+    assert rows[T1].action == "SKIP" and reason in rows[T1].reason
+    assert rows[T3].action == "KEEP"
+    assert not plan.deletions and not unlinks
+    assert target.exists() and newest.exists()
 
 
 def test_lsof_check_treats_open_unknown_and_failed_as_not_deletable(
@@ -668,12 +796,16 @@ def test_lsof_check_treats_open_unknown_and_failed_as_not_deletable(
     assert "無法執行" in (check(target) or "")
 
 
+@pytest.mark.parametrize(
+    "response",
+    [STDOUT_VERSION, FakeProcess(0, stderr=MACOS_LSOF_VERSION)],
+)
 def test_lsof_clear_requires_complete_exact_scope_coverage(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, response: FakeProcess
 ) -> None:
     target = tmp_path / "backup.sqlite3"
     target.write_bytes(b"synthetic")
-    calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1))
+    calls = patch_lsof(monkeypatch, found=True, result=FakeProcess(1), version=response)
     check = msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
 
     def complete_coverage(
@@ -684,6 +816,10 @@ def test_lsof_clear_requires_complete_exact_scope_coverage(
         result: subprocess.CompletedProcess[str],
         identity: msa_backup_retention._FileIdentity,  # pyright: ignore[reportPrivateUsage]
     ) -> msa_backup_retention._LsofCoverageEvidence:  # pyright: ignore[reportPrivateUsage]
+        assert version == "4.91"
+        assert resolved_target == target.resolve()
+        assert result.args == argv and not result.stdout and not result.stderr
+        assert identity.inode == target.stat().st_ino
         return msa_backup_retention._LsofCoverageEvidence(  # pyright: ignore[reportPrivateUsage]
             executable=executable,
             version=version,

@@ -216,6 +216,7 @@
       "115000201",
       "115000202"
     ],
+    "holdout_outcome_sha256": "05f283ce2644315644487deaf1a84d1bc80b3cba7a27757fa3f25c92482e93cc",
     "pinned_date": "2026-12-09",
     "renew_at_checks": 10,
     "renew_after_years": 1,
@@ -421,6 +422,7 @@
       "115000060",
       "115000061"
     ],
+    "holdout_outcome_sha256": "3078d068760ac636d02a72aaf4f9fa135a3d50c36fc5741338814ccc57d83a5a",
     "pinned_date": "2026-12-09",
     "renew_at_checks": 10,
     "renew_after_years": 1,

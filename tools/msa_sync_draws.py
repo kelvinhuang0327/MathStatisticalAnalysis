@@ -50,6 +50,7 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 from lottolab.infrastructure.taiwan_lottery_draw_provider import (
     MAX_RESPONSE_BYTES,
+    DrawProviderTLSVerificationError,
     TaiwanLotteryDrawProvider,
 )
 
@@ -1439,6 +1440,9 @@ def main() -> int:
         if backup is not None:
             print(f"Appended {count} draws; backup: {backup}")
         return 0
+    except DrawProviderTLSVerificationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

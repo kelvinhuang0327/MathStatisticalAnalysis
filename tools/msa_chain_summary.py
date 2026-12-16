@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pyright: reportPrivateUsage=false
 """Read-only one-screen summary of replay cohort chaining (before/after check).
 
 Mac usage (from the main checkout, after ``tools/msa_update_main.py``)::
@@ -35,8 +36,8 @@ from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from lottolab.infrastructure.persistence import replay_backfill_lineage as lineage  # noqa: E402
-from lottolab.infrastructure.persistence.replay_backfill_lineage import (  # noqa: E402
+from lottolab.infrastructure.persistence import replay_backfill_lineage as lineage
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     resolve_execution_lineage_groups,
 )
 
@@ -295,7 +296,7 @@ def render(snapshot: Snapshot, compare: Snapshot | None = None, max_lines: int =
         lines.append(f"verdict: rank-eligible cohorts {_signed(net)}; ambiguous "
                      f"{sum(item.ambiguous for item in snapshot.lotteries)} remain withheld")
     if len(lines) > cap:
-        lines = lines[: cap - 1] + [f"... truncated to {cap} lines"]
+        lines = [*lines[: cap - 1], f"... truncated to {cap} lines"]
     return "\n".join(lines)
 
 
@@ -308,7 +309,7 @@ def _default_database() -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--db", type=Path, help="replay DB (default: registered formal DB, ro)")
     parser.add_argument(
         "--lottery", action="append", choices=ALL_LOTTERIES,

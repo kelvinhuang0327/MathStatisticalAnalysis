@@ -3381,7 +3381,9 @@ def _run_batch(
     if files_only_preview and execute:
         raise ValueError("--files-only-preview 僅支援預覽，不能搭配 --execute。")
     manager = DeleteManager(runtime, execution_guard)
-    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    # Shared protection data may be reused during preview only. Execute batches
+    # must collect fresh protections for every post-confirmation recheck.
+    manager._batch_cache_enabled = not execute  # pyright: ignore[reportPrivateUsage]
     target_snapshots: dict[str, FilesOnlyTargetSnapshot] = {}
     if files_only_preview:
         targets, list_snapshot, target_snapshots = _read_files_only_target_list(

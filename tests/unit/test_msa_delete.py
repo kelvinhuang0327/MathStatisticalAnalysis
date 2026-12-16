@@ -1253,8 +1253,9 @@ def test_scratch_container_is_protected_but_children_are_allowed(tmp_path: Path)
     assert child_decision.allowed
 
 
-def test_protected_paths_are_present_or_marked_reserved() -> None:
+def test_protected_paths_are_present_or_marked_reserved(tmp_path: Path) -> None:
     protected_file = Path(msa_delete.__file__).parent / "protected_paths.txt"
+    fixture_root = tmp_path / "protected-path-fixtures"
     pending_comments: list[str] = []
 
     for raw_line in protected_file.read_text(encoding="utf-8").splitlines():
@@ -1267,7 +1268,14 @@ def test_protected_paths_are_present_or_marked_reserved() -> None:
         if not Path(value).is_absolute():
             pending_comments.clear()
             continue
-        if not Path(value).exists():
+        fixture_path = fixture_root.joinpath(*Path(value).parts[1:])
+        reserved = any(
+            "預留" in comment or "reserved" in comment.lower()
+            for comment in pending_comments
+        )
+        if not reserved:
+            fixture_path.mkdir(parents=True, exist_ok=True)
+        if not fixture_path.exists():
             assert any(
                 "預留" in comment or "reserved" in comment.lower()
                 for comment in pending_comments
@@ -1292,29 +1300,34 @@ def _protected_by_snapshot(snapshot: msa_delete.ProtectionSnapshot, path: Path) 
 
 
 def test_pinned_product_paths_are_protected(tmp_path: Path) -> None:
-    protected_contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
-        encoding="utf-8"
-    )
-    context = _context(tmp_path, main_checkout=msa_delete.CANONICAL_REPO)
-    context.protected_file.write_text(protected_contents, encoding="utf-8")
-    candidates = {research_backtests.DEFAULT_MANIFEST_PATH}
+    source_candidates = {research_backtests.DEFAULT_MANIFEST_PATH}
     for value in research_backtests.PINNED_SOURCE_FILES.values():
         path = value["path"]
         assert isinstance(path, str)
-        candidates.add(Path(path))
+        source_candidates.add(Path(path))
     for value in research_backtests.PINNED_SOURCE_RECEIPTS.values():
         path = value["path"]
         assert isinstance(path, str)
-        candidates.add(Path(path))
+        source_candidates.add(Path(path))
     known_research_artifacts = replay_backfill._KNOWN_RESEARCH_ARTIFACTS  # pyright: ignore[reportPrivateUsage]
-    candidates.update(
-        Path("/Users/kelvin/VibeCoding-WorkSpace/.task-data") / artifact[0]
-        for artifact in known_research_artifacts
+    source_candidates.update(Path(artifact[0]) for artifact in known_research_artifacts)
+
+    candidates = {
+        tmp_path / "pinned-product-paths" / f"candidate-{index:02}"
+        for index, _source in enumerate(sorted(source_candidates, key=str))
+    }
+    main_checkout = tmp_path / "main-checkout"
+    main_checkout.mkdir()
+    product_source = "\n".join(str(candidate) for candidate in sorted(candidates, key=str))
+    context = _context(
+        tmp_path,
+        product_source=product_source,
+        main_checkout=main_checkout,
     )
 
     snapshot = context.manager()._collect_protections()  # pyright: ignore[reportPrivateUsage]
     assert not snapshot.errors
-    assert len(candidates) == 8 + 1 + len(research_backtests.PINNED_SOURCE_FILES) + len(
+    assert len(source_candidates) == 8 + 1 + len(research_backtests.PINNED_SOURCE_FILES) + len(
         research_backtests.PINNED_SOURCE_RECEIPTS
     )
     for candidate in candidates:
@@ -1324,20 +1337,10 @@ def test_pinned_product_paths_are_protected(tmp_path: Path) -> None:
 def test_current_worktree_product_references_exclude_sibling_worktree_root(
     tmp_path: Path,
 ) -> None:
-    current_worktree = Path(msa_delete.__file__).resolve().parents[1]
-    if not current_worktree.is_dir():
-        pytest.skip(f"current branch worktree is unavailable: {current_worktree}")
-
-    runtime = msa_delete.Runtime(
-        repo=current_worktree,
-        protected_file=tmp_path / "protected_paths.txt",
-        home=tmp_path / "fake-home",
-        trash=tmp_path / "trash",
-        log_root=tmp_path / "log",
-        main_checkout=current_worktree,
-        command_runner=FakeExternalCommands().run,
-    )
-    manager = msa_delete.DeleteManager(runtime)
+    current_worktree = tmp_path / "external-worktree"
+    current_worktree.mkdir()
+    context = _context(tmp_path, main_checkout=current_worktree)
+    manager = context.manager()
     references = manager._product_references(None)  # pyright: ignore[reportPrivateUsage]
     sibling_worktree_root = Path(
         "/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees"
@@ -1353,45 +1356,43 @@ def test_current_worktree_product_references_exclude_sibling_worktree_root(
 
 
 def test_database_source_to_target_map_paths_are_protected(tmp_path: Path) -> None:
-    locations_path = msa_delete.CANONICAL_REPO / "data/databases/database-locations.json"
-    if not locations_path.is_file():
-        pytest.skip("database-locations.json is not provisioned in this checkout")
-    locations_payload = cast(
-        dict[str, object], json.loads(locations_path.read_text(encoding="utf-8"))
-    )
-    map_reference = locations_payload.get("source_to_target_map")
-    assert isinstance(map_reference, str)
-    map_path = Path(map_reference).expanduser()
-    if not map_path.is_absolute():
-        map_path = locations_path.parent / map_path
-    map_payload = cast(dict[str, object], json.loads(map_path.read_text(encoding="utf-8")))
-    raw_mappings = map_payload.get("mappings")
-    assert isinstance(raw_mappings, list)
-    mappings = cast(list[object], raw_mappings)
-    assert len(mappings) == 162
+    main_checkout = tmp_path / "main-checkout"
+    map_path = main_checkout / "data/databases/source-to-target-map.json"
+    locations_path = main_checkout / "data/databases/database-locations.json"
+    map_path.parent.mkdir(parents=True)
+    mappings: list[dict[str, object]] = []
     candidates: set[Path] = {map_path}
-    for raw_row in mappings:
-        assert isinstance(raw_row, dict)
-        row = cast(dict[str, object], raw_row)
+    for index in range(162):
+        base = tmp_path / "mapped-databases" / f"row-{index:03}"
+        row: dict[str, object] = {
+            "source": str(base / "source.sqlite"),
+            "target": str(base / "target.sqlite"),
+            "backup": str(base / "backup.sqlite"),
+            "source_identity": {
+                "path": str(base / "identity-path.sqlite"),
+                "realpath": str(base / "identity-realpath.sqlite"),
+            },
+        }
+        mappings.append(row)
         for field_name in ("source", "target", "backup"):
             value = row.get(field_name)
             if isinstance(value, str) and value:
-                path = Path(value).expanduser()
-                candidates.add(path if path.is_absolute() else map_path.parent / path)
-        source_identity = row.get("source_identity", {})
-        if isinstance(source_identity, dict):
-            source_identity = cast(dict[str, object], source_identity)
+                candidates.add(Path(value))
+        source_identity_value = row.get("source_identity", {})
+        if isinstance(source_identity_value, dict):
+            source_identity = cast(dict[str, object], source_identity_value)
             for field_name in ("path", "realpath"):
                 value = source_identity.get(field_name)
                 if isinstance(value, str) and value:
-                    path = Path(value).expanduser()
-                    candidates.add(path if path.is_absolute() else map_path.parent / path)
-
-    protected_contents = (Path(msa_delete.__file__).parent / "protected_paths.txt").read_text(
-        encoding="utf-8"
+                    candidates.add(Path(value))
+    assert len(mappings) == 162
+    locations_path.write_text(
+        json.dumps({"source_to_target_map": str(map_path)}), encoding="utf-8"
     )
-    context = _context(tmp_path, main_checkout=msa_delete.CANONICAL_REPO)
-    context.protected_file.write_text(protected_contents, encoding="utf-8")
+    map_path.write_text(json.dumps({"mappings": mappings}), encoding="utf-8")
+
+    context = _context(tmp_path, main_checkout=main_checkout)
+    context.protected_file.write_text("# synthetic fixed paths\n", encoding="utf-8")
     manager = context.manager()
     snapshot = manager._collect_protections()  # pyright: ignore[reportPrivateUsage]
 
@@ -2053,7 +2054,7 @@ def test_batch_uses_one_confirmation_for_all_allowed_targets(
     ]
 
 
-def test_batch_cached_decisions_match_uncached_and_scan_once(tmp_path: Path) -> None:
+def test_preview_batch_cached_decisions_match_uncached_and_scan_once(tmp_path: Path) -> None:
     fixed, product, launch, cron, allowed = (
         tmp_path / name for name in ("fixed", "product", "launch", "cron", "allowed")
     )
@@ -2082,6 +2083,96 @@ def test_batch_cached_decisions_match_uncached_and_scan_once(tmp_path: Path) -> 
     assert all(not decision.allowed for decision in actual[1:])
     assert sum("grep" in call for call in context.external.calls) == 2
     assert sum("worktree" in call and "list" in call for call in context.external.calls) == 1
+
+
+def test_preview_batch_protection_index_matches_uncached_alias_decisions(
+    tmp_path: Path,
+) -> None:
+    fixed_root = tmp_path / "fixed"
+    fixed_root.mkdir()
+    fixed_file = fixed_root / "exact.db"
+    fixed_file.write_text("synthetic", encoding="utf-8")
+    fixed_alias = tmp_path / "fixed-alias"
+    fixed_alias.symlink_to(fixed_root, target_is_directory=True)
+
+    container = tmp_path / "scratch-container"
+    container.mkdir()
+    container_child = container / "allowed-child"
+    container_child.write_text("synthetic", encoding="utf-8")
+
+    nested_root = tmp_path / "nested"
+    nested_root.mkdir()
+    nested_protection = nested_root / "protected.db"
+    nested_protection.write_text("synthetic", encoding="utf-8")
+
+    snapshot = msa_delete.ProtectionSnapshot(
+        paths=[
+            msa_delete.ProtectedPath(fixed_file, "fixed path"),
+            msa_delete.ProtectedPath(container, "container", container=True),
+            msa_delete.ProtectedPath(nested_protection, "nested path"),
+        ]
+    )
+    manager = _context(tmp_path).manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    candidates = [
+        fixed_file,
+        fixed_root,
+        fixed_root / "other.db",
+        fixed_alias / "exact.db",
+        fixed_alias / "other.db",
+        container,
+        container_child,
+        tmp_path,
+        nested_root,
+        nested_protection,
+        tmp_path / "unrelated.db",
+    ]
+
+    for candidate in candidates:
+        assert manager._protected_overlap(  # pyright: ignore[reportPrivateUsage]
+            candidate, snapshot
+        ) == msa_delete.protected_overlap(candidate, snapshot)
+
+
+def test_execute_batch_rechecks_each_target_after_protection_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_text("keep", encoding="utf-8")
+    second.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(f"{first}\n{second}\n", encoding="utf-8")
+    executed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        if decision.path == first:
+            _write_fixed_path(context, second)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert executed == [str(first)]
+    assert first.read_text(encoding="utf-8") == "keep"
+    assert second.read_text(encoding="utf-8") == "keep"
+    assert "tools/protected_paths.txt" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "PREVIEW_ONLY",
+        "MOVED_TO_TRASH",
+        "BLOCKED_ON_RECHECK",
+    ]
 
 
 def test_batch_snapshot_expires_and_scan_error_blocks_every_target(

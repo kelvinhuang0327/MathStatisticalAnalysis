@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from tools import msa_scratch_clone_guard as guard
 
+_TEST_NOW = datetime(2026, 12, 15, 16, 30, tzinfo=UTC)
+
 
 class _FakeDiskUsage(NamedTuple):
     total: int
@@ -60,7 +62,7 @@ def _write_holder_clone(
     record = guard._holder_record(source, holder, None)  # pyright: ignore[reportPrivateUsage]
     record["pid"] = pid
     if created_at is None:
-        created_at = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
+        created_at = (_TEST_NOW - timedelta(hours=48)).isoformat()
     if owner_pid is not None:
         record["owner_pid"] = owner_pid
     record["created_at"] = created_at
@@ -97,12 +99,12 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     source = tmp_path / "source.sqlite3"
     _make_database(source)
     holder = "run-guard-holder"
-    created_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    created_at = (_TEST_NOW - timedelta(minutes=31)).isoformat(timespec="seconds").replace(
+        "+00:00", "Z"
+    )
     clone = scratch_dir / "run-guarded.sqlite3"
     sidecar = _write_holder_clone(source, clone, holder=holder, pid=111, created_at=created_at)
-    guard_day = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(
-        ZoneInfo("Asia/Taipei")
-    )
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
     guard_dir = project_root / ".task-data" / "_scratch" / f"run-guard-{guard_day:%Y%m%d}" / holder
     guard_dir.mkdir(parents=True)
     (guard_dir / "owner.json").write_text(json.dumps({"code": holder}), encoding="utf-8")
@@ -113,6 +115,7 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda path: lsof_calls.append(path) or (True, None),
         lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -131,12 +134,10 @@ def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
     _make_database(source)
     holder = "task-holder-20261216"
     guard_code = "task-holder"
-    created_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    created_at = _TEST_NOW.isoformat(timespec="seconds").replace("+00:00", "Z")
     clone = scratch_dir / "date-suffixed.sqlite3"
     sidecar = _write_holder_clone(source, clone, holder=holder, pid=116, created_at=created_at)
-    guard_day = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(
-        ZoneInfo("Asia/Taipei")
-    )
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
     guard_dir = (
         project_root / ".task-data" / "_scratch" / f"run-guard-{guard_day:%Y%m%d}" / guard_code
     )
@@ -147,6 +148,7 @@ def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
         scratch_dir,
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -170,7 +172,7 @@ def test_holder_liveness_guard_recognizes_active_space_lease(
     sidecar = _write_holder_clone(source, clone, holder=holder, pid=112)
     lease_root = project_root / ".task-data" / "_scratch" / "space-leases"
     lease_root.mkdir()
-    now = datetime.now(UTC)
+    now = _TEST_NOW
     (lease_root / f"{holder}.json").write_text(
         json.dumps(
             {
@@ -189,6 +191,7 @@ def test_holder_liveness_guard_recognizes_active_space_lease(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
         lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=now,
     )
 
     item = report["items"][0]
@@ -211,6 +214,7 @@ def test_holder_liveness_guard_checks_owner_pid(
         scratch_dir,
         pid_checker=lambda pid: pid == 613,
         lsof_checker=lambda _path: (True, None),
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -235,7 +239,7 @@ def test_recent_orphan_is_not_written_to_delete_list(
         clone,
         holder="recent-orphan",
         pid=114,
-        created_at=(datetime.now(UTC) - timedelta(hours=23)).isoformat(),
+        created_at=(_TEST_NOW - timedelta(hours=23)).isoformat(),
     )
     lsof_calls: list[Path] = []
 
@@ -244,6 +248,39 @@ def test_recent_orphan_is_not_written_to_delete_list(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda path: lsof_calls.append(path) or (True, None),
         lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=_TEST_NOW,
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["delete_candidate"] is False
+    assert report["delete_list"] == []
+    assert lsof_calls == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_orphan_exactly_24_hours_old_is_not_written_to_delete_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "exactly-24-hours-old.sqlite3"
+    sidecar = _write_holder_clone(
+        source,
+        clone,
+        holder="exactly-24-hours-old",
+        pid=117,
+        created_at=(_TEST_NOW - timedelta(hours=24)).isoformat(),
+    )
+    lsof_calls: list[Path] = []
+
+    report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        lsof_checker=lambda path: lsof_calls.append(path) or (True, None),
+        lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -266,7 +303,7 @@ def test_old_orphan_is_listed_only_after_reliable_closed_observation(
         clone,
         holder="old-orphan",
         pid=115,
-        created_at=(datetime.now(UTC) - timedelta(hours=25)).isoformat(),
+        created_at=(_TEST_NOW - timedelta(hours=25)).isoformat(),
     )
 
     report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
@@ -274,6 +311,7 @@ def test_old_orphan_is_listed_only_after_reliable_closed_observation(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
         lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1111,7 +1149,7 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
         released_clone,
         holder="released",
         pid=303,
-        created_at=datetime.now(UTC).isoformat(),
+        created_at=_TEST_NOW.isoformat(),
         released=True,
     )
     open_sidecar = _write_holder_clone(
@@ -1119,7 +1157,7 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
         open_clone,
         holder="open",
         pid=404,
-        created_at=datetime.now(UTC).isoformat(),
+        created_at=_TEST_NOW.isoformat(),
         released=True,
     )
 
@@ -1153,6 +1191,7 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
         pid_checker=pid_checker,
         lsof_checker=lsof_checker,
         lsof_status_checker=lsof_status_checker,
+        now=_TEST_NOW,
     )
     items = {Path(item["path"]).name: item for item in report["items"]}
     assert items["active.sqlite3"]["status"] == "ACTIVE"
@@ -1234,6 +1273,7 @@ def test_holder_candidates_require_complete_sentinel_observation(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
         lsof_status_checker=lsof_status_checker,
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1272,6 +1312,7 @@ def test_holder_candidate_does_not_trust_rc1_empty_low_level_lsof_without_sentin
         scratch_dir,
         pid_checker=lambda _pid: False,
         lsof_status_checker=lambda _paths, _output_dir: {},
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1303,6 +1344,7 @@ def test_holder_candidate_is_blocked_by_any_extra_sqlite_sidecar(
         lsof_status_checker=lambda paths, _output_dir: (
             observation_calls.append(tuple(paths)) or {path: (False, None) for path in paths}
         ),
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1350,6 +1392,7 @@ def test_holder_candidate_is_blocked_when_observation_changes_the_pair(
         pid_checker=lambda _pid: False,
         lsof_checker=lambda _path: (True, None),
         lsof_status_checker=lsof_status_checker,
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1380,6 +1423,7 @@ def test_holder_candidate_is_blocked_when_pid_status_changes_during_observation(
         pid_checker=pid_checker,
         lsof_checker=lambda _path: (True, None),
         lsof_status_checker=lambda paths, _output_dir: {path: (False, None) for path in paths},
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]
@@ -1409,6 +1453,7 @@ def test_holder_candidate_rejects_unsupported_clone_directory(
         lsof_status_checker=lambda paths, _output_dir: (
             observation_calls.append(tuple(paths)) or {path: (False, None) for path in paths}
         ),
+        now=_TEST_NOW,
     )
 
     item = report["items"][0]

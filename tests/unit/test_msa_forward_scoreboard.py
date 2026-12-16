@@ -77,6 +77,10 @@ def _signed_settlement(
         "any_prize": won,
         "tickets": [settled_ticket] if status == "SCORED" else [],
     }
+    if status == "PROJECTED_NUMBER_MISMATCH":
+        record["numbering_basis"] = "SCHEDULE_PROJECTED"
+        record["actual_draws"] = [{"draw_number": "115000999", "draw_date": "2030-01-03"}]
+        record["mismatch_reason"] = "no official draw has both projected number/date"
     canonical = json.dumps(
         json.loads(json.dumps(record, allow_nan=False)),
         ensure_ascii=False,
@@ -153,6 +157,34 @@ def test_versions_are_split_and_three_period_values_are_exact(
     assert v2["shadow_e_value"] == float(Fraction(3011393, 181450))
     assert result["status"] == "DESCRIPTIVE_ONLY"
     assert "不單獨宣稱顯著" in cast(str, v1["status_note"])
+
+
+def test_projected_number_mismatch_is_missing_and_never_a_scored_period(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log_dir = tmp_path / "projected-mismatch"
+    log_dir.mkdir()
+    _write_log(
+        log_dir / "settlements.jsonl",
+        [
+            _signed_settlement(
+                draw_number="115000003", won=None, status="OUTCOME_UNAVAILABLE"
+            ),
+            _signed_settlement(
+                draw_number="115000003", won=None, status="PROJECTED_NUMBER_MISMATCH"
+            ),
+        ],
+    )
+
+    result = _run_json(log_dir, capsys)
+
+    groups = cast(list[dict[str, object]], result["groups"])
+    assert len(groups) == 1
+    assert groups[0]["settled_draws"] == 1
+    assert groups[0]["evaluated_draws"] == 0
+    assert groups[0]["wins"] == 0
+    assert groups[0]["missing_draws"] == 1
+    assert groups[0]["observed_rate"] is None
 
 
 def test_log_bytes_are_unchanged(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:

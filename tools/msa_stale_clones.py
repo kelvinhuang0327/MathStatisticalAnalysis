@@ -384,9 +384,15 @@ class _LsofMatches:
 
 
 def _parse_lsof_fields(
-    stdout: str, *, sentinel_realpath: str, target_realpaths: set[str]
+    stdout: str,
+    *,
+    sentinel_realpath: str,
+    target_realpaths: set[str],
+    match_descendants: bool = False,
 ) -> _LsofMatches | None:
     """Parse all ``-F pn`` records, retaining only the sentinel and target matches."""
+    if stdout and not stdout.endswith("\n"):
+        return None
     target_pids: dict[str, set[int]] = {path: set() for path in target_realpaths}
     sentinel_visible = False
     current_pid: int | None = None
@@ -413,6 +419,12 @@ def _parse_lsof_fields(
                 sentinel_visible = True
             if value in target_pids:
                 target_pids[value].add(current_pid)
+            elif match_descendants:
+                named_path = os.path.normpath(value)
+                for target_realpath in target_realpaths:
+                    prefix = target_realpath.rstrip(os.sep) + os.sep
+                    if named_path.startswith(prefix):
+                        target_pids[target_realpath].add(current_pid)
         else:
             return None
     if current_pid is not None and not current_pid_has_name:
@@ -431,6 +443,7 @@ def _lsof_status(
     output_dir: Path,
     *,
     executor: LsofExecutor | None = None,
+    match_descendants: bool = False,
 ) -> dict[Path, tuple[bool | None, str | None]]:
     """Check all paths with one per-user open-file listing and an open sentinel."""
     targets = list(dict.fromkeys(paths))
@@ -486,6 +499,7 @@ def _lsof_status(
                 result.stdout,
                 sentinel_realpath=sentinel_realpath,
                 target_realpaths=set(target_realpaths.values()),
+                match_descendants=match_descendants,
             )
             if matches is None:
                 return _unknown_lsof_results(targets, "lsof -F 輸出格式無效，結果不完整")
@@ -527,9 +541,12 @@ def lsof_status(
     output_dir: Path,
     *,
     executor: LsofExecutor | None = None,
+    match_descendants: bool = False,
 ) -> dict[Path, tuple[bool | None, str | None]]:
     """Shared per-user lsof observation entry point for sibling tools."""
-    return _lsof_status(paths, output_dir, executor=executor)
+    return _lsof_status(
+        paths, output_dir, executor=executor, match_descendants=match_descendants
+    )
 
 
 def _check_lsof_components(

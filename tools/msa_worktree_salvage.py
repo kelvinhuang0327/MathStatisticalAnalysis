@@ -11,19 +11,17 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import msa_delete
+from tools import msa_delete, msa_stale_clones
 
 GIB = 1024**3
 MAX_BATCH_BYTES = GIB - 1024 * 1024
@@ -167,142 +165,41 @@ def recent_file(repo: Path) -> bool:
     return False
 
 
-LsofRunner = Callable[..., subprocess.CompletedProcess[bytes]]
-
-
-def _path_is_within(path_value: bytes, root: Path) -> bool | None:
+def _worktree_open_identity(repo: Path) -> tuple[Path, tuple[int, int]]:
+    if repo.is_symlink():
+        raise RuntimeError("worktree path is a symlink")
     try:
-        name = Path(os.fsdecode(path_value))
-        if not name.is_absolute():
-            return False
-        resolved = name.resolve(strict=False)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved == root or root in resolved.parents
-
-
-def _parse_lsof_fields(
-    output: bytes, *, repo: Path, sentinel: Path, own_pid: int
-) -> tuple[bool, bool, bool]:
-    """Return target-open, sentinel-visible, and structurally-complete flags."""
-    if not output or not output.endswith(b"\0"):
-        return False, False, False
-
-    fields = output[:-1].split(b"\0")
-    current_pid: int | None = None
-    current_fd = False
-    current_fd_named = False
-    process_named = False
-    target_open = False
-    sentinel_visible = False
-
-    for field in fields:
-        if len(field) < 2:
-            return target_open, sentinel_visible, False
-        code, value = field[:1], field[1:]
-        if code == b"p":
-            if current_pid is not None and (
-                not process_named or (current_fd and not current_fd_named)
-            ):
-                return target_open, sentinel_visible, False
-            if not value.isdigit() or int(value) < 1:
-                return target_open, sentinel_visible, False
-            current_pid = int(value)
-            current_fd = False
-            current_fd_named = False
-            process_named = False
-        elif code == b"f":
-            if current_pid is None or not value:
-                return target_open, sentinel_visible, False
-            if current_fd and not current_fd_named:
-                return target_open, sentinel_visible, False
-            current_fd = True
-            current_fd_named = False
-        elif code == b"n":
-            if current_pid is None or not current_fd:
-                return target_open, sentinel_visible, False
-            current_fd_named = True
-            process_named = True
-            within = _path_is_within(value, repo)
-            if within is None:
-                return target_open, sentinel_visible, False
-            if within:
-                target_open = True
-            try:
-                named_path = Path(os.fsdecode(value)).resolve(strict=False)
-            except (OSError, RuntimeError, ValueError):
-                return target_open, sentinel_visible, False
-            if current_pid == own_pid and named_path == sentinel:
-                sentinel_visible = True
-        else:
-            return target_open, sentinel_visible, False
-
-    if current_pid is None or not process_named or (current_fd and not current_fd_named):
-        return target_open, sentinel_visible, False
-    return target_open, sentinel_visible, True
-
-
-def is_open(
-    repo: Path,
-    *,
-    runner: LsofRunner | None = None,
-    sentinel_directory: Path | None = None,
-) -> bool:
-    """Return True for a detected open handle, False only for verified clear, else raise.
-
-    A no-match result requires a complete, warning-free all-process listing with
-    a visible positive-control sentinel and effective root privileges. Partial
-    process visibility cannot authorize preserving/removing a dirty worktree.
-    """
-    lsof = shutil.which("lsof")
-    if lsof is None:
-        raise RuntimeError("cannot verify open files: lsof is unavailable")
-    if os.geteuid() != 0:
-        raise RuntimeError("cannot verify all-process visibility without root privileges")
-
-    try:
-        if repo.is_symlink():
-            raise RuntimeError("worktree path is a symlink")
         root = repo.resolve(strict=True)
         info = root.stat()
     except OSError as exc:
         raise RuntimeError("cannot resolve worktree for process check") from exc
     if not root.is_dir() or not stat.S_ISDIR(info.st_mode):
         raise RuntimeError("worktree path is not a stable directory")
+    return root, (info.st_dev, info.st_ino)
 
+
+def is_open(
+    repo: Path,
+    *,
+    runner: msa_stale_clones.LsofExecutor | None = None,
+    sentinel_directory: Path | None = None,
+) -> bool:
+    """Return True for a detected open handle, False only for verified clear, else raise.
+
+    A no-match result requires a complete, warning-free per-user listing with
+    a visible positive-control sentinel. Partial process visibility cannot
+    authorize preserving/removing a dirty worktree.
+    """
+    root, identity = _worktree_open_identity(repo)
     directory = sentinel_directory or Path(tempfile.gettempdir())
-    sentinel_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w+b", prefix=".msa-salvage-sentinel-", dir=directory, delete=False
-        ) as sentinel_file:
-            sentinel_path = Path(sentinel_file.name).resolve(strict=True)
-            call = runner or subprocess.run
-            result = call(
-                [lsof, "-nP", "-F0pfn"],
-                capture_output=True,
-                check=False,
-                timeout=120,
-            )
-        target_open, sentinel_visible, complete = _parse_lsof_fields(
-            result.stdout, repo=root, sentinel=sentinel_path, own_pid=os.getpid()
-        )
-        if target_open:
-            return True
-        if result.returncode != 0 or result.stderr:
-            raise RuntimeError("lsof returned an error or warning; process state is unknown")
-        if not complete:
-            raise RuntimeError("lsof output is malformed or incomplete; process state is unknown")
-        if not sentinel_visible:
-            raise RuntimeError(
-                "lsof positive-control sentinel is missing; process state is unknown"
-            )
-        return False
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError("lsof failed; process state is unknown") from exc
-    finally:
-        if sentinel_path is not None:
-            sentinel_path.unlink(missing_ok=True)
+    observed, detail = msa_stale_clones.lsof_status(
+        [repo], directory, executor=runner, match_descendants=True
+    )[repo]
+    if _worktree_open_identity(repo) != (root, identity):
+        raise RuntimeError("worktree path changed during open-file check; state is unknown")
+    if observed is None:
+        raise RuntimeError(f"cannot verify open files: {detail or 'process state is unknown'}")
+    return observed
 
 
 def du_size(repo: Path) -> int:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -45,6 +46,14 @@ def _connection() -> sqlite3.Connection:
     assert install_execution_lineage_schema(connection)
     connection.commit()
     return connection
+
+
+def _target_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _seed_run(
@@ -383,3 +392,65 @@ def test_msa_merge_clone_option_defaults_to_read_only_preview(
         ).fetchone() == (0,)
     finally:
         readback.close()
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    def no_space_reservation(_workload_bytes: int) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_reservation)
+    before_hash = _target_sha256(target)
+    assert merge_module.main(
+        [
+            "--activate-single-version-cohorts",
+            "--execute",
+            "--clone-target",
+            str(target),
+        ]
+    ) == 0
+    after_single_hash = _target_sha256(target)
+    single_record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1]
+    )
+    assert single_record["operation"] == "activate_single_version_cohorts"
+    assert single_record["before_sha256"] == before_hash
+    assert single_record["after_sha256"] == after_single_hash
+
+    connection = sqlite3.connect(target)
+    try:
+        _seed_run(
+            connection,
+            run_id="explicit-run",
+            strategy_id="explicit-strategy",
+            strategy_version="v1",
+            execution_version="exec-explicit",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    before_explicit_hash = _target_sha256(target)
+    monkeypatch.setattr("sys.stdin", Terminal("y\n"))
+    assert merge_module.main(
+        [
+            "--activate-run",
+            "explicit-run",
+            "--lottery-type",
+            "DAILY_539",
+            "--execute",
+            "--clone-target",
+            str(target),
+        ]
+    ) == 0
+    after_explicit_hash = _target_sha256(target)
+    records = [
+        json.loads(line)
+        for line in (target.parent / "clone-merge-changelog.jsonl").read_text().splitlines()
+    ]
+    assert records[-1]["operation"] == "activate_explicit_run"
+    assert records[-1]["before_sha256"] == before_explicit_hash
+    assert records[-1]["after_sha256"] == after_explicit_hash

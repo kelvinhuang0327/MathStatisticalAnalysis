@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -237,6 +238,155 @@ def test_apfs_readonly_clone_rejects_nonempty_wal_before_cloning(
         ),
     ):
         pytest.fail("a source with a non-empty WAL must be rejected")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+
+
+def test_apfs_readonly_clone_rejects_existing_formal_merge_lease_without_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    lease = locks / f"{source.name}.lease.json"
+    lease.write_text('{"mode":"WRITE"}\n', encoding="utf-8")
+    _allow_space(monkeypatch)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(guard.ActiveMergeWriteError, match="formal merge lease exists"),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("a formal merge lease must block APFS cloning")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+    assert lease.is_file()
+
+
+def test_apfs_readonly_clone_rejects_symlink_formal_merge_lease_without_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    lease = locks / f"{source.name}.lease.json"
+    lease.symlink_to(tmp_path / "missing-lease-target")
+    _allow_space(monkeypatch)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with (
+        pytest.raises(
+            guard.ActiveMergeWriteError,
+            match="formal merge lease is a symlink",
+        ),
+        guard.TemporaryApfsReadonlyScratchDbClone(
+            source,
+            scratch_dir,
+            min_reserve_bytes=1,
+            clone_file=clone_file,
+        ),
+    ):
+        pytest.fail("a symlink formal merge lease must block APFS cloning")
+
+    assert clone_attempts == 0
+    assert list(scratch_dir.iterdir()) == []
+    assert lease.is_symlink()
+
+
+def test_apfs_readonly_clone_rejects_held_formal_merge_writer_lock_without_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    writer_lock = locks / f"{source.name}.writer.lock"
+    with writer_lock.open("wb") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _allow_space(monkeypatch)
+        clone_attempts = 0
+
+        def clone_file(source_path: Path, destination: Path) -> None:
+            nonlocal clone_attempts
+            clone_attempts += 1
+            shutil.copyfile(source_path, destination)
+
+        with (
+            pytest.raises(
+                guard.ActiveMergeWriteError,
+                match="formal merge writer lock is held",
+            ),
+            guard.TemporaryApfsReadonlyScratchDbClone(
+                source,
+                scratch_dir,
+                min_reserve_bytes=1,
+                clone_file=clone_file,
+            ),
+        ):
+            pytest.fail("a held formal merge writer lock must block APFS cloning")
+
+        assert clone_attempts == 0
+        assert list(scratch_dir.iterdir()) == []
+
+
+def test_apfs_readonly_clone_fails_closed_when_formal_writer_lock_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    writer_lock = locks / f"{source.name}.writer.lock"
+    writer_lock.touch()
+    original_open: Any = Path.open
+    _allow_space(monkeypatch)
+
+    def deny_writer_lock_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == writer_lock:
+            raise PermissionError("synthetic writer lock denial")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_writer_lock_open)
+    clone_attempts = 0
+
+    def clone_file(source_path: Path, destination: Path) -> None:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        shutil.copyfile(source_path, destination)
+
+    with pytest.raises(
+        guard.ActiveMergeWriteError,
+        match="formal merge writer lock could not be read",
+    ), guard.TemporaryApfsReadonlyScratchDbClone(
+        source,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=clone_file,
+    ):
+        pytest.fail("an unreadable formal writer lock must block APFS cloning")
 
     assert clone_attempts == 0
     assert list(scratch_dir.iterdir()) == []

@@ -812,8 +812,25 @@ def _changelog_entries_between(
     old_sha256: str,
     new_sha256: str,
 ) -> int:
+    return len(
+        _changelog_segments_between(
+            path,
+            target=target,
+            old_sha256=old_sha256,
+            new_sha256=new_sha256,
+        )
+    )
+
+
+def _changelog_segments_between(
+    path: Path,
+    *,
+    target: Path,
+    old_sha256: str,
+    new_sha256: str,
+) -> list[dict[str, str]]:
     if old_sha256 == new_sha256:
-        return 0
+        return []
     if path.is_symlink() or not path.is_file():
         raise ValueError("MERGE_CHANGELOG.jsonl is missing or a symlink")
     try:
@@ -822,32 +839,172 @@ def _changelog_entries_between(
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read MERGE_CHANGELOG.jsonl: {exc}") from exc
     target_identity = str(target.resolve())
+    target_records: list[dict[str, object]] = []
+    for value in records:
+        if isinstance(value, dict):
+            record = cast(dict[str, object], value)
+            if record.get("target") == target_identity:
+                target_records.append(record)
+
+    def label(record: dict[str, object]) -> str:
+        timestamp = record.get("time_utc")
+        operation = record.get("operation")
+        return (
+            f"time_utc={timestamp if isinstance(timestamp, str) else 'unknown'} "
+            f"operation={operation if isinstance(operation, str) else 'unknown'}"
+        )
+
+    def fail(record: dict[str, object], reason: str) -> ValueError:
+        return ValueError(f"{label(record)}: {reason}")
+
+    def read_hash_field(record: dict[str, object], name: str) -> str | None:
+        value = record.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _SHA256.fullmatch(value):
+            raise fail(record, f"{name} is not a lowercase SHA-256 value")
+        return value
+
+    backup_hashes: dict[int, tuple[str, str]] = {}
+
+    def backup_hash(index: int) -> tuple[str, str]:
+        cached = backup_hashes.get(index)
+        if cached is not None:
+            return cached
+        record = target_records[index]
+        raw_backup = record.get("backup")
+        if not isinstance(raw_backup, str) or not raw_backup:
+            raise fail(record, "backup path is missing")
+        backup = Path(raw_backup)
+        if backup.is_symlink():
+            raise fail(record, f"backup is a symlink: {backup}")
+        if not backup.is_file():
+            raise fail(record, f"backup is missing: {backup}")
+        before_stat = backup.stat()
+        digest = _sha256_file(backup)
+        after_stat = backup.stat()
+        if (
+            before_stat.st_size != after_stat.st_size
+            or before_stat.st_mtime_ns != after_stat.st_mtime_ns
+            or before_stat.st_ino != after_stat.st_ino
+        ):
+            raise fail(record, f"backup changed while hashing: {backup}")
+        result = (digest, str(backup))
+        backup_hashes[index] = result
+        return result
+
+    def resolved_before(index: int) -> str:
+        record = target_records[index]
+        before = read_hash_field(record, "before_sha256")
+        after = read_hash_field(record, "after_sha256")
+        if before is not None and after is not None:
+            return before
+        digest, _backup_path = backup_hash(index)
+        if before is not None and before != digest:
+            raise fail(record, "backup SHA-256 does not match before_sha256")
+        return digest
+
     state = old_sha256
     started = False
-    count = 0
-    for record_value in records:
-        if not isinstance(record_value, dict):
-            continue
-        record = cast(dict[str, object], record_value)
-        if record.get("target") != target_identity:
-            continue
-        before = record.get("before_sha256")
-        after = record.get("after_sha256")
-        if not isinstance(before, str) or not isinstance(after, str):
-            if started:
-                raise ValueError("MERGE_CHANGELOG has an unlinked entry between baselines")
-            continue
-        if not started:
-            if before != state:
+    segments: list[dict[str, str]] = []
+    for index, record in enumerate(target_records):
+        before = read_hash_field(record, "before_sha256")
+        after = read_hash_field(record, "after_sha256")
+        if before is None or after is None:
+            # Older records are outside the requested chain unless their recorded
+            # before hash or backup hash connects to the selected baseline.
+            if not started and before is not None and before != state:
                 continue
+            try:
+                backup_digest, backup_path = backup_hash(index)
+            except ValueError:
+                if not started:
+                    continue
+                raise
+            if before is not None and before != backup_digest:
+                raise fail(record, "backup SHA-256 does not match before_sha256")
+            effective_before = backup_digest
+            if not started and effective_before != state:
+                continue
+            if started and effective_before != state:
+                raise fail(
+                    record,
+                    "backup SHA-256 does not connect to the preceding target hash",
+                )
             started = True
-        elif before != state:
-            raise ValueError("MERGE_CHANGELOG does not form a continuous target hash chain")
-        state = after
-        count += 1
+            if index + 1 < len(target_records):
+                effective_after = resolved_before(index + 1)
+            else:
+                effective_after = new_sha256
+            if after is not None and after != effective_after:
+                raise fail(record, "after_sha256 does not match the next target baseline")
+            source = f"backup:{backup_path}"
+        else:
+            if not started:
+                if before != state:
+                    continue
+                started = True
+            elif before != state:
+                raise fail(record, "before_sha256 does not connect to the preceding target hash")
+            effective_before = before
+            effective_after = after
+            source = "MERGE_CHANGELOG"
+
+        segments.append(
+            {
+                "time_utc": str(record.get("time_utc", "unknown")),
+                "operation": str(record.get("operation", "unknown")),
+                "before_sha256": effective_before,
+                "after_sha256": effective_after,
+                "source": source,
+            }
+        )
+        state = effective_after
         if state == new_sha256:
-            return count
+            return segments
+
+    if started and segments:
+        last: dict[str, object] = {
+            "time_utc": segments[-1]["time_utc"],
+            "operation": segments[-1]["operation"],
+        }
+        raise fail(last, f"chain ended at {state}, before current target {new_sha256}")
     raise ValueError("MERGE_CHANGELOG cannot link the old and current target baselines")
+
+
+def check_changelog_link(
+    *, target_path: Path, changelog_path: Path, old_sha256: str
+) -> dict[str, object]:
+    """Read-only diagnostic for a target baseline and its MERGE_CHANGELOG chain."""
+    if not _SHA256.fullmatch(old_sha256):
+        raise ValueError("--old must be a lowercase SHA-256 value")
+    if target_path.is_symlink() or changelog_path.is_symlink():
+        raise ValueError("link-check paths must not be symlinks")
+    if not target_path.is_file():
+        raise ValueError("formal target is missing")
+    for suffix in ("-wal", "-shm", "-journal"):
+        if Path(str(target_path) + suffix).exists():
+            raise ValueError(f"formal target has SQLite sidecars: {suffix}")
+    target_before = target_path.stat()
+    changelog_before = _sha256_file(changelog_path) if changelog_path.is_file() else None
+    current_sha256 = _sha256_file(target_path)
+    segments = _changelog_segments_between(
+        changelog_path,
+        target=target_path,
+        old_sha256=old_sha256,
+        new_sha256=current_sha256,
+    )
+    target_after = target_path.stat()
+    changelog_after = _sha256_file(changelog_path) if changelog_path.is_file() else None
+    if (
+        target_before.st_size != target_after.st_size
+        or target_before.st_mtime_ns != target_after.st_mtime_ns
+        or target_before.st_ino != target_after.st_ino
+    ):
+        raise ValueError("formal target changed while link-check was reading it")
+    if changelog_after != changelog_before:
+        raise ValueError("MERGE_CHANGELOG changed while link-check was reading it")
+    return {"target_sha256": current_sha256, "segments": segments}
 
 
 def repin_delta(
@@ -1048,6 +1205,14 @@ def main(argv: list[str] | None = None) -> int:
     repin.add_argument(
         "--changelog", type=Path, required=True, help="formal MERGE_CHANGELOG.jsonl"
     )
+    link_check = subparsers.add_parser(
+        "link-check", help="read-only diagnostic for a target hash chain"
+    )
+    link_check.add_argument("--old", required=True, help="old target SHA-256 baseline")
+    link_check.add_argument("--target", type=Path, required=True, help="formal replay database")
+    link_check.add_argument(
+        "--changelog", type=Path, required=True, help="formal MERGE_CHANGELOG.jsonl"
+    )
     args = parser.parse_args(argv)
     try:
         repository_root = Path(__file__).resolve().parents[1]
@@ -1069,9 +1234,28 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"--target must be the registered formal database: {formal_target}")
         if args.changelog.resolve() != formal_changelog.resolve():
             raise ValueError(f"--changelog must be the formal merge log: {formal_changelog}")
+        if args.command == "link-check":
+            result = check_changelog_link(
+                target_path=args.target,
+                changelog_path=args.changelog,
+                old_sha256=args.old,
+            )
+            segments = cast(list[dict[str, str]], result["segments"])
+            print(
+                f"LINK CHECK PASSED: old={args.old} target={result['target_sha256']} "
+                f"segments={len(segments)}"
+            )
+            for number, segment in enumerate(segments, start=1):
+                print(
+                    f"SEGMENT {number}: time_utc={segment['time_utc']} "
+                    f"operation={segment['operation']} source={segment['source']} "
+                    f"before={segment['before_sha256']} after={segment['after_sha256']} PASS"
+                )
+            return 0
         result = repin_delta(args.delta, target_path=args.target, changelog_path=args.changelog)
     except Exception as exc:
-        print(f"REPIN REJECTED: {exc}", file=sys.stderr)
+        prefix = "LINK CHECK REJECTED" if args.command == "link-check" else "REPIN REJECTED"
+        print(f"{prefix}: {exc}", file=sys.stderr)
         return 1
     print(
         "REPIN PASSED: "

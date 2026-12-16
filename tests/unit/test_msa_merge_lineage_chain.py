@@ -709,6 +709,35 @@ def test_msa_merge_chain_mode_defaults_to_read_only_preview(
     finally:
         readback.close()
 
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    def no_space_reservation(_workload_bytes: int) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_reservation)
+    before_hash = merge_module._sha256(target)
+    executed = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--execute",
+            "--clone-target",
+            str(target),
+        ]
+    )
+    assert executed == 0
+    after_hash = merge_module._sha256(target)
+    record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1]
+    )
+    assert record["operation"] == "chain_multi_version_cohorts"
+    assert record["before_sha256"] == before_hash
+    assert record["after_sha256"] == after_hash
+
 
 def test_install_lineage_schema_then_chain_mode_preview_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

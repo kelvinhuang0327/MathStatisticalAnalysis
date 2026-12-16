@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -89,6 +90,10 @@ class ActiveSQLiteWalError(RuntimeError):
 
 class ActiveSQLiteJournalError(RuntimeError):
     """The source database has an unsafe or unverifiable rollback journal."""
+
+
+class ActiveMergeWriteError(RuntimeError):
+    """A formal merge lease or writer lock blocks a consistent source snapshot."""
 
 
 def _measure_clone_headroom(
@@ -296,6 +301,66 @@ def _active_journal_issue(source: Path) -> str | None:
             f"SQLite rollback journal contains data: {journal_path}; wait until all writers "
             "have finished before creating an APFS read-only clone"
         )
+    return None
+
+
+def _active_merge_write_issue(source: Path) -> str | None:
+    """Fail closed while the source database has a formal merge lease or writer lock."""
+    lock_directory = source.parent / "locks"
+    try:
+        directory_metadata = lock_directory.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"formal merge lock directory could not be checked: {lock_directory}: {exc}"
+    if stat.S_ISLNK(directory_metadata.st_mode):
+        return f"formal merge lock directory is a symlink: {lock_directory}"
+    if not stat.S_ISDIR(directory_metadata.st_mode):
+        return f"formal merge lock directory is not a directory: {lock_directory}"
+
+    lease_path = lock_directory / f"{source.name}.lease.json"
+    try:
+        lease_metadata = lease_path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"formal merge lease could not be checked: {lease_path}: {exc}"
+    else:
+        if stat.S_ISLNK(lease_metadata.st_mode):
+            return f"formal merge lease is a symlink: {lease_path}"
+        if not stat.S_ISREG(lease_metadata.st_mode):
+            return f"formal merge lease is not a regular file: {lease_path}"
+        return f"formal merge lease exists: {lease_path}; wait until the merge has finished"
+
+    writer_lock_path = lock_directory / f"{source.name}.writer.lock"
+    try:
+        writer_metadata = writer_lock_path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"formal merge writer lock could not be checked: {writer_lock_path}: {exc}"
+    if stat.S_ISLNK(writer_metadata.st_mode):
+        return f"formal merge writer lock is a symlink: {writer_lock_path}"
+    if not stat.S_ISREG(writer_metadata.st_mode):
+        return f"formal merge writer lock is not a regular file: {writer_lock_path}"
+
+    try:
+        with writer_lock_path.open("rb") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return f"formal merge writer lock is held: {writer_lock_path}"
+            except OSError as exc:
+                return f"formal merge writer lock could not be checked: {writer_lock_path}: {exc}"
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError as exc:
+                return (
+                    "formal merge writer lock could not be released after checking: "
+                    f"{writer_lock_path}: {exc}"
+                )
+    except OSError as exc:
+        return f"formal merge writer lock could not be read: {writer_lock_path}: {exc}"
     return None
 
 
@@ -675,6 +740,9 @@ class TemporaryApfsReadonlyScratchDbClone:
         journal_issue = _active_journal_issue(self.source_db)
         if journal_issue is not None:
             raise ActiveSQLiteJournalError(journal_issue)
+        merge_issue = _active_merge_write_issue(self.source_db)
+        if merge_issue is not None:
+            raise ActiveMergeWriteError(merge_issue)
 
         self._source_snapshot = _sqlite_file_snapshot(self.source_db)
         if self._source_snapshot is None:
@@ -702,6 +770,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             journal_issue = _active_journal_issue(self.source_db)
             if journal_issue is not None:
                 raise ActiveSQLiteJournalError(journal_issue)
+            merge_issue = _active_merge_write_issue(self.source_db)
+            if merge_issue is not None:
+                raise ActiveMergeWriteError(merge_issue)
             self._write_holder_record()
             return self.path
         except BaseException as exc:
@@ -1522,11 +1593,12 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
     )
     wal_issue = _active_wal_issue(source_path)
     journal_issue = _active_journal_issue(source_path)
-    sidecar_issue = wal_issue or journal_issue
+    merge_issue = _active_merge_write_issue(source_path)
+    source_lock_issue = wal_issue or journal_issue or merge_issue
     apfs_allowed = (
         path_allowed
         and apfs_report.free_bytes >= apfs_report.required_bytes
-        and sidecar_issue is None
+        and source_lock_issue is None
     )
     payload = {
         # Keep the original top-level fields, now reflecting the recommended mode.
@@ -1546,7 +1618,7 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
                 "allowed": apfs_allowed,
                 "required_bytes": apfs_report.required_bytes,
                 "shortfall_bytes": apfs_report.shortfall_bytes,
-                **({"error": sidecar_issue} if sidecar_issue is not None else {}),
+                **({"error": source_lock_issue} if source_lock_issue is not None else {}),
             },
         },
     }

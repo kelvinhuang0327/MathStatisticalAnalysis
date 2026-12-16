@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -155,9 +156,20 @@ def test_clone_merge_and_lineage_leave_formal_and_stage_untouched(
     assert stage.read_bytes() == stage_before and manifest.read_bytes() == manifest_before
     assert formal.read_bytes() == formal_before
     assert SQLiteBackfillStore(clone, read_only=True).list_runs()
+    after_merge_hash = hashlib.sha256(clone.read_bytes()).hexdigest()
+    clone_log = clone.parent / "clone-merge-changelog.jsonl"
+    merge_record = json.loads(clone_log.read_text(encoding="utf-8").splitlines()[0])
+    assert merge_record["before_sha256"] == hashlib.sha256(clone_before).hexdigest()
+    assert merge_record["after_sha256"] == after_merge_hash
+
     monkeypatch.setattr(sys, "stdin", _Terminal("y\n"))
     assert msa_merge.main(["--install-lineage-schema", "--clone-target", str(clone)]) == 0
     with sqlite3.connect(clone) as connection:
         verify_execution_lineage_schema(connection)
+    lineage_hash = hashlib.sha256(clone.read_bytes()).hexdigest()
+    clone_records = [json.loads(line) for line in clone_log.read_text().splitlines()]
+    assert clone_records[1]["operation"] == "install_lineage_schema"
+    assert clone_records[1]["before_sha256"] == after_merge_hash
+    assert clone_records[1]["after_sha256"] == lineage_hash
     assert formal.read_bytes() == formal_before
     assert stage.read_bytes() == stage_before and manifest.read_bytes() == manifest_before

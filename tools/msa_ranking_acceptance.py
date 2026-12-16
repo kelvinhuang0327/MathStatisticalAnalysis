@@ -597,6 +597,186 @@ def compare_snapshots(
     return code, lines
 
 
+_STANDARD_FULL_RANKINGS = (
+    "BIG_LOTTO/FULL",
+    "DAILY_539/FULL",
+    "POWER_LOTTO/FULL",
+)
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _reject_non_finite_values(value: Any) -> None:
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    if isinstance(value, dict):
+        for child in cast(dict[str, Any], value).values():
+            _reject_non_finite_values(child)
+    elif isinstance(value, list):
+        for child in cast(list[Any], value):
+            _reject_non_finite_values(child)
+
+
+def _decode_standard_full_snapshot(raw: bytes) -> Snapshot:
+    try:
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError("expected a standard snapshot object containing only rankings")
+    document = cast(dict[str, Any], document)
+    if set(document) != {"rankings"}:
+        raise ValueError("expected a standard snapshot object containing only rankings")
+    rankings = document["rankings"]
+    if not isinstance(rankings, dict):
+        raise ValueError("rankings must be an object")
+    rankings = cast(dict[str, Any], rankings)
+    names: set[str] = set(rankings)
+    required = set(_STANDARD_FULL_RANKINGS)
+    if names != required:
+        missing = sorted(required - names)
+        unexpected = sorted(names - required)
+        details: list[str] = []
+        if missing:
+            details.append(f"missing windows: {', '.join(missing)}")
+        if unexpected:
+            details.append(f"unexpected windows: {', '.join(unexpected)}")
+        raise ValueError("; ".join(details))
+    for name in _STANDARD_FULL_RANKINGS:
+        rows: Any = rankings[name]
+        if not isinstance(rows, list):
+            raise ValueError(f"{name} must be a non-empty array")
+        rows = cast(list[Any], rows)
+        if not rows:
+            raise ValueError(f"{name} must be a non-empty array")
+        if not all(isinstance(row, dict) for row in rows):
+            raise ValueError(f"{name} rows must be objects")
+        try:
+            _strict_rows(cast(Items, rows), name)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name}: invalid row structure: {exc}") from exc
+    _reject_non_finite_values(document)
+    try:
+        # Keep all subsequent comparisons within JSON's value model.
+        return cast(Snapshot, json.loads(json.dumps(document, allow_nan=False)))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON values: {exc}") from exc
+
+
+def _first_byte_difference(base: bytes, new: bytes) -> int | None:
+    for offset, (base_byte, new_byte) in enumerate(zip(base, new, strict=False)):
+        if base_byte != new_byte:
+            return offset
+    return None if len(base) == len(new) else min(len(base), len(new))
+
+
+def _byte_line_column(raw: bytes, offset: int) -> tuple[int, int]:
+    prefix = raw[:offset]
+    line = prefix.count(b"\n") + 1
+    last_newline = prefix.rfind(b"\n")
+    return line, offset - last_newline
+
+
+def _canonical_full_row(row: dict[str, Any]) -> str:
+    return json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _compare_full_bytes_files(base_path: Path, new_path: Path) -> int:
+    raw_files: dict[str, bytes | None] = {}
+    snapshots: dict[str, Snapshot] = {}
+    errors: list[str] = []
+    for label, path in (("BASE", base_path), ("NEW", new_path)):
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raw_files[label] = None
+            print(f"{label} SHA-256: unavailable")
+            errors.append(f"{label}: cannot read {path}: {exc}")
+            continue
+        raw_files[label] = raw
+        print(f"{label} SHA-256: {hashlib.sha256(raw).hexdigest()}")
+        try:
+            snapshots[label] = _decode_standard_full_snapshot(raw)
+        except (TypeError, ValueError, RecursionError) as exc:
+            errors.append(f"{label}: invalid standard FULL snapshot: {exc}")
+    if errors:
+        for error in errors:
+            print(error)
+        print("NOT COMPARABLE: input validation failed; exit=2")
+        return 2
+
+    base_raw = raw_files["BASE"]
+    new_raw = raw_files["NEW"]
+    if base_raw is None or new_raw is None:
+        print("NOT COMPARABLE: input bytes unavailable; exit=2")
+        return 2
+    base_rankings = cast(dict[str, Items], snapshots["BASE"]["rankings"])
+    new_rankings = cast(dict[str, Items], snapshots["NEW"]["rankings"])
+    all_positions_identical = True
+    all_multisets_identical = True
+    for name in _STANDARD_FULL_RANKINGS:
+        before = base_rankings[name]
+        after = new_rankings[name]
+        before_rows = [_canonical_full_row(row) for row in before]
+        after_rows = [_canonical_full_row(row) for row in after]
+        different_positions = 0
+        for index in range(max(len(before_rows), len(after_rows))):
+            before_row = before_rows[index] if index < len(before_rows) else None
+            after_row = after_rows[index] if index < len(after_rows) else None
+            if before_row != after_row:
+                different_positions += 1
+        removed = Counter(before_rows) - Counter(after_rows)
+        added = Counter(after_rows) - Counter(before_rows)
+        removed_count, added_count = removed.total(), added.total()
+        all_positions_identical = all_positions_identical and different_positions == 0
+        all_multisets_identical = all_multisets_identical and not removed_count and not added_count
+        print(
+            f"{name}: rows base={len(before)} new={len(after)}; "
+            f"position-different rows={different_positions}; "
+            f"complete-row multiset removed={removed_count} added={added_count}"
+        )
+
+    first_difference = _first_byte_difference(base_raw, new_raw)
+    if first_difference is None:
+        print("first byte difference: none")
+    else:
+        base_line, base_column = _byte_line_column(base_raw, first_difference)
+        new_line, new_column = _byte_line_column(new_raw, first_difference)
+        print(
+            f"first byte difference: offset={first_difference} (zero-based); "
+            f"base line:byte-column={base_line}:{base_column} "
+            f"new line:byte-column={new_line}:{new_column} (one-based)"
+        )
+
+    if base_raw == new_raw:
+        classification = "byte-identical"
+    elif all_multisets_identical and all_positions_identical:
+        classification = "pure formatting/serialization difference"
+    elif all_multisets_identical:
+        classification = "position shift/reordering; complete-row multisets identical"
+    else:
+        classification = "complete-row content/membership difference"
+    print(f"classification: {classification}")
+    code = 0 if base_raw == new_raw else 1
+    print(f"byte comparison exit={code}")
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -617,7 +797,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     compare.add_argument(
         "--strict", action="store_true", help="require same bounded data and check regressions"
     )
+    compare_full_bytes = commands.add_parser(
+        "compare-full-bytes",
+        help="compare the exact bytes of valid three-lottery STANDARD FULL snapshots",
+    )
+    compare_full_bytes.add_argument("base", type=Path)
+    compare_full_bytes.add_argument("new", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "compare-full-bytes":
+        return _compare_full_bytes_files(args.base, args.new)
     if args.command == "snapshot":
         from lottolab.infrastructure.persistence.replay_backfill_store import (
             SQLiteBackfillStore,

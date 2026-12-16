@@ -885,6 +885,36 @@ def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
     finally:
         readback.close()
 
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    def no_space_reservation(_workload_bytes: int) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_reservation)
+    before_hash = merge_module._sha256(target)
+    executed = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--terminal-evidence-only",
+            "--execute",
+            "--clone-target",
+            str(target),
+        ]
+    )
+    assert executed == 0
+    after_hash = merge_module._sha256(target)
+    record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1]
+    )
+    assert record["operation"] == "chain_multi_version_cohorts_terminal_evidence"
+    assert record["before_sha256"] == before_hash
+    assert record["after_sha256"] == after_hash
+
     with pytest.raises(SystemExit):
         merge_module.main(["--terminal-evidence-only"])
 

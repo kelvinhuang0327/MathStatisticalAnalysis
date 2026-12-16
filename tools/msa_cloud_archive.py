@@ -39,11 +39,16 @@ MAIN_CHECKOUT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis
 DEFAULT_OUTPUT = MAIN_CHECKOUT / ".task-data/_scratch/ar1r-taskdata-cloud-archive-20261215"
 DEFAULT_ARCHIVE_PARENT = "msa-gdrive:"
 DEFAULT_DRIVE_ROOT_ID = "1vMly7Qh_H9lVcqsWlWnxl0ZW0e--JC_i"
+_archive_parent = DEFAULT_ARCHIVE_PARENT
+_drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID
 DEFAULT_BATCH_NAME = "MSATASKDATA-20261215 MathStatisticalAnalysis old task-data archive"
 MIB = 1024**2
 GIB = 1024**3
 MIN_FREE_BYTES = int(1.5 * GIB)
 MAX_BATCH_BYTES = 5 * GIB
+ARCHIVEABLE_CATEGORIES = frozenset(
+    {"UNIQUE", "REGENERABLE", "REFERENCED_BY_IGNORED_SOURCE"}
+)
 RCLONE_TPS_LIMIT = "1"
 RCLONE_DRIVE_CHUNK_SIZE = "64M"
 OLD_TASKDATA_CUTOFF = dt.date(2026, 12, 9)
@@ -153,10 +158,27 @@ def _run(
 
 
 def _rclone_flags(*, upload: bool = False) -> list[str]:
-    flags = ["--tpslimit", RCLONE_TPS_LIMIT, "--drive-root-folder-id", DEFAULT_DRIVE_ROOT_ID]
+    flags = ["--tpslimit", RCLONE_TPS_LIMIT]
+    if _drive_root_folder_id is not None:
+        flags.extend(["--drive-root-folder-id", _drive_root_folder_id])
     if upload:
         flags.extend(["--drive-chunk-size", RCLONE_DRIVE_CHUNK_SIZE])
     return flags
+
+
+def _configure_remote_from_index(index: Mapping[str, Any]) -> None:
+    global _archive_parent, _drive_root_folder_id
+
+    archive_parent = index.get("archive_parent", DEFAULT_ARCHIVE_PARENT)
+    drive_root_folder_id = index.get("drive_root_folder_id", DEFAULT_DRIVE_ROOT_ID)
+    if not isinstance(archive_parent, str) or not archive_parent.startswith("msa-gdrive:"):
+        raise ArchiveError(f"archive_parent 必須是 msa-gdrive: 路徑：{archive_parent}")
+    if drive_root_folder_id is not None and (
+        not isinstance(drive_root_folder_id, str) or not drive_root_folder_id
+    ):
+        raise ArchiveError(f"drive_root_folder_id 格式錯誤：{drive_root_folder_id}")
+    _archive_parent = archive_parent
+    _drive_root_folder_id = drive_root_folder_id
 
 
 def available_bytes() -> int:
@@ -727,11 +749,20 @@ def classify_record(
     cache_only: bool,
     snapshot_commit: str | None,
     cutoff_ns: int,
+    ignored_reference_sources: Sequence[str] = (),
 ) -> tuple[str, str]:
     if protected_by is not None:
         return "PROTECTED", f"protected_paths.txt: {protected_by}"
+    ignored_only_reference = False
     if references:
-        return "REFERENCED", "path appears in " + ", ".join(references[:3])
+        ignored_keys = {_reference_source_key(source) for source in ignored_reference_sources}
+        nonignored = [
+            source for source in references if _reference_source_key(source) not in ignored_keys
+        ]
+        if ignored_keys and not nonignored:
+            ignored_only_reference = True
+        else:
+            return "REFERENCED", "path appears in " + ", ".join(references[:3])
     if opened:
         return "ACTIVE", "lsof reports an open handle"
     if latest_mtime_ns >= cutoff_ns:
@@ -742,15 +773,52 @@ def classify_record(
         return "REGENERABLE", f"exact Git snapshot of commit {snapshot_commit}"
     if cache_only:
         return "REGENERABLE", "contents consist only of rebuildable caches"
+    if ignored_only_reference:
+        return (
+            "REFERENCED_BY_IGNORED_SOURCE",
+            "path appears only in ignored reference sources: " + ", ".join(references),
+        )
     return "UNIQUE", "no protected, reference, activity, clone-only, or cache evidence"
 
 
-def make_batch_plan(records: Sequence[dict[str, Any]], out_dir: Path) -> list[dict[str, Any]]:
+def _reference_source_key(source: str | Path) -> str:
+    return os.path.realpath(os.path.abspath(source))
+
+
+def _normalize_ignored_reference_sources(sources: Sequence[str | Path]) -> tuple[str, ...]:
+    normalized: set[str] = set()
+    for source in sources:
+        path = Path(source)
+        if not path.is_absolute():
+            raise ArchiveError(f"忽略引用來源必須是絕對路徑：{source}")
+        normalized.add(_reference_source_key(path))
+    return tuple(sorted(normalized))
+
+
+def _ignored_reference_impacts(
+    reference_sources: Mapping[str, Sequence[str]], ignored_sources: Sequence[str]
+) -> dict[str, list[str]]:
+    impacts: dict[str, list[str]] = {source: [] for source in ignored_sources}
+    source_keys = {_reference_source_key(source): source for source in ignored_sources}
+    for target, sources in reference_sources.items():
+        for source in sources:
+            ignored_source = source_keys.get(_reference_source_key(source))
+            if ignored_source is not None:
+                impacts[ignored_source].append(target)
+    return {source: sorted(paths) for source, paths in impacts.items()}
+
+
+def make_batch_plan(
+    records: Sequence[dict[str, Any]],
+    out_dir: Path,
+    *,
+    batch_name_prefix: str = DEFAULT_BATCH_NAME,
+) -> list[dict[str, Any]]:
     eligible = sorted(
         (
             item
             for item in records
-            if item.get("category") in {"UNIQUE", "REGENERABLE"}
+            if item.get("category") in ARCHIVEABLE_CATEGORIES
         ),
         key=lambda item: (-int(item["private_bytes"]), str(item["path"])),
     )
@@ -777,12 +845,16 @@ def make_batch_plan(records: Sequence[dict[str, Any]], out_dir: Path) -> list[di
     plans: list[dict[str, Any]] = []
     for index, group in enumerate(groups, start=1):
         batch_id = f"batch-{index:02d}"
-        batch_name = f"{DEFAULT_BATCH_NAME} {batch_id}"
+        batch_name = f"{batch_name_prefix} {batch_id}"
         for item in group:
             item["batch_id"] = batch_id
             item["batch_name"] = batch_name
         regen = [item for item in group if item["category"] == "REGENERABLE"]
-        unique = [item for item in group if item["category"] == "UNIQUE"]
+        unique = [
+            item
+            for item in group
+            if item["category"] in {"UNIQUE", "REFERENCED_BY_IGNORED_SOURCE"}
+        ]
         private_bytes = sum(int(item["private_bytes"]) for item in group)
         if private_bytes > MAX_BATCH_BYTES:
             raise ArchiveError(f"內部錯誤：{batch_id} 超過 5 GiB 上限")
@@ -804,7 +876,7 @@ def make_batch_plan(records: Sequence[dict[str, Any]], out_dir: Path) -> list[di
         out_dir / "batches" / "all-batches.json",
         {
             "batch_id": "all-batches",
-            "batch_name": DEFAULT_BATCH_NAME,
+            "batch_name": batch_name_prefix,
             "paths": [str(item["path"]) for item in eligible if item.get("batch_id")],
         },
     )
@@ -889,11 +961,20 @@ def classify_roots(
     replay_db: Path | None,
     lsof: str = "lsof",
     now_ns: int | None = None,
+    ignore_reference_sources: Sequence[str | Path] = (),
+    batch_name_prefix: str = DEFAULT_BATCH_NAME,
+    archive_parent: str = DEFAULT_ARCHIVE_PARENT,
+    drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     progress = Progress(output_dir)
     check_space()
+    if not archive_parent.startswith("msa-gdrive:"):
+        raise ArchiveError(f"archive_parent 必須是 msa-gdrive: 路徑：{archive_parent}")
+    if drive_root_folder_id == "":
+        raise ArchiveError("drive_root_folder_id 不可為空字串")
     current_ns = time.time_ns() if now_ns is None else now_ns
+    ignored_sources = _normalize_ignored_reference_sources(ignore_reference_sources)
     cutoff_ns = current_ns - REFERENCE_WINDOW_NS
     protected_entries = _load_protected_entries(protected_file)
     repo_root = Path(os.path.realpath(repo))
@@ -1010,6 +1091,7 @@ def classify_roots(
             cache_only=stats.cache_only,
             snapshot_commit=snapshot_commit,
             cutoff_ns=cutoff_ns,
+            ignored_reference_sources=ignored_sources,
         )
         rebuild_method = None
         if category == "REGENERABLE":
@@ -1040,13 +1122,13 @@ def classify_roots(
         if index % 100 == 0:
             progress.update(f"CLASSIFY_ASSIGNED count={index}")
 
-    plans = make_batch_plan(classified, output_dir)
+    plans = make_batch_plan(classified, output_dir, batch_name_prefix=batch_name_prefix)
     missing_source_roots = [
         str(repo_root / name)
         for name in ("src", "tools", "config", "scripts", ".github")
         if not (repo_root / name).exists()
     ]
-    index_data = {
+    index_data: dict[str, Any] = {
         "schema_version": 2,
         "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "root": str(root),
@@ -1056,16 +1138,28 @@ def classify_roots(
             "launch_agents_dir": str(launch_agents_dir) if launch_agents_dir else None,
             "replay_db": str(replay_db) if replay_db else None,
         },
-        "batch_name_prefix": DEFAULT_BATCH_NAME,
+        "batch_name_prefix": batch_name_prefix,
         "batches": plans,
         "records": classified,
         "exclusions": exclusions,
         "missing_reference_source_roots": missing_source_roots,
     }
+    if (
+        archive_parent != DEFAULT_ARCHIVE_PARENT
+        or drive_root_folder_id != DEFAULT_DRIVE_ROOT_ID
+    ):
+        index_data["archive_parent"] = archive_parent
+        index_data["drive_root_folder_id"] = drive_root_folder_id
+    ignored_impacts = _ignored_reference_impacts(reference_sources, ignored_sources)
+    if ignored_sources:
+        index_data["ignored_reference_sources"] = ignored_impacts
     write_json(output_dir / "index.json", index_data)
+    classification_summary = _classification_summary(classified, [root])
+    if ignored_sources:
+        classification_summary["ignored_reference_sources"] = ignored_impacts
     write_json(
         output_dir / "classification.json",
-        _classification_summary(classified, [root]),
+        classification_summary,
     )
     _write_classification_csv(output_dir / "classification.csv", classified)
     write_json(output_dir / "exclusions.json", {"root": str(root), "exclusions": exclusions})
@@ -1080,7 +1174,9 @@ def classify_roots(
 def _classification_summary(
     records: Sequence[Mapping[str, Any]], roots: Sequence[Path]
 ) -> dict[str, Any]:
-    categories = ("PROTECTED", "REFERENCED", "ACTIVE", "CLONE_ONLY", "REGENERABLE", "UNIQUE")
+    categories = ["PROTECTED", "REFERENCED", "ACTIVE", "CLONE_ONLY", "REGENERABLE", "UNIQUE"]
+    if any(item.get("category") == "REFERENCED_BY_IGNORED_SOURCE" for item in records):
+        categories.append("REFERENCED_BY_IGNORED_SOURCE")
     by_root: dict[str, dict[str, dict[str, Any]]] = {}
     for root in roots:
         root_name = str(root)
@@ -1097,6 +1193,9 @@ def _classification_summary(
                 "private_bytes": private_bytes,
                 "private_gib": round(private_bytes / GIB, 6),
             }
+    sample_categories = ["PROTECTED", "REFERENCED", "ACTIVE"]
+    if "REFERENCED_BY_IGNORED_SOURCE" in categories:
+        sample_categories.append("REFERENCED_BY_IGNORED_SOURCE")
     samples = {
         category: [
             {
@@ -1107,7 +1206,7 @@ def _classification_summary(
             for item in records
             if item["category"] == category
         ][:10]
-        for category in ("PROTECTED", "REFERENCED", "ACTIVE")
+        for category in sample_categories
     }
     return {
         "root_summaries": by_root,
@@ -1173,7 +1272,9 @@ def record_map(index: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _remote_path(batch_name: str, child: str) -> str:
-    return f"{DEFAULT_ARCHIVE_PARENT}{batch_name}/{child}"
+    parent = _archive_parent.rstrip("/")
+    separator = "" if parent.endswith(":") else "/"
+    return f"{parent}{separator}{batch_name}/{child}"
 
 
 def _tar_command(path: Path, tar: str = "tar") -> list[str]:
@@ -1268,7 +1369,7 @@ def _ensure_batch_folder(rclone: str, batch_name: str, *, exists_ok: bool) -> No
         [
             rclone,
             "lsf",
-            DEFAULT_ARCHIVE_PARENT,
+            _archive_parent,
             "--dirs-only",
             "--max-depth",
             "1",
@@ -1379,6 +1480,7 @@ def upload_selection(
     tar: str = "tar",
 ) -> dict[str, Any]:
     index = load_index(index_path)
+    _configure_remote_from_index(index)
     records = record_map(index)
     selected_paths = _selection_paths(selection_path)
     if not selected_paths:
@@ -1393,7 +1495,7 @@ def upload_selection(
     selected_records: list[dict[str, Any]] = []
     for path_string in selected_paths:
         record = records.get(path_string)
-        if record is None or record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+        if record is None or record.get("category") not in ARCHIVEABLE_CATEGORIES:
             raise ArchiveError(f"上傳清單含不允許的分類：{path_string}")
         if record.get("batch_id") != batch_id or record.get("batch_name") != batch_name:
             raise ArchiveError(f"路徑不屬於指定批次：{path_string}")
@@ -1417,7 +1519,7 @@ def upload_selection(
         record = records.get(path_string)
         if record is None:
             raise ArchiveError(f"清單路徑不在索引：{path_string}")
-        if record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+        if record.get("category") not in ARCHIVEABLE_CATEGORIES:
             raise ArchiveError(f"selection contains a forbidden category: {path_string}")
         source_path = Path(path_string)
         if not source_path.is_dir() or source_path.is_symlink():
@@ -1508,7 +1610,11 @@ def upload_selection(
                 "file_count": source_stats_before.file_count,
                 "tar_member_count": source_stats_before.member_count,
                 "cloud_path": remote_path,
-                "restore_command": _restore_command(remote_path, Path(str(record["root_path"]))),
+                "restore_command": _restore_command(
+                    remote_path,
+                    Path(str(record["root_path"])),
+                    _drive_root_folder_id,
+                ),
                 "upload_status": "UPLOADED",
                 "verify_status": None,
                 "remote_attempts": attempts,
@@ -1573,11 +1679,20 @@ def upload_selection(
     return index
 
 
-def _restore_command(remote_path: str, original_parent: Path) -> str:
+def _restore_command(
+    remote_path: str,
+    original_parent: Path,
+    drive_root_folder_id: str | None = DEFAULT_DRIVE_ROOT_ID,
+) -> str:
     # ``-k`` keeps existing files, so a restore does not overwrite local data.
+    root_flag = (
+        f" --drive-root-folder-id {drive_root_folder_id}"
+        if drive_root_folder_id is not None
+        else ""
+    )
     return (
-        f"rclone cat {shlex.quote(remote_path)} --drive-root-folder-id "
-        f"{DEFAULT_DRIVE_ROOT_ID} | tar -xkf - -C {shlex.quote(str(original_parent))}"
+        f"rclone cat {shlex.quote(remote_path)}{root_flag}"
+        f" | tar -xkf - -C {shlex.quote(str(original_parent))}"
     )
 
 
@@ -1590,6 +1705,7 @@ def verify_selection(
     output_dir: Path,
 ) -> dict[str, Any]:
     index = load_index(index_path)
+    _configure_remote_from_index(index)
     records = record_map(index)
     selected_paths = _selection_paths(selection_path)
     selection_doc = read_json(selection_path)
@@ -1602,7 +1718,7 @@ def verify_selection(
     selected_records: list[dict[str, Any]] = []
     for path in selected_paths:
         record = records.get(path)
-        if record is None or record.get("category") not in {"UNIQUE", "REGENERABLE"}:
+        if record is None or record.get("category") not in ARCHIVEABLE_CATEGORIES:
             raise ArchiveError(f"核對清單含不允許的分類：{path}")
         if record.get("batch_id") != batch_id or record.get("batch_name") != batch_name:
             raise ArchiveError(f"路徑不屬於指定批次：{path}")
@@ -1694,7 +1810,7 @@ def _write_batch_metadata(
     verified = [
         item
         for item in selection_records
-        if item.get("category") in {"UNIQUE", "REGENERABLE"}
+        if item.get("category") in ARCHIVEABLE_CATEGORIES
         and item.get("verify_status") == "PASS"
     ]
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1791,9 +1907,16 @@ def recheck_selection(
     launch_agents_dir: Path | None,
     replay_db: Path,
     lsof: str = "lsof",
+    ignore_reference_sources: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Refresh local identity, mutation, use, and reference evidence before deletion."""
     index = load_index(index_path)
+    ignored_sources = _normalize_ignored_reference_sources(ignore_reference_sources)
+    saved_ignored = index.get("ignored_reference_sources")
+    if isinstance(saved_ignored, dict):
+        saved_source_map = cast(dict[str, Any], saved_ignored)
+        if set(saved_source_map) != set(ignored_sources):
+            raise ArchiveError("recheck 的 --ignore-reference-source 必須與 classify 完全相同")
     records = record_map(index)
     selected_paths = _selection_paths(batch_path)
     if len(selected_paths) != len(set(selected_paths)):
@@ -1802,7 +1925,7 @@ def recheck_selection(
         records[path]
         for path in selected_paths
         if path in records
-        and records[path].get("category") in {"UNIQUE", "REGENERABLE"}
+        and records[path].get("category") in ARCHIVEABLE_CATEGORIES
         and records[path].get("verify_status") == "PASS"
         and records[path].get("upload_status") in {"VERIFIED", "VERIFIED_EXISTING"}
     ]
@@ -1819,6 +1942,10 @@ def recheck_selection(
             "blocked_count": 0,
             "outcomes": [],
         }
+        if ignored_sources:
+            report["ignored_reference_sources"] = {
+                source: [] for source in ignored_sources
+            }
         write_json(output_dir / "recheck.json", report)
         return report
 
@@ -1879,16 +2006,18 @@ def recheck_selection(
                 record.update({"recheck_status": "BLOCKED", "recheck_reason": message})
                 outcomes[str(record["path"])] = {"status": "BLOCKED", "reason": message}
         write_json(index_path, index)
-        write_json(
-            output_dir / "recheck.json",
-            {
-                "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-                "eligible_verified_count": len(eligible),
-                "passed_count": 0,
-                "blocked_count": len(eligible),
-                "outcomes": outcomes,
-            },
-        )
+        report = {
+            "observed_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "eligible_verified_count": len(eligible),
+            "passed_count": 0,
+            "blocked_count": len(eligible),
+            "outcomes": outcomes,
+        }
+        if ignored_sources:
+            report["ignored_reference_sources"] = {
+                source: [] for source in ignored_sources
+            }
+        write_json(output_dir / "recheck.json", report)
         raise
 
     current_ns = time.time_ns()
@@ -1934,8 +2063,13 @@ def recheck_selection(
             ):
                 reasons.append("目錄檔案數、成員數或最新修改時間改變")
             refs = references.get(path_string, [])
-            if refs:
-                reasons.append("目前有引用：" + ", ".join(refs[:3]))
+            ignored_keys = {_reference_source_key(source) for source in ignored_sources}
+            blocking_refs = [
+                source for source in refs if _reference_source_key(source) not in ignored_keys
+            ]
+            if blocking_refs:
+                label = "目前有未忽略引用：" if ignored_sources else "目前有引用："
+                reasons.append(label + ", ".join(blocking_refs[:3]))
             if path_string in opened:
                 reasons.append("lsof 目前回報目錄有開啟中的檔案")
             snapshot_commit = _snapshot_commit(path, repo_root)
@@ -1950,6 +2084,7 @@ def recheck_selection(
                 cache_only=tree_stats.cache_only,
                 snapshot_commit=snapshot_commit,
                 cutoff_ns=cutoff_ns,
+                ignored_reference_sources=ignored_sources,
             )
             if fresh_category != record.get("category"):
                 reasons.append(f"重新分類為 {fresh_category}：{fresh_reason}")
@@ -2007,6 +2142,10 @@ def recheck_selection(
         "blocked_count": sum(item.get("status") == "BLOCKED" for item in outcomes.values()),
         "outcomes": outcomes,
     }
+    if ignored_sources:
+        report["ignored_reference_sources"] = _ignored_reference_impacts(
+            references, ignored_sources
+        )
     write_json(index_path, index)
     write_json(output_dir / "recheck.json", report)
     return report
@@ -2019,10 +2158,12 @@ def delete_lists(
     index_path: Path,
     output_dir: Path,
 ) -> list[Path]:
-    allowed_categories = {"UNIQUE", "REGENERABLE"}
+    allowed_categories = set(ARCHIVEABLE_CATEGORIES)
     requested = set(categories)
     if not requested or not requested <= allowed_categories:
-        raise ArchiveError("delete-list 只接受 UNIQUE、REGENERABLE")
+        raise ArchiveError(
+            "delete-list 只接受 UNIQUE、REGENERABLE、REFERENCED_BY_IGNORED_SOURCE"
+        )
     index = load_index(index_path)
     records = record_map(index)
     selected = _selection_paths(batch_path)
@@ -2076,6 +2217,14 @@ def delete_lists(
 
 
 def _classify_command(args: argparse.Namespace) -> None:
+    if args.no_drive_root_folder_id and args.drive_root_folder_id:
+        raise ArchiveError("--drive-root-folder-id 與 --no-drive-root-folder-id 不可同時使用")
+    if args.drive_root_folder_id:
+        drive_root_folder_id: str | None = args.drive_root_folder_id
+    elif args.no_drive_root_folder_id or args.archive_parent:
+        drive_root_folder_id = None
+    else:
+        drive_root_folder_id = DEFAULT_DRIVE_ROOT_ID
     classify_roots(
         [Path(root) for root in args.roots],
         repo=Path(args.repo),
@@ -2084,6 +2233,10 @@ def _classify_command(args: argparse.Namespace) -> None:
         launch_agents_dir=Path(args.launch_agents_dir) if args.launch_agents_dir else None,
         replay_db=Path(args.replay_db),
         lsof=args.lsof,
+        ignore_reference_sources=args.ignore_reference_source or (),
+        batch_name_prefix=args.batch_name_prefix or DEFAULT_BATCH_NAME,
+        archive_parent=args.archive_parent or DEFAULT_ARCHIVE_PARENT,
+        drive_root_folder_id=drive_root_folder_id,
     )
     print(f"CLASSIFICATION_INDEX={Path(args.output_dir) / 'index.json'}")
 
@@ -2104,6 +2257,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     classify_parser.add_argument("--replay-db", required=True)
     classify_parser.add_argument("--lsof", default="lsof")
+    classify_parser.add_argument(
+        "--batch-name-prefix",
+        default=None,
+        help="unique cloud batch name prefix; defaults to the historical prefix",
+    )
+    classify_parser.add_argument(
+        "--archive-parent",
+        default=None,
+        help="msa-gdrive: parent path for new archive batches",
+    )
+    classify_parser.add_argument(
+        "--drive-root-folder-id",
+        default=None,
+        help="Google Drive folder ID override; defaults to the historical archive root",
+    )
+    classify_parser.add_argument(
+        "--no-drive-root-folder-id",
+        action="store_true",
+        help="use the configured rclone remote root without a folder ID override",
+    )
+    classify_parser.add_argument(
+        "--ignore-reference-source",
+        action="append",
+        default=None,
+        metavar="ABSOLUTE_PATH",
+        help="treat references caused only by this source file as archivable",
+    )
 
     upload_parser = subparsers.add_parser("upload")
     upload_parser.add_argument("selection")
@@ -2129,9 +2309,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     recheck_parser.add_argument("--replay-db", required=True)
     recheck_parser.add_argument("--lsof", default="lsof")
+    recheck_parser.add_argument(
+        "--ignore-reference-source",
+        action="append",
+        default=None,
+        metavar="ABSOLUTE_PATH",
+        help="same source files passed to classify; repeat to ignore more sources",
+    )
 
     delete_parser = subparsers.add_parser("delete-list")
-    delete_parser.add_argument("categories", nargs="+", choices=["UNIQUE", "REGENERABLE"])
+    delete_parser.add_argument(
+        "categories",
+        nargs="+",
+        choices=["UNIQUE", "REGENERABLE", "REFERENCED_BY_IGNORED_SOURCE"],
+    )
     delete_parser.add_argument("--batch", required=True)
     delete_parser.add_argument("--index", default=str(DEFAULT_OUTPUT / "index.json"))
 
@@ -2167,6 +2358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 launch_agents_dir=Path(args.launch_agents_dir) if args.launch_agents_dir else None,
                 replay_db=Path(args.replay_db),
                 lsof=args.lsof,
+                ignore_reference_sources=args.ignore_reference_source or (),
             )
             print(
                 "DELETE_RECHECK="

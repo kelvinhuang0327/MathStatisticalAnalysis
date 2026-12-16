@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Literal, TextIO, cast
 
 if __package__:
     from . import msa_backup_retention
@@ -61,10 +61,67 @@ _MANIFEST_A = re.compile(r"^([0-9a-fA-F]{64})\s+(RAW|ZST)\s+(.+)$")
 _MANIFEST_B = re.compile(r"^(RAW|ZST)\s+(.+?)\s+([0-9a-fA-F]{64})$")
 _ALLOWED_KINDS = frozenset({"legacy", "imported", "backups"})
 _SPECIAL_BACKUP_NAMES = ("ARCHIVE_INDEX",)
+_MAX_LSOF_OUTPUT_BYTES = 1_048_576
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 PrivateSize = Callable[[Path], int | None]
 Clock = Callable[[], datetime]
+OpenState = Literal["OPEN", "CLEAR", "UNKNOWN"]
+OpenIdentity = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class OpenObservation:
+    state: OpenState
+    reason: str
+    identity: OpenIdentity | None
+
+
+@dataclass(frozen=True)
+class _OpenCoverageEvidence:
+    executable: str
+    paths: tuple[str, ...]
+    argv: tuple[str, ...]
+    returncode: int
+    identities: tuple[tuple[str, OpenIdentity], ...]
+    stdout_sha256: str
+    output_complete: bool
+    all_processes_visible: bool
+    target_scope_complete: bool
+    permission_errors_absent: bool
+
+    def validates(
+        self,
+        executable: str,
+        paths: Sequence[Path],
+        argv: Sequence[str],
+        result: subprocess.CompletedProcess[str],
+        identities: Mapping[str, OpenIdentity],
+    ) -> bool:
+        return (
+            self.executable == executable
+            and self.paths == tuple(str(path) for path in paths)
+            and self.argv == tuple(argv)
+            and self.returncode == result.returncode == 0
+            and self.identities == tuple(sorted(identities.items()))
+            and self.stdout_sha256 == hashlib.sha256(result.stdout.encode("utf-8")).hexdigest()
+            and self.output_complete
+            and self.all_processes_visible
+            and self.target_scope_complete
+            and self.permission_errors_absent
+        )
+
+
+OpenCoverageProbe = Callable[
+    [
+        str,
+        Sequence[Path],
+        Sequence[str],
+        subprocess.CompletedProcess[str],
+        Mapping[str, OpenIdentity],
+    ],
+    _OpenCoverageEvidence | None,
+]
 
 
 @dataclass(frozen=True)
@@ -82,6 +139,8 @@ class Runtime:
     now: Clock = lambda: datetime.now(UTC)
     cloud_root_ids: tuple[str | None, ...] = (None, SECONDARY_DRIVE_ROOT_ID)
     reference_root: Path | None = None
+    lsof_executable: str | None = None
+    open_coverage_probe: OpenCoverageProbe | None = None
 
     @property
     def databases_root(self) -> Path:
@@ -842,38 +901,163 @@ def _reference_map(
     return {target: tuple(sorted(items)) for target, items in found.items()}, None
 
 
+def _open_identity(path: Path) -> OpenIdentity | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
+    """Parse complete NUL-delimited ``-F0n`` output without stripping paths."""
+    if not stdout or not stdout.endswith("\0") or "\ufffd" in stdout:
+        return None
+    fields = stdout[:-1].split("\0")
+    names: list[str] = []
+    for field in fields:
+        if not field.startswith("n") or len(field) == 1:
+            return None
+        name = field[1:]
+        if not Path(name).is_absolute():
+            return None
+        names.append(name)
+    return tuple(names)
+
+
+def _unknown_open_observations(paths: Sequence[Path], reason: str) -> dict[str, OpenObservation]:
+    return {str(path): OpenObservation("UNKNOWN", reason, _open_identity(path)) for path in paths}
+
+
 def _open_reason(runtime: Runtime, path: Path) -> str | None:
-    lsof = shutil.which("lsof") or "lsof"
-    result = _runner(runtime)(
-        [lsof, "-nPw", "--", str(path)],
-        cwd=runtime.repo,
-        timeout=60,
-    )
-    if result.stdout.strip():
-        return "lsof 顯示檔案仍被開啟"
-    if result.returncode not in {0, 1} or result.stderr.strip():
-        detail = result.stderr.strip() or f"lsof 結束碼 {result.returncode}"
-        return f"lsof 無法確認檔案狀態：{detail}"
-    return None
+    observations, error = _open_reasons(runtime, (path,))
+    if error:
+        return error
+    observation = observations.get(str(path))
+    if observation is None:
+        return "lsof 未提供此檔案的檢查結果，狀態 UNKNOWN，不處理"
+    return None if observation.state == "CLEAR" else observation.reason
 
 
 def _open_reasons(
     runtime: Runtime, paths: Sequence[Path]
-) -> tuple[dict[str, str | None], str | None]:
-    """Query lsof in bounded batches so large previews do not spawn one process per file."""
-    lsof = shutil.which("lsof") or "lsof"
-    results: dict[str, str | None] = {str(path): None for path in paths}
+) -> tuple[dict[str, OpenObservation], str | None]:
+    """Classify occupancy; no-match is clear only with independent exact coverage."""
+    results = {
+        str(path): OpenObservation(
+            "UNKNOWN", "lsof 尚未提供完整占用證據，狀態 UNKNOWN，不處理", None
+        )
+        for path in paths
+    }
+    if not paths:
+        return results, None
+    lsof = runtime.lsof_executable or shutil.which("lsof")
+    if lsof is None:
+        reason = "找不到 lsof，無法確認檔案占用狀態，不處理"
+        return _unknown_open_observations(paths, reason), reason
     for offset in range(0, len(paths), 256):
         batch = paths[offset : offset + 256]
-        command = [lsof, "-nPw", "-F0n", "--", *[str(path) for path in batch]]
-        result = _runner(runtime)(command, cwd=runtime.repo, timeout=180)
-        if result.returncode not in {0, 1} or result.stderr.strip():
-            detail = result.stderr.strip() or f"lsof 結束碼 {result.returncode}"
-            return results, f"lsof 無法確認檔案狀態：{detail}"
-        opened = {field[1:].strip() for field in result.stdout.split("\0") if field.startswith("n")}
+        identities: dict[str, OpenIdentity] = {}
         for path in batch:
-            if str(path) in opened:
-                results[str(path)] = "lsof 顯示檔案仍被開啟"
+            identity = _open_identity(path)
+            if identity is None:
+                results[str(path)] = OpenObservation(
+                    "UNKNOWN", "目標身分無法核實，lsof 狀態 UNKNOWN，不處理", None
+                )
+            else:
+                identities[str(path)] = identity
+        query_paths = tuple(path for path in batch if str(path) in identities)
+        if not query_paths:
+            continue
+        command = [lsof, "-nP", "-F0n", "--", *[str(path) for path in query_paths]]
+        try:
+            result = _runner(runtime)(command, cwd=runtime.repo, timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            detail = f"lsof 無法完成查詢（{type(exc).__name__}），狀態 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+        if result.args != command:
+            detail = "lsof 查詢命令與預期不符，狀態 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+        if result.stderr:
+            detail = "lsof stderr 含警告或錯誤，結果不完整，狀態 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+        try:
+            output_bytes = result.stdout.encode("utf-8")
+        except UnicodeError:
+            detail = "lsof 輸出無法完整解碼，狀態 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+        if len(output_bytes) > _MAX_LSOF_OUTPUT_BYTES:
+            detail = "lsof 輸出超過安全上限，完整性 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+        names = _parse_lsof_names(result.stdout)
+        if result.returncode != 0 or names is None or not names:
+            if result.returncode != 0:
+                detail = f"lsof 無匹配或查詢錯誤（exit {result.returncode}），狀態 UNKNOWN，不處理"
+            elif names is None:
+                detail = "lsof 輸出格式無效或遭截斷，完整性 UNKNOWN，不處理"
+            else:
+                detail = "lsof exit 0 但沒有完整記錄，狀態 UNKNOWN，不處理"
+            return _unknown_open_observations(paths, detail), None
+
+        opened: set[str] = set()
+        for name in names:
+            if name in identities:
+                opened.add(name)
+                continue
+            try:
+                alias_info = Path(name).stat()
+            except OSError:
+                detail = "lsof 列出無法核對身分的路徑，狀態 UNKNOWN，不處理"
+                return _unknown_open_observations(paths, detail), None
+            alias_identity = alias_info.st_dev, alias_info.st_ino
+            matched = {
+                target
+                for target, identity in identities.items()
+                if identity[0] == alias_identity[0] and identity[1] == alias_identity[1]
+            }
+            if not matched:
+                detail = "lsof 列出與查詢目標無法比對的路徑，狀態 UNKNOWN，不處理"
+                return _unknown_open_observations(paths, detail), None
+            opened.update(matched)
+
+        for path in query_paths:
+            key = str(path)
+            after = _open_identity(path)
+            if after != identities[key]:
+                detail = "lsof 查詢期間目標身分或狀態改變，狀態 UNKNOWN，不處理"
+                results[key] = OpenObservation("UNKNOWN", detail, after)
+            elif key in opened:
+                results[key] = OpenObservation("OPEN", "lsof 顯示目標檔案仍被開啟", after)
+
+        unmatched = tuple(path for path in query_paths if str(path) not in opened)
+        if not unmatched:
+            continue
+        proof = None
+        if runtime.open_coverage_probe is not None:
+            try:
+                proof = runtime.open_coverage_probe(lsof, query_paths, command, result, identities)
+            except (OSError, RuntimeError, ValueError):
+                proof = None
+        valid_proof = proof is not None and proof.validates(
+            lsof, query_paths, command, result, identities
+        )
+        for path in unmatched:
+            key = str(path)
+            observation = results[key]
+            if observation.reason.startswith("lsof 查詢期間目標身分或狀態改變"):
+                continue
+            if valid_proof:
+                results[key] = OpenObservation(
+                    "CLEAR", "占用檢查有完整精確涵蓋證據", identities[key]
+                )
+            else:
+                results[key] = OpenObservation(
+                    "UNKNOWN",
+                    "lsof 未命中不能證明檔案未開啟；缺少獨立完整涵蓋證據，狀態 UNKNOWN，不處理",
+                    identities[key],
+                )
     return results, None
 
 
@@ -890,6 +1074,11 @@ def _retained_clone_paths(runtime: Runtime) -> tuple[set[Path], str | None]:
         plan = msa_backup_retention.build_plan(backup_runtime, keep=1)
     except msa_backup_retention.RetentionError as exc:
         return set(), str(exc)
+    if any(
+        row.action == "SKIP" and "lsof" in row.reason and "UNKNOWN" in row.reason
+        for row in plan.rows
+    ):
+        return set(), "無法確認 msa_merge clone 的完整程序占用狀態"
     return {row.path.resolve(strict=False) for row in plan.kept}, None
 
 
@@ -1010,7 +1199,7 @@ def _assess(
     cloud_cache: dict[tuple[str, str | None], CloudBatch],
     environment_errors: tuple[str, ...],
     *,
-    open_reasons: Mapping[str, str | None] | None = None,
+    open_observations: Mapping[str, OpenObservation] | None = None,
     refresh_cloud: bool = False,
 ) -> Decision:
     raw_path = record.get("path")
@@ -1187,14 +1376,39 @@ def _assess(
     wal_reason = _wal_shm_reason(path)
     if wal_reason:
         return Decision(False, target, path, "none", wal_reason, logical_bytes, private_bytes)
-    if open_reasons is None:
-        open_reason = _open_reason(runtime, path)
-    elif str(path) not in open_reasons:
-        open_reason = "lsof 未提供此檔案的檢查結果"
-    else:
-        open_reason = open_reasons[str(path)]
-    if open_reason:
-        return Decision(False, target, path, "none", open_reason, logical_bytes, private_bytes)
+    if open_observations is None:
+        open_observations, _open_error = _open_reasons(runtime, (path,))
+    observation = open_observations.get(str(path))
+    if observation is None:
+        return Decision(
+            False,
+            target,
+            path,
+            "none",
+            "lsof 未提供此檔案的占用證據，狀態 UNKNOWN，不處理",
+            logical_bytes,
+            private_bytes,
+        )
+    if observation.state != "CLEAR":
+        return Decision(
+            False,
+            target,
+            path,
+            "none",
+            observation.reason,
+            logical_bytes,
+            private_bytes,
+        )
+    if signature is None or observation.identity != signature:
+        return Decision(
+            False,
+            target,
+            path,
+            "none",
+            "lsof 完整涵蓋證據與檔案快照身分不一致，狀態 UNKNOWN，不處理",
+            logical_bytes,
+            private_bytes,
+        )
     cloud, cloud_error = _cloud_for_record(
         runtime,
         record,
@@ -1249,7 +1463,7 @@ def build_plan(runtime: Runtime, evidence_path: Path, category: str) -> Plan:
         for row in rows
         if isinstance(row.get("path"), str) and Path(str(row["path"])).is_absolute()
     ]
-    open_reasons, lsof_error = _open_reasons(runtime, preview_paths)
+    open_observations, lsof_error = _open_reasons(runtime, preview_paths)
     if lsof_error:
         environment_errors = (*environment_errors, lsof_error)
     decisions = tuple(
@@ -1263,7 +1477,7 @@ def build_plan(runtime: Runtime, evidence_path: Path, category: str) -> Plan:
             references,
             cache,
             environment_errors,
-            open_reasons=open_reasons,
+            open_observations=open_observations,
         )
         for row in rows
     )
@@ -1445,11 +1659,19 @@ def _write_receipt(
     return receipt_path
 
 
-def _move_to_trash(runtime: Runtime, decision: Decision) -> str:
+def _move_to_trash(
+    runtime: Runtime,
+    decision: Decision,
+    open_observation: OpenObservation,
+) -> str:
     if decision.path is None or not decision.allowed:
         raise OSError("目標沒有通過安全檢查")
     if decision.stat_signature is None:
         raise OSError("缺少檔案狀態快照")
+    if open_observation.state != "CLEAR":
+        raise OSError(f"移動前占用狀態未證明安全：{open_observation.reason}")
+    if open_observation.identity != decision.stat_signature:
+        raise OSError("移動前占用證據與候選檔案身分不同")
     try:
         info = decision.path.lstat()
     except OSError as exc:
@@ -1514,9 +1736,18 @@ def _execute(
         cloud_cache,
         environment_errors,
     ) = _prepare_environment(runtime, current_rows)
+    preview_paths = [
+        Path(str(row["path"]))
+        for row in current_rows
+        if isinstance(row.get("path"), str) and Path(str(row["path"])).is_absolute()
+    ]
+    open_observations, lsof_error = _open_reasons(runtime, preview_paths)
+    if lsof_error:
+        environment_errors = (*environment_errors, lsof_error)
     results: dict[str, tuple[str, str]] = {}
     moved = 0
     initial_by_target = {decision.target: decision for decision in plan.decisions}
+    remaining_paths = list(preview_paths)
     for initial in plan.decisions:
         if not initial.allowed:
             results[initial.target] = ("BLOCKED", initial.reason)
@@ -1544,20 +1775,40 @@ def _execute(
                 references,
                 cloud_cache,
                 environment_errors,
+                open_observations=open_observations,
             )
         if not blocked.allowed:
             results[initial.target] = ("BLOCKED_ON_RECHECK", blocked.reason)
             output.write(f"[重驗擋下] {initial.target}；{blocked.reason}\n")
             _append_log(runtime, blocked, "BLOCKED_ON_RECHECK")
             continue
+        fresh_observations, fresh_lsof_error = _open_reasons(runtime, remaining_paths)
+        fresh_observation = fresh_observations.get(str(blocked.path))
+        if (
+            fresh_lsof_error
+            or fresh_observation is None
+            or fresh_observation.state != "CLEAR"
+            or fresh_observation.identity != blocked.stat_signature
+        ):
+            reason = fresh_lsof_error or (
+                fresh_observation.reason
+                if fresh_observation is not None
+                else "移動前缺少占用檢查結果，狀態 UNKNOWN，不處理"
+            )
+            results[initial.target] = ("BLOCKED_ON_RECHECK", reason)
+            output.write(f"[移動前占用重驗擋下] {initial.target}；{reason}\n")
+            _append_log(runtime, blocked, "BLOCKED_ON_RECHECK", detail=reason)
+            continue
         try:
-            destination = _move_to_trash(runtime, blocked)
+            destination = _move_to_trash(runtime, blocked, fresh_observation)
         except (OSError, shutil.Error) as exc:
             results[initial.target] = ("EXECUTION_FAILED", str(exc))
             _append_log(runtime, blocked, "EXECUTION_FAILED", detail=str(exc))
             output.write(f"[移動失敗] {initial.target}；{exc}\n")
             continue
         moved += 1
+        if blocked.path is not None:
+            remaining_paths = [path for path in remaining_paths if path != blocked.path]
         results[initial.target] = ("MOVED_TO_TRASH", destination)
         _append_log(runtime, blocked, "MOVED_TO_TRASH", detail=destination)
         output.write(f"[已移到 Trash] {initial.target} -> {destination}\n")

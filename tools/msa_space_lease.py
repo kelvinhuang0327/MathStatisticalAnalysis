@@ -30,7 +30,7 @@ DEFAULT_ROOT = Path(
 )
 _ALLOWED_PATH_ROOTS = (
     DEFAULT_ROOT.parent,
-    Path("/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees"),
+    DEFAULT_ROOT.parents[3] / ".task-worktrees",
 )
 GIB = 1024**3
 TAIPEI = dt.timezone(dt.timedelta(hours=8))

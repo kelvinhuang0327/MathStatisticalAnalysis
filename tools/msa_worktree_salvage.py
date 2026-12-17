@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import msa_delete, msa_stale_clones
 
 GIB = 1024**3
+LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
 MAX_BATCH_BYTES = GIB - 1024 * 1024
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 MAIN = msa_delete.CANONICAL_REPO
@@ -253,12 +254,54 @@ class ProtectionDiscovery(msa_delete.DeleteManager):
         return [msa_delete.Worktree(target, "", None, False, False)]
 
 
+def parse_worktree_records(data: bytes) -> list[tuple[Path, str | None]]:
+    """Parse NUL-delimited porcelain worktree records and their lock reasons."""
+    records: list[tuple[Path, str | None]] = []
+    current_path: Path | None = None
+    current_lock: str | None = None
+
+    def finish() -> None:
+        nonlocal current_path, current_lock
+        if current_path is not None:
+            records.append((current_path, current_lock))
+        current_path = None
+        current_lock = None
+
+    for item in data.split(b"\0"):
+        if not item:
+            finish()
+        elif item.startswith(b"worktree "):
+            finish()
+            current_path = Path(os.fsdecode(item[len(b"worktree ") :]))
+        elif item == b"locked" or item.startswith(b"locked "):
+            if current_path is None:
+                raise RuntimeError("worktree lock appears before a worktree path")
+            if current_lock is not None:
+                raise RuntimeError("duplicate worktree lock record")
+            current_lock = (
+                os.fsdecode(item[len(b"locked ") :]) if item.startswith(b"locked ") else ""
+            )
+    finish()
+    return records
+
+
+def worktree_locks(repo: Path) -> dict[Path, str]:
+    return {
+        path: lock_reason
+        for path, lock_reason in parse_worktree_records(
+            git(repo, "worktree", "list", "--porcelain", "-z")
+        )
+        if lock_reason is not None
+    }
+
+
 def worktrees(repo: Path) -> list[Path]:
-    result: list[Path] = []
-    for item in git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0"):
-        if item.startswith(b"worktree "):
-            result.append(Path(os.fsdecode(item[9:])))
-    return result
+    return [
+        path
+        for path, _lock_reason in parse_worktree_records(
+            git(repo, "worktree", "list", "--porcelain", "-z")
+        )
+    ]
 
 
 def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
@@ -368,6 +411,7 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     source = runtime.main_checkout or runtime.repo
     original = msa_delete.DeleteManager(runtime)
     trees = worktrees(source)
+    locked = worktree_locks(source)
     if not trees:
         raise RuntimeError("no worktrees")
     # This established check obtains protected paths, open PRs and errors.
@@ -388,6 +432,9 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     for index, tree in enumerate(trees, start=1):
         if index == 1 or index % 5 == 0:
             print(f"preview progress {index}/{len(trees)}", file=sys.stderr, flush=True)
+        if tree in locked:
+            kept[str(tree)] = [f"{LOCKED_REASON_PREFIX}{locked[tree]}"]
+            continue
         try:
             candidate, reasons = assess_worktree(
                 runtime,
@@ -756,7 +803,23 @@ def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAsses
         directory = _safe_saved_directory(root, row)
         item = current.get(path)
         if item is None:
-            skip(row, "不再是候選", _recorded_size(directory))
+            reason = "不再是候選"
+            kept_value: object = assessed.get("kept")
+            if isinstance(kept_value, dict):
+                kept_mapping = cast(dict[str, object], kept_value)
+                kept_reasons_value = kept_mapping.get(path)
+                if isinstance(kept_reasons_value, list):
+                    lock_reason = next(
+                        (
+                            entry
+                            for entry in cast(list[object], kept_reasons_value)
+                            if isinstance(entry, str) and entry.startswith(LOCKED_REASON_PREFIX)
+                        ),
+                        None,
+                    )
+                    if lock_reason is not None:
+                        reason = lock_reason
+            skip(row, reason, _recorded_size(directory))
             continue
         candidate_size = item.get("size")
         estimated_size = (
@@ -887,6 +950,17 @@ def print_batch_assessment(assessment: BatchAssessment, phase: str) -> None:
         print(f"需重新 prepare: {row['path']}; {size_text}")
 
 
+def append_salvage_record(record: dict[str, Any]) -> None:
+    log = LOG_ROOT / "salvage.jsonl"
+    log_fd = os.open(
+        log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    with os.fdopen(log_fd, "a", encoding="utf-8") as output:
+        output.write(json.dumps(record, ensure_ascii=True) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+
+
 def restore(repo: Path, directory: Path, destination: Path) -> None:
     meta = read_meta(directory)
     if destination.exists() or destination.is_symlink():
@@ -953,6 +1027,24 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
     fd = os.open(
         LOG_ROOT / "execute.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
+    removed_count = 0
+    failed_path: str | None = None
+    logged_lock_paths: set[str] = set()
+
+    def log_locked_skip(path: str, lock_reason: str) -> None:
+        if path in logged_lock_paths:
+            return
+        reason = f"{LOCKED_REASON_PREFIX}{lock_reason}"
+        append_salvage_record(
+            {
+                "timestamp": dt.datetime.now(TAIPEI).isoformat(),
+                "path": path,
+                "result": "skipped_locked",
+                "reason": reason,
+            }
+        )
+        logged_lock_paths.add(path)
+
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -965,6 +1057,10 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
         main_is_current(source)
         before = assess_batch(runtime, manifest_path)
         print_batch_assessment(before, "確認前核對")
+        for row in before.skipped:
+            reason = row.get("reason")
+            if isinstance(reason, str) and reason.startswith(LOCKED_REASON_PREFIX):
+                log_locked_skip(cast(str, row["path"]), reason.removeprefix(LOCKED_REASON_PREFIX))
         prepared = before.executable
         if not prepared:
             print("沒有可執行項目, 未移除")
@@ -991,6 +1087,10 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
         main_is_current(source)
         after = assess_batch(runtime, manifest_path)
         print_batch_assessment(after, "確認後核對")
+        for row in after.skipped:
+            reason = row.get("reason")
+            if isinstance(reason, str) and reason.startswith(LOCKED_REASON_PREFIX):
+                log_locked_skip(cast(str, row["path"]), reason.removeprefix(LOCKED_REASON_PREFIX))
         after_rows = [_json_roundtrip(row) for row in after.executable]
         verified = [_json_roundtrip(row) for row in prepared if _json_roundtrip(row) in after_rows]
         print(f"兩次核對皆可執行 {len(verified)} 個, 僅處理交集")
@@ -999,6 +1099,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             return 1
         # Recheck each source and artifact immediately before removal; fail closed.
         for row in verified:
+            failed_path = cast(str, row["path"])
             directory = Path(row["directory"])
             if sha(directory / "meta.json") != row["meta_sha256"]:
                 raise RuntimeError("metadata changed")
@@ -1007,6 +1108,12 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             if snapshot(tree) != meta["snapshot"]:
                 raise RuntimeError("worktree changed before removal")
             trees = worktrees(source)
+            locked = worktree_locks(source)
+            if tree in locked:
+                log_locked_skip(str(tree), locked[tree])
+                print(f"跳過 Git 鎖定工作樹: {tree}; {locked[tree]}")
+                failed_path = None
+                continue
             first = next((item for item in trees if item != source), None)
             if first is None:
                 raise RuntimeError("worktree protection changed before removal")
@@ -1042,6 +1149,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             if candidate is None:
                 raise RuntimeError("worktree protection changed before removal")
             git(source, "worktree", "remove", "--force", str(tree))
+            removed_count += 1
             record = {
                 "timestamp": dt.datetime.now(TAIPEI).isoformat(),
                 "path": str(tree),
@@ -1049,16 +1157,29 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
                 "salvage": str(directory),
                 "result": "removed",
             }
-            log = LOG_ROOT / "salvage.jsonl"
-            log_fd = os.open(
-                log, os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600
-            )
-            with os.fdopen(log_fd, "a", encoding="utf-8") as output:
-                output.write(json.dumps(record, ensure_ascii=True) + "\n")
-                output.flush()
-                os.fsync(output.fileno())
-        git(source, "worktree", "prune")
+            append_salvage_record(record)
+            failed_path = None
+        if removed_count:
+            git(source, "worktree", "prune")
         return 0
+    except BaseException as exc:
+        try:
+            append_salvage_record(
+                {
+                    "timestamp": dt.datetime.now(TAIPEI).isoformat(),
+                    "event": "EXECUTE_FAILED",
+                    "result": "EXECUTE_FAILED",
+                    "removed_count": removed_count,
+                    "failed_path": failed_path,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        except OSError as log_error:
+            print(
+                f"ERROR: could not append EXECUTE_FAILED record: {log_error}",
+                file=sys.stderr,
+            )
+        raise
     finally:
         os.close(fd)
 

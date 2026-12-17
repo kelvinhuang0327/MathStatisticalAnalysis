@@ -169,3 +169,139 @@ def test_missing_input_is_reported_without_scanning_other_files(
 ) -> None:
     assert main([str(tmp_path / "missing.txt")]) == 2
     assert "無法讀取指定檔案" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        " && ",
+        "; ",
+        " \\\n  &&\n  ",
+        "\t;\t",
+    ],
+)
+def test_check_only_and_formal_claim_chained_in_one_shell_command(
+    separator: str,
+) -> None:
+    text = (
+        "執行以下命令：\n"
+        "```bash\n"
+        "msa_start arbitrary-item --goal goal-a --branch codex/a --check-only"
+        f"{separator}"
+        "msa_start arbitrary-item --goal goal-a --branch codex/a\n"
+        "```\n"
+    )
+    finding = scan_text("prompt.txt", text).findings
+    assert len(finding) == 1
+    assert finding[0].rule == "same_shell_preview_claim_chain"
+    assert finding[0].line == 3 + separator.count("\n")
+    assert finding[0].certainty == "ACTIONABLE"
+
+
+def test_separate_shell_blocks_and_unjoined_lines_are_not_chained() -> None:
+    separate_blocks = (
+        "Run only the preflight first.\n"
+        "```bash\nmsa_start task-a --check-only\n```\n"
+        "After it succeeds, claim separately.\n"
+        "```bash\nmsa_start task-a\n```\n"
+    )
+    same_block_separate_lines = (
+        "Run these separate commands:\n"
+        "```bash\nmsa_start task-a --check-only\nmsa_start task-a\n```\n"
+    )
+    assert scan_text("prompt.txt", separate_blocks).findings == ()
+    assert scan_text("prompt.txt", same_block_separate_lines).findings == ()
+
+
+def test_task_and_goal_mismatch_in_a_chain_is_not_the_same_claim() -> None:
+    text = (
+        "Run this command:\n"
+        "```bash\n"
+        "msa_start task-a --goal goal-a --check-only && "
+        "msa_start task-b --goal goal-b\n"
+        "```\n"
+    )
+    assert scan_text("prompt.txt", text).findings == ()
+
+
+def test_execution_context_survives_blank_line_before_shell_block() -> None:
+    text = (
+        "Run the following command.\n\n"
+        "```bash\n"
+        "msa_start task-a --check-only && msa_start task-a\n"
+        "```\n"
+    )
+    findings = scan_text("prompt.txt", text).findings
+    assert len(findings) == 1
+    assert findings[0].certainty == "ACTIONABLE"
+    assert findings[0].line == 4
+
+
+def test_later_text_step_conflicts_with_prohibition_on_combining_modes() -> None:
+    text = (
+        "Do not combine the --check-only preview with the formal claim in one command.\n"
+        "Then execute the command with --check-only and --claim.\n"
+    )
+    findings = scan_text("prompt.txt", text).findings
+    assert len(findings) == 1
+    assert findings[0].rule == "prohibited_preview_activation_conflict"
+    assert findings[0].line == 2
+    assert findings[0].certainty == "ACTIONABLE"
+
+
+def test_later_concrete_command_conflict_is_actionable_when_requested() -> None:
+    text = (
+        "Do not combine the --dry-run preview with --apply in one command.\n"
+        "Run the command below:\n"
+        "```bash\n"
+        "tool --dry-run --apply\n"
+        "```\n"
+    )
+    findings = scan_text("prompt.txt", text).findings
+    assert len(findings) == 1
+    assert findings[0].rule == "prohibited_preview_activation_conflict"
+    assert findings[0].line == 4
+    assert findings[0].certainty == "ACTIONABLE"
+
+
+def test_prohibition_history_quotes_and_unrequested_strings_are_not_actionable() -> None:
+    pure_prohibition = "Do not combine the --dry-run preview and --apply in one command."
+    historical = "Previously the prompt combined --dry-run and --apply despite the warning."
+    quoted = 'The note said "Do not combine --dry-run and --apply; run both anyway."'
+    unrequested = (
+        "Do not combine the --dry-run preview with --apply in one command.\n"
+        "```bash\n"
+        "tool --dry-run --apply\n"
+        "```\n"
+    )
+    assert scan_text("prompt.txt", pure_prohibition).findings == ()
+    assert scan_text("prompt.txt", historical).findings == ()
+    assert scan_text("prompt.txt", quoted).findings == ()
+    result = scan_text("prompt.txt", unrequested).findings
+    assert len(result) == 1
+    assert result[0].certainty == "REVIEW"
+
+
+def test_explicitly_unrequested_shell_command_is_review_not_actionable() -> None:
+    text = (
+        "Do not run the command below.\n"
+        "```bash\n"
+        "msa_start task-a --check-only && msa_start task-a\n"
+        "```\n"
+    )
+    findings = scan_text("prompt.txt", text).findings
+    assert len(findings) == 1
+    assert findings[0].rule == "same_shell_preview_claim_chain"
+    assert findings[0].certainty == "REVIEW"
+
+
+def test_command_substitution_text_is_never_executed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = tmp_path / "must-not-exist"
+    prompt = tmp_path / "untrusted.txt"
+    prompt.write_text(f"Example only: $(touch {marker})\n", encoding="utf-8")
+
+    assert main([str(prompt)]) == 0
+    capsys.readouterr()
+    assert not marker.exists()

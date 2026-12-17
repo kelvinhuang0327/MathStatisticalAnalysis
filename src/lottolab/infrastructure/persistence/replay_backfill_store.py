@@ -1087,6 +1087,54 @@ class SQLiteBackfillStore:
                     "INSERT OR IGNORE INTO replay_backfill_run_cells VALUES(?,?)",
                     (run_id, cell_id),
                 )
+                prediction_input = result.get("prediction_input")
+                if prediction_input is not None:
+                    if type(prediction_input) is not dict:
+                        raise ValueError("prediction_input must be an object")
+                    input_evidence = cast(dict[str, object], prediction_input)
+                    cutoff_id = result.get("cutoff_draw_id")
+                    cutoff_date = result.get("cutoff_draw_date")
+                    dataset_identity = result.get("dataset_identity")
+                    history_hash = result.get("history_fingerprint")
+                    history_count = input_evidence.get("history_draw_count")
+                    payload_history_count = result.get("history_count")
+                    source_identity = f"causal-history:{cell_id}"
+                    if (
+                        type(cutoff_id) is not str
+                        or type(cutoff_date) is not str
+                        or type(dataset_identity) is not str
+                        or type(history_hash) is not str
+                        or type(history_count) is not int
+                        or history_count < 1
+                        or type(payload_history_count) is not int
+                        or payload_history_count != history_count
+                        or input_evidence.get("cutoff_draw_id") != cutoff_id
+                        or input_evidence.get("cutoff_draw_date") != cutoff_date
+                        or input_evidence.get("dataset_identity") != dataset_identity
+                        or input_evidence.get("history_fingerprint") != history_hash
+                        or input_evidence.get("source_identity") != source_identity
+                    ):
+                        raise ValueError("prediction_input conflicts with replay cell identity")
+                    source_locator = f"replay-input://{run_id}/{cell_id}"
+                    inserted_source = connection.execute(
+                        "INSERT OR IGNORE INTO replay_backfill_sources "
+                        "VALUES(?,?,?,?,?,0)",
+                        (
+                            run_id,
+                            source_identity,
+                            "CAUSAL_HISTORY",
+                            source_locator,
+                            history_hash,
+                        ),
+                    )
+                    if inserted_source.rowcount == 0:
+                        stored_source = connection.execute(
+                            "SELECT source_kind,source_locator,source_hash,artifact_only "
+                            "FROM replay_backfill_sources WHERE run_id=? AND source_identity=?",
+                            (run_id, source_identity),
+                        ).fetchone()
+                        if stored_source != ("CAUSAL_HISTORY", source_locator, history_hash, 0):
+                            raise ValueError("causal prediction input source identity conflicts")
                 self._insert_result_children(connection, result, run_id)
                 if result.get("execution_status") == "ARTIFACT_ONLY":
                     source = result.get("strategy_source", {})
@@ -1325,7 +1373,19 @@ class SQLiteBackfillStore:
                 manifest_lottery_type if isinstance(manifest_lottery_type, str) else None
             )
             sources = sources_by_run.get(run_id, [])
-            single_source = sources[0] if len(sources) == 1 else {}
+            if len(sources) == 1:
+                single_source = sources[0]
+            elif any(source.get("source_kind") == "CAUSAL_HISTORY" for source in sources):
+                single_source = next(
+                    (
+                        source
+                        for source in sources
+                        if source.get("source_kind") != "CAUSAL_HISTORY"
+                    ),
+                    cast(JsonObject, {}),
+                )
+            else:
+                single_source = {}
             manifest_status = manifest.get("status", manifest.get("run_status"))
             status = (
                 manifest_status

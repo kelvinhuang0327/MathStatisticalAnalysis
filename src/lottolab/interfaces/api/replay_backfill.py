@@ -2477,10 +2477,15 @@ def _prediction_cutoff(
         result["reason_code"] = "PREDICTION_INPUT_NOT_RECORDED"
         return result
     evidence = cast(JsonObject, input_evidence)
+    evidence_history_count = evidence.get("history_draw_count")
+    payload_history_count = payload.get("history_count")
     if (
         evidence.get("cutoff_draw_id") != cutoff_id
         or evidence.get("cutoff_draw_date") != cutoff_date
         or evidence.get("dataset_identity") != payload.get("dataset_identity")
+        or type(evidence_history_count) is not int
+        or type(payload_history_count) is not int
+        or evidence_history_count != payload_history_count
     ):
         result["status"] = "UNTRUSTED"
         result["reason_code"] = "CUTOFF_INPUT_IDENTITY_CONFLICT"

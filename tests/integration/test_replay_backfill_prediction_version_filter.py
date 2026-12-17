@@ -94,6 +94,7 @@ def _insert_cell(
         "dataset_identity": dataset_identity,
         "source_history_provenance_status": "VERIFIED",
         "history_fingerprint": history_fingerprint,
+        "history_count": 100,
         "cutoff_draw_id": cutoff_draw_id,
         "cutoff_draw_date": cutoff_draw_date,
         "prediction_input": {

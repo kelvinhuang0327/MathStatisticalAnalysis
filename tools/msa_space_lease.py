@@ -20,9 +20,15 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 if __package__:
-    from .msa_space_snapshot import _read_available_bytes  # pyright: ignore[reportPrivateUsage]
+    from .msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
+        _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
+        private_size_for_path,
+    )
 else:
-    from msa_space_snapshot import _read_available_bytes  # pyright: ignore[reportPrivateUsage]
+    from msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
+        _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
+        private_size_for_path,
+    )
 
 DEFAULT_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
@@ -66,6 +72,15 @@ class ReservationDecision:
     max_heavy: int
     allowed: bool
     reason: str
+
+
+class _AllocationSize(int):
+    fallback_files: int
+
+    def __new__(cls, value: int, fallback_files: int) -> _AllocationSize:
+        result = int.__new__(cls, value)
+        result.fallback_files = fallback_files
+        return result
 
 
 def _now_taipei() -> dt.datetime:
@@ -171,11 +186,18 @@ def _path_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _allocated_bytes(paths: list[str]) -> int:
-    """Sum filesystem-reported allocated blocks, without following symlinks."""
+def _allocated_bytes(paths: list[str]) -> _AllocationSize:
+    """Measure private bytes, falling back to allocated blocks for regular files.
+
+    APFS shared blocks between multiple clones count toward none of the clones;
+    the ``check --floor-gib`` available-space floor guards against that case.
+    Directories and symlinks retain their allocated-block accounting, traversal
+    does not follow symlinks, and hard links are counted once per device/inode.
+    """
     pending = [_validated_path(value) for value in paths]
     seen: set[tuple[int, int]] = set()
     allocated_bytes = 0
+    fallback_files = 0
     while pending:
         path = pending.pop()
         try:
@@ -186,12 +208,28 @@ def _allocated_bytes(paths: list[str]) -> int:
         if identity in seen:
             continue
         seen.add(identity)
-        allocated_bytes += info.st_blocks * 512
+        if stat.S_ISREG(info.st_mode):
+            try:
+                allocated_bytes += private_size_for_path(path)
+            except OSError:
+                allocated_bytes += info.st_blocks * 512
+                fallback_files += 1
+        else:
+            allocated_bytes += info.st_blocks * 512
         if not stat.S_ISDIR(info.st_mode):
             continue
         with os.scandir(path) as entries:
             pending.extend(Path(entry.path) for entry in entries)
-    return allocated_bytes
+    return _AllocationSize(allocated_bytes, fallback_files)
+
+
+def _lease_usage(lease: Lease) -> tuple[int, int]:
+    paths = lease.get("paths")
+    if paths is None:
+        return 0, 0
+    measured = _allocated_bytes(paths)
+    fallback_files = getattr(measured, "fallback_files", 0)
+    return measured, fallback_files
 
 
 def _find_apfs_clone_paths(paths: list[str]) -> list[str]:
@@ -229,8 +267,7 @@ def _find_apfs_clone_paths(paths: list[str]) -> list[str]:
 
 
 def _lease_used_bytes(lease: Lease) -> int:
-    paths = lease.get("paths")
-    return _allocated_bytes(paths) if paths is not None else 0
+    return _lease_usage(lease)[0]
 
 
 def _lease_used_gib(lease: Lease) -> float:
@@ -241,10 +278,13 @@ def _lease_usage_suffix(lease: Lease) -> str:
     paths = lease.get("paths", [])
     if not paths:
         return ""
-    used_bytes = _lease_used_bytes(lease)
+    used_bytes, fallback_files = _lease_usage(lease)
     used_gib = used_bytes / GIB
     overrun = " OVERRUN" if used_gib > lease["need_gib"] else ""
-    return f" used_bytes={used_bytes} used_gib={used_gib:.3f}{overrun}"
+    return (
+        f" used_bytes={used_bytes} used_gib={used_gib:.3f}"
+        f"{overrun} FALLBACK_FILES={fallback_files}"
+    )
 
 
 @contextmanager
@@ -431,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"NOT_FOUND {args.code}")
                     return 2
                 clone_paths = _find_apfs_clone_paths(target.get("paths", []))
-                used_bytes = _lease_used_bytes(target)
+                used_bytes, fallback_files = _lease_usage(target)
                 used_gib = used_bytes / GIB
                 available_bytes = _read_available_bytes()
                 available_gib = available_bytes / GIB
@@ -441,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"CHECK {args.code} USED_BYTES={used_bytes} USED_GIB={used_gib:.3f} "
                     f"NEED_GIB={target['need_gib']:.3f} "
                     f"AVAILABLE_BYTES={available_bytes} AVAILABLE_GIB={available_gib:.3f} "
-                    f"FLOOR_GIB={args.floor_gib:.3f}"
+                    f"FLOOR_GIB={args.floor_gib:.3f} FALLBACK_FILES={fallback_files}"
                 )
                 for clone_path in clone_paths:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")

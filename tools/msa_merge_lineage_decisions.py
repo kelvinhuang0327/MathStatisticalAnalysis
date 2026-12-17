@@ -80,6 +80,7 @@ def plan_single_version_activations(
     evidence_directory: Path,
     *,
     selection_bounds: dict[str, int] | None = None,
+    eligible_run_ids: set[str] | None = None,
 ) -> ActivationPlan:
     """Return decisions only for unambiguous one-version cohorts with a matching run manifest."""
     verify_execution_lineage_schema(connection)
@@ -106,14 +107,26 @@ def plan_single_version_activations(
         # cell or strategy. Only run IDs leave this query; unsafe manifests do
         # not return their embedded outcomes to the caller.
         for lottery, bound in selection_bounds.items():
+            eligible_filter = ""
+            eligible_parameters: tuple[object, ...] = ()
+            if eligible_run_ids is not None:
+                ordered_run_ids = tuple(sorted(eligible_run_ids))
+                if not ordered_run_ids:
+                    safe_runs[lottery] = ()
+                    continue
+                eligible_filter = " AND r.run_id IN (" + ",".join(
+                    "?" for _ in ordered_run_ids
+                ) + ")"
+                eligible_parameters = ordered_run_ids
             safe_runs[lottery] = tuple(
                 str(row[0])
                 for row in connection.execute(
                     "SELECT r.run_id FROM replay_backfill_runs r WHERE "
                     "CASE WHEN json_valid(r.manifest_json) THEN "
                     "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+                    + eligible_filter
                     + _selection_manifest_filter(),
-                    (lottery, bound, bound, bound),
+                    (lottery, *eligible_parameters, bound, bound, bound),
                 )
             )
     candidates: list[ActivationCandidate] = []
@@ -188,6 +201,7 @@ def record_single_version_activations(
     *,
     decision_actor: str = "msa_merge",
     selection_bounds: dict[str, int] | None = None,
+    eligible_run_ids: set[str] | None = None,
 ) -> ActivationPlan:
     """Materialize exact stored manifests and record source-hashed ACTIVATE rows."""
     if not connection.in_transaction:
@@ -195,7 +209,10 @@ def record_single_version_activations(
     if not decision_actor.strip():
         raise ValueError("decision actor must not be empty")
     plan = plan_single_version_activations(
-        connection, evidence_directory, selection_bounds=selection_bounds
+        connection,
+        evidence_directory,
+        selection_bounds=selection_bounds,
+        eligible_run_ids=eligible_run_ids,
     )
     if plan.candidates:
         _prepare_evidence_directory(evidence_directory)

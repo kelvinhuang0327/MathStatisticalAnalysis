@@ -124,6 +124,7 @@ if __package__:
     )
     from .msa_merge_safety import (
         BackupArtifact,
+        _clonefile,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
@@ -141,6 +142,7 @@ else:
     )
     from tools.msa_merge_safety import (
         BackupArtifact,
+        _clonefile,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
@@ -768,8 +770,28 @@ def _merge_repair_delta(source: Path) -> int:
 
 
 def _backup(
-    target: Path, backup: Path, *, workload_bytes: int = 0, preserve_failed: bool = False
+    target: Path,
+    backup: Path,
+    *,
+    workload_bytes: int = 0,
+    preserve_failed: bool = False,
+    require_clone: bool = False,
 ) -> BackupArtifact:
+    if require_clone:
+        if preserve_failed:
+            return create_backup(
+                target,
+                backup,
+                workload_bytes=workload_bytes,
+                preserve_failed=True,
+                require_clone=True,
+            )
+        return create_backup(
+            target,
+            backup,
+            workload_bytes=workload_bytes,
+            require_clone=True,
+        )
     if preserve_failed:
         return create_backup(target, backup, workload_bytes=workload_bytes, preserve_failed=True)
     return create_backup(target, backup, workload_bytes=workload_bytes)
@@ -1981,41 +2003,64 @@ def _preview_atomic_import(
     evidence_directory: Path,
     *,
     selection_bounds: dict[str, int],
-) -> tuple[dict[str, Any], ActivationPlan]:
-    """Simulate the staged import in memory and plan activations on its result."""
-    with (
-        closing(_readonly(target)) as current,
-        closing(_readonly(source)) as stage,
-        closing(sqlite3.connect(":memory:")) as preview,
-    ):
-        current.backup(preview)
-        preview.execute("PRAGMA foreign_keys=ON")
-        stage.execute("BEGIN")
-        preview.execute("BEGIN IMMEDIATE")
-        before_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
-        source_rows = {table: _table_count(stage, table) for table in _MERGE_TABLES}
-        additions: dict[str, int] = {}
-        skips: dict[str, int] = {}
-        cell_identity_map: dict[str, str] = {}
-        for table in _MERGE_TABLES:
-            additions[table], skips[table] = _copy_stage_rows(
-                stage, preview, table, cell_identity_map
-            )
-        after_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
-        plan = plan_single_version_activations(
-            preview, evidence_directory, selection_bounds=selection_bounds
-        )
-        result = {
-            "source_rows": source_rows,
-            "target_before_rows": before_rows,
-            "target_after_rows": after_rows,
-            "added_rows": additions,
-            "skipped_rows": skips,
-            "added_total": sum(additions.values()),
-            "skipped_total": sum(skips.values()),
-        }
-        preview.rollback()
-    return result, plan
+    stage_run_ids: set[str],
+) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
+    """Simulate the staged import on a temporary APFS clone and plan stage activations."""
+    preview_path = target.parent / f".{target.name}.atomic-preview-{uuid.uuid4().hex}.sqlite3"
+    try:
+        _clonefile(target, preview_path)
+        os.chmod(preview_path, 0o600)
+        with (
+            closing(_readonly(source)) as stage,
+            closing(sqlite3.connect(preview_path)) as preview,
+        ):
+            preview.execute("PRAGMA foreign_keys=ON")
+            stage.execute("BEGIN")
+            preview.execute("BEGIN IMMEDIATE")
+            try:
+                before_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
+                source_rows = {table: _table_count(stage, table) for table in _MERGE_TABLES}
+                additions: dict[str, int] = {}
+                skips: dict[str, int] = {}
+                cell_identity_map: dict[str, str] = {}
+                for table in _MERGE_TABLES:
+                    additions[table], skips[table] = _copy_stage_rows(
+                        stage, preview, table, cell_identity_map
+                    )
+                after_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
+                all_candidates = plan_single_version_activations(
+                    preview, evidence_directory, selection_bounds=selection_bounds
+                )
+                plan = plan_single_version_activations(
+                    preview,
+                    evidence_directory,
+                    selection_bounds=selection_bounds,
+                    eligible_run_ids=stage_run_ids,
+                )
+                planned_cohorts = {candidate.cohort_key for candidate in plan.candidates}
+                pending_outside_stage = tuple(
+                    (*candidate.cohort_key, candidate.run_id)
+                    for candidate in all_candidates.candidates
+                    if candidate.run_id not in stage_run_ids
+                    and candidate.cohort_key not in planned_cohorts
+                )
+                result = {
+                    "source_rows": source_rows,
+                    "target_before_rows": before_rows,
+                    "target_after_rows": after_rows,
+                    "added_rows": additions,
+                    "skipped_rows": skips,
+                    "added_total": sum(additions.values()),
+                    "skipped_total": sum(skips.values()),
+                }
+            finally:
+                preview.rollback()
+        return result, plan, pending_outside_stage
+    finally:
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            artifact = Path(f"{preview_path}{suffix}")
+            if artifact.is_file() or artifact.is_symlink():
+                artifact.unlink()
 
 
 def _verify_target_integrity(target: Path) -> None:
@@ -2064,13 +2109,11 @@ def _merge_and_activate_single_version_cohorts(
     _verify_store_commit(manifest["store_commit"])
     stage_size = source.stat().st_size
     required_space = clone_space_requirement(stage_size)
-    fallback_required = full_copy_space_requirement(target.stat().st_size)
     available_space = shutil.disk_usage(target.parent).free
-    if available_space < required_space and available_space < fallback_required:
+    if available_space < required_space:
         raise ValueError(
-            "insufficient space for APFS clone and full-copy fallback: "
-            f"available {available_space}, clone {required_space}, "
-            f"full copy {fallback_required} bytes"
+            "insufficient space for APFS clone-backed preview: "
+            f"available {available_space}, required {required_space} bytes"
         )
 
     overlap_summary = _check_target(
@@ -2086,8 +2129,13 @@ def _merge_and_activate_single_version_cohorts(
         if clone_target is None
         else target.parent / "lineage-evidence"
     )
-    predicted_result, predicted_plan = _preview_atomic_import(
-        source, target, evidence_directory, selection_bounds=bounds
+    stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
+        source,
+        target,
+        evidence_directory,
+        selection_bounds=bounds,
+        stage_run_ids=stage_run_ids,
     )
     prepared_target_hash = _sha256(target)
 
@@ -2096,6 +2144,11 @@ def _merge_and_activate_single_version_cohorts(
     print(f"Predicted import counts: {json.dumps(predicted_result, sort_keys=True)}")
     print("Predicted post-import activation plan:")
     _print_activation_plan(predicted_plan)
+    for lottery_type, strategy_id, strategy_version, run_id in predicted_pending:
+        print(
+            "PENDING_OUTSIDE_STAGE "
+            f"{lottery_type}|{strategy_id}|{strategy_version}|run={run_id}"
+        )
     if activated_holds:
         for line in format_activated_holds(activated_holds):
             print(line)
@@ -2116,7 +2169,7 @@ def _merge_and_activate_single_version_cohorts(
     print(
         f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
         f"= {required_space} bytes; available {available_space} bytes; "
-        f"full-copy fallback {fallback_required} bytes"
+        "APFS clonefile is required"
     )
     if not execute:
         print("Preview only; no database or evidence files were written.")
@@ -2155,27 +2208,35 @@ def _merge_and_activate_single_version_cohorts(
             raise ValueError("stage overlap changed after confirmation")
         if _activated_holds(target, source) != activated_holds:
             raise ValueError("activated cohort holds changed after confirmation")
-        locked_result, locked_plan = _preview_atomic_import(
-            source, target, evidence_directory, selection_bounds=bounds
+        locked_result, locked_plan, locked_pending = _preview_atomic_import(
+            source,
+            target,
+            evidence_directory,
+            selection_bounds=bounds,
+            stage_run_ids=stage_run_ids,
         )
         if (
             _activation_plan_identity(locked_plan) != _activation_plan_identity(predicted_plan)
             or locked_result != predicted_result
+            or locked_pending != predicted_pending
         ):
             raise ValueError("import or activation plan changed after confirmation")
         if _sha256(target) != prepared_target_hash:
             raise ValueError("target changed after confirmation")
         locked_available = shutil.disk_usage(target.parent).free
         locked_required = clone_space_requirement(source.stat().st_size)
-        locked_fallback = full_copy_space_requirement(target.stat().st_size)
-        if locked_available < locked_required and locked_available < locked_fallback:
-            raise ValueError("insufficient backup space after acquiring the writer lock")
+        if locked_available < locked_required:
+            raise ValueError(
+                "insufficient APFS clone space after acquiring the writer lock: "
+                f"available {locked_available}, required {locked_required} bytes"
+            )
 
         backup_artifact = _backup(
             target,
             backup,
             workload_bytes=source.stat().st_size,
             preserve_failed=clone_target is not None,
+            require_clone=True,
         )
         original_hash = backup_artifact.original_sha256
         if original_hash != prepared_target_hash:
@@ -2205,6 +2266,7 @@ def _merge_and_activate_single_version_cohorts(
                     evidence_directory,
                     decision_actor="msa_merge",
                     selection_bounds=bounds,
+                    eligible_run_ids=stage_run_ids,
                 )
                 if _activation_plan_identity(recorded) != _activation_plan_identity(predicted_plan):
                     raise ValueError("ACTIVATE readback differs from the approved plan")

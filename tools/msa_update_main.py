@@ -62,8 +62,14 @@ def _cwd_for_pid(pid: int) -> Path | None:
 
 
 def _process_kind(comm: str, command_line: str) -> str | None:
-    executable = Path(comm).name.lower()
-    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable):
+    executable_names = [Path(comm).name.lower()]
+    command_executable = command_line.split(maxsplit=1)
+    if command_executable:
+        executable_names.append(Path(command_executable[0]).name.lower())
+    if any(
+        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)
+        for executable in executable_names
+    ):
         return "python"
     names = {Path(token).name.lower() for token in command_line.split()[:3]}
     if "pytest" in names or any(name.startswith("pytest-") for name in names):
@@ -73,23 +79,35 @@ def _process_kind(comm: str, command_line: str) -> str | None:
     return None
 
 
-def list_relevant_processes(main_checkout: Path) -> list[str]:
-    """List Python, pytest, and uvicorn processes touching the primary checkout."""
-    result = _run(["ps", "-axo", "pid=,comm=,args="], cwd=main_checkout)
-    if result.returncode != 0:
-        raise OSError(result.stderr.strip() or "cannot inspect running processes")
-    found: list[str] = []
-    for line in result.stdout.splitlines():
-        fields = line.strip().split(maxsplit=2)
-        if len(fields) != 3:
+def _parse_ps_column(output: str) -> dict[int, str]:
+    values: dict[int, str] = {}
+    for line in output.splitlines():
+        fields = line.strip().split(maxsplit=1)
+        if not fields:
             continue
         try:
             pid = int(fields[0])
         except ValueError:
             continue
+        values[pid] = fields[1] if len(fields) == 2 else ""
+    return values
+
+
+def list_relevant_processes(main_checkout: Path) -> list[str]:
+    """List Python, pytest, and uvicorn processes touching the primary checkout."""
+    process_names = _run(["ps", "-axo", "pid=,comm="], cwd=main_checkout)
+    if process_names.returncode != 0:
+        raise OSError(process_names.stderr.strip() or "cannot inspect running processes")
+    command_lines = _run(["ps", "-axo", "pid=,args="], cwd=main_checkout)
+    if command_lines.returncode != 0:
+        raise OSError(command_lines.stderr.strip() or "cannot inspect running processes")
+    names_by_pid = _parse_ps_column(process_names.stdout)
+    commands_by_pid = _parse_ps_column(command_lines.stdout)
+    found: list[str] = []
+    for pid, command_line in commands_by_pid.items():
         if pid == os.getpid():
             continue
-        comm, command_line = fields[1], fields[2]
+        comm = names_by_pid.get(pid, "")
         kind = _process_kind(comm, command_line)
         if kind is None:
             continue

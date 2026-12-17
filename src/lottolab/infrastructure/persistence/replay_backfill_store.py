@@ -1087,35 +1087,28 @@ class SQLiteBackfillStore:
                     "INSERT OR IGNORE INTO replay_backfill_run_cells VALUES(?,?)",
                     (run_id, cell_id),
                 )
-                prediction_input = result.get("prediction_input")
-                if prediction_input is not None:
-                    if type(prediction_input) is not dict:
-                        raise ValueError("prediction_input must be an object")
-                    input_evidence = cast(dict[str, object], prediction_input)
-                    cutoff_id = result.get("cutoff_draw_id")
-                    cutoff_date = result.get("cutoff_draw_date")
+                cutoff_id = result.get("cutoff_draw_id")
+                cutoff_date = result.get("cutoff_draw_date")
+                history_hash = result.get("history_fingerprint")
+                if (
+                    type(cutoff_id) is str
+                    and type(cutoff_date) is str
+                    and type(history_hash) is str
+                ):
                     dataset_identity = result.get("dataset_identity")
-                    history_hash = result.get("history_fingerprint")
-                    history_count = input_evidence.get("history_draw_count")
-                    payload_history_count = result.get("history_count")
+                    history_count = result.get("history_count")
                     source_identity = f"causal-history:{cell_id}"
                     if (
-                        type(cutoff_id) is not str
-                        or type(cutoff_date) is not str
-                        or type(dataset_identity) is not str
-                        or type(history_hash) is not str
+                        type(dataset_identity) is not str
+                        or len(history_hash) != 64
+                        or any(character not in "0123456789abcdef" for character in history_hash)
                         or type(history_count) is not int
                         or history_count < 1
-                        or type(payload_history_count) is not int
-                        or payload_history_count != history_count
-                        or input_evidence.get("cutoff_draw_id") != cutoff_id
-                        or input_evidence.get("cutoff_draw_date") != cutoff_date
-                        or input_evidence.get("dataset_identity") != dataset_identity
-                        or input_evidence.get("history_fingerprint") != history_hash
-                        or input_evidence.get("source_identity") != source_identity
                     ):
-                        raise ValueError("prediction_input conflicts with replay cell identity")
-                    source_locator = f"replay-input://{run_id}/{cell_id}"
+                        raise ValueError("causal prediction input conflicts with replay cell")
+                    source_locator = (
+                        f"replay-input://{run_id}/{cell_id}?history_draw_count={history_count}"
+                    )
                     inserted_source = connection.execute(
                         "INSERT OR IGNORE INTO replay_backfill_sources "
                         "VALUES(?,?,?,?,?,0)",

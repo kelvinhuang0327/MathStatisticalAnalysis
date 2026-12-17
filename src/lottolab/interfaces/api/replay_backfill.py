@@ -2472,43 +2472,26 @@ def _prediction_cutoff(
         result["reason_code"] = "CUTOFF_NOT_BEFORE_TARGET"
         return result
 
-    input_evidence = payload.get("prediction_input")
-    if type(input_evidence) is not dict:
-        result["reason_code"] = "PREDICTION_INPUT_NOT_RECORDED"
-        return result
-    evidence = cast(JsonObject, input_evidence)
-    evidence_history_count = evidence.get("history_draw_count")
-    payload_history_count = payload.get("history_count")
-    if (
-        evidence.get("cutoff_draw_id") != cutoff_id
-        or evidence.get("cutoff_draw_date") != cutoff_date
-        or evidence.get("dataset_identity") != payload.get("dataset_identity")
-        or type(evidence_history_count) is not int
-        or type(payload_history_count) is not int
-        or evidence_history_count != payload_history_count
-    ):
-        result["status"] = "UNTRUSTED"
-        result["reason_code"] = "CUTOFF_INPUT_IDENTITY_CONFLICT"
-        return result
-
-    history_hash = evidence.get("history_fingerprint")
-    history_count = evidence.get("history_draw_count")
+    history_hash = payload.get("history_fingerprint")
+    history_count = payload.get("history_count")
     source_identity = f"causal-history:{identity['cell_identity']}"
-    source_locator = f"replay-input://{identity['run_id']}/{identity['cell_identity']}"
+    source_locator = (
+        f"replay-input://{identity['run_id']}/{identity['cell_identity']}"
+        f"?history_draw_count={history_count}"
+    )
     if (
         type(history_hash) is not str
         or len(history_hash) != 64
         or any(character not in "0123456789abcdef" for character in history_hash.lower())
-        or history_hash != payload.get("history_fingerprint")
         or type(history_count) is not int
         or history_count < 1
-        or evidence.get("source_identity") != source_identity
+        or type(payload.get("dataset_identity")) is not str
     ):
         result["status"] = "UNTRUSTED"
-        result["reason_code"] = "CUTOFF_SOURCE_IDENTITY_CONFLICT"
+        result["reason_code"] = "CUTOFF_INPUT_IDENTITY_CONFLICT"
         return result
     if source is None:
-        result["reason_code"] = "CUTOFF_SOURCE_RECORD_MISSING"
+        result["reason_code"] = "PREDICTION_INPUT_NOT_RECORDED"
         return result
     if (
         source.get("source_identity") != source_identity

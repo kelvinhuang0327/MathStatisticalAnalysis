@@ -715,18 +715,6 @@ class ReplayBackfill:
             "execution_status": record.status.value,
             "error_reason": record.reason,
         }
-        if cutoff is not None and record.history_fingerprint is not None:
-            # Persist the exact causal history snapshot supplied to the
-            # replay adapter. This is emitted only for newly executed cells;
-            # legacy cells reused from storage remain without this evidence.
-            payload["prediction_input"] = {
-                "cutoff_draw_id": cutoff.draw_number,
-                "cutoff_draw_date": cutoff.draw_date.isoformat(),
-                "dataset_identity": self.dataset_identity,
-                "history_fingerprint": record.history_fingerprint,
-                "history_draw_count": len(record.causal_history),
-                "source_identity": f"causal-history:{cell_identity}",
-            }
         holdout_size = source.get("training_holdout_size")
         if (
             holdout_size == 50

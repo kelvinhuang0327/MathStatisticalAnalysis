@@ -577,6 +577,7 @@ def test_complete_hit_positions_survive_store_and_http_projection(tmp_path: Path
     )
     assert public_item["prediction_cutoff"]["source_locator"] == (
         f"replay-input://{run_id}/{payload['cell_identity']}"
+        f"?history_draw_count={len(engine.draws) - 1}"
     )
     assert public_item["prediction_cutoff"]["source_hash"] == payload["history_fingerprint"]
     assert public_item["prediction_cutoff"]["history_draw_count"] == len(engine.draws) - 1
@@ -622,7 +623,7 @@ def test_complete_hit_positions_survive_store_and_http_projection(tmp_path: Path
     assert client.get(root + "/results", params={"limit": 201}).status_code == 422
 
 
-def test_invalid_prediction_input_rolls_back_cell_and_source_rows(tmp_path: Path) -> None:
+def test_invalid_causal_history_count_rolls_back_cell_and_source_rows(tmp_path: Path) -> None:
     engine, _, store = worker(
         tmp_path, store=SQLiteBackfillStore(_test_database_path(tmp_path, "invalid-input.sqlite3"))
     )
@@ -634,15 +635,12 @@ def test_invalid_prediction_input_rolls_back_cell_and_source_rows(tmp_path: Path
         "target_draw_id": "100000013",
         "target_draw_date": "2020-01-13",
     }
-    invalid_input = dict(cast(dict[str, Any], original["prediction_input"]))
-    invalid_input["source_identity"] = "causal-history:invalid-causal-cell"
-    invalid_input["history_draw_count"] = 0
-    invalid["prediction_input"] = invalid_input
+    invalid["history_count"] = 0
     invalid["result_identity"] = identity(
         {key: value for key, value in invalid.items() if key != "result_identity"}
     )
 
-    with pytest.raises(ValueError, match="prediction_input conflicts"):
+    with pytest.raises(ValueError, match="causal prediction input conflicts"):
         store.save(run_id, invalid)
 
     with sqlite3.connect(store.database.as_uri() + "?mode=ro", uri=True) as connection:
@@ -660,16 +658,13 @@ def test_invalid_prediction_input_rolls_back_cell_and_source_rows(tmp_path: Path
 @pytest.mark.parametrize(
     ("invalid_field", "invalid_value"),
     [
-        ("payload-bool", True),
-        ("payload-zero", 0),
-        ("payload-string", "2"),
-        ("nested-bool", True),
-        ("nested-zero", 0),
-        ("nested-string", "2"),
-        ("count-mismatch", None),
+        ("bool", True),
+        ("zero", 0),
+        ("negative", -1),
+        ("string", "2"),
     ],
 )
-def test_prediction_input_count_validation_rolls_back(
+def test_causal_history_count_validation_rolls_back(
     tmp_path: Path, invalid_field: str, invalid_value: object
 ) -> None:
     engine, _, store = worker(
@@ -683,21 +678,13 @@ def test_prediction_input_count_validation_rolls_back(
         "cell_identity": f"invalid-count-{invalid_field}",
         "target_draw_id": "100000013",
         "target_draw_date": "2020-01-13",
-        "prediction_input": dict(cast(dict[str, Any], original["prediction_input"])),
     }
-    input_evidence = cast(dict[str, Any], invalid["prediction_input"])
-    input_evidence["source_identity"] = f"causal-history:{invalid['cell_identity']}"
-    if invalid_field == "count-mismatch":
-        invalid["history_count"] = int(original["history_count"]) + 1
-    elif invalid_field.startswith("payload-"):
-        invalid["history_count"] = invalid_value
-    else:
-        input_evidence["history_draw_count"] = invalid_value
+    invalid["history_count"] = invalid_value
     invalid["result_identity"] = identity(
         {key: value for key, value in invalid.items() if key != "result_identity"}
     )
 
-    with pytest.raises(ValueError, match="prediction_input conflicts"):
+    with pytest.raises(ValueError, match="causal prediction input conflicts"):
         store.save(run_id, invalid)
 
     with sqlite3.connect(store.database.as_uri() + "?mode=ro", uri=True) as connection:
@@ -712,9 +699,16 @@ def test_prediction_input_count_validation_rolls_back(
         ).fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("count_mutation", ["nested-mismatch", "payload-mismatch", "payload-bool"])
+@pytest.mark.parametrize(
+    ("mutation", "value", "expected_reason"),
+    [
+        ("history_count", 101, "CUTOFF_SOURCE_RECORD_CONFLICT"),
+        ("history_count", True, "CUTOFF_INPUT_IDENTITY_CONFLICT"),
+        ("history_fingerprint", "f" * 64, "CUTOFF_SOURCE_RECORD_CONFLICT"),
+    ],
+)
 def test_prediction_cutoff_rejects_history_count_mismatch(
-    tmp_path: Path, count_mutation: str
+    tmp_path: Path, mutation: str, value: object, expected_reason: str
 ) -> None:
     engine, _, store = worker(
         tmp_path,
@@ -722,18 +716,7 @@ def test_prediction_cutoff_rejects_history_count_mismatch(
     )
     run_id = str(engine.execute(BackfillSelection(latest=1))["run_id"])
     original = cast(dict[str, Any], store.query(run_id=run_id)["items"][0])
-    valid_history_count = cast(int, original["history_count"])
-    payload = {
-        **original,
-        "prediction_input": dict(cast(dict[str, Any], original["prediction_input"])),
-    }
-    if count_mutation == "nested-mismatch":
-        input_evidence = cast(dict[str, Any], payload["prediction_input"])
-        input_evidence["history_draw_count"] = valid_history_count + 1
-    elif count_mutation == "payload-mismatch":
-        payload["history_count"] = valid_history_count + 1
-    else:
-        payload["history_count"] = True
+    payload = {**original, mutation: value}
     payload["result_identity"] = identity(
         {key: value for key, value in payload.items() if key != "result_identity"}
     )
@@ -763,7 +746,7 @@ def test_prediction_cutoff_rejects_history_count_mismatch(
     assert response.status_code == 200
     item = response.json()["items"][0]
     assert item["prediction_cutoff"]["status"] == "UNTRUSTED"
-    assert item["prediction_cutoff"]["reason_code"] == "CUTOFF_INPUT_IDENTITY_CONFLICT"
+    assert item["prediction_cutoff"]["reason_code"] == expected_reason
     assert item["source_history_provenance_status"] == "UNKNOWN"
 
 
@@ -782,9 +765,6 @@ def test_causal_source_conflict_rolls_back_batch(tmp_path: Path) -> None:
             ("f" * 64, run_id, original_source_identity),
         )
 
-    candidate_input: dict[str, Any] = dict(
-        cast(dict[str, Any], original["prediction_input"])
-    )
     candidate: dict[str, Any] = {
         **original,
         "cell_identity": "rollback-causal-cell",
@@ -796,9 +776,7 @@ def test_causal_source_conflict_rolls_back_batch(tmp_path: Path) -> None:
         "prize_results": [],
         "combination_success": None,
         "error_reason": "synthetic source conflict rollback probe",
-        "prediction_input": candidate_input,
     }
-    candidate_input["source_identity"] = "causal-history:rollback-causal-cell"
     candidate["result_identity"] = identity(
         {key: value for key, value in candidate.items() if key != "result_identity"}
     )
@@ -886,7 +864,6 @@ def test_legacy_result_reads_unknown_without_rewriting_or_migrating(tmp_path: Pa
         ).fetchone()
         payload = cast(dict[str, Any], json.loads(raw_payload))
         payload.pop("source_history_provenance_status")
-        payload.pop("prediction_input")
         payload["result_identity"] = identity(
             {key: value for key, value in payload.items() if key != "result_identity"}
         )
@@ -946,6 +923,39 @@ def test_legacy_result_reads_unknown_without_rewriting_or_migrating(tmp_path: Pa
             (run_id, f"causal-history:{cell_identity}"),
         ).fetchone()[0] == 0
         assert connection.execute("PRAGMA schema_version").fetchone()[0] == schema_version
+
+
+def test_missing_causal_source_keeps_provenance_but_cutoff_unknown(tmp_path: Path) -> None:
+    database = _test_database_path(tmp_path, "missing-causal-source.sqlite3")
+    engine, _, _store = worker(
+        tmp_path,
+        store=SQLiteBackfillStore(database),
+        source_history_provenance_status="VERIFIED",
+    )
+    run_id = str(engine.execute(BackfillSelection(latest=1))["run_id"])
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "DELETE FROM replay_backfill_sources "
+            "WHERE run_id=? AND source_kind='CAUSAL_HISTORY'",
+            (run_id,),
+        )
+
+    app = FastAPI()
+    app.include_router(create_replay_backfill_router(SQLiteBackfillStore(database, read_only=True)))
+    response = cast(httpx.Client, TestClient(app)).get(
+        "/api/v1/replay-backfill/predictions",
+        params={
+            "lottery_type": "BIG_LOTTO",
+            "run_id": run_id,
+            "strategy_id": "two-tickets",
+            "period": "ALL",
+        },
+    )
+    assert response.status_code == 200
+    item = response.json()["items"][0]
+    assert item["source_history_provenance_status"] == "VERIFIED"
+    assert item["prediction_cutoff"]["status"] == "UNKNOWN"
+    assert item["prediction_cutoff"]["reason_code"] == "PREDICTION_INPUT_NOT_RECORDED"
 
 
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "invalid"])

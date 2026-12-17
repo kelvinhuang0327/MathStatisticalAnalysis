@@ -97,14 +97,6 @@ def _insert_cell(
         "history_count": 100,
         "cutoff_draw_id": cutoff_draw_id,
         "cutoff_draw_date": cutoff_draw_date,
-        "prediction_input": {
-            "cutoff_draw_id": cutoff_draw_id,
-            "cutoff_draw_date": cutoff_draw_date,
-            "dataset_identity": dataset_identity,
-            "history_fingerprint": history_fingerprint,
-            "history_draw_count": 100,
-            "source_identity": source_identity,
-        },
         "predicted_tickets": [
             {
                 "ticket_position": 1,
@@ -162,7 +154,7 @@ def _insert_cell(
             run_id,
             source_identity,
             "CAUSAL_HISTORY",
-            f"replay-input://{run_id}/{cell_identity}",
+            f"replay-input://{run_id}/{cell_identity}?history_draw_count=100",
             history_fingerprint,
         ),
     )

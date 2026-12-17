@@ -777,13 +777,24 @@ def _backup(
     preserve_failed: bool = False,
     require_clone: bool = False,
 ) -> BackupArtifact:
-    return create_backup(
-        target,
-        backup,
-        workload_bytes=workload_bytes,
-        preserve_failed=preserve_failed,
-        require_clone=require_clone,
-    )
+    if require_clone:
+        if preserve_failed:
+            return create_backup(
+                target,
+                backup,
+                workload_bytes=workload_bytes,
+                preserve_failed=True,
+                require_clone=True,
+            )
+        return create_backup(
+            target,
+            backup,
+            workload_bytes=workload_bytes,
+            require_clone=True,
+        )
+    if preserve_failed:
+        return create_backup(target, backup, workload_bytes=workload_bytes, preserve_failed=True)
+    return create_backup(target, backup, workload_bytes=workload_bytes)
 
 
 def _restore(backup: Path, target: Path, original_hash: str) -> None:

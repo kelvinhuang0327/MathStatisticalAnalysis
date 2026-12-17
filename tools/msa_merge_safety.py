@@ -103,8 +103,9 @@ def create_backup(
     disk_usage: DiskUsageFunction | None = None,
     clonefile: Callable[[Path, Path], None] | None = None,
     preserve_failed: bool = False,
+    require_clone: bool = False,
 ) -> BackupArtifact:
-    """Create one verified clone, falling back to one exact full copy."""
+    """Create a verified APFS clone, optionally falling back to one exact full copy."""
     if backup.parent.is_symlink():
         raise ValueError("backup directory is a symlink")
     if backup.exists() or backup.is_symlink():
@@ -126,6 +127,8 @@ def create_backup(
             if preserve_failed:
                 raise OSError(f"clone failed; partial backup retained: {backup}") from clone_error
             backup.unlink()
+        if require_clone:
+            raise OSError("APFS clonefile is required for this operation") from clone_error
         fallback_required = full_copy_space_requirement(target.stat().st_size)
         fallback_available = usage(target.parent).free
         if fallback_available < fallback_required:

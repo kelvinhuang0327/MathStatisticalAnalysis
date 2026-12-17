@@ -88,6 +88,28 @@ def test_backup_falls_back_to_one_full_copy_when_clonefile_is_unavailable(
     assert not Path(f"{backup}.raw").exists()
 
 
+def test_required_clone_rejects_full_copy_fallback(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+
+    def unavailable(_source: Path, _destination: Path) -> None:
+        raise OSError("clonefile unsupported")
+
+    with pytest.raises(OSError, match="APFS clonefile is required"):
+        msa_merge_safety.create_backup(
+            target,
+            backup,
+            workload_bytes=4096,
+            disk_usage=disk_space(4 * msa_merge_safety.GIB),
+            clonefile=unavailable,
+            require_clone=True,
+        )
+
+    assert not backup.exists()
+    assert list(backup.parent.iterdir()) == []
+
+
 def test_backup_rejects_insufficient_clone_space_without_leaving_backup(
     tmp_path: Path,
 ) -> None:

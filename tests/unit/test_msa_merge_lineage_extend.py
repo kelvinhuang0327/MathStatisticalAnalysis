@@ -1,0 +1,471 @@
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TextIO
+
+import pytest
+import tools.msa_merge as merge_module
+import tools.msa_merge_lineage_extend as extend_module
+from tools.msa_merge_lineage_chain import record_latest_complete_chains
+from tools.msa_merge_lineage_extend import (
+    plan_existing_chain_extensions,
+    record_existing_chain_extensions,
+)
+
+from lottolab.application.holdout import promotion
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    resolve_execution_lineage_groups,
+    retired_execution_marker,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    SCHEMA_CHECKSUM,
+    SCHEMA_SQL,
+    SCHEMA_VERSION,
+)
+
+COHORT = ("DAILY_539", "multi", "v1")
+
+
+@pytest.fixture(autouse=True)
+def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        promotion,
+        "load_boundaries",
+        lambda: {"DAILY_539": {"selection_end": "115000102"}},
+    )
+
+
+def _connection(database: str | Path = ":memory:") -> sqlite3.Connection:
+    connection = sqlite3.connect(database)
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.executescript(SCHEMA_SQL)
+    connection.execute(
+        "INSERT INTO replay_backfill_schema(version,checksum) VALUES(?,?)",
+        (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+    )
+    connection.commit()
+    for install in (install_cell_lineage_schema, install_execution_lineage_schema):
+        connection.execute("BEGIN IMMEDIATE")
+        assert install(connection)
+        connection.commit()
+    return connection
+
+
+def _seed_run(
+    connection: sqlite3.Connection,
+    *,
+    run_id: str,
+    created_at: str,
+    execution_version: str,
+    status: str = "COMPLETE",
+    valid_manifest: bool = True,
+) -> None:
+    manifest = (
+        {
+            "run_id": run_id,
+            "lottery_type": COHORT[0],
+            "target_draw_ids": ["115000001"],
+            "strategies": [
+                {
+                    "strategy_id": COHORT[1],
+                    "strategy_version": COHORT[2],
+                    "execution_version": execution_version,
+                }
+            ],
+        }
+        if valid_manifest
+        else {}
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+        "VALUES(?,?,1,?)",
+        (run_id, json.dumps(manifest, separators=(",", ":")), created_at),
+    )
+    identity = f"cell:{run_id}"
+    connection.execute(
+        "INSERT INTO replay_backfill_cells(cell_identity,lottery_type,strategy_id,"
+        "strategy_version,execution_version,dataset_identity,target_draw_id,target_draw_date,"
+        "execution_status,result_identity,payload_json,attempts) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+        (
+            identity,
+            *COHORT,
+            execution_version,
+            f"dataset:{run_id}",
+            "115000001",
+            "2026-01-01",
+            status,
+            f"result:{run_id}",
+            "{}",
+        ),
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+        (run_id, identity),
+    )
+
+
+def _seed_chain(connection: sqlite3.Connection, evidence: Path) -> None:
+    _seed_run(
+        connection,
+        run_id="run-a",
+        created_at="2026-01-01T00:00:00Z",
+        execution_version="A",
+    )
+    _seed_run(
+        connection,
+        run_id="run-b",
+        created_at="2026-02-01T00:00:00Z",
+        execution_version="B",
+    )
+    connection.commit()
+    connection.execute("BEGIN IMMEDIATE")
+    record_latest_complete_chains(connection, evidence, decision_actor="test-owner")
+    connection.commit()
+
+
+def _record_plan(connection: sqlite3.Connection, evidence: Path) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    record_existing_chain_extensions(connection, evidence, decision_actor="test-owner")
+    connection.commit()
+
+
+def _resolution(connection: sqlite3.Connection):
+    return next(
+        item for item in resolve_execution_lineage_groups(connection) if item.cohort_key == COHORT
+    )
+
+
+def test_newer_complete_outside_version_extends_existing_chain(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence)
+        assert len(plan.candidates) == 1
+        decision = plan.candidates[0].decisions[0]
+        assert (decision.chain_tip, decision.action, decision.execution_version) == (
+            "B",
+            "SUPERSEDE",
+            "C",
+        )
+
+        _record_plan(connection, evidence)
+        resolution = _resolution(connection)
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "C"
+    finally:
+        connection.close()
+
+
+def test_incomplete_outside_version_is_retired_and_keeps_chain_tip(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-d",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="D",
+            status="FAILED",
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence)
+        assert plan.candidates[0].decisions[0].action == "RETIRE"
+        assert plan.candidates[0].decisions[0].reason == "VERSION_HAS_NON_COMPLETE_CELLS"
+        _record_plan(connection, evidence)
+        resolution = _resolution(connection)
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "B"
+        assert connection.execute(
+            "SELECT replacement_execution_version FROM replay_backfill_execution_lineage "
+            "WHERE execution_version='D'"
+        ).fetchone() == (retired_execution_marker("D"),)
+    finally:
+        connection.close()
+
+
+def test_outside_version_without_selection_manifest_is_retired(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-without-manifest",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            valid_manifest=False,
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence)
+        decision = plan.candidates[0].decisions[0]
+        assert decision.action == "RETIRE"
+        assert decision.reason == "NO_SELECTION_WINDOW_MANIFEST"
+        _record_plan(connection, evidence)
+        assert _resolution(connection).effective_execution_version == "B"
+    finally:
+        connection.close()
+
+
+def test_complete_and_incomplete_outside_versions_advance_and_retire(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+        )
+        _seed_run(
+            connection,
+            run_id="run-d",
+            created_at="2026-04-01T00:00:00Z",
+            execution_version="D",
+            status="FAILED",
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence)
+        actions = {item.execution_version: item.action for item in plan.candidates[0].decisions}
+        assert actions == {"C": "SUPERSEDE", "D": "RETIRE"}
+        _record_plan(connection, evidence)
+        resolution = _resolution(connection)
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "C"
+    finally:
+        connection.close()
+
+
+def test_outside_version_older_than_chain_tip_is_retired(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-d",
+            created_at="2026-01-15T00:00:00Z",
+            execution_version="D",
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence)
+        assert plan.candidates[0].decisions[0].action == "RETIRE"
+        assert plan.candidates[0].decisions[0].reason == "NOT_NEWER_THAN_CHAIN_TIP"
+        _record_plan(connection, evidence)
+        assert _resolution(connection).effective_execution_version == "B"
+    finally:
+        connection.close()
+
+
+def test_invalid_existing_lineage_is_skipped_with_resolver_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection = _connection()
+    try:
+        _seed_run(
+            connection, run_id="run-a", created_at="2026-01-01T00:00:00Z", execution_version="A"
+        )
+        _seed_run(
+            connection, run_id="run-b", created_at="2026-02-01T00:00:00Z", execution_version="B"
+        )
+        digest = hashlib.sha256(b"synthetic evidence").hexdigest()
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DROP INDEX replay_backfill_execution_lineage_one_activation")
+        for version in ("A", "B"):
+            connection.execute(
+                "INSERT INTO replay_backfill_execution_lineage(decision_id,decision_type,"
+                "lottery_type,strategy_id,strategy_version,execution_version,"
+                "replacement_execution_version,decision_actor,decision_basis,source_locator,"
+                "source_sha256) VALUES(?, 'ACTIVATE', ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                (
+                    f"activate-{version}",
+                    *COHORT,
+                    version,
+                    "test-owner",
+                    "synthetic invalid pair",
+                    f"synthetic://{version}",
+                    digest,
+                ),
+            )
+        connection.commit()
+
+        def skip_schema_verify(_connection: sqlite3.Connection) -> None:
+            return None
+
+        monkeypatch.setattr(extend_module, "verify_execution_lineage_schema", skip_schema_verify)
+
+        plan = plan_existing_chain_extensions(connection, tmp_path / "evidence")
+        assert not plan.candidates
+        assert [(item.reason) for item in plan.skipped] == ["MULTIPLE_ACTIVATION_ROOTS"]
+    finally:
+        connection.close()
+
+
+def test_cohort_without_lineage_decisions_is_ignored(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_run(
+            connection, run_id="run-a", created_at="2026-01-01T00:00:00Z", execution_version="A"
+        )
+        _seed_run(
+            connection, run_id="run-b", created_at="2026-02-01T00:00:00Z", execution_version="B"
+        )
+        connection.commit()
+        plan = plan_existing_chain_extensions(connection, tmp_path / "evidence")
+        assert not plan.candidates
+        assert not plan.skipped
+    finally:
+        connection.close()
+
+
+def test_second_plan_after_extension_has_no_candidates(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_run(
+            connection, run_id="run-c", created_at="2026-03-01T00:00:00Z", execution_version="C"
+        )
+        connection.commit()
+        _record_plan(connection, evidence)
+        repeated = plan_existing_chain_extensions(connection, evidence)
+        assert not repeated.candidates
+        assert not repeated.skipped
+    finally:
+        connection.close()
+
+
+def _make_cli_clone(target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    connection = _connection()
+    try:
+        _seed_chain(connection, target.parent / "prior-evidence")
+        _seed_run(
+            connection, run_id="run-c", created_at="2026-03-01T00:00:00Z", execution_version="C"
+        )
+        connection.commit()
+        destination = sqlite3.connect(target)
+        try:
+            connection.backup(destination)
+        finally:
+            destination.close()
+    finally:
+        connection.close()
+
+
+def _configure_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def freshness_pass(
+        _name: str,
+        _argv: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del _name, _argv, repo_path, stdout, stderr
+        return 0
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+
+    def allow_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", allow_scratch)
+
+
+def test_cli_clone_preview_and_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "clone.sqlite3"
+    _make_cli_clone(target)
+    _configure_cli(monkeypatch, tmp_path)
+    args = ["--extend-existing-chains", "--clone-target", str(target)]
+
+    assert merge_module.main(args) == 0
+    preview = capsys.readouterr().out
+    assert "SUPERSEDE->C DAILY_539|multi|v1|old_tip=B|outside=C" in preview
+    assert "Preview only; no database or evidence files were written." in preview
+    assert not (target.parent / "lineage-extension-evidence").exists()
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    def no_space_reservation(_workload_bytes: int) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_reservation)
+    before_hash = merge_module._sha256(target)
+    assert merge_module.main([*args, "--execute"]) == 0
+    after_hash = merge_module._sha256(target)
+    changelog = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1]
+    )
+    assert changelog["operation"] == "extend_existing_lineage_chains"
+    assert changelog["before_sha256"] == before_hash
+    assert changelog["after_sha256"] == after_hash
+    with sqlite3.connect(target) as connection:
+        assert (
+            next(
+                item
+                for item in resolve_execution_lineage_groups(connection)
+                if item.cohort_key == COHORT
+            ).effective_execution_version
+            == "C"
+        )
+
+
+def test_cli_non_tty_rejects_execute_without_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "clone.sqlite3"
+    _make_cli_clone(target)
+    _configure_cli(monkeypatch, tmp_path)
+    before = target.read_bytes()
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+
+    result = merge_module.main(
+        ["--extend-existing-chains", "--execute", "--clone-target", str(target)]
+    )
+    assert result == 1
+    assert "interactive terminal confirmation is required" in capsys.readouterr().err
+    assert target.read_bytes() == before
+    assert not (target.parent / "lineage-extension-evidence").exists()
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_cli_lineage_modes_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit) as error:
+        merge_module.main(["--extend-existing-chains", "--chain-multi-version-cohorts"])
+    assert error.value.code == 2

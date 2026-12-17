@@ -819,9 +819,21 @@ def test_output_root_claim_normalizes_case_and_unicode_equivalence(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "Output").mkdir()
-    first_root = tmp_path / "Output" / "Café"
-    equivalent_root = tmp_path / "output" / "Cafe\u0301"
+    output_parent = tmp_path / "Output"
+    output_parent.mkdir()
+    case_alias_parent = tmp_path / "output"
+    case_alias_preexists = case_alias_parent.exists()
+    if not case_alias_preexists:
+        case_alias_parent.mkdir()
+
+    # macOS's default filesystem resolves these parents to the same directory;
+    # Linux keeps two directories, so create both before testing the guard's
+    # platform-independent case-folded claim key.
+    assert output_parent.samefile(case_alias_parent) is case_alias_preexists
+
+    first_root = output_parent / "Café"
+    case_equivalent_root = case_alias_parent / "Café"
+    unicode_equivalent_root = output_parent / "Cafe\u0301"
     first = _run_guard(
         "writer-a",
         "--goal",
@@ -834,13 +846,22 @@ def test_output_root_claim_normalizes_case_and_unicode_equivalence(
         "--goal",
         "second target",
         "--output-root",
-        str(equivalent_root),
+        str(case_equivalent_root),
+    )
+    third = _run_guard(
+        "writer-c",
+        "--goal",
+        "third target",
+        "--output-root",
+        str(unicode_equivalent_root),
     )
 
     assert first.returncode == 0
     assert second.returncode == 3
+    assert third.returncode == 3
     assert not first_root.exists()
-    assert not equivalent_root.exists()
+    assert not case_equivalent_root.exists()
+    assert not unicode_equivalent_root.exists()
     metadata = json.loads((isolate_guard_root / "writer-a" / "owner.json").read_text())
     assert metadata["output_root_normalized"] == "output/café"
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ class _GuardArguments(argparse.Namespace):
     goal: str | None
     distinct_from: list[str] | None
     continue_of: str | None
+    output_root: str | None
     release: str | None
     reason: str | None
     check_only: bool
@@ -119,6 +121,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="continue an active code from the last 7 days, claiming only the new identifier",
     )
     parser.add_argument(
+        "--output-root",
+        metavar="ABSOLUTE_PATH",
+        help="claim one new task output directory under shared scratch",
+    )
+    parser.add_argument(
         "--release",
         metavar="CODE",
         help="release an active code from the last 7 days (use only before work starts)",
@@ -188,6 +195,42 @@ def _guard_roots(today: datetime, current_root: Path) -> list[Path]:
             unique_roots.append(root)
             seen.add(root)
     return unique_roots
+
+
+def _output_root_claim(value: str, scratch_root: Path) -> tuple[str, str, tuple[str, ...]]:
+    """Validate a not-yet-created task output directory and return its stable claim key."""
+    supplied = Path(value)
+    if not supplied.is_absolute():
+        raise ValueError("--output-root must be an absolute path")
+    if ".." in supplied.parts:
+        raise ValueError("--output-root must not contain '..'")
+
+    candidate = Path(os.path.abspath(os.fspath(supplied)))
+    scratch = Path(os.path.abspath(os.fspath(scratch_root)))
+    for path in (candidate, *candidate.parents, scratch, *scratch.parents):
+        if os.path.lexists(path) and path.is_symlink():
+            raise ValueError("--output-root and its existing ancestors must not be symlinks")
+
+    try:
+        relative = candidate.relative_to(scratch)
+    except ValueError as exc:
+        raise ValueError("--output-root must be under the shared scratch root") from exc
+    if not relative.parts:
+        raise ValueError("--output-root must be a task directory, not the scratch root")
+    if os.path.lexists(candidate):
+        raise ValueError("--output-root must name a new, non-existent directory")
+    if not candidate.parent.is_dir():
+        raise ValueError("--output-root parent must already be a directory")
+
+    normalized = unicodedata.normalize("NFKC", relative.as_posix()).casefold()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    ancestor_components: list[str] = []
+    for index in range(1, len(relative.parts)):
+        prefix = Path(*relative.parts[:index]).as_posix()
+        normalized_prefix = unicodedata.normalize("NFKC", prefix).casefold()
+        prefix_digest = hashlib.sha256(normalized_prefix.encode("utf-8")).hexdigest()
+        ancestor_components.append(f"output-root-{prefix_digest}")
+    return f"output-root-{digest}", normalized, tuple(ancestor_components)
 
 
 def _validate_roots(roots: list[Path]) -> None:
@@ -473,6 +516,19 @@ def _run(args: _GuardArguments) -> int:
                 file=sys.stderr,
             )
             return 2
+        output_root_component: str | None = None
+        output_root_normalized: str | None = None
+        output_root_ancestor_components: tuple[str, ...] = ()
+        if args.output_root is not None:
+            try:
+                (
+                    output_root_component,
+                    output_root_normalized,
+                    output_root_ancestor_components,
+                ) = _output_root_claim(args.output_root, root.parent)
+            except ValueError as exc:
+                print(f"ERROR={exc}", file=sys.stderr)
+                return 2
         if args.reason is not None:
             print("ERROR=--reason can only be used with --release", file=sys.stderr)
             return 2
@@ -554,6 +610,21 @@ def _run(args: _GuardArguments) -> int:
                         print(f"SIMILAR={claim_path}")
                         return 3
 
+        if output_root_component is not None:
+            for guard_root in roots:
+                for output_component in (
+                    *output_root_ancestor_components,
+                    output_root_component,
+                ):
+                    claim_paths = _component_claim_paths(
+                        guard_root / output_component,
+                        roots,
+                    )
+                    if claim_paths:
+                        _print_existing(claim_paths[0])
+                        return 3
+            components.append(output_root_component)
+
         # A preview is never a reservation. Retain exclusive mkdir and rollback
         # below so two prompts that both passed preview cannot both proceed.
         if args.check_only:
@@ -612,6 +683,9 @@ def _run(args: _GuardArguments) -> int:
             "continued_from": continue_code,
             "pid": os.getpid(),
         }
+        if output_root_component is not None:
+            owner["output_root_key"] = output_root_component.removeprefix("output-root-")
+            owner["output_root_normalized"] = output_root_normalized
         owner = json.loads(json.dumps(owner, ensure_ascii=False))
         for index, directory in enumerate(claim_locations):
             try:
@@ -635,10 +709,20 @@ def main() -> NoReturn:
     if args.release is not None:
         if args.identifier is not None:
             parser.error("do not provide an identifier together with --release")
-        if any(
-            value is not None
-            for value in (args.pr, args.branch, args.goal, args.continue_of)
-        ) or args.distinct_from or args.check_only:
+        if (
+            any(
+                value is not None
+                for value in (
+                    args.pr,
+                    args.branch,
+                    args.goal,
+                    args.continue_of,
+                    args.output_root,
+                )
+            )
+            or args.distinct_from
+            or args.check_only
+        ):
             parser.error("--release cannot be combined with reservation options")
     elif args.identifier is None:
         parser.error("identifier is required unless --release is supplied")

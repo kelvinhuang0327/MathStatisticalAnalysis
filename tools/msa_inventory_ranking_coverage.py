@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -48,6 +49,29 @@ REQUIRED_FIELDS = (
 )
 GROUP_FIELDS = ("execution_version", "dataset_identity", "run_id")
 VALID_EPSILON = 1e-9
+BLOCKER_CODES = frozenset(
+    {
+        "NO_MANIFEST",
+        "CUTOFF_UNKNOWN",
+        "NO_EXPLICIT_LINEAGE",
+        "EXECUTION_LINEAGE_WITHHELD",
+        "RANK_QUALIFICATION_HISTORICAL_RULE_METADATA_MISSING",
+        "RANK_QUALIFICATION_SCORER_IDENTITY_MISSING",
+        "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING",
+        "RANK_QUALIFICATION_INCOMPLETE_WINDOW",
+        "SOURCE_UNKNOWN",
+    }
+)
+_BLOCKER_CODE_PATTERN = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(
+        re.escape(code) for code in sorted(BLOCKER_CODES, key=lambda code: (-len(code), code))
+    )
+    + r")(?!\w)"
+)
+_EXECUTION_LINEAGE_PREFIX_PATTERN = re.compile(
+    r"^\s*execution lineage withheld(?=$|\W)", flags=re.IGNORECASE
+)
 
 Identity = tuple[str, str, str]
 GroupKey = tuple[str | int | None, ...]
@@ -71,6 +95,8 @@ class ParsedRow:
     group: GroupKey
     signature: tuple[object, ...]
     issue: str | None
+    blocker_codes: tuple[str, ...]
+    unclassified_blocker: bool
 
 
 def _nonempty_string(value: object) -> bool:
@@ -142,6 +168,125 @@ def _row_issue(row: Mapping[str, object]) -> str | None:
     return None
 
 
+def _blocker_evidence(row: Mapping[str, object]) -> tuple[tuple[str, ...], bool]:
+    """Read only recognized reason codes; never return source text or payloads."""
+    found: set[str] = set()
+    unclassified = False
+    for field in ("ranking_exclusion_reason", "scope_status"):
+        value = row.get(field)
+        if isinstance(value, str) and value:
+            if value in BLOCKER_CODES:
+                found.add(value)
+            elif field == "ranking_exclusion_reason":
+                unclassified = True
+
+    raw_codes = row.get("reason_codes_json")
+    if isinstance(raw_codes, str) and raw_codes:
+        try:
+            decoded = json.loads(raw_codes)
+        except json.JSONDecodeError:
+            decoded = None
+        if isinstance(decoded, list):
+            for value in cast(list[object], decoded):
+                if isinstance(value, str) and value in BLOCKER_CODES:
+                    found.add(value)
+                else:
+                    unclassified = True
+        else:
+            unclassified = True
+    elif isinstance(row.get("reason_codes"), list):
+        for value in cast(list[object], row["reason_codes"]):
+            if isinstance(value, str) and value in BLOCKER_CODES:
+                found.add(value)
+            else:
+                unclassified = True
+
+    value = row.get("unknown_reason")
+    if isinstance(value, str) and value:
+        # Support complete codes and the existing EXECUTION_LINEAGE_WITHHELD
+        # prefix form. Any remaining text is represented only as UNKNOWN.
+        if _EXECUTION_LINEAGE_PREFIX_PATTERN.search(value):
+            found.add("EXECUTION_LINEAGE_WITHHELD")
+        found.update(_BLOCKER_CODE_PATTERN.findall(value))
+        residual = value
+        residual = _EXECUTION_LINEAGE_PREFIX_PATTERN.sub("", residual, count=1)
+        residual = _BLOCKER_CODE_PATTERN.sub("", residual)
+        if re.sub(r"[\W_]+", "", residual, flags=re.UNICODE):
+            unclassified = True
+
+    return tuple(sorted(found)), unclassified
+
+
+def _blocker_diagnostics(rows: Sequence[ParsedRow]) -> dict[str, object]:
+    """Aggregate blocker codes without merging rows missing a complete Run key."""
+    identified: dict[GroupKey, list[ParsedRow]] = defaultdict(list)
+    anonymous: list[ParsedRow] = []
+    row_counts: Counter[str] = Counter()
+    group_counts: Counter[str] = Counter()
+    unclassified_rows = 0
+    unclassified_groups = 0
+
+    for row in rows:
+        for code in row.blocker_codes:
+            row_counts[code] += 1
+        if row.unclassified_blocker:
+            unclassified_rows += 1
+        run_id, execution_version, dataset_identity = row.group[2], row.group[0], row.group[1]
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (run_id, execution_version, dataset_identity)
+        ):
+            anonymous.append(row)
+            continue
+        identified[row.group].append(row)
+
+    groups: list[dict[str, object]] = []
+    for key, group_rows in sorted(
+        identified.items(), key=lambda item: tuple(str(v) for v in item[0])
+    ):
+        codes = sorted({code for row in group_rows for code in row.blocker_codes})
+        for code in codes:
+            group_counts[code] += 1
+        if any(row.unclassified_blocker for row in group_rows):
+            unclassified_groups += 1
+        groups.append(
+            {
+                "execution_version": key[0],
+                "dataset_identity": key[1],
+                "run_id": key[2],
+                "raw_row_count": len(group_rows),
+                "reason_codes": codes,
+                "unclassified_reason_row_count": sum(
+                    row.unclassified_blocker for row in group_rows
+                ),
+            }
+        )
+
+    reason_counts = [
+        {
+            "code": code,
+            "raw_row_count": row_counts[code],
+            "identified_group_count": group_counts[code],
+        }
+        for code in sorted(set(row_counts) | set(group_counts))
+    ]
+    if unclassified_rows or unclassified_groups:
+        reason_counts.append(
+            {
+                "code": "UNKNOWN",
+                "raw_row_count": unclassified_rows,
+                "identified_group_count": unclassified_groups,
+            }
+        )
+    return {
+        "raw_row_count": len(rows),
+        "identified_group_count": len(identified),
+        "unidentified_group_row_count": len(anonymous),
+        "reason_counts": reason_counts,
+        "identified_groups": groups,
+    }
+
+
 def _parse_row(lottery: str, window: str, raw: object) -> ParsedRow | str:
     if not isinstance(raw, dict):
         return "MALFORMED_ROW"
@@ -164,7 +309,15 @@ def _parse_row(lottery: str, window: str, raw: object) -> ParsedRow | str:
         json.dumps(row.get(field), sort_keys=True, separators=(",", ":"))
         for field in (*REQUIRED_FIELDS, *GROUP_FIELDS)
     )
-    return ParsedRow(identity, tuple(group_values), signature, _row_issue(row))
+    blocker_codes, unclassified_blocker = _blocker_evidence(row)
+    return ParsedRow(
+        identity,
+        tuple(group_values),
+        signature,
+        _row_issue(row),
+        blocker_codes,
+        unclassified_blocker,
+    )
 
 
 def _read_full_rows(snapshot: object) -> tuple[dict[str, list[object]], list[object]]:
@@ -202,6 +355,7 @@ def _lottery_report(
     tool_revision: str,
     all_exclusions: tuple[Exclusion, ...],
     include_identities: bool = False,
+    include_blockers: bool = False,
 ) -> dict[str, object]:
     lottery_type = LotteryType(lottery)
     bindings, account_values = native_strategy_inventory(lottery_type)
@@ -323,33 +477,38 @@ def _lottery_report(
 
         dispositions[disposition] += 1
         if include_identities:
-            identity_rows.append(
-                {
-                    "lottery_type": identity[0],
-                    "strategy_id": identity[1],
-                    "strategy_version": identity[2],
-                    "disposition": disposition,
-                    "valid_result_group_count": valid_group_count[identity],
-                    "result_group_count": len(identity_groups),
-                    "failure_reasons": sorted(set(failure_reasons)),
-                }
-            )
+            identity_row: dict[str, object] = {
+                "lottery_type": identity[0],
+                "strategy_id": identity[1],
+                "strategy_version": identity[2],
+                "disposition": disposition,
+                "valid_result_group_count": valid_group_count[identity],
+                "result_group_count": len(identity_groups),
+                "failure_reasons": sorted(set(failure_reasons)),
+            }
+            if include_blockers:
+                identity_row["blockers"] = _blocker_diagnostics(
+                    tuple(row for group_rows in identity_groups.values() for row in group_rows)
+                )
+            identity_rows.append(identity_row)
 
     bound_ids_by_id: dict[str, set[str]] = defaultdict(set)
     for identity in bound_identities:
         bound_ids_by_id[identity[1]].add(identity[2])
     snapshot_identities = set(grouped)
     unregistered_snapshot_identities = sum(
-        1 for identity in snapshot_identities
+        1
+        for identity in snapshot_identities
         if identity[1] not in bound_ids_by_id and identity[1] not in accounts
     )
     non_executable_snapshot_identities = sum(
-        1 for identity in snapshot_identities
-        if identity[1] in accounts
-        and accounts[identity[1]].get("status") != "EXECUTABLE"
+        1
+        for identity in snapshot_identities
+        if identity[1] in accounts and accounts[identity[1]].get("status") != "EXECUTABLE"
     )
     version_mismatch_snapshot_identities = sum(
-        1 for identity in snapshot_identities
+        1
+        for identity in snapshot_identities
         if identity[1] in bound_ids_by_id and identity[2] not in bound_ids_by_id[identity[1]]
     )
 
@@ -375,9 +534,9 @@ def _lottery_report(
         "policy_denominator": policy_denominator,
         "valid_covered_identities": valid_identities,
         "coverage_rate": valid_identities / policy_denominator if policy_denominator else None,
-        "coverage_status": "NO_EXECUTABLE_BINDINGS" if denominator == 0 else (
-            "INCOMPLETE_SNAPSHOT" if missing_snapshot_scope else "CLASSIFIED"
-        ),
+        "coverage_status": "NO_EXECUTABLE_BINDINGS"
+        if denominator == 0
+        else ("INCOMPLETE_SNAPSHOT" if missing_snapshot_scope else "CLASSIFIED"),
         "snapshot_raw_rows": len(rows),
         "snapshot_unique_identities": len(snapshot_identities),
         "result_groups": result_group_count,
@@ -419,6 +578,7 @@ def build_report(
     exclusions: object = None,
     *,
     include_identities: bool = False,
+    include_blockers: bool = False,
 ) -> dict[str, object]:
     """Build aggregate coverage; optionally add stable per-binding dispositions."""
     parsed_exclusions = parse_exclusions(exclusions)
@@ -441,6 +601,7 @@ def build_report(
             tool_revision=revision,
             all_exclusions=parsed_exclusions,
             include_identities=include_identities,
+            include_blockers=include_blockers,
         )
     totals: Counter[str] = Counter()
     for result in results.values():
@@ -486,7 +647,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="include sorted per-binding dispositions and group counts",
     )
+    parser.add_argument(
+        "--include-blockers",
+        action="store_true",
+        help="include recognized blocker reason codes; requires --include-identities",
+    )
     args = parser.parse_args(argv)
+    if args.include_blockers and not args.include_identities:
+        parser.error("--include-blockers requires --include-identities")
     try:
         raw_bytes = args.snapshot.read_bytes()
         raw_snapshot = json.loads(raw_bytes)
@@ -498,6 +666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raw_bytes,
             exclusions,
             include_identities=args.include_identities,
+            include_blockers=args.include_blockers,
         )
     except (
         OSError,

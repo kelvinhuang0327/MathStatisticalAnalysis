@@ -547,6 +547,78 @@ def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
     assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "origin/main", cwd=primary)
 
 
+def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_update_module()
+    main_checkout = tmp_path / "main checkout"
+    main_checkout.mkdir()
+    homebrew_python = (
+        "/opt/homebrew/Cellar/python@3.13/3.13.2/Frameworks/"
+        "Python.framework/Versions/3.13/bin/python3.13"
+    )
+    comm_output = "\n".join(
+        (
+            "101 /opt/homebrew/Ce",
+            "102 Code Helper (Renderer)",
+            "103 /usr/local/bin/pytest",
+            "104 /usr/local/bin/uvicorn",
+            "105 /usr/bin/ruby",
+        )
+    )
+    args_output = "\n".join(
+        (
+            "102 /Applications/Visual Studio Code.app/Code Helper (Renderer) --type=renderer",
+            f"104 /usr/local/bin/uvicorn --app-dir {main_checkout} app:app",
+            f"101 {homebrew_python} -c import_time {main_checkout}",
+            f"105 /usr/bin/ruby -e inspect {main_checkout}",
+            f"103 /usr/local/bin/pytest -q {main_checkout}/tests",
+        )
+    )
+    ps_calls: list[tuple[str, ...]] = []
+
+    def fake_run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        ps_calls.append(tuple(args))
+        assert cwd == main_checkout
+        if args == ["ps", "-axo", "pid=,comm="]:
+            return subprocess.CompletedProcess(args, 0, comm_output, "")
+        if args == ["ps", "-axo", "pid=,args="]:
+            return subprocess.CompletedProcess(args, 0, args_output, "")
+        raise AssertionError(f"unexpected command: {args}")
+
+    def fake_cwd(pid: int) -> Path | None:
+        return main_checkout if pid in {101, 103, 104, 105} else tmp_path
+
+    monkeypatch.setattr(module, "_run", fake_run)
+    monkeypatch.setattr(module, "_cwd_for_pid", fake_cwd)
+
+    processes = module.list_relevant_processes(main_checkout)
+
+    assert len(ps_calls) == 2
+    assert {"pid=101", "pid=103", "pid=104"} == {
+        process.split(maxsplit=1)[0] for process in processes
+    }
+    assert "type=python" in next(process for process in processes if process.startswith("pid=101"))
+    assert "type=pytest" in next(process for process in processes if process.startswith("pid=103"))
+    assert "type=uvicorn" in next(process for process in processes if process.startswith("pid=104"))
+    assert not any(process.startswith("pid=102") for process in processes)
+    assert not any(process.startswith("pid=105") for process in processes)
+
+
+def test_process_listing_preserves_ps_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_update_module()
+
+    def fail_ps(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, "", "ps denied")
+
+    monkeypatch.setattr(module, "_run", fail_ps)
+
+    with pytest.raises(OSError, match="ps denied"):
+        module.list_relevant_processes(tmp_path)
+
+
 def test_diverged_checkout_is_untouched(tmp_path: Path) -> None:
     primary, origin = init_repo(tmp_path)
     (primary / "local.txt").write_text("local branch\n", encoding="utf-8")

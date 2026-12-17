@@ -64,6 +64,7 @@ def _install_inventory(
     for strategy_id, status in status_by_id.items():
         if strategy_id not in accounts:
             accounts[strategy_id] = {"status": status, "strategy_version": "v1"}
+
     def fake_native_inventory(
         _lottery: LotteryType,
     ) -> tuple[tuple[Any, ...], dict[str, dict[str, str]]]:
@@ -86,6 +87,7 @@ def _report(
     *,
     statuses: dict[str, str] | None = None,
     include_identities: bool = False,
+    include_blockers: bool = False,
 ) -> dict[str, object]:
     _install_inventory(monkeypatch, identities, statuses=statuses)
     return coverage._lottery_report(
@@ -96,6 +98,7 @@ def _report(
         tool_revision="b" * 40,
         all_exclusions=exclusions,
         include_identities=include_identities,
+        include_blockers=include_blockers,
     )
 
 
@@ -195,12 +198,20 @@ def test_same_strategy_id_across_lotteries_is_scoped_independently(
     rows = [_row("shared")]
     _install_inventory(monkeypatch, identities)
     big = coverage._lottery_report(
-        "BIG_LOTTO", cast(list[object], rows), False, snapshot_sha256="a" * 64,
-        tool_revision="b" * 40, all_exclusions=(),
+        "BIG_LOTTO",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
     )
     daily = coverage._lottery_report(
-        "DAILY_539", cast(list[object], rows), False, snapshot_sha256="a" * 64,
-        tool_revision="b" * 40, all_exclusions=(),
+        "DAILY_539",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
     )
 
     assert big["lottery_type"] == "BIG_LOTTO"
@@ -259,8 +270,12 @@ def test_policy_exclusion_must_match_exact_account_id_and_version(
 
     with pytest.raises(ValueError, match="does not match"):
         coverage._lottery_report(
-            "BIG_LOTTO", [], False, snapshot_sha256="a" * 64,
-            tool_revision="b" * 40, all_exclusions=(exclusion,),
+            "BIG_LOTTO",
+            [],
+            False,
+            snapshot_sha256="a" * 64,
+            tool_revision="b" * 40,
+            all_exclusions=(exclusion,),
         )
 
 
@@ -330,9 +345,7 @@ def test_build_report_is_aggregate_only(monkeypatch: pytest.MonkeyPatch) -> None
         for row in cast(dict[str, object], report["lotteries"]).values()
     )
 
-    detailed = coverage.build_report(
-        snapshot, raw_bytes, include_identities=True
-    )
+    detailed = coverage.build_report(snapshot, raw_bytes, include_identities=True)
     assert all(
         cast(dict[str, object], row)["identity_dispositions"] == []
         for row in cast(dict[str, object], detailed["lotteries"]).values()
@@ -354,16 +367,262 @@ def test_cli_identity_flag_is_opt_in(
         _exclusions: object,
         *,
         include_identities: bool = False,
+        include_blockers: bool = False,
     ) -> dict[str, object]:
         include_values.append(include_identities)
-        return {"include_identities": include_identities}
+        return {"include_identities": include_identities, "include_blockers": include_blockers}
 
     monkeypatch.setattr(coverage, "build_report", fake_build_report)
     assert coverage.main(["--snapshot", str(snapshot_path)]) == 0
-    assert json.loads(capsys.readouterr().out) == {"include_identities": False}
+    assert json.loads(capsys.readouterr().out) == {
+        "include_identities": False,
+        "include_blockers": False,
+    }
     assert coverage.main(["--snapshot", str(snapshot_path), "--include-identities"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"include_identities": True}
+    assert json.loads(capsys.readouterr().out) == {
+        "include_identities": True,
+        "include_blockers": False,
+    }
     assert include_values == [False, True]
+
+
+def test_blocker_details_are_opt_in_and_codes_are_allowlisted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = "blocked"
+    first = _row(identity, exclusion="SOURCE_UNKNOWN")
+    first["reason_codes_json"] = json.dumps(
+        [
+            "NO_MANIFEST",
+            "NO_MANIFEST",
+            "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING",
+            "RAW_SECRET",
+        ]
+    )
+    first["unknown_reason"] = (
+        "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING; do not expose this detail"
+    )
+    first["scope_status"] = "MANIFEST"
+    second = _row(identity, run_id=None, execution=None, dataset=None)
+    second["reason_codes_json"] = "not-json"
+    second["unknown_reason"] = "arbitrary private message"
+
+    default = _report(monkeypatch, [(identity, "v1")], [first, second], include_identities=True)
+    default_row = cast(list[dict[str, object]], default["identity_dispositions"])[0]
+    assert "blockers" not in default_row
+
+    detailed = _report(
+        monkeypatch,
+        [(identity, "v1")],
+        [first, second],
+        include_identities=True,
+        include_blockers=True,
+    )
+    detail = cast(list[dict[str, object]], detailed["identity_dispositions"])[0]
+    blockers = cast(dict[str, object], detail["blockers"])
+    assert blockers["raw_row_count"] == 2
+    assert blockers["identified_group_count"] == 1
+    assert blockers["unidentified_group_row_count"] == 1
+    groups = cast(list[dict[str, object]], blockers["identified_groups"])
+    assert groups == [
+        {
+            "execution_version": "exec-v1",
+            "dataset_identity": "dataset-v1",
+            "run_id": "run-v1",
+            "raw_row_count": 1,
+            "reason_codes": [
+                "NO_MANIFEST",
+                "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING",
+                "SOURCE_UNKNOWN",
+            ],
+            "unclassified_reason_row_count": 1,
+        }
+    ]
+    counts = cast(list[dict[str, object]], blockers["reason_counts"])
+    assert counts == [
+        {"code": "NO_MANIFEST", "raw_row_count": 1, "identified_group_count": 1},
+        {
+            "code": "RANK_QUALIFICATION_PRIZE_RULE_VERSION_MISSING",
+            "raw_row_count": 1,
+            "identified_group_count": 1,
+        },
+        {"code": "SOURCE_UNKNOWN", "raw_row_count": 1, "identified_group_count": 1},
+        {"code": "UNKNOWN", "raw_row_count": 2, "identified_group_count": 1},
+    ]
+    encoded = json.dumps(detailed)
+    assert "RAW_SECRET" not in encoded
+    assert "private message" not in encoded
+    assert "do not expose this detail" not in encoded
+
+
+def test_cutoff_unknown_is_exact_allowlisted_and_near_codes_are_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cutoff_unknown = _row("cutoff", rank=None, exclusion="CUTOFF_UNKNOWN")
+    cutoff_unknown["reason_codes_json"] = '["CUTOFF_UNKNOWN"]'
+    cutoff_unknown["unknown_reason"] = "CUTOFF_UNKNOWN; private draw id 115000123"
+    near_code = _row("near-code", rank=None, exclusion="CUTOFF_UNKNOWN_DETAIL")
+    near_code["reason_codes_json"] = '["CUTOFF_UNKNOWN_DETAIL"]'
+    near_code["unknown_reason"] = "CUTOFF_UNKNOWN_DETAIL; private source note"
+
+    result = _report(
+        monkeypatch,
+        [("cutoff", "v1"), ("near-code", "v1")],
+        [cutoff_unknown, near_code],
+        include_identities=True,
+        include_blockers=True,
+    )
+    identities = cast(list[dict[str, object]], result["identity_dispositions"])
+    by_id = {cast(str, row["strategy_id"]): row for row in identities}
+
+    cutoff_counts = cast(
+        list[dict[str, object]],
+        cast(dict[str, object], by_id["cutoff"]["blockers"])["reason_counts"],
+    )
+    assert cutoff_counts == [
+        {"code": "CUTOFF_UNKNOWN", "raw_row_count": 1, "identified_group_count": 1},
+        {"code": "UNKNOWN", "raw_row_count": 1, "identified_group_count": 1},
+    ]
+    near_counts = cast(
+        list[dict[str, object]],
+        cast(dict[str, object], by_id["near-code"]["blockers"])["reason_counts"],
+    )
+    assert near_counts == [
+        {"code": "UNKNOWN", "raw_row_count": 1, "identified_group_count": 1}
+    ]
+
+    encoded = json.dumps(result)
+    assert "CUTOFF_UNKNOWN_DETAIL" not in encoded
+    assert "private draw id 115000123" not in encoded
+    assert "private source note" not in encoded
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "prefixCUTOFF_UNKNOWN",
+        "CUTOFF_UNKNOWNish",
+        "xNO_MANIFESTerror",
+        "éNO_MANIFEST",
+        "nonexecution lineage withheld",
+    ],
+)
+def test_unknown_reason_requires_complete_token_boundaries(value: str) -> None:
+    codes, unclassified = coverage._blocker_evidence({"unknown_reason": value})
+
+    assert codes == ()
+    assert unclassified is True
+
+
+def test_blockers_keep_run_dataset_and_version_groups_separate_and_sorted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    one = _row("same", run_id="run-a", execution="exec-a", dataset="dataset-a")
+    two = _row("same", run_id="run-a", execution="exec-a", dataset="dataset-b")
+    three = _row("same", version="v2", run_id="run-a", execution="exec-a", dataset="dataset-a")
+    one["reason_codes_json"] = '["NO_EXPLICIT_LINEAGE"]'
+    two["reason_codes_json"] = '["NO_MANIFEST"]'
+    three["reason_codes_json"] = '["SOURCE_UNKNOWN"]'
+
+    result = _report(
+        monkeypatch,
+        [("same", "v1"), ("same", "v2")],
+        [two, three, one],
+        include_identities=True,
+        include_blockers=True,
+    )
+    identities = cast(list[dict[str, object]], result["identity_dispositions"])
+    by_version = {cast(str, row["strategy_version"]): row for row in identities}
+    v1_groups = cast(
+        list[dict[str, object]],
+        cast(dict[str, object], by_version["v1"]["blockers"])["identified_groups"],
+    )
+    assert [(row["dataset_identity"], row["run_id"]) for row in v1_groups] == [
+        ("dataset-a", "run-a"),
+        ("dataset-b", "run-a"),
+    ]
+    assert cast(dict[str, object], by_version["v1"]["blockers"])["identified_group_count"] == 2
+    assert cast(dict[str, object], by_version["v2"]["blockers"])["reason_counts"] == [
+        {"code": "SOURCE_UNKNOWN", "raw_row_count": 1, "identified_group_count": 1}
+    ]
+    reversed_result = _report(
+        monkeypatch,
+        [("same", "v1"), ("same", "v2")],
+        [one, three, two],
+        include_identities=True,
+        include_blockers=True,
+    )
+    assert result == reversed_result
+
+
+def test_blockers_preserve_valid_and_excluded_dispositions_and_prefix_codes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid = _row("valid")
+    valid["unknown_reason"] = "execution lineage withheld: NO_EXPLICIT_LINEAGE"
+    excluded = _row("excluded", registered=False, exclusion="SOURCE_UNKNOWN")
+    excluded["reason_codes_json"] = '["SOURCE_UNKNOWN"]'
+    result = _report(
+        monkeypatch,
+        [("valid", "v1"), ("excluded", "v1")],
+        [excluded, valid],
+        include_identities=True,
+        include_blockers=True,
+    )
+    rows = cast(list[dict[str, object]], result["identity_dispositions"])
+    by_id = {cast(str, row["strategy_id"]): row for row in rows}
+    assert by_id["valid"]["disposition"] == "COVERED"
+    assert by_id["excluded"]["disposition"] == "RANKING_EXCLUDED"
+    valid_reasons = cast(
+        list[dict[str, object]],
+        cast(dict[str, object], by_id["valid"]["blockers"])["reason_counts"],
+    )
+    assert valid_reasons == [
+        {"code": "EXECUTION_LINEAGE_WITHHELD", "raw_row_count": 1, "identified_group_count": 1},
+        {"code": "NO_EXPLICIT_LINEAGE", "raw_row_count": 1, "identified_group_count": 1},
+    ]
+    assert (
+        cast(
+            list[dict[str, object]],
+            cast(dict[str, object], by_id["valid"]["blockers"])["reason_counts"],
+        )[-1]["code"]
+        != "UNKNOWN"
+    )
+
+
+def test_blockers_require_identity_flag_and_do_not_change_dispositions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_inventory(monkeypatch, [("excluded", "v1"), ("missing", "v1")])
+    rows = [_row("excluded", registered=False, exclusion="SOURCE_UNKNOWN")]
+    baseline = coverage._lottery_report(
+        "BIG_LOTTO",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
+    )
+    detailed = coverage._lottery_report(
+        "BIG_LOTTO",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
+        include_identities=True,
+        include_blockers=True,
+    )
+    for key, value in baseline.items():
+        assert detailed[key] == value
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        coverage.main(["--snapshot", str(snapshot_path), "--include-blockers"])
+    assert error.value.code == 2
+    assert "requires --include-identities" in capsys.readouterr().err
 
 
 def test_identity_output_is_opt_in_and_stably_sorted(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,8 +635,7 @@ def test_identity_output_is_opt_in_and_stably_sorted(monkeypatch: pytest.MonkeyP
     detailed = _report(monkeypatch, identities, rows, include_identities=True)
     detail_rows = cast(list[dict[str, object]], detailed["identity_dispositions"])
     assert [
-        (row["lottery_type"], row["strategy_id"], row["strategy_version"])
-        for row in detail_rows
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in detail_rows
     ] == [
         ("BIG_LOTTO", "alpha", "v1"),
         ("BIG_LOTTO", "alpha", "v2"),
@@ -405,9 +663,10 @@ def test_identity_rows_are_independent_of_snapshot_input_order(
     details = cast(list[dict[str, object]], forward["identity_dispositions"])
     dispositions = cast(dict[str, int], forward["denominator_dispositions"])
     assert sum(dispositions.values()) == forward["executable_binding_denominator"]
-    assert sum(
-        count for key, count in dispositions.items() if key != "POLICY_EXCLUDED"
-    ) == forward["policy_denominator"]
+    assert (
+        sum(count for key, count in dispositions.items() if key != "POLICY_EXCLUDED")
+        == forward["policy_denominator"]
+    )
     assert len(details) == forward["executable_binding_denominator"]
 
 
@@ -419,12 +678,22 @@ def test_same_strategy_identity_is_scoped_to_each_lottery(
     _install_inventory(monkeypatch, identities)
 
     big = coverage._lottery_report(
-        "BIG_LOTTO", cast(list[object], rows), False, snapshot_sha256="a" * 64,
-        tool_revision="b" * 40, all_exclusions=(), include_identities=True,
+        "BIG_LOTTO",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
+        include_identities=True,
     )
     daily = coverage._lottery_report(
-        "DAILY_539", cast(list[object], rows), False, snapshot_sha256="a" * 64,
-        tool_revision="b" * 40, all_exclusions=(), include_identities=True,
+        "DAILY_539",
+        cast(list[object], rows),
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=(),
+        include_identities=True,
     )
 
     big_row = cast(list[dict[str, object]], big["identity_dispositions"])[0]

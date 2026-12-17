@@ -171,6 +171,71 @@ def _can_fast_forward(main_checkout: Path) -> bool:
     return False
 
 
+def _pending_update(main_checkout: Path) -> tuple[int, list[str]] | None:
+    commit_count = int(
+        _git_output(
+            ["rev-list", "--count", "HEAD..refs/remotes/origin/main"], main_checkout
+        )
+    )
+    if commit_count == 0:
+        return None
+    changed_files = _git_output(
+        ["diff", "--name-only", "HEAD", "refs/remotes/origin/main"], main_checkout
+    ).splitlines()
+    return commit_count, changed_files
+
+
+def _print_pending_update(
+    pending_update: tuple[int, list[str]], stdout: TextIO
+) -> None:
+    commit_count, changed_files = pending_update
+    category_files: dict[str, list[str]] = {
+        "src/": [],
+        "tools/": [],
+        "tests/": [],
+        "docs/": [],
+        "其他": [],
+    }
+    for filename in changed_files:
+        category = next(
+            (name for name in ("src/", "tools/", "tests/", "docs/") if filename.startswith(name)),
+            "其他",
+        )
+        category_files[category].append(filename)
+
+    print(
+        f"Pending origin/main updates: commits={commit_count} "
+        f"changed_files={len(changed_files)}",
+        file=stdout,
+    )
+    print("Changed files by top-level directory:", file=stdout)
+    for category, filenames in category_files.items():
+        print(f"  {category}: {len(filenames)}", file=stdout)
+
+    for category in ("src/", "其他"):
+        filenames = category_files[category]
+        if not filenames:
+            continue
+        print(f"  {category} files (up to 20):", file=stdout)
+        for filename in filenames[:20]:
+            print(f"    {filename}", file=stdout)
+        if len(filenames) > 20:
+            print(f"    ... and {len(filenames) - 20} more", file=stdout)
+
+    src_count = len(category_files["src/"])
+    if src_count:
+        print(
+            f"src/ 有 {src_count} 個檔案改動：背景程序之後若載入新模組，"  # noqa: RUF001
+            "可能混用新舊程式碼",
+            file=stdout,
+        )
+    else:
+        print(
+            "src/ 未改動：列出的程序不會載入新的 lottolab 程式碼",  # noqa: RUF001
+            file=stdout,
+        )
+
+
 def _confirm_idle_processes(
     main_checkout: Path, stdin: TextIO, stdout: TextIO
 ) -> bool:
@@ -180,6 +245,17 @@ def _confirm_idle_processes(
     print("Processes using the main checkout:", file=stdout)
     for process in processes:
         print(f"  {process}", file=stdout)
+    try:
+        pending_update = _pending_update(main_checkout)
+    except ValueError as exc:
+        print(
+            f"refusing fast-forward: cannot inspect pending update files: {exc}; "
+            "no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    if pending_update is not None:
+        _print_pending_update(pending_update, stdout)
     if not stdin.isatty() or not stdout.isatty():
         print(
             "refusing fast-forward: an interactive terminal is required to continue",
@@ -222,6 +298,13 @@ def main(
         return 1
     if not _can_fast_forward(main_checkout):
         return 1
+    try:
+        remote_before_fetch = _git_output(
+            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
+        )
+    except ValueError as exc:
+        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
+        return 1
     if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
         return 1
 
@@ -235,6 +318,18 @@ def main(
         return 1
     if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
         return 1
+    try:
+        remote_after_fetch = _git_output(
+            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
+        )
+    except ValueError as exc:
+        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
+        return 1
+    if remote_after_fetch != remote_before_fetch:
+        if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
+            return 1
+        if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+            return 1
 
     merged = _git(["merge", "--ff-only", "origin/main"], main_checkout)
     if merged.returncode != 0:

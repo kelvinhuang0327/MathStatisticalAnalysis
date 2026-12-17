@@ -38,6 +38,12 @@ _ALLOWED_PATH_ROOTS = (
     DEFAULT_ROOT.parent,
     DEFAULT_ROOT.parents[3] / ".task-worktrees",
 )
+_APFS_CLONE_HOLDER_SUFFIX = ".holder.json"
+_APFS_CLONE_EXIT = 6
+_APFS_CLONE_PATH_GUIDANCE = (
+    "--path 只列本任務新增的輸出資料夾\uFF0C複本放在另一個不列入 --path 的資料夾\uFF0C"
+    "另外用 df 監看。"
+)
 GIB = 1024**3
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 
@@ -224,6 +230,40 @@ def _lease_usage(lease: Lease) -> tuple[int, int]:
     measured = _allocated_bytes(paths)
     fallback_files = getattr(measured, "fallback_files", 0)
     return measured, fallback_files
+
+
+def _find_apfs_clone_paths(paths: list[str]) -> list[str]:
+    """Return clone paths marked by clone-guard holder sidecars under paths."""
+    pending = [_validated_path(value) for value in paths]
+    seen: set[tuple[int, int]] = set()
+    clone_paths: set[str] = set()
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
+
+        if path.name.endswith(_APFS_CLONE_HOLDER_SUFFIX):
+            clone_path = str(path)[: -len(_APFS_CLONE_HOLDER_SUFFIX)]
+            clone_paths.add(clone_path)
+        elif stat.S_ISREG(info.st_mode):
+            holder_path = Path(f"{path}{_APFS_CLONE_HOLDER_SUFFIX}")
+            try:
+                holder_path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                clone_paths.add(str(path))
+
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(path) as entries:
+                pending.extend(Path(entry.path) for entry in entries)
+    return sorted(clone_paths)
 
 
 def _lease_used_bytes(lease: Lease) -> int:
@@ -430,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                 if target is None:
                     print(f"NOT_FOUND {args.code}")
                     return 2
+                clone_paths = _find_apfs_clone_paths(target.get("paths", []))
                 used_bytes, fallback_files = _lease_usage(target)
                 used_gib = used_bytes / GIB
                 available_bytes = _read_available_bytes()
@@ -442,6 +483,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"AVAILABLE_BYTES={available_bytes} AVAILABLE_GIB={available_gib:.3f} "
                     f"FLOOR_GIB={args.floor_gib:.3f} FALLBACK_FILES={fallback_files}"
                 )
+                for clone_path in clone_paths:
+                    print(f"APFS_CLONE_IN_PATH clone={clone_path}")
+                    print(_APFS_CLONE_PATH_GUIDANCE)
                 if overrun:
                     print(
                         f"OVERRUN used_gib={used_gib:.3f} "
@@ -457,6 +501,12 @@ def main(argv: list[str] | None = None) -> int:
             if (root / f"{args.code}.json").exists():
                 print(f"DUPLICATE {args.code}")
                 return 3
+            clone_paths = _find_apfs_clone_paths(args.path)
+            if clone_paths:
+                for clone_path in clone_paths:
+                    print(f"APFS_CLONE_IN_PATH clone={clone_path}")
+                    print(_APFS_CLONE_PATH_GUIDANCE)
+                return _APFS_CLONE_EXIT
             states = _lease_states(leases, now)
             active = [lease for lease, state in states if state == "ACTIVE"]
             decision = _reservation_decision(

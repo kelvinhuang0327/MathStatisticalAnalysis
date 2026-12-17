@@ -18,6 +18,7 @@ import plistlib
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -1350,6 +1351,690 @@ def write_reference_report(index: Path, expected_sha256: str, output: Path) -> N
         raise ArchiveError(f"無法產生離線引用報告：{exc}") from exc
 
 
+_SHA256_RE = re.compile(r"(?i)^[0-9a-f]{64}$")
+_REFERENCE_UNCERTAINTIES = frozenset(
+    {
+        "DUPLICATE_CANDIDATE",
+        "MISSING_OR_INVALID_SOURCES",
+        "EMPTY_SOURCES",
+        "INVALID_SOURCE",
+    }
+)
+_REFERENCE_IMPACT_TOP_FIELDS = frozenset(
+    {
+        "scope",
+        "output_mode",
+        "observed_at",
+        "missing_reference_source_roots_sha256",
+        "coverage",
+        "index_sha256",
+        "candidate_count",
+        "candidates",
+        "disposition",
+    }
+)
+_REFERENCE_IMPACT_CANDIDATE_FIELDS = frozenset(
+    {
+        "candidate_path_sha256",
+        "record_count",
+        "reference_source_count",
+        "reference_sources_sha256",
+        "planning_sources_sha256",
+        "other_sources_sha256",
+        "beyond_first_three_sha256",
+        "classification",
+        "uncertainties",
+    }
+)
+
+
+def _sha256_value(value: object, label: str) -> str:
+    if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
+        raise ArchiveError(f"{label} 必須是 64 位 SHA-256")
+    return value.lower()
+
+
+def _strict_sha256_list(value: object, label: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ArchiveError(f"{label} 必須是陣列")
+    items = [_sha256_value(item, label) for item in cast(list[object], value)]
+    if items != sorted(set(items)):
+        raise ArchiveError(f"{label} 必須排序且不得重複")
+    return items
+
+
+def _validate_hashed_reference_report(
+    report: object,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not isinstance(report, dict):
+        raise ArchiveError("遮罩引用報告必須是 JSON 物件")
+    data = cast(dict[str, Any], report)
+    if set(data) != set(_REFERENCE_IMPACT_TOP_FIELDS):
+        raise ArchiveError("遮罩引用報告欄位不符")
+    if data["scope"] != "INDEX_ONLY" or data["output_mode"] != "HASH_PATHS":
+        raise ArchiveError("只接受 INDEX_ONLY/HASH_PATHS 報告")
+    if data["disposition"] != "NO_RELEASE_AUTHORIZED":
+        raise ArchiveError("引用報告不得授權釋出")
+    index_sha256 = _sha256_value(data["index_sha256"], "index_sha256")
+    candidates_raw = data["candidates"]
+    count = data["candidate_count"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ArchiveError("candidate_count 必須是非負整數")
+    if not isinstance(candidates_raw, list):
+        raise ArchiveError("candidate_count 與 candidates 不符")
+    candidates_list = cast(list[object], candidates_raw)
+    if len(candidates_list) != count:
+        raise ArchiveError("candidate_count 與 candidates 不符")
+    coverage = data["coverage"]
+    if coverage not in {"UNKNOWN", "NO_MISSING_ROOTS_REPORTED"}:
+        raise ArchiveError("coverage 值不符")
+    observed_at = data["observed_at"]
+    if observed_at is not None:
+        if not isinstance(observed_at, str):
+            raise ArchiveError("observed_at 格式不符")
+        try:
+            parsed_observed_at = dt.datetime.fromisoformat(observed_at)
+        except ValueError as exc:
+            raise ArchiveError("observed_at 格式不符") from exc
+        if parsed_observed_at.tzinfo is None:
+            raise ArchiveError("observed_at 必須包含時區")
+    roots = _strict_sha256_list(
+        data["missing_reference_source_roots_sha256"],
+        "missing_reference_source_roots_sha256",
+    )
+    if (coverage == "NO_MISSING_ROOTS_REPORTED") != (roots == []):
+        raise ArchiveError("coverage 與 missing reference roots 不一致")
+
+    clean_candidates: list[dict[str, Any]] = []
+    candidate_hashes: set[str] = set()
+    for raw in candidates_list:
+        if not isinstance(raw, dict):
+            raise ArchiveError("候選列必須是 JSON 物件")
+        item = cast(dict[str, Any], raw)
+        if set(item) != set(_REFERENCE_IMPACT_CANDIDATE_FIELDS):
+            raise ArchiveError("候選列欄位不符")
+        candidate_hash = _sha256_value(item["candidate_path_sha256"], "candidate_path_sha256")
+        if candidate_hash in candidate_hashes:
+            raise ArchiveError("candidate_path_sha256 重複")
+        candidate_hashes.add(candidate_hash)
+
+        record_count = item["record_count"]
+        ref_count = item["reference_source_count"]
+        if any(
+            isinstance(number, bool) or not isinstance(number, int) or number < 0
+            for number in (record_count, ref_count)
+        ):
+            raise ArchiveError("候選筆數必須是非負整數")
+        if record_count < 1:
+            raise ArchiveError("record_count 必須大於 0")
+        references = _strict_sha256_list(
+            item["reference_sources_sha256"], "reference_sources_sha256"
+        )
+        planning = _strict_sha256_list(item["planning_sources_sha256"], "planning_sources_sha256")
+        other = _strict_sha256_list(item["other_sources_sha256"], "other_sources_sha256")
+        beyond = _strict_sha256_list(item["beyond_first_three_sha256"], "beyond_first_three_sha256")
+        if (
+            ref_count != len(references)
+            or set(planning) & set(other)
+            or set(planning) | set(other) != set(references)
+        ):
+            raise ArchiveError("引用來源的總數或分類分割不一致")
+        if not set(beyond) <= set(references):
+            raise ArchiveError("beyond_first_three 超出候選來源")
+        classification = item["classification"]
+        uncertainties = item["uncertainties"]
+        if not isinstance(uncertainties, list) or any(
+            not isinstance(value, str) or value not in _REFERENCE_UNCERTAINTIES
+            for value in cast(list[object], uncertainties)
+        ):
+            raise ArchiveError("uncertainties 含未知欄位")
+        if uncertainties != sorted(set(cast(list[str], uncertainties))):
+            raise ArchiveError("uncertainties 必須排序且不得重複")
+        expected_classification = (
+            "UNKNOWN" if uncertainties else "HAS_OTHER_REFERENCES" if other else "PLANNING_ONLY"
+        )
+        if classification != expected_classification:
+            raise ArchiveError("classification 與 uncertainty/reference 分類不一致")
+        clean_candidates.append(
+            {
+                "candidate_path_sha256": candidate_hash,
+                "record_count": record_count,
+                "reference_source_count": ref_count,
+                "reference_sources_sha256": references,
+                "planning_sources_sha256": planning,
+                "other_sources_sha256": other,
+                "beyond_first_three_sha256": beyond,
+                "classification": classification,
+                "uncertainties": list(cast(list[str], uncertainties)),
+            }
+        )
+    clean_candidates = sorted(clean_candidates, key=lambda item: item["candidate_path_sha256"])
+    clean = {
+        "scope": "INDEX_ONLY",
+        "output_mode": "HASH_PATHS",
+        "observed_at": observed_at,
+        "missing_reference_source_roots_sha256": roots,
+        "coverage": coverage,
+        "index_sha256": index_sha256,
+        "candidate_count": count,
+        "candidates": clean_candidates,
+        "disposition": "NO_RELEASE_AUTHORIZED",
+    }
+    return clean, clean_candidates
+
+
+def build_reference_impact(report: object, report_sha256: str) -> dict[str, Any]:
+    """Build a masked reverse index without examining any referenced path."""
+    expected_sha = _sha256_value(report_sha256, "report_sha256")
+    clean, candidates = _validate_hashed_reference_report(report)
+    source_edges: dict[str, dict[str, list[str]]] = {}
+    association_count = 0
+    for candidate in candidates:
+        candidate_hash = candidate["candidate_path_sha256"]
+        for role, field_name in (
+            ("planning", "planning_sources_sha256"),
+            ("other", "other_sources_sha256"),
+            ("beyond_first_three", "beyond_first_three_sha256"),
+        ):
+            for source_hash in cast(list[str], candidate[field_name]):
+                edge = source_edges.setdefault(
+                    source_hash,
+                    {"planning": [], "other": [], "beyond_first_three": []},
+                )
+                if candidate_hash not in edge[role]:
+                    edge[role].append(candidate_hash)
+                    if role != "beyond_first_three":
+                        association_count += 1
+
+    source_impacts: list[dict[str, Any]] = []
+    for source_hash, roles in sorted(source_edges.items()):
+        planning_candidates = sorted(roles["planning"])
+        other_candidates = sorted(roles["other"])
+        beyond_candidates = sorted(roles["beyond_first_three"])
+        all_candidates = sorted(set(planning_candidates) | set(other_candidates))
+        source_impacts.append(
+            {
+                "source_sha256": source_hash,
+                "candidate_count": len(all_candidates),
+                "planning_candidate_count": len(planning_candidates),
+                "other_candidate_count": len(other_candidates),
+                "beyond_first_three_candidate_count": len(beyond_candidates),
+                "candidate_path_sha256": all_candidates,
+                "planning_candidate_path_sha256": planning_candidates,
+                "other_candidate_path_sha256": other_candidates,
+                "beyond_first_three_candidate_path_sha256": beyond_candidates,
+            }
+        )
+    uncertainty_counts: dict[str, int] = {}
+    for candidate in candidates:
+        for code in candidate["uncertainties"]:
+            uncertainty_counts[code] = uncertainty_counts.get(code, 0) + 1
+    unresolved: list[str] = [
+        cast(str, candidate["candidate_path_sha256"])
+        for candidate in candidates
+        if candidate["classification"] == "UNKNOWN"
+    ]
+    status = "UNKNOWN_SCOPE" if clean["coverage"] == "UNKNOWN" or unresolved else "RECONCILED"
+    return {
+        "schema_version": 1,
+        "status": status,
+        "output_mode": "HASH_PATHS",
+        "input_report_sha256": expected_sha,
+        "index_sha256": clean["index_sha256"],
+        "scope": clean["scope"],
+        "observed_at": clean["observed_at"],
+        "coverage": clean["coverage"],
+        "disposition": "NO_RELEASE_AUTHORIZED",
+        "counts": {
+            "candidate_count": len(candidates),
+            "unique_source_count": len(source_edges),
+            "reference_association_count": association_count,
+            "planning_association_count": sum(
+                item["planning_candidate_count"] for item in source_impacts
+            ),
+            "other_association_count": sum(
+                item["other_candidate_count"] for item in source_impacts
+            ),
+            "beyond_first_three_association_count": sum(
+                item["beyond_first_three_candidate_count"] for item in source_impacts
+            ),
+            "missing_reference_source_root_count": len(
+                clean["missing_reference_source_roots_sha256"]
+            ),
+            "unknown_candidate_count": len(unresolved),
+            "uncertainty_counts": uncertainty_counts,
+        },
+        "missing_reference_source_roots_sha256": clean["missing_reference_source_roots_sha256"],
+        "unknown_candidate_path_sha256": unresolved,
+        "candidates": candidates,
+        "source_impacts": source_impacts,
+        "minimum_followup_evidence": (
+            "具時間戳且與單一來源 SHA-256 綁定的原始引用證據；"
+            "只核對共同來源，不推定內容可釋出或可移除。"
+        ),
+    }
+
+
+def _read_pinned_regular_file(path: Path, label: str) -> bytes:
+    if not path.is_absolute() or path.is_symlink():
+        raise ArchiveError(f"{label} 必須是絕對一般檔案")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ArchiveError(f"無法讀取 {label}") from exc
+    try:
+        before = os.fstat(fd)
+        if not os.path.isfile(path) or not stat.S_ISREG(before.st_mode):
+            raise ArchiveError(f"{label} 必須是一般檔案")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+        current = path.stat(follow_symlinks=False)
+        identity_before = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        identity_after = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
+        identity_path = (
+            current.st_dev,
+            current.st_ino,
+            current.st_size,
+            current.st_mtime_ns,
+            current.st_ctime_ns,
+        )
+        if identity_before != identity_after or identity_before != identity_path:
+            raise ArchiveError(f"{label} 讀取期間已改變")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_reference_impact(report_path: Path, expected_sha256: str, output: Path) -> None:
+    """Validate a fixed masked report and exclusively create a private reverse index."""
+    try:
+        payload = _read_pinned_regular_file(report_path, "report")
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest != _sha256_value(expected_sha256, "report_sha256"):
+            raise ArchiveError("report SHA-256 不符")
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ArchiveError("report 含重複 JSON key")
+                value[key] = item
+            return value
+
+        impact = build_reference_impact(
+            json.loads(payload, object_pairs_hook=unique_object), digest
+        )
+        if hashlib.sha256(_read_pinned_regular_file(report_path, "report")).hexdigest() != digest:
+            raise ArchiveError("report 產生反向索引期間已改變")
+        if not output.is_absolute() or output.is_symlink():
+            raise ArchiveError("output 必須是絕對且非 symlink 路徑")
+        fd = os.open(
+            output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(_json_safe(impact), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (ValueError, OSError) as exc:
+        raise ArchiveError(f"無法產生離線引用反向索引：{exc}") from exc
+
+
+_REFERENCE_IMPACT_OUTPUT_FIELDS = frozenset(
+    {
+        "schema_version",
+        "status",
+        "output_mode",
+        "input_report_sha256",
+        "index_sha256",
+        "scope",
+        "observed_at",
+        "coverage",
+        "disposition",
+        "counts",
+        "missing_reference_source_roots_sha256",
+        "unknown_candidate_path_sha256",
+        "candidates",
+        "source_impacts",
+        "minimum_followup_evidence",
+    }
+)
+_REFERENCE_SOURCE_EVIDENCE_FIELDS = frozenset(
+    {
+        "source_path_sha256",
+        "source_content_sha256",
+        "impact_sha256",
+        "observed_at",
+        "scope",
+        "index_sha256",
+        "candidate_path_sha256",
+    }
+)
+
+
+def _validate_reference_impact_snapshot(
+    impact: object,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not isinstance(impact, dict):
+        raise ArchiveError("impact 必須是 JSON 物件")
+    data = cast(dict[str, Any], impact)
+    if set(data) != set(_REFERENCE_IMPACT_OUTPUT_FIELDS):
+        raise ArchiveError("impact 欄位不符")
+    if isinstance(data["schema_version"], bool) or data["schema_version"] != 1:
+        raise ArchiveError("impact schema_version 不支援")
+    report_fields = (
+        "scope",
+        "output_mode",
+        "observed_at",
+        "missing_reference_source_roots_sha256",
+        "coverage",
+        "index_sha256",
+        "candidates",
+        "disposition",
+    )
+    report = {field_name: data[field_name] for field_name in report_fields}
+    counts = data.get("counts")
+    if not isinstance(counts, dict):
+        raise ArchiveError("impact counts 格式不符")
+    report["candidate_count"] = cast(dict[str, Any], counts).get("candidate_count")
+    expected = build_reference_impact(
+        report, _sha256_value(data["input_report_sha256"], "input_report_sha256")
+    )
+    expected["schema_version"] = 1
+    round_tripped_data = json.loads(json.dumps(data))
+    round_tripped_expected = json.loads(json.dumps(expected))
+    if round_tripped_data != round_tripped_expected:
+        raise ArchiveError("impact 內部欄位或關聯不一致")
+    return data, cast(list[dict[str, Any]], data["source_impacts"])
+
+
+def _aware_timestamp(value: object, label: str) -> dt.datetime:
+    if not isinstance(value, str):
+        raise ArchiveError(f"{label} 必須含時區的 ISO 8601 時間")
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ArchiveError(f"{label} 必須含時區的 ISO 8601 時間") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ArchiveError(f"{label} 必須含時區")
+    return parsed
+
+
+def _sha256_set(value: object, label: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ArchiveError(f"{label} 必須是陣列")
+    items = [_sha256_value(item, label) for item in cast(list[object], value)]
+    if len(items) != len(set(items)):
+        raise ArchiveError(f"{label} 不得重複")
+    return sorted(items)
+
+
+def _load_source_evidence(
+    evidence: object,
+    *,
+    impact: Mapping[str, Any],
+    impact_sha256: str,
+    source_impacts: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    if not isinstance(evidence, dict):
+        raise ArchiveError("evidence 必須是 JSON 物件")
+    data = cast(dict[str, Any], evidence)
+    if (
+        set(data) != {"schema_version", "entries"}
+        or isinstance(data["schema_version"], bool)
+        or data["schema_version"] != 1
+    ):
+        raise ArchiveError("evidence 欄位或 schema_version 不符")
+    entries = data["entries"]
+    if not isinstance(entries, list):
+        raise ArchiveError("evidence entries 必須是陣列")
+
+    observed_impact = impact.get("observed_at")
+    if observed_impact is None:
+        raise ArchiveError("impact 缺少可供比較的觀察時間")
+    impact_time = _aware_timestamp(observed_impact, "impact observed_at")
+    impact_index_sha256 = _sha256_value(impact["index_sha256"], "index_sha256")
+    sources_by_id = {
+        _sha256_value(item["source_sha256"], "source_path_sha256"): item for item in source_impacts
+    }
+    clean_entries: list[dict[str, Any]] = []
+    entries_by_source: dict[str, dict[str, Any]] = {}
+    for raw in cast(list[object], entries):
+        if not isinstance(raw, dict):
+            raise ArchiveError("evidence entry 必須是 JSON 物件")
+        entry = cast(dict[str, Any], raw)
+        if set(entry) != set(_REFERENCE_SOURCE_EVIDENCE_FIELDS):
+            raise ArchiveError("evidence entry 欄位不符")
+        source_path_sha256 = _sha256_value(entry["source_path_sha256"], "source_path_sha256")
+        if source_path_sha256 not in sources_by_id:
+            raise ArchiveError("evidence 含有 impact 未列出的來源 ID")
+        if source_path_sha256 in entries_by_source:
+            raise ArchiveError("evidence 含有衝突或重複的來源 ID")
+        source_content_sha256 = _sha256_value(
+            entry["source_content_sha256"], "source_content_sha256"
+        )
+        if _sha256_value(entry["impact_sha256"], "impact_sha256") != impact_sha256:
+            raise ArchiveError("evidence 綁定的 impact 已過期")
+        if entry["scope"] != impact["scope"]:
+            raise ArchiveError("evidence scope 與 impact 不符")
+        if _sha256_value(entry["index_sha256"], "index_sha256") != impact_index_sha256:
+            raise ArchiveError("evidence 原始索引 SHA-256 與 impact 不符")
+        observed_at = entry["observed_at"]
+        if _aware_timestamp(observed_at, "evidence observed_at") < impact_time:
+            raise ArchiveError("evidence 早於 impact 觀察時間，輸入已過期")
+
+        candidate_hashes = _sha256_set(entry["candidate_path_sha256"], "candidate_path_sha256")
+        impact_candidates = set(sources_by_id[source_path_sha256]["candidate_path_sha256"])
+        if not candidate_hashes or not set(candidate_hashes) <= impact_candidates:
+            raise ArchiveError("evidence 候選集合與來源影響範圍衝突")
+        clean_entry = {
+            "source_path_sha256": source_path_sha256,
+            "source_content_sha256": source_content_sha256,
+            "impact_sha256": impact_sha256,
+            "observed_at": observed_at,
+            "scope": impact["scope"],
+            "index_sha256": impact_index_sha256,
+            "candidate_path_sha256": candidate_hashes,
+        }
+        entries_by_source[source_path_sha256] = clean_entry
+        clean_entries.append(clean_entry)
+    return sorted(clean_entries, key=lambda item: item["source_path_sha256"]), entries_by_source
+
+
+def build_reference_source_gaps(
+    impact: object,
+    impact_sha256: str,
+    *,
+    evidence: object | None = None,
+    evidence_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile independently timestamped, masked source evidence in memory only."""
+    expected_impact_sha256 = _sha256_value(impact_sha256, "impact_sha256")
+    clean_impact, source_impacts = _validate_reference_impact_snapshot(impact)
+    evidence_entries: list[dict[str, Any]] = []
+    entries_by_source: dict[str, dict[str, Any]] = {}
+    if evidence is None:
+        if evidence_sha256 is not None:
+            raise ArchiveError("未提供 evidence 時不可提供 evidence SHA-256")
+    else:
+        if evidence_sha256 is None:
+            raise ArchiveError("提供 evidence 時必須固定 evidence SHA-256")
+        evidence_sha256 = _sha256_value(evidence_sha256, "evidence_sha256")
+        evidence_entries, entries_by_source = _load_source_evidence(
+            evidence,
+            impact=clean_impact,
+            impact_sha256=expected_impact_sha256,
+            source_impacts=source_impacts,
+        )
+
+    gaps: list[dict[str, Any]] = []
+    shared_source_count = 0
+    shared_nonplanning_source_count = 0
+    matched_associations = 0
+    covered_candidates: set[str] = set()
+    for source in source_impacts:
+        candidate_hashes = list(cast(list[str], source["candidate_path_sha256"]))
+        if len(candidate_hashes) <= 1:
+            continue
+        shared_source_count += 1
+        if source["other_candidate_count"] > 0:
+            shared_nonplanning_source_count += 1
+        source_id = cast(str, source["source_sha256"])
+        evidence_entry = entries_by_source.get(source_id)
+        evidence_candidates: set[str] = set()
+        if evidence_entry is not None:
+            evidence_candidates = set(cast(list[str], evidence_entry["candidate_path_sha256"]))
+        matched_associations += len(evidence_candidates)
+        covered_candidates.update(evidence_candidates)
+        missing_candidates = sorted(set(candidate_hashes) - evidence_candidates)
+        gaps.append(
+            {
+                "source_path_sha256": source_id,
+                "candidate_count": len(candidate_hashes),
+                "planning_candidate_count": source["planning_candidate_count"],
+                "other_candidate_count": source["other_candidate_count"],
+                "beyond_first_three_candidate_count": source["beyond_first_three_candidate_count"],
+                "candidate_path_sha256": candidate_hashes,
+                "planning_candidate_path_sha256": source["planning_candidate_path_sha256"],
+                "other_candidate_path_sha256": source["other_candidate_path_sha256"],
+                "beyond_first_three_candidate_path_sha256": source[
+                    "beyond_first_three_candidate_path_sha256"
+                ],
+                "missing_candidate_path_sha256": missing_candidates,
+                "evidence_status": (
+                    "PENDING_EVIDENCE"
+                    if evidence_entry is None
+                    else "PARTIAL_EVIDENCE"
+                    if missing_candidates
+                    else "EVIDENCE_ALIGNED"
+                ),
+            }
+        )
+    pending_count = sum(item["evidence_status"] != "EVIDENCE_ALIGNED" for item in gaps)
+    evidence_status = (
+        "NOT_PROVIDED" if evidence is None else "PENDING" if pending_count else "ALIGNED"
+    )
+    return {
+        "schema_version": 1,
+        "status": clean_impact["status"],
+        "evidence_status": evidence_status,
+        "output_mode": "HASH_PATHS",
+        "input_impact_sha256": expected_impact_sha256,
+        "input_report_sha256": clean_impact["input_report_sha256"],
+        "index_sha256": clean_impact["index_sha256"],
+        "scope": clean_impact["scope"],
+        "observed_at": clean_impact["observed_at"],
+        "coverage": clean_impact["coverage"],
+        "disposition": "NO_RELEASE_AUTHORIZED",
+        "counts": {
+            **clean_impact["counts"],
+            "shared_source_count": shared_source_count,
+            "shared_nonplanning_source_count": shared_nonplanning_source_count,
+            "matched_shared_source_candidate_association_count": matched_associations,
+            "covered_candidate_count": len(covered_candidates),
+            "pending_shared_source_count": pending_count,
+        },
+        "missing_reference_source_roots_sha256": clean_impact[
+            "missing_reference_source_roots_sha256"
+        ],
+        "unknown_candidate_path_sha256": clean_impact["unknown_candidate_path_sha256"],
+        "evidence_sha256": evidence_sha256,
+        "evidence_entries": evidence_entries,
+        "common_source_gaps": gaps,
+        "hash_semantics": {
+            "source_path_sha256": "遮罩索引中來源路徑的識別雜湊；只用來連接 impact。",
+            "source_content_sha256": "獨立佐證所指來源內容的雜湊；不作為路徑或候選連接鍵。",
+            "evidence_sha256": "本次佐證 JSON 位元組的固定 SHA-256。",
+        },
+    }
+
+
+def write_reference_source_gaps(
+    impact_path: Path,
+    impact_sha256: str,
+    evidence_path: Path | None,
+    evidence_sha256: str | None,
+    output: Path,
+) -> None:
+    """Validate pinned masked inputs and exclusively write a hashed-only report."""
+    try:
+        impact_payload = _read_pinned_regular_file(impact_path, "impact")
+        actual_impact_sha256 = hashlib.sha256(impact_payload).hexdigest()
+        if actual_impact_sha256 != _sha256_value(impact_sha256, "impact_sha256"):
+            raise ArchiveError("impact SHA-256 不符")
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ArchiveError("輸入含重複 JSON key")
+                value[key] = item
+            return value
+
+        impact_data = json.loads(impact_payload, object_pairs_hook=unique_object)
+        evidence_data: object | None = None
+        actual_evidence_sha256: str | None = None
+        if evidence_path is not None:
+            if evidence_sha256 is None:
+                raise ArchiveError("提供 evidence 時必須固定 evidence SHA-256")
+            evidence_payload = _read_pinned_regular_file(evidence_path, "evidence")
+            actual_evidence_sha256 = hashlib.sha256(evidence_payload).hexdigest()
+            if actual_evidence_sha256 != _sha256_value(evidence_sha256, "evidence_sha256"):
+                raise ArchiveError("evidence SHA-256 不符")
+            evidence_data = json.loads(evidence_payload, object_pairs_hook=unique_object)
+        elif evidence_sha256 is not None:
+            raise ArchiveError("未提供 evidence 時不可提供 evidence SHA-256")
+
+        report = build_reference_source_gaps(
+            impact_data,
+            actual_impact_sha256,
+            evidence=evidence_data,
+            evidence_sha256=actual_evidence_sha256,
+        )
+        if (
+            hashlib.sha256(_read_pinned_regular_file(impact_path, "impact")).hexdigest()
+            != actual_impact_sha256
+        ):
+            raise ArchiveError("產生佐證報告期間 impact 已變動")
+        if evidence_path is not None and (
+            hashlib.sha256(_read_pinned_regular_file(evidence_path, "evidence")).hexdigest()
+            != actual_evidence_sha256
+        ):
+            raise ArchiveError("產生佐證報告期間 evidence 已變動")
+        if not output.is_absolute() or output.is_symlink():
+            raise ArchiveError("output 必須是絕對且非 symlink 路徑")
+        fd = os.open(
+            output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(_json_safe(report), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (ValueError, OSError) as exc:
+        raise ArchiveError(f"無法產生離線來源佐證報告：{exc}") from exc
+
+
 def record_map(index: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     records = index.get("records")
     if not isinstance(records, list):
@@ -2409,12 +3094,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     reference_parser.add_argument("--expected-index-sha256", required=True)
     reference_parser.add_argument("--output", required=True)
 
+    impact_parser = subparsers.add_parser(
+        "reference-impact", help="Build a reverse index from a masked reference report offline"
+    )
+    impact_parser.add_argument("--report", required=True)
+    impact_parser.add_argument("--report-sha256", required=True)
+    impact_parser.add_argument("--output", required=True)
+
+    evidence_parser = subparsers.add_parser(
+        "reference-evidence",
+        help="Reconcile a pinned masked impact with optional independent evidence offline",
+    )
+    evidence_parser.add_argument("--impact", required=True)
+    evidence_parser.add_argument("--impact-sha256", required=True)
+    evidence_parser.add_argument("--evidence")
+    evidence_parser.add_argument("--evidence-sha256")
+    evidence_parser.add_argument("--output", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "classify":
             _classify_command(args)
         elif args.command == "reference-report":
             write_reference_report(Path(args.index), args.expected_index_sha256, Path(args.output))
+        elif args.command == "reference-impact":
+            write_reference_impact(Path(args.report), args.report_sha256, Path(args.output))
+        elif args.command == "reference-evidence":
+            write_reference_source_gaps(
+                Path(args.impact),
+                args.impact_sha256,
+                Path(args.evidence) if args.evidence else None,
+                args.evidence_sha256,
+                Path(args.output),
+            )
         elif args.command == "upload":
             upload_selection(
                 Path(args.selection),

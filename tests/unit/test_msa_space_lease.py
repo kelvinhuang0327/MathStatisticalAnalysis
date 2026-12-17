@@ -383,6 +383,52 @@ def test_acquire_records_repeatable_paths(tmp_path: Path) -> None:
     assert data["paths"] == [str(first), str(second)]
 
 
+def test_acquire_rejects_apfs_clone_holder_and_reports_guidance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    clone = folder / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    Path(f"{clone}.holder.json").write_text(
+        json.dumps({"holder": "fixture", "source_path": "/formal.sqlite3"}),
+        encoding="utf-8",
+    )
+
+    assert acquire("clone-path", "1", "--path", str(folder)) == 6
+
+    output = capsys.readouterr().out
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in output
+    assert "--path 只列本任務新增的輸出資料夾" in output
+    assert "另外用 df 監看。" in output
+    assert not (tmp_path / "clone-path.json").exists()
+
+
+def test_acquire_with_output_folder_without_clone_still_reserves(
+    tmp_path: Path,
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    (folder / "new-output.bin").write_bytes(b"output")
+
+    assert acquire("ordinary-path", "1", "--path", str(folder)) == 0
+
+    data = json.loads((tmp_path / "ordinary-path.json").read_text(encoding="utf-8"))
+    assert data["paths"] == [str(folder)]
+
+
+def test_acquire_rejects_clone_when_only_clone_file_is_listed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = allowed_scratch(tmp_path) / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    Path(f"{clone}.holder.json").write_text("{}\n", encoding="utf-8")
+
+    assert acquire("clone-file", "1", "--path", str(clone)) == 6
+
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in capsys.readouterr().out
+
+
 def test_acquire_rejects_paths_outside_allowed_roots(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -426,6 +472,28 @@ def test_check_reports_overrun_with_exit_code_five(
     output = capsys.readouterr().out
     assert "USED_GIB=0.020" in output and "NEED_GIB=0.010" in output
     assert "OVERRUN" in output and "LOW_SPACE" not in output
+
+
+def test_check_identifies_apfs_clone_as_an_overrun_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    clone = folder / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    assert acquire("checked-clone", "0.01", "--path", str(folder)) == 0
+    Path(f"{clone}.holder.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(20 * 1024**2))
+
+    assert check("checked-clone") == 5
+
+    output = capsys.readouterr().out
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in output
+    assert "--path 只列本任務新增的輸出資料夾" in output
+    assert "另外用 df 監看。" in output
+    assert "OVERRUN" in output
 
 
 def test_check_reports_low_space_with_exit_code_five(

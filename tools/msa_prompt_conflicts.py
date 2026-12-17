@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shlex
 import stat
 import sys
 from dataclasses import asdict, dataclass
@@ -85,6 +86,52 @@ _LEGAL_DRAFT_CONDITION: Final = re.compile(
     r"(?:成功率|排行|ranking|success\s*rate)",
     re.IGNORECASE,
 )
+_SHELL_FENCE: Final = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+_SHELL_FENCE_CLOSE: Final = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_SHELL_LANGUAGES: Final = {"", "bash", "sh", "shell", "zsh"}
+_PREVIEW_OPERATION: Final = re.compile(
+    r"--(?:check-only|dry-run|preview|plan-only|validate-only)\b|"
+    r"\b(?:preflight|preview|dry[- ]run|preview-only)\b|預檢|預覽|預演|預查",
+    re.IGNORECASE,
+)
+_ACTIVATION_OPERATION: Final = re.compile(
+    r"--(?:execute|apply|commit|claim|write)\b|"
+    r"\b(?:formal\s+claim|claim(?:ing)?|activation|execute|apply)\b|"
+    r"正式(?:領取|占用|佔用|操作|啟用)|啟用|正式操作|正式領取|占用|佔用",
+    re.IGNORECASE,
+)
+_PREVIEW_FLAG: Final = re.compile(
+    r"^--(?:check-only|dry-run|preview|plan-only|validate-only)(?:=|$)", re.IGNORECASE
+)
+_ACTIVATION_FLAG: Final = re.compile(
+    r"^--(?:execute|apply|commit|claim|write)(?:=|$)", re.IGNORECASE
+)
+_PROHIBITION_WORD: Final = re.compile(
+    r"(?:不要|勿|不得|不可|不准|禁止|切勿|must\s+not|do\s+not|don't|never)",
+    re.IGNORECASE,
+)
+_COMBINATION_WORD: Final = re.compile(
+    r"(?:combine|chain|join|together|same\s+(?:shell|command|step)|"
+    r"one\s+(?:shell\s+)?command|同一.{0,8}(?:shell|命令|指令|步驟)|"
+    r"串|組合|合併|連在一起|一起)",
+    re.IGNORECASE,
+)
+_EXECUTION_VERB: Final = re.compile(
+    r"(?:執行|運行|呼叫|啟動|操作|(?<![\w-])(?:execute|invoke|perform|run)\b)",
+    re.IGNORECASE,
+)
+_NON_EXECUTION_COMMANDS: Final = {
+    "echo",
+    "printf",
+    "print",
+    "cat",
+    "grep",
+    "sed",
+    "awk",
+    "true",
+    "false",
+}
+_COMMAND_INSTRUCTION_END: Final = re.compile(r"[。！？；;.\n]+")
 _CONTEXT: Final = 16
 
 
@@ -99,6 +146,340 @@ def _mask_quotes(text: str) -> str:
 
 def _line_for_offset(text: str, offset: int) -> int:
     return 1 + text.count("\n", 0, offset)
+
+
+def _fenced_code_blocks(text: str) -> list[tuple[str, int, str, int, int]]:
+    """Return fenced blocks as (body, body offset, language, span start, span end)."""
+
+    blocks: list[tuple[str, int, str, int, int]] = []
+    opening: str | None = None
+    opening_size = 0
+    language = ""
+    body_offset = 0
+    span_start = 0
+    body: list[str] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        marker_line = line.rstrip("\r\n")
+        if opening is None:
+            match = _SHELL_FENCE.match(marker_line)
+            if match:
+                opening = match.group(1)[0]
+                opening_size = len(match.group(1))
+                info = match.group(2).strip().split(maxsplit=1)
+                language = info[0].lower() if info else ""
+                span_start = offset
+                body_offset = offset + len(line)
+                body = []
+        else:
+            match = _SHELL_FENCE_CLOSE.match(marker_line)
+            if match and match.group(1)[0] == opening and len(match.group(1)) >= opening_size:
+                blocks.append(
+                    ("".join(body), body_offset, language, span_start, offset + len(line))
+                )
+                opening = None
+                opening_size = 0
+                language = ""
+                body = []
+            else:
+                body.append(line)
+        offset += len(line)
+    if opening is not None:
+        blocks.append(("".join(body), body_offset, language, span_start, len(text)))
+    return blocks
+
+
+def _shell_chain_groups(source: str, base_offset: int) -> list[list[tuple[str, int]]]:
+    """Split a shell block into command groups joined by shell control operators."""
+
+    groups: list[list[tuple[str, int]]] = []
+    group: list[tuple[str, int]] = []
+    segment_start = 0
+    quote: str | None = None
+    escaped = False
+    comment = False
+    awaiting_command = False
+    index = 0
+
+    def add_segment(end: int) -> None:
+        value = source[segment_start:end]
+        if value.strip():
+            group.append((value, base_offset + segment_start))
+
+    def finish_group() -> None:
+        nonlocal group
+        if group:
+            groups.append(group)
+            group = []
+
+    while index < len(source):
+        char = source[index]
+        if comment:
+            if char == "\n":
+                comment = False
+                if awaiting_command:
+                    segment_start = index + 1
+                else:
+                    add_segment(index)
+                    finish_group()
+                    segment_start = index + 1
+            index += 1
+            continue
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote != "'":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\":
+            if index + 1 < len(source) and source[index + 1] == "\n":
+                index += 2
+                continue
+            escaped = True
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "#" and (index == 0 or source[index - 1].isspace()):
+            comment = True
+            index += 1
+            continue
+        if char == "\n":
+            if awaiting_command:
+                segment_start = index + 1
+            else:
+                add_segment(index)
+                finish_group()
+                segment_start = index + 1
+            index += 1
+            continue
+        operator_size = 0
+        if source.startswith("&&", index) or source.startswith("||", index):
+            operator_size = 2
+        elif char in ";|":
+            operator_size = 1
+        if operator_size:
+            add_segment(index)
+            segment_start = index + operator_size
+            awaiting_command = True
+            index += operator_size
+            continue
+        if not char.isspace():
+            awaiting_command = False
+        index += 1
+    add_segment(len(source))
+    finish_group()
+    return groups
+
+
+def _shell_tokens(command: str) -> list[str] | None:
+    normalized = re.sub(r"\\\r?\n[ \t]*", " ", command)
+    try:
+        return shlex.split(normalized, comments=True, posix=True)
+    except ValueError:
+        return None
+
+
+def _msa_start_invocation(command: str) -> tuple[str, bool, dict[str, str]] | None:
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return None
+    command_index = 0
+    while command_index < len(tokens):
+        token = tokens[command_index]
+        if token in {"env", "command", "exec"} or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+            command_index += 1
+            continue
+        break
+    if command_index >= len(tokens) or tokens[command_index] != "msa_start":
+        return None
+    if command_index + 1 >= len(tokens):
+        return None
+    task = tokens[command_index + 1]
+    args = tokens[command_index + 2 :]
+    values: dict[str, str] = {}
+    for flag in ("--goal", "--branch", "--pr"):
+        for arg_index, token in enumerate(args):
+            if token == flag and arg_index + 1 < len(args):
+                values[flag] = args[arg_index + 1]
+                break
+            if token.startswith(flag + "="):
+                values[flag] = token.split("=", 1)[1]
+                break
+    return task, "--check-only" in args, values
+
+
+def _has_execution_context(text: str, block_offset: int) -> bool:
+    prior = text[:block_offset].rstrip().rsplit("\n\n", maxsplit=1)[-1]
+    prose = _mask_fenced_code(prior, _fenced_code_blocks(prior))
+    return any(
+        _EXECUTION_VERB.search(clause)
+        and not _PROHIBITION_WORD.search(clause)
+        and not _HISTORICAL_PREFIX.search(clause)
+        for clause, _ in _command_instructions(prose)
+    )
+
+
+def _prohibited_combination(clause: str) -> bool:
+    if _HISTORICAL_PREFIX.search(clause):
+        return False
+    return bool(
+        _PROHIBITION_WORD.search(clause)
+        and _COMBINATION_WORD.search(clause)
+        and _PREVIEW_OPERATION.search(clause)
+        and _ACTIVATION_OPERATION.search(clause)
+    )
+
+
+def _command_instructions(text: str) -> list[tuple[str, int]]:
+    """Split command-conflict prose at sentence punctuation and line boundaries."""
+
+    masked = _mask_quotes(text)
+    clauses: list[tuple[str, int]] = []
+    start = 0
+    for match in _COMMAND_INSTRUCTION_END.finditer(masked):
+        value = masked[start : match.start()]
+        if value.strip():
+            clauses.append((value, start))
+        start = match.end()
+    value = masked[start:]
+    if value.strip():
+        clauses.append((value, start))
+    return clauses
+
+
+def _mask_fenced_code(text: str, blocks: list[tuple[str, int, str, int, int]]) -> str:
+    chars = list(text)
+    for _body, _body_offset, _language, span_start, span_end in blocks:
+        for index in range(span_start, span_end):
+            if chars[index] != "\n":
+                chars[index] = " "
+    return "".join(chars)
+
+
+def _command_conflict_findings(path: str, text: str) -> list[tuple[int, int, Finding]]:
+    blocks = _fenced_code_blocks(text)
+    prose = _mask_fenced_code(text, blocks)
+    clauses = _command_instructions(prose)
+    prohibitions = [
+        (offset, clause) for clause, offset in clauses if _prohibited_combination(clause)
+    ]
+    findings: list[tuple[int, int, Finding]] = []
+    emitted: set[tuple[str, int]] = set()
+
+    def add(rule: str, offset: int, certainty: str, reason: str) -> None:
+        key = (rule, offset)
+        if key in emitted:
+            return
+        emitted.add(key)
+        excerpt = " ".join(text[max(0, offset - 80) : min(len(text), offset + 180)].split())[:220]
+        findings.append(
+            (
+                offset,
+                3 if rule == "same_shell_preview_claim_chain" else 4,
+                Finding(rule, path, _line_for_offset(text, offset), certainty, reason, excerpt),
+            )
+        )
+
+    for body, body_offset, language, span_start, _span_end in blocks:
+        if language not in _SHELL_LANGUAGES:
+            continue
+        actionable_context = _has_execution_context(text, span_start)
+        for group in _shell_chain_groups(body, body_offset):
+            invocations: list[tuple[str, bool, dict[str, str], int]] = []
+            for command, command_offset in group:
+                invocation = _msa_start_invocation(command)
+                if invocation is None:
+                    continue
+                task, check_only, values = invocation
+                command_match = re.search(r"(?<![A-Za-z0-9_.-])msa_start(?=\s|$)", command)
+                local_offset = command_match.start() if command_match else 0
+                invocations.append((task, check_only, values, command_offset + local_offset))
+            for check in invocations:
+                if not check[1]:
+                    continue
+                for claim in invocations:
+                    if claim[1] or claim[0] != check[0]:
+                        continue
+                    if any(
+                        check[2].get(option) != claim[2].get(option)
+                        for option in ("--goal", "--branch", "--pr")
+                        if option in check[2] and option in claim[2]
+                    ):
+                        continue
+                    reason = "同一 shell 命令把 msa_start --check-only 預檢與正式領取串在一起"
+                    certainty = "ACTIONABLE" if actionable_context else "REVIEW"
+                    add("same_shell_preview_claim_chain", claim[3], certainty, reason)
+                    if any(prohibit_offset < claim[3] for prohibit_offset, _ in prohibitions):
+                        add(
+                            "prohibited_preview_activation_conflict",
+                            claim[3],
+                            certainty,
+                            "前文禁止合併預檢與啟用，後文 shell 命令仍串接預檢與正式領取",
+                        )
+
+            if not prohibitions:
+                continue
+            for command, command_offset in group:
+                tokens = _shell_tokens(command)
+                if not tokens:
+                    continue
+                # A concrete command carrying both modes is actionable only when
+                # nearby prose actually asks the reader to execute the block.
+                has_flag_pair = any(_PREVIEW_FLAG.match(token) for token in tokens) and any(
+                    _ACTIVATION_FLAG.match(token) for token in tokens
+                )
+                command_name = tokens[0].rsplit("/", maxsplit=1)[-1]
+                if not has_flag_pair or command_name in _NON_EXECUTION_COMMANDS:
+                    continue
+                command_match = re.search(r"\S", command)
+                local_offset = command_match.start() if command_match else 0
+                actual_offset = command_offset + local_offset
+                has_prior_prohibition = any(
+                    prohibit_offset < actual_offset for prohibit_offset, _ in prohibitions
+                )
+                if not has_prior_prohibition:
+                    continue
+                certainty = "ACTIONABLE" if actionable_context else "REVIEW"
+                reason = "前文禁止合併預檢與啟用，後文命令仍要求同時帶入預覽與啟用操作"
+                add("prohibited_preview_activation_conflict", actual_offset, certainty, reason)
+
+    for clause, offset in _command_instructions(prose):
+        if _HISTORICAL_PREFIX.search(clause) or _prohibited_combination(clause):
+            continue
+        has_preview = bool(_PREVIEW_OPERATION.search(clause))
+        has_activation = bool(_ACTIVATION_OPERATION.search(clause))
+        if not (has_preview and has_activation):
+            continue
+        if _PROHIBITION_WORD.search(clause):
+            continue
+        if not _EXECUTION_VERB.search(clause):
+            continue
+        offset_in_clause = min(
+            match.start()
+            for pattern in (_PREVIEW_OPERATION, _ACTIVATION_OPERATION)
+            for match in [pattern.search(clause)]
+            if match is not None
+        )
+        actual_offset = offset + offset_in_clause
+        if any(prohibit_offset < actual_offset for prohibit_offset, _ in prohibitions):
+            add(
+                "prohibited_preview_activation_conflict",
+                actual_offset,
+                "ACTIONABLE",
+                "前文禁止合併預檢與啟用，後續文字步驟仍要求執行同一組預覽／啟用操作",
+            )
+
+    return findings
 
 
 def _instructions(text: str) -> list[tuple[str, int]]:
@@ -172,6 +553,7 @@ def scan_text(path: str, text: str) -> ScanResult:
                     excerpt,
                 )
                 ordered.append((offset, rule_index, finding))
+    ordered.extend(_command_conflict_findings(path, text))
     ordered.sort(key=lambda item: (item[0], item[1], item[2].rule))
     return ScanResult(path, len(text.splitlines()), tuple(item[2] for item in ordered))
 

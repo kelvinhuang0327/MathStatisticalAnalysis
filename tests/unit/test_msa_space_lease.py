@@ -509,6 +509,160 @@ def test_check_reports_low_space_with_exit_code_five(
     assert "LOW_SPACE" in output and "OVERRUN" not in output
 
 
+def test_allocated_bytes_prefers_private_size_for_regular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file_path = allowed_scratch(tmp_path) / "private.bin"
+    file_path.write_bytes(b"payload")
+
+    def private_size(path: str | os.PathLike[str]) -> int:
+        return 1234
+
+    monkeypatch.setattr(lease, "private_size_for_path", private_size)
+
+    measured = lease._allocated_bytes([str(file_path)])  # pyright: ignore[reportPrivateUsage]
+
+    assert measured == 1234
+    assert measured.fallback_files == 0
+
+
+def test_allocated_bytes_falls_back_to_st_blocks_and_reports_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file_path = allowed_scratch(tmp_path) / "fallback.bin"
+    file_path.write_bytes(b"payload")
+
+    def unavailable(path: str | os.PathLike[str]) -> int:
+        raise OSError("private size is unavailable")
+
+    monkeypatch.setattr(lease, "private_size_for_path", unavailable)
+    expected = file_path.lstat().st_blocks * 512
+
+    measured = lease._allocated_bytes([str(file_path)])  # pyright: ignore[reportPrivateUsage]
+
+    assert measured == expected
+    assert measured.fallback_files == 1
+
+
+def test_check_does_not_overrun_for_shared_clone_blocks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "clone"
+    folder.mkdir()
+    (folder / "shared.bin").write_bytes(b"shared clone data")
+
+    def shared_private_size(path: str | os.PathLike[str]) -> int:
+        return 0
+
+    monkeypatch.setattr(lease, "private_size_for_path", shared_private_size)
+    assert acquire("clone", "0.01", "--path", str(folder)) == 0
+
+    assert check("clone") == 0
+
+    output = capsys.readouterr().out
+    assert "USED_BYTES=" in output and "FALLBACK_FILES=0" in output
+    assert "OVERRUN" not in output
+
+
+def test_check_reports_private_size_fallback_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "fallback-output"
+    folder.mkdir()
+    (folder / "output.bin").write_bytes(b"output")
+
+    def unavailable(path: str | os.PathLike[str]) -> int:
+        raise OSError("private size is unavailable")
+
+    monkeypatch.setattr(lease, "private_size_for_path", unavailable)
+    assert acquire("fallback-output", "1", "--path", str(folder)) == 0
+
+    assert check("fallback-output") == 0
+
+    output = capsys.readouterr().out
+    assert "FALLBACK_FILES=1" in output
+    assert "OVERRUN" not in output and "LOW_SPACE" not in output
+
+
+def test_check_still_overruns_when_private_size_is_large(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "large-output"
+    folder.mkdir()
+    (folder / "large.bin").write_bytes(b"x" * (12 * 1024**2))
+
+    def large_private_size(path: str | os.PathLike[str]) -> int:
+        return 2 * lease.GIB
+
+    monkeypatch.setattr(lease, "private_size_for_path", large_private_size)
+    assert acquire("large-output", "1", "--path", str(folder)) == 0
+
+    assert check("large-output") == 5
+
+    output = capsys.readouterr().out
+    assert "USED_GIB=2.000" in output
+    assert "FALLBACK_FILES=0" in output and "OVERRUN" in output
+
+
+def test_check_low_space_still_fails_with_private_size_under_need(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "low-space"
+    folder.mkdir()
+    (folder / "output.bin").write_bytes(b"output")
+
+    def shared_private_size(path: str | os.PathLike[str]) -> int:
+        return 0
+
+    monkeypatch.setattr(lease, "private_size_for_path", shared_private_size)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: lease.GIB)
+    assert acquire("low-space", "1", "--path", str(folder)) == 0
+
+    assert check("low-space", "--floor-gib", "1.5") == 5
+
+    output = capsys.readouterr().out
+    assert "FALLBACK_FILES=0" in output and "LOW_SPACE" in output
+    assert "OVERRUN" not in output
+
+
+def test_allocated_bytes_deduplicates_hard_links_and_overlapping_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = allowed_scratch(tmp_path) / "tree"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    original = nested / "original.bin"
+    hard_link = nested / "hard-link.bin"
+    original.write_bytes(b"hard-linked data")
+    os.link(original, hard_link)
+    private_calls: list[str] = []
+
+    def private_size(path: str | os.PathLike[str]) -> int:
+        private_calls.append(os.fspath(path))
+        return 100
+
+    monkeypatch.setattr(lease, "private_size_for_path", private_size)
+    expected_directory_bytes = sum(
+        path.lstat().st_blocks * 512 for path in (root, nested)
+    )
+
+    measured = lease._allocated_bytes(  # pyright: ignore[reportPrivateUsage]
+        [str(root), str(nested)]
+    )
+
+    assert measured == expected_directory_bytes + 100
+    assert len(private_calls) == 1
+    assert measured.fallback_files == 0
+
+
 def test_reservation_counts_remaining_need_for_paths_and_full_need_for_legacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

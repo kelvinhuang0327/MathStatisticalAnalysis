@@ -1248,3 +1248,618 @@ def test_reference_report_rejects_index_change_before_output(
     monkeypatch.setattr(Path, "read_bytes", read_version)
     assert archive.main(args) == 1
     assert not output.exists()
+
+
+def _impact_sha(label: str) -> str:
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _impact_candidate(
+    candidate_label: str,
+    *,
+    planning: list[str],
+    other: list[str],
+    beyond: list[str] | None = None,
+    classification: str | None = None,
+    uncertainties: list[str] | None = None,
+) -> dict[str, Any]:
+    refs = sorted(set(planning) | set(other))
+    unresolved = [] if uncertainties is None else sorted(uncertainties)
+    return {
+        "candidate_path_sha256": _impact_sha(candidate_label),
+        "record_count": 1,
+        "reference_source_count": len(refs),
+        "reference_sources_sha256": refs,
+        "planning_sources_sha256": sorted(set(planning)),
+        "other_sources_sha256": sorted(set(other)),
+        "beyond_first_three_sha256": sorted(set(beyond or [])),
+        "classification": classification
+        or ("UNKNOWN" if unresolved else "HAS_OTHER_REFERENCES" if other else "PLANNING_ONLY"),
+        "uncertainties": unresolved,
+    }
+
+
+def _impact_report(
+    candidates: list[dict[str, Any]], *, missing_roots: list[str] | None = None
+) -> dict[str, Any]:
+    roots = [] if missing_roots is None else sorted(missing_roots)
+    return {
+        "scope": "INDEX_ONLY",
+        "output_mode": "HASH_PATHS",
+        "observed_at": "2026-12-17T09:00:00+08:00",
+        "missing_reference_source_roots_sha256": roots,
+        "coverage": "NO_MISSING_ROOTS_REPORTED" if not roots else "UNKNOWN",
+        "index_sha256": _impact_sha("index"),
+        "candidate_count": len(candidates),
+        "candidates": sorted(candidates, key=lambda item: item["candidate_path_sha256"]),
+        "disposition": "NO_RELEASE_AUTHORIZED",
+    }
+
+
+def _impact_args(report_path: Path, output: Path) -> list[str]:
+    return [
+        "reference-impact",
+        "--report",
+        str(report_path),
+        "--report-sha256",
+        hashlib.sha256(report_path.read_bytes()).hexdigest(),
+        "--output",
+        str(output),
+    ]
+
+
+def test_reference_impact_reverses_roles_and_preserves_unknown_without_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planning = _impact_sha("planning source")
+    shared = _impact_sha("source shared across roles")
+    other = _impact_sha("other source beyond preview")
+    missing_root = _impact_sha("missing source root")
+    report = _impact_report(
+        [
+            _impact_candidate(
+                "candidate-a",
+                planning=[planning],
+                other=[shared, other],
+                beyond=[other],
+            ),
+            _impact_candidate("candidate-b", planning=[shared], other=[]),
+        ],
+        missing_roots=[missing_root],
+    )
+    report["candidates"].reverse()
+    report_path = tmp_path / "masked-report.json"
+    output = tmp_path / "impact.json"
+    archive.write_json(report_path, report)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("reference-impact attempted external access")
+
+    for name in ("collect_reference_matches", "scan_root", "walk_tree", "classify_roots"):
+        monkeypatch.setattr(archive, name, forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr("sqlite3.connect", forbidden)
+    monkeypatch.setattr("socket.socket", forbidden)
+
+    assert archive.main(_impact_args(report_path, output)) == 0
+    impact = archive.read_json(output)
+    assert impact["status"] == "UNKNOWN_SCOPE"
+    assert impact["coverage"] == "UNKNOWN"
+    assert impact["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert impact["counts"] == {
+        "candidate_count": 2,
+        "unique_source_count": 3,
+        "reference_association_count": 4,
+        "planning_association_count": 2,
+        "other_association_count": 2,
+        "beyond_first_three_association_count": 1,
+        "missing_reference_source_root_count": 1,
+        "unknown_candidate_count": 0,
+        "uncertainty_counts": {},
+    }
+    sources = {item["source_sha256"]: item for item in impact["source_impacts"]}
+    assert sources[shared]["candidate_count"] == 2
+    assert sources[shared]["planning_candidate_count"] == 1
+    assert sources[shared]["other_candidate_count"] == 1
+    assert sources[other]["beyond_first_three_candidate_count"] == 1
+    assert impact["missing_reference_source_roots_sha256"] == [missing_root]
+    assert impact["disposition"] == "NO_RELEASE_AUTHORIZED"
+
+    reconstructed: dict[str, dict[str, set[str]]] = {}
+    for source in impact["source_impacts"]:
+        for role, field in (
+            ("planning", "planning_candidate_path_sha256"),
+            ("other", "other_candidate_path_sha256"),
+        ):
+            for candidate_hash in source[field]:
+                reconstructed.setdefault(candidate_hash, {"planning": set(), "other": set()})[
+                    role
+                ].add(source["source_sha256"])
+    for candidate in impact["candidates"]:
+        rebuilt = reconstructed[candidate["candidate_path_sha256"]]
+        assert sorted(rebuilt["planning"]) == candidate["planning_sources_sha256"]
+        assert sorted(rebuilt["other"]) == candidate["other_sources_sha256"]
+    assert b"candidate-a" not in output.read_bytes()
+    assert b"source shared across roles" not in output.read_bytes()
+
+    again = tmp_path / "impact-again.json"
+    assert archive.main(_impact_args(report_path, again)) == 0
+    assert again.read_bytes() == output.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        "duplicate_candidate",
+        "duplicate_source",
+        "bad_partition",
+        "bad_count",
+        "raw_field",
+        "bad_digest",
+        "unknown_uncertainty",
+    ],
+)
+def test_reference_impact_rejects_invalid_or_unmasked_reports(tmp_path: Path, mutate: str) -> None:
+    planning = _impact_sha("planning")
+    other = _impact_sha("other")
+    candidate = _impact_candidate("candidate", planning=[planning], other=[other])
+    report = _impact_report([candidate])
+    if mutate == "duplicate_candidate":
+        report["candidates"].append(json.loads(json.dumps(candidate)))
+        report["candidate_count"] += 1
+    elif mutate == "duplicate_source":
+        report["candidates"][0]["reference_sources_sha256"].append(planning)
+        report["candidates"][0]["reference_source_count"] += 1
+    elif mutate == "bad_partition":
+        report["candidates"][0]["planning_sources_sha256"] = []
+    elif mutate == "bad_count":
+        report["candidate_count"] += 1
+    elif mutate == "raw_field":
+        report["candidates"][0]["raw_path"] = "/private/should-not-appear"
+    elif mutate == "bad_digest":
+        report["candidates"][0]["candidate_path_sha256"] = "not-a-digest"
+    else:
+        report["candidates"][0]["uncertainties"] = ["/private/free-text"]
+        report["candidates"][0]["classification"] = "UNKNOWN"
+    report_path = tmp_path / "report.json"
+    output = tmp_path / "impact.json"
+    archive.write_json(report_path, report)
+    assert archive.main(_impact_args(report_path, output)) == 1
+    assert not output.exists()
+
+
+def test_reference_impact_rejects_duplicate_json_keys_and_existing_output(tmp_path: Path) -> None:
+    report_path = tmp_path / "report.json"
+    output = tmp_path / "impact.json"
+    report_path.write_text('{"scope":"INDEX_ONLY","scope":"HASH_PATHS"}', encoding="utf-8")
+    assert archive.main(_impact_args(report_path, output)) == 1
+    assert not output.exists()
+
+    archive.write_json(report_path, _impact_report([]))
+    output.write_text("retain", encoding="utf-8")
+    assert archive.main(_impact_args(report_path, output)) == 1
+    assert output.read_text(encoding="utf-8") == "retain"
+
+
+def test_reference_impact_rejects_symlink_report_and_detects_midread_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_path = tmp_path / "report.json"
+    output = tmp_path / "impact.json"
+    target = tmp_path / "target.json"
+    archive.write_json(target, _impact_report([]))
+    report_path.symlink_to(target)
+    assert archive.main(_impact_args(report_path, output)) == 1
+    assert not output.exists()
+
+    report_path.unlink()
+    archive.write_json(report_path, _impact_report([]))
+    original_read = os.read
+    changed = False
+
+    def mutate_after_first_read(fd: int, size: int) -> bytes:
+        nonlocal changed
+        result = original_read(fd, size)
+        if not changed:
+            changed = True
+            report_path.write_bytes(report_path.read_bytes() + b" ")
+        return result
+
+    monkeypatch.setattr(archive.os, "read", mutate_after_first_read)
+    assert archive.main(_impact_args(report_path, output)) == 1
+    assert not output.exists()
+
+
+def _write_source_gap_impact(
+    tmp_path: Path,
+    report: dict[str, Any],
+    *,
+    name: str = "masked-impact.json",
+) -> tuple[Path, str, dict[str, Any]]:
+    impact = archive.build_reference_impact(report, _impact_sha("fixed report"))
+    impact_path = tmp_path / name
+    archive.write_json(impact_path, impact)
+    return impact_path, hashlib.sha256(impact_path.read_bytes()).hexdigest(), impact
+
+
+def _source_evidence_entry(
+    source_path_sha256: str,
+    impact: dict[str, Any],
+    candidates: list[str],
+    *,
+    source_content_sha256: str | None = None,
+    observed_at: str = "2026-12-17T10:00:00+08:00",
+) -> dict[str, Any]:
+    return {
+        "source_path_sha256": source_path_sha256,
+        "source_content_sha256": source_content_sha256 or _impact_sha("source content"),
+        "impact_sha256": "pending-impact-sha",
+        "observed_at": observed_at,
+        "scope": impact["scope"],
+        "index_sha256": impact["index_sha256"],
+        "candidate_path_sha256": candidates,
+    }
+
+
+def _source_evidence_args(
+    impact_path: Path,
+    impact_sha256: str,
+    output: Path,
+    *,
+    evidence_path: Path | None = None,
+    evidence_sha256: str | None = None,
+) -> list[str]:
+    args = [
+        "reference-evidence",
+        "--impact",
+        str(impact_path),
+        "--impact-sha256",
+        impact_sha256,
+        "--output",
+        str(output),
+    ]
+    if evidence_path is not None:
+        args.extend(["--evidence", str(evidence_path)])
+    if evidence_sha256 is not None:
+        args.extend(["--evidence-sha256", evidence_sha256])
+    return args
+
+
+def test_reference_evidence_without_proof_reports_pending_shared_sources_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared_a = _impact_sha("shared source a")
+    shared_b = _impact_sha("shared source b")
+    missing_root = _impact_sha("missing root")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[shared_a, shared_b]),
+            _impact_candidate("candidate b", planning=[], other=[shared_a, shared_b]),
+        ],
+        missing_roots=[missing_root],
+    )
+    report["candidates"].reverse()
+    impact_path, impact_sha256, _ = _write_source_gap_impact(tmp_path, report)
+    output = tmp_path / "source-gaps.json"
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("reference-evidence attempted scanning or external access")
+
+    for name in ("collect_reference_matches", "scan_root", "walk_tree", "classify_roots"):
+        monkeypatch.setattr(archive, name, forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr("sqlite3.connect", forbidden)
+    monkeypatch.setattr("socket.socket", forbidden)
+
+    assert archive.main(_source_evidence_args(impact_path, impact_sha256, output)) == 0
+    result = archive.read_json(output)
+    assert result["status"] == "UNKNOWN_SCOPE"
+    assert result["evidence_status"] == "NOT_PROVIDED"
+    assert result["coverage"] == "UNKNOWN"
+    assert result["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert result["missing_reference_source_roots_sha256"] == [missing_root]
+    assert result["counts"]["candidate_count"] == 2
+    assert result["counts"]["reference_association_count"] == 4
+    assert result["counts"]["shared_source_count"] == 2
+    assert result["counts"]["shared_nonplanning_source_count"] == 2
+    assert result["counts"]["pending_shared_source_count"] == 2
+    assert result["counts"]["matched_shared_source_candidate_association_count"] == 0
+    assert {item["source_path_sha256"] for item in result["common_source_gaps"]} == {
+        shared_a,
+        shared_b,
+    }
+    assert all(
+        item["evidence_status"] == "PENDING_EVIDENCE" for item in result["common_source_gaps"]
+    )
+    payload = output.read_bytes()
+    for private_label in (b"candidate a", b"candidate b", b"shared source a", b"shared source b"):
+        assert private_label not in payload
+    assert all(
+        item["candidate_path_sha256"]
+        == sorted([_impact_sha("candidate a"), _impact_sha("candidate b")])
+        for item in result["common_source_gaps"]
+    )
+
+
+def test_reference_evidence_matches_source_ids_and_keeps_partial_gaps_and_hash_roles(
+    tmp_path: Path,
+) -> None:
+    source_a = _impact_sha("source a")
+    source_b = _impact_sha("source b")
+    candidate_a = _impact_sha("candidate a")
+    candidate_b = _impact_sha("candidate b")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source_a, source_b]),
+            _impact_candidate("candidate b", planning=[], other=[source_a, source_b]),
+        ]
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    entries = [
+        _source_evidence_entry(
+            source_a,
+            impact,
+            [candidate_a, candidate_b],
+            source_content_sha256=source_b,
+        ),
+        _source_evidence_entry(source_b, impact, [candidate_a]),
+    ]
+    for entry in entries:
+        entry["impact_sha256"] = impact_sha256
+    evidence_path = tmp_path / "independent-evidence.json"
+    archive.write_json(evidence_path, {"schema_version": 1, "entries": list(reversed(entries))})
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    output = tmp_path / "source-gaps.json"
+
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=evidence_sha256,
+            )
+        )
+        == 0
+    )
+    result = archive.read_json(output)
+    gaps = {item["source_path_sha256"]: item for item in result["common_source_gaps"]}
+    assert result["evidence_status"] == "PENDING"
+    assert result["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert gaps[source_a]["evidence_status"] == "EVIDENCE_ALIGNED"
+    assert gaps[source_a]["missing_candidate_path_sha256"] == []
+    assert gaps[source_b]["evidence_status"] == "PARTIAL_EVIDENCE"
+    assert gaps[source_b]["missing_candidate_path_sha256"] == [candidate_b]
+    assert result["counts"]["matched_shared_source_candidate_association_count"] == 3
+    assert result["counts"]["covered_candidate_count"] == 2
+    evidence_by_path = {item["source_path_sha256"]: item for item in result["evidence_entries"]}
+    assert evidence_by_path[source_a]["source_content_sha256"] == source_b
+    assert evidence_by_path[source_a]["source_path_sha256"] == source_a
+    assert evidence_by_path[source_a]["candidate_path_sha256"] == [candidate_a, candidate_b]
+    assert (
+        result["hash_semantics"]["source_content_sha256"]
+        != result["hash_semantics"]["source_path_sha256"]
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "bad_scope",
+        "missing_timezone",
+        "stale",
+        "different_impact",
+        "different_index",
+        "unknown_source",
+        "candidate_conflict",
+        "duplicate_candidate",
+        "duplicate_source",
+        "bad_content_hash",
+    ],
+)
+def test_reference_evidence_rejects_conflicting_or_stale_rows(
+    tmp_path: Path, mutation: str
+) -> None:
+    source = _impact_sha("source")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source]),
+            _impact_candidate("candidate b", planning=[], other=[source]),
+        ]
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    candidates = sorted(item["candidate_path_sha256"] for item in impact["candidates"])
+    entry = _source_evidence_entry(source, impact, candidates)
+    entry["impact_sha256"] = impact_sha256
+    entries = [entry]
+    if mutation == "bad_scope":
+        entry["scope"] = "FILE_SYSTEM"
+    elif mutation == "missing_timezone":
+        entry["observed_at"] = "2026-12-17T10:00:00"
+    elif mutation == "stale":
+        entry["observed_at"] = "2026-12-17T08:59:59+08:00"
+    elif mutation == "different_impact":
+        entry["impact_sha256"] = _impact_sha("different impact")
+    elif mutation == "different_index":
+        entry["index_sha256"] = _impact_sha("different index")
+    elif mutation == "unknown_source":
+        entry["source_path_sha256"] = _impact_sha("unknown source")
+    elif mutation == "candidate_conflict":
+        entry["candidate_path_sha256"] = sorted([*candidates, _impact_sha("outside")])
+    elif mutation == "duplicate_candidate":
+        entry["candidate_path_sha256"] = [candidates[0], candidates[0]]
+    elif mutation == "duplicate_source":
+        pass
+    else:
+        entry["source_content_sha256"] = "not-a-digest"
+    if mutation == "duplicate_source":
+        entries = [entry]
+        duplicate = dict(entry)
+        entries.append(duplicate)
+    evidence_path = tmp_path / "evidence.json"
+    archive.write_json(evidence_path, {"schema_version": 1, "entries": entries})
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    output = tmp_path / "source-gaps.json"
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=evidence_sha256,
+            )
+        )
+        == 1
+    )
+    assert not output.exists()
+
+
+def test_reference_evidence_rejects_bad_hashes_duplicate_keys_and_existing_output(
+    tmp_path: Path,
+) -> None:
+    source = _impact_sha("source")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source]),
+            _impact_candidate("candidate b", planning=[], other=[source]),
+        ]
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    candidate_hashes = [item["candidate_path_sha256"] for item in impact["candidates"]]
+    entry = _source_evidence_entry(source, impact, candidate_hashes)
+    entry["impact_sha256"] = impact_sha256
+    evidence_path = tmp_path / "evidence.json"
+    archive.write_json(evidence_path, {"schema_version": 1, "entries": [entry]})
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    output = tmp_path / "source-gaps.json"
+
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                _impact_sha("wrong impact bytes"),
+                output,
+            )
+        )
+        == 1
+    )
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=_impact_sha("wrong evidence bytes"),
+            )
+        )
+        == 1
+    )
+    evidence_path.write_text('{"schema_version":1,"entries":[],"entries":[]}', encoding="utf-8")
+    duplicate_evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=duplicate_evidence_sha256,
+            )
+        )
+        == 1
+    )
+
+    archive.write_json(evidence_path, {"schema_version": 1, "entries": [entry]})
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    output.write_text("retain", encoding="utf-8")
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=evidence_sha256,
+            )
+        )
+        == 1
+    )
+    assert output.read_text(encoding="utf-8") == "retain"
+
+
+def test_reference_evidence_rejects_symlink_inputs_and_accepts_reordered_evidence(
+    tmp_path: Path,
+) -> None:
+    source_a = _impact_sha("source a")
+    source_b = _impact_sha("source b")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source_a, source_b]),
+            _impact_candidate("candidate b", planning=[], other=[source_a, source_b]),
+        ]
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    candidates = [item["candidate_path_sha256"] for item in impact["candidates"]]
+    entries: list[dict[str, Any]] = []
+    for source_id in (source_a, source_b):
+        entry = _source_evidence_entry(source_id, impact, list(reversed(candidates)))
+        entry["impact_sha256"] = impact_sha256
+        entries.append(entry)
+    evidence_path = tmp_path / "evidence.json"
+    archive.write_json(evidence_path, {"schema_version": 1, "entries": list(reversed(entries))})
+    evidence_sha256 = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    output = tmp_path / "source-gaps.json"
+
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                output,
+                evidence_path=evidence_path,
+                evidence_sha256=evidence_sha256,
+            )
+        )
+        == 0
+    )
+    result = archive.read_json(output)
+    assert [item["source_path_sha256"] for item in result["evidence_entries"]] == sorted(
+        [source_a, source_b]
+    )
+    assert all(
+        item["candidate_path_sha256"] == sorted(candidates) for item in result["evidence_entries"]
+    )
+
+    link_impact = tmp_path / "impact-link.json"
+    link_impact.symlink_to(impact_path)
+    link_output = tmp_path / "link-output.json"
+    assert archive.main(_source_evidence_args(link_impact, impact_sha256, link_output)) == 1
+    assert not link_output.exists()
+
+    link_evidence = tmp_path / "evidence-link.json"
+    link_evidence.symlink_to(evidence_path)
+    link_output_evidence = tmp_path / "link-output-evidence.json"
+    assert (
+        archive.main(
+            _source_evidence_args(
+                impact_path,
+                impact_sha256,
+                link_output_evidence,
+                evidence_path=link_evidence,
+                evidence_sha256=evidence_sha256,
+            )
+        )
+        == 1
+    )
+    assert not link_output_evidence.exists()
+
+    output_target = tmp_path / "existing-output.json"
+    output_target.write_text("retain", encoding="utf-8")
+    output_link = tmp_path / "output-link.json"
+    output_link.symlink_to(output_target)
+    assert archive.main(_source_evidence_args(impact_path, impact_sha256, output_link)) == 1
+    assert output_target.read_text(encoding="utf-8") == "retain"

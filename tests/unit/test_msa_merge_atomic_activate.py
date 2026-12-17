@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TextIO
+from typing import Any, TextIO
 
 import pytest
 import tools.msa_merge as merge_module
@@ -57,6 +58,93 @@ def _create_database(path: Path, *, lineage: bool) -> None:
             connection.commit()
             connection.execute("BEGIN IMMEDIATE")
             assert install_execution_lineage_schema(connection)
+
+
+def _seed_target_run(
+    path: Path,
+    *,
+    run_id: str,
+    strategy_id: str,
+    execution_version: str,
+) -> None:
+    lottery_type = "DAILY_539"
+    strategy_version = "v1"
+    dataset_identity = f"dataset:{run_id}"
+    target_draw_id = "115000002"
+    manifest = {
+        "run_id": run_id,
+        "lottery_type": lottery_type,
+        "execution_version": execution_version,
+        "target_draw_ids": [target_draw_id],
+        "expected_cells": 1,
+        "strategies": [
+            {
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "execution_version": execution_version,
+            }
+        ],
+    }
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) "
+            "VALUES(?,?,1)",
+            (run_id, json.dumps(manifest, separators=(",", ":"))),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
+            (
+                run_id,
+                lottery_type,
+                target_draw_id,
+                "2026-01-02",
+                "[1,2,3,4,5,6]",
+                "[7]",
+                dataset_identity,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_sources VALUES(?,?,?,?,?,?)",
+            (run_id, dataset_identity, "synthetic", "synthetic://outside", "c" * 64, 0),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                lottery_type,
+                strategy_id,
+                strategy_version,
+                "Outside Stage Strategy",
+                "ONLINE",
+                "REBUILDABLE",
+                "NATIVE_REPLAY",
+                1,
+                1,
+                "UNKNOWN",
+                "synthetic",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+            (
+                f"cell:{run_id}",
+                lottery_type,
+                strategy_id,
+                strategy_version,
+                execution_version,
+                dataset_identity,
+                target_draw_id,
+                "2026-01-02",
+                "COMPLETE",
+                f"result:{run_id}",
+                json.dumps({"source_history_provenance_status": "VERIFIED"}),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+            (run_id, f"cell:{run_id}"),
+        )
 
 
 def _stage(path: Path) -> Path:
@@ -222,6 +310,28 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     def no_recovery_needed(_target: Path, _lease: Path | None = None) -> None:
         return None
 
+    def synthetic_clone(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+
+    original_create_backup = merge_module.create_backup
+
+    def synthetic_backup(
+        current: Path,
+        backup: Path,
+        *,
+        workload_bytes: int,
+        preserve_failed: bool = False,
+        require_clone: bool = False,
+    ) -> merge_module.BackupArtifact:
+        return original_create_backup(
+            current,
+            backup,
+            workload_bytes=workload_bytes,
+            clonefile=synthetic_clone,
+            preserve_failed=preserve_failed,
+            require_clone=require_clone,
+        )
+
     monkeypatch.setattr(merge_module, "check_main_freshness", freshness)
     monkeypatch.setattr(merge_module, "canonical_project_root", project_root)
     monkeypatch.setattr(merge_module, "_registered_backfill_database", registered_database)
@@ -232,6 +342,8 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", scratch_boundary)
     monkeypatch.setattr(merge_module, "draw_upper_bound", selection_end)
     monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_requirement)
+    monkeypatch.setattr(merge_module, "_clonefile", synthetic_clone)
+    monkeypatch.setattr(merge_module, "create_backup", synthetic_backup)
     monkeypatch.setattr(merge_module, "_check_recovery_needed", no_recovery_needed)
     monkeypatch.setattr(
         replay_backfill_store,
@@ -274,6 +386,112 @@ def test_preview_is_read_only_and_shows_import_activation_and_hold_estimates(
         sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file())
         == files_before
     )
+
+
+def test_atomic_preview_uses_apfs_clone_path_without_memory_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    target.chmod(0o444)
+    clone_paths: list[Path] = []
+    memory_connections: list[object] = []
+    original_clone = merge_module._clonefile
+    original_connect = sqlite3.connect
+
+    def track_clone(source_path: Path, destination: Path) -> None:
+        clone_paths.append(destination)
+        original_clone(source_path, destination)
+
+    def track_connect(database: str | Path, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        if database == ":memory:":
+            memory_connections.append(database)
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(merge_module, "_clonefile", track_clone)
+    monkeypatch.setattr(sqlite3, "connect", track_connect)
+
+    assert merge_module.main(["--source", str(source), FLAG, "--clone-target", str(target)]) == 0
+
+    assert not memory_connections
+    assert len(clone_paths) == 1
+    assert clone_paths[0].parent == target.parent
+    assert not clone_paths[0].exists()
+    assert target.stat().st_mode & 0o777 == 0o444
+    assert "Preview only; no database or evidence files were written." in capsys.readouterr().out
+
+
+def test_atomic_preview_cleans_clone_when_import_simulation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+
+    def fail_copy(*_args: object, **_kwargs: object) -> tuple[int, int]:
+        raise RuntimeError("synthetic import failure")
+
+    monkeypatch.setattr(merge_module, "_copy_stage_rows", fail_copy)
+    with pytest.raises(RuntimeError, match="synthetic import failure"):
+        merge_module._preview_atomic_import(
+            source,
+            target,
+            target.parent / "lineage-evidence",
+            selection_bounds={"DAILY_539": 115000102},
+            stage_run_ids={"atomic-run"},
+        )
+
+    assert not list(target.parent.glob(f".{target.name}.atomic-preview-*.sqlite3*"))
+
+
+def test_atomic_preview_refuses_to_fallback_when_clonefile_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+
+    def unavailable(_source: Path, _destination: Path) -> None:
+        raise OSError("synthetic clonefile unavailable")
+
+    monkeypatch.setattr(merge_module, "_clonefile", unavailable)
+    with pytest.raises(OSError, match="synthetic clonefile unavailable"):
+        merge_module._preview_atomic_import(
+            source,
+            target,
+            target.parent / "lineage-evidence",
+            selection_bounds={"DAILY_539": 115000102},
+            stage_run_ids={"atomic-run"},
+        )
+
+    assert not list(target.parent.glob(f".{target.name}.atomic-preview-*.sqlite3*"))
+
+
+def test_atomic_activation_execute_only_records_stage_run_and_reports_outside_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    _seed_target_run(
+        target,
+        run_id="outside-run",
+        strategy_id="outside-strategy",
+        execution_version="outside-exec",
+    )
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 0
+
+    output = capsys.readouterr().out
+    assert "ACTIVATE DAILY_539|atomic-strategy|v1|exec-1|run=atomic-run|" in output
+    assert "PENDING_OUTSIDE_STAGE DAILY_539|outside-strategy|v1|run=outside-run" in output
+    with sqlite3.connect(target) as connection:
+        recorded = connection.execute(
+            "SELECT lottery_type,strategy_id,strategy_version,execution_version "
+            "FROM replay_backfill_execution_lineage"
+        ).fetchall()
+    assert recorded == [("DAILY_539", "atomic-strategy", "v1", "exec-1")]
 
 
 def test_activated_cohort_would_hold_gate_is_preserved(
@@ -337,11 +555,20 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
     original_lock = merge_module._acquire_writer_lock
 
     def count_backup(
-        current: Path, backup: Path, *, workload_bytes: int = 0, preserve_failed: bool = False
+        current: Path,
+        backup: Path,
+        *,
+        workload_bytes: int = 0,
+        preserve_failed: bool = False,
+        require_clone: bool = False,
     ) -> merge_module.BackupArtifact:
         backup_calls.append(backup)
         return original_backup(
-            current, backup, workload_bytes=workload_bytes, preserve_failed=preserve_failed
+            current,
+            backup,
+            workload_bytes=workload_bytes,
+            preserve_failed=preserve_failed,
+            require_clone=require_clone,
         )
 
     @contextmanager

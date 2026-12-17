@@ -546,6 +546,12 @@ def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     assert not (case.database_dir / "backups").exists()
 
 
+def test_existing_chain_extension_mode_is_exclusive_with_chain_creation() -> None:
+    with pytest.raises(SystemExit) as error:
+        merge.main(["--extend-existing-chains", "--chain-multi-version-cohorts"])
+    assert error.value.code == 2
+
+
 def test_non_tty_rejection_runs_before_the_freshness_check(
     monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:

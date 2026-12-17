@@ -1744,13 +1744,10 @@ def _print_extension_plan(plan: ExtensionPlan) -> None:
         for decision in item.decisions
     )
     retires = decision_count - supersedes
-    print(
-        f"Existing-chain extension cohorts: {len(plan.candidates)}; "
-        f"decisions: {decision_count}; SUPERSEDE: {supersedes}; RETIRE: {retires}; "
-        f"skipped: {len(plan.skipped)}"
-    )
     for item in plan.skipped:
-        print(f"SKIPPED {'|'.join(item.cohort_key)}|reason={item.reason}")
+        print(
+            f"SKIPPED {'|'.join(item.cohort_key)}|old_tip=unresolved|reason={item.reason}"
+        )
     for item in plan.candidates:
         cohort = "|".join(item.cohort_key)
         for decision in item.decisions:
@@ -1763,6 +1760,11 @@ def _print_extension_plan(plan: ExtensionPlan) -> None:
                 f"{action} {cohort}|old_tip={item.chain_tip}|"
                 f"outside={decision.execution_version}|reason={decision.reason}"
             )
+    print(
+        f"Existing-chain extension cohorts: {len(plan.candidates)}; "
+        f"decisions: {decision_count}; SUPERSEDE: {supersedes}; RETIRE: {retires}; "
+        f"skipped: {len(plan.skipped)}"
+    )
 
 
 def _commit_lineage_plan[LineagePlan](

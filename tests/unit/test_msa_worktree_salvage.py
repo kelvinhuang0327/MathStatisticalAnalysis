@@ -13,6 +13,8 @@ import pytest
 from tools import msa_delete, msa_stale_clones
 from tools import msa_worktree_salvage as salvage
 
+LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
+
 
 def git(repo: Path, *args: str) -> str:
     result = subprocess.run(
@@ -44,6 +46,32 @@ def write_manifest(root: Path, rows: list[dict[str, object]]) -> Path:
     path = root / "manifest.json"
     path.write_text(json.dumps({"format": 1, "candidates": rows}), encoding="utf-8")
     return path
+
+
+def porcelain_listing(paths: list[Path], locked: dict[Path, str] | None = None) -> bytes:
+    locks = locked or {}
+    records: list[bytes] = []
+    for index, path in enumerate(paths):
+        fields = [
+            b"worktree " + os.fsencode(path),
+            f"HEAD {index:040x}".encode(),
+            f"branch refs/heads/synthetic-{index}".encode(),
+        ]
+        if path in locks:
+            fields.append(b"locked " + os.fsencode(locks[path]))
+        records.append(b"\0".join(fields))
+    return b"\0\0".join(records) + b"\0\0"
+
+
+def fake_worktree_list(monkeypatch: pytest.MonkeyPatch, output: bytes) -> None:
+    original_git = salvage.git
+
+    def fake_git(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            return output
+        return original_git(repo, *args, env=env)
+
+    monkeypatch.setattr(salvage, "git", fake_git)
 
 
 @pytest.fixture
@@ -116,8 +144,7 @@ def test_recent_file_and_fake_lsof(
         calls.append(argv)
         sentinel = next(tmp_path.glob(".msa-lsof-sentinel-*"))
         output = (
-            f"p{os.getpid()}\nf1\nn{sentinel}\n"
-            f"p{os.getpid() + 1}\nf2\nn{tree / 'tracked.txt'}\n"
+            f"p{os.getpid()}\nf1\nn{sentinel}\np{os.getpid() + 1}\nf2\nn{tree / 'tracked.txt'}\n"
         )
         return subprocess.CompletedProcess(argv, 0, output, "")
 
@@ -212,6 +239,7 @@ def test_lsof_missing_binary_and_timeout_are_unknown(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, tree = repos
+
     def missing(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("lsof")
 
@@ -513,6 +541,50 @@ def test_preview_output_matches_pre_refactor_contract(
         "kept": {},
     }
     assert isinstance(observed_at, str)
+
+
+def test_preview_keeps_git_locked_worktree_from_porcelain_output(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    reason = "B649_K20_CCZ_TWO_TIED_PROFILES_R1"
+    fake_worktree_list(monkeypatch, porcelain_listing([repo, tree], {tree: reason}))
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    assessed: list[Path] = []
+
+    def assess_unlocked_source(
+        _runtime: msa_delete.Runtime, checked_tree: Path, **_kwargs: Any
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        assessed.append(checked_tree)
+        if checked_tree == tree:
+            pytest.fail("locked worktree must be kept before candidate assessment")
+        return None, None
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "assess_worktree", assess_unlocked_source)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    result = salvage.preview(runtime)
+
+    assert result["candidates"] == []
+    assert result["kept"] == {str(tree): [f"{LOCKED_REASON_PREFIX}{reason}"]}
+    assert assessed == [repo]
 
 
 def test_existing_protection_applies_to_dirty_worktree(
@@ -834,6 +906,190 @@ def test_execute_removes_only_intersection_after_confirmation(
     assert "兩次核對皆可執行 1 個" in output
 
 
+def test_execute_skips_locked_worktree_and_continues_with_other_candidate(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, locked_tree = repos
+    remaining_tree = tmp_path / ".codex" / "worktrees" / "remaining"
+    remaining_tree.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-b", "task-remaining", str(remaining_tree), "main")
+    (locked_tree / "tracked.txt").write_bytes(b"locked saved change")
+    (remaining_tree / "tracked.txt").write_bytes(b"remaining saved change")
+    locked_item, locked_record = save_candidate(locked_tree, tmp_path / "batch")
+    remaining_item, remaining_record = save_candidate(remaining_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [locked_record, remaining_record])
+    reason = "B649_K20_CCZ_TWO_TIED_PROFILES_R1"
+    fake_worktree_list(
+        monkeypatch,
+        porcelain_listing([repo, locked_tree, remaining_tree], {locked_tree: reason}),
+    )
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [locked_item, remaining_item]}
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    def no_recent_use(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(salvage, "preview", candidate_preview)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    assert salvage.execute(runtime, manifest) == 0
+
+    assert locked_tree.is_dir()
+    assert not remaining_tree.exists()
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "logs" / "salvage.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    locked_record_log = next(record for record in records if record.get("path") == str(locked_tree))
+    assert locked_record_log["result"] == "skipped_locked"
+    assert locked_record_log["reason"] == f"{LOCKED_REASON_PREFIX}{reason}"
+    assert any(
+        record.get("path") == str(remaining_tree) and record.get("result") == "removed"
+        for record in records
+    )
+    assert not any(record.get("event") == "EXECUTE_FAILED" for record in records)
+    assert f"跳過 Git 鎖定工作樹: {locked_tree}; {reason}" in capsys.readouterr().out
+
+
+def test_execute_logs_failure_after_partial_removal(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, first_tree = repos
+    failing_tree = tmp_path / ".codex" / "worktrees" / "failing"
+    failing_tree.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-b", "task-failing", str(failing_tree), "main")
+    (first_tree / "tracked.txt").write_bytes(b"first saved change")
+    (failing_tree / "tracked.txt").write_bytes(b"failing saved change")
+    first_item, first_record = save_candidate(first_tree, tmp_path / "batch")
+    failing_item, failing_record = save_candidate(failing_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [first_record, failing_record])
+    fake_worktree_list(monkeypatch, porcelain_listing([repo, first_tree, failing_tree]))
+    working_git = salvage.git
+
+    def fail_second_removal(source: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+        if args[:2] == ("worktree", "remove") and args[-1] == str(failing_tree):
+            raise RuntimeError("synthetic worktree remove failure")
+        return working_git(source, *args, env=env)
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [first_item, failing_item]}
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    def no_recent_use(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(salvage, "git", fail_second_removal)
+    monkeypatch.setattr(salvage, "preview", candidate_preview)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic worktree remove failure"):
+        salvage.execute(runtime, manifest)
+
+    assert not first_tree.exists()
+    assert failing_tree.is_dir()
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "logs" / "salvage.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    failure = next(record for record in records if record.get("event") == "EXECUTE_FAILED")
+    assert failure["removed_count"] == 1
+    assert failure["failed_path"] == str(failing_tree)
+    assert failure["error"] == "RuntimeError: synthetic worktree remove failure"
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -879,9 +1135,7 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
         def isatty(self) -> bool:
             return True
 
-    def confirmed_batch(
-        _runtime: msa_delete.Runtime, _manifest: Path
-    ) -> salvage.BatchAssessment:
+    def confirmed_batch(_runtime: msa_delete.Runtime, _manifest: Path) -> salvage.BatchAssessment:
         return assessment
 
     def refreshed_protections(
@@ -906,9 +1160,7 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
 
     original_git = salvage.git
 
-    def record_git(
-        source: Path, *args: str, env: dict[str, str] | None = None
-    ) -> bytes:
+    def record_git(source: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
         if args[:2] == ("worktree", "remove"):
             removals.append(list(args))
             return b""
@@ -930,14 +1182,13 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
         if change.startswith("lsof_"):
             monkeypatch.setattr(salvage.os, "getuid", lambda: 501)
             if change == "lsof_open":
-                runner = _lsof_runner(
-                    tmp_path, names=[(os.getpid() + 1, tree / "tracked.txt")]
-                )
+                runner = _lsof_runner(tmp_path, names=[(os.getpid() + 1, tree / "tracked.txt")])
             elif change == "lsof_sentinel":
                 runner = _lsof_runner(tmp_path, names=[], omit_sentinel=True)
             elif change == "lsof_truncated":
                 runner = _lsof_runner(tmp_path, names=[], terminate=False)
             else:
+
                 def timeout(
                     _argv: list[str], **_kwargs: object
                 ) -> subprocess.CompletedProcess[str]:

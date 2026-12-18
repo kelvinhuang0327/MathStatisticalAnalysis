@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -16,7 +20,9 @@ from typing import Any, cast
 _START = re.compile(r"(?<![\w./-])msa_start[ \t]+")
 _DATE_DIR = re.compile(r"(?:\d{8}|\d{4}-\d{2}-\d{2})")
 _CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 _STATUS_LINE = re.compile(r"\bSTATUS\s*[:\uFF1A]\s*(.*)", re.IGNORECASE)
+_MAX_EVIDENCE_BYTES = 1024 * 1024
 
 
 def _valid_date(value: str) -> bool:
@@ -95,7 +101,7 @@ def _parse_invocation(command: str, line_number: int) -> dict[str, Any]:
     index = 1
     while index < len(tokens):
         token = tokens[index]
-        if token == "--check-only" or token.startswith("--check-only\uFF08"):
+        if token == "--check-only" or token.startswith("--check-only\uff08"):
             result["check_only"] = True
             index += 1
             continue
@@ -134,17 +140,30 @@ def _parse_invocation(command: str, line_number: int) -> dict[str, Any]:
     return result
 
 
-def parse_formal_invocations(prompt_text: str) -> list[dict[str, Any]]:
-    """Return actual (non-check-only) msa_start calls found in the prompt."""
+def _parse_invocations(prompt_text: str) -> list[dict[str, Any]]:
+    """Parse msa_start argument lists without interpreting or executing shell syntax."""
     invocations: list[dict[str, Any]] = []
     for line_number, line in enumerate(prompt_text.splitlines(), start=1):
         matches = list(_START.finditer(line))
         for match in matches:
             command = _command_text(line, match.end())
-            invocation = _parse_invocation(command, line_number)
-            if not invocation["check_only"]:
-                invocations.append(invocation)
+            invocations.append(_parse_invocation(command, line_number))
     return invocations
+
+
+def parse_formal_invocations(prompt_text: str) -> list[dict[str, Any]]:
+    """Return actual (non-check-only) msa_start calls found in the prompt."""
+    return [item for item in _parse_invocations(prompt_text) if not item["check_only"]]
+
+
+def parse_preview_invocations(prompt_text: str) -> list[dict[str, Any]]:
+    """Return check-only calls, which are not claims by themselves."""
+    return [item for item in _parse_invocations(prompt_text) if item["check_only"]]
+
+
+def _normalize_goal(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
 
 
 def _date_folder(name: str) -> bool:
@@ -167,7 +186,9 @@ def _owner_records(scratch_root: Path, code: str) -> list[dict[str, Any]]:
             continue
         code_dir = guard_dir / code
         owner_path = code_dir / "owner.json"
-        if code_dir.is_symlink() or not code_dir.is_dir() or not owner_path.exists():
+        if code_dir.is_symlink() or not code_dir.is_dir():
+            continue
+        if not owner_path.exists() and not owner_path.is_symlink():
             continue
         if owner_path.is_symlink() or not owner_path.is_file():
             records.append(
@@ -196,6 +217,57 @@ def _owner_records(scratch_root: Path, code: str) -> list[dict[str, Any]]:
     return records
 
 
+def _owner_matches(owner_record: dict[str, Any], invocation: dict[str, Any]) -> bool:
+    raw_owner = owner_record.get("owner")
+    if not isinstance(raw_owner, dict) or "error" in owner_record:
+        return False
+    owner = cast(dict[str, Any], raw_owner)
+    code = invocation.get("code")
+    goal = invocation.get("goal")
+    branch = invocation.get("branch")
+    if not isinstance(code, str) or not isinstance(goal, str) or not isinstance(branch, str):
+        return False
+    owner_goal = owner.get("goal_normalized")
+    if not isinstance(owner_goal, str):
+        owner_goal = owner.get("goal")
+    if not isinstance(owner_goal, str):
+        owner_goal = owner.get("goal_raw")
+    return (
+        owner.get("code") == code
+        and isinstance(owner_goal, str)
+        and _normalize_goal(owner_goal) == _normalize_goal(goal)
+        and owner.get("branch") == branch
+        and "continued_from" in owner
+        and owner.get("continued_from") == invocation.get("continued_from")
+    )
+
+
+def _claim_evidence(invocation: dict[str, Any], owners: list[dict[str, Any]]) -> dict[str, Any]:
+    if any("error" in owner for owner in owners):
+        return {
+            "status": "UNKNOWN",
+            "basis": [],
+            "reasons": ["owner record is missing, unreadable, or inconsistent"],
+        }
+    matching = [owner for owner in owners if _owner_matches(owner, invocation)]
+    if len(matching) > 1:
+        return {
+            "status": "AMBIGUOUS",
+            "basis": [item["path"] for item in matching],
+            "reasons": [f"multiple exact owner records match ({len(matching)})"],
+        }
+    if matching:
+        return {
+            "status": "CLAIMED",
+            "basis": [matching[0]["path"]],
+            "reasons": ["owner code, goal, branch, and continued_from match"],
+        }
+    reason = "no exact matching owner record"
+    if owners:
+        reason = "owner records exist but code, goal, branch, or continued_from differs"
+    return {"status": "UNCLAIMED", "basis": [], "reasons": [reason]}
+
+
 def _summary_status(path: Path) -> tuple[str | None, str | None, str | None]:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -221,6 +293,280 @@ def _result_status(path: Path) -> tuple[str | None, str | None]:
     if isinstance(value, (str, int, float, bool)):
         return str(value), None
     return None, "result.json status field is not scalar"
+
+
+def _check_exit(check: dict[str, Any], *, require_errors: bool = False) -> bool | None:
+    exit_value = check.get("final_exit", check.get("exit"))
+    if isinstance(exit_value, bool) or not isinstance(exit_value, int):
+        result = check.get("result")
+        if (
+            isinstance(result, str)
+            and re.search(r"\b\d+\s+passed\b", result, re.IGNORECASE)
+            and not re.search(r"\b\d+\s+failed\b", result, re.IGNORECASE)
+        ):
+            exit_value = 0
+    if isinstance(exit_value, int) and not isinstance(exit_value, bool) and exit_value != 0:
+        return False
+    for key in ("failed", "errors"):
+        if key not in check:
+            continue
+        value = check[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        if value > 0:
+            return False
+    if require_errors:
+        errors = check.get("errors")
+        if not isinstance(errors, int) or isinstance(errors, bool):
+            return None
+        if errors != 0:
+            return False
+    if exit_value == 0:
+        return True
+    return None
+
+
+def _acceptance_status(payload: dict[str, Any]) -> tuple[str, list[str]]:
+    acceptance = payload.get("acceptance")
+    if not isinstance(acceptance, dict) or not acceptance:
+        return "UNKNOWN", ["verification.json has no acceptance object"]
+
+    entries = cast(dict[str, Any], acceptance)
+    categories: dict[str, dict[str, Any]] = {}
+    categories_required = (
+        "focused_pytest",
+        "pyright",
+        "ruff_check",
+        "ruff_format_check",
+        "git_diff_check",
+    )
+    for category in categories_required:
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        for key, value in entries.items():
+            matches = (
+                key.startswith("focused_pytest")
+                if category == "focused_pytest"
+                else key == category
+            )
+            if matches and isinstance(value, dict):
+                candidates.append((key, cast(dict[str, Any], value)))
+        if candidates:
+            candidates.sort(key=lambda item: ("final" not in item[0], item[0]))
+            categories[category] = candidates[0][1]
+
+    reasons: list[str] = []
+    if not categories:
+        return "UNKNOWN", ["acceptance object has no recognized check fields"]
+    results: list[bool | None] = []
+    for category in categories_required:
+        check = categories.get(category)
+        if check is None:
+            reasons.append(f"acceptance is missing {category}")
+            results.append(None)
+            continue
+        passed = _check_exit(check, require_errors=category == "pyright")
+        results.append(passed)
+        if passed is False:
+            reasons.append(f"acceptance check failed: {category}")
+        elif passed is None:
+            reasons.append(f"acceptance check is incomplete: {category}")
+    if False in results:
+        return "FAIL", reasons
+    if None in results:
+        return "UNKNOWN", reasons
+    return "PASS", ["all required acceptance fields report success"]
+
+
+def _verification_evidence(
+    path: Path, code: str, prompt_bytes: bytes, content: bytes | None = None
+) -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "source": str(path),
+        "evidence_status": "UNKNOWN",
+        "artifact_status": "PRESENT",
+        "basis": ["verification.json"],
+        "reasons": [],
+    }
+    if path.is_symlink() or not path.is_file():
+        evidence["reasons"] = ["verification.json is not a regular file"]
+        return evidence
+    try:
+        if content is None:
+            if path.stat().st_size > _MAX_EVIDENCE_BYTES:
+                evidence["reasons"] = ["verification.json exceeds the 1 MiB size limit"]
+                return evidence
+            raw = path.read_bytes()
+        else:
+            raw = content
+        payload: Any = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        evidence["reasons"] = [f"verification.json cannot be read: {exc}"]
+        return evidence
+    if not isinstance(payload, dict):
+        evidence["reasons"] = ["verification.json is not a JSON object"]
+        return evidence
+    record = cast(dict[str, Any], payload)
+
+    identities = [record[key] for key in ("task_code", "task_id") if key in record]
+    if not identities:
+        evidence["reasons"].append("verification.json is missing task_code and task_id")
+        identity_status = "UNKNOWN"
+    elif any(not isinstance(value, str) for value in identities):
+        evidence["reasons"].append("verification task identity has an invalid type")
+        identity_status = "UNKNOWN"
+    elif any(_normalize_goal(value) != _normalize_goal(code) for value in identities):
+        evidence["reasons"].append("verification task identity conflicts with the prompt code")
+        identity_status = "AMBIGUOUS"
+    else:
+        identity_status = "PASS"
+
+    prompt_hash = record.get("prompt_sha256")
+    if not isinstance(prompt_hash, str) or not _SHA256.fullmatch(prompt_hash):
+        evidence["reasons"].append("verification.json is missing a usable prompt_sha256")
+        hash_status = "UNKNOWN"
+    elif prompt_hash.lower() != hashlib.sha256(prompt_bytes).hexdigest():
+        evidence["reasons"].append("verification prompt_sha256 does not match this prompt")
+        hash_status = "AMBIGUOUS"
+    else:
+        hash_status = "PASS"
+
+    acceptance_status, acceptance_reasons = _acceptance_status(record)
+    evidence["reasons"].extend(acceptance_reasons)
+    evidence["acceptance_status"] = acceptance_status
+    if "status" in record and isinstance(record["status"], str):
+        evidence["artifact_status"] = record["status"]
+    if "task_code" in record:
+        evidence["task_code"] = record["task_code"]
+    if "task_id" in record:
+        evidence["task_id"] = record["task_id"]
+    if identity_status == "AMBIGUOUS" or hash_status == "AMBIGUOUS":
+        evidence["evidence_status"] = "AMBIGUOUS"
+    elif identity_status == "UNKNOWN" or hash_status == "UNKNOWN" or acceptance_status == "UNKNOWN":
+        evidence["evidence_status"] = "UNKNOWN"
+    else:
+        evidence["evidence_status"] = acceptance_status
+    return evidence
+
+
+def _read_bound_file(path: Path, scratch_root: Path) -> bytes:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"evidence path must be absolute and normalized: {path}")
+    scratch = scratch_root.resolve(strict=True)
+    candidate = Path(os.path.abspath(path))
+    if not candidate.is_relative_to(scratch):
+        raise ValueError(f"evidence path must be beneath {scratch}")
+    if scratch.is_symlink():
+        raise ValueError(".task-data/_scratch must not be a symlink")
+    current = scratch
+    relative = candidate.relative_to(scratch)
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"evidence path contains a symlink: {current}")
+    try:
+        metadata = current.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise ValueError(f"cannot stat evidence file {path}: {exc}") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"evidence path must be a regular file: {path}")
+    if metadata.st_size > _MAX_EVIDENCE_BYTES:
+        raise ValueError(f"evidence file exceeds the 1 MiB size limit: {path}")
+    try:
+        content = current.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read evidence file {path}: {exc}") from exc
+    if len(content) > _MAX_EVIDENCE_BYTES:
+        raise ValueError(f"evidence file exceeds the 1 MiB size limit: {path}")
+    return content
+
+
+def parse_evidence_bindings(
+    raw_paths: list[str], raw_hashes: list[str], scratch_root: Path
+) -> dict[str, dict[str, Any]]:
+    paths: dict[str, Path] = {}
+    hashes: dict[str, str] = {}
+    for raw in raw_paths:
+        code, separator, value = raw.partition("=")
+        if not separator or not _CODE.fullmatch(code) or not value:
+            raise ValueError("--evidence must use CODE=VALUE syntax")
+        if code in paths:
+            raise ValueError(f"duplicate --evidence key: {code}")
+        path = Path(value)
+        if not path.is_absolute():
+            raise ValueError(f"--evidence path must be absolute: {value}")
+        paths[code] = path
+    for raw in raw_hashes:
+        code, separator, value = raw.partition("=")
+        if not separator or not _CODE.fullmatch(code) or not value:
+            raise ValueError("--evidence-sha256 must use CODE=VALUE syntax")
+        if code in hashes:
+            raise ValueError(f"duplicate --evidence-sha256 key: {code}")
+        if not _SHA256.fullmatch(value):
+            raise ValueError(f"--evidence-sha256 must be a 64-digit SHA-256: {code}")
+        hashes[code] = value.lower()
+    if paths.keys() != hashes.keys():
+        missing_hash = sorted(paths.keys() - hashes.keys())
+        missing_path = sorted(hashes.keys() - paths.keys())
+        raise ValueError(
+            "evidence path/hash keys differ; "
+            f"missing hashes={missing_hash}, missing paths={missing_path}"
+        )
+    bindings: dict[str, dict[str, Any]] = {}
+    for code, path in paths.items():
+        content = _read_bound_file(path, scratch_root)
+        digest = hashlib.sha256(content).hexdigest()
+        expected = hashes[code]
+        if digest != expected:
+            raise ValueError(
+                f"evidence SHA-256 drift for {code}: expected {expected}, got {digest}"
+            )
+        bindings[code] = {"path": path, "sha256": digest, "content": content}
+    return bindings
+
+
+def _explicit_evidence(binding: dict[str, Any], code: str, prompt_bytes: bytes) -> dict[str, Any]:
+    path = cast(Path, binding["path"])
+    content = cast(bytes, binding["content"])
+    digest = cast(str, binding["sha256"])
+    try:
+        payload: Any = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, dict):
+        record = cast(dict[str, Any], payload)
+        if any(key in record for key in ("task_code", "task_id", "prompt_sha256", "acceptance")):
+            evidence = _verification_evidence(path, code, prompt_bytes, content=content)
+            evidence["external_sha256"] = digest
+            evidence["basis"].append("external SHA-256 matches")
+            return evidence
+    artifact_status = "PRESENT"
+    if isinstance(payload, dict):
+        raw_status = cast(dict[str, Any], payload).get("status")
+        if isinstance(raw_status, str):
+            artifact_status = raw_status
+    return {
+        "source": str(path),
+        "evidence_status": "UNKNOWN",
+        "artifact_status": artifact_status,
+        "external_sha256": digest,
+        "basis": ["explicit code-to-path binding", "external SHA-256 matches"],
+        "reasons": [
+            "artifact is present, but it has no matching task identity, "
+            "prompt hash, and acceptance record"
+        ],
+    }
+
+
+def _aggregate_evidence(items: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    if not items:
+        return "UNKNOWN", ["no local output or explicit evidence was found"]
+    statuses = [item.get("evidence_status") for item in items]
+    reasons = [reason for item in items for reason in item.get("reasons", [])]
+    if len(items) > 1:
+        return "AMBIGUOUS", [f"multiple evidence items found ({len(items)})", *reasons]
+    if statuses[0] in {"PASS", "FAIL", "UNKNOWN", "AMBIGUOUS"}:
+        return cast(str, statuses[0]), reasons
+    return "UNKNOWN", [*reasons, "evidence status is not recognized"]
 
 
 def _output_folders(scratch_root: Path, code: str) -> list[dict[str, Any]]:
@@ -259,9 +605,38 @@ def _output_folders(scratch_root: Path, code: str) -> list[dict[str, Any]]:
     return folders
 
 
-def _gh_record(
-    invocation: dict[str, Any], project_root: Path, check_gh: bool
-) -> dict[str, Any]:
+def _output_evidence(
+    scratch_root: Path,
+    code: str,
+    outputs: list[dict[str, Any]],
+    prompt_bytes: bytes,
+) -> list[dict[str, Any]]:
+    evidence: list[dict[str, Any]] = []
+    for output in outputs:
+        output_dir = Path(cast(str, output["path"]))
+        verification = output_dir / "verification.json"
+        if verification.exists() or verification.is_symlink():
+            evidence.append(_verification_evidence(verification, code, prompt_bytes))
+        else:
+            basis = ["output directory exists"]
+            if output.get("status_source") is not None:
+                basis.append(cast(str, output["status_source"]))
+            evidence.append(
+                {
+                    "source": str(output_dir),
+                    "evidence_status": "UNKNOWN",
+                    "artifact_status": output.get("status") or "PRESENT",
+                    "basis": basis,
+                    "reasons": [
+                        "legacy summary.md/result.json remains the output status; "
+                        "no verification.json acceptance was validated"
+                    ],
+                }
+            )
+    return evidence
+
+
+def _gh_record(invocation: dict[str, Any], project_root: Path, check_gh: bool) -> dict[str, Any]:
     if not check_gh:
         return {"status": "NOT_CHECKED", "prs": []}
     pr = invocation.get("pr")
@@ -338,6 +713,7 @@ def _status_for(
     owners: list[dict[str, Any]],
     outputs: list[dict[str, Any]],
     gh: dict[str, Any],
+    claim_status: str,
 ) -> tuple[str, list[str]]:
     reasons = list(invocation.get("parse_errors", []))
     ambiguous = bool(reasons)
@@ -375,32 +751,131 @@ def _status_for(
             return "PR_MERGED", reasons
     if outputs:
         return "OUTPUT_PRESENT", reasons
-    if owners:
+    if claim_status == "CLAIMED":
         return "CLAIMED_NO_OUTPUT", reasons
     return "UNCLAIMED", reasons
 
 
-def analyze_prompt(prompt_path: Path, scratch_root: Path, check_gh: bool = False) -> dict[str, Any]:
+def analyze_prompt(
+    prompt_path: Path,
+    scratch_root: Path,
+    check_gh: bool = False,
+    evidence_bindings: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Analyze one prompt and all exact-code matches below the scratch root."""
     try:
-        text = prompt_path.read_text(encoding="utf-8", errors="replace")
+        prompt_bytes = prompt_path.read_bytes()
     except OSError as exc:
         raise ValueError(f"cannot read prompt {prompt_path}: {exc}") from exc
+    text = prompt_bytes.decode("utf-8", errors="replace")
     invocations = parse_formal_invocations(text)
+    previews = parse_preview_invocations(text)
     project_root = scratch_root.parent.parent
+    discovery_invocations = invocations if invocations else previews
+    evidence_items: list[dict[str, Any]] = []
     for invocation in invocations:
         code = invocation.get("code")
         if isinstance(code, str) and _CODE.fullmatch(code):
             owners = _owner_records(scratch_root, code)
             outputs = _output_folders(scratch_root, code)
+            output_evidence = _output_evidence(scratch_root, code, outputs, prompt_bytes)
         else:
             owners = []
             outputs = []
+            output_evidence = []
         gh = _gh_record(invocation, project_root, check_gh)
+        claim = _claim_evidence(invocation, owners)
         invocation["owners"] = owners
         invocation["output_folders"] = outputs
         invocation["gh"] = gh
-        invocation["status"], invocation["reasons"] = _status_for(invocation, owners, outputs, gh)
+        invocation["status"], invocation["reasons"] = _status_for(
+            invocation, owners, outputs, gh, claim["status"]
+        )
+        invocation["claim"] = claim
+        invocation["evidence"] = output_evidence
+        invocation["evidence_status"], invocation["evidence_reasons"] = _aggregate_evidence(
+            output_evidence
+        )
+        evidence_items.extend(output_evidence)
+
+    if not invocations:
+        for preview in previews:
+            code = preview.get("code")
+            if isinstance(code, str) and _CODE.fullmatch(code):
+                owners = _owner_records(scratch_root, code)
+                outputs = _output_folders(scratch_root, code)
+                output_evidence = _output_evidence(scratch_root, code, outputs, prompt_bytes)
+            else:
+                owners = []
+                output_evidence = []
+            preview["owners"] = owners
+            preview["claim"] = _claim_evidence(preview, owners)
+            preview["evidence"] = output_evidence
+            preview["evidence_status"], preview["evidence_reasons"] = _aggregate_evidence(
+                output_evidence
+            )
+            evidence_items.extend(output_evidence)
+
+    if len(invocations) > 1:
+        claim_status = "AMBIGUOUS"
+        claim_basis: list[str] = []
+        claim_reasons = [f"multiple formal msa_start calls found ({len(invocations)})"]
+    elif invocations:
+        claim = invocations[0]["claim"]
+        claim_status = claim["status"]
+        claim_basis = claim["basis"]
+        claim_reasons = claim["reasons"]
+    elif len(previews) > 1:
+        claim_status = "AMBIGUOUS"
+        claim_basis = []
+        claim_reasons = [
+            f"multiple check-only calls found ({len(previews)}); preview is not a claim"
+        ]
+    elif previews:
+        preview = previews[0]
+        code = preview.get("code")
+        identity_complete = (
+            isinstance(code, str)
+            and bool(_CODE.fullmatch(code))
+            and isinstance(preview.get("goal"), str)
+            and isinstance(preview.get("branch"), str)
+            and preview.get("check_only") is True
+        )
+        claim = preview["claim"]
+        if identity_complete:
+            claim_status = claim["status"]
+            claim_basis = claim["basis"]
+            claim_reasons = claim["reasons"]
+        else:
+            claim_status = claim["status"]
+            claim_basis = []
+            claim_reasons = ["check-only invocation lacks a complete unique claim identity"]
+            claim_reasons.extend(claim["reasons"])
+    else:
+        claim_status = "UNCLAIMED"
+        claim_basis = []
+        claim_reasons = ["no formal invocation or complete check-only claim candidate found"]
+
+    explicit_evidence: dict[str, Any] | None = None
+    code_candidates = [item.get("code") for item in discovery_invocations]
+    code_candidates = [code for code in code_candidates if isinstance(code, str)]
+    if evidence_bindings and len(set(code_candidates)) == 1:
+        code = code_candidates[0]
+        binding = evidence_bindings.get(code)
+        if binding is not None:
+            explicit_evidence = _explicit_evidence(binding, code, prompt_bytes)
+            evidence_items.append(explicit_evidence)
+    elif evidence_bindings and len(set(code_candidates)) > 1:
+        evidence_items.append(
+            {
+                "evidence_status": "AMBIGUOUS",
+                "basis": [],
+                "reasons": [
+                    "prompt has multiple codes; explicit evidence cannot be bound uniquely"
+                ],
+            }
+        )
+    evidence_status, evidence_reasons = _aggregate_evidence(evidence_items)
     reasons: list[str] = []
     if len(invocations) > 1:
         status_value = "AMBIGUOUS"
@@ -408,6 +883,15 @@ def analyze_prompt(prompt_path: Path, scratch_root: Path, check_gh: bool = False
     elif invocations:
         status_value = invocations[0]["status"]
         reasons.extend(invocations[0]["reasons"])
+    elif previews and claim_status == "CLAIMED":
+        status_value = "OUTPUT_PRESENT" if evidence_items else "CLAIMED_NO_OUTPUT"
+        reasons.append("matching owner record confirms the unique check-only task identity")
+    elif previews and claim_status == "AMBIGUOUS":
+        status_value = "AMBIGUOUS"
+        reasons.extend(claim_reasons)
+    elif explicit_evidence is not None:
+        status_value = "OUTPUT_PRESENT"
+        reasons.append("explicitly bound artifact exists; execution acceptance remains separate")
     else:
         status_value = "UNCLAIMED"
         reasons.append("no formal msa_start call found; check-only calls are excluded")
@@ -420,6 +904,13 @@ def analyze_prompt(prompt_path: Path, scratch_root: Path, check_gh: bool = False
         "status": status_value,
         "reasons": reasons,
         "invocations": invocations,
+        "preview_invocations": previews,
+        "claim_status": claim_status,
+        "claim_basis": claim_basis,
+        "claim_reasons": claim_reasons,
+        "evidence_status": evidence_status,
+        "evidence": evidence_items,
+        "evidence_reasons": evidence_reasons,
     }
 
 
@@ -440,9 +931,9 @@ def _field_values(invocations: list[dict[str, Any]], key: str) -> Any:
 
 def render_markdown(results: list[dict[str, Any]]) -> str:
     rows = [
-        "| Prompt | Code | Goal | Branch | PR requested | Continue of | Status | Owners | "
-        "Outputs / status | GH PRs | Reasons |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Prompt | Code | Goal | Branch | PR requested | Continue of | Status | Claim | "
+        "Evidence | Owners | Outputs / status | GH PRs | Reasons |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for result in results:
         invocations = result["invocations"]
@@ -483,6 +974,11 @@ def render_markdown(results: list[dict[str, Any]]) -> str:
             _field_values(invocations, "pr"),
             _field_values(invocations, "continued_from"),
             result["status"],
+            result.get("claim_status"),
+            {
+                "status": result.get("evidence_status"),
+                "items": result.get("evidence", []),
+            },
             owners,
             outputs,
             gh_results,
@@ -490,6 +986,27 @@ def render_markdown(results: list[dict[str, Any]]) -> str:
         ]
         rows.append("| " + " | ".join(_markdown_cell(value) for value in values) + " |")
     return "\n".join(rows) + "\n"
+
+
+def _compact_result(result: dict[str, Any]) -> dict[str, Any]:
+    invocations = result["invocations"] or result.get("preview_invocations", [])
+    codes = [item.get("code") for item in invocations if item.get("code") is not None]
+    code: Any = codes[0] if len(codes) == 1 else codes or None
+    evidence = [
+        {
+            "status": item.get("evidence_status"),
+            "artifact_status": item.get("artifact_status"),
+        }
+        for item in result.get("evidence", [])
+    ]
+    reasons = list(result.get("claim_reasons", []))
+    reasons.extend(result.get("evidence_reasons", []))
+    return {
+        "code": code,
+        "claim": result.get("claim_status"),
+        "evidence": {"status": result.get("evidence_status"), "items": evidence},
+        "reason": reasons,
+    }
 
 
 def _collect_inputs(raw_paths: list[str]) -> tuple[list[Path], Path]:
@@ -530,6 +1047,25 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("inputs", nargs="+", help="next-round folder or explicit .txt prompt(s)")
     parser.add_argument("--gh", action="store_true", help="look up PRs with gh")
     parser.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="print only code, claim, evidence, and reason as JSON",
+    )
+    parser.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="CODE=PATH",
+        help="bind one code to an absolute file beneath .task-data/_scratch",
+    )
+    parser.add_argument(
+        "--evidence-sha256",
+        action="append",
+        default=[],
+        metavar="CODE=SHA256",
+        help="pin the SHA-256 for the matching --evidence binding",
+    )
     parser.add_argument("--out", type=Path, help="write the report beneath .task-data/_scratch")
     return parser
 
@@ -539,11 +1075,30 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         prompts, scratch_root = _collect_inputs(args.inputs)
-        results = [analyze_prompt(prompt, scratch_root, check_gh=args.gh) for prompt in prompts]
+        evidence_bindings = parse_evidence_bindings(
+            args.evidence, args.evidence_sha256, scratch_root
+        )
+        results = [
+            analyze_prompt(
+                prompt,
+                scratch_root,
+                check_gh=args.gh,
+                evidence_bindings=evidence_bindings,
+            )
+            for prompt in prompts
+        ]
         # Normalize the payload before rendering or writing JSON-derived values.
         results = json.loads(json.dumps(results, ensure_ascii=False, allow_nan=False))
         content = (
-            json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            json.dumps(
+                [_compact_result(item) for item in results],
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n"
+            if args.compact
+            else json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
             if args.json
             else render_markdown(results)
         )

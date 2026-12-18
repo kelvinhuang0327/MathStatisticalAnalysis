@@ -392,6 +392,7 @@ def verify_untracked_archive(
         archive_file.seek(0)
         gzip_stream = gzip.GzipFile(fileobj=archive_file, mode="rb")
         limited = _LimitedReader(gzip_stream, MAX_ARCHIVE_EXPANDED_BYTES)
+        trailing_nonzero = False
         try:
             with tarfile.open(fileobj=cast(Any, limited), mode="r|") as archive:
                 for member in archive:
@@ -530,10 +531,24 @@ def verify_untracked_archive(
                 ):
                     # Saved symlink identity consists only of the target-text digest.
                     summary["matched_files"] += 1
-            while limited.read(64 * 1024):
-                pass
+            # tarfile's stream reader can prefetch bytes beyond the terminator;
+            # inspect its buffer before draining the underlying limited reader.
+            stream_buffer = getattr(archive.fileobj, "buf", None)
+            stream_position = archive.fileobj.tell()
+            if (
+                not isinstance(stream_buffer, bytes)
+                or stream_position != archive.offset + tarfile.BLOCKSIZE
+                or len(stream_buffer) < tarfile.BLOCKSIZE
+                or any(stream_buffer[: tarfile.BLOCKSIZE])
+            ):
+                raise RehearsalError("ARCHIVE_TERMINATOR_MISSING")
+            trailing_nonzero = any(stream_buffer[tarfile.BLOCKSIZE :])
+            while chunk := limited.read(64 * 1024):
+                trailing_nonzero = trailing_nonzero or any(chunk)
             summary["decompressed_bytes"] = limited.total
             summary["stream_complete"] = True
+            if trailing_nonzero:
+                reasons.add("TRAILING_ARCHIVE_DATA")
         except RehearsalError as exc:
             reasons.add(exc.code)
         except (OSError, EOFError, gzip.BadGzipFile, tarfile.TarError, zlib.error):

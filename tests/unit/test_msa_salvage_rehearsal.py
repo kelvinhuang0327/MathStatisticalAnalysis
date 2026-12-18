@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -352,6 +353,18 @@ def _make_archive_fixture(
     return meta_path, sha256(meta_bytes), archive_path
 
 
+def _replace_fixture_archive(
+    fixture: tuple[Path, str, Path], archive_bytes: bytes
+) -> tuple[Path, str, Path]:
+    meta_path, _, archive_path = fixture
+    archive_path.write_bytes(archive_bytes)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["artifacts"]["untracked.tar.gz"] = sha256(archive_bytes)
+    meta_bytes = (json.dumps(meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    meta_path.write_bytes(meta_bytes)
+    return meta_path, sha256(meta_bytes), archive_path
+
+
 def _verify_fixture(fixture: tuple[Path, str, Path]) -> dict[str, Any]:
     meta_path, meta_sha, archive_path = fixture
     return verify_untracked_archive(meta_path, meta_sha, archive_path)
@@ -408,6 +421,104 @@ def test_untracked_archive_verifies_empty_tar_in_memory(
     assert result["extraction"] == "NOT_PERFORMED"
     assert result["stream_complete"] is True
     assert not (tmp_path / "restore").exists()
+
+
+def test_untracked_archive_rejects_nonzero_tail_buffered_after_tar_end(tmp_path: Path) -> None:
+    fixture = _make_archive_fixture(tmp_path, [])
+    _, _, archive_path = fixture
+    payload = gzip.decompress(archive_path.read_bytes())
+    fixture = _replace_fixture_archive(fixture, gzip.compress(payload + b"\x01", mtime=0))
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "HOLD"
+    assert "TRAILING_ARCHIVE_DATA" in result["reason_codes"]
+    assert result["stream_complete"] is True
+
+
+def test_untracked_archive_rejects_nonzero_tail_after_multiple_zero_blocks(
+    tmp_path: Path,
+) -> None:
+    fixture = _make_archive_fixture(tmp_path, [])
+    _, _, archive_path = fixture
+    payload = gzip.decompress(archive_path.read_bytes())
+    fixture = _replace_fixture_archive(
+        fixture, gzip.compress(payload + (b"\x00" * (20 * 1024)) + b"tail", mtime=0)
+    )
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "HOLD"
+    assert "TRAILING_ARCHIVE_DATA" in result["reason_codes"]
+    assert result["stream_complete"] is True
+
+
+def test_untracked_archive_rejects_concatenated_gzip_tar_payload(tmp_path: Path) -> None:
+    fixture = _make_archive_fixture(tmp_path, [{"kind": "file", "name": "first", "data": b"a"}])
+    _, _, archive_path = fixture
+    first_tar = gzip.decompress(archive_path.read_bytes())
+    second = tmp_path / "second.tar.gz"
+    _write_synthetic_tar(second, [{"kind": "file", "name": "second", "data": b"b"}])
+    second_tar = gzip.decompress(second.read_bytes())
+    fixture = _replace_fixture_archive(
+        fixture, gzip.compress(first_tar, mtime=0) + gzip.compress(second_tar, mtime=0)
+    )
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "HOLD"
+    assert "TRAILING_ARCHIVE_DATA" in result["reason_codes"]
+    assert result["stream_complete"] is True
+
+
+def test_untracked_archive_rejects_missing_tar_terminator_in_valid_gzip(tmp_path: Path) -> None:
+    fixture = _make_archive_fixture(tmp_path, [{"kind": "file", "name": "first", "data": b"a"}])
+    _, _, archive_path = fixture
+    payload = gzip.decompress(archive_path.read_bytes())
+    fixture = _replace_fixture_archive(fixture, gzip.compress(payload[:1024], mtime=0))
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "HOLD"
+    assert "ARCHIVE_TERMINATOR_MISSING" in result["reason_codes"]
+    assert result["stream_complete"] is False
+
+
+def test_untracked_archive_rejects_bad_gzip_crc(tmp_path: Path) -> None:
+    fixture = _make_archive_fixture(tmp_path, [{"kind": "file", "name": "first", "data": b"a"}])
+    _, _, archive_path = fixture
+    corrupted = bytearray(archive_path.read_bytes())
+    corrupted[-8] ^= 1
+    fixture = _replace_fixture_archive(fixture, bytes(corrupted))
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "HOLD"
+    assert "ARCHIVE_STREAM_INVALID" in result["reason_codes"]
+    assert result["stream_complete"] is False
+
+
+def test_untracked_archive_accepts_zero_padding_and_pax_long_path(tmp_path: Path) -> None:
+    name = "segment/" + ("long-name-" * 12) + "file.txt"
+    fixture = _make_archive_fixture(
+        tmp_path,
+        [
+            {"kind": "file", "name": name, "data": b"ok"},
+            {"kind": "file", "name": "full-zero-block.bin", "data": b"\x00" * 512},
+        ],
+    )
+    _, _, archive_path = fixture
+    payload = gzip.decompress(archive_path.read_bytes())
+    fixture = _replace_fixture_archive(
+        fixture, gzip.compress(payload + (b"\x00" * (20 * 1024)), mtime=0)
+    )
+
+    result = _verify_fixture(fixture)
+
+    assert result["status"] == "PASS"
+    assert result["archive_members"] == 2
+    assert result["matched_files"] == 2
+    assert result["stream_complete"] is True
 
 
 def test_untracked_archive_verifies_binary_and_executable_mode(tmp_path: Path) -> None:

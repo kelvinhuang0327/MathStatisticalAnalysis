@@ -88,6 +88,7 @@ def _report(
     statuses: dict[str, str] | None = None,
     include_identities: bool = False,
     include_blockers: bool = False,
+    include_conflict_fields: bool = False,
 ) -> dict[str, object]:
     _install_inventory(monkeypatch, identities, statuses=statuses)
     return coverage._lottery_report(
@@ -99,6 +100,7 @@ def _report(
         all_exclusions=exclusions,
         include_identities=include_identities,
         include_blockers=include_blockers,
+        include_conflict_fields=include_conflict_fields,
     )
 
 
@@ -146,6 +148,122 @@ def test_same_group_with_conflicting_values_is_not_arbitrarily_selected(
     assert result["conflicting_groups"] == 1
     assert result["conflicting_rows"] == 2
     assert cast(dict[str, int], result["denominator_dispositions"])["CONFLICTING"] == 1
+
+
+def test_conflicting_fields_are_opt_in_sorted_and_do_not_change_disposition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        _row("conflict", registered=True, rank=1, successes=1, evaluated=10),
+        _row("conflict", registered=False, rank=2, successes=2, evaluated=20),
+    ]
+    default = _report(monkeypatch, [("conflict", "v1")], rows, include_identities=True)
+    detailed = _report(
+        monkeypatch,
+        [("conflict", "v1")],
+        rows,
+        include_identities=True,
+        include_conflict_fields=True,
+    )
+    reversed_rows = _report(
+        monkeypatch,
+        [("conflict", "v1")],
+        list(reversed(rows)),
+        include_identities=True,
+        include_conflict_fields=True,
+    )
+
+    default_row = cast(list[dict[str, object]], default["identity_dispositions"])[0]
+    detail_row = cast(list[dict[str, object]], detailed["identity_dispositions"])[0]
+    reverse_row = cast(list[dict[str, object]], reversed_rows["identity_dispositions"])[0]
+    assert "conflicting_groups" not in default_row
+    assert detail_row["disposition"] == default_row["disposition"] == "CONFLICTING"
+    assert detail_row["failure_reasons"] == default_row["failure_reasons"]
+    assert (
+        detail_row["conflicting_groups"]
+        == reverse_row["conflicting_groups"]
+        == [
+            {
+                "execution_version": "exec-v1",
+                "dataset_identity": "dataset-v1",
+                "run_id": "run-v1",
+                "row_count": 2,
+                "differing_fields": ["registered", "rank", "evaluated", "successes"],
+            }
+        ]
+    )
+    encoded = json.dumps(detail_row["conflicting_groups"])
+    assert '"rate"' not in encoded
+    assert "payload" not in encoded
+
+
+def test_conflicting_fields_ignore_duplicates_and_keep_distinct_runs_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        _row("multi"),
+        _row("multi"),
+        _row("multi", successes=2, rate=0.2),
+        _row("multi", execution="exec-v2", dataset="dataset-v2", run_id="run-v2"),
+    ]
+    result = _report(
+        monkeypatch,
+        [("multi", "v1")],
+        rows,
+        include_identities=True,
+        include_conflict_fields=True,
+    )
+    detail = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+
+    assert result["duplicate_groups"] == 1
+    assert result["conflicting_groups"] == 1
+    assert detail["valid_result_group_count"] == 1
+    assert detail["conflicting_groups"] == [
+        {
+            "execution_version": "exec-v1",
+            "dataset_identity": "dataset-v1",
+            "run_id": "run-v1",
+            "row_count": 3,
+            "differing_fields": ["rate", "successes"],
+        }
+    ]
+
+
+def test_conflicting_fields_are_empty_for_empty_snapshot_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _report(
+        monkeypatch,
+        [("empty", "v1")],
+        [],
+        include_identities=True,
+        include_conflict_fields=True,
+    )
+    detail = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+
+    assert detail["disposition"] == "NO_SNAPSHOT_ROW"
+    assert detail["conflicting_groups"] == []
+
+
+def test_conflicting_fields_preserve_missing_and_null_signature_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing = _row("same-null")
+    missing.pop("ranking_exclusion_reason")
+    explicit_null = _row("same-null")
+    result = _report(
+        monkeypatch,
+        [("same-null", "v1")],
+        [missing, explicit_null],
+        include_identities=True,
+        include_conflict_fields=True,
+    )
+    detail = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+
+    assert result["conflicting_groups"] == 0
+    assert result["duplicate_groups"] == 1
+    assert detail["disposition"] == "INVALID_OR_INCOMPLETE"
+    assert detail["conflicting_groups"] == []
 
 
 def test_multiple_distinct_result_groups_count_the_identity_once(
@@ -359,7 +477,7 @@ def test_cli_identity_flag_is_opt_in(
 ) -> None:
     snapshot_path = tmp_path / "snapshot.json"
     snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
-    include_values: list[bool] = []
+    include_values: list[tuple[bool, bool, bool]] = []
 
     def fake_build_report(
         _snapshot: dict[str, object],
@@ -368,22 +486,54 @@ def test_cli_identity_flag_is_opt_in(
         *,
         include_identities: bool = False,
         include_blockers: bool = False,
+        include_conflict_fields: bool = False,
     ) -> dict[str, object]:
-        include_values.append(include_identities)
-        return {"include_identities": include_identities, "include_blockers": include_blockers}
+        include_values.append((include_identities, include_blockers, include_conflict_fields))
+        return {
+            "include_identities": include_identities,
+            "include_blockers": include_blockers,
+            "include_conflict_fields": include_conflict_fields,
+        }
 
     monkeypatch.setattr(coverage, "build_report", fake_build_report)
     assert coverage.main(["--snapshot", str(snapshot_path)]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "include_identities": False,
         "include_blockers": False,
+        "include_conflict_fields": False,
     }
     assert coverage.main(["--snapshot", str(snapshot_path), "--include-identities"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "include_identities": True,
         "include_blockers": False,
+        "include_conflict_fields": False,
     }
-    assert include_values == [False, True]
+    assert (
+        coverage.main(
+            ["--snapshot", str(snapshot_path), "--include-identities", "--include-conflict-fields"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "include_identities": True,
+        "include_blockers": False,
+        "include_conflict_fields": True,
+    }
+    assert include_values == [(False, False, False), (True, False, False), (True, False, True)]
+
+
+def test_conflict_fields_require_identity_output(
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
+
+    with pytest.raises(SystemExit) as error:
+        coverage.main(["--snapshot", str(snapshot_path), "--include-conflict-fields"])
+
+    assert error.value.code == 2
+    assert "--include-conflict-fields requires --include-identities" in capsys.readouterr().err
 
 
 def test_blocker_details_are_opt_in_and_codes_are_allowlisted(
@@ -487,9 +637,7 @@ def test_cutoff_unknown_is_exact_allowlisted_and_near_codes_are_redacted(
         list[dict[str, object]],
         cast(dict[str, object], by_id["near-code"]["blockers"])["reason_counts"],
     )
-    assert near_counts == [
-        {"code": "UNKNOWN", "raw_row_count": 1, "identified_group_count": 1}
-    ]
+    assert near_counts == [{"code": "UNKNOWN", "raw_row_count": 1, "identified_group_count": 1}]
 
     encoded = json.dumps(result)
     assert "CUTOFF_UNKNOWN_DETAIL" not in encoded

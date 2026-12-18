@@ -48,6 +48,7 @@ REQUIRED_FIELDS = (
     "ranking_exclusion_reason",
 )
 GROUP_FIELDS = ("execution_version", "dataset_identity", "run_id")
+SIGNATURE_FIELDS = (*REQUIRED_FIELDS, *GROUP_FIELDS)
 VALID_EPSILON = 1e-9
 BLOCKER_CODES = frozenset(
     {
@@ -287,6 +288,33 @@ def _blocker_diagnostics(rows: Sequence[ParsedRow]) -> dict[str, object]:
     }
 
 
+def _conflicting_group_diagnostics(
+    grouped_rows: Mapping[GroupKey, Sequence[ParsedRow]],
+) -> list[dict[str, object]]:
+    """Report differing signature field names without exposing their values."""
+    conflicts: list[dict[str, object]] = []
+    for key, group_rows in sorted(
+        grouped_rows.items(), key=lambda item: tuple(str(value) for value in item[0])
+    ):
+        if len({row.signature for row in group_rows}) <= 1:
+            continue
+        differing_fields = [
+            field
+            for index, field in enumerate(SIGNATURE_FIELDS)
+            if len({row.signature[index] for row in group_rows}) > 1
+        ]
+        conflicts.append(
+            {
+                "execution_version": key[0],
+                "dataset_identity": key[1],
+                "run_id": key[2],
+                "row_count": len(group_rows),
+                "differing_fields": differing_fields,
+            }
+        )
+    return conflicts
+
+
 def _parse_row(lottery: str, window: str, raw: object) -> ParsedRow | str:
     if not isinstance(raw, dict):
         return "MALFORMED_ROW"
@@ -307,7 +335,7 @@ def _parse_row(lottery: str, window: str, raw: object) -> ParsedRow | str:
         group_values.append(cast(str | int | None, value))
     signature = tuple(
         json.dumps(row.get(field), sort_keys=True, separators=(",", ":"))
-        for field in (*REQUIRED_FIELDS, *GROUP_FIELDS)
+        for field in SIGNATURE_FIELDS
     )
     blocker_codes, unclassified_blocker = _blocker_evidence(row)
     return ParsedRow(
@@ -356,6 +384,7 @@ def _lottery_report(
     all_exclusions: tuple[Exclusion, ...],
     include_identities: bool = False,
     include_blockers: bool = False,
+    include_conflict_fields: bool = False,
 ) -> dict[str, object]:
     lottery_type = LotteryType(lottery)
     bindings, account_values = native_strategy_inventory(lottery_type)
@@ -490,6 +519,8 @@ def _lottery_report(
                 identity_row["blockers"] = _blocker_diagnostics(
                     tuple(row for group_rows in identity_groups.values() for row in group_rows)
                 )
+            if include_conflict_fields:
+                identity_row["conflicting_groups"] = _conflicting_group_diagnostics(identity_groups)
             identity_rows.append(identity_row)
 
     bound_ids_by_id: dict[str, set[str]] = defaultdict(set)
@@ -579,9 +610,12 @@ def build_report(
     *,
     include_identities: bool = False,
     include_blockers: bool = False,
+    include_conflict_fields: bool = False,
 ) -> dict[str, object]:
     """Build aggregate coverage; optionally add stable per-binding dispositions."""
     parsed_exclusions = parse_exclusions(exclusions)
+    if include_conflict_fields and not include_identities:
+        raise ValueError("--include-conflict-fields requires --include-identities")
     rows_by_lottery, missing = _read_full_rows(dict(snapshot))
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -602,6 +636,7 @@ def build_report(
             all_exclusions=parsed_exclusions,
             include_identities=include_identities,
             include_blockers=include_blockers,
+            include_conflict_fields=include_conflict_fields,
         )
     totals: Counter[str] = Counter()
     for result in results.values():
@@ -652,9 +687,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="include recognized blocker reason codes; requires --include-identities",
     )
+    parser.add_argument(
+        "--include-conflict-fields",
+        action="store_true",
+        help="include per-group conflicting signature field names; requires --include-identities",
+    )
     args = parser.parse_args(argv)
     if args.include_blockers and not args.include_identities:
         parser.error("--include-blockers requires --include-identities")
+    if args.include_conflict_fields and not args.include_identities:
+        parser.error("--include-conflict-fields requires --include-identities")
     try:
         raw_bytes = args.snapshot.read_bytes()
         raw_snapshot = json.loads(raw_bytes)
@@ -667,6 +709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclusions,
             include_identities=args.include_identities,
             include_blockers=args.include_blockers,
+            include_conflict_fields=args.include_conflict_fields,
         )
     except (
         OSError,

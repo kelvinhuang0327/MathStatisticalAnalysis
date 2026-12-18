@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -75,6 +76,9 @@ WORKTREE_REMOVE_SECONDS_PER_FILE = 1
 WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
 COMMAND_TIMEOUT_RETURN_CODE = 124
 PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
+_PARSE_CACHE_MAX_ENTRIES = 256
+_PARSE_CACHE_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+_PARSE_CACHE_MAX_INPUT_BYTES = 64 * 1024
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -335,9 +339,7 @@ def _capture_file_sha256(path: Path) -> str | None:
 
 def _capture_execution_guard(runtime: Runtime) -> ExecutionGuardSnapshot:
     return ExecutionGuardSnapshot(
-        delete_script_sha256=_capture_file_sha256(
-            runtime.repo / "tools/msa_delete.py"
-        ),
+        delete_script_sha256=_capture_file_sha256(runtime.repo / "tools/msa_delete.py"),
         scratch_clone_guard_sha256=_capture_file_sha256(
             runtime.repo / "tools/msa_scratch_clone_guard.py"
         ),
@@ -346,9 +348,7 @@ def _capture_execution_guard(runtime: Runtime) -> ExecutionGuardSnapshot:
     )
 
 
-def _runtime_git_is_ancestor(
-    runtime: Runtime, ancestor: str, descendant: str
-) -> bool | None:
+def _runtime_git_is_ancestor(runtime: Runtime, ancestor: str, descendant: str) -> bool | None:
     checkout = runtime.main_checkout or runtime.repo
     runner = runtime.command_runner or _default_command_runner
     result = runner(
@@ -436,9 +436,7 @@ def _recheck_execution_guard(
     if initial.main_head is None or current.main_head is None:
         reasons.append("無法讀取主 checkout 的 HEAD")
     elif head_advanced:
-        ancestor_status = _runtime_git_is_ancestor(
-            runtime, initial.main_head, current.main_head
-        )
+        ancestor_status = _runtime_git_is_ancestor(runtime, initial.main_head, current.main_head)
         if ancestor_status is False:
             reasons.append("目前 HEAD 不是預覽時 HEAD 的後代")
         elif ancestor_status is None:
@@ -496,6 +494,7 @@ def _holder_sidecars_for_target(
         sidecars.add(Path(f"{path}{_HOLDER_JSON_SUFFIX}"))
 
     if path.is_dir() and not path.is_symlink():
+
         def on_walk_error(error: OSError) -> None:
             errors.append(str(error))
 
@@ -516,10 +515,7 @@ def _holder_sidecars_for_target(
 def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
     sidecars, scan_errors = _holder_sidecars_for_target(path)
     if scan_errors:
-        return (
-            "無法完整掃描目標目錄內的 APFS 複本 holder；fail closed："
-            + "；".join(scan_errors)
-        )
+        return "無法完整掃描目標目錄內的 APFS 複本 holder；fail closed：" + "；".join(scan_errors)
 
     scratch_root = (manager.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
     lease_root = scratch_root / "space-leases"
@@ -531,10 +527,7 @@ def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
                 space_lease_root=lease_root,
             )
         except Exception as exc:
-            return (
-                f"無法判斷 holder {sidecar} 的存活狀態；fail closed："
-                f"{type(exc).__name__}: {exc}"
-            )
+            return f"無法判斷 holder {sidecar} 的存活狀態；fail closed：{type(exc).__name__}: {exc}"
         if liveness.status == "RELEASED":
             continue
         if liveness.status == "ORPHAN" and not liveness.errors:
@@ -548,9 +541,7 @@ def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
                 if source in {"pid", "owner_pid"}:
                     evidence_parts.append(f"{source} PID={evidence.get('pid', '未知')}")
                 elif source == "run_guard":
-                    evidence_parts.append(
-                        f"run-guard={evidence.get('holder_code', holder)}"
-                    )
+                    evidence_parts.append(f"run-guard={evidence.get('holder_code', holder)}")
                 elif source == "space_lease":
                     evidence_parts.append(f"lease={evidence.get('holder', holder)}")
                 else:
@@ -622,6 +613,55 @@ class DeleteManager:
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
+        # Cache only successful pure path-text parses. All source reads and
+        # time-sensitive checks still run for every target and execution recheck.
+        self._path_parse_cache: OrderedDict[tuple[str, bytes, str], tuple[Path, ...]] = (
+            OrderedDict()
+        )
+        self._path_parse_cache_bytes = 0
+        self._path_parse_cache_hits = 0
+        self._path_parse_cache_misses = 0
+        self._path_parse_cache_bypasses = 0
+
+    def _cached_path_references(self, source_kind: str, raw: bytes) -> tuple[Path, ...]:
+        """Reuse parsing only when the exact successfully read bytes match."""
+        if len(raw) > _PARSE_CACHE_MAX_INPUT_BYTES:
+            self._path_parse_cache_bypasses += 1
+            return tuple(_paths_in_text(raw.decode("utf-8"), self.runtime.home))
+
+        home_key = str(self.runtime.home)
+        key = (source_kind, raw, home_key)
+        cached = self._path_parse_cache.get(key)
+        if cached is not None:
+            self._path_parse_cache.move_to_end(key)
+            self._path_parse_cache_hits += 1
+            return cached
+
+        self._path_parse_cache_misses += 1
+        parsed = tuple(_paths_in_text(raw.decode("utf-8"), self.runtime.home))
+        entry_bytes = (
+            len(source_kind.encode("utf-8"))
+            + len(raw)
+            + len(home_key.encode("utf-8"))
+            + sum(len(str(path).encode("utf-8")) for path in parsed)
+        )
+        if entry_bytes <= _PARSE_CACHE_MAX_TOTAL_BYTES:
+            self._path_parse_cache[key] = parsed
+            self._path_parse_cache_bytes += entry_bytes
+            while (
+                len(self._path_parse_cache) > _PARSE_CACHE_MAX_ENTRIES
+                or self._path_parse_cache_bytes > _PARSE_CACHE_MAX_TOTAL_BYTES
+            ):
+                old_key, old_value = self._path_parse_cache.popitem(last=False)
+                self._path_parse_cache_bytes -= (
+                    len(old_key[0].encode("utf-8"))
+                    + len(old_key[1])
+                    + len(old_key[2].encode("utf-8"))
+                    + sum(len(str(path).encode("utf-8")) for path in old_value)
+                )
+        else:
+            self._path_parse_cache_bypasses += 1
+        return parsed
 
     def _reset_batch_snapshot(self) -> None:
         self._batch_protections = None
@@ -699,18 +739,22 @@ class DeleteManager:
                         non_containers.setdefault(alias, index)
             self._batch_path_index = descendants, non_containers
         descendants, non_containers = self._batch_path_index
-        matches: list[int] = []
+        first_match = len(snapshot.paths)
         for alias in _path_aliases(path):
-            if alias in descendants:
-                matches.append(descendants[alias])
+            descendant_match = descendants.get(alias)
+            if descendant_match is not None and descendant_match < first_match:
+                first_match = descendant_match
+                if first_match == 0:
+                    return snapshot.paths[0]
             for parent in (alias, *alias.parents):
-                if parent in non_containers:
-                    matches.append(non_containers[parent])
-        return snapshot.paths[min(matches)] if matches else None
+                non_container_match = non_containers.get(parent)
+                if non_container_match is not None and non_container_match < first_match:
+                    first_match = non_container_match
+                    if first_match == 0:
+                        return snapshot.paths[0]
+        return snapshot.paths[first_match] if first_match < len(snapshot.paths) else None
 
-    def cache_recent_use_assessment(
-        self, target: str, assessment: RecentUseAssessment
-    ) -> None:
+    def cache_recent_use_assessment(self, target: str, assessment: RecentUseAssessment) -> None:
         key = str(_lexical_absolute(Path(target).expanduser()))
         self.recent_use_assessments[key] = assessment
 
@@ -721,9 +765,7 @@ class DeleteManager:
         now_ns: int | None = None,
         refresh: bool = False,
     ) -> None:
-        normalized = {
-            str(_lexical_absolute(Path(target).expanduser())) for target in targets
-        }
+        normalized = {str(_lexical_absolute(Path(target).expanduser())) for target in targets}
         if refresh:
             self.recent_conversation_paths.clear()
             self._recent_conversation_targets.clear()
@@ -757,10 +799,7 @@ class DeleteManager:
                     for target_alias in target_aliases
                     for root_alias in _path_aliases(root)
                 ):
-                    return (
-                        f"目標位於 {source} 讀取範圍；"
-                        "純檔案預覽拒絕讀取目標內容。"
-                    )
+                    return f"目標位於 {source} 讀取範圍；純檔案預覽拒絕讀取目標內容。"
             return None
 
         roots = self._files_only_scan_roots
@@ -797,26 +836,18 @@ class DeleteManager:
                 except FileNotFoundError:
                     continue
                 except (OSError, ValueError) as exc:
-                    self._files_only_scan_roots_error = (
-                        f"無法檢查 {source} 路徑：{exc}"
-                    )
+                    self._files_only_scan_roots_error = f"無法檢查 {source} 路徑：{exc}"
                     return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
                 if not stat.S_ISDIR(source_info.st_mode):
-                    self._files_only_scan_roots_error = (
-                        f"保護掃描來源不是一般目錄：{source_root}"
-                    )
+                    self._files_only_scan_roots_error = f"保護掃描來源不是一般目錄：{source_root}"
                     return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
 
             try:
-                protected_info = _lstat_without_symlink_components(
-                    self.runtime.protected_file
-                )
+                protected_info = _lstat_without_symlink_components(self.runtime.protected_file)
             except FileNotFoundError:
                 protected_info = None
             except (OSError, ValueError) as exc:
-                self._files_only_scan_roots_error = (
-                    f"無法安全檢查保護清單：{exc}"
-                )
+                self._files_only_scan_roots_error = f"無法安全檢查保護清單：{exc}"
                 return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
             if protected_info is not None and (
                 not stat.S_ISREG(protected_info.st_mode) or protected_info.st_nlink != 1
@@ -826,36 +857,25 @@ class DeleteManager:
                 )
                 return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
 
-            locations_path = (
-                main_checkout / "data/databases/database-locations.json"
-            )
+            locations_path = main_checkout / "data/databases/database-locations.json"
             try:
                 locations_info = _lstat_without_symlink_components(locations_path)
-                if (
-                    not stat.S_ISREG(locations_info.st_mode)
-                    or locations_info.st_nlink != 1
-                ):
+                if not stat.S_ISREG(locations_info.st_mode) or locations_info.st_nlink != 1:
                     self._files_only_scan_roots_error = (
                         f"資料庫保護映射不是唯一的一般檔案：{locations_path}"
                     )
                     return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
-                locations_payload: object = json.loads(
-                    locations_path.read_text(encoding="utf-8")
-                )
+                locations_payload: object = json.loads(locations_path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 locations_payload = None
             except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
-                self._files_only_scan_roots_error = (
-                    f"無法確認資料庫保護映射讀取路徑：{exc}"
-                )
+                self._files_only_scan_roots_error = f"無法確認資料庫保護映射讀取路徑：{exc}"
                 return self._files_only_scan_roots_error
 
             map_path: Path | None = None
             if locations_payload is not None:
                 if not _is_string_keyed_dict(locations_payload):
-                    self._files_only_scan_roots_error = (
-                        f"資料庫保護映射格式無效：{locations_path}"
-                    )
+                    self._files_only_scan_roots_error = f"資料庫保護映射格式無效：{locations_path}"
                     return self._files_only_scan_roots_error
                 map_reference = locations_payload.get("source_to_target_map")
                 if not isinstance(map_reference, str) or not map_reference:
@@ -878,9 +898,7 @@ class DeleteManager:
                 try:
                     map_info = _lstat_without_symlink_components(map_path)
                 except (OSError, ValueError) as exc:
-                    self._files_only_scan_roots_error = (
-                        f"無法安全檢查資料庫映射檔：{exc}"
-                    )
+                    self._files_only_scan_roots_error = f"無法安全檢查資料庫映射檔：{exc}"
                     return "無法安全確認保護掃描來源：" + self._files_only_scan_roots_error
                 if not stat.S_ISREG(map_info.st_mode) or map_info.st_nlink != 1:
                     self._files_only_scan_roots_error = (
@@ -912,9 +930,7 @@ class DeleteManager:
                     self._files_only_scan_aliases_error = str(exc)
                     return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
                 if not stat.S_ISDIR(source_info.st_mode):
-                    self._files_only_scan_aliases_error = (
-                        f"不是一般目錄：{source_root}"
-                    )
+                    self._files_only_scan_aliases_error = f"不是一般目錄：{source_root}"
                     return "無法安全確認保護掃描連結：" + self._files_only_scan_aliases_error
                 pending = [source_root]
                 try:
@@ -957,9 +973,7 @@ class DeleteManager:
                     raw_path = line.removeprefix("worktree ")
                     worktree_path = Path(raw_path)
                     if not worktree_path.is_absolute():
-                        self._files_only_worktree_error = (
-                            f"worktree 路徑不是絕對路徑：{raw_path}"
-                        )
+                        self._files_only_worktree_error = f"worktree 路徑不是絕對路徑：{raw_path}"
                         return "無法確認 worktree 路徑：" + self._files_only_worktree_error
                     parsed.append(worktree_path)
             if not parsed:
@@ -982,9 +996,7 @@ class DeleteManager:
                 for target_alias in target_aliases
                 for root_alias in root_aliases
             ):
-                return (
-                    f"目標位於 Git worktree {root}；純檔案預覽不讀取 worktree 檔案狀態。"
-                )
+                return f"目標位於 Git worktree {root}；純檔案預覽不讀取 worktree 檔案狀態。"
         return None
 
     def record(
@@ -1037,10 +1049,15 @@ class DeleteManager:
                 size_bytes=decision.size_bytes,
                 reason="--execute 拒絕：stdin 不是互動終端，無法確認。",
             )
-        elif execute and decision.allowed and decision.action in {
-            "trash_file",
-            "trash_directory",
-        }:
+        elif (
+            execute
+            and decision.allowed
+            and decision.action
+            in {
+                "trash_file",
+                "trash_directory",
+            }
+        ):
             trash_error = _trash_write_preflight(self.runtime.trash)
             if trash_error:
                 decision = Decision(
@@ -1070,10 +1087,7 @@ class DeleteManager:
                 path=decision.path,
                 action=decision.action,
                 size_bytes=decision.size_bytes,
-                reason=(
-                    f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；"
-                    "沒有變更目標。"
-                ),
+                reason=(f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有變更目標。"),
             )
             self._print_result(expired, output_stream)
             return self._record(expired, "CONFIRMATION_TIMED_OUT")
@@ -1089,9 +1103,7 @@ class DeleteManager:
             self._print_result(declined, output_stream)
             return self._record(declined, "CONFIRMATION_DECLINED")
 
-        guard_recheck = _recheck_execution_guard(
-            self.runtime, execution_guard, output_stream
-        )
+        guard_recheck = _recheck_execution_guard(self.runtime, execution_guard, output_stream)
         if guard_recheck.reason is not None:
             stale = Decision(
                 allowed=False,
@@ -1160,8 +1172,7 @@ class DeleteManager:
         if (
             self._batch_cache_enabled
             and self._batch_protections is not None
-            and time.monotonic() - self._batch_snapshot_at
-            >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+            and time.monotonic() - self._batch_snapshot_at >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
         ):
             self._reset_batch_snapshot()
         if not target or "\n" in target or "\r" in target:
@@ -1232,9 +1243,7 @@ class DeleteManager:
         if holder_reason:
             return Decision(False, target, path, "none", size_bytes, holder_reason)
 
-        scratch_root = (
-            self.runtime.main_checkout or CANONICAL_REPO
-        ) / ".task-data" / "_scratch"
+        scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
         changed_reason = files_only_changed()
         if changed_reason:
             return Decision(False, target, path, "none", size_bytes, changed_reason)
@@ -1492,8 +1501,7 @@ class DeleteManager:
         if self._batch_cache_enabled:
             if (
                 self._batch_protections is None
-                or time.monotonic() - self._batch_snapshot_at
-                >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+                or time.monotonic() - self._batch_snapshot_at >= PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
             ):
                 self._reset_batch_snapshot()
                 self._batch_protections = self._collect_shared_protections()
@@ -1598,9 +1606,7 @@ class DeleteManager:
                 except (json.JSONDecodeError, ValueError) as exc:
                     snapshot.gh_error = f"回傳格式無效：{exc}"
 
-    def _database_map_references(
-        self, main_checkout_aliases: set[Path]
-    ) -> list[ProtectedPath]:
+    def _database_map_references(self, main_checkout_aliases: set[Path]) -> list[ProtectedPath]:
         main_checkout = self.runtime.main_checkout or CANONICAL_REPO
         locations_path = main_checkout / "data/databases/database-locations.json"
         try:
@@ -1684,7 +1690,8 @@ class DeleteManager:
         for output_line in result.stdout.splitlines():
             pieces = output_line.split(":", 2)
             content = pieces[2] if len(pieces) == 3 else output_line
-            for value in _paths_in_text(content, self.runtime.home):
+            source_kind = "product:worktree" if ref is None else f"product:ref:{ref}"
+            for value in self._cached_path_references(source_kind, content.encode("utf-8")):
                 is_container = _is_container_reference(value, main_checkout_aliases)
                 paths.append(ProtectedPath(value, source_name, container=is_container))
         return paths
@@ -1724,7 +1731,9 @@ class DeleteManager:
                             f"LaunchAgent plist {plist_path}",
                         )
                     )
-                for referenced in _paths_in_text(text_value, self.runtime.home):
+                for referenced in self._cached_path_references(
+                    "launchd-string", text_value.encode("utf-8")
+                ):
                     paths.append(ProtectedPath(referenced, f"LaunchAgent plist {plist_path}"))
         return paths, labels
 
@@ -1740,7 +1749,9 @@ class DeleteManager:
                 tokens = shlex.split(line, comments=True)
             except ValueError as exc:
                 raise RuntimeError(f"crontab 第 {line_number} 行無法解析：{exc}") from exc
-            referenced_paths = _paths_in_text(line, self.runtime.home)
+            referenced_paths = list(
+                self._cached_path_references("crontab-line", line.encode("utf-8"))
+            )
             for token in tokens:
                 if token.startswith(("/", "~/")):
                     referenced_paths.append(_path_from_reference(token, self.runtime.home))
@@ -1815,8 +1826,7 @@ class DeleteManager:
                 )
                 continue
             dirty = any(
-                not _is_ignored_regenerable_cache_entry(line)
-                for line in status.stdout.splitlines()
+                not _is_ignored_regenerable_cache_entry(line) for line in status.stdout.splitlines()
             )
             unpushed, push_error = self._has_unpushed_commits(path)
             worktrees.append(
@@ -1949,9 +1959,7 @@ class DeleteManager:
             "action": decision.action,
             "reason": decision.reason,
             "size_bytes": decision.size_bytes,
-            "private_size_bytes": self.private_sizes.get(
-                decision.target, PrivateSize(None)
-            ).bytes,
+            "private_size_bytes": self.private_sizes.get(decision.target, PrivateSize(None)).bytes,
         }
         if self.main_head_advanced and self.execution_guard is not None:
             record["main_head_preview"] = self.execution_guard.main_head or ""
@@ -2012,9 +2020,7 @@ def _command_error(result: subprocess.CompletedProcess[str]) -> str:
     return detail or f"exit code {result.returncode}"
 
 
-def _worktree_list_status(
-    result: subprocess.CompletedProcess[str], target: Path
-) -> str:
+def _worktree_list_status(result: subprocess.CompletedProcess[str], target: Path) -> str:
     if result.returncode != 0:
         return f"查詢失敗：{_command_error(result)}"
     for block in result.stdout.strip().split("\n\n"):
@@ -2158,9 +2164,7 @@ def _find_merge_pending_markers(
                 candidate, topdown=True, onerror=on_walk_error, followlinks=False
             ):
                 directories[:] = sorted(
-                    name
-                    for name in directories
-                    if not (Path(root) / name).is_symlink()
+                    name for name in directories if not (Path(root) / name).is_symlink()
                 )
                 if _MERGE_PENDING_NAME in files:
                     marker = Path(root) / _MERGE_PENDING_NAME
@@ -2390,8 +2394,7 @@ def _merge_pending_guard(
         if exception_error is None:
             return None, None
         return (
-            f"含待合併暫存庫：{markers[0]}；"
-            f"msa-pytest 暫存資料夾例外條件不符：{exception_error}",
+            f"含待合併暫存庫：{markers[0]}；msa-pytest 暫存資料夾例外條件不符：{exception_error}",
             None,
         )
 
@@ -2403,9 +2406,7 @@ def _merge_pending_guard(
         stage_records[marker] = (stage_db, stage_sha256)
 
     main_checkout = (
-        runtime.main_checkout
-        if runtime and runtime.main_checkout
-        else scratch_root.parent.parent
+        runtime.main_checkout if runtime and runtime.main_checkout else scratch_root.parent.parent
     )
     changelog_path = main_checkout / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
     changelog_hashes, _ = _load_changelog_stage_hashes(changelog_path)
@@ -2483,9 +2484,7 @@ def _pytest_temp_merge_pending_exception_error(
         return "目標不是一般資料夾。"
 
     runner = runtime.command_runner or _default_command_runner
-    temp_result = runner(
-        ["getconf", "DARWIN_USER_TEMP_DIR"], cwd=runtime.repo, timeout=30
-    )
+    temp_result = runner(["getconf", "DARWIN_USER_TEMP_DIR"], cwd=runtime.repo, timeout=30)
     temp_values = temp_result.stdout.strip().splitlines()
     if temp_result.returncode != 0 or temp_result.stderr.strip() or len(temp_values) != 1:
         detail = temp_result.stderr.strip() or "getconf 沒有回傳單一暫存根目錄。"
@@ -2509,9 +2508,7 @@ def _pytest_temp_merge_pending_exception_error(
     lsof = shutil.which("lsof")
     if lsof is None:
         return "找不到 lsof，無法確認資料夾內沒有開啟中的檔案。"
-    lsof_result = runner(
-        [lsof, "-nP", "+D", str(target_real)], cwd=runtime.repo, timeout=60
-    )
+    lsof_result = runner([lsof, "-nP", "+D", str(target_real)], cwd=runtime.repo, timeout=60)
     if lsof_result.stdout.strip():
         return "lsof 發現資料夾內有開啟中的檔案。"
     if lsof_result.returncode not in {0, 1} or lsof_result.stderr.strip():
@@ -2541,9 +2538,7 @@ def _is_container_reference(path: Path, main_checkout_aliases: set[Path]) -> boo
     external_worktree_container_aliases = {
         alias
         for checkout_alias in main_checkout_aliases
-        for alias in _path_aliases(
-            checkout_alias.parent / ".worktrees" / checkout_alias.name
-        )
+        for alias in _path_aliases(checkout_alias.parent / ".worktrees" / checkout_alias.name)
     }
     if _path_aliases(path) & external_worktree_container_aliases:
         return True
@@ -2577,9 +2572,7 @@ def _trash_write_preflight(trash: Path) -> str | None:
             info = trash.lstat()
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise OSError("Trash 不是一般目錄。")
-        descriptor, raw_probe_path = tempfile.mkstemp(
-            prefix=".msa-delete-preflight-", dir=trash
-        )
+        descriptor, raw_probe_path = tempfile.mkstemp(prefix=".msa-delete-preflight-", dir=trash)
         probe_path = Path(raw_probe_path)
         os.close(descriptor)
         descriptor = None
@@ -2661,13 +2654,22 @@ def measure_private_size(path: Path) -> PrivateSize:
             info = current.lstat()
             if info.st_dev not in devices:
                 volume_target = current.parent if stat.S_ISLNK(info.st_mode) else current
-                volume = subprocess.run(
-                    ["df", "-k", str(volume_target)],
-                    capture_output=True, text=True, check=True, timeout=30,
-                ).stdout.splitlines()[-1].split()[0]
+                volume = (
+                    subprocess.run(
+                        ["df", "-k", str(volume_target)],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    .stdout.splitlines()[-1]
+                    .split()[0]
+                )
                 result = subprocess.run(
                     ["diskutil", "info", "-plist", volume],
-                    capture_output=True, check=True, timeout=30,
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
                 )
                 details = plistlib.loads(result.stdout)
                 filesystem = str(details.get("FilesystemType", "")).casefold()
@@ -2767,9 +2769,7 @@ def _files_only_target_snapshot(path: Path) -> FilesOnlyTargetSnapshot:
     )
 
 
-def _files_only_list_path(
-    path: Path, runtime: Runtime
-) -> tuple[Path, os.stat_result]:
+def _files_only_list_path(path: Path, runtime: Runtime) -> tuple[Path, os.stat_result]:
     raw_path = os.fspath(path)
     if not path.is_absolute():
         raise ValueError("純檔案預覽的清單必須使用絕對路徑。")
@@ -2985,9 +2985,7 @@ def _recent_conversation_path_matches(
     manager: DeleteManager, targets: set[str], *, now_ns: int
 ) -> tuple[set[str], str | None]:
     cutoff_ns = now_ns - _RECENT_CONVERSATION_WINDOW_NS
-    target_paths = {
-        _lexical_absolute(Path(target).expanduser()): target for target in targets
-    }
+    target_paths = {_lexical_absolute(Path(target).expanduser()): target for target in targets}
     recent_codex_files: list[Path] = []
     recent_claude_files: list[Path] = []
     walk_errors: list[str] = []
@@ -2997,9 +2995,7 @@ def _recent_conversation_path_matches(
 
     codex_root = manager.runtime.home / ".codex/sessions"
     if codex_root.is_dir():
-        for current, directories, filenames in os.walk(
-            codex_root, onerror=on_walk_error
-        ):
+        for current, directories, filenames in os.walk(codex_root, onerror=on_walk_error):
             directories.sort()
             recent_codex_files.extend(
                 Path(current) / filename
@@ -3010,18 +3006,14 @@ def _recent_conversation_path_matches(
     claude_root = manager.runtime.home / ".claude/projects"
     if claude_root.is_dir():
         try:
-            project_directories = sorted(
-                path for path in claude_root.iterdir() if path.is_dir()
-            )
+            project_directories = sorted(path for path in claude_root.iterdir() if path.is_dir())
         except OSError as exc:
             walk_errors.append(f"{claude_root}: {exc}")
             project_directories = []
         for project_directory in project_directories:
             try:
                 recent_claude_files.extend(
-                    path
-                    for path in project_directory.iterdir()
-                    if path.name.endswith(".jsonl")
+                    path for path in project_directory.iterdir() if path.name.endswith(".jsonl")
                 )
             except OSError as exc:
                 walk_errors.append(f"{project_directory}: {exc}")
@@ -3144,9 +3136,7 @@ def assess_recent_use(
             cwd=git_root,
         )
         if gitdir_result.returncode != 0:
-            errors.append(
-                f"無法解析 {git_root} 的 gitdir：{_command_error(gitdir_result)}"
-            )
+            errors.append(f"無法解析 {git_root} 的 gitdir：{_command_error(gitdir_result)}")
             continue
         gitdir = Path(gitdir_result.stdout.strip())
         if not gitdir.is_absolute():
@@ -3167,14 +3157,12 @@ def assess_recent_use(
                 errors.append(f"無法讀取 {metadata_path} 時間：{exc}")
                 continue
             if modified_ns >= cutoff_ns:
-                modified_at = datetime.fromtimestamp(
-                    modified_ns / 1_000_000_000, UTC
-                ).isoformat(timespec="seconds")
+                modified_at = datetime.fromtimestamp(modified_ns / 1_000_000_000, UTC).isoformat(
+                    timespec="seconds"
+                )
                 recent_head_paths.append(f"{relative} ({modified_at})")
         if recent_head_paths:
-            signals.append(
-                f"(a) {root_label} gitdir " + ", ".join(recent_head_paths)
-            )
+            signals.append(f"(a) {root_label} gitdir " + ", ".join(recent_head_paths))
 
         commit_result = manager.run_command(
             ["git", "-C", str(git_root), "log", "-1", "--format=%ct"],
@@ -3182,8 +3170,7 @@ def assess_recent_use(
         )
         if commit_result.returncode != 0:
             errors.append(
-                f"無法讀取 {git_root} 最後一次 commit 時間："
-                + _command_error(commit_result)
+                f"無法讀取 {git_root} 最後一次 commit 時間：" + _command_error(commit_result)
             )
         else:
             try:
@@ -3192,9 +3179,9 @@ def assess_recent_use(
                 errors.append(f"{git_root} 最後一次 commit 時間格式無效。")
             else:
                 if commit_ns >= cutoff_ns:
-                    commit_at = datetime.fromtimestamp(
-                        commit_ns / 1_000_000_000, UTC
-                    ).isoformat(timespec="seconds")
+                    commit_at = datetime.fromtimestamp(commit_ns / 1_000_000_000, UTC).isoformat(
+                        timespec="seconds"
+                    )
                     signals.append(f"(b) {root_label} 最後一次 commit {commit_at}")
 
     if recent_file is not None:
@@ -3214,10 +3201,7 @@ def assess_recent_use(
     if str(path) in manager.recent_conversation_paths:
         signals.append("(d) 48 小時內對話工作目錄位於此路徑或其子目錄")
     if manager.recent_conversation_error:
-        errors.append(
-            "近期對話工作目錄中繼資料讀取失敗："
-            + manager.recent_conversation_error
-        )
+        errors.append("近期對話工作目錄中繼資料讀取失敗：" + manager.recent_conversation_error)
 
     return RecentUseAssessment(
         applicable=True,
@@ -3240,9 +3224,7 @@ def _recent_use_block(
     if assessment is None:
         if cached_only:
             return None
-        assessment = assess_recent_use(
-            manager, target, refresh_conversations=refresh_conversations
-        )
+        assessment = assess_recent_use(manager, target, refresh_conversations=refresh_conversations)
     if not assessment.applicable:
         return None
     if assessment.recent:
@@ -3253,14 +3235,14 @@ def _recent_use_block(
 
 
 def _write_batch_summary(
-    targets: list[str], decisions: list[Decision], output: TextIO,
+    targets: list[str],
+    decisions: list[Decision],
+    output: TextIO,
     private_sizes: dict[str, PrivateSize],
 ) -> tuple[int, int]:
     allowed = sum(1 for decision in decisions if decision.allowed)
     blocked = len(decisions) - allowed
-    releasable_bytes = sum(
-        decision.size_bytes or 0 for decision in decisions if decision.allowed
-    )
+    releasable_bytes = sum(decision.size_bytes or 0 for decision in decisions if decision.allowed)
     private_files: dict[tuple[int, int], int] = {}
     private_unknown = False
     for decision in decisions:
@@ -3283,7 +3265,9 @@ def _write_batch_summary(
 
 
 def _write_confirmation_summary(
-    targets: list[str], decisions: list[Decision], output: TextIO,
+    targets: list[str],
+    decisions: list[Decision],
+    output: TextIO,
     private_sizes: dict[str, PrivateSize],
 ) -> None:
     deadline = datetime.now(timezone(timedelta(hours=8))) + timedelta(
@@ -3388,9 +3372,7 @@ def _execute_batch(
     output.flush()
     confirmation = _read_confirmation(input_stream)
     if confirmation is None:
-        reason = (
-            f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；整批沒有變更目標。"
-        )
+        reason = f"確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；整批沒有變更目標。"
         for target, decision in allowed_targets:
             if not _record_batch_block(
                 manager,
@@ -3421,9 +3403,7 @@ def _execute_batch(
         output.flush()
         return 1
 
-    execution_guard = manager.execution_guard or _capture_execution_guard(
-        manager.runtime
-    )
+    execution_guard = manager.execution_guard or _capture_execution_guard(manager.runtime)
     guard_recheck = _recheck_execution_guard(manager.runtime, execution_guard, output)
     if guard_recheck.reason is not None:
         for target, decision in allowed_targets:
@@ -3491,9 +3471,7 @@ def _execute_batch(
             manager.recent_use_assessments.pop(
                 str(_lexical_absolute(Path(target).expanduser())), None
             )
-            stale_reason = _recent_use_block(
-                manager, target
-            )
+            stale_reason = _recent_use_block(manager, target)
             if stale_reason:
                 if not _record_batch_block(
                     manager,
@@ -3507,9 +3485,7 @@ def _execute_batch(
                 continue
 
             current = manager.evaluate(target)
-            stale_reason = _recent_use_block(
-                manager, target
-            )
+            stale_reason = _recent_use_block(manager, target)
             if stale_reason:
                 if not _record_batch_block(
                     manager,
@@ -3604,9 +3580,7 @@ def _execute_batch(
             )
             return 2
 
-    output.write(
-        f"批次執行結束：完成 {len(completed)}，安全檢查後跳過 {len(skipped)}。\n"
-    )
+    output.write(f"批次執行結束：完成 {len(completed)}，安全檢查後跳過 {len(skipped)}。\n")
     output.flush()
     return 0
 
@@ -3663,8 +3637,7 @@ def _run_batch(
                     decision = manager.evaluate(target)
                 if (
                     files_only_preview
-                    and _files_only_target_snapshot(Path(target))
-                    != target_snapshots[target]
+                    and _files_only_target_snapshot(Path(target)) != target_snapshots[target]
                 ):
                     decision = Decision(
                         False,
@@ -3798,7 +3771,10 @@ def _data_volume_available() -> tuple[int | None, str | None]:
     try:
         result = subprocess.run(
             ["df", "-k", "/System/Volumes/Data"],
-            capture_output=True, text=True, check=True, timeout=30,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
         )
         return int(result.stdout.splitlines()[-1].split()[3]) * 1024, None
     except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
@@ -3845,7 +3821,10 @@ def main(
 
 
 def _run_locked(
-    action_args: list[str], runtime: Runtime, stdin: TextIO | None, output: TextIO,
+    action_args: list[str],
+    runtime: Runtime,
+    stdin: TextIO | None,
+    output: TextIO,
 ) -> int:
     before, before_error = _data_volume_available()
     try:
@@ -3855,12 +3834,8 @@ def _run_locked(
         delta = after - before if before is not None and after is not None else None
         before_detail = f"（{before_error}）" if before_error else ""
         after_detail = f"（{after_error}）" if after_error else ""
-        output.write(
-            f"df 執行前可用量：{_format_size(before)}{before_detail}\n"
-        )
-        output.write(
-            f"df 執行後可用量：{_format_size(after)}{after_detail}\n"
-        )
+        output.write(f"df 執行前可用量：{_format_size(before)}{before_detail}\n")
+        output.write(f"df 執行後可用量：{_format_size(after)}{after_detail}\n")
         output.write(
             f"df 可用量差值：{delta:+d} B\n" if delta is not None else "df 可用量差值：未知\n"
         )

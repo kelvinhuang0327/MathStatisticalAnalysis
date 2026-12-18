@@ -86,9 +86,7 @@ class Context:
         del cwd, timeout
         self.command_calls.append(list(argv))
         if "worktree" in argv and "list" in argv:
-            worktree_output = "\n\n".join(
-                f"worktree {path}" for path in self.worktree_roots
-            )
+            worktree_output = "\n\n".join(f"worktree {path}" for path in self.worktree_roots)
             return subprocess.CompletedProcess(
                 argv, 0, f"{worktree_output}\n" if worktree_output else "", ""
             )
@@ -118,9 +116,7 @@ def _context(tmp_path: Path) -> Context:
     )
 
 
-def _install_synthetic_protections(
-    monkeypatch: pytest.MonkeyPatch, context: Context
-) -> None:
+def _install_synthetic_protections(monkeypatch: pytest.MonkeyPatch, context: Context) -> None:
     def collect(
         manager: msa_delete.DeleteManager, target: Path | None = None
     ) -> msa_delete.ProtectionSnapshot:
@@ -133,6 +129,7 @@ def _install_synthetic_protections(
         )
 
     monkeypatch.setattr(msa_delete.DeleteManager, "_collect_protections", collect)
+
     def fake_private_size(path: Path) -> msa_delete.PrivateSize:
         return msa_delete.PrivateSize({(0, hash(path)): 1})
 
@@ -179,9 +176,7 @@ def _monitor_reads(
     walked: list[Path] = []
     subprocess_paths: list[list[str]] = []
     normalized_roots = tuple(os.path.normpath(os.fspath(root)) for root in protected_roots)
-    normalized_forbidden = tuple(
-        os.path.normpath(prefix) for prefix in forbidden_path_prefixes
-    )
+    normalized_forbidden = tuple(os.path.normpath(prefix) for prefix in forbidden_path_prefixes)
 
     def is_protected_path(candidate: str) -> bool:
         normalized = os.path.normpath(candidate)
@@ -227,13 +222,9 @@ def _monitor_reads(
         return original_scandir(path)
 
     monkeypatch.setattr(msa_delete.os, "scandir", watch_scandir)
-    original_subprocess_run = cast(
-        Any, subprocess.run
-    )
+    original_subprocess_run = cast(Any, subprocess.run)
 
-    def watch_subprocess_run(
-        *args: Any, **kwargs: Any
-    ) -> subprocess.CompletedProcess[str]:
+    def watch_subprocess_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         command: object = args[0] if args else kwargs.get("args", [])
         if isinstance(command, (list, tuple)):
             command_items = cast(list[object] | tuple[object, ...], command)
@@ -308,9 +299,7 @@ def test_files_only_preflight_and_batch_share_protection_scan(tmp_path: Path) ->
     assert code == 0
     assert "總數 2，允許 2，擋下 0" in output.getvalue()
     assert sum("grep" in call for call in context.command_calls) == 2
-    assert sum(
-        "worktree" in call and "list" in call for call in context.command_calls
-    ) == 1
+    assert sum("worktree" in call and "list" in call for call in context.command_calls) == 1
 
 
 def test_121_synthetic_files_preview_has_zero_content_reads_and_flushes_each_record(
@@ -561,9 +550,7 @@ def test_files_only_cli_rejects_execute_and_missing_list_before_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     context = _context(tmp_path)
-    monkeypatch.setattr(
-        msa_delete, "_capture_execution_guard", _unexpected_capture_guard
-    )
+    monkeypatch.setattr(msa_delete, "_capture_execution_guard", _unexpected_capture_guard)
     monkeypatch.setattr(msa_delete, "check_main_freshness", _freshness)
     target = tmp_path.resolve() / "target.txt"
     target.write_text("synthetic\n", encoding="utf-8")
@@ -624,9 +611,7 @@ def test_files_only_rejects_protection_source_target_without_opening_it(
         (target, context.home / ".codex", context.home / ".claude"),
         _real_conversation_path_prefixes(),
     )
-    monkeypatch.setattr(
-        msa_delete, "_capture_execution_guard", _unexpected_capture_guard
-    )
+    monkeypatch.setattr(msa_delete, "_capture_execution_guard", _unexpected_capture_guard)
     monkeypatch.setattr(msa_delete, "check_main_freshness", _freshness)
     output = io.StringIO()
 
@@ -713,9 +698,7 @@ def test_files_only_rejects_external_database_map_target_before_map_open(
     target_map = tmp_path.resolve() / "external-source-map.json"
     target_map.write_text('{"synthetic":"target content"}\n', encoding="utf-8")
     locations = database_root / "database-locations.json"
-    locations.write_text(
-        f'{{"source_to_target_map":"{target_map}"}}\n', encoding="utf-8"
-    )
+    locations.write_text(f'{{"source_to_target_map":"{target_map}"}}\n', encoding="utf-8")
     list_path = _list_file(context, target_map)
     _install_synthetic_protections(monkeypatch, context)
     opened, walked, subprocess_paths = _monitor_reads(

@@ -116,6 +116,7 @@ def test_duplicate_even_when_expired(tmp_path: Path) -> None:
     assert acquire("one") == 0
     p = tmp_path / "one.json"
     data = json.loads(p.read_text())
+    data["created_at"] = "1999-01-01T00:00:00+08:00"
     data["expires_at"] = "2000-01-01T00:00:00+08:00"
     p.write_text(json.dumps(data))
     assert acquire("one") == 3
@@ -127,6 +128,7 @@ def test_expired_and_missing_pid_do_not_count(
     assert acquire("expired", "9") == 0
     p = tmp_path / "expired.json"
     data = json.loads(p.read_text())
+    data["created_at"] = "1999-01-01T00:00:00+08:00"
     data["expires_at"] = "2000-01-01T00:00:00+08:00"
     p.write_text(json.dumps(data))
     assert acquire("gone", "9", "--pid", "123456") == 0
@@ -279,6 +281,84 @@ def test_preview_corrupt_input_fails_closed_without_changes(
 
     assert "ERROR" in capsys.readouterr().err
     assert file_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "raw_lease",
+    [
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00+00:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00","need_gib":1}',
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00+00:00",'
+        '"expires_at":"2000-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"other","code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00+00:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00+00:00",'
+        '"expires_at":"2025-12-31T16:00:00+00:00"}',
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00+00:00",'
+        '"expires_at":"2025-12-31T15:59:59+00:00"}',
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"not-a-date","expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2025-12-31T16:00:00","expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":NaN,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":Infinity,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":1e9999,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":1e20,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+        '{"code":"active","need_gib":1e-9999,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2030-01-01T00:00:00+08:00"}',
+    ],
+)
+def test_ambiguous_lease_json_fails_closed_for_preview_and_acquire(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    raw_lease: str,
+) -> None:
+    (tmp_path / "active.json").write_text(raw_lease, encoding="utf-8")
+    before = file_snapshot(tmp_path)
+
+    assert preview("new", "4") == 1
+    preview_capture = capsys.readouterr()
+    assert preview_capture.out == ""
+    assert "ERROR" in preview_capture.err
+    assert file_snapshot(tmp_path) == before
+
+    assert acquire("new", "4") == 1
+    acquire_capture = capsys.readouterr()
+    assert acquire_capture.out == ""
+    assert "ERROR" in acquire_capture.err
+    assert file_snapshot(tmp_path) == before
+
+
+def test_lease_interval_compares_timezone_offsets(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "active.json").write_text(
+        '{"code":"active","need_gib":7,"pid":null,'
+        '"created_at":"2026-01-01T08:00:00+08:00",'
+        '"expires_at":"2026-01-01T00:00:01+00:00"}',
+        encoding="utf-8",
+    )
+
+    assert preview("new", "4") == 4
+
+    output = capsys.readouterr().out
+    assert "reserved_bytes=7516192768" in output
+    assert "reason=INSUFFICIENT_SPACE" in output
 
 
 def test_preview_root_disappearing_during_read_is_an_error(

@@ -45,6 +45,20 @@ _APFS_CLONE_PATH_GUIDANCE = (
 )
 GIB = 1024**3
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
+_MAX_LEASE_BYTES = sys.maxsize
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"invalid JSON numeric constant: {value}")
 
 
 class Lease(TypedDict):
@@ -317,7 +331,11 @@ def _locked(root: Path) -> Generator[None]:
 def _read_leases(root: Path) -> list[Lease]:
     leases: list[Lease] = []
     for entry in sorted(root.glob("*.json")):
-        raw: object = json.loads(entry.read_text(encoding="utf-8"))
+        raw: object = json.loads(
+            entry.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
         if not isinstance(raw, dict):
             raise ValueError(f"invalid lease: {entry}")
         data = cast(dict[str, object], raw)
@@ -329,14 +347,24 @@ def _read_leases(root: Path) -> list[Lease]:
             or code != entry.stem
             or not isinstance(need, (int, float))
             or isinstance(need, bool)
-            or not math.isfinite(need)
-            or need <= 0
             or (pid is not None and (type(pid) is not int or pid <= 0))
             or not isinstance(created, str)
             or not isinstance(expires, str)
             or not isinstance(paths_value, list)
         ):
             raise ValueError(f"invalid lease: {entry}")
+        try:
+            need_gib = float(need)
+            need_bytes = need_gib * GIB
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"invalid lease reservation: {entry}") from exc
+        if (
+            not math.isfinite(need_gib)
+            or need_gib <= 0
+            or not math.isfinite(need_bytes)
+            or need_bytes > _MAX_LEASE_BYTES
+        ):
+            raise ValueError(f"invalid lease reservation: {entry}")
         paths: list[str] = []
         for path_value in cast(list[object], paths_value):
             if not isinstance(path_value, str):
@@ -347,10 +375,15 @@ def _read_leases(root: Path) -> list[Lease]:
                 _validated_path(path)
         except ValueError as exc:
             raise ValueError(f"invalid lease path: {entry}") from exc
-        if dt.datetime.fromisoformat(created).utcoffset() is None:
-            raise ValueError(f"invalid timestamp: {entry}")
-        if dt.datetime.fromisoformat(expires).utcoffset() is None:
-            raise ValueError(f"invalid timestamp: {entry}")
+        try:
+            created_at = dt.datetime.fromisoformat(created)
+            expires_at = dt.datetime.fromisoformat(expires)
+            if created_at.utcoffset() is None or expires_at.utcoffset() is None:
+                raise ValueError("timestamps must include an offset")
+            if expires_at <= created_at:
+                raise ValueError("lease expiry must follow creation")
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"invalid timestamp interval: {entry}") from exc
         leases.append(cast(Lease, data))
     return leases
 

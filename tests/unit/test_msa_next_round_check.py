@@ -378,8 +378,90 @@ def test_output_root_preflight_is_mocked_and_never_creates_claimed_path(
     assert result[0]["status"] == "READY"
     assert len(calls) == 1
     assert "--check-only" in calls[0]
-    assert output_root not in calls[0]
+    assert calls[0][calls[0].index("--output-root") + 1] == str(check.ROOT / output_root)
     assert not any({"acquire", "release", "--execute"} & set(call) for call in calls)
+
+
+def test_output_root_is_forwarded_and_existing_claim_is_detected_without_path_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root = tmp_path / "project"
+    scratch_root = project_root / ".task-data" / "_scratch"
+    scratch_root.mkdir(parents=True)
+    monkeypatch.setattr(check, "ROOT", project_root)
+    monkeypatch.setattr(check, "PYTHON", tmp_path / "python")
+    output_root = ".task-data/_scratch/claimed-output"
+    absolute_output_root = str(project_root / output_root)
+    calls: list[list[str]] = []
+    claimed_roots = {absolute_output_root}
+    guard_diagnostic = "EXISTS='/Users/fake owner/private folder/output-root-claim'"
+
+    def fake_guard(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if "--output-root" in argv:
+            requested_root = argv[argv.index("--output-root") + 1]
+            if requested_root in claimed_roots:
+                return subprocess.CompletedProcess(argv, 3, guard_diagnostic, "")
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            f"CHECK_ONLY={project_root}/.task-data/_scratch/run-guard-20261218 (not claimed)",
+            "",
+        )
+
+    monkeypatch.setattr(check.subprocess, "run", fake_guard)
+    pytest_snapshot = pytest_destinations(None)
+
+    # The pre-fix command omitted --output-root, so the isolated guard missed this claim.
+    legacy_argv = [str(check.PYTHON), "-IB", "-", "duplicate", "--goal", "task", "--check-only"]
+    legacy_result = fake_guard(legacy_argv)
+    assert legacy_result.returncode == 0
+
+    duplicate = check.check_batch(
+        check.validate(
+            [
+                {
+                    "code": "duplicate",
+                    "goal": "task",
+                    "output_root": output_root,
+                }
+            ]
+        ),
+        "isolated guard source",
+        pytest_snapshot=pytest_snapshot,
+    )[0]
+    assert duplicate["guard_exit"] == 3
+    assert duplicate["status"] == "DUPLICATE_RUN"
+    assert calls[-1][calls[-1].index("--output-root") + 1] == absolute_output_root
+    assert duplicate["guard_output"] == "EXISTS=<redacted>"
+    assert "/Users/" not in duplicate["guard_output"]
+
+    claimed_roots.clear()
+    unclaimed = check.check_batch(
+        check.validate(
+            [
+                {
+                    "code": "unclaimed",
+                    "goal": "task",
+                    "output_root": ".task-data/_scratch/unclaimed-output",
+                }
+            ]
+        ),
+        "isolated guard source",
+        pytest_snapshot=pytest_snapshot,
+    )[0]
+    assert unclaimed["status"] == "READY"
+    assert calls[-1][calls[-1].index("--output-root") + 1] == str(
+        project_root / ".task-data/_scratch/unclaimed-output"
+    )
+
+    legacy_job = check.check_batch(
+        check.validate([{"code": "legacy", "goal": "task"}]),
+        "isolated guard source",
+        pytest_snapshot=pytest_snapshot,
+    )[0]
+    assert legacy_job["status"] == "READY"
+    assert "--output-root" not in calls[-1]
 
 
 def test_batch_space_keeps_output_overlap_conflicts_and_one_aggregate_preview(

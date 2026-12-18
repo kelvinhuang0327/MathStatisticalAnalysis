@@ -217,6 +217,221 @@ def test_continue_of_requires_recent_code_and_claims_only_new_identifier(
     assert metadata["goal"] == "new-target-metadata"
 
 
+@pytest.mark.parametrize("dimension", ["goal", "branch", "pr"])
+def test_sibling_continuations_reject_same_normalized_target(
+    isolate_guard_root: Path,
+    dimension: str,
+) -> None:
+    source = _run_guard("source-task", "--goal", "source target")
+    first_args = ["first-continuation", "--continue-of", "source-task"]
+    second_args = ["second-continuation", "--continue-of", "source-task"]
+    if dimension == "goal":
+        first_args.extend(["--goal", "\uff26\uff4f\uff4f_Bar"])
+        second_args.extend(["--goal", "foo bar"])
+    elif dimension == "branch":
+        first_args.extend(["--branch", "codex/shared-branch", "--goal", "first target"])
+        second_args.extend(["--branch", "codex/shared-branch", "--goal", "second target"])
+    else:
+        first_args.extend(["--pr", "812", "--goal", "first target"])
+        second_args.extend(["--pr", "812", "--goal", "second target"])
+
+    first = _run_guard(*first_args)
+    preview = _run_guard(*second_args, "--check-only")
+    blocked = _run_guard(*second_args)
+
+    assert source.returncode == first.returncode == 0
+    assert preview.returncode == blocked.returncode == 3
+    assert "EXISTS=" in preview.stdout
+    assert "EXISTS=" in blocked.stdout
+    assert not (isolate_guard_root / "second-continuation").exists()
+
+
+def test_parent_itself_does_not_block_first_same_goal_continuation() -> None:
+    source = _run_guard("source-task", "--goal", "shared target")
+    continuation = _run_guard(
+        "first-continuation",
+        "--continue-of",
+        "source-task",
+        "--goal",
+        "shared target",
+    )
+
+    assert source.returncode == continuation.returncode == 0
+
+
+def test_check_only_for_continuation_is_read_only(tmp_path: Path) -> None:
+    guard_root = tmp_path / "run-guard-root"
+    environment = {
+        "MSA_RUN_GUARD_ROOT": str(guard_root),
+        "MSA_RUN_GUARD_NOW": datetime(2026, 12, 18, 12, tzinfo=TAIPEI).isoformat(),
+    }
+    source = _run_guard("source-task", "--goal", "source target", extra_env=environment)
+    preview = _run_guard(
+        "preview-continuation",
+        "--continue-of",
+        "source-task",
+        "--goal",
+        "candidate target",
+        "--check-only",
+        extra_env=environment,
+    )
+
+    assert source.returncode == preview.returncode == 0
+    assert not (tmp_path / ".run-guard-continuation-locks").exists()
+    assert not (guard_root / "preview-continuation").exists()
+
+
+def test_malformed_owner_metadata_fails_closed_for_continuations(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    source = _run_guard("source-task", "--goal", "source target")
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    old_root = tmp_path / f"run-guard-{now.date() - timedelta(days=1):%Y%m%d}"
+    malformed = old_root / "uncertain-task"
+    malformed.mkdir(parents=True)
+    (malformed / "owner.json").write_text("{not-json", encoding="utf-8")
+    preview = _run_guard(
+        "new-continuation",
+        "--continue-of",
+        "source-task",
+        "--goal",
+        "candidate target",
+        "--check-only",
+    )
+
+    assert source.returncode == 0
+    assert preview.returncode == 3
+    assert f"EXISTS={malformed / 'owner.json'}" in preview.stdout
+    assert not (isolate_guard_root / "new-continuation").exists()
+
+
+def test_distinct_sibling_targets_remain_parallel_and_released_target_is_free(
+    isolate_guard_root: Path,
+) -> None:
+    source = _run_guard("source-task", "--goal", "source target")
+    first = _run_guard(
+        "first-continuation",
+        "--continue-of",
+        "source-task",
+        "--branch",
+        "codex/first-branch",
+        "--goal",
+        "first target",
+    )
+    second = _run_guard(
+        "second-continuation",
+        "--continue-of",
+        "source-task",
+        "--branch",
+        "codex/second-branch",
+        "--goal",
+        "second target",
+    )
+    released = _run_guard(
+        "--release",
+        "first-continuation",
+        "--reason",
+        "synthetic release fixture",
+    )
+    replacement = _run_guard(
+        "replacement-continuation",
+        "--continue-of",
+        "source-task",
+        "--branch",
+        "codex/first-branch",
+        "--goal",
+        "first target",
+    )
+
+    assert source.returncode == first.returncode == second.returncode == 0
+    assert released.returncode == replacement.returncode == 0
+    assert not (isolate_guard_root / "goal-first-target").exists()
+
+
+def test_sibling_continuation_across_legacy_date_root_and_owner_format(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    old_root = tmp_path / f"run-guard-{now.date() - timedelta(days=2):%Y-%m-%d}"
+    old_claim = old_root / "legacy-continuation"
+    old_claim.mkdir(parents=True)
+    (old_claim / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "legacy-continuation",
+                "continued_from": "source-task",
+                "goal": "\uff26\uff4f\uff4f_Bar",
+                "branch": None,
+                "pr": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    source = _run_guard("source-task", "--goal", "source target")
+    preview = _run_guard(
+        "new-continuation",
+        "--continue-of",
+        "source-task",
+        "--goal",
+        "foo bar",
+        "--check-only",
+    )
+
+    assert source.returncode == 0
+    assert preview.returncode == 3
+    assert f"EXISTS={old_claim}" in preview.stdout
+    assert not (isolate_guard_root / "new-continuation").exists()
+
+
+def test_concurrent_same_parent_same_goal_allows_exactly_one_claim(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    source = _run_guard("source-task", "--goal", "source target")
+    assert source.returncode == 0
+    output_root = tmp_path / "distinct-output-roots"
+    output_root.mkdir()
+    results = _run_guards_concurrently(
+        (
+            (
+                "concurrent-continuation-a",
+                "--continue-of",
+                "source-task",
+                "--branch",
+                "codex/continuation-a",
+                "--goal",
+                "same sibling target",
+                "--output-root",
+                str(output_root / "a"),
+            ),
+            (
+                "concurrent-continuation-b",
+                "--continue-of",
+                "source-task",
+                "--branch",
+                "codex/continuation-b",
+                "--goal",
+                "same sibling target",
+                "--output-root",
+                str(output_root / "b"),
+            ),
+        )
+    )
+
+    assert sorted(result.returncode for result in results) == [0, 3]
+    loser = next(result for result in results if result.returncode == 3)
+    assert "EXISTS=" in loser.stdout
+    assert (
+        sum(
+            (isolate_guard_root / code / "owner.json").is_file()
+            for code in ("concurrent-continuation-a", "concurrent-continuation-b")
+        )
+        == 1
+    )
+
+
 def test_release_frees_goal_and_branch_for_reoccupation(
     isolate_guard_root: Path,
 ) -> None:
@@ -589,10 +804,13 @@ def test_output_root_synchronously_blocks_ordinary_against_continue(
     assert sorted(result.returncode for result in results) == [0, 3]
     loser = next(result for result in results if result.returncode == 3)
     assert "output-root-" in loser.stdout
-    assert sum(
-        (isolate_guard_root / code / "owner.json").is_file()
-        for code in ("ordinary-race", "continued-race")
-    ) == 1
+    assert (
+        sum(
+            (isolate_guard_root / code / "owner.json").is_file()
+            for code in ("ordinary-race", "continued-race")
+        )
+        == 1
+    )
     if results[0].returncode == 3:
         assert not (isolate_guard_root / "ordinary-race").exists()
         assert not (isolate_guard_root / "branch-codex__ordinary-race").exists()
@@ -641,13 +859,14 @@ def test_output_root_synchronously_blocks_distinct_continuations(
     assert sorted(result.returncode for result in results) == [0, 3]
     loser = next(result for result in results if result.returncode == 3)
     assert "output-root-" in loser.stdout
-    assert sum(
-        (isolate_guard_root / code / "owner.json").is_file()
-        for code in ("continued-race-a", "continued-race-b")
-    ) == 1
-    loser_code = (
-        "continued-race-a" if results[0].returncode == 3 else "continued-race-b"
+    assert (
+        sum(
+            (isolate_guard_root / code / "owner.json").is_file()
+            for code in ("continued-race-a", "continued-race-b")
+        )
+        == 1
     )
+    loser_code = "continued-race-a" if results[0].returncode == 3 else "continued-race-b"
     assert not (isolate_guard_root / loser_code).exists()
     assert not output_root.exists()
 

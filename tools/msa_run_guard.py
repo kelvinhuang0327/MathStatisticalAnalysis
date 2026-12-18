@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -302,11 +304,7 @@ def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
         except OSError:
             return [claims_root]
         for child in children:
-            if (
-                child.is_symlink()
-                or not child.is_dir()
-                or not _entry_is_released(child, roots)
-            ):
+            if child.is_symlink() or not child.is_dir() or not _entry_is_released(child, roots):
                 active.append(child)
     return active
 
@@ -319,9 +317,7 @@ def _active_identifier_paths(identifier: str, roots: list[Path]) -> list[Path]:
     return [
         path
         for path in _identifier_paths(identifier, roots)
-        if not _entry_is_released(path, roots)
-        and not path.is_symlink()
-        and path.is_dir()
+        if not _entry_is_released(path, roots) and not path.is_symlink() and path.is_dir()
     ]
 
 
@@ -414,6 +410,221 @@ def _legacy_goalless_records(roots: list[Path]) -> list[tuple[Path, str, set[str
     return records
 
 
+def _continuation_lock(parent_code: str, current_root: Path):
+    """Serialize sibling checks and claims across compact and legacy date roots."""
+    lock_root = current_root.parent / ".run-guard-continuation-locks"
+    if lock_root.is_symlink():
+        raise ValueError(f"invalid continuation lock directory: {lock_root}")
+    with contextlib.suppress(FileExistsError):
+        lock_root.mkdir(mode=0o700)
+    if lock_root.is_symlink() or not lock_root.is_dir():
+        raise ValueError(f"invalid continuation lock directory: {lock_root}")
+
+    digest = hashlib.sha256(parent_code.encode("utf-8")).hexdigest()
+    lock_path = lock_root / f"{digest}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"invalid continuation lock file: {lock_path}")
+    return descriptor
+
+
+def _continuation_claim_components(
+    parent_code: str,
+    goal: str | None,
+    branch_component: str | None,
+    pull_request: int | None,
+) -> list[str]:
+    """Build parent-scoped aliases without creating ordinary goal/branch/PR aliases."""
+    parent_digest = hashlib.sha256(parent_code.encode("utf-8")).hexdigest()
+    dimensions = (
+        ("goal", goal),
+        ("branch", branch_component),
+        ("pr", str(pull_request) if pull_request is not None else None),
+    )
+    components: list[str] = []
+    for name, value in dimensions:
+        if value:
+            value_digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+            components.append(f"continued-{parent_digest}-{name}-{value_digest}")
+    return components
+
+
+def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | None]:
+    """Find task owners and claim owners; return an uncertain active path if malformed."""
+    owners: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda child: child.name)
+        except OSError:
+            return [], root
+        for entry in entries:
+            if entry.is_symlink():
+                return [], entry
+            if not entry.is_dir():
+                continue
+            owner_file = entry / "owner.json"
+            if os.path.lexists(owner_file):
+                if owner_file.is_symlink() or not owner_file.is_file():
+                    return [], owner_file
+                if entry not in seen:
+                    owners.append(entry)
+                    seen.add(entry)
+            claims_root = entry / "claims"
+            if not os.path.lexists(claims_root):
+                continue
+            if claims_root.is_symlink() or not claims_root.is_dir():
+                return [], claims_root
+            try:
+                claims = sorted(claims_root.iterdir(), key=lambda child: child.name)
+            except OSError:
+                return [], claims_root
+            for claim in claims:
+                claim_owner = claim / "owner.json"
+                if claim.is_symlink() or not claim.is_dir():
+                    return [], claim
+                if claim_owner.is_symlink() or not claim_owner.is_file():
+                    return [], claim_owner
+                if claim not in seen:
+                    owners.append(claim)
+                    seen.add(claim)
+    return owners, None
+
+
+def _continuation_conflict(
+    parent_code: str,
+    goal: str | None,
+    branch: str | None,
+    pull_request: int | None,
+    roots: list[Path],
+) -> Path | None:
+    owner_paths, unknown_path = _continuation_owner_paths(roots)
+    if unknown_path is not None:
+        return unknown_path
+
+    seen_codes: set[str] = set()
+    for path in owner_paths:
+        try:
+            loaded_owner = json.loads((path / "owner.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return path / "owner.json"
+        if not isinstance(loaded_owner, dict):
+            return path / "owner.json"
+        owner = cast(dict[str, object], loaded_owner)
+        if _entry_is_released(path, roots):
+            continue
+        code = owner.get("code")
+        if not isinstance(code, str) or not code:
+            return path / "owner.json"
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+
+        continued_from = owner.get("continued_from")
+        if continued_from is None:
+            continue
+        if not isinstance(continued_from, str):
+            return path
+        if continued_from != parent_code:
+            continue
+
+        if goal is not None:
+            has_goal = "goal_normalized" in owner or "goal" in owner
+            if has_goal:
+                existing_goal = _owner_goal_normalized(owner)
+                if existing_goal is None:
+                    return path
+                if existing_goal == goal:
+                    return path
+        if branch is not None and owner.get("branch") is not None:
+            existing_branch = owner["branch"]
+            if not isinstance(existing_branch, str):
+                return path
+            try:
+                existing_component = _single_component(
+                    existing_branch.replace("/", "__"), "owner branch"
+                )
+            except ValueError:
+                return path
+            if existing_component == branch.removeprefix("branch-"):
+                return path
+        if pull_request is not None and owner.get("pr") is not None:
+            existing_pr = owner["pr"]
+            if isinstance(existing_pr, bool):
+                return path
+            if isinstance(existing_pr, str) and existing_pr.isdecimal():
+                existing_pr = int(existing_pr)
+            if not isinstance(existing_pr, int) or existing_pr < 1:
+                return path
+            if existing_pr == pull_request:
+                return path
+    return None
+
+
+def _create_claims(
+    root: Path,
+    components: list[str],
+    identifier: str,
+    owner: dict[str, object],
+) -> int:
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"ERROR=cannot create guard root {root}: {exc}", file=sys.stderr)
+        return 1
+
+    created: list[Path] = []
+    claim_locations: list[Path] = []
+    for component in components:
+        target = root / component
+        try:
+            if component != identifier and os.path.lexists(target):
+                active_claims = _component_claim_paths(target, [root])
+                if active_claims:
+                    _rollback_empty_directories(created)
+                    _print_existing(active_claims[0])
+                    return 3
+                claims_root = target / "claims"
+                if claims_root.is_symlink():
+                    raise FileExistsError(claims_root)
+                claims_root.mkdir(exist_ok=True)
+                if not os.path.lexists(claims_root):
+                    created.append(claims_root)
+                claim_location = claims_root / identifier
+                os.mkdir(claim_location)
+                created.append(claim_location)
+                claim_locations.append(claim_location)
+            else:
+                os.mkdir(target)
+                created.append(target)
+                claim_locations.append(target)
+        except FileExistsError:
+            _rollback_empty_directories(created)
+            _print_existing(target)
+            return 3
+        except OSError as exc:
+            _rollback_empty_directories(created)
+            print(f"ERROR=cannot create guard {target}: {exc}", file=sys.stderr)
+            return 1
+
+    owner_json = json.loads(json.dumps(owner, ensure_ascii=False))
+    for index, directory in enumerate(claim_locations):
+        try:
+            with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
+                json.dump(owner_json, owner_file, ensure_ascii=False, sort_keys=True)
+                owner_file.write("\n")
+        except OSError as exc:
+            _rollback_empty_directories(created[index:])
+            print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
+            return 1
+        print(f"CREATED={directory}")
+    return 0
+
+
 def _jaccard_at_least_threshold(left: set[str], right: set[str]) -> bool:
     union = left | right
     if not union:
@@ -504,9 +715,7 @@ def _run(args: _GuardArguments) -> int:
         if args.goal is not None and not goal_normalized:
             print("ERROR=--goal normalizes to an empty value", file=sys.stderr)
             return 2
-        distinct_targets = {
-            _normalize_goal(target) for target in (args.distinct_from or [])
-        }
+        distinct_targets = {_normalize_goal(target) for target in (args.distinct_from or [])}
         if any(not target for target in distinct_targets):
             print("ERROR=--distinct-from normalizes to an empty value", file=sys.stderr)
             return 2
@@ -534,9 +743,7 @@ def _run(args: _GuardArguments) -> int:
             return 2
 
         existing_ids = _identifier_paths(identifier, roots)
-        active_ids = [
-            path for path in existing_ids if not _entry_is_released(path, roots)
-        ]
+        active_ids = [path for path in existing_ids if not _entry_is_released(path, roots)]
         if active_ids:
             registered_owner = _read_owner(active_ids[0])
             registered_goal = _owner_goal_normalized(registered_owner)
@@ -550,9 +757,34 @@ def _run(args: _GuardArguments) -> int:
             _print_existing(existing_ids[0])
             return 3
 
+        continuation_components: list[str] = []
         if continue_code is not None:
             print(f"CONTINUING={_active_identifier_paths(continue_code, roots)[0]}")
             components = [identifier]
+            continuation_components = _continuation_claim_components(
+                continue_code,
+                goal_normalized,
+                branch_component,
+                args.pr,
+            )
+            components.extend(continuation_components)
+            if args.check_only:
+                conflict = _continuation_conflict(
+                    continue_code,
+                    goal_normalized,
+                    args.branch,
+                    args.pr,
+                    roots,
+                )
+                if conflict is not None:
+                    _print_existing(conflict)
+                    return 3
+            for component in continuation_components:
+                for guard_root in roots:
+                    claim_paths = _component_claim_paths(guard_root / component, roots)
+                    if claim_paths:
+                        _print_existing(claim_paths[0])
+                        return 3
         else:
             components = [identifier]
             if args.pr is not None:
@@ -631,48 +863,7 @@ def _run(args: _GuardArguments) -> int:
             print(f"CHECK_ONLY={root} (not claimed)")
             return 0
 
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            print(f"ERROR=cannot create guard root {root}: {exc}", file=sys.stderr)
-            return 1
-
-        created: list[Path] = []
-        claim_locations: list[Path] = []
-        for component in components:
-            target = root / component
-            try:
-                if component != identifier and os.path.lexists(target):
-                    active_claims = _component_claim_paths(target, roots)
-                    if active_claims:
-                        _rollback_empty_directories(created)
-                        _print_existing(active_claims[0])
-                        return 3
-                    claims_root = target / "claims"
-                    if claims_root.is_symlink():
-                        raise FileExistsError(claims_root)
-                    claims_root.mkdir(exist_ok=True)
-                    if not os.path.lexists(claims_root):
-                        created.append(claims_root)
-                    claim_location = claims_root / identifier
-                    os.mkdir(claim_location)
-                    created.append(claim_location)
-                    claim_locations.append(claim_location)
-                else:
-                    os.mkdir(target)
-                    created.append(target)
-                    claim_locations.append(target)
-            except FileExistsError:
-                _rollback_empty_directories(created)
-                # A peer may have claimed the same key since the conflict scan.
-                _print_existing(target)
-                return 3
-            except OSError as exc:
-                _rollback_empty_directories(created)
-                print(f"ERROR=cannot create guard {target}: {exc}", file=sys.stderr)
-                return 1
-
-        owner = {
+        owner: dict[str, object] = {
             "created_at": now.isoformat(),
             "code": identifier,
             "pr": args.pr,
@@ -686,18 +877,34 @@ def _run(args: _GuardArguments) -> int:
         if output_root_component is not None:
             owner["output_root_key"] = output_root_component.removeprefix("output-root-")
             owner["output_root_normalized"] = output_root_normalized
-        owner = json.loads(json.dumps(owner, ensure_ascii=False))
-        for index, directory in enumerate(claim_locations):
+        if continue_code is not None:
+            descriptor = _continuation_lock(continue_code, root)
             try:
-                with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
-                    json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
-                    owner_file.write("\n")
-            except OSError as exc:
-                _rollback_empty_directories(created[index:])
-                print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
-                return 1
-            print(f"CREATED={directory}")
-        return 0
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                conflict = _continuation_conflict(
+                    continue_code,
+                    goal_normalized,
+                    args.branch,
+                    args.pr,
+                    roots,
+                )
+                if conflict is not None:
+                    _print_existing(conflict)
+                    return 3
+                for component in continuation_components:
+                    for guard_root in roots:
+                        claim_paths = _component_claim_paths(
+                            guard_root / component,
+                            roots,
+                        )
+                        if claim_paths:
+                            _print_existing(claim_paths[0])
+                            return 3
+                return _create_claims(root, components, identifier, owner)
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+        return _create_claims(root, components, identifier, owner)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1

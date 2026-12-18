@@ -9,7 +9,7 @@ import plistlib
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
@@ -22,6 +22,14 @@ from lottolab.interfaces.cli import replay_backfill
 
 # Traditional Chinese output assertions intentionally use full-width punctuation.
 # ruff: noqa: RUF001
+
+_HOLDER_TEST_NOW = datetime(2026, 12, 18, 4, 0, tzinfo=UTC)
+
+
+class _FrozenHolderDateTime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> _FrozenHolderDateTime:
+        return cls.fromtimestamp(_HOLDER_TEST_NOW.timestamp(), tz=tz)
 
 
 def _new_call_log() -> list[list[str]]:
@@ -312,7 +320,7 @@ def _write_delete_holder(
     clone.write_bytes(b"synthetic sqlite clone")
     record: dict[str, object] = {
         "holder": holder,
-        "created_at": datetime.now(UTC).isoformat(),
+        "created_at": _HOLDER_TEST_NOW.isoformat(),
         "source_path": str(context.repo / "source.sqlite3"),
         "pid": 2_000_000_000,
         "source_change_counter": 1,
@@ -320,7 +328,7 @@ def _write_delete_holder(
         "source_size_bytes": 1,
     }
     if released:
-        record["released_at"] = datetime.now(UTC).isoformat()
+        record["released_at"] = _HOLDER_TEST_NOW.isoformat()
     sidecar = Path(f"{clone}.holder.json")
     sidecar.write_text(json.dumps(record), encoding="utf-8")
     return sidecar
@@ -328,13 +336,19 @@ def _write_delete_holder(
 
 def _write_run_guard(context: Context, holder: str) -> Path:
     scratch = context.repo / ".task-data" / "_scratch"
-    run_day = datetime.now(UTC).astimezone(ZoneInfo("Asia/Taipei"))
+    run_day = _HOLDER_TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
     guard_directory = scratch / f"run-guard-{run_day:%Y%m%d}" / holder
     guard_directory.mkdir(parents=True)
     (guard_directory / "owner.json").write_text(
         json.dumps({"code": holder}), encoding="utf-8"
     )
     return guard_directory
+
+
+def _freeze_holder_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        msa_delete.msa_scratch_clone_guard, "datetime", _FrozenHolderDateTime
+    )
 
 
 def test_default_preview_reports_size_and_reason_without_changing_target(tmp_path: Path) -> None:
@@ -360,8 +374,9 @@ def test_default_preview_reports_size_and_reason_without_changing_target(tmp_pat
 
 @pytest.mark.parametrize("target_kind", ["clone", "holder", "journal", "directory"])
 def test_delete_blocks_active_apfs_holder_for_all_related_targets(
-    tmp_path: Path, target_kind: str
+    tmp_path: Path, target_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _freeze_holder_clock(monkeypatch)
     context = _context(tmp_path)
     holder = "active-clone-task"
     if target_kind == "directory":
@@ -390,12 +405,15 @@ def test_delete_blocks_active_apfs_holder_for_all_related_targets(
     assert "run-guard" in decision.reason
 
 
-def test_delete_blocks_clone_with_active_space_lease(tmp_path: Path) -> None:
+def test_delete_blocks_clone_with_active_space_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_holder_clock(monkeypatch)
     context = _context(tmp_path)
     holder = "space-lease-task"
     clone = tmp_path / "leased.sqlite3"
     _write_delete_holder(context, clone, holder=holder)
-    now = datetime.now(UTC)
+    now = _HOLDER_TEST_NOW
     lease_root = context.repo / ".task-data" / "_scratch" / "space-leases"
     lease_root.mkdir(parents=True)
     (lease_root / f"{holder}.json").write_text(

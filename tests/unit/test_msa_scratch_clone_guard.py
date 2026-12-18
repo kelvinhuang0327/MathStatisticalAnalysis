@@ -110,6 +110,14 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     (guard_dir / "owner.json").write_text(json.dumps({"code": holder}), encoding="utf-8")
     lsof_calls: list[Path] = []
 
+    shared_liveness = guard.holder_liveness(
+        sidecar,
+        pid_checker=lambda _pid: False,
+        run_guard_root=project_root / ".task-data" / "_scratch",
+        space_lease_root=project_root / ".task-data" / "_scratch" / "space-leases",
+        now=_TEST_NOW,
+    )
+
     report = guard.scan_holders(  # pyright: ignore[reportPrivateUsage]
         scratch_dir,
         pid_checker=lambda _pid: False,
@@ -119,6 +127,8 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     )
 
     item = report["items"][0]
+    assert shared_liveness.status == item["status"] == "ACTIVE"
+    assert list(shared_liveness.evidence) == item["liveness_evidence"]
     assert item["status"] == "ACTIVE"
     assert any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
     assert report["delete_list"] == []

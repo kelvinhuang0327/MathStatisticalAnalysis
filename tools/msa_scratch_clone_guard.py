@@ -44,6 +44,14 @@ _TAIPEI = ZoneInfo("Asia/Taipei")
 _ORPHAN_MIN_AGE = timedelta(hours=24)
 
 
+@dataclass(frozen=True, slots=True)
+class HolderLiveness:
+    holder: str | None
+    status: str
+    evidence: tuple[LivenessEvidence, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
 @dataclass(slots=True)
 class _HolderObservationCandidate:
     item: dict[str, Any]
@@ -1304,6 +1312,59 @@ def _holder_lifecycle_status(
     return "ORPHAN", [], []
 
 
+def holder_liveness(
+    holder_json_path: str | os.PathLike[str],
+    *,
+    pid_checker: PidChecker | None = None,
+    run_guard_root: str | os.PathLike[str] | None = None,
+    space_lease_root: str | os.PathLike[str] | None = None,
+    now: datetime | None = None,
+) -> HolderLiveness:
+    """Read one holder sidecar and return its shared lifecycle and liveness evidence."""
+    sidecar = Path(holder_json_path)
+    record, record_error = _record_from_sidecar(sidecar)
+    if record_error is not None or record is None:
+        detail = record_error or "holder record is unavailable"
+        return HolderLiveness(None, "UNKNOWN", errors=(detail,))
+
+    try:
+        project_root = _canonical_project_root()
+    except (OSError, UnicodeError, ValueError) as exc:
+        return HolderLiveness(
+            str(record["holder"]), "UNKNOWN", errors=(f"project root cannot be identified: {exc}",)
+        )
+    guard_root = (
+        Path(run_guard_root)
+        if run_guard_root is not None
+        else project_root / ".task-data" / "_scratch"
+    )
+    lease_root = (
+        Path(space_lease_root)
+        if space_lease_root is not None
+        else project_root / ".task-data" / "_scratch" / "space-leases"
+    )
+    observed_now = now or datetime.now(UTC)
+    if observed_now.utcoffset() is None:
+        return HolderLiveness(
+            str(record["holder"]), "UNKNOWN", errors=("now must be a timezone-aware datetime",)
+        )
+    try:
+        status, evidence, errors = _holder_lifecycle_status(
+            record,
+            pid_checker or _pid_alive,
+            run_guard_root=guard_root,
+            space_lease_root=lease_root,
+            now=observed_now.astimezone(UTC),
+        )
+    except Exception as exc:
+        return HolderLiveness(
+            str(record["holder"]), "UNKNOWN", errors=(f"holder liveness check failed: {exc}",)
+        )
+    return HolderLiveness(
+        str(record["holder"]), status, tuple(evidence), tuple(errors)
+    )
+
+
 def _header_version_or_none(path: Path) -> tuple[int, int, int] | None:
     try:
         return _sqlite_header_version(path)
@@ -1439,14 +1500,16 @@ def scan_holders(
             created_at = str(record["created_at"])
             released_value = record.get("released_at")
             released_at = str(released_value) if isinstance(released_value, str) else None
-            lifecycle_status, liveness_evidence, liveness_errors = _holder_lifecycle_status(
-                record,
-                check_pid,
+            liveness = holder_liveness(
+                sidecar,
+                pid_checker=check_pid,
                 run_guard_root=guard_root,
                 space_lease_root=lease_root,
                 now=observed_now,
             )
-            errors.extend(liveness_errors)
+            lifecycle_status = liveness.status
+            liveness_evidence = list(liveness.evidence)
+            errors.extend(liveness.errors)
             if clone_exists:
                 try:
                     source_path = Path(str(record["source_path"]))

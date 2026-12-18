@@ -42,10 +42,12 @@ from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
 if __package__:
+    from . import msa_scratch_clone_guard
     from .msa_main_freshness import check_main_freshness
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools import msa_scratch_clone_guard
     from tools.msa_main_freshness import check_main_freshness
     from tools.msa_space_snapshot import private_size_for_path
 
@@ -64,6 +66,8 @@ _REGENERABLE_CACHE_DIRECTORIES = frozenset(
     {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules"}
 )
 _MERGE_PENDING_NAME = "MERGE_PENDING.json"
+_HOLDER_JSON_SUFFIX = ".holder.json"
+_SQLITE_HOLDER_SUFFIXES = ("-journal", "-wal", "-shm")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CONFIRMATION_TIMEOUT_SECONDS = 30 * 60
 WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS = 30
@@ -93,6 +97,14 @@ class ExecutionGuardSnapshot:
     delete_script_sha256: str | None
     protected_paths_sha256: str | None
     main_head: str | None
+    scratch_clone_guard_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionGuardRecheck:
+    reason: str | None
+    head_advanced: bool
+    main_head_execute: str | None
 
 
 @dataclass(frozen=True)
@@ -326,14 +338,42 @@ def _capture_execution_guard(runtime: Runtime) -> ExecutionGuardSnapshot:
         delete_script_sha256=_capture_file_sha256(
             runtime.repo / "tools/msa_delete.py"
         ),
+        scratch_clone_guard_sha256=_capture_file_sha256(
+            runtime.repo / "tools/msa_scratch_clone_guard.py"
+        ),
         protected_paths_sha256=_capture_file_sha256(runtime.protected_file),
         main_head=_runtime_git_revision(runtime, "HEAD"),
     )
 
 
+def _runtime_git_is_ancestor(
+    runtime: Runtime, ancestor: str, descendant: str
+) -> bool | None:
+    checkout = runtime.main_checkout or runtime.repo
+    runner = runtime.command_runner or _default_command_runner
+    result = runner(
+        [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            descendant,
+        ],
+        cwd=checkout,
+        timeout=30,
+    )
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    return None
+
+
 def _recheck_execution_guard(
     runtime: Runtime, initial: ExecutionGuardSnapshot, output: TextIO
-) -> str | None:
+) -> ExecutionGuardRecheck:
     main_checkout = runtime.main_checkout or runtime.repo
     freshness_status = check_main_freshness(
         "msa_delete",
@@ -350,15 +390,34 @@ def _recheck_execution_guard(
     elif current.delete_script_sha256 != initial.delete_script_sha256:
         reasons.append("tools/msa_delete.py 的 SHA-256 在確認期間改變")
 
+    clone_guard_hashes_match = (
+        initial.scratch_clone_guard_sha256 is not None
+        and current.scratch_clone_guard_sha256 is not None
+        and current.scratch_clone_guard_sha256 == initial.scratch_clone_guard_sha256
+    )
+    if initial.scratch_clone_guard_sha256 is None or current.scratch_clone_guard_sha256 is None:
+        reasons.append("無法讀取 tools/msa_scratch_clone_guard.py 的 SHA-256")
+    elif not clone_guard_hashes_match:
+        reasons.append("tools/msa_scratch_clone_guard.py 的 SHA-256 在確認期間改變")
+
+    delete_script_hashes_match = (
+        initial.delete_script_sha256 is not None
+        and current.delete_script_sha256 is not None
+        and current.delete_script_sha256 == initial.delete_script_sha256
+    )
+    if initial.delete_script_sha256 is None or current.delete_script_sha256 is None:
+        # The detailed reason is added above; this value is used by the fast-forward gate.
+        delete_script_hashes_match = False
+
+    protected_paths_hashes_match = (
+        initial.protected_paths_sha256 is not None
+        and current.protected_paths_sha256 is not None
+        and current.protected_paths_sha256 == initial.protected_paths_sha256
+    )
     if initial.protected_paths_sha256 is None or current.protected_paths_sha256 is None:
         reasons.append("無法讀取 tools/protected_paths.txt 的 SHA-256")
-    elif current.protected_paths_sha256 != initial.protected_paths_sha256:
+    elif not protected_paths_hashes_match:
         reasons.append("tools/protected_paths.txt 的 SHA-256 在確認期間改變")
-
-    if initial.main_head is None or current.main_head is None:
-        reasons.append("無法讀取主 checkout 的 HEAD")
-    elif current.main_head != initial.main_head:
-        reasons.append("主 checkout 的 HEAD 在確認期間改變")
 
     origin_head = _runtime_git_revision(runtime, runtime.origin_ref)
     if current.main_head is None or origin_head is None:
@@ -369,9 +428,145 @@ def _recheck_execution_guard(
     if freshness_status != 0:
         reasons.append("重新 freshness 檢查未通過")
 
+    head_advanced = (
+        initial.main_head is not None
+        and current.main_head is not None
+        and current.main_head != initial.main_head
+    )
+    if initial.main_head is None or current.main_head is None:
+        reasons.append("無法讀取主 checkout 的 HEAD")
+    elif head_advanced:
+        ancestor_status = _runtime_git_is_ancestor(
+            runtime, initial.main_head, current.main_head
+        )
+        if ancestor_status is False:
+            reasons.append("目前 HEAD 不是預覽時 HEAD 的後代")
+        elif ancestor_status is None:
+            reasons.append("無法確認目前 HEAD 是否為預覽時 HEAD 的後代")
+        if current.main_head != origin_head:
+            # The origin mismatch above already states the failed condition.
+            pass
+        if freshness_status != 0:
+            # The freshness failure above already states the failed condition.
+            pass
+        if not (
+            ancestor_status is True
+            and current.main_head == origin_head
+            and freshness_status == 0
+            and delete_script_hashes_match
+            and clone_guard_hashes_match
+            and protected_paths_hashes_match
+        ):
+            reasons.append("主 checkout HEAD 前進未符合逐項重查條件")
+        else:
+            output.write(
+                "主 checkout HEAD 已前進 "
+                f"{initial.main_head[:12]}→{current.main_head[:12]}；逐項依新 HEAD 重新檢查\n"
+            )
+            output.flush()
+            return ExecutionGuardRecheck(None, True, current.main_head)
+    elif current.main_head != initial.main_head:
+        reasons.append("主 checkout 的 HEAD 在確認期間改變")
+
     if not reasons:
-        return None
-    return "；".join(reasons) + "；請重新預覽後再執行。"
+        return ExecutionGuardRecheck(None, False, current.main_head)
+    return ExecutionGuardRecheck(
+        "；".join(dict.fromkeys(reasons)) + "；請重新預覽後再執行。",
+        False,
+        current.main_head,
+    )
+
+
+def _holder_sidecars_for_target(
+    path: Path,
+) -> tuple[list[Path], list[str]]:
+    sidecars: set[Path] = set()
+    errors: list[str] = []
+
+    if path.name.endswith(_HOLDER_JSON_SUFFIX):
+        sidecars.add(path)
+    elif path.name.endswith(_SQLITE_HOLDER_SUFFIXES):
+        clone_name = path.name
+        for suffix in _SQLITE_HOLDER_SUFFIXES:
+            if clone_name.endswith(suffix):
+                clone_name = clone_name[: -len(suffix)]
+                break
+        sidecars.add(path.with_name(clone_name + _HOLDER_JSON_SUFFIX))
+    else:
+        sidecars.add(Path(f"{path}{_HOLDER_JSON_SUFFIX}"))
+
+    if path.is_dir() and not path.is_symlink():
+        def on_walk_error(error: OSError) -> None:
+            errors.append(str(error))
+
+        for current, _directories, filenames in os.walk(
+            path, followlinks=False, onerror=on_walk_error
+        ):
+            current_path = Path(current)
+            sidecars.update(
+                current_path / filename
+                for filename in filenames
+                if filename.endswith(_HOLDER_JSON_SUFFIX)
+            )
+
+    existing = sorted(candidate for candidate in sidecars if os.path.lexists(candidate))
+    return existing, errors
+
+
+def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
+    sidecars, scan_errors = _holder_sidecars_for_target(path)
+    if scan_errors:
+        return (
+            "無法完整掃描目標目錄內的 APFS 複本 holder；fail closed："
+            + "；".join(scan_errors)
+        )
+
+    scratch_root = (manager.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
+    lease_root = scratch_root / "space-leases"
+    for sidecar in sidecars:
+        try:
+            liveness = msa_scratch_clone_guard.holder_liveness(
+                sidecar,
+                run_guard_root=scratch_root,
+                space_lease_root=lease_root,
+            )
+        except Exception as exc:
+            return (
+                f"無法判斷 holder {sidecar} 的存活狀態；fail closed："
+                f"{type(exc).__name__}: {exc}"
+            )
+        if liveness.status == "RELEASED":
+            continue
+        if liveness.status == "ORPHAN" and not liveness.errors:
+            continue
+
+        holder = liveness.holder or "未知"
+        if liveness.status == "ACTIVE":
+            evidence_parts: list[str] = []
+            for evidence in liveness.evidence:
+                source = evidence.get("source", "unknown")
+                if source in {"pid", "owner_pid"}:
+                    evidence_parts.append(f"{source} PID={evidence.get('pid', '未知')}")
+                elif source == "run_guard":
+                    evidence_parts.append(
+                        f"run-guard={evidence.get('holder_code', holder)}"
+                    )
+                elif source == "space_lease":
+                    evidence_parts.append(f"lease={evidence.get('holder', holder)}")
+                else:
+                    evidence_parts.append(f"{source}={dict(evidence)}")
+            evidence_text = "、".join(evidence_parts) or "存活證據格式缺漏"
+            return (
+                f"使用中的 APFS 複本受保護：holder={holder}；"
+                f"證據：{evidence_text}；sidecar={sidecar}。"
+            )
+
+        detail = "；".join(liveness.errors) or "沒有可用的存活證據"
+        return (
+            f"無法安全判斷 APFS 複本 holder={holder}（{liveness.status}）；"
+            f"fail closed：{detail}；sidecar={sidecar}。"
+        )
+    return None
 
 
 def _read_confirmation(input_stream: TextIO) -> str | None:
@@ -425,6 +620,8 @@ class DeleteManager:
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
+        self.main_head_advanced = False
+        self.main_head_execute: str | None = None
 
     def _reset_batch_snapshot(self) -> None:
         self._batch_protections = None
@@ -438,6 +635,23 @@ class DeleteManager:
         self._files_only_scan_roots_error = None
         self._files_only_scan_aliases = None
         self._files_only_scan_aliases_error = None
+
+    def _invalidate_head_dependent_caches(self) -> list[str]:
+        self._reset_batch_snapshot()
+        self.recent_use_assessments.clear()
+        self.recent_conversation_paths.clear()
+        self._recent_conversation_targets.clear()
+        self.recent_conversation_error = None
+        self.private_sizes.clear()
+        return [
+            "產品路徑掃描與保護快取（_batch_protections，含 origin/main 和工作樹 "
+            "git grep 結果）：清空，逐項重掃",
+            "預覽索引與 worktree 清單（_batch_path_index、_batch_worktree_list、"
+            "_batch_worktree_entries）：清空，逐項重建",
+            "files-only 掃描根目錄、連結與 worktree 根目錄：清空，重新掃描",
+            "recent_use_assessments 與近期對話路徑快取：清空，逐項重新評估並刷新對話路徑",
+            "private_sizes：清空，逐項重新量測",
+        ]
 
     def _worktree_list(self) -> subprocess.CompletedProcess[str]:
         if self._batch_cache_enabled and self._batch_worktree_list is not None:
@@ -811,6 +1025,7 @@ class DeleteManager:
         input_stream = stdin or sys.stdin
         output_stream = stdout or sys.stdout
         execution_guard = self.execution_guard or _capture_execution_guard(self.runtime)
+        self.execution_guard = execution_guard
         decision = self.evaluate(target)
 
         if execute and not _is_interactive(input_stream):
@@ -874,20 +1089,29 @@ class DeleteManager:
             self._print_result(declined, output_stream)
             return self._record(declined, "CONFIRMATION_DECLINED")
 
-        guard_reason = _recheck_execution_guard(
+        guard_recheck = _recheck_execution_guard(
             self.runtime, execution_guard, output_stream
         )
-        if guard_reason is not None:
+        if guard_recheck.reason is not None:
             stale = Decision(
                 allowed=False,
                 target=decision.target,
                 path=decision.path,
                 action=decision.action,
                 size_bytes=decision.size_bytes,
-                reason=guard_reason,
+                reason=guard_recheck.reason,
             )
             self._print_result(stale, output_stream)
             return self._record(stale, "BLOCKED_ON_RECHECK")
+
+        if guard_recheck.head_advanced:
+            self.main_head_advanced = True
+            self.main_head_execute = guard_recheck.main_head_execute
+            invalidated = self._invalidate_head_dependent_caches()
+            output_stream.write("已作廢依舊 HEAD 建立的快取：\n")
+            for cache_name in invalidated:
+                output_stream.write(f"- {cache_name}\n")
+            self.prepare_recent_conversation_paths({target}, refresh=True)
 
         # Rebuild every protection source after confirmation, immediately before action.
         current = self.evaluate(target)
@@ -1003,6 +1227,10 @@ class DeleteManager:
                 size_bytes,
                 "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
             )
+
+        holder_reason = _holder_liveness_block(self, path)
+        if holder_reason:
+            return Decision(False, target, path, "none", size_bytes, holder_reason)
 
         scratch_root = (
             self.runtime.main_checkout or CANONICAL_REPO
@@ -1725,6 +1953,9 @@ class DeleteManager:
                 decision.target, PrivateSize(None)
             ).bytes,
         }
+        if self.main_head_advanced and self.execution_guard is not None:
+            record["main_head_preview"] = self.execution_guard.main_head or ""
+            record["main_head_execute"] = self.main_head_execute or ""
         if extra:
             record.update(extra)
         try:
@@ -3064,7 +3295,10 @@ def _write_confirmation_summary(
         f"確認逾時：{CONFIRMATION_TIMEOUT_SECONDS} 秒；"
         f"等待截止台北時間：{deadline:%Y-%m-%d %H:%M:%S %z}\n"
     )
-    output.write("確認期間不要合併 PR 或執行 msa_update_main，否則會整批取消。\n")
+    output.write(
+        "確認期間若主 checkout 快轉至 origin/main，會依新 HEAD 逐項重查；"
+        "其他安全檢查變動仍會整批取消。\n"
+    )
     output.write("==================================\n")
 
 
@@ -3190,13 +3424,13 @@ def _execute_batch(
     execution_guard = manager.execution_guard or _capture_execution_guard(
         manager.runtime
     )
-    guard_reason = _recheck_execution_guard(manager.runtime, execution_guard, output)
-    if guard_reason is not None:
+    guard_recheck = _recheck_execution_guard(manager.runtime, execution_guard, output)
+    if guard_recheck.reason is not None:
         for target, decision in allowed_targets:
             if not _record_batch_block(
                 manager,
                 target,
-                guard_reason,
+                guard_recheck.reason,
                 output,
                 result="BLOCKED_ON_RECHECK",
                 size_bytes=decision.size_bytes,
@@ -3206,6 +3440,14 @@ def _execute_batch(
         output.write("確認後 freshness 檢查未通過；整批未執行，請重新預覽。\n")
         output.flush()
         return 1
+
+    if guard_recheck.head_advanced:
+        manager.main_head_advanced = True
+        manager.main_head_execute = guard_recheck.main_head_execute
+        invalidated = manager._invalidate_head_dependent_caches()  # pyright: ignore[reportPrivateUsage]
+        output.write("已作廢依舊 HEAD 建立的快取：\n")
+        for cache_name in invalidated:
+            output.write(f"- {cache_name}\n")
 
     try:
         current_snapshot, _ = _snapshot_target_list(list_path)
@@ -3234,7 +3476,8 @@ def _execute_batch(
         output.write(reason + "\n")
         return 1
 
-    manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+    if not guard_recheck.head_advanced:
+        manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
     manager.prepare_recent_conversation_paths(targets, refresh=True)
     conversations_at = time.monotonic()
     completed: list[str] = []

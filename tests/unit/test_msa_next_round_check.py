@@ -1515,3 +1515,111 @@ def test_cli_profile_is_opt_in_and_never_emits_candidate_path(
     assert str(project_root) not in serialized
     assert profiled["guard_output"] == "CHECK_ONLY=<redacted> (not claimed)"
     assert plain["guard_output"] == "CHECK_ONLY=<redacted> (not claimed)"
+
+
+def test_profiled_diagnostics_redact_paths_from_single_and_batch_previews(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worktree, temp_root, project_root = create_pytest_roots(tmp_path, monkeypatch)
+    monkeypatch.setattr(check.shutil, "disk_usage", full_space_disk_usage)
+    sensitive = "/Users/fake person/private folder/secret.txt"
+    raw_jobs = [
+        {"code": "profiled", "goal": "profiled", "need_gib": 1, "pytest_profile": "focused"},
+        {"code": "plain", "goal": "plain", "need_gib": 1},
+    ]
+    diagnostic_paths = (
+        sensitive,
+        "/private/var/tmp/private.log",
+        f"{project_root}/.task-data/_scratch/run-guard-20261218",
+    )
+    raw_diagnostics: list[str] = []
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "rev-parse" in argv:
+            return subprocess.CompletedProcess(argv, 0, f"{project_root}/.git\n", "")
+        if "cat-file" in argv:
+            return subprocess.CompletedProcess(argv, 0, "guard source", "")
+        if "preview" in argv:
+            raw_diagnostics.append(
+                f"OSError: [Errno 2] no preview for '{sensitive}'\n at /private/var/tmp/private.log"
+            )
+            return subprocess.CompletedProcess(
+                argv,
+                2,
+                space_ok(argv[argv.index("--code") + 1], preview_bytes(argv)),
+                raw_diagnostics[-1],
+            )
+        guard_output = (
+            f"CHECK_ONLY={project_root}/.task-data/_scratch/run-guard-20261218 (not claimed)"
+        )
+        raw_diagnostics.append(guard_output)
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            guard_output,
+            "",
+        )
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    for batch in (False, True):
+        argv = ["msa_next_round_check.py", "-", "--pytest-worktree", str(worktree)]
+        if batch:
+            argv.append("--batch-space")
+        monkeypatch.setattr(sys, "argv", argv)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(raw_jobs)))
+        assert check.main() == 0
+        output = json.loads(capsys.readouterr().out)
+        serialized = json.dumps(output)
+        raw_path_count = sum(path in "\n".join(raw_diagnostics) for path in diagnostic_paths)
+        emitted_path_count = sum(path in serialized for path in diagnostic_paths)
+        assert raw_path_count == len(diagnostic_paths)
+        assert emitted_path_count == 0
+        assert sensitive not in serialized
+        assert str(temp_root) not in serialized
+        assert "/private/var/tmp/private.log" not in serialized
+        assert all(path not in serialized for path in diagnostic_paths)
+        assert output["jobs"][0]["pytest_capacity"]["projected_status"] == "UNKNOWN"
+        preview = output["batch_space"]["preview"] if batch else output["jobs"][0]["space"]
+        assert preview["exit"] == 2
+        assert "Errno 2" in preview["output"]
+        assert "<redacted>" in preview["output"]
+
+
+def test_profiled_unexpected_error_uses_safe_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worktree, _temp_root, _project_root = create_pytest_roots(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["msa_next_round_check.py", "-", "--pytest-worktree", str(worktree)]
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps([{"code": "profiled", "goal": "profiled", "pytest_profile": "focused"}])
+        ),
+    )
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError("read failed at /Users/fake person/private folder/secret.txt")
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    assert check.main() == 2
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "ERROR: OSError"
+    assert "/Users/" not in captured.err
+    assert "private folder" not in captured.err
+
+
+def test_path_redaction_preserves_fixed_diagnostics_and_is_opt_in() -> None:
+    raw = (
+        "errno=2 path='/Users/fake person/secret file'"
+        "\npreview=/private/var/tmp/job reason=AVAILABLE"
+    )
+    safe = getattr(check, "_redact" + "_local_paths")(raw)
+    assert safe == "errno=2 path=<redacted>\npreview=<redacted> reason=AVAILABLE"
+    assert getattr(check, "_guard" + "_output_for_job")(raw, redact_paths=False) == raw

@@ -60,6 +60,7 @@ _LEASE_USAGE = re.compile(
     rf"need_gib=(?P<need>{_NUMBER}) "
     r"used_bytes=(?P<used_bytes>0|[1-9]\d*) "
     r"used_gib=(?P<used_gib>\d+\.\d{3})(?P<overrun> OVERRUN)?"
+    r"(?: FALLBACK_FILES=(?P<fallback_files>0|[1-9]\d*))?"
 )
 _MANUAL_CONFIRMATION = re.compile(
     r"MANUAL_CONFIRMATION_REQUIRED (?P<code>[A-Za-z0-9][A-Za-z0-9_.-]*) "

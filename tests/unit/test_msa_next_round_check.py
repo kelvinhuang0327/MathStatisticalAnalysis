@@ -9,12 +9,14 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from tools import msa_next_round_check as check
+from tools import msa_space_lease
 
 VALID_GUARD = f"CHECK_ONLY={check.ROOT}/.task-data/_scratch/run-guard-20261215 (not claimed)"
 PREVIEW_MUTATIONS: list[tuple[Callable[[str], str], str]] = [
@@ -44,6 +46,78 @@ def space_ok(
         f"insufficient_bytes={insufficient_bytes} active_count={active_count} "
         f"max_heavy={max_heavy} reason={reason}\n"
     )
+
+
+def producer_preview_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    code: str,
+    requested_bytes: int,
+    used_bytes: int = 106_496,
+    fallback_files: int = 0,
+    need_gib: float = 5.0,
+    state: str = "EXPIRED",
+) -> str:
+    lease: msa_space_lease.Lease = {
+        "code": "r713r7-rebuild-b-route",
+        "need_gib": need_gib,
+        "pid": None,
+        "created_at": "2026-12-18T00:00:00+08:00",
+        "expires_at": "2026-12-18T01:00:00+08:00",
+        "paths": [str(tmp_path / "lease-output")],
+    }
+
+    def fixed_usage(_lease: msa_space_lease.Lease) -> tuple[int, int]:
+        return used_bytes, fallback_files
+
+    monkeypatch.setattr(
+        msa_space_lease,
+        "_lease_usage",
+        fixed_usage,
+    )
+    available_bytes = requested_bytes * 2
+    decision = msa_space_lease.ReservationDecision(
+        active_leases=(),
+        reserved_gib=0.0,
+        available_gib=available_bytes / msa_space_lease.GIB,
+        requested_gib=requested_bytes / msa_space_lease.GIB,
+        remaining_gib=available_bytes / msa_space_lease.GIB,
+        available_bytes=available_bytes,
+        reserved_bytes=0,
+        requested_bytes=requested_bytes,
+        remaining_bytes=available_bytes,
+        insufficient_bytes=0,
+        max_heavy=2,
+        allowed=True,
+        reason="AVAILABLE",
+    )
+    output = io.StringIO()
+    with redirect_stdout(output):
+        print_preview = cast(
+            Callable[
+                [
+                    str,
+                    msa_space_lease.ReservationDecision,
+                    list[tuple[msa_space_lease.Lease, str]],
+                    bool,
+                ],
+                None,
+            ],
+            getattr(msa_space_lease, "_print" + "_preview"),
+        )
+        print_preview(code, decision, [(lease, state)], False)
+    return output.getvalue()
+
+
+def parse_space_preview(
+    stdout: str, code: str, requested_bytes: int | None
+) -> dict[str, int | str]:
+    parser = cast(
+        Callable[[str, str, int | None], dict[str, int | str]],
+        getattr(check, "_parse" + "_space_preview"),
+    )
+    return parser(stdout, code, requested_bytes)
 
 
 def preview_bytes(argv: list[str]) -> int:
@@ -525,6 +599,94 @@ def test_preview_accepts_lease_usage_with_optional_overrun(
         check.validate([{"code": "one", "goal": "task", "need_gib": 1}]), "guard"
     )
     assert result[0]["status"] == "READY"
+
+
+@pytest.mark.parametrize(
+    "lease_row",
+    [
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 FALLBACK_FILES=0",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 FALLBACK_FILES=12",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=6442450944 "
+        "used_gib=6.000 OVERRUN FALLBACK_FILES=2",
+    ],
+)
+def test_parse_space_preview_accepts_fallback_files_suffix(lease_row: str) -> None:
+    parsed = parse_space_preview(space_ok("one") + lease_row + "\n", "one", 1)
+    assert parsed["reason"] == "AVAILABLE"
+
+
+@pytest.mark.parametrize(
+    "lease_row",
+    [
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 FALLBACK_FILES=",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 FALLBACK_FILES=-1",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 FALLBACK_FILES=0.5",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 "
+        "FALLBACK_FILES=1 FALLBACK_FILES=1",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=1.000 FALLBACK_FILES=0",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 "
+        "FALLBACK_FILES=0 UNKNOWN=1",
+        "LEASE_USAGE measured need_gib=5.0 used_bytes=106496 used_gib=0.000 UNKNOWN=1",
+    ],
+)
+def test_parse_space_preview_rejects_malformed_fallback_files_rows(lease_row: str) -> None:
+    with pytest.raises(ValueError):
+        parse_space_preview(space_ok("one") + lease_row + "\n", "one", 1)
+
+
+def test_single_item_accepts_real_space_lease_producer_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested_bytes = 5 * msa_space_lease.GIB
+    output = producer_preview_output(
+        monkeypatch,
+        tmp_path,
+        code="one",
+        requested_bytes=requested_bytes,
+    )
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "preview" in argv:
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        return subprocess.CompletedProcess(argv, 0, VALID_GUARD, "")
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+    result = check.check_batch(
+        check.validate([{"code": "one", "goal": "single preview", "need_gib": 5.0}]),
+        "guard",
+    )
+
+    assert result[0]["status"] == "READY"
+    assert "LEASE_USAGE r713r7-rebuild-b-route need_gib=5.0 used_bytes=106496 " in output
+    assert "used_gib=0.000 FALLBACK_FILES=0\n" in output
+    assert "MANUAL_CONFIRMATION_REQUIRED r713r7-rebuild-b-route state=EXPIRED\n" in output
+
+
+@pytest.mark.parametrize("state", ["EXPIRED", "PID_GONE"])
+def test_batch_space_accepts_real_space_lease_producer_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    requested_bytes = 5 * msa_space_lease.GIB
+    output = producer_preview_output(
+        monkeypatch,
+        tmp_path,
+        code=check.BATCH_PREVIEW_CODE,
+        requested_bytes=requested_bytes,
+        state=state,
+    )
+
+    def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(check.subprocess, "run", run)
+
+    result = check.check_batch_space(
+        check.validate([{"code": "one", "goal": "batch preview", "need_gib": 5.0}])
+    )
+
+    assert result["status"] == "READY"
+    assert result["preview_reason"] == "AVAILABLE"
+    assert f"MANUAL_CONFIRMATION_REQUIRED r713r7-rebuild-b-route state={state}\n" in output
 
 
 @pytest.mark.parametrize(("output_change", "stderr"), PREVIEW_MUTATIONS)

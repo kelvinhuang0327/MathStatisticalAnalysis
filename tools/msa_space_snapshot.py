@@ -27,12 +27,8 @@ try:
 except ImportError:  # pragma: no cover - fcntl is unavailable on some platforms.
     fcntl = None  # type: ignore[assignment]
 
-MAIN_CHECKOUT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
-)
-SNAPSHOT_FILE = (
-    MAIN_CHECKOUT / ".task-data/_scratch/space-snapshots/snapshots.jsonl"
-)
+MAIN_CHECKOUT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
+SNAPSHOT_FILE = MAIN_CHECKOUT / ".task-data/_scratch/space-snapshots/snapshots.jsonl"
 _ATTR_BIT_MAP_COUNT = 5
 _ATTR_CMNEXT_PRIVATESIZE = 0x00000008
 _FSOPT_NOFOLLOW = 0x00000001
@@ -320,10 +316,7 @@ def scan_root(
     visited_entries = 0
     for child_path, child_stat, child_item in pending:
         visited_entries += 1
-        if (
-            space_check is not None
-            and visited_entries % _SPACE_CHECK_INTERVAL == 0
-        ):
+        if space_check is not None and visited_entries % _SPACE_CHECK_INTERVAL == 0:
             space_check()
         if stat.S_ISDIR(child_stat.st_mode):
             if child_stat.st_dev != root_stat.st_dev:
@@ -353,10 +346,7 @@ def scan_root(
         child_dirs: list[tuple[str, list[os.DirEntry[str]]]] = []
         for entry in entries:
             visited_entries += 1
-            if (
-                space_check is not None
-                and visited_entries % _SPACE_CHECK_INTERVAL == 0
-            ):
+            if space_check is not None and visited_entries % _SPACE_CHECK_INTERVAL == 0:
                 space_check()
             entry_path = os.path.join(directory_path, entry.name)
             child_item = _item_child_for(entry_path, root_path, children)
@@ -380,9 +370,7 @@ def scan_root(
                     continue
                 child_dirs.append((entry_path, descendants))
             elif stat.S_ISREG(info.st_mode):
-                _add_file_size(
-                    entry_path, info, root_item, child_item, seen_inodes
-                )
+                _add_file_size(entry_path, info, root_item, child_item, seen_inodes)
             elif stat.S_ISLNK(info.st_mode):
                 skipped_symlinks += 1
         stack.extend(reversed(child_dirs))
@@ -400,9 +388,7 @@ def scan_root(
     }
 
 
-def default_roots(
-    *, home: Path | None = None, temp_root: str | None = None
-) -> list[str]:
+def default_roots(*, home: Path | None = None, temp_root: str | None = None) -> list[str]:
     home = Path.home() if home is None else home
     temp_root = tempfile.gettempdir() if temp_root is None else temp_root
     return [
@@ -432,8 +418,7 @@ def pytest_temp_roots(
             matches = sorted(
                 entry.path
                 for entry in iterator
-                if entry.name.startswith("msa-pytest.")
-                and not entry.is_symlink()
+                if entry.name.startswith("msa-pytest.") and not entry.is_symlink()
             )
     except OSError:
         return [], time.perf_counter() - started, 1
@@ -532,8 +517,7 @@ def create_snapshot(extra_roots: list[str] | None = None) -> dict[str, object]:
     initial_available = metadata["data_volume_available_bytes"]
     if isinstance(initial_available, int) and initial_available < _MIN_AVAILABLE_BYTES:
         raise LowSpaceError(
-            f"可用空間低於 1 GiB ({initial_available} bytes); "
-            "尚未開始掃描; 快照未寫入。"
+            f"可用空間低於 1 GiB ({initial_available} bytes); 尚未開始掃描; 快照未寫入。"
         )
 
     root_records: list[dict[str, object]] = []
@@ -586,9 +570,7 @@ def _flatten_items(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
             candidates.setdefault(item["path"], []).append(item)
     flattened: dict[str, dict[str, Any]] = {}
     for path, items in candidates.items():
-        flattened[path] = next(
-            (item for item in items if item.get("is_root")), items[0]
-        )
+        flattened[path] = next((item for item in items if item.get("is_root")), items[0])
     return flattened
 
 
@@ -609,6 +591,25 @@ def _known_absence(snapshot: dict[str, Any], path: str) -> bool:
     return nearest_root.get("errors", 1) == 0
 
 
+def _leaf_paths(paths: set[str]) -> set[str]:
+    """Return paths without descendants using indexed separator-prefix lookups."""
+    paths_by_descendant_prefix: dict[str, list[str]] = {}
+    for path in paths:
+        descendant_prefix = path.rstrip(os.sep) + os.sep
+        paths_by_descendant_prefix.setdefault(descendant_prefix, []).append(path)
+
+    non_leaf_paths: set[str] = set()
+    for path in paths:
+        for separator_index, character in enumerate(path):
+            if character != os.sep:
+                continue
+            prefix = path[: separator_index + 1]
+            for ancestor in paths_by_descendant_prefix.get(prefix, ()):
+                if ancestor != path:
+                    non_leaf_paths.add(ancestor)
+    return paths - non_leaf_paths
+
+
 def _swap_value(snapshot: dict[str, Any], field: str) -> tuple[int | None, bool]:
     swap = snapshot.get("swap")
     if not isinstance(swap, dict):
@@ -627,11 +628,7 @@ def _swap_delta(
 ) -> tuple[int | None, int | None, int | None, bool]:
     old_value, old_missing = _swap_value(before, field)
     new_value, new_missing = _swap_value(after, field)
-    delta = (
-        new_value - old_value
-        if old_value is not None and new_value is not None
-        else None
-    )
+    delta = new_value - old_value if old_value is not None and new_value is not None else None
     return old_value, new_value, delta, old_missing or new_missing
 
 
@@ -656,11 +653,7 @@ def compare_snapshots(
             if new_item is None
             else new_item.get("private_bytes")
         )
-        delta = (
-            None
-            if old_value is None or new_value is None
-            else int(new_value) - int(old_value)
-        )
+        delta = None if old_value is None or new_value is None else int(new_value) - int(old_value)
         rows.append(
             {
                 "path": path,
@@ -677,19 +670,11 @@ def compare_snapshots(
             row["path"],
         )
     )
-    leaf_paths = [
-        path
-        for path in all_paths
-        if not any(_is_descendant(other, path) for other in all_paths)
-    ]
+    leaf_paths = _leaf_paths(all_paths)
     known_leaf_rows = [
-        row
-        for row in rows
-        if row["path"] in leaf_paths and row["delta_private_bytes"] is not None
+        row for row in rows if row["path"] in leaf_paths and row["delta_private_bytes"] is not None
     ]
-    private_delta_total = sum(
-        int(row["delta_private_bytes"]) for row in known_leaf_rows
-    )
+    private_delta_total = sum(int(row["delta_private_bytes"]) for row in known_leaf_rows)
     available_before = before.get("data_volume_available_bytes")
     available_after = after.get("data_volume_available_bytes")
     if available_before is None or available_after is None:
@@ -699,11 +684,11 @@ def compare_snapshots(
         available_decrease = int(available_before) - int(available_after)
         unattributed = available_decrease - private_delta_total
 
-    swap_total_before, swap_total_after, swap_total_delta, swap_total_missing = (
-        _swap_delta(before, after, "total_bytes")
+    swap_total_before, swap_total_after, swap_total_delta, swap_total_missing = _swap_delta(
+        before, after, "total_bytes"
     )
-    swap_used_before, swap_used_after, swap_used_delta, swap_used_missing = (
-        _swap_delta(before, after, "used_bytes")
+    swap_used_before, swap_used_after, swap_used_delta, swap_used_missing = _swap_delta(
+        before, after, "used_bytes"
     )
     swap_vm_root_included = any(
         root.get("path") == "/System/Volumes/VM"
@@ -725,9 +710,7 @@ def compare_snapshots(
         unattributed_after_swap = unattributed - swap_adjustment
 
     displayed_rows = [
-        row
-        for row in rows
-        if row["delta_private_bytes"] is None or row["delta_private_bytes"] != 0
+        row for row in rows if row["delta_private_bytes"] is None or row["delta_private_bytes"] != 0
     ]
     return {
         "before_captured_at": before.get("captured_at"),
@@ -748,9 +731,7 @@ def compare_snapshots(
         "swap_vm_root_included": swap_vm_root_included,
         "swap_adjustment_bytes": swap_adjustment,
         "unattributed_after_swap_bytes": unattributed_after_swap,
-        "unknown_item_count": sum(
-            1 for row in rows if row["delta_private_bytes"] is None
-        ),
+        "unknown_item_count": sum(1 for row in rows if row["delta_private_bytes"] is None),
         "items": displayed_rows[:limit],
     }
 
@@ -774,9 +755,7 @@ def _format_size(value: int | None, *, signed: bool = False) -> str:
 def format_diff(result: dict[str, Any]) -> str:
     items = result["items"]
 
-    def format_swap_delta(
-        delta_key: str, missing_key: str
-    ) -> str:
+    def format_swap_delta(delta_key: str, missing_key: str) -> str:
         if result[missing_key]:
             return "舊快照無此欄"
         return _format_size(result[delta_key], signed=True)
@@ -784,9 +763,7 @@ def format_diff(result: dict[str, Any]) -> str:
     if result["swap_total_field_missing"] and not result["swap_vm_root_included"]:
         unattributed_after_swap = "舊快照無此欄"
     else:
-        unattributed_after_swap = _format_size(
-            result["unattributed_after_swap_bytes"], signed=True
-        )
+        unattributed_after_swap = _format_size(result["unattributed_after_swap_bytes"], signed=True)
 
     lines = [
         f"快照: {result['before_captured_at']} → {result['after_captured_at']}",
@@ -802,8 +779,7 @@ def format_diff(result: dict[str, Any]) -> str:
         f"{format_swap_delta('swap_total_delta_bytes', 'swap_total_field_missing')}",
         "swap 使用量變化 (used_bytes): "
         f"{format_swap_delta('swap_used_delta_bytes', 'swap_used_field_missing')}",
-        "扣除 swap 後的未歸因量: "
-        f"{unattributed_after_swap}",
+        f"扣除 swap 後的未歸因量: {unattributed_after_swap}",
         "扣除算法: 未歸因量減 swap total_bytes 變化; 若任一快照含 /System/Volumes/VM 根目錄, "
         "視為已計入私有大小變化合計, 調整量為 0, 避免重複扣除.",
         f"未知項目: {result['unknown_item_count']}",
@@ -857,9 +833,7 @@ def is_compressed_file(file_flags: int) -> bool:
     return bool(file_flags & _UF_COMPRESSED)
 
 
-def read_file_physical_extents(
-    file_descriptor: int, file_size: int
-) -> list[tuple[int, int]]:
+def read_file_physical_extents(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
     """Return physical (device offset, length) extents without reading file data."""
     if fcntl is None or not callable(getattr(fcntl, "fcntl", None)):
         raise OSError("fcntl is unavailable")
@@ -875,9 +849,7 @@ def read_file_physical_extents(
         if len(response) < _LOG2PHYS_STRUCT.size:
             raise OSError("F_LOG2PHYS_EXT returned a truncated result")
 
-        flags, contiguous_bytes, device_offset = _LOG2PHYS_STRUCT.unpack_from(
-            response
-        )
+        flags, contiguous_bytes, device_offset = _LOG2PHYS_STRUCT.unpack_from(response)
         if contiguous_bytes <= 0 or contiguous_bytes > remaining:
             raise OSError(
                 "F_LOG2PHYS_EXT returned an invalid contiguous length "
@@ -930,9 +902,7 @@ def _collect_regular_files(
             visited_directories.add(directory_identity)
             try:
                 with os.scandir(path) as directory:
-                    children = sorted(
-                        (entry.path for entry in directory), reverse=True
-                    )
+                    children = sorted((entry.path for entry in directory), reverse=True)
             except OSError as exc:
                 issues.append({"path": path, "error": str(exc)})
                 continue
@@ -1015,9 +985,7 @@ def _range_bytes(ranges: list[tuple[int, int]]) -> int:
     return sum(end - start for start, end in ranges)
 
 
-def _intersection_bytes(
-    left: list[tuple[int, int]], right: list[tuple[int, int]]
-) -> int:
+def _intersection_bytes(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> int:
     left_union = _merge_physical_ranges(left)
     right_union = _merge_physical_ranges(right)
     total = 0
@@ -1034,9 +1002,7 @@ def _intersection_bytes(
     return total
 
 
-def _difference_bytes(
-    left: list[tuple[int, int]], right: list[tuple[int, int]]
-) -> int:
+def _difference_bytes(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> int:
     left_union = _merge_physical_ranges(left)
     right_union = _merge_physical_ranges(right)
     return _range_bytes(left_union) - _intersection_bytes(left_union, right_union)
@@ -1051,8 +1017,7 @@ def _ranges_by_device(
             continue
         ranges.setdefault(entry.device, []).extend(entry.extents)
     return {
-        device: _merge_physical_ranges(device_ranges)
-        for device, device_ranges in ranges.items()
+        device: _merge_physical_ranges(device_ranges) for device, device_ranges in ranges.items()
     }
 
 
@@ -1068,8 +1033,7 @@ def _local_snapshot_count() -> tuple[int | None, str | None]:
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     count = sum(
-        line.strip().startswith("com.apple.TimeMachine.")
-        for line in result.stdout.splitlines()
+        line.strip().startswith("com.apple.TimeMachine.") for line in result.stdout.splitlines()
     )
     return count, None
 
@@ -1083,9 +1047,7 @@ def _read_target_list(path: Path) -> list[str]:
         if not item or item.startswith("#"):
             continue
         if not os.path.isabs(item):
-            raise ValueError(
-                f"target list line {line_number} is not an absolute path: {item}"
-            )
+            raise ValueError(f"target list line {line_number} is not an absolute path: {item}")
         target_paths.append(_absolute_path(item))
     return list(dict.fromkeys(target_paths))
 
@@ -1106,9 +1068,7 @@ def calculate_set_reclaim(
     read_extents = extent_reader or read_file_physical_extents
     count_snapshots = snapshot_counter or _local_snapshot_count
 
-    targets, target_missing, target_issues, target_symlinks = _collect_regular_files(
-        target_paths
-    )
+    targets, target_missing, target_issues, target_symlinks = _collect_regular_files(target_paths)
     target_devices = {entry.device for entry in targets.values()}
 
     keeper_roots_missing: list[str] = []
@@ -1116,8 +1076,8 @@ def calculate_set_reclaim(
     keeper_symlinks = 0
     keepers: dict[str, _ReclaimFile] = {}
     if target_devices:
-        all_keepers, keeper_roots_missing, keeper_issues, keeper_symlinks = (
-            _collect_regular_files(keep_roots, device_filter=target_devices)
+        all_keepers, keeper_roots_missing, keeper_issues, keeper_symlinks = _collect_regular_files(
+            keep_roots, device_filter=target_devices
         )
         target_path_set = set(targets)
         min_keeper_bytes = min_keeper_mib * 1024**2
@@ -1143,12 +1103,7 @@ def calculate_set_reclaim(
     unknown_keepers = [entry for entry in keepers.values() if entry.extents is None]
     target_unknown_devices = {entry.device for entry in unknown_targets}
     keeper_unknown_devices = {entry.device for entry in unknown_keepers}
-    partial = bool(
-        target_issues
-        or keeper_issues
-        or unknown_targets
-        or unknown_keepers
-    )
+    partial = bool(target_issues or keeper_issues or unknown_targets or unknown_keepers)
 
     target_rows: list[dict[str, Any]] = []
     known_target_devices: dict[int, list[tuple[str, list[tuple[int, int]]]]] = {}
@@ -1163,31 +1118,19 @@ def calculate_set_reclaim(
             "size_bytes": entry.size_bytes,
             "status": "UNKNOWN" if entry.extents is None else "KNOWN",
             "unknown_reason": entry.unknown_reason,
-            "extent_bytes": (
-                None if entry.extents is None else _range_bytes(entry.extents)
-            ),
+            "extent_bytes": (None if entry.extents is None else _range_bytes(entry.extents)),
         }
-        if (
-            entry.extents is None
-            or entry.device in target_unknown_devices
-            or target_issues
-        ):
+        if entry.extents is None or entry.device in target_unknown_devices or target_issues:
             row["unique_bytes"] = None
         else:
             other_ranges = [
                 item_range
-                for other_path, other_ranges_for_file in known_target_devices.get(
-                    entry.device, []
-                )
+                for other_path, other_ranges_for_file in known_target_devices.get(entry.device, [])
                 if other_path != path
                 for item_range in other_ranges_for_file
             ]
             row["unique_bytes"] = _difference_bytes(ranges, other_ranges)
-        if (
-            entry.extents is None
-            or entry.device in keeper_unknown_devices
-            or keeper_issues
-        ):
+        if entry.extents is None or entry.device in keeper_unknown_devices or keeper_issues:
             row["shared_with_keep_bytes"] = None
         else:
             row["shared_with_keep_bytes"] = _intersection_bytes(
@@ -1214,12 +1157,10 @@ def calculate_set_reclaim(
         "unknown_target_count": len(unknown_targets),
         "unknown_keeper_count": len(unknown_keepers),
         "unknown_targets": [
-            {"path": entry.path, "reason": entry.unknown_reason}
-            for entry in unknown_targets
+            {"path": entry.path, "reason": entry.unknown_reason} for entry in unknown_targets
         ],
         "unknown_keepers": [
-            {"path": entry.path, "reason": entry.unknown_reason}
-            for entry in unknown_keepers
+            {"path": entry.path, "reason": entry.unknown_reason} for entry in unknown_keepers
         ],
         "scan_issues": target_issues + keeper_issues,
         "keeper_roots_missing": keeper_roots_missing,
@@ -1238,12 +1179,9 @@ def _format_set_reclaim(result: dict[str, Any]) -> str:
         f"狀態: {status}",
         f"目標檔 {result['target_file_count']} | 缺漏 {result['missing_count']}",
         f"保留檔: {result['keeper_file_count']}",
-        "目標 extent 聯集: "
-        f"{_format_size(result['target_extent_union_bytes'])}",
-        "與保留檔共用: "
-        f"{_format_size(result['target_shared_with_keep_bytes'])}",
-        "精確可回收: "
-        f"{_format_size(exact) if exact is not None else 'UNKNOWN'}",
+        f"目標 extent 聯集: {_format_size(result['target_extent_union_bytes'])}",
+        f"與保留檔共用: {_format_size(result['target_shared_with_keep_bytes'])}",
+        f"精確可回收: {_format_size(exact) if exact is not None else 'UNKNOWN'}",
     ]
     if result["local_snapshot_count"] is not None:
         lines.append(f"本機快照: {result['local_snapshot_count']}")
@@ -1267,9 +1205,7 @@ def _build_parser() -> argparse.ArgumentParser:
     snapshot_parser.add_argument(
         "--root", action="append", default=[], help="add a directory root to scan"
     )
-    snapshot_parser.add_argument(
-        "--file", type=Path, default=SNAPSHOT_FILE, help=argparse.SUPPRESS
-    )
+    snapshot_parser.add_argument("--file", type=Path, default=SNAPSHOT_FILE, help=argparse.SUPPRESS)
 
     diff_parser = subparsers.add_parser("diff", help="compare two snapshots")
     diff_parser.add_argument("--file", type=Path, default=SNAPSHOT_FILE)

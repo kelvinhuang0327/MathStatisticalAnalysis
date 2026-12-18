@@ -34,6 +34,7 @@ _SQLITE_HEADER = b"SQLite format 3\x00"
 _SIDECAR_SUFFIXES = ("-wal", "-shm")
 _RECENT_FOLDER_HOURS = 6
 _RECENT_PROMPT_HOURS = 48
+_OPEN_PR_QUERY_LIMIT = 1000
 _OFFICIAL_NAMES = {
     "replay-backfill.sqlite3",
     "replay-backfill.db",
@@ -263,36 +264,56 @@ def _string_values(value: object) -> Iterable[str]:
             yield from _string_values(item)
 
 
-def _open_pr_bodies() -> tuple[list[str], str | None]:
+def _open_pr_reference_texts() -> tuple[list[str], str | None]:
     try:
         result = subprocess.run(
-            ["gh", "pr", "list", "--state", "open", "--json", "number,body", "--limit", "1000"],
+            [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--json",
+                "number,headRefName,title,body",
+                "--limit",
+                str(_OPEN_PR_QUERY_LIMIT),
+            ],
             capture_output=True,
             text=True,
             check=False,
             timeout=60,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], f"無法查詢開放 PR：{exc}"
+    except Exception as exc:
+        return [], f"無法查詢開放 PR，引用覆蓋不完整：{exc}"
     if result.returncode != 0:
-        return [], f"無法查詢開放 PR：{result.stderr.strip() or result.returncode}"
+        return [], (
+            f"無法查詢開放 PR，引用覆蓋不完整：{result.stderr.strip() or result.returncode}"
+        )
     try:
         parsed: object = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        return [], f"開放 PR 回傳 JSON 無效：{exc}"
+        return [], f"開放 PR 回傳 JSON 無效，引用覆蓋不完整：{exc}"
     if not isinstance(parsed, list):
-        return [], "開放 PR 回傳值不是清單"
+        return [], "開放 PR 回傳值不是清單，引用覆蓋不完整"
     rows = cast(list[object], parsed)
-    bodies: list[str] = []
-    for raw_row in rows:
+    if len(rows) >= _OPEN_PR_QUERY_LIMIT:
+        return [], (f"開放 PR 查詢達上限 {_OPEN_PR_QUERY_LIMIT} 筆，結果可能截斷，引用覆蓋不完整")
+    references: list[str] = []
+    for index, raw_row in enumerate(rows, start=1):
         if not isinstance(raw_row, dict):
-            return [], "開放 PR 欄位格式無效"
+            return [], f"開放 PR 第 {index} 筆不是 JSON 物件，引用覆蓋不完整"
         row = cast(dict[str, object], raw_row)
-        body = row.get("body", "")
-        if not isinstance(body, str):
-            return [], "開放 PR 欄位格式無效"
-        bodies.append(body)
-    return bodies, None
+        number = row.get("number")
+        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+            return [], f"開放 PR 第 {index} 筆 number 缺漏或格式無效，引用覆蓋不完整"
+        fields: list[str] = []
+        for field_name in ("headRefName", "title", "body"):
+            value = row.get(field_name)
+            if not isinstance(value, str):
+                return [], (f"開放 PR #{number} 欄位 {field_name} 缺漏或格式無效，引用覆蓋不完整")
+            fields.append(value)
+        references.append("\n".join((str(number), *fields)))
+    return references, None
 
 
 def _recent_next_round_prompts(scratch_root: Path, now_ns: int) -> tuple[list[str], list[str]]:
@@ -458,9 +479,7 @@ def _lsof_status(
             info = path.stat()
             target_signatures[path] = (info.st_dev, info.st_ino)
     except OSError as exc:
-        return _unknown_lsof_results(
-            targets, f"目標在 lsof 查詢前消失或無法解析：{exc}"
-        )
+        return _unknown_lsof_results(targets, f"目標在 lsof 查詢前消失或無法解析：{exc}")
 
     sentinel_path: Path | None = None
     try:
@@ -490,9 +509,7 @@ def _lsof_status(
                 return _unknown_lsof_results(targets, f"無法確認程序狀態：{reason}：{exc}")
 
             if result.returncode != 0:
-                return _unknown_lsof_results(
-                    targets, f"lsof 回傳非零退出碼：{result.returncode}"
-                )
+                return _unknown_lsof_results(targets, f"lsof 回傳非零退出碼：{result.returncode}")
             if result.stderr:
                 return _unknown_lsof_results(targets, "lsof stderr 有內容，結果不完整")
             matches = _parse_lsof_fields(
@@ -516,9 +533,7 @@ def _lsof_status(
                     if target_signatures[path] != (info.st_dev, info.st_ino):
                         raise FileNotFoundError(path)
             except OSError as exc:
-                return _unknown_lsof_results(
-                    targets, f"目標在 lsof 查詢期間消失或被替換：{exc}"
-                )
+                return _unknown_lsof_results(targets, f"目標在 lsof 查詢期間消失或被替換：{exc}")
 
             results: dict[Path, tuple[bool | None, str | None]] = {}
             for path in targets:
@@ -544,9 +559,7 @@ def lsof_status(
     match_descendants: bool = False,
 ) -> dict[Path, tuple[bool | None, str | None]]:
     """Shared per-user lsof observation entry point for sibling tools."""
-    return _lsof_status(
-        paths, output_dir, executor=executor, match_descendants=match_descendants
-    )
+    return _lsof_status(paths, output_dir, executor=executor, match_descendants=match_descendants)
 
 
 def _check_lsof_components(
@@ -562,10 +575,15 @@ def _check_lsof_components(
 
 
 def _text_mentions_clone(text: str, clone: Clone, scratch_root: Path) -> bool:
+    normalized_text = text.casefold()
     full_path = os.path.normpath(str(clone.path)).casefold()
     relative_path = clone.path.relative_to(scratch_root).as_posix().casefold()
     folder_name = clone.path.parent.name.casefold()
-    return full_path in text or relative_path in text or bool(folder_name and folder_name in text)
+    return (
+        full_path in normalized_text
+        or relative_path in normalized_text
+        or bool(folder_name and folder_name in normalized_text)
+    )
 
 
 def _add_retention_reasons(
@@ -620,7 +638,9 @@ def _add_retention_reasons(
 
     candidate_texts = [*pr_bodies, *prompt_texts]
     if any(_text_mentions_clone(text, clone, scratch_root) for text in candidate_texts):
-        clone.reasons.append("路徑或資料夾名出現在開放 PR 說明或 48 小時內 next-round prompt")
+        clone.reasons.append(
+            "路徑或資料夾名出現在開放 PR 說明、標題、分支名或 48 小時內 next-round prompt"
+        )
     if clone.private_bytes is None:
         clone.reasons.append("APFS 私有大小未知")
 
@@ -778,7 +798,7 @@ def scan_and_write(
     sources, changelog_error = _read_changelog_sources(
         root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", root
     )
-    pr_bodies, pr_error = _open_pr_bodies()
+    pr_bodies, pr_error = _open_pr_reference_texts()
     prompt_texts, prompt_errors = _recent_next_round_prompts(scratch_root, now_ns)
     global_reasons = [*walk_errors, *prompt_errors]
     if changelog_error:

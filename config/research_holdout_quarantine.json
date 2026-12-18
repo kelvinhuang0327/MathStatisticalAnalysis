@@ -1,0 +1,556 @@
+{
+  "structural_extraction": {
+    "docs/research/p638-k10-k20-layout-search-r1.json": {
+      "fields": [
+        "results[].K",
+        "results[].tickets",
+        "results[].layout_sha256",
+        "results[].p_layout.exact",
+        "results[].search.draw_data_used_for_selection"
+      ],
+      "note": "Structural layout, exact theoretical probability and provenance only; empirical summary fields are prohibited."
+    }
+  },
+  "entries": [
+    {
+      "path": "docs/research/B649_TRACK_B_EH02_DATA_AUTHORITY_AND_PARAMETER_LOCK_RESOLUTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_B_EH02_PARAMETER_LOCK_PROPOSAL_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_BALL_SET_ASSIGNMENT_BOUNDED_ACQUISITION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_BALL_SET_ASSIGNMENT_BOUNDED_ACQUISITION_R1_SAMPLE.csv",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_CONCESSION_PROTOCOL_ERA_MECHANISM_FEASIBILITY_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_CROSS_EXPERIMENT_WEAK_SIGNAL_META_MINING_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_CROSS_EXPERIMENT_WEAK_SIGNAL_META_MINING_R1_MATRIX.csv",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_CROSS_LOTTERY_UNIFORMITY_REPLICATION_P638_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_CROSS_LOTTERY_UNIFORMITY_REPLICATION_T539_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_DIRECTION2_RESELECTION_AFTER_CROSS_LOTTERY_LAG_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_EXTERNAL_FRONTIER_MANIFEST_R1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_EXTERNAL_SOURCE_REGISTRY_R1.csv",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_FORWARD_READINESS_MANIFEST_R1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_FRONTIER_V2_MANIFEST_R1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_FRONTIER_V2_SUCCESSOR_AFTER_TRANSFER_FAILURE_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_FRONTIER_V2_SUCCESSOR_SELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_HIGHER_ORDER_JOINT_UNIFORMITY_B649_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_INFORMATION_FAMILY_GUIDED_NEXT_DIRECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_ORTHOGONAL_DRAW_METADATA_FEASIBILITY_RECON_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_POST2023_CONSENSUS_ALIGNMENT_MECHANISM_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_POST_EH01_EH10_EH02_SUCCESSOR_RESELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_POST_JACKPOT_ERA_CONFOUND_SUCCESSOR_RESELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_POST_PHYSICAL_DRAW_ORDER_SUCCESSOR_RESELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_POST_STRUCTURED_SET_SUCCESSOR_RESELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_PRE_CUTOFF_ORTHOGONAL_INFORMATION_RESELECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_REMAINING18_MANIFEST_R1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_RESEARCH_SURFACE_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_STATIC_CONSENSUS_FAILURE_FEATURES_R1.csv",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_STATIC_CONSENSUS_FAILURE_MODE_MINING_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/B649_TRACK_D_TOP10_MANIFEST_R1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/P638_TRACK_D_HIGHER_ORDER_JOINT_UNIFORMITY_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/T539_TRACK_D_HIGHER_ORDER_JOINT_UNIFORMITY_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/TRACK_D_CROSS_LOTTERY_HIGHER_ORDER_SYNTHESIS_AND_NEXT_DIRECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/TRACK_D_CROSS_LOTTERY_UNIFORMITY_SYNTHESIS_AND_NEXT_DIRECTION_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/TRACK_D_PREDICTION_ONLY_SUCCESSOR_AFTER_UNIFORMITY_SYNTHESIS_R1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/b649-arm-d-vs-sealed-outcome-free-exact-probability-r1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/biglotto-l2-pairwise-eighth-independent-design-freeze-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/constructor-frontier-next-generation-v1-execution-plan-schema.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/constructor-frontier-next-generation-v1-preregistration-draft.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/cross-lottery-research-ledger-r1-schema.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/cross-lottery-research-ledger-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/cross_lottery_research_ledger_r1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/draw-fairness-rerun-2026-12-13.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/forward-power-sample-size-r1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/greedy-min-overlap-constructor-p638-zone1-v1-preregistration-draft.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/greedy-min-overlap-constructor-t539-v1-preregistration-draft.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/higher-order-residual-mechanism-v1-execution-plan-schema.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/higher-order-residual-mechanism-v1-preregistration-draft.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/holdout-renewal-hr1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/j4-geometry-extension-v1-execution-plan-schema.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/low-overlap-geometry-mechanism-v1-execution-plan-schema.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/low-overlap-geometry-mechanism-v1-preregistration-draft.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-evolutionary-gum-exact-native-full-history-r1-result.json",
+      "category": "CONFIRMED_HOLDOUT_OVERLAP_EMPIRICAL"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-k20-conditional-global-diversity-beam-r2-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-k20-two-ticket-joint-replacement-incumbent-r1.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-min-s2-owner-b-exact-bound-r1-result-9e8bc62cf36eab69a6714237841316609907b9da5a8e7026ffb7955950902a0b.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-min-s2-t249-bonf5-single-row-composition-r1-sources/base-judge.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-min-s2-t249-dual-profile-composition-r1-sources/base-judge.txt",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-min-s2-two-bonf5-owners-exact-composition-r1-result-42f6a5ea0e0a5c31bcd67c179ceb40d7599740daf511b57ab29e39bdd1bb4632.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/b649-three-max-profiles-shared-certificate-r2-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/callable-family-dedup-causal-selector-pilot-r1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-p638-zone1-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-p638-zone1-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-p638-zone1-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-t539-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-t539-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-t539-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/constructor-frontier-next-generation-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-constructor-frontier-b649-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-constructor-frontier-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-constructor-frontier-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-b649-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-p638-zone1-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-p638-zone1-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-p638-zone1-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-t539-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-t539-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/diversification-coverage-t539-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh01-eh10-b649-ordinal-temporal-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh01-eh10-b649-ordinal-temporal-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh01-eh10-b649-ordinal-temporal-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh01-eh10-b649-ordinal-temporal-v1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh02-b649-cross-lottery-transfer-entropy-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh02-b649-cross-lottery-transfer-entropy-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh02-b649-cross-lottery-transfer-entropy-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/eh02-b649-cross-lottery-transfer-entropy-v1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/expected-max-exact-1exchange-ascent-daily539-k2-r1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/expected-max-exact-1exchange-ascent-k20-r1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/expected-max-exact-1exchange-ascent-r1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-p638-zone1-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-p638-zone1-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-p638-zone1-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-t539-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-t539-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/greedy-min-overlap-constructor-t539-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/higher-order-residual-mechanism-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/higher-order-residual-mechanism-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/low-overlap-geometry-mechanism-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/low-overlap-geometry-mechanism-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/method-f-reuse-dispersion-tiebreak-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/method-f-reuse-dispersion-tiebreak-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/native-study-campaign-confirmation-baseline-headtohead-r2-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/native-study-first-strategy-campaign-r1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/reference-e-exact-one-exchange-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/reference-e-exact-one-exchange-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/reference-e-iterative-exact-one-exchange-ascent-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/reference-e-iterative-exact-one-exchange-ascent-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/regime-changepoint-cusum-b649-v1-attempt-ledger.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/regime-changepoint-cusum-b649-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/regime-changepoint-cusum-b649-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/regime-changepoint-cusum-b649-v1-result.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-k235-multistart-baseline-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase11-t539-p638-zone1-iterative-exact-1exchange-replication-v1-preregistration.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase11-t539-p638-zone1-iterative-exact-1exchange-replication-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase4-cross-lottery-synthesis-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase5-non-sidon-low-overlap-cross-lottery-synthesis-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase7-next-generation-constructor-cross-structure-synthesis-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/matrix-native-results/strategy-matrix-phase7-reference-designation-v1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/number-uniformity-rerun-2026-12-13.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/other-lottery-layout-historical-backtest-r1.json",
+      "category": "CONFIRMED_HOLDOUT_OVERLAP_EMPIRICAL"
+    },
+    {
+      "path": "docs/research/p638-k10-k20-layout-search-r1.json",
+      "category": "CONFIRMED_HOLDOUT_OVERLAP_EMPIRICAL"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase3-p638-diversification-native-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase5-diversification-constructor-frontier-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase5-geometry-only-portfolio-application-r1-report.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase5-low-overlap-geometry-mechanism-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase5-p638-non-sidon-low-overlap-native-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase5-t539-non-sidon-low-overlap-native-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase6-higher-order-residual-mechanism-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase6-j4-geometry-extension-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/strategy-matrix-phase7-constructor-frontier-next-generation-design-r1.md",
+      "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/t539-k11-k20-certificate.json",
+      "category": "NEEDS_MANUAL_REVIEW"
+    }
+  ]
+}

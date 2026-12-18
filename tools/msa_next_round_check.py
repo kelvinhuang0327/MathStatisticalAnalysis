@@ -144,20 +144,35 @@ def _environment() -> dict[str, str]:
     }
 
 
+_QUOTED_LOCAL_PATH = re.compile(
+    r"\"(/(?:\\.|[^\"\\])*)\"|"
+    r"\'(/(?:\\.|[^\'\\])*)\'|"
+    r"\"(~/(?:\\.|[^\"\\])*)\"|"
+    r"\'(~/(?:\\.|[^\'\\])*)\'"
+)
+_BARE_LOCAL_PATH = re.compile(r"(?<![A-Za-z0-9._:/-])(?:/(?!/)|~/)[^\s\"'<>|),;\]}]+")
+
+
+def _redact_local_paths(output: str) -> str:
+    """Redact local paths in arbitrary diagnostic text without parsing its fields."""
+    output = _QUOTED_LOCAL_PATH.sub("<redacted>", output)
+    return _BARE_LOCAL_PATH.sub("<redacted>", output)
+
+
+def _redact_preview_record(record: object) -> None:
+    if not isinstance(record, dict):
+        return
+    fields = cast(dict[str, Any], record)
+    output = fields.get("output")
+    if isinstance(output, str):
+        fields["output"] = _redact_local_paths(output)
+
+
 def _guard_output_for_job(output: str, *, redact_paths: bool) -> str:
-    """Hide absolute local paths from profile previews while keeping the default shape."""
+    """Hide local paths from profile previews while keeping the default shape."""
     if not redact_paths:
         return output
-    redacted: list[str] = []
-    for line in output.splitlines():
-        key, separator, value = line.partition("=")
-        if separator and value.startswith("/"):
-            suffix = (
-                " (not claimed)" if key == "CHECK_ONLY" and value.endswith(" (not claimed)") else ""
-            )
-            line = f"{key}=<redacted>{suffix}"
-        redacted.append(line)
-    return "\n".join(redacted)
+    return _redact_local_paths(output)
 
 
 def validate(raw: Any) -> list[dict[str, Any]]:
@@ -878,11 +893,17 @@ def main() -> int:
         help="existing worktree directory used only to observe pytest filesystem capacity",
     )
     args = parser.parse_args()
+    redact_diagnostics = False
     try:
         data = (
             sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
         )
-        jobs = validate(json.loads(data, object_pairs_hook=_pairs))
+        raw_jobs = json.loads(data, object_pairs_hook=_pairs)
+        raw_job_items = cast(list[Any], raw_jobs) if isinstance(raw_jobs, list) else []
+        redact_diagnostics = any(
+            isinstance(item, dict) and "pytest_profile" in item for item in raw_job_items
+        )
+        jobs = validate(raw_jobs)
         if "MSA_RUN_GUARD_ROOT" in os.environ or "MSA_SPACE_LEASE_ROOT" in os.environ:
             raise ValueError("guard or lease root override is not allowed")
         common = subprocess.run(
@@ -971,9 +992,20 @@ def main() -> int:
                     item["status"] = "PYTEST_PROJECTED_SPACE_INSUFFICIENT"
                 elif capacity["projected_status"] != "READY":
                     item["status"] = "PYTEST_PROJECTED_CAPACITY_UNKNOWN"
+        if redact_diagnostics:
+            for item in checked:
+                guard_output = item.get("guard_output")
+                if isinstance(guard_output, str):
+                    item["guard_output"] = _redact_local_paths(guard_output)
+                _redact_preview_record(item.get("space"))
+            batch_preview_record = response.get("batch_space")
+            if isinstance(batch_preview_record, dict):
+                batch_fields = cast(dict[str, Any], batch_preview_record)
+                _redact_preview_record(batch_fields.get("preview"))
         print(json.dumps(response, ensure_ascii=False, indent=2))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        detail = type(exc).__name__ if redact_diagnostics else str(exc)
+        print(f"ERROR: {detail}", file=sys.stderr)
         return 2
     return 0
 

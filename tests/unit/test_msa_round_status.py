@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -89,13 +90,21 @@ def test_scans_both_guard_date_formats_and_ignores_helper_directories(
 def test_unclaimed_and_claimed_without_output_are_distinct(tmp_path: Path) -> None:
     scratch, round_dir = scratch_tree(tmp_path)
     add_owner(scratch, "20261216", "claimed")
-    claimed = write_prompt(round_dir, "claimed.txt", "msa_start claimed --goal g")
+    claimed = write_prompt(
+        round_dir,
+        "claimed.txt",
+        "msa_start claimed --goal fixture-goal --branch codex/fixture --continue-of previous-code",
+    )
     unclaimed = write_prompt(round_dir, "unclaimed.txt", "msa_start free --goal g --check-only")
 
-    assert status.analyze_prompt(claimed, scratch)["status"] == "CLAIMED_NO_OUTPUT"
+    claimed_result = status.analyze_prompt(claimed, scratch)
+    assert claimed_result["status"] == "CLAIMED_NO_OUTPUT"
+    assert claimed_result["claim_status"] == "CLAIMED"
+    assert claimed_result["evidence_status"] == "UNKNOWN"
     unclaimed_result = status.analyze_prompt(unclaimed, scratch)
     assert unclaimed_result["status"] == "UNCLAIMED"
     assert unclaimed_result["invocations"] == []
+    assert unclaimed_result["claim_status"] == "UNCLAIMED"
 
 
 def test_multiple_matching_output_folders_are_ambiguous(tmp_path: Path) -> None:
@@ -231,3 +240,250 @@ def test_report_output_is_confined_to_scratch(tmp_path: Path) -> None:
     assert safe.read_text(encoding="utf-8") == "report\n"
     with pytest.raises(ValueError, match="beneath"):
         status.write_output(tmp_path / "outside.md", scratch, "blocked\n")
+
+
+def test_unique_check_only_with_exact_owner_is_claim_evidence(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "preview-task")
+    prompt = write_prompt(
+        round_dir,
+        "preview.txt",
+        "msa_start preview-task --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code --check-only",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["invocations"] == []
+    assert result["claim_status"] == "CLAIMED"
+    assert result["status"] == "CLAIMED_NO_OUTPUT"
+    assert result["claim_basis"] == [str(scratch / "run-guard-20261216/preview-task/owner.json")]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "msa_start wrong-goal --goal other --branch codex/fixture --continue-of previous-code",
+        "msa_start wrong-upstream --goal fixture-goal --branch codex/fixture "
+        "--continue-of forged-parent",
+    ],
+)
+def test_owner_with_wrong_goal_or_upstream_does_not_prove_claim(
+    tmp_path: Path, command: str
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = command.split()[1]
+    add_owner(scratch, "20261216", code)
+    prompt = write_prompt(round_dir, f"{code}.txt", command)
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNCLAIMED"
+    assert result["claim_basis"] == []
+
+
+def test_multiple_exact_owner_sources_are_ambiguous(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "many-owners")
+    add_owner(scratch, "2026-12-16", "many-owners")
+    prompt = write_prompt(
+        round_dir,
+        "many-owners.txt",
+        "msa_start many-owners --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "AMBIGUOUS"
+    assert len(result["claim_basis"]) == 2
+
+
+def test_legacy_summary_pass_is_output_but_not_acceptance_evidence(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "summary-only")
+    add_output(scratch, "summary-only", "20261216", "PASS")
+    prompt = write_prompt(
+        round_dir,
+        "summary-only.txt",
+        "msa_start summary-only --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["status"] == "OUTPUT_PRESENT"
+    assert result["invocations"][0]["output_folders"][0]["status"] == "PASS"
+    assert result["evidence_status"] == "UNKNOWN"
+    assert "no verification.json acceptance was validated" in result["evidence"][0]["reasons"][0]
+
+
+def _passing_acceptance() -> dict[str, Any]:
+    return {
+        "focused_pytest_final": {"exit": 0, "passed": 3, "failed": 0},
+        "pyright": {"exit": 0, "errors": 0},
+        "ruff_check": {"exit": 0},
+        "ruff_format_check": {"exit": 0},
+        "git_diff_check": {"exit": 0},
+    }
+
+
+def test_complete_verification_requires_matching_identity_hash_and_acceptance(
+    tmp_path: Path,
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "verified")
+    output = add_output(scratch, "verified", "20261216", "PASS")
+    prompt = write_prompt(
+        round_dir,
+        "verified.txt",
+        "msa_start verified --goal fixture-goal --branch codex/fixture --continue-of previous-code",
+    )
+    verification = {
+        "task_code": "verified",
+        "prompt_sha256": hashlib.sha256(prompt.read_bytes()).hexdigest(),
+        "status": "COMPLETED_LOCAL_CANDIDATE",
+        "acceptance": _passing_acceptance(),
+    }
+    (output / "verification.json").write_text(json.dumps(verification), encoding="utf-8")
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "CLAIMED"
+    assert result["evidence_status"] == "PASS"
+    assert result["evidence"][0]["acceptance_status"] == "PASS"
+
+
+def test_failed_verification_acceptance_is_separate_from_unknown_scope(
+    tmp_path: Path,
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "failed-check", "20261216", "PASS")
+    prompt = write_prompt(
+        round_dir,
+        "failed-check.txt",
+        "msa_start failed-check --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code",
+    )
+    acceptance = _passing_acceptance()
+    acceptance["focused_pytest_final"] = {"exit": 1, "passed": 2, "failed": 1}
+    verification = {
+        "task_code": "failed-check",
+        "prompt_sha256": hashlib.sha256(prompt.read_bytes()).hexdigest(),
+        "acceptance": acceptance,
+    }
+    (output / "verification.json").write_text(json.dumps(verification), encoding="utf-8")
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["evidence_status"] == "FAIL"
+    assert result["evidence"][0]["artifact_status"] == "PRESENT"
+
+
+@pytest.mark.parametrize(
+    ("name", "payload", "expected"),
+    [
+        (
+            "status-only",
+            {"task_id": "old-format", "status": "COMPLETED"},
+            "UNKNOWN",
+        ),
+        (
+            "no-prompt-hash",
+            {"task_code": "old-format", "acceptance": _passing_acceptance()},
+            "UNKNOWN",
+        ),
+        (
+            "no-acceptance",
+            {"task_code": "old-format", "prompt_sha256": "{prompt_hash}"},
+            "UNKNOWN",
+        ),
+        (
+            "conflicting-task-id",
+            {
+                "task_id": "old-format-from-another-task",
+                "prompt_sha256": "{prompt_hash}",
+                "acceptance": _passing_acceptance(),
+            },
+            "AMBIGUOUS",
+        ),
+    ],
+)
+def test_four_legacy_verification_shapes_remain_unknown_or_ambiguous(
+    tmp_path: Path, name: str, payload: dict[str, Any], expected: str
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "old-format", "20261216", "PASS")
+    prompt = write_prompt(
+        round_dir,
+        f"{name}.txt",
+        "msa_start old-format --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code",
+    )
+    data = dict(payload)
+    if "prompt_sha256" in data:
+        data["prompt_sha256"] = data["prompt_sha256"].replace(
+            "{prompt_hash}", hashlib.sha256(prompt.read_bytes()).hexdigest()
+        )
+    (output / "verification.json").write_text(json.dumps(data), encoding="utf-8")
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["evidence_status"] == expected
+
+
+def test_explicit_evidence_is_pinned_and_unknown_scope_is_not_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    prompt = write_prompt(round_dir, "impact.txt", "msa_start impact-code --goal g")
+    artifact = scratch / "impact" / "impact.json"
+    artifact.parent.mkdir()
+    content = b'{"status":"UNKNOWN_SCOPE"}'
+    artifact.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+
+    exit_code = status.main(
+        [
+            str(prompt),
+            "--evidence",
+            f"impact-code={artifact}",
+            "--evidence-sha256",
+            f"impact-code={digest}",
+            "--compact",
+        ]
+    )
+    compact = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert set(compact[0]) == {"code", "claim", "evidence", "reason"}
+    assert compact[0]["code"] == "impact-code"
+    assert compact[0]["evidence"]["status"] == "UNKNOWN"
+    assert compact[0]["evidence"]["items"][0]["artifact_status"] == "UNKNOWN_SCOPE"
+    assert "no matching task identity" in compact[0]["reason"][-1]
+
+
+def test_evidence_rejects_duplicate_keys_and_hash_drift(tmp_path: Path) -> None:
+    scratch, _ = scratch_tree(tmp_path)
+    artifact = scratch / "artifact.json"
+    artifact.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+
+    with pytest.raises(ValueError, match="duplicate --evidence key"):
+        status.parse_evidence_bindings(
+            [f"code={artifact}", f"code={artifact}"], [f"code={digest}"], scratch
+        )
+    with pytest.raises(ValueError, match="SHA-256 drift"):
+        status.parse_evidence_bindings([f"code={artifact}"], [f"code={'0' * 64}"], scratch)
+
+
+def test_evidence_rejects_symlink_targets(tmp_path: Path) -> None:
+    scratch, _ = scratch_tree(tmp_path)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    link = scratch / "linked.json"
+    link.symlink_to(outside)
+    digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+
+    with pytest.raises(ValueError, match="symlink"):
+        status.parse_evidence_bindings([f"code={link}"], [f"code={digest}"], scratch)

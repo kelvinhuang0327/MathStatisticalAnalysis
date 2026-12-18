@@ -263,7 +263,7 @@ def test_check_only_for_continuation_is_read_only(tmp_path: Path) -> None:
     guard_root = tmp_path / "run-guard-root"
     environment = {
         "MSA_RUN_GUARD_ROOT": str(guard_root),
-        "MSA_RUN_GUARD_NOW": datetime.now(TAIPEI).isoformat(),
+        "MSA_RUN_GUARD_NOW": datetime(2026, 12, 18, 12, tzinfo=TAIPEI).isoformat(),
     }
     source = _run_guard("source-task", "--goal", "source target", extra_env=environment)
     preview = _run_guard(

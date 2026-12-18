@@ -9,9 +9,10 @@ import plistlib
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast
+from zoneinfo import ZoneInfo
 
 import pytest
 from tools import msa_delete
@@ -21,6 +22,14 @@ from lottolab.interfaces.cli import replay_backfill
 
 # Traditional Chinese output assertions intentionally use full-width punctuation.
 # ruff: noqa: RUF001
+
+_HOLDER_TEST_NOW = datetime(2026, 12, 18, 4, 0, tzinfo=UTC)
+
+
+class _FrozenHolderDateTime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> _FrozenHolderDateTime:
+        return cls.fromtimestamp(_HOLDER_TEST_NOW.timestamp(), tz=tz)
 
 
 def _new_call_log() -> list[list[str]]:
@@ -141,6 +150,9 @@ def _context(
     (repo / "src/lottolab/product.py").write_text(product_source, encoding="utf-8")
     (repo / "tools/fake_tool.py").write_text("# synthetic tool\n", encoding="utf-8")
     (repo / "tools/msa_delete.py").write_text("# synthetic delete tool\n", encoding="utf-8")
+    (repo / "tools/msa_scratch_clone_guard.py").write_text(
+        "# synthetic clone guard\n", encoding="utf-8"
+    )
     protected_file = repo / "tools/protected_paths.txt"
     protected_file.write_text("# synthetic fixed paths\n", encoding="utf-8")
     (repo / "README.md").write_text("base\n", encoding="utf-8")
@@ -297,6 +309,48 @@ def _log_records(context: Context) -> list[dict[str, object]]:
     return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
 
 
+def _write_delete_holder(
+    context: Context,
+    clone: Path,
+    *,
+    holder: str,
+    released: bool = False,
+) -> Path:
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    clone.write_bytes(b"synthetic sqlite clone")
+    record: dict[str, object] = {
+        "holder": holder,
+        "created_at": _HOLDER_TEST_NOW.isoformat(),
+        "source_path": str(context.repo / "source.sqlite3"),
+        "pid": 2_000_000_000,
+        "source_change_counter": 1,
+        "source_page_count": 1,
+        "source_size_bytes": 1,
+    }
+    if released:
+        record["released_at"] = _HOLDER_TEST_NOW.isoformat()
+    sidecar = Path(f"{clone}.holder.json")
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+    return sidecar
+
+
+def _write_run_guard(context: Context, holder: str) -> Path:
+    scratch = context.repo / ".task-data" / "_scratch"
+    run_day = _HOLDER_TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
+    guard_directory = scratch / f"run-guard-{run_day:%Y%m%d}" / holder
+    guard_directory.mkdir(parents=True)
+    (guard_directory / "owner.json").write_text(
+        json.dumps({"code": holder}), encoding="utf-8"
+    )
+    return guard_directory
+
+
+def _freeze_holder_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        msa_delete.msa_scratch_clone_guard, "datetime", _FrozenHolderDateTime
+    )
+
+
 def test_default_preview_reports_size_and_reason_without_changing_target(tmp_path: Path) -> None:
     context = _context(tmp_path)
     target = tmp_path / "ordinary.txt"
@@ -316,6 +370,97 @@ def test_default_preview_reports_size_and_reason_without_changing_target(tmp_pat
     assert records[0]["target"] == str(target)
     assert records[0]["result"] == "PREVIEW_ONLY"
     assert "timestamp" in records[0]
+
+
+@pytest.mark.parametrize("target_kind", ["clone", "holder", "journal", "directory"])
+def test_delete_blocks_active_apfs_holder_for_all_related_targets(
+    tmp_path: Path, target_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_holder_clock(monkeypatch)
+    context = _context(tmp_path)
+    holder = "active-clone-task"
+    if target_kind == "directory":
+        container = tmp_path / "container"
+        clone = container / "database.sqlite3"
+    else:
+        container = tmp_path
+        clone = tmp_path / "database.sqlite3"
+    sidecar = _write_delete_holder(context, clone, holder=holder)
+    _write_run_guard(context, holder)
+
+    if target_kind == "clone":
+        target = clone
+    elif target_kind == "holder":
+        target = sidecar
+    elif target_kind == "journal":
+        target = Path(f"{clone}-journal")
+        target.write_text("journal", encoding="utf-8")
+    else:
+        target = container
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert f"holder={holder}" in decision.reason
+    assert "run-guard" in decision.reason
+
+
+def test_delete_blocks_clone_with_active_space_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_holder_clock(monkeypatch)
+    context = _context(tmp_path)
+    holder = "space-lease-task"
+    clone = tmp_path / "leased.sqlite3"
+    _write_delete_holder(context, clone, holder=holder)
+    now = _HOLDER_TEST_NOW
+    lease_root = context.repo / ".task-data" / "_scratch" / "space-leases"
+    lease_root.mkdir(parents=True)
+    (lease_root / f"{holder}.json").write_text(
+        json.dumps(
+            {
+                "code": holder,
+                "need_gib": 1,
+                "pid": None,
+                "created_at": now.isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+                "paths": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert f"holder={holder}" in decision.reason
+    assert f"lease={holder}" in decision.reason
+
+
+def test_delete_allows_released_holder_to_continue_through_other_checks(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    clone = tmp_path / "released.sqlite3"
+    _write_delete_holder(context, clone, holder="released-task", released=True)
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert decision.allowed
+
+
+def test_delete_fails_closed_for_corrupt_holder_json(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    clone = tmp_path / "corrupt.sqlite3"
+    clone.write_text("clone", encoding="utf-8")
+    sidecar = Path(f"{clone}.holder.json")
+    sidecar.write_text("{corrupt", encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert "fail closed" in decision.reason
+    assert "holder record cannot be read" in decision.reason
 
 
 def test_ordinary_file_inside_main_checkout_ignores_unrelated_dirty_status(
@@ -1120,9 +1265,9 @@ def test_changed_protected_paths_after_confirmation_is_rejected(
     assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
 
 
-def test_origin_main_advance_after_confirmation_is_rejected(tmp_path: Path) -> None:
+def test_fast_forward_with_changed_clone_guard_hash_is_rejected(tmp_path: Path) -> None:
     context = _context(tmp_path)
-    target = tmp_path / "stale-main-target.txt"
+    target = tmp_path / "changed-clone-guard-target.txt"
     target.write_text("keep", encoding="utf-8")
     origin = Path(_git(context.repo, "remote", "get-url", "origin"))
     publisher = tmp_path / "publisher"
@@ -1136,6 +1281,12 @@ def test_origin_main_advance_after_confirmation_is_rejected(tmp_path: Path) -> N
             _git(publisher, "add", "README.md")
             _git(publisher, "commit", "-m", "advance origin main")
             _git(publisher, "push", "origin", "main")
+            _git(context.repo, "fetch", "origin")
+            _git(context.repo, "merge", "--ff-only", "origin/main")
+            with (context.repo / "tools/msa_scratch_clone_guard.py").open(
+                "a", encoding="utf-8"
+            ) as handle:
+                handle.write("# changed during confirmation\n")
             return super().readline(size)
 
     output = io.StringIO()
@@ -1145,9 +1296,198 @@ def test_origin_main_advance_after_confirmation_is_rejected(tmp_path: Path) -> N
 
     assert status != 0
     assert target.read_text(encoding="utf-8") == "keep"
-    assert not context.trash.exists()
-    assert "origin/main" in output.getvalue()
+    assert "msa_scratch_clone_guard.py 的 SHA-256 在確認期間改變" in output.getvalue()
     assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
+def test_local_commit_ahead_of_origin_is_rejected_after_confirmation(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "local-ahead-target.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    class LocalCommitInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            (context.repo / "README.md").write_text("local only\n", encoding="utf-8")
+            _git(context.repo, "add", "README.md")
+            _git(context.repo, "commit", "-m", "local commit during confirmation")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=LocalCommitInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "主 checkout HEAD 不等於 origin/main" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
+def test_non_descendant_head_change_is_rejected_after_confirmation(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "non-descendant-target.txt"
+    target.write_text("keep", encoding="utf-8")
+
+    class NonDescendantInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            _git(context.repo, "switch", "--orphan", "unrelated-history")
+            (context.repo / "README.md").write_text("unrelated\n", encoding="utf-8")
+            _git(context.repo, "add", "README.md")
+            _git(context.repo, "commit", "-m", "create unrelated root commit")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True,
+        stdin=NonDescendantInput("y\n", interactive=True), stdout=output,
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "不是預覽時 HEAD 的後代" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
+def test_remote_advance_without_local_fast_forward_is_rejected(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "remote-ahead-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    origin = Path(_git(context.repo, "remote", "get-url", "origin"))
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", str(origin), str(publisher))
+    _git(publisher, "config", "user.name", "MSA G2 test")
+    _git(publisher, "config", "user.email", "msa-g2-test@example.invalid")
+
+    class RemoteOnlyAdvanceInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            (publisher / "README.md").write_text("origin advanced\n", encoding="utf-8")
+            _git(publisher, "add", "README.md")
+            _git(publisher, "commit", "-m", "advance origin main")
+            _git(publisher, "push", "origin", "main")
+            return super().readline(size)
+
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True,
+        stdin=RemoteOnlyAdvanceInput("y\n", interactive=True), stdout=output,
+    )
+
+    assert status != 0
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "重新 freshness 檢查未通過" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+
+
+def test_main_fast_forward_after_confirmation_is_rechecked_and_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "fast-forward-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    origin = Path(_git(context.repo, "remote", "get-url", "origin"))
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", str(origin), str(publisher))
+    _git(publisher, "config", "user.name", "MSA G2 test")
+    _git(publisher, "config", "user.email", "msa-g2-test@example.invalid")
+
+    class AdvancingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            (publisher / "README.md").write_text("origin advanced\n", encoding="utf-8")
+            _git(publisher, "add", "README.md")
+            _git(publisher, "commit", "-m", "advance origin main")
+            _git(publisher, "push", "origin", "main")
+            _git(context.repo, "fetch", "origin")
+            _git(context.repo, "merge", "--ff-only", "origin/main")
+            return super().readline(size)
+
+    executed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    status = context.manager().run(
+        str(target), execute=True, stdin=AdvancingInput("y\n", interactive=True), stdout=output
+    )
+
+    assert status == 0
+    assert executed == [str(target)]
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "主 checkout HEAD 已前進" in output.getvalue()
+    assert "已作廢依舊 HEAD 建立的快取" in output.getvalue()
+    record = _log_records(context)[0]
+    assert record["result"] == "MOVED_TO_TRASH"
+    assert len(str(record["main_head_preview"])) == 40
+    assert record["main_head_execute"] == _git(context.repo, "rev-parse", "HEAD")
+
+
+def test_main_fast_forward_blocks_new_product_reference_and_executes_other_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    allowed_target = tmp_path / "still-allowed.txt"
+    newly_protected_target = tmp_path / "new-product-input.txt"
+    allowed_target.write_text("keep", encoding="utf-8")
+    newly_protected_target.write_text("keep", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text(
+        f"{allowed_target}\n{newly_protected_target}\n", encoding="utf-8"
+    )
+    origin = Path(_git(context.repo, "remote", "get-url", "origin"))
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", str(origin), str(publisher))
+    _git(publisher, "config", "user.name", "MSA G2 test")
+    _git(publisher, "config", "user.email", "msa-g2-test@example.invalid")
+
+    class AdvancingInput(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            (publisher / "src/lottolab/product.py").write_text(
+                f"PRODUCT_INPUT = {str(newly_protected_target)!r}\n", encoding="utf-8"
+            )
+            _git(publisher, "add", "src/lottolab/product.py")
+            _git(publisher, "commit", "-m", "add a product file reference")
+            _git(publisher, "push", "origin", "main")
+            _git(context.repo, "fetch", "origin")
+            _git(context.repo, "merge", "--ff-only", "origin/main")
+            return super().readline(size)
+
+    executed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=AdvancingInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert executed == [str(allowed_target)]
+    assert "主 checkout HEAD 已前進" in output.getvalue()
+    records = _log_records(context)
+    assert [record["result"] for record in records] == [
+        "PREVIEW_ONLY",
+        "PREVIEW_ONLY",
+        "MOVED_TO_TRASH",
+        "BLOCKED_ON_RECHECK",
+    ]
+    execution_records = records[-2:]
+    preview_head = _git(context.repo, "rev-parse", "HEAD^")
+    execute_head = _git(context.repo, "rev-parse", "HEAD")
+    assert all(record["main_head_preview"] == preview_head for record in execution_records)
+    assert all(record["main_head_execute"] == execute_head for record in execution_records)
+    assert str(newly_protected_target) in str(records[-1]["reason"])
 
 
 def test_data_directory_and_main_checkout_are_always_blocked(tmp_path: Path) -> None:
@@ -1500,7 +1840,7 @@ def test_confirmation_summary_precedes_batch_prompt(
     assert "確認逾時：1800 秒" in summary
     assert "等待截止台北時間：" in summary
     assert "+0800" in summary
-    assert "確認期間不要合併 PR 或執行 msa_update_main，否則會整批取消" in summary
+    assert "若主 checkout 快轉至 origin/main，會依新 HEAD 逐項重查" in summary
 
 
 def test_preview_does_not_acquire_execute_lock(tmp_path: Path) -> None:

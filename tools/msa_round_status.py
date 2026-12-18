@@ -25,6 +25,16 @@ _STATUS_LINE = re.compile(r"\bSTATUS\s*[:\uFF1A]\s*(.*)", re.IGNORECASE)
 _MAX_EVIDENCE_BYTES = 1024 * 1024
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject repeated keys instead of silently accepting the last value."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def _valid_date(value: str) -> bool:
     fmt = "%Y%m%d" if len(value) == 8 else "%Y-%m-%d"
     try:
@@ -296,28 +306,32 @@ def _result_status(path: Path) -> tuple[str | None, str | None]:
 
 
 def _check_exit(check: dict[str, Any], *, require_errors: bool = False) -> bool | None:
-    exit_value = check.get("final_exit", check.get("exit"))
-    if isinstance(exit_value, bool) or not isinstance(exit_value, int):
-        result = check.get("result")
-        if (
-            isinstance(result, str)
-            and re.search(r"\b\d+\s+passed\b", result, re.IGNORECASE)
-            and not re.search(r"\b\d+\s+failed\b", result, re.IGNORECASE)
-        ):
-            exit_value = 0
-    if isinstance(exit_value, int) and not isinstance(exit_value, bool) and exit_value != 0:
+    exit_values = [check[key] for key in ("exit", "final_exit") if key in check]
+    if not exit_values or any(type(value) is not int for value in exit_values):
+        exit_value: int | None = None
+    elif len(set(exit_values)) != 1:
+        exit_value = None
+    else:
+        exit_value = cast(int, exit_values[0])
+    if any(type(value) is int and value != 0 for value in exit_values):
         return False
-    for key in ("failed", "errors"):
+    invalid_count = False
+    for key in ("passed", "failed", "errors"):
         if key not in check:
             continue
         value = check[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return None
-        if value > 0:
+        if type(value) is not int or value < 0:
+            invalid_count = True
+            continue
+        if key in {"failed", "errors"} and value > 0:
             return False
+    if invalid_count:
+        return None
+    if "passed" in check and check["passed"] == 0:
+        return None
     if require_errors:
         errors = check.get("errors")
-        if not isinstance(errors, int) or isinstance(errors, bool):
+        if type(errors) is not int or errors < 0:
             return None
         if errors != 0:
             return False
@@ -350,8 +364,18 @@ def _acceptance_status(payload: dict[str, Any]) -> tuple[str, list[str]]:
             )
             if matches and isinstance(value, dict):
                 candidates.append((key, cast(dict[str, Any], value)))
-        if candidates:
-            candidates.sort(key=lambda item: ("final" not in item[0], item[0]))
+        if not candidates:
+            continue
+        final_candidates = [
+            item
+            for item in candidates
+            if item[0] == f"{category}_final" or item[0].startswith(f"{category}_final_")
+        ]
+        if len(final_candidates) == 1:
+            categories[category] = final_candidates[0][1]
+        elif len(final_candidates) > 1 or len(candidates) > 1:
+            categories[category] = {}
+        else:
             categories[category] = candidates[0][1]
 
     reasons: list[str] = []
@@ -364,7 +388,10 @@ def _acceptance_status(payload: dict[str, Any]) -> tuple[str, list[str]]:
             reasons.append(f"acceptance is missing {category}")
             results.append(None)
             continue
-        passed = _check_exit(check, require_errors=category == "pyright")
+        if category == "focused_pytest" and not {"passed", "failed"}.issubset(check):
+            passed = None
+        else:
+            passed = _check_exit(check, require_errors=category == "pyright")
         results.append(passed)
         if passed is False:
             reasons.append(f"acceptance check failed: {category}")
@@ -398,8 +425,8 @@ def _verification_evidence(
             raw = path.read_bytes()
         else:
             raw = content
-        payload: Any = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+        payload: Any = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         evidence["reasons"] = [f"verification.json cannot be read: {exc}"]
         return evidence
     if not isinstance(payload, dict):
@@ -529,8 +556,8 @@ def _explicit_evidence(binding: dict[str, Any], code: str, prompt_bytes: bytes) 
     content = cast(bytes, binding["content"])
     digest = cast(str, binding["sha256"])
     try:
-        payload: Any = json.loads(content)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload: Any = json.loads(content, object_pairs_hook=_unique_json_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         payload = None
     if isinstance(payload, dict):
         record = cast(dict[str, Any], payload)

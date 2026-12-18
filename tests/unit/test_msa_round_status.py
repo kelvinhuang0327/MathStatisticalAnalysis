@@ -233,6 +233,36 @@ def test_gh_lookup_uses_branch_and_reports_pr_state(
     assert calls[0][:4] == ["gh", "pr", "list", "--head"]
 
 
+def test_merged_pr_without_acceptance_does_not_prove_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "merged-unverified")
+    add_output(scratch, "merged-unverified", "20261216", "COMPLETED")
+    prompt = write_prompt(
+        round_dir,
+        "merged-unverified.txt",
+        "msa_start merged-unverified --goal fixture-goal --branch codex/fixture "
+        "--continue-of previous-code",
+    )
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[:3] == ["gh", "pr", "list"]
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            '[{"number":123,"state":"MERGED","isDraft":false,"headRefName":"codex/fixture"}]',
+            "",
+        )
+
+    monkeypatch.setattr(status.subprocess, "run", fake_run)
+
+    result = status.analyze_prompt(prompt, scratch, check_gh=True)
+
+    assert result["invocations"][0]["status"] == "PR_MERGED"
+    assert result["invocations"][0]["evidence_status"] == "UNKNOWN"
+
+
 def test_report_output_is_confined_to_scratch(tmp_path: Path) -> None:
     scratch, _ = scratch_tree(tmp_path)
     safe = scratch / "report.md"
@@ -326,6 +356,70 @@ def _passing_acceptance() -> dict[str, Any]:
         "ruff_format_check": {"exit": 0},
         "git_diff_check": {"exit": 0},
     }
+
+
+def _private_helper(name: str) -> Any:
+    return getattr(status, name)
+
+
+@pytest.mark.parametrize(
+    ("check", "require_errors", "expected"),
+    [
+        ({"exit": False, "result": "4 passed"}, False, None),
+        ({"exit": 0.0, "result": "4 passed"}, False, None),
+        ({"exit": "0", "result": "4 passed"}, False, None),
+        ({"result": "4 passed"}, False, None),
+        ({"exit": None, "result": "4 passed"}, False, None),
+        ({"exit": 0, "passed": True, "failed": 0}, False, None),
+        ({"exit": 0, "passed": 0, "failed": 0}, False, None),
+        ({"exit": 0, "passed": 4, "failed": -1}, False, None),
+        ({"exit": 0, "passed": 4, "failed": 1}, False, False),
+        ({"exit": 1, "result": "4 passed"}, False, False),
+        ({"exit": 0, "errors": True}, False, None),
+        ({"exit": 0, "errors": 1}, False, False),
+        ({"exit": 0, "errors": 0}, True, True),
+        ({"exit": 0}, True, None),
+        ({"exit": 0, "final_exit": 1}, False, False),
+    ],
+)
+def test_check_exit_rejects_invalid_types_and_textual_pass(
+    check: dict[str, Any], require_errors: bool, expected: bool | None
+) -> None:
+    check_exit = _private_helper("_check_exit")
+    assert check_exit(check, require_errors=require_errors) is expected
+
+
+def test_acceptance_requires_typed_pytest_counts_and_unique_final_result() -> None:
+    acceptance_status = _private_helper("_acceptance_status")
+    passing = _passing_acceptance()
+    passing["focused_pytest_final"] = {"exit": 0, "passed": True, "failed": 0}
+    assert acceptance_status({"acceptance": passing})[0] == "UNKNOWN"
+
+    passing["focused_pytest_final"] = {"exit": 0, "passed": 3, "failed": 0}
+    passing["focused_pytest_first"] = {"exit": 1, "passed": 2, "failed": 1}
+    assert acceptance_status({"acceptance": passing})[0] == "PASS"
+
+    passing["focused_pytest_final_retry"] = {"exit": 1, "passed": 0, "failed": 1}
+    assert acceptance_status({"acceptance": passing})[0] == "UNKNOWN"
+
+
+def test_verification_rejects_duplicate_json_keys(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("fixture prompt\n", encoding="utf-8")
+    artifact = tmp_path / "verification.json"
+    prompt_hash = hashlib.sha256(prompt.read_bytes()).hexdigest()
+    artifact.write_text(
+        '{"task_code":"duplicate-json","prompt_sha256":"'
+        + prompt_hash
+        + '","acceptance":{"pyright":{"exit":1,"exit":0}}}',
+        encoding="utf-8",
+    )
+
+    verification_evidence = _private_helper("_verification_evidence")
+    result = verification_evidence(artifact, "duplicate-json", prompt.read_bytes())
+
+    assert result["evidence_status"] == "UNKNOWN"
+    assert any("duplicate JSON key" in reason for reason in result["reasons"])
 
 
 def test_complete_verification_requires_matching_identity_hash_and_acceptance(

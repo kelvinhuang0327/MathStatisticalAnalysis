@@ -31,8 +31,7 @@ else:
     )
 
 DEFAULT_ROOT = Path(
-    "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
-    "/.task-data/_scratch/space-leases"
+    "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/space-leases"
 )
 _ALLOWED_PATH_ROOTS = (
     DEFAULT_ROOT.parent,
@@ -41,7 +40,7 @@ _ALLOWED_PATH_ROOTS = (
 _APFS_CLONE_HOLDER_SUFFIX = ".holder.json"
 _APFS_CLONE_EXIT = 6
 _APFS_CLONE_PATH_GUIDANCE = (
-    "--path 只列本任務新增的輸出資料夾\uFF0C複本放在另一個不列入 --path 的資料夾\uFF0C"
+    "--path 只列本任務新增的輸出資料夾\uff0c複本放在另一個不列入 --path 的資料夾\uff0c"
     "另外用 df 監看。"
 )
 GIB = 1024**3
@@ -95,13 +94,25 @@ def _gib_bytes(value: float) -> int | None:
 
 
 def _reservation_decision(
-    active_leases: list[Lease], available_bytes: int, need_gib: float, max_heavy: int
+    active_leases: list[Lease],
+    available_bytes: int,
+    need_gib: float,
+    max_heavy: int,
+    usage_by_lease: dict[int, tuple[int, int]] | None = None,
 ) -> ReservationDecision:
     """Decide capacity from the lease state and the latest disk snapshot."""
-    reserved_gib = sum(
-        max(lease["need_gib"] - _lease_used_gib(lease), 0.0)
-        for lease in active_leases
-    )
+
+    def used_gib(lease: Lease) -> float:
+        if usage_by_lease is None:
+            return _lease_used_gib(lease)
+        if not lease.get("paths"):
+            return 0.0
+        usage = usage_by_lease.get(id(lease))
+        if usage is None:
+            raise ValueError("preview usage snapshot is incomplete")
+        return usage[0] / GIB
+
+    reserved_gib = sum(max(lease["need_gib"] - used_gib(lease), 0.0) for lease in active_leases)
     available_gib = available_bytes / GIB
     remaining_gib = available_gib - reserved_gib
     enough_space = not (remaining_gib < need_gib)
@@ -118,9 +129,7 @@ def _reservation_decision(
 
     reserved_bytes = _gib_bytes(reserved_gib)
     requested_bytes = _gib_bytes(need_gib)
-    remaining_bytes = (
-        available_bytes - reserved_bytes if reserved_bytes is not None else None
-    )
+    remaining_bytes = available_bytes - reserved_bytes if reserved_bytes is not None else None
     insufficient_bytes = (
         max(0, requested_bytes - remaining_bytes)
         if requested_bytes is not None and remaining_bytes is not None
@@ -274,16 +283,23 @@ def _lease_used_gib(lease: Lease) -> float:
     return _lease_used_bytes(lease) / GIB
 
 
-def _lease_usage_suffix(lease: Lease) -> str:
+def _lease_usage_suffix(
+    lease: Lease, usage_by_lease: dict[int, tuple[int, int]] | None = None
+) -> str:
     paths = lease.get("paths", [])
     if not paths:
         return ""
-    used_bytes, fallback_files = _lease_usage(lease)
+    if usage_by_lease is None:
+        used_bytes, fallback_files = _lease_usage(lease)
+    else:
+        try:
+            used_bytes, fallback_files = usage_by_lease[id(lease)]
+        except KeyError as exc:
+            raise RuntimeError("preview usage snapshot is incomplete") from exc
     used_gib = used_bytes / GIB
     overrun = " OVERRUN" if used_gib > lease["need_gib"] else ""
     return (
-        f" used_bytes={used_bytes} used_gib={used_gib:.3f}"
-        f"{overrun} FALLBACK_FILES={fallback_files}"
+        f" used_bytes={used_bytes} used_gib={used_gib:.3f}{overrun} FALLBACK_FILES={fallback_files}"
     )
 
 
@@ -309,11 +325,15 @@ def _read_leases(root: Path) -> list[Lease]:
         created, expires = data.get("created_at"), data.get("expires_at")
         paths_value = data.get("paths", [])
         if (
-            not isinstance(code, str) or code != entry.stem
-            or not isinstance(need, (int, float)) or isinstance(need, bool)
-            or not math.isfinite(need) or need <= 0
+            not isinstance(code, str)
+            or code != entry.stem
+            or not isinstance(need, (int, float))
+            or isinstance(need, bool)
+            or not math.isfinite(need)
+            or need <= 0
             or (pid is not None and (type(pid) is not int or pid <= 0))
-            or not isinstance(created, str) or not isinstance(expires, str)
+            or not isinstance(created, str)
+            or not isinstance(expires, str)
             or not isinstance(paths_value, list)
         ):
             raise ValueError(f"invalid lease: {entry}")
@@ -360,7 +380,11 @@ def _lease_states(leases: list[Lease], now: dt.datetime) -> list[tuple[Lease, st
 
 
 def _print_preview(
-    code: str, decision: ReservationDecision, states: list[tuple[Lease, str]], duplicate: bool
+    code: str,
+    decision: ReservationDecision,
+    states: list[tuple[Lease, str]],
+    duplicate: bool,
+    usage_by_lease: dict[int, tuple[int, int]] | None = None,
 ) -> None:
     reason = "DUPLICATE_NAME" if duplicate else decision.reason
 
@@ -381,7 +405,7 @@ def _print_preview(
         if lease.get("paths"):
             print(
                 f"LEASE_USAGE {lease['code']} need_gib={lease['need_gib']}"
-                f"{_lease_usage_suffix(lease)}"
+                f"{_lease_usage_suffix(lease, usage_by_lease)}"
             )
         if state in {"EXPIRED", "PID_GONE"}:
             print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state}")
@@ -433,11 +457,18 @@ def main(argv: list[str] | None = None) -> int:
             now = _now_taipei()
             states = _lease_states(leases, now)
             active = [lease for lease, state in states if state == "ACTIVE"]
+            usage_by_lease = {
+                id(lease): _lease_usage(lease) for lease, _ in states if lease.get("paths")
+            }
             decision = _reservation_decision(
-                active, _read_available_bytes(), args.need_gib, args.max_heavy
+                active,
+                _read_available_bytes(),
+                args.need_gib,
+                args.max_heavy,
+                usage_by_lease,
             )
             duplicate = any(lease["code"] == args.code for lease in leases)
-            _print_preview(args.code, decision, states, duplicate)
+            _print_preview(args.code, decision, states, duplicate, usage_by_lease)
             if duplicate:
                 return 3
             return 0 if decision.allowed else 4
@@ -457,16 +488,16 @@ def main(argv: list[str] | None = None) -> int:
             now = dt.datetime.now(TAIPEI)
             if args.command == "status":
                 for lease in leases:
-                    print(f"{_state(lease, now)} {lease['code']} "
-                          f"need_gib={lease['need_gib']} pid={lease['pid']} "
-                          f"expires_at={lease['expires_at']}"
-                          f"{_lease_usage_suffix(lease)}")
+                    print(
+                        f"{_state(lease, now)} {lease['code']} "
+                        f"need_gib={lease['need_gib']} pid={lease['pid']} "
+                        f"expires_at={lease['expires_at']}"
+                        f"{_lease_usage_suffix(lease)}"
+                    )
                 return 0
 
             if args.command == "check":
-                target = next(
-                    (lease for lease in leases if lease["code"] == args.code), None
-                )
+                target = next((lease for lease in leases if lease["code"] == args.code), None)
                 if target is None:
                     print(f"NOT_FOUND {args.code}")
                     return 2
@@ -487,10 +518,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
                 if overrun:
-                    print(
-                        f"OVERRUN used_gib={used_gib:.3f} "
-                        f"need_gib={target['need_gib']:.3f}"
-                    )
+                    print(f"OVERRUN used_gib={used_gib:.3f} need_gib={target['need_gib']:.3f}")
                 if low_space:
                     print(
                         f"LOW_SPACE available_gib={available_gib:.3f} "
@@ -521,7 +549,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"ACTIVE {lease['code']} need_gib={lease['need_gib']}")
                 return 4
             lease: Lease = {
-                "code": args.code, "need_gib": args.need_gib, "pid": args.pid,
+                "code": args.code,
+                "need_gib": args.need_gib,
+                "pid": args.pid,
                 "created_at": now.isoformat(),
                 "expires_at": (now + dt.timedelta(hours=args.hours)).isoformat(),
             }

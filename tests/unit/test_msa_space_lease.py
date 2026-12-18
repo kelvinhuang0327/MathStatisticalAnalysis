@@ -23,9 +23,7 @@ def isolated_root(
     worktree_root = allowed_root / "worktrees"
     scratch_root.mkdir(parents=True)
     worktree_root.mkdir(parents=True)
-    monkeypatch.setattr(
-        lease, "_ALLOWED_PATH_ROOTS", (scratch_root, worktree_root)
-    )
+    monkeypatch.setattr(lease, "_ALLOWED_PATH_ROOTS", (scratch_root, worktree_root))
     request.addfinalizer(lambda: shutil.rmtree(allowed_root))
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
     monkeypatch.setattr(
@@ -236,9 +234,7 @@ def test_preview_warns_for_expired_and_pid_gone_without_releasing(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    expired = write_lease(
-        tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00"
-    )
+    expired = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
     gone = write_lease(tmp_path, "gone", pid=123456)
 
     def missing_pid(pid: int, signal: int) -> None:
@@ -650,9 +646,7 @@ def test_allocated_bytes_deduplicates_hard_links_and_overlapping_directories(
         return 100
 
     monkeypatch.setattr(lease, "private_size_for_path", private_size)
-    expected_directory_bytes = sum(
-        path.lstat().st_blocks * 512 for path in (root, nested)
-    )
+    expected_directory_bytes = sum(path.lstat().st_blocks * 512 for path in (root, nested))
 
     measured = lease._allocated_bytes(  # pyright: ignore[reportPrivateUsage]
         [str(root), str(nested)]
@@ -673,9 +667,7 @@ def test_reservation_counts_remaining_need_for_paths_and_full_need_for_legacy(
     measured["paths"] = [str(folder)]
     measured_path.write_text(json.dumps(measured), encoding="utf-8")
     legacy_path = write_lease(tmp_path, "legacy", 1)
-    monkeypatch.setattr(
-        lease, "_allocated_bytes", fixed_allocated_bytes(2 * lease.GIB)
-    )
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(2 * lease.GIB))
     leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
 
     decision = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
@@ -710,6 +702,43 @@ def test_status_and_preview_report_path_usage_and_overrun(
     assert "used_gib=0.020 OVERRUN" in preview_output
 
 
+def test_preview_measures_each_lease_once_and_reuses_same_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    path = write_lease(tmp_path, "measured")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["paths"] = [str(folder)]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: lease.GIB * 3 // 2)
+    readings = iter([0, lease.GIB // 2])
+    measured_paths: list[list[str]] = []
+
+    def changing_allocation(paths: list[str]) -> int:
+        measured_paths.append(paths)
+        return next(readings)
+
+    monkeypatch.setattr(lease, "_allocated_bytes", changing_allocation)
+
+    assert preview("new", "0.75") == 4
+    output = capsys.readouterr().out
+    assert len(measured_paths) == 1
+    assert "reserved_bytes=1073741824" in output
+    assert "remaining_bytes=536870912" in output
+    assert "insufficient_bytes=268435456" in output
+    assert "LEASE_USAGE measured" in output
+    assert "used_bytes=0 used_gib=0.000" in output
+
+    assert preview("new", "0.75") == 0
+    assert len(measured_paths) == 2
+    second_output = capsys.readouterr().out
+    assert "reserved_bytes=536870912" in second_output
+    assert "used_bytes=536870912 used_gib=0.500" in second_output
+
+
 def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -718,6 +747,5 @@ def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
     assert lease.main(["status"]) == 0
 
     assert capsys.readouterr().out == (
-        "ACTIVE legacy need_gib=2 pid=None "
-        "expires_at=2030-01-01T00:00:00+08:00\n"
+        "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
     )

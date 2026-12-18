@@ -1968,12 +1968,127 @@ def build_reference_source_gaps(
     }
 
 
+def build_reference_source_requests(source_gap_report: object) -> dict[str, Any]:
+    """Order masked source requests by marginal candidate coverage, never release."""
+    if not isinstance(source_gap_report, dict):
+        raise ArchiveError("source gap report 必須是 JSON 物件")
+    report = cast(dict[str, Any], source_gap_report)
+    gaps = report.get("common_source_gaps")
+    counts = report.get("counts")
+    roots = report.get("missing_reference_source_roots_sha256")
+    if not isinstance(gaps, list) or not isinstance(counts, dict) or not isinstance(roots, list):
+        raise ArchiveError("source gap report 欄位格式錯誤")
+    gap_rows = cast(list[Any], gaps)
+    count_values = cast(dict[str, Any], counts)
+    root_hashes = cast(list[Any], roots)
+    if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in root_hashes):
+        raise ArchiveError("source request missing-root hash is invalid")
+
+    pending: list[dict[str, Any]] = []
+    for raw_gap in gap_rows:
+        if not isinstance(raw_gap, dict):
+            raise ArchiveError("source gap row 格式錯誤")
+        gap = cast(dict[str, Any], raw_gap)
+        if gap.get("evidence_status") == "EVIDENCE_ALIGNED":
+            continue
+        source_hash = gap.get("source_path_sha256")
+        missing = gap.get("missing_candidate_path_sha256")
+        other = gap.get("other_candidate_path_sha256")
+        if (
+            not isinstance(source_hash, str)
+            or not _SHA256_RE.fullmatch(source_hash)
+            or not isinstance(missing, list)
+            or not isinstance(other, list)
+        ):
+            raise ArchiveError("source request hash fields are invalid")
+        missing_values = cast(list[Any], missing)
+        other_values = cast(list[Any], other)
+        if any(
+            not isinstance(item, str) or not _SHA256_RE.fullmatch(item)
+            for item in [*missing_values, *other_values]
+        ):
+            raise ArchiveError("source request candidate hash is invalid")
+        missing_hashes = [cast(str, item) for item in missing_values]
+        other_hashes = [cast(str, item) for item in other_values]
+        if len(set(missing_hashes)) != len(missing_hashes) or len(set(other_hashes)) != len(
+            other_hashes
+        ):
+            raise ArchiveError("source request candidate hashes contain duplicates")
+        pending.append(
+            {
+                "source_path_sha256": source_hash,
+                "missing_candidate_path_sha256": sorted(missing_hashes),
+                "other_candidate_path_sha256": sorted(set(other_hashes) & set(missing_hashes)),
+            }
+        )
+
+    unlisted: set[str] = set()
+    requests: list[dict[str, Any]] = []
+    while pending:
+        ranked: list[tuple[int, int, int, str, dict[str, Any]]] = []
+        for item in pending:
+            missing = set(cast(list[str], item["missing_candidate_path_sha256"]))
+            other = set(cast(list[str], item["other_candidate_path_sha256"]))
+            new_candidates = missing - unlisted
+            new_nonplanning = other - unlisted
+            ranked.append(
+                (
+                    -len(new_nonplanning),
+                    -len(new_candidates),
+                    -len(missing),
+                    cast(str, item["source_path_sha256"]),
+                    item,
+                )
+            )
+        _, _, _, _, selected = min(ranked, key=lambda row: row[:4])
+        missing = set(cast(list[str], selected["missing_candidate_path_sha256"]))
+        other = set(cast(list[str], selected["other_candidate_path_sha256"]))
+        incremental = missing - unlisted
+        incremental_nonplanning = other - unlisted
+        unlisted.update(missing)
+        requests.append(
+            {
+                "request_number": len(requests) + 1,
+                "source_path_sha256": selected["source_path_sha256"],
+                "incremental_nonplanning_candidate_count": len(incremental_nonplanning),
+                "incremental_candidate_count": len(incremental),
+                "cumulative_unique_candidate_count": len(unlisted),
+                "remaining_candidate_association_count": len(missing),
+                "missing_candidate_path_sha256": sorted(missing),
+            }
+        )
+        pending.remove(selected)
+
+    output = {
+        "schema_version": 1,
+        "status": report.get("status"),
+        "evidence_status": report.get("evidence_status"),
+        "output_mode": "HASH_PATHS",
+        "input_impact_sha256": report.get("input_impact_sha256"),
+        "disposition": "NO_RELEASE_AUTHORIZED",
+        "counts": {
+            "request_count": len(requests),
+            "incremental_candidate_count": len(unlisted),
+            "remaining_candidate_association_count": sum(
+                item["remaining_candidate_association_count"] for item in requests
+            ),
+            "pending_shared_source_count": count_values.get("pending_shared_source_count"),
+            "covered_candidate_count": count_values.get("covered_candidate_count"),
+            "missing_reference_source_root_count": len(root_hashes),
+        },
+        "missing_reference_source_roots_sha256": root_hashes,
+        "requests": requests,
+    }
+    return cast(dict[str, Any], json.loads(json.dumps(output, sort_keys=True)))
+
+
 def write_reference_source_gaps(
     impact_path: Path,
     impact_sha256: str,
     evidence_path: Path | None,
     evidence_sha256: str | None,
     output: Path,
+    requests_output: Path | None = None,
 ) -> None:
     """Validate pinned masked inputs and exclusively write a hashed-only report."""
     try:
@@ -2010,27 +2125,40 @@ def write_reference_source_gaps(
             evidence=evidence_data,
             evidence_sha256=actual_evidence_sha256,
         )
-        if (
-            hashlib.sha256(_read_pinned_regular_file(impact_path, "impact")).hexdigest()
-            != actual_impact_sha256
-        ):
-            raise ArchiveError("產生佐證報告期間 impact 已變動")
-        if evidence_path is not None and (
-            hashlib.sha256(_read_pinned_regular_file(evidence_path, "evidence")).hexdigest()
-            != actual_evidence_sha256
-        ):
-            raise ArchiveError("產生佐證報告期間 evidence 已變動")
-        if not output.is_absolute() or output.is_symlink():
-            raise ArchiveError("output 必須是絕對且非 symlink 路徑")
-        fd = os.open(
-            output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(_json_safe(report), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        outputs = [(output, report)]
+        if requests_output is not None:
+            if requests_output == output:
+                raise ArchiveError("output and requests_output must differ")
+            outputs.append((requests_output, build_reference_source_requests(report)))
+        else:
+            if (
+                hashlib.sha256(_read_pinned_regular_file(impact_path, "impact")).hexdigest()
+                != actual_impact_sha256
+            ):
+                raise ArchiveError("產生佐證報告期間 impact 已變動")
+            if evidence_path is not None and (
+                hashlib.sha256(_read_pinned_regular_file(evidence_path, "evidence")).hexdigest()
+                != actual_evidence_sha256
+            ):
+                raise ArchiveError("產生佐證報告期間 evidence 已變動")
+        for destination, _ in outputs:
+            if not destination.is_absolute() or destination.is_symlink():
+                raise ArchiveError("output 必須是絕對且非 symlink 路徑")
+            if os.path.lexists(destination):
+                raise ArchiveError("output already exists")
+        for destination, value in outputs:
+            fd = os.open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
             )
-            stream.flush()
-            os.fsync(stream.fileno())
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(_json_safe(value), ensure_ascii=False, sort_keys=True, indent=2)
+                    + "\n"
+                )
+                stream.flush()
+                os.fsync(stream.fileno())
     except (ValueError, OSError) as exc:
         raise ArchiveError(f"無法產生離線來源佐證報告：{exc}") from exc
 
@@ -3110,6 +3238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     evidence_parser.add_argument("--evidence")
     evidence_parser.add_argument("--evidence-sha256")
     evidence_parser.add_argument("--output", required=True)
+    evidence_parser.add_argument("--requests-output")
 
     args = parser.parse_args(argv)
     try:
@@ -3126,6 +3255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 Path(args.evidence) if args.evidence else None,
                 args.evidence_sha256,
                 Path(args.output),
+                Path(args.requests_output) if args.requests_output else None,
             )
         elif args.command == "upload":
             upload_selection(

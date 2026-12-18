@@ -1863,3 +1863,183 @@ def test_reference_evidence_rejects_symlink_inputs_and_accepts_reordered_evidenc
     output_link.symlink_to(output_target)
     assert archive.main(_source_evidence_args(impact_path, impact_sha256, output_link)) == 1
     assert output_target.read_text(encoding="utf-8") == "retain"
+
+
+def test_reference_source_requests_prioritize_marginal_nonplanning_coverage_and_stay_masked(
+    tmp_path: Path,
+) -> None:
+    source_a = _impact_sha("shared source a")
+    source_b = _impact_sha("shared source b")
+    source_planning = _impact_sha("planning source")
+    source_other = _impact_sha("other source")
+    candidate_names = [f"candidate {index}" for index in range(5)]
+    report = _impact_report(
+        [
+            _impact_candidate(
+                name,
+                planning=[source_planning] if index >= 3 else [],
+                other=[
+                    *([source_a, source_b] if index < 3 else []),
+                    *([source_other] if index >= 3 else []),
+                ],
+            )
+            for index, name in enumerate(candidate_names)
+        ],
+        missing_roots=[_impact_sha("missing root")],
+    )
+    impact_path, impact_sha256, _ = _write_source_gap_impact(tmp_path, report)
+    source_gaps = archive.build_reference_source_gaps(archive.read_json(impact_path), impact_sha256)
+    requests = archive.build_reference_source_requests(source_gaps)
+
+    ordered = requests["requests"]
+    assert ordered[0]["source_path_sha256"] == min(source_a, source_b)
+    assert ordered[0]["incremental_nonplanning_candidate_count"] == 3
+    assert ordered[0]["incremental_candidate_count"] == 3
+    assert ordered[0]["cumulative_unique_candidate_count"] == 3
+    assert ordered[0]["remaining_candidate_association_count"] == 3
+    assert ordered[1]["source_path_sha256"] == source_other
+    assert ordered[1]["incremental_nonplanning_candidate_count"] == 2
+    assert ordered[1]["cumulative_unique_candidate_count"] == 5
+    assert ordered[2]["source_path_sha256"] == max(source_a, source_b)
+    assert ordered[2]["incremental_candidate_count"] == 0
+    assert ordered[2]["remaining_candidate_association_count"] == 3
+    assert ordered[3]["source_path_sha256"] == source_planning
+    assert ordered[3]["incremental_candidate_count"] == 0
+    assert ordered[3]["remaining_candidate_association_count"] == 2
+    assert requests["counts"]["incremental_candidate_count"] == 5
+    assert requests["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert requests["status"] == "UNKNOWN_SCOPE"
+    payload = json.dumps(requests, ensure_ascii=False)
+    assert all(name not in payload for name in [*candidate_names, "shared source a"])
+
+
+def test_reference_source_requests_are_stable_and_preserve_per_source_responsibility() -> None:
+    source_a = _impact_sha("shared source a")
+    source_b = _impact_sha("shared source b")
+    candidates = [f"candidate {index}" for index in range(32)]
+
+    def build(names: list[str]) -> dict[str, Any]:
+        report = _impact_report(
+            [_impact_candidate(name, planning=[], other=[source_a, source_b]) for name in names]
+        )
+        impact = archive.build_reference_impact(report, _impact_sha("fixed report"))
+        gaps = archive.build_reference_source_gaps(impact, "0" * 64)
+        return archive.build_reference_source_requests(gaps)
+
+    forward = build(candidates)
+    reversed_result = build(list(reversed(candidates)))
+    assert forward == reversed_result
+    rows = forward["requests"]
+    assert len(rows) == 2
+    assert [row["source_path_sha256"] for row in rows] == sorted([source_a, source_b])
+    assert [row["incremental_candidate_count"] for row in rows] == [32, 0]
+    assert [row["cumulative_unique_candidate_count"] for row in rows] == [32, 32]
+    assert [row["remaining_candidate_association_count"] for row in rows] == [32, 32]
+    assert forward["counts"]["remaining_candidate_association_count"] == 64
+
+
+def test_reference_source_requests_only_queue_partial_missing_hashes_and_reject_duplicates(
+    tmp_path: Path,
+) -> None:
+    source_a = _impact_sha("source a")
+    source_b = _impact_sha("source b")
+    candidate_a = _impact_sha("candidate a")
+    candidate_b = _impact_sha("candidate b")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source_a, source_b]),
+            _impact_candidate("candidate b", planning=[], other=[source_a, source_b]),
+        ]
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    entries = [
+        _source_evidence_entry(source_a, impact, [candidate_a, candidate_b]),
+        _source_evidence_entry(source_b, impact, [candidate_a]),
+    ]
+    for entry in entries:
+        entry["impact_sha256"] = impact_sha256
+    gaps = archive.build_reference_source_gaps(
+        archive.read_json(impact_path),
+        impact_sha256,
+        evidence={"schema_version": 1, "entries": entries},
+        evidence_sha256=_impact_sha("fixed evidence"),
+    )
+    requests = archive.build_reference_source_requests(gaps)
+    assert [row["source_path_sha256"] for row in requests["requests"]] == [source_b]
+    assert requests["requests"][0]["missing_candidate_path_sha256"] == [candidate_b]
+    assert requests["counts"]["incremental_candidate_count"] == 1
+
+    malformed = json.loads(json.dumps(gaps))
+    next(
+        gap
+        for gap in malformed["common_source_gaps"]
+        if gap["evidence_status"] != "EVIDENCE_ALIGNED"
+    )["missing_candidate_path_sha256"].append(candidate_b)
+    with pytest.raises(archive.ArchiveError, match="duplicates"):
+        archive.build_reference_source_requests(malformed)
+
+
+def test_reference_source_requests_cli_writes_two_exclusive_outputs_and_reads_impact_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _impact_sha("shared source")
+    report = _impact_report(
+        [
+            _impact_candidate("candidate a", planning=[], other=[source]),
+            _impact_candidate("candidate b", planning=[], other=[source]),
+        ],
+        missing_roots=[_impact_sha("missing root")],
+    )
+    impact_path, impact_sha256, _ = _write_source_gap_impact(tmp_path, report)
+    gaps_path = tmp_path / "source-gaps.json"
+    requests_path = tmp_path / "source-requests.json"
+    original_open = os.open
+    input_reads = 0
+
+    def count_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal input_reads
+        if os.fspath(path) == os.fspath(impact_path):
+            input_reads += 1
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(archive.os, "open", count_open)
+    args = _source_evidence_args(impact_path, impact_sha256, gaps_path)
+    args.extend(["--requests-output", str(requests_path)])
+    assert archive.main(args) == 0
+    assert input_reads == 1
+    gap_result = archive.read_json(gaps_path)
+    queue_result = archive.read_json(requests_path)
+    assert gap_result["status"] == queue_result["status"] == "UNKNOWN_SCOPE"
+    assert gap_result["disposition"] == queue_result["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert gap_result["counts"]["candidate_count"] == 2
+    assert gap_result["counts"]["reference_association_count"] == 2
+    assert gap_result["counts"]["shared_source_count"] == 1
+    assert gap_result["counts"]["covered_candidate_count"] == 0
+    assert queue_result["requests"][0]["remaining_candidate_association_count"] == 2
+    combined = gaps_path.read_text(encoding="utf-8") + requests_path.read_text(encoding="utf-8")
+    assert "candidate a" not in combined and "shared source" not in combined
+    assert str(tmp_path) not in combined
+
+
+def test_reference_source_requests_reject_wrong_sha_and_existing_second_output(
+    tmp_path: Path,
+) -> None:
+    report = _impact_report([_impact_candidate("candidate a", planning=[], other=[])])
+    impact_path, impact_sha256, _ = _write_source_gap_impact(tmp_path, report)
+    gaps_path = tmp_path / "source-gaps.json"
+    requests_path = tmp_path / "source-requests.json"
+    args = _source_evidence_args(impact_path, "0" * 64, gaps_path)
+    args.extend(["--requests-output", str(requests_path)])
+    assert archive.main(args) == 1
+    assert not gaps_path.exists() and not requests_path.exists()
+
+    args = _source_evidence_args(impact_path, impact_sha256, gaps_path)
+    args.extend(["--requests-output", str(requests_path)])
+    requests_path.write_text("retain", encoding="utf-8")
+    assert archive.main(args) == 1
+    assert not gaps_path.exists()
+    assert requests_path.read_text(encoding="utf-8") == "retain"
+
+    empty_impact = archive.build_reference_impact(_impact_report([]), _impact_sha("empty"))
+    empty_gaps = archive.build_reference_source_gaps(empty_impact, "0" * 64)
+    assert archive.build_reference_source_requests(empty_gaps)["requests"] == []

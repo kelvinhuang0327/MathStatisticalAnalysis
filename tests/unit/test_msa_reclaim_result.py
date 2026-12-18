@@ -327,3 +327,202 @@ def test_empty_target_list_is_not_reported_complete(
     assert code == 1
     assert payload["status"] == "INCOMPLETE"
     assert payload["unique_target_count"] == 0
+
+
+def test_successes_followed_by_missing_target_events_keep_history_but_no_release_credit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    names = [f"/synthetic/window/{index}" for index in range(10)]
+    targets.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    records: list[dict[str, object]] = []
+    for index, name in enumerate(names):
+        records.extend(
+            [
+                _record(name, "2026-12-14T08:00:00+00:00", "PREVIEW_ONLY"),
+                _record(name, "2026-12-14T09:00:00+00:00", "PREVIEW_ONLY"),
+                _record(name, "2026-12-14T10:00:00+00:00", "MOVED_TO_TRASH"),
+            ]
+        )
+        for offset in range(1, 2 if index < 7 else 3):
+            records.append(
+                _record(
+                    name,
+                    f"2026-12-14T{10 + offset:02d}:00:00+00:00",
+                    "BLOCKED",
+                    action="none",
+                    size=None,
+                    private=None,
+                )
+            )
+    _write_jsonl(log, records)
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert len(records) == 43
+    assert code == 1
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["observed_action_count"] == 43
+    assert payload["unique_target_count"] == 10
+    assert payload["historical_success_event_count"] == 10
+    assert payload["historical_success_target_count"] == 10
+    assert payload["success_follow_up_event_count"] == 13
+    assert payload["success_follow_up_target_count"] == 10
+    assert payload["unambiguous_success_target_count"] == 0
+    assert payload["unambiguous_success_disposition_counts"] == {}
+    assert payload["successful_logical_size_bytes_known_sum"] == 0
+    assert payload["successful_logical_size_unknown_target_count"] == 0
+    assert payload["logical_size_known_target_count"] == 10
+    assert payload["logical_size_unknown_target_count"] == 0
+    assert payload["physical_reclaimed_bytes"] is None
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+    assert _disposition_counts(payload) == {"AMBIGUOUS_AFTER_OR_MULTIPLE_SUCCESS": 10}
+
+    # The same recorded targets in a success-only window are independently reportable.
+    code, success_window, _ = _run([targets], log, capsys, until="2026-12-14T11:00:00+00:00")
+    assert code == 0
+    assert success_window["historical_success_event_count"] == 10
+    assert success_window["success_follow_up_event_count"] == 0
+    assert success_window["unambiguous_success_target_count"] == 10
+    assert success_window["unambiguous_success_disposition_counts"] == {"MOVED_TO_TRASH": 10}
+    assert success_window["successful_logical_size_bytes_known_sum"] == 1000
+    assert success_window["successful_logical_size_known_target_count"] == 10
+    assert success_window["successful_private_size_bytes_known_sum"] == 400
+    assert success_window["successful_private_size_known_target_count"] == 10
+    assert success_window["successful_logical_size_unknown_target_count"] == 0
+    assert success_window["successful_private_size_unknown_target_count"] == 0
+
+
+@pytest.mark.parametrize("field", ["size_bytes", "private_size_bytes"])
+@pytest.mark.parametrize("value", [True, -1, 1.5, "100"])
+def test_non_null_invalid_size_values_make_log_incomplete(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    value: object,
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/invalid-size\n", encoding="utf-8")
+    row = _record("/synthetic/invalid-size", "2026-12-14T08:00:00+00:00", "BLOCKED")
+    row[field] = value
+    _write_jsonl(log, [row])
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 2
+    assert payload["invalid_log_rows"] == 1
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["unambiguous_success_target_count"] == 0
+
+
+@pytest.mark.parametrize("field", ["size_bytes", "private_size_bytes"])
+def test_explicit_null_size_is_preserved_as_unknown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/unknown-size\n", encoding="utf-8")
+    row = _record("/synthetic/unknown-size", "2026-12-14T08:00:00+00:00", "BLOCKED")
+    row[field] = None
+    _write_jsonl(log, [row])
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    expected_count_key = (
+        "logical_size_unknown_target_count"
+        if field == "size_bytes"
+        else "private_size_unknown_target_count"
+    )
+    assert payload[expected_count_key] == 1
+
+
+def test_duplicate_json_keys_are_rejected_instead_of_using_last_value(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/duplicate-key\n", encoding="utf-8")
+    log.write_text(
+        '{"timestamp":"2026-12-14T08:00:00+00:00",'
+        '"target":"/synthetic/duplicate-key","action":"none",'
+        '"result":"BLOCKED","size_bytes":null,"size_bytes":100}\n',
+        encoding="utf-8",
+    )
+
+    code, payload, output = _run([targets], log, capsys)
+
+    assert code == 2
+    assert payload["invalid_log_rows"] == 1
+    assert payload["observed_action_count"] == 0
+    assert "/synthetic/duplicate-key" not in output
+
+
+def test_success_result_with_incompatible_action_is_ambiguous_and_uncredited(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/action-mismatch\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record(
+                "/synthetic/action-mismatch",
+                "2026-12-14T08:00:00+00:00",
+                "MOVED_TO_TRASH",
+                action="worktree_remove",
+            )
+        ],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 1
+    assert _target_row(payload)["ambiguous"] is True
+    assert payload["unambiguous_success_target_count"] == 0
+    assert payload["successful_logical_size_known_target_count"] == 0
+
+
+def test_text_output_reports_the_same_known_and_unknown_size_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "actions.jsonl"
+    targets.write_text("/synthetic/unknown-success-size\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [
+            _record(
+                "/synthetic/unknown-success-size",
+                "2026-12-14T08:00:00+00:00",
+                "MOVED_TO_TRASH",
+                size=None,
+                private=None,
+            )
+        ],
+    )
+    argv = [
+        "--targets",
+        str(targets),
+        "--log",
+        str(log),
+        "--from",
+        START,
+        "--until",
+        UNTIL,
+    ]
+
+    code = report.main(argv)
+    text = capsys.readouterr().out
+
+    assert code == 0
+    assert "邏輯量未知目標: 1" in text
+    assert "APFS 私有量未知目標: 1" in text
+    assert "成功動作邏輯量未知目標: 1" in text
+    assert "成功動作 APFS 私有量未知目標: 1" in text
+    assert "實際回收: UNKNOWN" in text

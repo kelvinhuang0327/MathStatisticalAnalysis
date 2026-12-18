@@ -58,6 +58,16 @@ def _size(value: object, *, optional: bool) -> int | None:
     return None
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate keys instead of silently accepting the last value."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def _read_targets(paths: list[Path]) -> tuple[list[str], dict[str, list[int]], int, list[str]]:
     ordered: list[str] = []
     memberships: dict[str, list[int]] = {}
@@ -103,8 +113,8 @@ def _read_events(
                 if not raw_line.strip():
                     continue
                 try:
-                    payload: Any = json.loads(raw_line)
-                except json.JSONDecodeError:
+                    payload: Any = json.loads(raw_line, object_pairs_hook=_unique_json_object)
+                except (json.JSONDecodeError, ValueError):
                     invalid_rows += 1
                     continue
                 if not isinstance(payload, dict):
@@ -129,6 +139,7 @@ def _read_events(
                     or not isinstance(result, str)
                     or result not in KNOWN_RESULTS
                     or "size_bytes" not in payload
+                    or (payload.get("size_bytes") is not None and logical_size is None)
                     or (payload.get("private_size_bytes") is not None and private_size is None)
                 ):
                     invalid_rows += 1
@@ -180,6 +191,15 @@ def _target_summary(
         first_success = successes[0]
         if any(event.timestamp > first_success.timestamp for event in ordered):
             ambiguous = True
+        if any(
+            (
+                event.result == "MOVED_TO_TRASH"
+                and event.action not in {"trash_file", "trash_directory"}
+            )
+            or (event.result == "WORKTREE_REMOVED" and event.action != "worktree_remove")
+            for event in successes
+        ):
+            ambiguous = True
     if ambiguous:
         disposition = "AMBIGUOUS_AFTER_OR_MULTIPLE_SUCCESS"
     elif successes:
@@ -191,6 +211,14 @@ def _target_summary(
 
     previews = [event for event in ordered if event.result == "PREVIEW_ONLY"]
     last = ordered[-1] if ordered else None
+    first_success = successes[0] if successes else None
+    eligible_success = first_success if len(successes) == 1 and not ambiguous else None
+    follow_up_events = []
+    if first_success is not None:
+        success_position = (first_success.timestamp, first_success.line_number)
+        follow_up_events = [
+            event for event in ordered if (event.timestamp, event.line_number) > success_position
+        ]
     return {
         "target_index": index,
         "batch_memberships": memberships,
@@ -200,6 +228,16 @@ def _target_summary(
         "last_event_result": last.result if last else None,
         "last_event_action": last.action if last else None,
         "historical_success_count": len(successes),
+        "success_follow_up_event_count": len(follow_up_events),
+        "success_follow_up_result_counts": dict(
+            sorted(Counter(event.result for event in follow_up_events).items())
+        ),
+        "unambiguous_success_result": eligible_success.result if eligible_success else None,
+        "unambiguous_success_action": eligible_success.action if eligible_success else None,
+        "unambiguous_success_size_bytes": eligible_success.size_bytes if eligible_success else None,
+        "unambiguous_success_private_size_bytes": (
+            eligible_success.private_size_bytes if eligible_success else None
+        ),
         "disposition": disposition,
         "counts_as_unambiguous_success": bool(successes) and not ambiguous,
         "ambiguous": ambiguous,
@@ -225,10 +263,31 @@ def summarize(
 
     logical_values: list[int] = []
     private_values: list[int] = []
+    successful_logical_values: list[int] = []
+    successful_private_values: list[int] = []
+    successful_dispositions: Counter[str] = Counter()
     event_count = 0
-    for target in targets:
+    historical_success_event_count = 0
+    historical_success_target_count = 0
+    success_follow_up_event_count = 0
+    success_follow_up_target_count = 0
+    for index, target in enumerate(targets):
         ordered = sorted(events[target], key=lambda item: (item.timestamp, item.line_number))
         event_count += len(ordered)
+        target_successes = [event for event in ordered if event.result in SUCCESS_RESULTS]
+        historical_success_event_count += len(target_successes)
+        if target_successes:
+            historical_success_target_count += 1
+            first_success = target_successes[0]
+            success_position = (first_success.timestamp, first_success.line_number)
+            later_events = [
+                event
+                for event in ordered
+                if (event.timestamp, event.line_number) > success_position
+            ]
+            success_follow_up_event_count += len(later_events)
+            if later_events:
+                success_follow_up_target_count += 1
         for field_name, values in (
             ("size_bytes", logical_values),
             ("private_size_bytes", private_values),
@@ -237,6 +296,16 @@ def summarize(
             known = [value for value in known if value is not None]
             if known:
                 values.append(known[-1])
+        row = target_rows[index]
+        result = row["unambiguous_success_result"]
+        if isinstance(result, str):
+            successful_dispositions[result] += 1
+            logical_size = row["unambiguous_success_size_bytes"]
+            private_size = row["unambiguous_success_private_size_bytes"]
+            if isinstance(logical_size, int) and not isinstance(logical_size, bool):
+                successful_logical_values.append(logical_size)
+            if isinstance(private_size, int) and not isinstance(private_size, bool):
+                successful_private_values.append(private_size)
 
     complete = (
         bool(targets)
@@ -257,8 +326,26 @@ def summarize(
         "disposition_counts": dict(sorted(dispositions.items())),
         "logical_size_bytes_known_sum": sum(logical_values),
         "logical_size_known_target_count": len(logical_values),
+        "logical_size_unknown_target_count": len(targets) - len(logical_values),
         "private_size_bytes_known_sum": sum(private_values),
         "private_size_known_target_count": len(private_values),
+        "private_size_unknown_target_count": len(targets) - len(private_values),
+        "historical_success_event_count": historical_success_event_count,
+        "historical_success_target_count": historical_success_target_count,
+        "success_follow_up_event_count": success_follow_up_event_count,
+        "success_follow_up_target_count": success_follow_up_target_count,
+        "unambiguous_success_target_count": sum(successful_dispositions.values()),
+        "unambiguous_success_disposition_counts": dict(sorted(successful_dispositions.items())),
+        "successful_logical_size_bytes_known_sum": sum(successful_logical_values),
+        "successful_logical_size_known_target_count": len(successful_logical_values),
+        "successful_logical_size_unknown_target_count": (
+            sum(successful_dispositions.values()) - len(successful_logical_values)
+        ),
+        "successful_private_size_bytes_known_sum": sum(successful_private_values),
+        "successful_private_size_known_target_count": len(successful_private_values),
+        "successful_private_size_unknown_target_count": (
+            sum(successful_dispositions.values()) - len(successful_private_values)
+        ),
         "physical_reclaimed_bytes": None,
         "physical_reclaimed_status": "UNKNOWN",
         "targets": target_rows,
@@ -329,12 +416,43 @@ def main(argv: list[str] | None = None) -> int:
             f"{summary['logical_size_known_target_count']}/{summary['unique_target_count']}; "
             f"加總 {_format_bytes(_int_field(summary, 'logical_size_bytes_known_sum'))}"
         )
+        print(f"邏輯量未知目標: {summary['logical_size_unknown_target_count']}")
         print(
             "APFS 私有量已知分母: "
             f"{summary['private_size_known_target_count']}/{summary['unique_target_count']}; "
             f"加總 {_format_bytes(_int_field(summary, 'private_size_bytes_known_sum'))}"
         )
+        print(f"APFS 私有量未知目標: {summary['private_size_unknown_target_count']}")
         print("實際回收: UNKNOWN (需獨立的 df 證據)")
+        print(
+            "歷史成功: "
+            f"{summary['historical_success_event_count']} 次動作 / "
+            f"{summary['historical_success_target_count']} 個目標; "
+            f"後續事件 {summary['success_follow_up_event_count']} 次 / "
+            f"{summary['success_follow_up_target_count']} 個目標"
+        )
+        print(
+            "無歧義成功目標: "
+            f"{summary['unambiguous_success_target_count']} "
+            f"{summary['unambiguous_success_disposition_counts']}"
+        )
+        print(
+            "成功動作邏輯量已知分母: "
+            f"{summary['successful_logical_size_known_target_count']}/"
+            f"{summary['unambiguous_success_target_count']}; "
+            f"加總 {_format_bytes(_int_field(summary, 'successful_logical_size_bytes_known_sum'))}"
+        )
+        print(f"成功動作邏輯量未知目標: {summary['successful_logical_size_unknown_target_count']}")
+        print(
+            "成功動作 APFS 私有量已知分母: "
+            f"{summary['successful_private_size_known_target_count']}/"
+            f"{summary['unambiguous_success_target_count']}; "
+            f"加總 {_format_bytes(_int_field(summary, 'successful_private_size_bytes_known_sum'))}"
+        )
+        print(
+            "成功動作 APFS 私有量未知目標: "
+            f"{summary['successful_private_size_unknown_target_count']}"
+        )
         print(
             "記錄品質: "
             f"無效列 {summary['invalid_log_rows']}; "

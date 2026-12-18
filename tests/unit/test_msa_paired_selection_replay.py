@@ -1,4 +1,4 @@
-"""Selection and causal replay of 539 and Power structural pairs."""
+"""Selection and causal replay of 539, Power and Big Lotto structural pairs."""
 
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ from pathlib import Path
 import pytest
 from tools import msa_paired_selection_replay as cli
 
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, exact_win_probability
 from lottolab.application.historical_replay_adapters import (
+    BigLottoReplayAdapter,
     binding_from_p638_spec,
     t539_replay_bindings,
 )
@@ -70,7 +72,61 @@ def draws(game: LotteryType) -> tuple[ReplayDraw, ...]:
     )
 
 
-@pytest.mark.parametrize("game", cli.GAMES)
+def biglotto_inventory(path: Path) -> None:
+    """Fixture replay-backfill inventory holding both arms of the top pairs."""
+    parents = cli.biglotto_parent_bindings()[: cli.PARENTS]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE replay_backfill_strategy_inventory("
+            "run_id, lottery_type, strategy_id, strategy_version, executable)"
+        )
+        for parent in parents:
+            s = parent.strategy
+            db.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,1)",
+                ("fixture", "BIG_LOTTO", s.strategy_id, s.strategy_version),
+            )
+            db.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,1)",
+                (
+                    "fixture",
+                    "BIG_LOTTO",
+                    s.strategy_id + "_layout",
+                    s.strategy_version + "+layout_v1",
+                ),
+            )
+        # Excluded / non-executable rows must not affect parent selection.
+        db.execute(
+            "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,0)",
+            (
+                "fixture",
+                "BIG_LOTTO",
+                "legacy_biglotto__evolution_engine__3df019c31ce4",
+                "v0.5",
+            ),
+        )
+
+
+def biglotto_draws(count: int = 402) -> tuple[ReplayDraw, ...]:
+    """Synthetic Big Lotto draws ending exactly at the selection end."""
+    rng = random.Random(9217)
+    draws: list[ReplayDraw] = []
+    for i in range(count):
+        numbers = rng.sample(range(1, 50), 7)
+        draws.append(
+            ReplayDraw(
+                LotteryType.BIG_LOTTO,
+                str(115000011 - (count - 1) + i),
+                date(2024, 1, 1) + timedelta(days=i),
+                tuple(sorted(numbers[:6])),
+                numbers[6],
+            )
+        )
+    assert draws[-1].draw_number == "115000011"
+    return tuple(draws)
+
+
+@pytest.mark.parametrize("game", [LotteryType.DAILY_539, LotteryType.POWER_LOTTO])
 def test_latest_pairs_and_exact_gains(
     game: LotteryType,
     tmp_path: Path,
@@ -176,3 +232,142 @@ def test_reject_missing_second_zone() -> None:
         cli.paired_predictions(
             LotteryType.POWER_LOTTO, "parent", (ReplayTicket(1, (1, 2, 3, 4, 5, 6)),)
         )
+
+
+def test_biglotto_paired_predictions_exact_and_bounded() -> None:
+    tickets = (
+        ReplayTicket(1, (1, 2, 3, 4, 5, 6)),
+        ReplayTicket(2, (1, 2, 3, 4, 5, 6)),
+    )
+    original, structural = cli.paired_predictions(LotteryType.BIG_LOTTO, "parent", tickets)
+    assert original.tickets == tickets
+    assert original.probability == exact_win_probability(
+        tuple(t.main_numbers for t in tickets), OFFICIAL_ANY_PRIZE
+    )
+    assert structural.probability == exact_win_probability(
+        tuple(t.main_numbers for t in structural.tickets), OFFICIAL_ANY_PRIZE
+    )
+    assert structural.probability > original.probability
+    assert all(t.special_number is None for t in structural.tickets)
+    with pytest.raises(ValueError, match=r"1\.\.10"):
+        cli.paired_predictions(
+            LotteryType.BIG_LOTTO,
+            "parent",
+            tuple(ReplayTicket(i, (1, 2, 3, 4, 5, 6)) for i in range(1, 12)),
+        )
+
+
+def test_biglotto_selection_pairs_end_at_115000011(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db = tmp_path / "inventory.db"
+    biglotto_inventory(db)
+    before = db.read_bytes()
+    bindings = cli.select_parents(LotteryType.BIG_LOTTO, db)
+    assert [b.strategy.native_ticket_count for b in bindings] == [10, 10, 8, 8, 8]
+    assert all("evolution_engine" not in b.strategy.strategy_id for b in bindings), (
+        "ADR-0006 excluded parent must never be selected"
+    )
+    assert db.read_bytes() == before
+
+    data = biglotto_draws()
+
+    def snapshot(
+        database: Path, lottery: LotteryType, *, mode: DrawReadMode
+    ) -> tuple[ReplayDraw, ...]:
+        assert database == tmp_path / "copy.db" and lottery is LotteryType.BIG_LOTTO
+        assert mode is DrawReadMode.EXPERIMENT
+        return data
+
+    # draw_upper_bound is deliberately not monkeypatched: the real configured
+    # Big Lotto selection end (115000011) must accept this fixture window.
+    monkeypatch.setattr(cli, "load_draw_snapshot", snapshot)
+    monkeypatch.setattr(cli, "PERIODS", 2)
+    cli.replay(LotteryType.BIG_LOTTO, db, tmp_path / "copy.db")
+    assert db.read_bytes() == before, "paired replay must not write any database"
+    *rows, result = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 20
+    assert len(result["summary"]) == 10
+    for parent in bindings:
+        sid = parent.strategy.strategy_id
+        for arm in (sid, sid + "_layout"):
+            cells = [r for r in rows if r["strategy"] == arm]
+            assert [r["draw"] for r in cells] == ["115000010", "115000011"]
+            assert [r["cutoff"] for r in cells] == [d.draw_number for d in data[-3:-1]]
+            assert [r["history_count"] for r in cells] == [400, 401]
+            assert all(r["status"] == "COMPLETE" and r["zones"] is None for r in cells)
+            expected_version = parent.strategy.strategy_version + (
+                "+layout_v1" if arm.endswith("_layout") else ""
+            )
+            assert {r["version"] for r in cells} == {expected_version}
+            for cell in cells:
+                assert len(cell["mains"]) == parent.strategy.native_ticket_count
+                assert Fraction(cell["exact"]) == exact_win_probability(
+                    tuple(tuple(m) for m in cell["mains"]), OFFICIAL_ANY_PRIZE
+                )
+            totals = result["summary"][arm]
+            expected = sum(Fraction(r["exact"]) for r in cells) / 2
+            baseline = iid_period_probability("BIG_LOTTO", parent.strategy.native_ticket_count)
+            assert baseline is not None
+            assert Fraction(totals["random"]) == baseline
+            assert Fraction(totals["expected"]) == expected
+            assert totals["wins"] == sum(r["won"] for r in cells)
+            assert Fraction(totals["structural_gain"]) == expected - baseline
+            assert Fraction(totals["predictive_gain"]) == Fraction(totals["wins"], 2) - expected
+        for draw in ("115000010", "115000011"):
+            pair = {r["strategy"]: r for r in rows if r["draw"] == draw}
+            assert Fraction(pair[sid + "_layout"]["exact"]) >= Fraction(pair[sid]["exact"])
+            assert pair[sid]["history_fingerprint"] == pair[sid + "_layout"]["history_fingerprint"]
+
+    # Blind parent: changing the target outcome cannot change either arm, and
+    # the parent is generated exactly once per pair.
+    parent = bindings[0]
+    seen: list[ReplayDraw] = []
+
+    class Spy(BigLottoReplayAdapter):
+        def generate(
+            self, strategy: ReplayStrategy, history: tuple[ReplayDraw, ...], target: ReplayDraw
+        ) -> tuple[ReplayTicket, ...]:
+            seen.append(target)
+            return super().generate(strategy, history, target)
+
+    def predictions(target: ReplayDraw) -> list[tuple[tuple[ReplayTicket, ...], Fraction]]:
+        return [
+            (r.tickets, p)
+            for r, p in cli.replay_target(Spy((parent,)), (parent.strategy,), data[:-1], target)
+        ]
+
+    target = data[-1]
+    assert predictions(target) == predictions(
+        replace(target, main_numbers=(1, 2, 3, 4, 5, 6), special_number=7)
+    )
+    assert seen == [replace(target, main_numbers=(0,), special_number=None)] * 2
+
+    # A window past the selection end is refused; a short window is incomplete.
+    data = (
+        *biglotto_draws(),
+        replace(
+            biglotto_draws()[-1],
+            draw_number="115000012",
+            draw_date=biglotto_draws()[-1].draw_date + timedelta(days=1),
+        ),
+    )
+    with pytest.raises(ValueError, match="exceeds the selection end"):
+        cli.selection(LotteryType.BIG_LOTTO, tmp_path / "copy.db")
+    data = biglotto_draws()[:-1]
+    with pytest.raises(ValueError, match="incomplete selection"):
+        cli.selection(LotteryType.BIG_LOTTO, tmp_path / "copy.db")
+
+
+def test_biglotto_mismatched_inventory_fails_before_replay(tmp_path: Path) -> None:
+    database = tmp_path / "replay.db"
+    biglotto_inventory(database)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "DELETE FROM replay_backfill_strategy_inventory "
+            "WHERE strategy_id LIKE '%\\_layout' ESCAPE '\\'"
+        )
+    with pytest.raises(ValueError, match="inventory"):
+        cli.select_parents(LotteryType.BIG_LOTTO, database)

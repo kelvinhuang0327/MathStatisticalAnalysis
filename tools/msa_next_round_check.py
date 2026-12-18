@@ -13,20 +13,33 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 PYTHON = ROOT / ".venv/bin/python"
-ALLOWED = {"code", "goal", "branch", "pr", "continue_of", "paths", "need_gib"}
+ALLOWED = {
+    "code",
+    "goal",
+    "branch",
+    "pr",
+    "continue_of",
+    "paths",
+    "output_root",
+    "need_gib",
+    "pytest_profile",
+}
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 LEASE_CODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 GIB = 1024**3
 BATCH_PREVIEW_CODE = "next-round-batch-space"
+_PYTEST_PROFILE_BYTES = {"focused": 3 * GIB, "large_disk": 30 * GIB}
 _NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _METRIC = r"(?:0|[1-9]\d*|OVERFLOW)"
 _SIGNED_METRIC = r"(?:0|[1-9]\d*|-[1-9]\d*|OVERFLOW)"
@@ -67,6 +80,60 @@ def _normalized(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKC", value).casefold()).strip("-")
 
 
+def _path_key(path: str) -> tuple[str, ...] | None:
+    """Return a filesystem-agnostic comparison key for a repo-relative path."""
+    parts = PurePosixPath(path).parts
+    normalized_parts: list[str] = []
+    for part in parts:
+        normalized = unicodedata.normalize("NFKC", part).casefold()
+        if (
+            not normalized
+            or "/" in normalized
+            or "\\" in normalized
+            or any(unicodedata.category(char) == "Cc" for char in normalized)
+        ):
+            return None
+        normalized_parts.append(normalized)
+    return tuple(normalized_parts)
+
+
+def _path_overlap(left: tuple[str, ...] | None, right: tuple[str, ...] | None) -> bool:
+    """Treat equal or ancestor paths as overlapping; unknown normalization fails closed."""
+    if left is None or right is None:
+        return True
+    shared = min(len(left), len(right))
+    return left[:shared] == right[:shared]
+
+
+def _validate_output_root(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, str) or not value or "\\" in value:
+        raise ValueError("invalid output_root")
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError("invalid output_root")
+    pure = PurePosixPath(value)
+    if pure.is_absolute() or str(pure) != value:
+        raise ValueError("invalid output_root")
+    parts = pure.parts
+    if len(parts) < 3 or parts[:2] != (".task-data", "_scratch"):
+        raise ValueError("output_root must be below .task-data/_scratch")
+
+    normalized_parts: list[str] = []
+    for part in parts:
+        normalized = unicodedata.normalize("NFKC", part).casefold()
+        if (
+            not normalized
+            or normalized in {".", ".."}
+            or "/" in normalized
+            or "\\" in normalized
+            or any(unicodedata.category(char) == "Cc" for char in normalized)
+        ):
+            raise ValueError("ambiguous output_root")
+        normalized_parts.append(normalized)
+    if tuple(normalized_parts[:2]) != (".task-data", "_scratch"):
+        raise ValueError("output_root must be below .task-data/_scratch")
+    return tuple(normalized_parts)
+
+
 def _environment() -> dict[str, str]:
     return {
         key: value
@@ -74,6 +141,22 @@ def _environment() -> dict[str, str]:
         if not key.startswith("GIT_")
         and key not in {"MSA_RUN_GUARD_ROOT", "MSA_SPACE_LEASE_ROOT", "PYTHONPATH", "PYTHONHOME"}
     }
+
+
+def _guard_output_for_job(output: str, *, redact_paths: bool) -> str:
+    """Hide absolute local paths from profile previews while keeping the default shape."""
+    if not redact_paths:
+        return output
+    redacted: list[str] = []
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and value.startswith("/"):
+            suffix = (
+                " (not claimed)" if key == "CHECK_ONLY" and value.endswith(" (not claimed)") else ""
+            )
+            line = f"{key}=<redacted>{suffix}"
+        redacted.append(line)
+    return "\n".join(redacted)
 
 
 def validate(raw: Any) -> list[dict[str, Any]]:
@@ -125,8 +208,215 @@ def validate(raw: Any) -> list[dict[str, Any]]:
                 or any(p in {".", ".."} for p in pure.parts)
             ):
                 raise ValueError("path must be normalized and repo-relative")
+        if "output_root" in job:
+            _validate_output_root(job["output_root"])
+        profile = job.get("pytest_profile")
+        if "pytest_profile" in job and (
+            not isinstance(profile, str) or profile not in _PYTEST_PROFILE_BYTES
+        ):
+            raise ValueError("pytest_profile must be focused or large_disk")
         jobs.append(job)
     return jobs
+
+
+@dataclass(frozen=True)
+class _PytestFilesystem:
+    roots: tuple[str, ...]
+    path: Path
+    device: int
+    available_bytes: int
+
+
+@dataclass(frozen=True)
+class _PytestDestinationSnapshot:
+    filesystems: tuple[_PytestFilesystem, ...] = ()
+    reservation_device: int | None = None
+    reason: str | None = None
+    projection_reason: str | None = None
+
+
+def _pytest_destinations(worktree: str | None) -> _PytestDestinationSnapshot:
+    """Resolve the wrapper's checkout and TMPDIR roots, then observe them read-only."""
+    if worktree is None or not Path(worktree).is_absolute():
+        return _PytestDestinationSnapshot(reason="EXISTING_WORKTREE_REQUIRED")
+
+    try:
+        checkout = Path(worktree).resolve(strict=True)
+        if not checkout.is_dir():
+            return _PytestDestinationSnapshot(reason="DESTINATION_NOT_DIRECTORY")
+
+        # run_focused_pytest.sh uses ${TMPDIR:-/tmp}; its invocation is from this
+        # worktree, so a relative TMPDIR is resolved against the wrapper's cwd.
+        tmp_parent_value = os.environ.get("TMPDIR") or "/tmp"
+        tmp_parent = Path(tmp_parent_value)
+        if not tmp_parent.is_absolute():
+            tmp_parent = checkout / tmp_parent
+        system_temp = tmp_parent.resolve(strict=True)
+        if not system_temp.is_dir():
+            return _PytestDestinationSnapshot(reason="DESTINATION_NOT_DIRECTORY")
+
+        roots = (("checkout", checkout), ("system_temp", system_temp))
+        root_devices = {label: path.stat().st_dev for label, path in roots}
+        by_device: dict[int, tuple[list[str], Path]] = {}
+        for label, path in roots:
+            device = root_devices[label]
+            entry = by_device.get(device)
+            if entry is None:
+                root_labels: list[str] = []
+                entry = (root_labels, path)
+                by_device[device] = entry
+            entry[0].append(label)
+
+        reservation_device: int | None = None
+        projection_reason: str | None = None
+        reservation_root: Path | None = None
+        try:
+            reservation_root = ROOT.resolve(strict=True)
+            if not reservation_root.is_dir():
+                raise OSError("reservation root is not a directory")
+            reservation_device = reservation_root.stat().st_dev
+        except (OSError, RuntimeError, ValueError):
+            projection_reason = "DESTINATION_DEVICE_MAPPING_UNKNOWN"
+
+        available_by_device = {
+            device: shutil.disk_usage(probe).free for device, (_labels, probe) in by_device.items()
+        }
+
+        post_devices = {label: path.stat().st_dev for label, path in roots}
+        if post_devices != root_devices:
+            return _PytestDestinationSnapshot(reason="DESTINATION_DEVICE_MAPPING_CHANGED")
+        if reservation_root is not None and reservation_device is not None:
+            try:
+                if reservation_root.stat().st_dev != reservation_device:
+                    reservation_device = None
+                    projection_reason = "DESTINATION_DEVICE_MAPPING_CHANGED"
+            except OSError:
+                reservation_device = None
+                projection_reason = "DESTINATION_DEVICE_MAPPING_UNKNOWN"
+
+        filesystems = tuple(
+            _PytestFilesystem(
+                roots=tuple(labels),
+                path=probe,
+                device=device,
+                available_bytes=available_by_device[device],
+            )
+            for device, (labels, probe) in by_device.items()
+        )
+        return _PytestDestinationSnapshot(
+            filesystems=filesystems,
+            reservation_device=reservation_device,
+            projection_reason=projection_reason,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return _PytestDestinationSnapshot(reason="DESTINATION_OBSERVATION_FAILED")
+
+
+def _pytest_capacity(profile: str, destinations: _PytestDestinationSnapshot) -> dict[str, Any]:
+    """Report instantaneous capacity for the already-resolved pytest destinations."""
+    required = _PYTEST_PROFILE_BYTES[profile]
+    result: dict[str, Any] = {
+        "profile": profile,
+        "required_free_bytes": required,
+        "current_status": "UNKNOWN",
+        "destinations": [],
+        "projected_status": "UNKNOWN",
+        "projection_reason": "BATCH_SPACE_NOT_REQUESTED",
+    }
+    if destinations.reason is not None:
+        result["projection_reason"] = destinations.reason
+        return result
+
+    public_destinations = [
+        {
+            "roots": list(filesystem.roots),
+            "available_bytes": filesystem.available_bytes,
+            "meets_threshold": filesystem.available_bytes >= required,
+        }
+        for filesystem in destinations.filesystems
+    ]
+    result["destinations"] = public_destinations
+    result["current_status"] = (
+        "READY"
+        if all(item["meets_threshold"] for item in public_destinations)
+        else "INSUFFICIENT_SPACE"
+    )
+    if destinations.projection_reason is not None:
+        result["projection_reason"] = destinations.projection_reason
+    return result
+
+
+def _apply_pytest_projection(
+    item: dict[str, Any],
+    *,
+    destinations: _PytestDestinationSnapshot,
+    batch_preview: dict[str, Any] | None,
+    job_preview: dict[str, Any] | None = None,
+) -> None:
+    """Apply the lease/batch projection only when it maps to the same filesystem."""
+    capacity = item.get("pytest_capacity")
+    if not isinstance(capacity, dict):
+        return
+    if destinations.reason is not None:
+        capacity["projection_reason"] = destinations.reason
+        return
+    preview_record = batch_preview or job_preview
+    if preview_record is None:
+        return
+    output = preview_record.get("output")
+    if not isinstance(output, str):
+        capacity["projection_reason"] = "SPACE_PREVIEW_UNAVAILABLE"
+        return
+    try:
+        # The CLI stores already-validated preview output without its final newline.
+        normalized_output = output if output.endswith("\n") else f"{output}\n"
+        requested = (
+            int(preview_record["requested_bytes"])
+            if batch_preview is not None
+            else _gib_bytes(float(item.get("need_gib", 0)))
+        )
+        parsed = _parse_space_preview(
+            normalized_output,
+            BATCH_PREVIEW_CODE if batch_preview is not None else str(item["code"]),
+            requested,
+        )
+        if _preview_status(int(preview_record["exit"]), parsed) == "UNKNOWN":
+            raise ValueError("space preview exit contradicts its metrics")
+    except (KeyError, TypeError, ValueError):
+        capacity["projection_reason"] = "SPACE_PREVIEW_METRICS_UNKNOWN"
+        return
+    if destinations.projection_reason is not None:
+        capacity["projection_reason"] = destinations.projection_reason
+        return
+    if destinations.reservation_device is None:
+        capacity["projection_reason"] = "DESTINATION_DEVICE_MAPPING_UNKNOWN"
+        return
+    if any(
+        filesystem.device != destinations.reservation_device
+        for filesystem in destinations.filesystems
+    ):
+        capacity["projection_reason"] = "RESERVATIONS_NOT_ATTRIBUTABLE_TO_EACH_TEST_FILESYSTEM"
+        return
+    remaining_token = parsed["remaining_bytes"]
+    requested_token = parsed["requested_bytes"]
+    if not isinstance(remaining_token, str) or not remaining_token.isdecimal():
+        capacity["projection_reason"] = "SPACE_PREVIEW_METRICS_UNKNOWN"
+        return
+    if not isinstance(requested_token, str) or not requested_token.isdecimal():
+        capacity["projection_reason"] = "SPACE_PREVIEW_METRICS_UNKNOWN"
+        return
+    remaining = int(remaining_token)
+    requested = int(requested_token)
+    projected = remaining - requested
+    capacity["projected_free_bytes"] = projected
+    capacity["projected_status"] = (
+        "READY" if projected >= capacity["required_free_bytes"] else "INSUFFICIENT_SPACE"
+    )
+    capacity["projection_reason"] = (
+        "BATCH_ESTIMATE_AND_ACTIVE_RESERVATIONS_SUBTRACTED"
+        if batch_preview is not None
+        else "JOB_ESTIMATE_AND_ACTIVE_RESERVATIONS_SUBTRACTED"
+    )
 
 
 def _gib_bytes(need_gib: int | float) -> int | None:
@@ -175,9 +465,7 @@ def _parse_space_preview(
     if remaining != expected_remaining:
         raise ValueError("remaining_bytes contradicts available and reserved bytes")
     expected_insufficient = (
-        max(0, requested - remaining)
-        if requested is not None and remaining is not None
-        else None
+        max(0, requested - remaining) if requested is not None and remaining is not None else None
     )
     if insufficient != expected_insufficient:
         raise ValueError("insufficient_bytes contradicts the preview metrics")
@@ -190,17 +478,20 @@ def _parse_space_preview(
         "DUPLICATE_NAME",
     }:
         raise ValueError("unknown preview reason")
-    if remaining is not None and remaining < 0 and reason not in {
-        "INSUFFICIENT_SPACE",
-        "INSUFFICIENT_SPACE_AND_MAX_PARALLEL",
-        "DUPLICATE_NAME",
-    }:
+    if (
+        remaining is not None
+        and remaining < 0
+        and reason
+        not in {
+            "INSUFFICIENT_SPACE",
+            "INSUFFICIENT_SPACE_AND_MAX_PARALLEL",
+            "DUPLICATE_NAME",
+        }
+    ):
         raise ValueError("negative remaining_bytes contradicts the preview reason")
 
     if reason != "DUPLICATE_NAME":
-        enough_space = (
-            requested is not None and remaining is not None and requested <= remaining
-        )
+        enough_space = requested is not None and remaining is not None and requested <= remaining
         has_slot = active < maximum
         expected_reason = (
             "AVAILABLE"
@@ -273,23 +564,51 @@ def _preview_status(returncode: int, parsed: dict[str, int | str]) -> str:
 
 
 def check_batch(
-    jobs: list[dict[str, Any]], guard: str, *, batch_space: bool = False
+    jobs: list[dict[str, Any]],
+    guard: str,
+    *,
+    batch_space: bool = False,
+    pytest_worktree: str | None = None,
+    pytest_snapshot: _PytestDestinationSnapshot | None = None,
 ) -> list[dict[str, Any]]:
     counts = {
         key: Counter(_normalized(str(j[key])) for j in jobs if j.get(key) is not None)
         for key in ("code", "goal", "branch", "pr")
     }
     paths = Counter(p for j in jobs for p in set(j.get("paths", [])))
+    path_keys = [{_path_key(path) for path in set(job.get("paths", []))} for job in jobs]
+    output_roots = [
+        _validate_output_root(job["output_root"]) if "output_root" in job else None for job in jobs
+    ]
+    overlap_conflicts: list[set[str]] = [set() for _ in jobs]
+    for left_index in range(len(jobs)):
+        for right_index in range(left_index + 1, len(jobs)):
+            left_claims = [*path_keys[left_index]]
+            right_claims = [*path_keys[right_index]]
+            if output_roots[left_index] is not None:
+                left_claims.append(output_roots[left_index])
+            if output_roots[right_index] is not None:
+                right_claims.append(output_roots[right_index])
+            if any(
+                _path_overlap(left_claim, right_claim)
+                for left_claim in left_claims
+                for right_claim in right_claims
+            ):
+                overlap_conflicts[left_index].add("path:OVERLAP")
+                overlap_conflicts[right_index].add("path:OVERLAP")
     result: list[dict[str, Any]] = []
     heavy = sum(j.get("need_gib", 0) >= 1 for j in jobs)
     env = _environment()
-    for job in jobs:
+    if pytest_snapshot is None and any("pytest_profile" in job for job in jobs):
+        pytest_snapshot = _pytest_destinations(pytest_worktree)
+    for index, job in enumerate(jobs):
         conflicts = [
             k
             for k, c in counts.items()
             if job.get(k) is not None and c[_normalized(str(job[k]))] > 1
         ]
         conflicts.extend(f"path:{p}" for p in job.get("paths", []) if paths[p] > 1)
+        conflicts.extend(sorted(overlap_conflicts[index]))
         argv = [str(PYTHON), "-IB", "-", job["code"], "--goal", job["goal"]]
         for key, option in (
             ("branch", "--branch"),
@@ -311,10 +630,16 @@ def check_batch(
         entry: dict[str, Any] = {
             "code": job["code"],
             "guard_exit": guard_run.returncode,
-            "guard_output": (guard_run.stdout + guard_run.stderr).strip(),
+            "guard_output": _guard_output_for_job(
+                (guard_run.stdout + guard_run.stderr).strip(),
+                redact_paths=pytest_snapshot is not None,
+            ),
             "conflicts": conflicts,
             "space": None,
         }
+        if "pytest_profile" in job:
+            assert pytest_snapshot is not None
+            entry["pytest_capacity"] = _pytest_capacity(job["pytest_profile"], pytest_snapshot)
         lines = guard_run.stdout.splitlines()
         guard_valid = not guard_run.stderr and all(
             line.startswith(("CHECK_ONLY=", "CONTINUING=", "SIMILAR=", "EXISTS=", "ORIGINAL_GOAL="))
@@ -386,6 +711,23 @@ def check_batch(
             status = "BATCH_CONFLICT"
         elif not batch_space and heavy > 1 and need >= 1 and status == "READY":
             status = "RECHECK_BATCH_CAPACITY"
+        capacity = entry.get("pytest_capacity")
+        if status == "READY" and isinstance(capacity, dict) and not batch_space:
+            assert pytest_snapshot is not None
+            _apply_pytest_projection(
+                entry,
+                destinations=pytest_snapshot,
+                batch_preview=None,
+                job_preview=entry.get("space"),
+            )
+            if capacity["current_status"] == "INSUFFICIENT_SPACE":
+                status = "PYTEST_INSUFFICIENT_SPACE"
+            elif capacity["current_status"] != "READY":
+                status = "PYTEST_CAPACITY_UNKNOWN"
+            elif capacity["projected_status"] == "INSUFFICIENT_SPACE":
+                status = "PYTEST_PROJECTED_SPACE_INSUFFICIENT"
+            elif capacity["projected_status"] != "READY":
+                status = "PYTEST_PROJECTED_CAPACITY_UNKNOWN"
         entry["status"] = status
         result.append(entry)
     return result
@@ -499,9 +841,7 @@ def check_batch_space(jobs: list[dict[str, Any]]) -> dict[str, Any]:
     max_heavy = int(parsed["max_heavy"])
     remaining_slots = max(0, max_heavy - active_count)
     heavy_capacity = (
-        "EXCEEDS_REMAINING_SLOTS"
-        if heavy_jobs > remaining_slots
-        else "WITHIN_REMAINING_SLOTS"
+        "EXCEEDS_REMAINING_SLOTS" if heavy_jobs > remaining_slots else "WITHIN_REMAINING_SLOTS"
     )
     space_available = preview_reason in {"AVAILABLE", "MAX_PARALLEL"}
     slots_available = heavy_jobs <= remaining_slots
@@ -532,6 +872,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("input", help="JSON batch file or - for stdin")
     parser.add_argument("--batch-space", action="store_true")
+    parser.add_argument(
+        "--pytest-worktree",
+        help="existing worktree directory used only to observe pytest filesystem capacity",
+    )
     args = parser.parse_args()
     try:
         data = (
@@ -566,12 +910,66 @@ def main() -> int:
         ).stdout
         if not guard:
             raise ValueError("empty guard")
+        pytest_snapshot = (
+            _pytest_destinations(args.pytest_worktree)
+            if any("pytest_profile" in job for job in jobs)
+            else None
+        )
+        checked = check_batch(
+            jobs,
+            guard,
+            batch_space=args.batch_space,
+            pytest_worktree=args.pytest_worktree,
+            pytest_snapshot=pytest_snapshot,
+        )
         response: dict[str, Any] = {
             "notice": "INSTANTANEOUS_NOT_RESERVED",
-            "jobs": check_batch(jobs, guard, batch_space=args.batch_space),
+            "jobs": checked,
         }
         if args.batch_space:
-            response["batch_space"] = check_batch_space(jobs)
+            batch = check_batch_space(jobs)
+            response["batch_space"] = batch
+            preview = batch.get("preview")
+            batch_preview: dict[str, Any] | None = None
+            if isinstance(preview, dict):
+                preview_data = cast(dict[str, Any], preview)
+                batch_preview = {
+                    "output": preview_data.get("output"),
+                    "requested_bytes": batch.get("requested_bytes"),
+                    "exit": preview_data.get("exit"),
+                }
+            for item in checked:
+                capacity = item.get("pytest_capacity")
+                if not isinstance(capacity, dict):
+                    continue
+                assert pytest_snapshot is not None
+                _apply_pytest_projection(
+                    item,
+                    destinations=pytest_snapshot,
+                    batch_preview=batch_preview,
+                )
+                if item["status"] == "READY":
+                    if capacity["current_status"] == "INSUFFICIENT_SPACE":
+                        item["status"] = "PYTEST_INSUFFICIENT_SPACE"
+                    elif capacity["current_status"] != "READY":
+                        item["status"] = "PYTEST_CAPACITY_UNKNOWN"
+                    elif capacity["projected_status"] == "INSUFFICIENT_SPACE":
+                        item["status"] = "PYTEST_PROJECTED_SPACE_INSUFFICIENT"
+                    elif capacity["projected_status"] != "READY":
+                        item["status"] = "PYTEST_PROJECTED_CAPACITY_UNKNOWN"
+        elif args.pytest_worktree is not None:
+            for item in checked:
+                capacity = item.get("pytest_capacity")
+                if not isinstance(capacity, dict) or item["status"] != "READY":
+                    continue
+                if capacity["current_status"] == "INSUFFICIENT_SPACE":
+                    item["status"] = "PYTEST_INSUFFICIENT_SPACE"
+                elif capacity["current_status"] != "READY":
+                    item["status"] = "PYTEST_CAPACITY_UNKNOWN"
+                elif capacity["projected_status"] == "INSUFFICIENT_SPACE":
+                    item["status"] = "PYTEST_PROJECTED_SPACE_INSUFFICIENT"
+                elif capacity["projected_status"] != "READY":
+                    item["status"] = "PYTEST_PROJECTED_CAPACITY_UNKNOWN"
         print(json.dumps(response, ensure_ascii=False, indent=2))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

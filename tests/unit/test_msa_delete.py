@@ -8,7 +8,7 @@ import os
 import plistlib
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast
@@ -60,9 +60,7 @@ class FakeExternalCommands:
         if argv == ["getconf", "DARWIN_USER_TEMP_DIR"] and self.getconf_temp_directory:
             if self.getconf_error:
                 return subprocess.CompletedProcess(argv, 1, "", self.getconf_error)
-            return subprocess.CompletedProcess(
-                argv, 0, f"{self.getconf_temp_directory}\n", ""
-            )
+            return subprocess.CompletedProcess(argv, 0, f"{self.getconf_temp_directory}\n", "")
         if Path(argv[0]).name == "lsof":
             return subprocess.CompletedProcess(
                 argv,
@@ -194,9 +192,7 @@ def _ignore_worktree_paths(worktree: Path, *patterns: str) -> None:
     )
     existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
     separator = "" if not existing or existing.endswith("\n") else "\n"
-    exclude_file.write_text(
-        f"{existing}{separator}{'\n'.join(patterns)}\n", encoding="utf-8"
-    )
+    exclude_file.write_text(f"{existing}{separator}{'\n'.join(patterns)}\n", encoding="utf-8")
 
 
 def _new_pushed_worktree(context: Context, path: Path, branch: str = "pushed-clean") -> Path:
@@ -292,14 +288,10 @@ def _write_codex_session(
     return session
 
 
-def _write_claude_session(
-    context: Context, *, records: list[dict[str, str]], now_ns: int
-) -> Path:
+def _write_claude_session(context: Context, *, records: list[dict[str, str]], now_ns: int) -> Path:
     session = context.home / ".claude/projects/project/session.jsonl"
     session.parent.mkdir(parents=True, exist_ok=True)
-    session.write_text(
-        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
-    )
+    session.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     _set_mtime(session, now_ns - 60 * 60 * 1_000_000_000)
     return session
 
@@ -339,16 +331,12 @@ def _write_run_guard(context: Context, holder: str) -> Path:
     run_day = _HOLDER_TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
     guard_directory = scratch / f"run-guard-{run_day:%Y%m%d}" / holder
     guard_directory.mkdir(parents=True)
-    (guard_directory / "owner.json").write_text(
-        json.dumps({"code": holder}), encoding="utf-8"
-    )
+    (guard_directory / "owner.json").write_text(json.dumps({"code": holder}), encoding="utf-8")
     return guard_directory
 
 
 def _freeze_holder_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        msa_delete.msa_scratch_clone_guard, "datetime", _FrozenHolderDateTime
-    )
+    monkeypatch.setattr(msa_delete.msa_scratch_clone_guard, "datetime", _FrozenHolderDateTime)
 
 
 def test_default_preview_reports_size_and_reason_without_changing_target(tmp_path: Path) -> None:
@@ -1071,9 +1059,7 @@ def test_worktree_remove_timeout_scales_and_reports_read_only_diagnostics(
     _git(worktree, "commit", "-m", "add timeout fixtures")
     _git(worktree, "push")
     _age_pushed_worktree(context, worktree)
-    file_count = sum(
-        1 for path in worktree.rglob("*") if path.is_file() or path.is_symlink()
-    )
+    file_count = sum(1 for path in worktree.rglob("*") if path.is_file() or path.is_symlink())
     expected_timeout = min(
         msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
         msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
@@ -1102,11 +1088,14 @@ def test_worktree_remove_timeout_scales_and_reports_read_only_diagnostics(
     assert status == 1
     assert observed_timeouts == [expected_timeout]
     assert expected_timeout > msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
-    assert min(
-        msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
-        + 10_000 * msa_delete.WORKTREE_REMOVE_SECONDS_PER_FILE,
-        msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
-    ) == msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS
+    assert (
+        min(
+            msa_delete.WORKTREE_REMOVE_BASE_TIMEOUT_SECONDS
+            + 10_000 * msa_delete.WORKTREE_REMOVE_SECONDS_PER_FILE,
+            msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS,
+        )
+        == msa_delete.WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS
+    )
     assert "部分移除" in output.getvalue()
     assert "git worktree list：仍列出目標登記" in output.getvalue()
     assert "git worktree prune --dry-run --verbose：dry-run 沒有可修剪登記" in output.getvalue()
@@ -1338,8 +1327,10 @@ def test_non_descendant_head_change_is_rejected_after_confirmation(tmp_path: Pat
 
     output = io.StringIO()
     status = context.manager().run(
-        str(target), execute=True,
-        stdin=NonDescendantInput("y\n", interactive=True), stdout=output,
+        str(target),
+        execute=True,
+        stdin=NonDescendantInput("y\n", interactive=True),
+        stdout=output,
     )
 
     assert status != 0
@@ -1368,8 +1359,10 @@ def test_remote_advance_without_local_fast_forward_is_rejected(tmp_path: Path) -
 
     output = io.StringIO()
     status = context.manager().run(
-        str(target), execute=True,
-        stdin=RemoteOnlyAdvanceInput("y\n", interactive=True), stdout=output,
+        str(target),
+        execute=True,
+        stdin=RemoteOnlyAdvanceInput("y\n", interactive=True),
+        stdout=output,
     )
 
     assert status != 0
@@ -1434,9 +1427,7 @@ def test_main_fast_forward_blocks_new_product_reference_and_executes_other_items
     allowed_target.write_text("keep", encoding="utf-8")
     newly_protected_target.write_text("keep", encoding="utf-8")
     target_list = tmp_path / "targets.txt"
-    target_list.write_text(
-        f"{allowed_target}\n{newly_protected_target}\n", encoding="utf-8"
-    )
+    target_list.write_text(f"{allowed_target}\n{newly_protected_target}\n", encoding="utf-8")
     origin = Path(_git(context.repo, "remote", "get-url", "origin"))
     publisher = tmp_path / "publisher"
     _git(tmp_path, "clone", str(origin), str(publisher))
@@ -1610,15 +1601,13 @@ def test_protected_paths_are_present_or_marked_reserved(tmp_path: Path) -> None:
             continue
         fixture_path = fixture_root.joinpath(*Path(value).parts[1:])
         reserved = any(
-            "預留" in comment or "reserved" in comment.lower()
-            for comment in pending_comments
+            "預留" in comment or "reserved" in comment.lower() for comment in pending_comments
         )
         if not reserved:
             fixture_path.mkdir(parents=True, exist_ok=True)
         if not fixture_path.exists():
             assert any(
-                "預留" in comment or "reserved" in comment.lower()
-                for comment in pending_comments
+                "預留" in comment or "reserved" in comment.lower() for comment in pending_comments
             ), f"missing protected path must be marked reserved: {value}"
         pending_comments.clear()
 
@@ -1682,9 +1671,7 @@ def test_current_worktree_product_references_exclude_sibling_worktree_root(
     context = _context(tmp_path, main_checkout=current_worktree)
     manager = context.manager()
     references = manager._product_references(None)  # pyright: ignore[reportPrivateUsage]
-    sibling_worktree_root = Path(
-        "/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees"
-    )
+    sibling_worktree_root = Path("/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees")
     unsafe_references = [
         str(reference.path)
         for reference in references
@@ -1726,9 +1713,7 @@ def test_database_source_to_target_map_paths_are_protected(tmp_path: Path) -> No
                 if isinstance(value, str) and value:
                     candidates.add(Path(value))
     assert len(mappings) == 162
-    locations_path.write_text(
-        json.dumps({"source_to_target_map": str(map_path)}), encoding="utf-8"
-    )
+    locations_path.write_text(json.dumps({"source_to_target_map": str(map_path)}), encoding="utf-8")
     map_path.write_text(json.dumps({"mappings": mappings}), encoding="utf-8")
 
     context = _context(tmp_path, main_checkout=main_checkout)
@@ -1792,8 +1777,10 @@ def test_execute_lock_blocks_preview_and_releases_for_next_execution(
         lock.write("pid=123，開始時間=synthetic")
         lock.flush()
         rc = msa_delete.main(
-            ["--execute", str(target)], runtime=context.runtime(),
-            stdin=FakeInput("y\n", interactive=True), stdout=output,
+            ["--execute", str(target)],
+            runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True),
+            stdout=output,
         )
         assert rc == 3
         assert "pid=123，開始時間=synthetic" in output.getvalue()
@@ -1802,8 +1789,10 @@ def test_execute_lock_blocks_preview_and_releases_for_next_execution(
         assert removed == []
 
     rc = msa_delete.main(
-        ["--execute", str(target)], runtime=context.runtime(),
-        stdin=FakeInput("y\n", interactive=True), stdout=io.StringIO(),
+        ["--execute", str(target)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=io.StringIO(),
     )
     assert rc == 0
     assert removed == [str(target)]
@@ -1830,8 +1819,10 @@ def test_confirmation_summary_precedes_batch_prompt(
     monkeypatch.setattr(msa_delete, "measure_private_size", fake_measure)
     output = io.StringIO()
     msa_delete.main(
-        ["--execute", "--from-list", str(target_list)], runtime=context.runtime(),
-        stdin=FakeInput("n\n", interactive=True), stdout=output,
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("n\n", interactive=True),
+        stdout=output,
     )
     before_prompt = output.getvalue().split("請輸入一次小寫 y 確認執行整批：", 1)[0]
     summary = before_prompt.split("========== 執行確認摘要 ==========", 1)[1]
@@ -1863,8 +1854,10 @@ def test_abbreviated_execute_cannot_bypass_lock(tmp_path: Path) -> None:
     target.write_text("keep", encoding="utf-8")
     with pytest.raises(SystemExit) as error:
         msa_delete.main(
-            ["--exec", str(target)], runtime=context.runtime(),
-            stdin=FakeInput("y\n", interactive=True), stdout=io.StringIO(),
+            ["--exec", str(target)],
+            runtime=context.runtime(),
+            stdin=FakeInput("y\n", interactive=True),
+            stdout=io.StringIO(),
         )
     assert error.value.code == 2
     assert target.read_text(encoding="utf-8") == "keep"
@@ -1881,6 +1874,7 @@ def test_private_size_preview_log_and_hardlink_deduplication(
     os.link(first, second)
     target_list = tmp_path / "targets"
     target_list.write_text(f"{first}\n{second}\n", encoding="utf-8")
+
     def fake_measure(path: Path) -> msa_delete.PrivateSize:
         return msa_delete.PrivateSize({(path.stat().st_dev, path.stat().st_ino): 4})
 
@@ -1920,6 +1914,7 @@ def test_private_size_failure_is_unknown_and_does_not_block(
     context = _context(tmp_path)
     target = tmp_path / "ordinary"
     target.write_bytes(b"abc")
+
     def fake_measure(path: Path) -> msa_delete.PrivateSize:
         return msa_delete.PrivateSize(None, "無法量測")
 
@@ -1957,9 +1952,13 @@ def test_execute_reports_df_difference(tmp_path: Path, monkeypatch: pytest.Monke
 def test_apfs_clone_private_size_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if msa_delete.sys.platform != "darwin":
         pytest.skip("APFS private-size check requires macOS")
-    volume = subprocess.run(
-        ["df", "-k", str(tmp_path)], check=True, capture_output=True, text=True, timeout=30
-    ).stdout.splitlines()[-1].split()[0]
+    volume = (
+        subprocess.run(
+            ["df", "-k", str(tmp_path)], check=True, capture_output=True, text=True, timeout=30
+        )
+        .stdout.splitlines()[-1]
+        .split()[0]
+    )
     result = subprocess.run(
         ["diskutil", "info", "-plist", volume], check=True, capture_output=True, timeout=30
     )
@@ -2121,9 +2120,7 @@ def test_batch_does_not_skip_when_only_index_mtime_is_recent(
 
 
 @pytest.mark.parametrize("signal", ["head", "logs_head", "commit", "file", "conversation"])
-def test_recent_use_assessment_covers_each_signal(
-    tmp_path: Path, signal: str
-) -> None:
+def test_recent_use_assessment_covers_each_signal(tmp_path: Path, signal: str) -> None:
     context = _context(tmp_path)
     worktree = _new_pushed_worktree(context, tmp_path / f"recent-{signal}")
     now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
@@ -2158,13 +2155,9 @@ def test_recent_use_assessment_covers_each_signal(
         recent_file.write_text("recent\n", encoding="utf-8")
         _set_mtime(recent_file, recent_ns)
     else:
-        _write_codex_session(
-            context, cwd=worktree, now_ns=now_ns, mtime_ns=recent_ns
-        )
+        _write_codex_session(context, cwd=worktree, now_ns=now_ns, mtime_ns=recent_ns)
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert assessment.applicable
     assert assessment.recent
@@ -2193,9 +2186,7 @@ def test_recent_conversation_content_path_does_not_mark_target_recent(
         mentioned_path=worktree,
     )
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert assessment.applicable
     assert not assessment.recent
@@ -2214,9 +2205,7 @@ def test_recent_conversation_working_directory_matches_target_or_descendant(
     cwd.mkdir(exist_ok=True)
     _write_codex_session(context, cwd=cwd, now_ns=now_ns)
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert assessment.applicable
     assert assessment.recent
@@ -2238,9 +2227,7 @@ def test_recent_claude_session_reads_each_cwd_field(tmp_path: Path) -> None:
         ],
     )
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert assessment.recent
     assert "(d)" in assessment.reason
@@ -2261,9 +2248,7 @@ def test_conversation_file_older_than_48_hours_does_not_mark_target_recent(
         mtime_ns=now_ns - 49 * 60 * 60 * 1_000_000_000,
     )
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert not assessment.recent
     assert assessment.error is None
@@ -2274,9 +2259,7 @@ def test_cleanup_conversation_does_not_mark_other_paths_recent(tmp_path: Path) -
     cleanup_worktree = _new_pushed_worktree(
         context, tmp_path / "cleanup-worktree", branch="cleanup"
     )
-    other_worktree = _new_pushed_worktree(
-        context, tmp_path / "other-worktree", branch="other"
-    )
+    other_worktree = _new_pushed_worktree(context, tmp_path / "other-worktree", branch="other")
     now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
     _age_recency_inputs(cleanup_worktree, now_ns)
     _age_recency_inputs(other_worktree, now_ns)
@@ -2316,9 +2299,7 @@ def test_recent_use_assessment_ignores_recent_index_mtime(tmp_path: Path) -> Non
     )
     _set_mtime(index_path, now_ns - 2 * 60 * 60 * 1_000_000_000)
 
-    assessment = msa_delete.assess_recent_use(
-        context.manager(), str(worktree), now_ns=now_ns
-    )
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
 
     assert assessment.applicable
     assert not assessment.recent
@@ -2474,6 +2455,88 @@ def test_preview_batch_protection_index_matches_uncached_alias_decisions(
         ) == msa_delete.protected_overlap(candidate, snapshot)
 
 
+def test_batch_protection_index_preserves_first_match_and_path_components(
+    tmp_path: Path,
+) -> None:
+    protected_root = tmp_path / "protected"
+    protected_root.mkdir()
+    nested_protected = protected_root / "nested" / "exact.db"
+    nested_protected.parent.mkdir()
+    nested_protected.write_text("synthetic", encoding="utf-8")
+    sibling_root = tmp_path / "protected-neighbor"
+    sibling_root.mkdir()
+
+    first = msa_delete.ProtectedPath(protected_root, "first", container=True)
+    later = msa_delete.ProtectedPath(nested_protected, "later")
+    snapshot = msa_delete.ProtectionSnapshot(paths=[first, later])
+    manager = _context(tmp_path).manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+
+    assert (
+        manager._protected_overlap(  # pyright: ignore[reportPrivateUsage]
+            tmp_path, snapshot
+        )
+        == first
+    )
+    assert (
+        manager._protected_overlap(  # pyright: ignore[reportPrivateUsage]
+            nested_protected.parent / "child", snapshot
+        )
+        is None
+    )
+    assert (
+        manager._protected_overlap(  # pyright: ignore[reportPrivateUsage]
+            sibling_root / "nested" / "exact.db", snapshot
+        )
+        is None
+    )
+
+
+def test_execute_batch_rechecks_symlink_target_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "target-link"
+    unprotected = tmp_path / "unprotected"
+    protected = tmp_path / "protected"
+    target_list = tmp_path / "targets"
+    for item in (unprotected, protected):
+        item.write_text("synthetic", encoding="utf-8")
+    target.symlink_to(unprotected)
+    target_list.write_text(f"{target}\n", encoding="utf-8")
+    _write_fixed_path(context, protected)
+    executed: list[str] = []
+
+    class ReplaceLinkOnConfirm(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            target.unlink()
+            target.symlink_to(protected)
+            return "y\n"
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=ReplaceLinkOnConfirm("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 0
+    assert executed == []
+    assert "目標與保護項重疊" in output.getvalue()
+    assert [record["result"] for record in _log_records(context)] == [
+        "PREVIEW_ONLY",
+        "BLOCKED_ON_RECHECK",
+    ]
+
+
 def test_execute_batch_rechecks_each_target_after_protection_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2562,13 +2625,16 @@ def test_batch_rebuilds_protections_after_confirmation(
 
     monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
     result = msa_delete.main(
-        ["--execute", "--from-list", str(target_list)], runtime=context.runtime(),
-        stdin=ChangeOnConfirm("y\n", interactive=True), stdout=io.StringIO(),
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=ChangeOnConfirm("y\n", interactive=True),
+        stdout=io.StringIO(),
     )
     assert result == 0
     assert not executed
     assert [record["result"] for record in _log_records(context)] == [
-        "PREVIEW_ONLY", "BLOCKED_ON_RECHECK"
+        "PREVIEW_ONLY",
+        "BLOCKED_ON_RECHECK",
     ]
 
 
@@ -2780,9 +2846,7 @@ def test_pytest_temp_merge_pending_same_name_outside_system_temp_is_blocked(
     context = _context(tmp_path)
     system_temp = tmp_path / "darwin-system-temp"
     outside = tmp_path / "outside"
-    folder = _pytest_temp_fixture(
-        context, tmp_path, temp_root=system_temp, target_parent=outside
-    )
+    folder = _pytest_temp_fixture(context, tmp_path, temp_root=system_temp, target_parent=outside)
     _configure_pytest_temp_lsof(context, monkeypatch)
 
     decision = context.manager().evaluate(str(folder))
@@ -2885,9 +2949,7 @@ def _write_merge_pending_audit(
     formal_db = context.repo / "formal.db"
     formal_db.write_bytes(b"synthetic formal database")
     generated_at = "2026-12-10T12:00:00+08:00"
-    generated_at_ns = int(
-        datetime.fromisoformat(generated_at).timestamp() * 1_000_000_000
-    )
+    generated_at_ns = int(datetime.fromisoformat(generated_at).timestamp() * 1_000_000_000)
     os.utime(formal_db, ns=(generated_at_ns, generated_at_ns))
     entry: dict[str, object] = {
         "merge_pending_json": str(marker.resolve()),
@@ -2989,9 +3051,7 @@ def test_merge_pending_changelog_matches_stage_hash_without_audit(
     changelog = context.repo / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
     changelog.parent.mkdir(parents=True)
     stage_sha256 = hashlib.sha256(stage_db.read_bytes()).hexdigest()
-    changelog.write_text(
-        json.dumps({"stage_sha256": stage_sha256}) + "\n", encoding="utf-8"
-    )
+    changelog.write_text(json.dumps({"stage_sha256": stage_sha256}) + "\n", encoding="utf-8")
     _age_merge_pending_folder(stage_folder)
 
     decision = context.manager().evaluate(str(stage_folder))
@@ -3006,12 +3066,8 @@ def test_merge_pending_changelog_matches_stage_hash_without_audit(
     [
         pytest.param({"stage_db_sha256": "0" * 64}, id="hash-mismatch"),
         pytest.param({"all_cells_in_formal": False}, id="not-all-cells"),
-        pytest.param(
-            {"cells_found_in_formal": 1}, id="count-mismatch"
-        ),
-        pytest.param(
-            {"stage_cells": 0, "cells_found_in_formal": 0}, id="zero-count"
-        ),
+        pytest.param({"cells_found_in_formal": 1}, id="count-mismatch"),
+        pytest.param({"stage_cells": 0, "cells_found_in_formal": 0}, id="zero-count"),
     ],
 )
 def test_merge_pending_audit_rejects_unverified_entries(
@@ -3020,9 +3076,7 @@ def test_merge_pending_audit_rejects_unverified_entries(
 ) -> None:
     context = _context(tmp_path)
     stage_folder, marker, stage_db = _merge_pending_fixture(context)
-    _write_merge_pending_audit(
-        context, marker, stage_db, entry_overrides=entry_overrides
-    )
+    _write_merge_pending_audit(context, marker, stage_db, entry_overrides=entry_overrides)
 
     decision = context.manager().evaluate(str(stage_folder))
 
@@ -3046,19 +3100,13 @@ def test_merge_pending_audit_blocks_when_manifest_is_unavailable_or_invalid(
     context = _context(tmp_path)
     stage_folder, marker, stage_db = _merge_pending_fixture(context)
     audit_path = (
-        context.repo
-        / ".task-data"
-        / "_scratch"
-        / "merge_pending_audit"
-        / "merged_verified.json"
+        context.repo / ".task-data" / "_scratch" / "merge_pending_audit" / "merged_verified.json"
     )
     if audit_problem == "invalid-json":
         audit_path.parent.mkdir(parents=True, exist_ok=True)
         audit_path.write_text("{broken", encoding="utf-8")
     elif audit_problem == "wrong-version":
-        _write_merge_pending_audit(
-            context, marker, stage_db, top_overrides={"format_version": 2}
-        )
+        _write_merge_pending_audit(context, marker, stage_db, top_overrides={"format_version": 2})
     elif audit_problem == "missing-top-field":
         _write_merge_pending_audit(context, marker, stage_db, omit_top_field="entries")
     elif audit_problem == "missing-entry-field":
@@ -3123,9 +3171,7 @@ def test_merge_pending_is_rechecked_before_single_target_execute(
     assert target.read_bytes() == b"keep"
     assert not context.trash.exists()
     assert f"含待合併暫存庫：{marker.resolve()}" in output.getvalue()
-    assert [record["result"] for record in _log_records(context)] == [
-        "BLOCKED_ON_RECHECK"
-    ]
+    assert [record["result"] for record in _log_records(context)] == ["BLOCKED_ON_RECHECK"]
 
 
 def test_target_without_merge_pending_keeps_original_decision(
@@ -3145,3 +3191,176 @@ def test_target_without_merge_pending_keeps_original_decision(
         "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
         "均已檢查，沒有重疊；將移到 Trash。"
     )
+
+
+def test_path_parse_cache_uses_exact_bytes_source_and_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    manager = context.manager()
+    parser = msa_delete._paths_in_text  # pyright: ignore[reportPrivateUsage]
+    parse_calls: list[tuple[str, Path]] = []
+
+    def count_parse(text: str, home: Path) -> list[Path]:
+        parse_calls.append((text, home))
+        return parser(text, home)
+
+    monkeypatch.setattr(msa_delete, "_paths_in_text", count_parse)
+    first_raw = b'CONFIG = "/tmp/synthetic-one"'
+    first = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "product:origin/main", first_raw
+    )
+    same = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "product:origin/main", first_raw
+    )
+    assert same == first
+    assert len(parse_calls) == 1
+    assert manager._path_parse_cache_hits == 1  # pyright: ignore[reportPrivateUsage]
+
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "launchd-string", first_raw
+    )
+    changed_raw = b'CONFIG = "/tmp/synthetic-two"'
+    changed = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "product:origin/main", changed_raw
+    )
+    assert changed != first
+    assert len(parse_calls) == 3
+
+    truncated_raw = first_raw[:-2]
+    truncated = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "product:origin/main", truncated_raw
+    )
+    assert truncated != first
+    assert len(parse_calls) == 4
+
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    tilde_raw = b"~/synthetic-tool"
+    original_home_paths = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "crontab-line", tilde_raw
+    )
+    assert context.home / "synthetic-tool" in original_home_paths
+    manager.runtime = replace(manager.runtime, home=other_home)
+    other_home_paths = manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "crontab-line", tilde_raw
+    )
+    assert other_home / "synthetic-tool" in other_home_paths
+    assert other_home_paths != original_home_paths
+    assert len(parse_calls) == 6
+
+
+def test_path_parse_cache_does_not_store_errors_or_oversized_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    with pytest.raises(UnicodeDecodeError):
+        manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+            "crontab-line", b"\xff"
+        )
+    with pytest.raises(UnicodeDecodeError):
+        manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+            "crontab-line", b"\xff"
+        )
+    assert manager._path_parse_cache_misses == 2  # pyright: ignore[reportPrivateUsage]
+    assert not manager._path_parse_cache  # pyright: ignore[reportPrivateUsage]
+
+    calls = 0
+    parser = msa_delete._paths_in_text  # pyright: ignore[reportPrivateUsage]
+
+    def count_parse(text: str, home: Path) -> list[Path]:
+        nonlocal calls
+        calls += 1
+        return parser(text, home)
+
+    monkeypatch.setattr(msa_delete, "_paths_in_text", count_parse)
+    oversized_limit = msa_delete._PARSE_CACHE_MAX_INPUT_BYTES  # pyright: ignore[reportPrivateUsage]
+    oversized = b"x" * (oversized_limit + 1)
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "launchd-string", oversized
+    )
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "launchd-string", oversized
+    )
+    assert calls == 2
+    assert manager._path_parse_cache_bypasses == 2  # pyright: ignore[reportPrivateUsage]
+    assert not manager._path_parse_cache  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(msa_delete, "_PARSE_CACHE_MAX_TOTAL_BYTES", 1)
+    small_input = b"/tmp/result-exceeds-byte-budget"
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "launchd-string", small_input
+    )
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "launchd-string", small_input
+    )
+    assert calls == 4
+    assert manager._path_parse_cache_bypasses == 4  # pyright: ignore[reportPrivateUsage]
+    assert not manager._path_parse_cache  # pyright: ignore[reportPrivateUsage]
+
+
+def test_path_parse_cache_is_bounded_and_evicts_oldest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    parser = msa_delete._paths_in_text  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    def count_parse(text: str, home: Path) -> list[Path]:
+        nonlocal calls
+        calls += 1
+        return parser(text, home)
+
+    monkeypatch.setattr(msa_delete, "_paths_in_text", count_parse)
+    count = msa_delete._PARSE_CACHE_MAX_ENTRIES + 20  # pyright: ignore[reportPrivateUsage]
+    inputs = [f"/tmp/synthetic-{index:03d}".encode() for index in range(count)]
+    for raw in inputs:
+        manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+            "product:worktree", raw
+        )
+
+    assert len(manager._path_parse_cache) == msa_delete._PARSE_CACHE_MAX_ENTRIES  # pyright: ignore[reportPrivateUsage]
+    assert manager._path_parse_cache_bytes <= msa_delete._PARSE_CACHE_MAX_TOTAL_BYTES  # pyright: ignore[reportPrivateUsage]
+    assert calls == count
+    manager._cached_path_references(  # pyright: ignore[reportPrivateUsage]
+        "product:worktree", inputs[0]
+    )
+    assert calls == count + 1
+
+
+def test_failed_crontab_read_does_not_seed_the_parse_cache(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    manager = context.manager()
+    context.external.crontab_error = "synthetic scan failure"
+
+    with pytest.raises(RuntimeError, match="synthetic scan failure"):
+        manager._crontab_references()  # pyright: ignore[reportPrivateUsage]
+    assert not manager._path_parse_cache  # pyright: ignore[reportPrivateUsage]
+
+    context.external.crontab_error = None
+    expected = tmp_path / "fresh-protected"
+    context.external.crontab_text = f"* * * * * {expected}\n"
+    paths = manager._crontab_references()  # pyright: ignore[reportPrivateUsage]
+    assert any(item.path == expected for item in paths)
+    assert sum(call == ["crontab", "-l"] for call in context.external.calls) == 2
+    assert manager._path_parse_cache_misses == 1  # pyright: ignore[reportPrivateUsage]
+
+
+def test_crontab_source_is_fresh_even_when_parser_cache_is_warm(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    manager = context.manager()
+    first = tmp_path / "first-protected"
+    second = tmp_path / "second-protected"
+    context.external.crontab_text = f"* * * * * {first}\n"
+    first_paths = manager._crontab_references()  # pyright: ignore[reportPrivateUsage]
+    context.external.crontab_text = f"* * * * * {second}\n"
+    second_paths = manager._crontab_references()  # pyright: ignore[reportPrivateUsage]
+
+    assert any(item.path == first for item in first_paths)
+    assert any(item.path == second for item in second_paths)
+    assert sum(call == ["crontab", "-l"] for call in context.external.calls) == 2
+    assert manager._path_parse_cache_misses == 2  # pyright: ignore[reportPrivateUsage]

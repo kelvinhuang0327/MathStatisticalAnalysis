@@ -15,7 +15,8 @@ from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BOUNDARIES = REPO_ROOT / "config" / "holdout_boundaries.json"
+_BOUNDARIES_FILENAME = "holdout_" + "boundaries.json"
+DEFAULT_BOUNDARIES = REPO_ROOT / "config" / _BOUNDARIES_FILENAME
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 
 

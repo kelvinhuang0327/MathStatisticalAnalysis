@@ -2347,18 +2347,30 @@ def _validated_candidate_coverage_report(coverage_report: object) -> dict[str, A
 
 
 def build_complete_reference_source_requests(coverage_report: object) -> dict[str, Any]:
-    """List every still-missing masked source once; never authorizes release."""
+    """List missing masked sources and hypothetical candidate completion milestones."""
     report = _validated_candidate_coverage_report(coverage_report)
     source_candidates: dict[str, set[str]] = {}
     requestable_candidates: set[str] = set()
     no_source_candidates: list[str] = []
+    originally_complete_candidates: set[str] = set()
+    originally_partial_candidates: set[str] = set()
+    originally_no_evidence_candidates: set[str] = set()
+    remaining_sources_by_candidate: dict[str, int] = {}
     all_candidates = {cast(str, item["candidate_path_sha256"]) for item in report["candidates"]}
     missing_pairs: set[tuple[str, str]] = set()
     for candidate in report["candidates"]:
         candidate_id = cast(str, candidate["candidate_path_sha256"])
         missing_sources = cast(list[str], candidate["missing_source_path_sha256"])
+        if candidate["listed_status"] == "ALL_LISTED_MATCHED":
+            originally_complete_candidates.add(candidate_id)
+        elif candidate["listed_status"] == "PARTIAL":
+            originally_partial_candidates.add(candidate_id)
+        elif candidate["listed_status"] == "NO_EVIDENCE":
+            originally_no_evidence_candidates.add(candidate_id)
         if candidate["listed_status"] == "NO_LISTED_SOURCES":
             no_source_candidates.append(candidate_id)
+        if missing_sources:
+            remaining_sources_by_candidate[candidate_id] = len(missing_sources)
         for source_id in missing_sources:
             pair = (candidate_id, source_id)
             if pair in missing_pairs:
@@ -2370,6 +2382,7 @@ def build_complete_reference_source_requests(coverage_report: object) -> dict[st
     pending = dict(source_candidates)
     requested_pairs: set[tuple[str, str]] = set()
     supplemented_candidates: set[str] = set()
+    assumed_completed_candidates: set[str] = set()
     requests: list[dict[str, Any]] = []
     while pending:
         ranked = [
@@ -2388,6 +2401,15 @@ def build_complete_reference_source_requests(coverage_report: object) -> dict[st
         if not selected_pairs <= missing_pairs or selected_pairs & requested_pairs:
             raise ArchiveError("complete source requests contain a repeated or unexpected pair")
         requested_pairs.update(selected_pairs)
+        newly_completed: set[str] = set()
+        for candidate_id in selected_candidates:
+            remaining_sources = remaining_sources_by_candidate[candidate_id]
+            if remaining_sources <= 0:
+                raise ArchiveError("complete source request would complete a candidate twice")
+            remaining_sources_by_candidate[candidate_id] = remaining_sources - 1
+            if remaining_sources == 1:
+                newly_completed.add(candidate_id)
+        assumed_completed_candidates.update(newly_completed)
         requests.append(
             {
                 "request_number": len(requests) + 1,
@@ -2398,6 +2420,11 @@ def build_complete_reference_source_requests(coverage_report: object) -> dict[st
                 "cumulative_supplemented_candidate_count": len(supplemented_candidates),
                 "remaining_candidate_count": len(
                     (requestable_candidates - supplemented_candidates) | set(no_source_candidates)
+                ),
+                "assumed_newly_completed_candidate_count": len(newly_completed),
+                "assumed_cumulative_completed_candidate_count": len(assumed_completed_candidates),
+                "remaining_source_candidate_count": sum(
+                    remaining > 0 for remaining in remaining_sources_by_candidate.values()
                 ),
                 "missing_association_count": len(selected_pairs),
                 "remaining_missing_association_count": len(missing_pairs - requested_pairs),
@@ -2417,7 +2444,7 @@ def build_complete_reference_source_requests(coverage_report: object) -> dict[st
         "candidate_coverage_sha256": None,
         "disposition": "NO_RELEASE_AUTHORIZED",
         "planning_assumption": (
-            "排序假設每個來源都能補齊其列出的缺漏關聯；這不是已取得來源證明，也不宣稱全域最優。"
+            "排序沿用原規則；補滿里程碑假設每個來源都能補齊其列出的缺漏關聯，所有新增與累計補滿均為規劃值，不是已取得來源證明，也不宣稱全域最優。"
         ),
         "counts": {
             "candidate_count": len(all_candidates),
@@ -2436,6 +2463,17 @@ def build_complete_reference_source_requests(coverage_report: object) -> dict[st
             "planned_supplemented_candidate_count": len(supplemented_candidates),
             "remaining_candidate_count": len(
                 (requestable_candidates - supplemented_candidates) | set(no_source_candidates)
+            ),
+            "originally_complete_candidate_count": len(originally_complete_candidates),
+            "originally_partial_candidate_count": len(originally_partial_candidates),
+            "originally_no_evidence_candidate_count": len(originally_no_evidence_candidates),
+            "no_listed_source_candidate_count": len(no_source_candidates),
+            "assumed_newly_completed_candidate_count": len(assumed_completed_candidates),
+            "assumed_total_completed_candidate_count": len(
+                originally_complete_candidates | assumed_completed_candidates
+            ),
+            "remaining_source_candidate_count": sum(
+                remaining > 0 for remaining in remaining_sources_by_candidate.values()
             ),
         },
         "missing_reference_source_roots_sha256": report["missing_reference_source_roots_sha256"],

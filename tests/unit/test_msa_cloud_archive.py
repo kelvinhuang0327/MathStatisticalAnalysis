@@ -2121,9 +2121,22 @@ def test_complete_source_requests_cover_each_missing_pair_once_and_order_stably(
     ]
     assert request_plan["requests"][0]["newly_supplemented_candidate_count"] == 2
     assert request_plan["requests"][0]["cumulative_supplemented_candidate_count"] == 2
+    assert request_plan["requests"][0]["assumed_newly_completed_candidate_count"] == 0
+    assert request_plan["requests"][0]["assumed_cumulative_completed_candidate_count"] == 0
+    assert request_plan["requests"][0]["remaining_source_candidate_count"] == 3
+    assert request_plan["requests"][1]["assumed_newly_completed_candidate_count"] == 1
+    assert request_plan["requests"][1]["assumed_cumulative_completed_candidate_count"] == 1
     assert request_plan["requests"][-1]["remaining_missing_association_count"] == 0
     assert request_plan["counts"]["remaining_candidate_count"] == 0
+    assert request_plan["counts"]["originally_complete_candidate_count"] == 0
+    assert request_plan["counts"]["originally_partial_candidate_count"] == 0
+    assert request_plan["counts"]["originally_no_evidence_candidate_count"] == 3
+    assert request_plan["counts"]["no_listed_source_candidate_count"] == 0
+    assert request_plan["counts"]["assumed_newly_completed_candidate_count"] == 3
+    assert request_plan["counts"]["assumed_total_completed_candidate_count"] == 3
+    assert request_plan["counts"]["remaining_source_candidate_count"] == 0
     assert request_plan["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert "規劃值" in request_plan["planning_assumption"]
     assert "全域最優" in request_plan["planning_assumption"]
 
     perturbed_coverage = json.loads(json.dumps(coverage))
@@ -2166,6 +2179,13 @@ def test_complete_source_requests_do_not_relist_partial_evidence() -> None:
     assert request_plan["requests"][0]["missing_candidate_path_sha256"] == [candidate_b]
     assert request_plan["counts"]["missing_association_count"] == 1
     assert request_plan["counts"]["matched_association_count"] == 3
+    assert request_plan["counts"]["originally_complete_candidate_count"] == 1
+    assert request_plan["counts"]["originally_partial_candidate_count"] == 1
+    assert request_plan["counts"]["originally_no_evidence_candidate_count"] == 0
+    assert request_plan["requests"][0]["assumed_newly_completed_candidate_count"] == 1
+    assert request_plan["requests"][0]["assumed_cumulative_completed_candidate_count"] == 1
+    assert request_plan["requests"][0]["remaining_source_candidate_count"] == 0
+    assert request_plan["counts"]["assumed_total_completed_candidate_count"] == 2
 
 
 def test_complete_source_requests_keep_no_source_candidate_unresolved() -> None:
@@ -2185,6 +2205,12 @@ def test_complete_source_requests_keep_no_source_candidate_unresolved() -> None:
     assert request_plan["counts"]["unrequestable_no_source_candidate_count"] == 1
     assert request_plan["counts"]["remaining_candidate_count"] == 1
     assert request_plan["counts"]["planned_supplemented_candidate_count"] == 0
+    assert request_plan["counts"]["originally_complete_candidate_count"] == 0
+    assert request_plan["counts"]["originally_partial_candidate_count"] == 0
+    assert request_plan["counts"]["originally_no_evidence_candidate_count"] == 0
+    assert request_plan["counts"]["no_listed_source_candidate_count"] == 1
+    assert request_plan["counts"]["assumed_newly_completed_candidate_count"] == 0
+    assert request_plan["counts"]["remaining_source_candidate_count"] == 0
     assert request_plan["unrequestable_no_source_candidate_path_sha256"] == [
         _impact_sha("no source candidate")
     ]

@@ -899,9 +899,7 @@ def test_per_user_sentinel_keeps_latest_and_compares_older_and_orphan_backups(
     def open_check(path: Path) -> str | None:
         return check(path, coverage_probe=probe)
 
-    runtime = dataclass_replace(
-        env.runtime(), open_check=open_check
-    )
+    runtime = dataclass_replace(env.runtime(), open_check=open_check)
 
     plan = msa_backup_retention.build_plan(runtime, keep=1)
     rows = by_name(plan)
@@ -973,15 +971,11 @@ def test_per_user_lsof_fail_closed_never_calls_delete(
     def open_check(path: Path) -> str | None:
         return check(path, coverage_probe=probe)
 
-    runtime = dataclass_replace(
-        env.runtime(), open_check=open_check
-    )
+    runtime = dataclass_replace(env.runtime(), open_check=open_check)
     real_unlink = os.unlink
     deletion_calls: list[Path] = []
 
-    def mock_unlink(
-        path: str | os.PathLike[str], *, dir_fd: int | None = None
-    ) -> None:
+    def mock_unlink(path: str | os.PathLike[str], *, dir_fd: int | None = None) -> None:
         candidate = Path(path)
         if candidate.parent == env.backups:
             deletion_calls.append(candidate)
@@ -1130,3 +1124,84 @@ def test_merge_prints_retention_hint_after_a_successful_merge() -> None:
     assert source.count(hint) == 1
     assert source.index("Merged successfully; backup:") < source.index(hint)
     assert os.path.exists(ROOT / "tools" / "msa_backup_retention.py")
+
+
+def test_json_preview_exact_bytes_and_tied_changelog_times(env: Env) -> None:
+    stamp = "2026-12-13T12:00:00+00:00"
+    names = [T1, T2, T3, T4, timed_name("20261213T130000Z", "5")]
+    private_sizes = dict(zip(names, [0, 24576, 257698037, 257698038, None], strict=True))
+    for name in names:
+        env.add_backup(name, stamp, data=b"")
+    # The later line for the same path wins the tie and keeps T1.
+    env.add_row(env.backups / T1, "apfs_clone", stamp)
+    env.add_row(env.backups / "absent", "full_copy", stamp)
+    measured: list[str] = []
+
+    def measure(path: Path) -> int:
+        measured.append(path.name)
+        value = private_sizes[path.name]
+        if value is None:
+            raise OSError("unavailable")
+        return value
+
+    runtime = dataclass_replace(env.runtime(), private_size=measure)
+    output = io.StringIO()
+    assert msa_backup_retention.main(["--json"], runtime=runtime, stdout=output) == 0
+    report = json.loads(output.getvalue())
+    rows = {Path(row["path"]).name: row for row in report["rows"]}
+    assert sorted(measured) == sorted(names)
+    assert report["preview_only"] is True
+    assert report["physical_reclaimed_bytes"] is None
+    assert report["counts"] == {"KEEP": 1, "SKIP": 1, "DELETE": 4}
+    assert report["estimated_delete_private_bytes_known"] == 24576 + 257698037 + 257698038
+    assert report["delete_private_bytes_unknown_count"] == 1
+    for name, size in private_sizes.items():
+        assert rows[name]["logical_bytes"] == 0
+        assert rows[name]["private_bytes"] == size
+        assert rows[name]["action"] == ("KEEP" if name == T1 else "DELETE")
+    assert rows["absent"]["logical_bytes"] is None
+    assert rows["absent"]["private_bytes"] is None
+    assert not env.log.exists()
+    output = io.StringIO()
+    assert msa_backup_retention.main([], runtime=runtime, stdout=output) == 0
+    assert output.getvalue().count("APFS 私有大小 0.24 GiB") == 2
+
+
+@pytest.mark.parametrize("key", ["backup", "backup_kind", "time_utc"])
+def test_duplicate_field_rejects_preview_without_printing_values(
+    env: Env, key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    three_backups(env)
+    with env.changelog.open("a", encoding="utf-8") as stream:
+        stream.write(f'{{"{key}":"redacted-one","{key}":"redacted-two"}}\n')
+    code, text = run_main(env, ["--json"])
+    assert code == 1 and text == ""
+    diagnostic = capsys.readouterr().err
+    assert "第 4 行含重複 JSON 欄位" in diagnostic
+    assert "redacted" not in diagnostic
+    assert not env.log.exists()
+
+
+def test_json_rejects_execute_before_runtime(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("unexpected execute call")
+
+    monkeypatch.setattr(msa_backup_retention, "_execute", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        run_main(env, ["--json", "--execute"], TtyInput("y\n"))
+    assert exc.value.code == 2
+    assert not env.log.exists()
+
+
+def test_json_reports_freshness_warning_separately(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def warn(_args: Sequence[str]) -> int:
+        print("synthetic freshness warning")
+        return 0
+
+    runtime = dataclass_replace(env.runtime(), freshness=warn)
+    output = io.StringIO()
+    assert msa_backup_retention.main(["--json"], runtime=runtime, stdout=output) == 1
+    assert output.getvalue() == ""
+    assert "synthetic freshness warning" in capsys.readouterr().err

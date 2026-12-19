@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import random
 import struct
 import subprocess
 import sys
@@ -660,6 +661,133 @@ def test_set_reclaim_unions_targets_that_share_blocks(tmp_path: Path) -> None:
     assert result["target_shared_with_keep_bytes"] == 0
     assert result["exact_reclaim_bytes"] == 150
     assert [row["unique_bytes"] for row in result["targets"]] == [50, 50]
+
+
+def test_target_extent_sweep_matches_byte_set_oracle_for_120_cases() -> None:
+    rng = random.Random(20261219)
+    snapshot_private = cast(Any, msa_space_snapshot)
+    for case_index in range(120):
+        files: dict[str, Any] = {}
+        keeper_files: dict[str, Any] = {}
+        expected_by_path: dict[str, set[tuple[int, int]]] = {}
+        expected_keepers_by_device: dict[int, set[tuple[int, int]]] = {}
+        for file_index in range(rng.randint(1, 8)):
+            path = f"/synthetic/case-{case_index}/target-{file_index}"
+            device = rng.choice((11, 22))
+            raw_ranges = [
+                (start := rng.randint(0, 25), start + rng.randint(1, 8))
+                for _ in range(rng.randint(0, 6))
+            ]
+            ranges = snapshot_private._merge_physical_ranges(raw_ranges)
+            files[path] = snapshot_private._ReclaimFile(
+                path=path,
+                device=device,
+                inode=file_index,
+                size_bytes=0,
+                file_flags=0,
+                extents=ranges,
+            )
+            expected_by_path[path] = {
+                (device, byte_offset) for start, end in ranges for byte_offset in range(start, end)
+            }
+
+        for file_index in range(rng.randint(1, 4)):
+            path = f"/synthetic/case-{case_index}/keeper-{file_index}"
+            device = rng.choice((11, 22))
+            raw_ranges = [
+                (start := rng.randint(0, 25), start + rng.randint(1, 8))
+                for _ in range(rng.randint(0, 6))
+            ]
+            ranges = snapshot_private._merge_physical_ranges(raw_ranges)
+            keeper_files[path] = snapshot_private._ReclaimFile(
+                path=path,
+                device=device,
+                inode=10_000 + file_index,
+                size_bytes=0,
+                file_flags=0,
+                extents=ranges,
+            )
+            expected_keepers_by_device.setdefault(device, set()).update(
+                (device, byte_offset) for start, end in ranges for byte_offset in range(start, end)
+            )
+
+        actual_ranges, actual_unique = snapshot_private._target_ranges_and_unique_bytes(files)
+        keeper_ranges = snapshot_private._ranges_by_device(keeper_files)
+        keeper_indexes = {
+            device: snapshot_private._range_length_index(ranges)
+            for device, ranges in keeper_ranges.items()
+        }
+        expected_union: set[tuple[int, int]] = set()
+        for expected_bytes in expected_by_path.values():
+            expected_union.update(expected_bytes)
+        actual_union_bytes = sum(
+            snapshot_private._range_bytes(ranges) for ranges in actual_ranges.values()
+        )
+        assert actual_union_bytes == len(expected_union), f"case {case_index} union"
+
+        expected_unique_total = 0
+        for path, own_bytes in expected_by_path.items():
+            device = files[path].device
+            other_bytes: set[tuple[int, int]] = set()
+            for other_path, bytes_for_path in expected_by_path.items():
+                if other_path != path and files[other_path].device == device:
+                    other_bytes.update(bytes_for_path)
+            expected_unique = len(own_bytes - other_bytes)
+            expected_unique_total += expected_unique
+            assert actual_unique[path] == expected_unique, f"case {case_index} {path}"
+            expected_shared = len(own_bytes & expected_keepers_by_device.get(device, set()))
+            actual_shared = snapshot_private._intersection_bytes_with_range_index(
+                files[path].extents or [], keeper_indexes.get(device)
+            )
+            assert actual_shared == expected_shared, f"case {case_index} {path} keeper overlap"
+        assert sum(actual_unique.values()) == expected_unique_total, f"case {case_index} total"
+        expected_total_shared = len(
+            expected_union & set().union(*expected_keepers_by_device.values())
+        )
+        actual_total_shared = sum(
+            snapshot_private._intersection_bytes_with_range_index(
+                actual_ranges.get(device, []), keeper_indexes.get(device)
+            )
+            for device in actual_ranges
+        )
+        assert actual_total_shared == expected_total_shared, (
+            f"case {case_index} total keeper overlap"
+        )
+
+
+def test_target_extent_sweep_handles_aliases_boundaries_and_devices() -> None:
+    snapshot_private = cast(Any, msa_space_snapshot)
+    paths_and_ranges: dict[str, tuple[int, list[tuple[int, int]]]] = {
+        "/synthetic/overlap": (11, [(0, 5), (4, 10)]),
+        "/synthetic/alias": (11, [(0, 10)]),
+        "/synthetic/adjacent": (11, [(10, 14)]),
+        "/synthetic/other-device": (22, [(0, 10)]),
+        "/synthetic/zero": (22, []),
+    }
+    files = {
+        path: snapshot_private._ReclaimFile(
+            path=path,
+            device=device,
+            inode=index,
+            size_bytes=0,
+            file_flags=0,
+            extents=snapshot_private._merge_physical_ranges(ranges),
+        )
+        for index, (path, (device, ranges)) in enumerate(paths_and_ranges.items())
+    }
+
+    target_ranges, unique_bytes = snapshot_private._target_ranges_and_unique_bytes(files)
+    keeper_index = snapshot_private._range_length_index([(3, 6), (8, 12)])
+
+    assert target_ranges == {11: [(0, 14)], 22: [(0, 10)]}
+    assert unique_bytes == {
+        "/synthetic/overlap": 0,
+        "/synthetic/alias": 0,
+        "/synthetic/adjacent": 4,
+        "/synthetic/other-device": 10,
+        "/synthetic/zero": 0,
+    }
+    assert snapshot_private._intersection_bytes_with_range_index([(0, 10)], keeper_index) == 5
 
 
 def test_read_file_physical_extents_skips_negative_offsets_and_hole_flags(

@@ -2047,6 +2047,392 @@ def test_reference_source_requests_reject_wrong_sha_and_existing_second_output(
     assert archive.build_reference_source_requests(empty_gaps)["requests"] == []
 
 
+def _complete_source_requests_args(
+    impact_path: Path,
+    impact_sha256: str,
+    coverage_path: Path,
+    coverage_sha256: str,
+    output: Path,
+) -> list[str]:
+    return [
+        "reference-evidence",
+        "--impact",
+        str(impact_path),
+        "--impact-sha256",
+        impact_sha256,
+        "--candidate-coverage-input",
+        str(coverage_path),
+        "--candidate-coverage-sha256",
+        coverage_sha256,
+        "--complete-source-requests",
+        "--output",
+        str(output),
+    ]
+
+
+def test_complete_source_requests_cover_each_missing_pair_once_and_order_stably() -> None:
+    source_a, source_b, source_c, source_d = [
+        _impact_sha(name) for name in ("source a", "source b", "source c", "source d")
+    ]
+    candidate_a, candidate_b, candidate_c = [
+        _impact_sha(name) for name in ("candidate a", "candidate b", "candidate c")
+    ]
+    impact = archive.build_reference_impact(
+        _impact_report(
+            [
+                _impact_candidate("candidate a", planning=[], other=[source_a, source_c]),
+                _impact_candidate("candidate b", planning=[], other=[source_a, source_b]),
+                _impact_candidate("candidate c", planning=[], other=[source_d]),
+            ],
+            missing_roots=[_impact_sha("missing root")],
+        ),
+        _impact_sha("fixed report"),
+    )
+    coverage = archive.build_reference_source_gaps(
+        impact, _impact_sha("fixed impact"), candidate_coverage=True
+    )
+    request_plan = archive.build_complete_reference_source_requests(coverage)
+
+    expected_pairs = {
+        (candidate_a, source_a),
+        (candidate_a, source_c),
+        (candidate_b, source_a),
+        (candidate_b, source_b),
+        (candidate_c, source_d),
+    }
+    actual_pairs: list[tuple[str, str]] = []
+    for row in request_plan["requests"]:
+        actual_pairs.extend(
+            (candidate_id, row["source_path_sha256"])
+            for candidate_id in row["missing_candidate_path_sha256"]
+        )
+    assert len(actual_pairs) == len(set(actual_pairs))
+    assert set(actual_pairs) == expected_pairs
+    assert request_plan["counts"]["singleton_source_count"] == 3
+    assert request_plan["counts"]["unique_missing_source_count"] == 4
+    request_sources = [row["source_path_sha256"] for row in request_plan["requests"]]
+    assert len(request_sources) == len(set(request_sources))
+    assert request_plan["requests"][0]["source_path_sha256"] == source_a
+    tied_sources = sorted([source_b, source_c])
+    assert [row["source_path_sha256"] for row in request_plan["requests"]] == [
+        source_a,
+        source_d,
+        *tied_sources,
+    ]
+    assert request_plan["requests"][0]["newly_supplemented_candidate_count"] == 2
+    assert request_plan["requests"][0]["cumulative_supplemented_candidate_count"] == 2
+    assert request_plan["requests"][-1]["remaining_missing_association_count"] == 0
+    assert request_plan["counts"]["remaining_candidate_count"] == 0
+    assert request_plan["disposition"] == "NO_RELEASE_AUTHORIZED"
+    assert "全域最優" in request_plan["planning_assumption"]
+
+    perturbed_coverage = json.loads(json.dumps(coverage))
+    perturbed_coverage["candidates"].reverse()
+    for row in perturbed_coverage["candidates"]:
+        row["matched_source_path_sha256"].reverse()
+        row["missing_source_path_sha256"].reverse()
+    assert archive.build_complete_reference_source_requests(perturbed_coverage) == request_plan
+
+
+def test_complete_source_requests_do_not_relist_partial_evidence() -> None:
+    source_a, source_b = [_impact_sha(name) for name in ("source a", "source b")]
+    candidate_a, candidate_b = [_impact_sha(name) for name in ("candidate a", "candidate b")]
+    impact = archive.build_reference_impact(
+        _impact_report(
+            [
+                _impact_candidate("candidate a", planning=[], other=[source_a, source_b]),
+                _impact_candidate("candidate b", planning=[], other=[source_a, source_b]),
+            ]
+        ),
+        _impact_sha("fixed report"),
+    )
+    impact_sha256 = _impact_sha("fixed impact")
+    entries = [
+        _source_evidence_entry(source_a, impact, [candidate_a, candidate_b]),
+        _source_evidence_entry(source_b, impact, [candidate_a]),
+    ]
+    for entry in entries:
+        entry["impact_sha256"] = impact_sha256
+    coverage = archive.build_reference_source_gaps(
+        impact,
+        impact_sha256,
+        evidence={"schema_version": 1, "entries": entries},
+        evidence_sha256=_impact_sha("fixed evidence"),
+        candidate_coverage=True,
+    )
+
+    request_plan = archive.build_complete_reference_source_requests(coverage)
+    assert [row["source_path_sha256"] for row in request_plan["requests"]] == [source_b]
+    assert request_plan["requests"][0]["missing_candidate_path_sha256"] == [candidate_b]
+    assert request_plan["counts"]["missing_association_count"] == 1
+    assert request_plan["counts"]["matched_association_count"] == 3
+
+
+def test_complete_source_requests_keep_no_source_candidate_unresolved() -> None:
+    impact = archive.build_reference_impact(
+        _impact_report(
+            [_impact_candidate("no source candidate", planning=[], other=[])],
+            missing_roots=[_impact_sha("missing root")],
+        ),
+        _impact_sha("fixed report"),
+    )
+    coverage = archive.build_reference_source_gaps(
+        impact, _impact_sha("fixed impact"), candidate_coverage=True
+    )
+
+    request_plan = archive.build_complete_reference_source_requests(coverage)
+    assert request_plan["requests"] == []
+    assert request_plan["counts"]["unrequestable_no_source_candidate_count"] == 1
+    assert request_plan["counts"]["remaining_candidate_count"] == 1
+    assert request_plan["counts"]["planned_supplemented_candidate_count"] == 0
+    assert request_plan["unrequestable_no_source_candidate_path_sha256"] == [
+        _impact_sha("no source candidate")
+    ]
+    assert request_plan["disposition"] == "NO_RELEASE_AUTHORIZED"
+
+
+@pytest.mark.parametrize("mutation", ["duplicate_candidate", "duplicate_source", "bad_count"])
+def test_complete_source_requests_reject_duplicate_keys_and_bad_counts(mutation: str) -> None:
+    source = _impact_sha("source")
+    coverage = archive.build_reference_source_gaps(
+        archive.build_reference_impact(
+            _impact_report([_impact_candidate("candidate", planning=[], other=[source])]),
+            _impact_sha("fixed report"),
+        ),
+        _impact_sha("fixed impact"),
+        candidate_coverage=True,
+    )
+    malformed = json.loads(json.dumps(coverage))
+    if mutation == "duplicate_candidate":
+        malformed["candidates"].append(json.loads(json.dumps(malformed["candidates"][0])))
+        malformed["counts"]["candidate_count"] += 1
+        malformed["counts"]["expected"] += 1
+        malformed["counts"]["missing"] += 1
+        malformed["counts"]["unique_source_count"] += 1
+        malformed["counts"]["singleton_source_count"] += 1
+    elif mutation == "duplicate_source":
+        malformed["candidates"][0]["missing_source_path_sha256"].append(source)
+        malformed["candidates"][0]["missing"] += 1
+        malformed["candidates"][0]["expected"] += 1
+        malformed["counts"]["expected"] += 1
+        malformed["counts"]["missing"] += 1
+    else:
+        malformed["counts"]["missing"] += 1
+    with pytest.raises(archive.ArchiveError):
+        archive.build_complete_reference_source_requests(malformed)
+
+
+def test_complete_source_requests_cli_verifies_pinned_inputs_and_independent_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_ids = [_impact_sha(f"source {index}") for index in range(4)]
+    candidate_names = [f"candidate {index}" for index in range(5)]
+    report = _impact_report(
+        [
+            _impact_candidate(
+                name,
+                planning=[],
+                other=[source_ids[index % len(source_ids)] for index in range(index % 3 + 1)],
+            )
+            for index, name in enumerate(candidate_names)
+        ],
+        missing_roots=[_impact_sha("missing root")],
+    )
+    impact_path, impact_sha256, impact = _write_source_gap_impact(tmp_path, report)
+    coverage = archive.build_reference_source_gaps(
+        archive.read_json(impact_path), impact_sha256, candidate_coverage=True
+    )
+    coverage_path = tmp_path / "candidate-coverage.json"
+    archive.write_json(coverage_path, coverage)
+    coverage_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    output = tmp_path / "requests.json"
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("complete source request mode attempted external access")
+
+    for name in ("collect_reference_matches", "scan_root", "walk_tree", "classify_roots"):
+        monkeypatch.setattr(archive, name, forbidden)
+    monkeypatch.setattr("subprocess.Popen", forbidden)
+    monkeypatch.setattr("sqlite3.connect", forbidden)
+    monkeypatch.setattr("socket.socket", forbidden)
+
+    args = _complete_source_requests_args(
+        impact_path, impact_sha256, coverage_path, coverage_sha256, output
+    )
+    assert archive.main(args) == 0
+    request_plan = archive.read_json(output)
+    expected_pairs = {
+        (row["candidate_path_sha256"], source_id)
+        for row in coverage["candidates"]
+        for source_id in row["missing_source_path_sha256"]
+    }
+    actual_pairs = [
+        (candidate_id, row["source_path_sha256"])
+        for row in request_plan["requests"]
+        for candidate_id in row["missing_candidate_path_sha256"]
+    ]
+    assert len(actual_pairs) == len(set(actual_pairs))
+    assert set(actual_pairs) == expected_pairs
+    assert request_plan["candidate_coverage_sha256"] == coverage_sha256
+    assert request_plan["counts"]["missing_association_count"] == coverage["counts"]["missing"]
+    assert (
+        request_plan["missing_reference_source_roots_sha256"]
+        == impact["missing_reference_source_roots_sha256"]
+    )
+    payload = output.read_text(encoding="utf-8")
+    assert all(name not in payload for name in candidate_names)
+    assert "NO_RELEASE_AUTHORIZED" in payload
+
+
+def test_complete_source_requests_cli_rejects_bad_hash_unknown_source_duplicate_key_and_overwrite(
+    tmp_path: Path,
+) -> None:
+    source = _impact_sha("source")
+    impact_path, impact_sha256, impact = _write_source_gap_impact(
+        tmp_path,
+        _impact_report([_impact_candidate("candidate", planning=[], other=[source])]),
+    )
+    coverage = archive.build_reference_source_gaps(impact, impact_sha256, candidate_coverage=True)
+    coverage_path = tmp_path / "candidate-coverage.json"
+    archive.write_json(coverage_path, coverage)
+    coverage_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    output = tmp_path / "requests.json"
+
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, "0" * 64, coverage_path, coverage_sha256, output
+            )
+        )
+        == 1
+    )
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, impact_sha256, coverage_path, "0" * 64, output
+            )
+        )
+        == 1
+    )
+    assert not output.exists()
+
+    changed_coverage = json.loads(json.dumps(coverage))
+    changed_coverage["candidates"][0]["missing_source_path_sha256"] = [_impact_sha("unknown")]
+    changed_coverage["candidates"][0]["missing"] = 1
+    changed_coverage_path = tmp_path / "unknown-source-coverage.json"
+    archive.write_json(changed_coverage_path, changed_coverage)
+    changed_coverage_sha256 = hashlib.sha256(changed_coverage_path.read_bytes()).hexdigest()
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path,
+                impact_sha256,
+                changed_coverage_path,
+                changed_coverage_sha256,
+                output,
+            )
+        )
+        == 1
+    )
+    assert not output.exists()
+
+    coverage_path.write_text('{"scope":"INDEX_ONLY","scope":"INDEX_ONLY"}', encoding="utf-8")
+    duplicate_key_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, impact_sha256, coverage_path, duplicate_key_sha256, output
+            )
+        )
+        == 1
+    )
+    assert not output.exists()
+
+    archive.write_json(coverage_path, coverage)
+    coverage_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    output.write_text("retain", encoding="utf-8")
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, impact_sha256, coverage_path, coverage_sha256, output
+            )
+        )
+        == 1
+    )
+    assert output.read_text(encoding="utf-8") == "retain"
+
+
+@pytest.mark.parametrize("mutation", ["stale", "wrong_impact_binding"])
+def test_complete_source_requests_cli_rejects_stale_or_wrongly_bound_coverage(
+    tmp_path: Path, mutation: str
+) -> None:
+    impact_path, impact_sha256, impact = _write_source_gap_impact(
+        tmp_path,
+        _impact_report(
+            [_impact_candidate("candidate", planning=[], other=[_impact_sha("source")])]
+        ),
+    )
+    coverage = archive.build_reference_source_gaps(impact, impact_sha256, candidate_coverage=True)
+    changed_coverage = json.loads(json.dumps(coverage))
+    if mutation == "stale":
+        changed_coverage["observed_at"] = "2020-01-01T00:00:00+00:00"
+    else:
+        changed_coverage["input_impact_sha256"] = _impact_sha("different impact")
+    coverage_path = tmp_path / "stale-or-misbound-coverage.json"
+    archive.write_json(coverage_path, changed_coverage)
+    coverage_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    output = tmp_path / "requests.json"
+
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, impact_sha256, coverage_path, coverage_sha256, output
+            )
+        )
+        == 1
+    )
+    assert not output.exists()
+
+
+def test_complete_source_requests_cli_rejects_changed_input_during_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    impact_path, impact_sha256, impact = _write_source_gap_impact(
+        tmp_path,
+        _impact_report(
+            [_impact_candidate("candidate", planning=[], other=[_impact_sha("source")])]
+        ),
+    )
+    coverage = archive.build_reference_source_gaps(impact, impact_sha256, candidate_coverage=True)
+    coverage_path = tmp_path / "candidate-coverage.json"
+    archive.write_json(coverage_path, coverage)
+    coverage_sha256 = hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+    output = tmp_path / "requests.json"
+    changed = False
+    original_read = os.read
+    coverage_inode = coverage_path.stat().st_ino
+
+    def mutate_coverage_during_read(fd: int, size: int) -> bytes:
+        nonlocal changed
+        result = original_read(fd, size)
+        if result and os.fstat(fd).st_ino == coverage_inode and not changed:
+            coverage_path.write_bytes(coverage_path.read_bytes() + b" ")
+            changed = True
+        return result
+
+    monkeypatch.setattr(archive.os, "read", mutate_coverage_during_read)
+    assert (
+        archive.main(
+            _complete_source_requests_args(
+                impact_path, impact_sha256, coverage_path, coverage_sha256, output
+            )
+        )
+        == 1
+    )
+    assert changed
+    assert not output.exists()
+
+
 def test_candidate_coverage_counts_only_listed_pairs_and_preserves_unknown_scope(
     tmp_path: Path,
 ) -> None:

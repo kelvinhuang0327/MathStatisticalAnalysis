@@ -6,7 +6,14 @@ import json
 from pathlib import Path
 
 import pytest
-from tools.msa_rebuild_space_probe import Role, Sample, planning_gib, sample_phase, summarize
+from tools.msa_rebuild_space_probe import (
+    Reading,
+    Role,
+    Sample,
+    planning_gib,
+    sample_phase,
+    summarize,
+)
 
 
 def _primaries(root: Path) -> tuple[Path, Path]:
@@ -50,7 +57,10 @@ def test_adjacent_deltas_and_simultaneous_peak(tmp_path: Path) -> None:
     assert report.journal_peak_lower_bound_bytes == 40
     assert report.extra_peak_bytes is None
     assert report.journal_peak_bytes is None
-    assert json.loads(report.to_json())["startup"] == "UNKNOWN"
+    encoded = json.loads(report.to_json())
+    assert encoded["startup"] == "UNKNOWN"
+    assert encoded["journal_peak_bytes"] is None
+    assert encoded["extra_peak_bytes"] is None
     assert summarize([start, high]).n_gib is None
 
 
@@ -145,6 +155,117 @@ def test_no_private_size_proxy(tmp_path: Path, deny: bool) -> None:
     report = summarize([start, end], final_delta=True)
     assert report.phases[1].observed.clone_growth_bytes is None
     assert report.n_gib is None
+    assert all(item.status == "CONTINUOUS" for item in report.phases[-1].primary_continuity)
+
+
+@pytest.mark.parametrize(
+    ("role", "gap", "expected_status"),
+    [
+        ("delta", "replace", "BROKEN_IDENTITY_REPLACED"),
+        ("delta", "unreadable", "BROKEN_IDENTITY_UNAVAILABLE"),
+        ("delta", "absent", "BROKEN_IDENTITY_MISSING"),
+        ("clone", "replace", "BROKEN_IDENTITY_REPLACED"),
+        ("clone", "unreadable", "BROKEN_IDENTITY_UNAVAILABLE"),
+        ("clone", "absent", "BROKEN_IDENTITY_MISSING"),
+    ],
+)
+def test_primary_identity_gap_stays_broken_after_original_returns(
+    tmp_path: Path,
+    role: str,
+    gap: str,
+    expected_status: str,
+) -> None:
+    delta, clone = _primaries(tmp_path)
+    target = delta if role == "delta" else clone
+    moved = tmp_path / f"{role}-original"
+    scope: list[tuple[Role, Path]] = [("delta", delta), ("clone", clone)]
+    values = {"base": 100, "gap": 180, "return": 100}
+
+    def take(phase: str, timestamp: int) -> Sample:
+        return sample_phase(
+            phase,
+            timestamp,
+            scope,
+            private_size=lambda path: values[phase] if path == clone else 0,
+        )
+
+    baseline = take("base", 1)
+    if gap == "replace":
+        target.rename(moved)
+        target.write_bytes(b"replacement-content")
+        middle = take("gap", 2)
+        target.unlink()
+        moved.rename(target)
+    elif gap == "absent":
+        target.rename(moved)
+        middle = take("gap", 2)
+        moved.rename(target)
+    else:
+        readable_snapshot = take("gap", 2)
+        middle = Sample(
+            "gap",
+            2,
+            tuple(
+                Reading(item.path, item.roles, issue="PermissionError")
+                if item.path == str(target)
+                else item
+                for item in readable_snapshot.files
+            ),
+        )
+    returned = take("return", 3)
+
+    report = summarize([baseline, middle, returned], final_delta=True)
+    final = report.phases[-1]
+    continuity = {item.role: item for item in final.primary_continuity}
+    assert continuity[role].status == expected_status
+    assert continuity[role].broken_at_phase == "gap"
+    assert report.n_gib is None and report.n_plus_4_gib is None
+    assert final.observed.delta_bytes == delta.stat().st_size
+    assert final.observed.clone_private_bytes == 100
+    if role == "clone":
+        assert final.observed.clone_growth_bytes is None
+    else:
+        assert final.observed.clone_growth_bytes == 0
+    assert final.observed.total_bytes is None
+    assert final.observed_lower_bound_bytes is not None
+    assert report.observed_peak_lower_bound_bytes is not None
+    assert final.change is not None
+    if role == "delta":
+        assert final.change.delta_bytes is None
+    else:
+        assert final.change.clone_private_bytes is None
+        assert final.change.clone_growth_bytes is None
+    assert json.loads(report.to_json())["phases"][-1]["primary_continuity"]
+
+
+def test_initial_absent_delta_may_be_created_without_breaking_continuity(tmp_path: Path) -> None:
+    delta, clone = tmp_path / "delta", tmp_path / "clone"
+    clone.write_bytes(b"c" * 20)
+    scope: list[tuple[Role, Path]] = [("delta", delta), ("clone", clone)]
+
+    def take(phase: str, timestamp: int) -> Sample:
+        return sample_phase(phase, timestamp, scope, private_size=lambda _: 100)
+
+    baseline = take("baseline", 1)
+    delta.write_bytes(b"d" * 10)
+    generated = take("generated", 2)
+    report = summarize([baseline, generated], final_delta=True)
+    by_role = {item.role: item.status for item in report.phases[-1].primary_continuity}
+    assert by_role == {"delta": "CONTINUOUS_AFTER_INITIAL_ABSENCE", "clone": "CONTINUOUS"}
+    assert report.final_delta_bytes == 10
+    assert report.n_gib == 16 and report.n_plus_4_gib == 20
+
+
+def test_stable_confirmed_window_keeps_original_planning_floor(tmp_path: Path) -> None:
+    delta, clone = _primaries(tmp_path)
+    scope: list[tuple[Role, Path]] = [("delta", delta), ("clone", clone)]
+    samples = [
+        sample_phase(f"stable-{time}", time, scope, private_size=lambda _: 100)
+        for time in (1, 2, 3)
+    ]
+    report = summarize(samples, final_delta=True)
+    assert report.n_gib == 16 and report.n_plus_4_gib == 20
+    assert report.startup == "UNKNOWN"
 
 
 def test_missing_symlink_and_directory_are_never_measured(tmp_path: Path) -> None:
@@ -163,24 +284,34 @@ def test_missing_symlink_and_directory_are_never_measured(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("change", ["modify", "replace", "vanish"])
-def test_whole_phase_rechecked_after_private_measurements(tmp_path: Path, change: str) -> None:
+@pytest.mark.parametrize("role", ["delta", "clone"])
+def test_whole_phase_rechecked_after_private_measurements(
+    tmp_path: Path, change: str, role: str
+) -> None:
     delta, clone = _primaries(tmp_path)
+    target = delta if role == "delta" else clone
+    trigger = clone if role == "delta" else delta
 
     def private(p: Path) -> int:
-        if p == delta and clone.exists() and not (tmp_path / "prior").exists():
+        if p == trigger and target.exists() and not (tmp_path / "prior").exists():
             if change == "modify":
-                clone.write_bytes(b"x")
+                target.write_bytes(b"x")
             else:
-                clone.rename(tmp_path / "prior")
+                target.rename(tmp_path / "prior")
                 if change == "replace":
-                    clone.touch()
+                    target.touch()
         return 3
 
     sample = sample_phase("race", 1, [("clone", clone), ("delta", delta)], private_size=private)
-    reading = next(f for f in sample.files if f.path == str(clone))
+    reading = next(f for f in sample.files if f.path == str(target))
     assert reading.issue == "CHANGED_DURING_SAMPLE"
     assert reading.private_bytes is None and reading.logical_bytes is None
-    assert summarize([sample]).phases[0].observed.clone_growth_bytes is None
+    report = summarize([sample])
+    if role == "clone":
+        assert report.phases[0].observed.clone_growth_bytes is None
+    else:
+        assert report.phases[0].observed.clone_growth_bytes == 0
+    assert report.n_gib is None and report.n_plus_4_gib is None
 
 
 @pytest.mark.parametrize("role", ["delta", "clone"])

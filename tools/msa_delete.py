@@ -126,6 +126,7 @@ class Worktree:
     dirty: bool
     unpushed: bool
     state_error: str | None = None
+    ignored_artifacts: tuple[str, ...] = ()
 
 
 def _new_protected_paths() -> list[ProtectedPath]:
@@ -172,6 +173,14 @@ def _is_ignored_regenerable_cache_entry(status_line: str) -> bool:
 
     filename = path_parts[-1]
     return filename == ".coverage" or filename.endswith((".pyc", ".pyo"))
+
+
+def _ignored_artifacts_reason(status_lines: tuple[str, ...]) -> str:
+    preview = "、".join(status_lines[:5])
+    remaining = len(status_lines) - 5
+    if remaining > 0:
+        preview += f"、…（另有 {remaining} 項）"
+    return f"Git 忽略但仍留存的項目（原因碼 IGNORED_ARTIFACTS）：{preview}"
 
 
 @dataclass
@@ -1365,6 +1374,16 @@ class DeleteManager:
                 )
             if matching_worktree.dirty:
                 return Decision(False, target, path, "none", size_bytes, "worktree 有未提交改動。")
+            if matching_worktree.ignored_artifacts:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"worktree 含 "
+                    f"{_ignored_artifacts_reason(matching_worktree.ignored_artifacts)}。",
+                )
             if matching_worktree.unpushed:
                 return Decision(
                     False, target, path, "none", size_bytes, "worktree 有未推送 commit。"
@@ -1407,18 +1426,27 @@ class DeleteManager:
 
         for worktree in snapshot.worktrees:
             if _paths_overlap(path, worktree.path) and (
-                worktree.dirty or worktree.unpushed or worktree.state_error
+                worktree.dirty
+                or worktree.ignored_artifacts
+                or worktree.unpushed
+                or worktree.state_error
             ):
+                reasons: list[str] = []
+                if worktree.dirty:
+                    reasons.append("有未提交改動")
+                if worktree.ignored_artifacts:
+                    reasons.append(_ignored_artifacts_reason(worktree.ignored_artifacts))
+                if worktree.unpushed:
+                    reasons.append("有未推送 commit")
+                if worktree.state_error:
+                    reasons.append("狀態未知")
                 return Decision(
                     False,
                     target,
                     path,
                     "none",
                     size_bytes,
-                    (
-                        f"目標與受保護 worktree 重疊：{worktree.path}"
-                        "（有未提交改動、未推送 commit，或狀態未知）。"
-                    ),
+                    f"目標與受保護 worktree 重疊：{worktree.path}（{'；'.join(reasons)}）。",
                 )
             if _paths_overlap(path, worktree.path) and snapshot.gh_error:
                 return Decision(
@@ -1825,8 +1853,12 @@ class DeleteManager:
                     )
                 )
                 continue
-            dirty = any(
-                not _is_ignored_regenerable_cache_entry(line) for line in status.stdout.splitlines()
+            status_lines = tuple(status.stdout.splitlines())
+            dirty = any(not line.startswith("!! ") for line in status_lines)
+            ignored_artifacts = tuple(
+                line
+                for line in status_lines
+                if line.startswith("!! ") and not _is_ignored_regenerable_cache_entry(line)
             )
             unpushed, push_error = self._has_unpushed_commits(path)
             worktrees.append(
@@ -1837,6 +1869,7 @@ class DeleteManager:
                     dirty=dirty,
                     unpushed=unpushed,
                     state_error=push_error,
+                    ignored_artifacts=ignored_artifacts,
                 )
             )
         return worktrees

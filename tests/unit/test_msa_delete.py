@@ -819,6 +819,60 @@ def test_dirty_worktree_is_blocked(tmp_path: Path) -> None:
     assert "未提交改動" in decision.reason
 
 
+def test_ignored_scratch_data_is_blocked_with_ignored_artifact_reason(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "ignored-scratch-worktree")
+    _ignore_worktree_paths(worktree, ".task-data/")
+    scratch_data = worktree / ".task-data/research.sqlite3"
+    scratch_data.parent.mkdir()
+    scratch_data.write_bytes(b"keep this data")
+
+    ordinary_status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    )
+    ignored_status = _git(
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+    )
+    assert ordinary_status == ""
+    assert ignored_status == "!! .task-data/"
+
+    decision = context.manager().evaluate(str(worktree))
+
+    assert not decision.allowed
+    assert decision.action == "none"
+    assert "IGNORED_ARTIFACTS" in decision.reason
+    assert "!! .task-data/" in decision.reason
+
+
+def test_ignored_artifacts_still_block_container_overlapping_worktree(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    container = tmp_path / "nested-worktree-container"
+    container.mkdir()
+    worktree = _new_pushed_worktree(context, container / "inner-worktree")
+    _ignore_worktree_paths(worktree, ".task-data/")
+    scratch_data = worktree / ".task-data/research.sqlite3"
+    scratch_data.parent.mkdir()
+    scratch_data.write_bytes(b"keep this data")
+
+    decision = context.manager().evaluate(str(container))
+
+    assert not decision.allowed
+    assert "目標與受保護 worktree 重疊" in decision.reason
+    assert "IGNORED_ARTIFACTS" in decision.reason
+    assert "!! .task-data/" in decision.reason
+
+
 def test_ignored_regenerable_cache_files_do_not_mark_worktree_dirty(tmp_path: Path) -> None:
     context = _context(tmp_path)
     worktree = _new_pushed_worktree(context, tmp_path / "cache-only-worktree")
@@ -898,7 +952,8 @@ def test_non_cache_ignored_file_still_blocks_worktree_removal(
     decision = context.manager().evaluate(str(worktree))
 
     assert not decision.allowed
-    assert "未提交改動" in decision.reason
+    assert "IGNORED_ARTIFACTS" in decision.reason
+    assert relative_path.split("/")[0] in decision.reason
 
 
 def test_ignored_cache_mixed_with_other_ignored_file_still_blocks_worktree_removal(
@@ -926,7 +981,8 @@ def test_ignored_cache_mixed_with_other_ignored_file_still_blocks_worktree_remov
     decision = context.manager().evaluate(str(worktree))
 
     assert not decision.allowed
-    assert "未提交改動" in decision.reason
+    assert "IGNORED_ARTIFACTS" in decision.reason
+    assert ".env" in decision.reason
 
 
 @pytest.mark.parametrize("change", ["tracked", "untracked"])

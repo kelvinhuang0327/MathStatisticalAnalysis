@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -985,29 +986,6 @@ def _range_bytes(ranges: list[tuple[int, int]]) -> int:
     return sum(end - start for start, end in ranges)
 
 
-def _intersection_bytes(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> int:
-    left_union = _merge_physical_ranges(left)
-    right_union = _merge_physical_ranges(right)
-    total = 0
-    left_index = 0
-    right_index = 0
-    while left_index < len(left_union) and right_index < len(right_union):
-        left_start, left_end = left_union[left_index]
-        right_start, right_end = right_union[right_index]
-        total += max(0, min(left_end, right_end) - max(left_start, right_start))
-        if left_end <= right_end:
-            left_index += 1
-        else:
-            right_index += 1
-    return total
-
-
-def _difference_bytes(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> int:
-    left_union = _merge_physical_ranges(left)
-    right_union = _merge_physical_ranges(right)
-    return _range_bytes(left_union) - _intersection_bytes(left_union, right_union)
-
-
 def _ranges_by_device(
     files: dict[str, _ReclaimFile],
 ) -> dict[int, list[tuple[int, int]]]:
@@ -1019,6 +997,99 @@ def _ranges_by_device(
     return {
         device: _merge_physical_ranges(device_ranges) for device, device_ranges in ranges.items()
     }
+
+
+def _target_ranges_and_unique_bytes(
+    files: dict[str, _ReclaimFile],
+) -> tuple[dict[int, list[tuple[int, int]]], dict[str, int]]:
+    """Sweep known target extents once to get device unions and per-file exclusives."""
+    events_by_device: dict[int, list[tuple[int, int, str]]] = {}
+    unique_bytes = {path: 0 for path, entry in files.items() if entry.extents is not None}
+    for path, entry in files.items():
+        if entry.extents is None:
+            continue
+        events = events_by_device.setdefault(entry.device, [])
+        for start, end in entry.extents:
+            events.append((start, 1, path))
+            events.append((end, -1, path))
+
+    target_ranges: dict[int, list[tuple[int, int]]] = {}
+    for device, events in events_by_device.items():
+        events.sort(key=lambda event: event[0])
+        active_paths: set[str] = set()
+        merged_ranges: list[tuple[int, int]] = []
+        previous_position: int | None = None
+        event_index = 0
+        while event_index < len(events):
+            position = events[event_index][0]
+            if previous_position is not None and active_paths and position > previous_position:
+                if len(active_paths) == 1:
+                    unique_bytes[next(iter(active_paths))] += position - previous_position
+                if merged_ranges and merged_ranges[-1][1] == previous_position:
+                    merged_ranges[-1] = (merged_ranges[-1][0], position)
+                else:
+                    merged_ranges.append((previous_position, position))
+
+            next_event_index = event_index
+            while next_event_index < len(events) and events[next_event_index][0] == position:
+                next_event_index += 1
+            for _, delta, path in events[event_index:next_event_index]:
+                if delta < 0:
+                    active_paths.discard(path)
+            for _, delta, path in events[event_index:next_event_index]:
+                if delta > 0:
+                    active_paths.add(path)
+            previous_position = position
+            event_index = next_event_index
+
+        if merged_ranges:
+            target_ranges[device] = merged_ranges
+    return target_ranges, unique_bytes
+
+
+def _range_length_index(
+    ranges: list[tuple[int, int]],
+) -> tuple[list[int], list[int], list[int]]:
+    """Index a sorted range union by starts, ends, and cumulative byte lengths."""
+    starts: list[int] = []
+    ends: list[int] = []
+    cumulative_bytes = [0]
+    for start, end in ranges:
+        starts.append(start)
+        ends.append(end)
+        cumulative_bytes.append(cumulative_bytes[-1] + end - start)
+    return starts, ends, cumulative_bytes
+
+
+def _intersection_bytes_with_range_index(
+    ranges: list[tuple[int, int]],
+    range_index: tuple[list[int], list[int], list[int]] | None,
+) -> int:
+    """Intersect ranges with an indexed union without rebuilding or rescanning it."""
+    if range_index is None:
+        return 0
+    starts, ends, cumulative_bytes = range_index
+    if not starts:
+        return 0
+
+    total = 0
+    for query_start, query_end in ranges:
+        first = bisect_right(ends, query_start)
+        after_last = bisect_left(starts, query_end)
+        if first >= after_last:
+            continue
+        if after_last - first == 1:
+            total += max(
+                0,
+                min(ends[first], query_end) - max(starts[first], query_start),
+            )
+            continue
+
+        last = after_last - 1
+        total += ends[first] - max(starts[first], query_start)
+        total += min(ends[last], query_end) - starts[last]
+        total += cumulative_bytes[last] - cumulative_bytes[first + 1]
+    return total
 
 
 def _local_snapshot_count() -> tuple[int | None, str | None]:
@@ -1090,12 +1161,15 @@ def calculate_set_reclaim(
     for entry in (*targets.values(), *keepers.values()):
         _read_entry_extents(entry, read_extents)
 
-    target_ranges = _ranges_by_device(targets)
+    target_ranges, target_unique_bytes = _target_ranges_and_unique_bytes(targets)
     keeper_ranges = _ranges_by_device(keepers)
+    keeper_range_indexes = {
+        device: _range_length_index(ranges) for device, ranges in keeper_ranges.items()
+    }
     total_target_union = sum(_range_bytes(ranges) for ranges in target_ranges.values())
     shared_with_keepers = sum(
-        _intersection_bytes(target_ranges.get(device, []), ranges)
-        for device, ranges in keeper_ranges.items()
+        _intersection_bytes_with_range_index(target_ranges.get(device, []), range_index)
+        for device, range_index in keeper_range_indexes.items()
     )
     known_reclaim = total_target_union - shared_with_keepers
 
@@ -1106,10 +1180,6 @@ def calculate_set_reclaim(
     partial = bool(target_issues or keeper_issues or unknown_targets or unknown_keepers)
 
     target_rows: list[dict[str, Any]] = []
-    known_target_devices: dict[int, list[tuple[str, list[tuple[int, int]]]]] = {}
-    for path, entry in targets.items():
-        ranges = entry.extents or []
-        known_target_devices.setdefault(entry.device, []).append((path, ranges))
     for path, entry in sorted(targets.items()):
         ranges = entry.extents or []
         row: dict[str, Any] = {
@@ -1123,18 +1193,12 @@ def calculate_set_reclaim(
         if entry.extents is None or entry.device in target_unknown_devices or target_issues:
             row["unique_bytes"] = None
         else:
-            other_ranges = [
-                item_range
-                for other_path, other_ranges_for_file in known_target_devices.get(entry.device, [])
-                if other_path != path
-                for item_range in other_ranges_for_file
-            ]
-            row["unique_bytes"] = _difference_bytes(ranges, other_ranges)
+            row["unique_bytes"] = target_unique_bytes.get(path, 0)
         if entry.extents is None or entry.device in keeper_unknown_devices or keeper_issues:
             row["shared_with_keep_bytes"] = None
         else:
-            row["shared_with_keep_bytes"] = _intersection_bytes(
-                ranges, keeper_ranges.get(entry.device, [])
+            row["shared_with_keep_bytes"] = _intersection_bytes_with_range_index(
+                ranges, keeper_range_indexes.get(entry.device)
             )
         target_rows.append(row)
 

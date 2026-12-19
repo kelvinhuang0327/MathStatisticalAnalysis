@@ -4,14 +4,17 @@ A period counts as a win when any ticket wins any official prize. For Big Lotto
 that includes 普獎 (three main numbers without the special), the project's one
 success definition (OFFICIAL_ANY_PRIZE); 539 and Power Lotto count every tier.
 
-These functions do not access a database. A caller must establish that the
-persisted ticket set and draw are complete before scoring a period.
+Big Lotto uses the historical issue boundary for 柒獎 (two main plus
+special). The optional read-only cache stores both fair-draw events together.
+Callers must establish that saved tickets and draws are complete before scoring.
 """
 
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
@@ -27,6 +30,7 @@ from typing import Any, TypeGuard, cast
 from lottolab.application.biglotto_best_layout import Tickets, validate_big_lotto_tickets
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.domain import era_scorer
 from lottolab.domain.lottery_rules import (
     BIG_LOTTO_RULE_CONTRACT,
     DAILY_539_RULE_CONTRACT,
@@ -64,13 +68,52 @@ RANKING_WIN_DEFINITION = "OFFICIAL_ANY_PRIZE"
 # Any-prize values live in their own table, so a cache built for the old
 # ranked-prize event (普獎 excluded) is never read as any-prize values.
 EXACT_EXPECTATION_CACHE_TABLE = "exact_any_prize_expectation"
-_ONE_TICKET_SENTINEL = Fraction(7729, 249711)
+# Schema v2 stores both events for one geometry. Reject v1 current-only rows.
+EXACT_EXPECTATION_SCHEMA = f"""
+CREATE TABLE {EXACT_EXPECTATION_CACHE_TABLE} (
+    ticket_count INTEGER NOT NULL,
+    geometry_key TEXT NOT NULL,
+    rule_o TEXT NOT NULL,
+    current TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    PRIMARY KEY(ticket_count,geometry_key)
+) WITHOUT ROWID
+"""
 
 
-def _fraction_from_cache_row(numerator: object, denominator: object) -> Fraction:
-    if not isinstance(numerator, str) or not isinstance(denominator, str):
-        raise ValueError("exact expectation numerator and denominator must be text")
-    return Fraction(int(numerator), int(denominator))
+@dataclass(frozen=True, slots=True)
+class BigLottoExpectations:
+    rule_o: Fraction
+    current: Fraction
+
+    def __post_init__(self) -> None:
+        if not 0 < self.rule_o <= self.current <= 1:
+            raise ValueError("invalid exact expectation probabilities")
+
+    def cache_values(self, ticket_count: int, geometry: str) -> tuple[str, str, str]:
+        old, current = str(self.rule_o), str(self.current)
+        payload = f"{ticket_count}|{geometry}|{old}|{current}"
+        return old, current, hashlib.sha256(payload.encode()).hexdigest()
+
+    @classmethod
+    def from_cache(
+        cls, ticket_count: int, geometry: str, old: object, current: object, checksum: object
+    ) -> "BigLottoExpectations":
+        if not isinstance(old, str) or not isinstance(current, str):
+            raise ValueError("exact expectations must be fractions in text form")
+        # At most C(49, 6) * 43 outcomes. Reject exponents and oversized
+        # integers before Fraction attempts to interpret untrusted text.
+        if not all(re.fullmatch(r"[0-9]{1,9}(/[0-9]{1,9})?", v) for v in (old, current)):
+            raise ValueError("invalid exact expectation fraction")
+        pair = cls(Fraction(old), Fraction(current))
+        if pair.cache_values(ticket_count, geometry) != (old, current, checksum):
+            raise ValueError("invalid exact expectation checksum or fraction format")
+        if ticket_count == 1 and (
+            pair.rule_o != single_ticket_probability("BIG_LOTTO", rule_o=True)
+            or pair.current != single_ticket_probability("BIG_LOTTO")
+        ):
+            raise ValueError("exact expectation cache has an invalid one-ticket sentinel")
+        return pair
 
 
 def validate_exact_expectation_cache(
@@ -84,8 +127,9 @@ def validate_exact_expectation_cache(
     expected = (
         ("ticket_count", "INTEGER", 1, 1),
         ("geometry_key", "TEXT", 1, 2),
-        ("numerator", "TEXT", 1, 0),
-        ("denominator", "TEXT", 1, 0),
+        ("rule_o", "TEXT", 1, 0),
+        ("current", "TEXT", 1, 0),
+        ("checksum", "TEXT", 1, 0),
     )
     actual = tuple((row[1], str(row[2]).upper(), row[3], row[5]) for row in columns)
     if actual != expected:
@@ -93,12 +137,14 @@ def validate_exact_expectation_cache(
             f"{EXACT_EXPECTATION_CACHE_TABLE} table is missing or has an incompatible schema"
         )
 
+    sentinel_key = "[[0,43],[1,6]]"
     row = connection.execute(
-        f"SELECT numerator,denominator FROM {EXACT_EXPECTATION_CACHE_TABLE} "
-        "WHERE ticket_count=1 AND geometry_key='[[0,43],[1,6]]'"
+        f"SELECT rule_o,current,checksum FROM {EXACT_EXPECTATION_CACHE_TABLE} "
+        "WHERE ticket_count=1 AND geometry_key=?",
+        (sentinel_key,),
     ).fetchone()
-    if row is not None and _fraction_from_cache_row(row[0], row[1]) != _ONE_TICKET_SENTINEL:
-        raise ValueError("exact expectation cache has an invalid one-ticket sentinel")
+    if row is not None:
+        BigLottoExpectations.from_cache(1, sentinel_key, *row)
 
 
 def open_exact_expectation_cache_read_only(path: str | Path) -> sqlite3.Connection:
@@ -126,6 +172,7 @@ def configure_exact_expectation_cache(path: str | Path | None) -> None:
         if _exact_expectation_cache_connection is not None:
             _exact_expectation_cache_connection.close()
             _exact_expectation_cache_connection = None
+        _geometry_probability.cache_clear()
         _exact_expectation_cache_path = resolved
         if resolved is None:
             return
@@ -146,7 +193,7 @@ def _disable_exact_expectation_cache_locked(reason: str) -> None:
 
 def _persistent_exact_expectation(
     key: tuple[tuple[int, int], ...], ticket_count: int
-) -> Fraction | None:
+) -> BigLottoExpectations | None:
     environment_path = os.environ.get(EXACT_EXPECTATION_CACHE_DB_ENV)
     if environment_path:
         selected = str(Path(environment_path).expanduser().resolve())
@@ -162,7 +209,7 @@ def _persistent_exact_expectation(
             return None
         try:
             row = connection.execute(
-                f"SELECT numerator,denominator FROM {EXACT_EXPECTATION_CACHE_TABLE} "
+                f"SELECT rule_o,current,checksum FROM {EXACT_EXPECTATION_CACHE_TABLE} "
                 "WHERE ticket_count=? AND geometry_key=?",
                 (ticket_count, geometry_key),
             ).fetchone()
@@ -172,14 +219,10 @@ def _persistent_exact_expectation(
         if row is None:
             return None
         try:
-            probability = _fraction_from_cache_row(row[0], row[1])
+            return BigLottoExpectations.from_cache(ticket_count, geometry_key, *row)
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             _disable_exact_expectation_cache_locked(str(exc))
             return None
-        if not 0 <= probability <= 1:
-            _disable_exact_expectation_cache_locked("cached probability is outside [0, 1]")
-            return None
-        return probability
 
 
 def portfolio_geometry_key(tickets: tuple[tuple[int, ...], ...]) -> tuple[tuple[int, int], ...]:
@@ -210,13 +253,17 @@ def representative_tickets_from_geometry_key(
     """Rebuild one portfolio with the requested membership geometry."""
     if type(ticket_count) is not int or ticket_count < 1:
         raise ValueError("ticket count must be a positive integer")
-    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
-    number = 1
     for membership, count in key:
         if type(membership) is not int or membership < 0 or type(count) is not int or count < 1:
             raise ValueError("invalid portfolio geometry key")
-        if membership >> ticket_count:
-            raise ValueError("geometry key references a missing ticket")
+    if (
+        sum(count for _, count in key) != 49
+        or max(mask for mask, _ in key).bit_length() != ticket_count
+    ):
+        raise ValueError("geometry key does not match pool or ticket count")
+    tickets: list[list[int]] = [[] for _ in range(ticket_count)]
+    number = 1
+    for membership, count in key:
         for _ in range(count):
             for index, ticket in enumerate(tickets):
                 if membership & (1 << index):
@@ -239,18 +286,30 @@ def ranking_draws() -> DrawMasks:
         return _build_ranking_draws()
 
 
-@cache
-def _geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -> Fraction:
-    cached = _persistent_exact_expectation(key, ticket_count)
-    if cached is not None:
-        return cached
+def compute_geometry_expectations(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> BigLottoExpectations:
+    """Enumerate both events together, independent of any configured cache."""
     tickets = representative_tickets_from_geometry_key(key, ticket_count)
-    return evaluate_portfolio(tickets, draws=ranking_draws()).official_any_prize
+    result = evaluate_portfolio(tickets, draws=ranking_draws())
+    return BigLottoExpectations(result.m3_plus, result.official_any_prize)
 
 
-def exact_portfolio_probability(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
-    """Exact chance that some ticket wins any official prize (普獎 included)."""
-    return _geometry_probability(portfolio_geometry_key(tickets), len(tickets))
+@cache
+def _geometry_probability(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> BigLottoExpectations:
+    return _persistent_exact_expectation(key, ticket_count) or compute_geometry_expectations(
+        key, ticket_count
+    )
+
+
+def exact_portfolio_probability(
+    tickets: tuple[tuple[int, ...], ...], *, rule_o: bool = False
+) -> Fraction:
+    """Nonhistorical callers retain the current any-prize event."""
+    pair = _geometry_probability(portfolio_geometry_key(tickets), len(tickets))
+    return pair.rule_o if rule_o else pair.current
 
 
 @cache
@@ -354,13 +413,29 @@ def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
     return len(parts) == 3 and all(isinstance(part, str) for part in parts)
 
 
-@lru_cache(maxsize=3)
-def single_ticket_probability(lottery_type: str) -> Fraction | None:
-    """Count winning legal tickets exactly under the current prize contracts."""
+def _uses_rule_o(draw_id: str) -> bool:
+    """Match the historical scorer's positive ASCII issue contract."""
+    if not draw_id.isascii() or not draw_id.isdecimal():
+        raise ValueError("invalid historical target_draw_id")
+    issue = int(draw_id)
+    if issue <= 0:
+        raise ValueError("invalid historical target_draw_id")
+    return issue < era_scorer.BOUNDARY
+
+
+@lru_cache(maxsize=4)
+def single_ticket_probability(lottery_type: str, *, rule_o: bool = False) -> Fraction | None:
+    """Count winning legal tickets exactly under the selected prize contract."""
     if lottery_type == "BIG_LOTTO":
         rule = BIG_LOTTO_RULE_CONTRACT
         total = rule.main_number_max - rule.main_number_min + 1
         size = rule.main_number_count
+        if rule_o:
+            wins = sum(
+                comb(size, hits) * comb(total - size, size - hits)
+                for hits in range(3, size + 1)
+            )
+            return Fraction(wins, comb(total, size))
         prize_rule = rule.prize_rule
         assert prize_rule is not None
         wins = sum(
@@ -405,16 +480,22 @@ def single_ticket_probability(lottery_type: str) -> Fraction | None:
 
 
 @lru_cache(maxsize=128, typed=True)
-def iid_period_probability(lottery_type: str, ticket_count: int) -> Fraction | None:
+def iid_period_probability(
+    lottery_type: str, ticket_count: int, *, rule_o: bool = False
+) -> Fraction | None:
     """Probability of the ranking event with independent tickets with replacement."""
     if type(ticket_count) is not int or ticket_count < 1:
         raise ValueError("ticket_count must be a positive integer")
-    probability = single_ticket_probability(lottery_type)
+    probability = single_ticket_probability(lottery_type, rule_o=rule_o)
     return None if probability is None else 1 - (1 - probability) ** ticket_count
 
 
 def _score_big_lotto_period(
-    tickets: Tickets, winning_main: tuple[int, ...], winning_special: int | None
+    tickets: Tickets,
+    winning_main: tuple[int, ...],
+    winning_special: int | None,
+    *,
+    target_draw_id: str | None = None,
 ) -> tuple[bool, Tickets]:
     """Validate before sorting, preserving positions and repeated paid tickets."""
     if (
@@ -426,6 +507,18 @@ def _score_big_lotto_period(
         raise ValueError("incomplete Big Lotto evidence")
     validated = validate_big_lotto_tickets(tickets)
     scoring = tuple(tuple(sorted(ticket)) for ticket in validated)
+    if target_draw_id is not None:
+        # The historical scorer checks membership but does not require canonical
+        # draw order. Keep the stricter saved-evidence rule of this ranking.
+        if winning_main != tuple(sorted(winning_main)):
+            raise ValueError("noncanonical Big Lotto draw")
+        won = any(
+            era_scorer.score_ticket(target_draw_id, ticket, winning_main, winning_special)[
+                "is_winner"
+            ]
+            for ticket in scoring
+        )
+        return won, scoring
     for ticket in scoring:
         score = score_big_lotto_ticket(
             predicted_main_numbers=ticket,
@@ -524,8 +617,12 @@ def score_period(
 
 def ranking_target_sort_key(draw_date: str, draw_id: str) -> tuple[str, int, int, str]:
     """Order dates first, then ASCII decimal IDs numerically and other IDs lexically."""
-    numeric = bool(draw_id) and draw_id.isascii() and draw_id.isdecimal()
-    return (draw_date, 0 if numeric else 1, int(draw_id) if numeric else 0, draw_id)
+    if draw_id.isascii() and draw_id.isdecimal():
+        try:
+            return (draw_date, 0, int(draw_id), draw_id)
+        except ValueError:
+            pass  # Overlong numeric evidence is still reportable as UNKNOWN.
+    return (draw_date, 1, 0, draw_id)
 
 
 @dataclass(frozen=True)
@@ -600,7 +697,7 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
     not_eligible_count = sum(p.status == "NOT_ELIGIBLE" for p in selected) - warmup_excluded_count
     baseline: Fraction | None = None
     window_complete = (
-        bool(selected)
+        bool(evaluated)
         and len(evaluated) + warmup_excluded_count == len(selected)
         and not_eligible_count == 0
         and not any(p.status in ("MISSING", "UNKNOWN", "FAILED") for p in selected)
@@ -609,7 +706,11 @@ def summarize_periods(lottery_type: str, periods: list[RankingPeriod], window: s
         probabilities: list[Fraction] = []
         for period in evaluated:
             assert period.ticket_count is not None
-            probability = iid_period_probability(lottery_type, period.ticket_count)
+            probability = iid_period_probability(
+                lottery_type,
+                period.ticket_count,
+                rule_o=lottery_type == "BIG_LOTTO" and _uses_rule_o(period.target_draw_id),
+            )
             assert probability is not None
             probabilities.append(probability)
         baseline = sum(probabilities, Fraction()) / len(evaluated)
@@ -679,6 +780,14 @@ def _stable_group_sort_key(key: tuple[Any, ...]) -> tuple[tuple[str, str], ...]:
     return tuple((type(value).__name__, str(value)) for value in key)
 
 
+def _ranking_draw_id(record: JsonObject) -> str:
+    """Keep missing/invalid identities unscorable, even for a matched target and cell."""
+    value = record.get("target_draw_id")
+    if type(value) is int:
+        return str(value)
+    return value if type(value) is str else ""
+
+
 def _aggregate_ranking_materialized(
     lottery_type: str,
     window: str,
@@ -696,7 +805,7 @@ def _aggregate_ranking_materialized(
     aliases = alias_targets(lottery_type)
     target_by_run: dict[str, dict[str, JsonObject]] = {}
     for target in targets:
-        target_by_run.setdefault(target["run_id"], {})[target["target_draw_id"]] = target
+        target_by_run.setdefault(target["run_id"], {})[_ranking_draw_id(target)] = target
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
@@ -707,7 +816,7 @@ def _aggregate_ranking_materialized(
     qualification_status: dict[tuple[Any, ...], set[str]] = {}
     qualification_required: set[tuple[Any, ...]] = set()
     conflicting_draws: set[tuple[str, str]] = set()
-    selected_target_ids = {target["target_draw_id"] for target in targets}
+    selected_target_ids = {issue for by_id in target_by_run.values() for issue in by_id}
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
             run_id = cell.get("run_id")
@@ -740,7 +849,7 @@ def _aggregate_ranking_materialized(
             }:
                 scoped_cell_ids.add(cell_identity_value)
         run = cell["run_id"]
-        draw_id = cell["target_draw_id"]
+        draw_id = _ranking_draw_id(cell)
         base_key = (
             cell["strategy_id"],
             cell["strategy_version"],
@@ -896,10 +1005,12 @@ def _aggregate_ranking_materialized(
                 ):
                     tickets = tuple(t[1] for t in saved_tickets)
                     if lottery_type == "BIG_LOTTO":
-                        outcome, scoring = _score_big_lotto_period(
-                            tickets, winning_main, winning_special[0]
+                        rule_o = _uses_rule_o(draw_id)
+                        won, scoring = _score_big_lotto_period(
+                            tickets, winning_main, winning_special[0], target_draw_id=draw_id
                         )
-                        exact_expectation = exact_portfolio_probability(scoring)
+                        exact_expectation = exact_portfolio_probability(scoring, rule_o=rule_o)
+                        outcome = won
                     else:
                         outcome = score_period(
                             lottery_type,

@@ -663,6 +663,152 @@ def test_set_reclaim_unions_targets_that_share_blocks(tmp_path: Path) -> None:
     assert [row["unique_bytes"] for row in result["targets"]] == [50, 50]
 
 
+def test_set_reclaim_counts_all_target_hardlinks_once_and_deduplicates_paths(
+    tmp_path: Path,
+) -> None:
+    first = _extent_file(tmp_path / "targets" / "first.db")
+    second = first.parent / "second.db"
+    os.link(first, second)
+
+    result = calculate_set_reclaim(
+        [str(first), str(second), str(first)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader([(first, [(4_000, 100)]), (second, [(4_000, 100)])]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["target_file_count"] == 2
+    assert result["target_extent_union_bytes"] == 100
+    assert result["exact_reclaim_bytes"] == 100
+
+
+def test_set_reclaim_rejects_alias_paths_when_target_inode_has_external_link(
+    tmp_path: Path,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "shared.db")
+    alias_parent = tmp_path / "target-alias"
+    alias_parent.symlink_to(target.parent, target_is_directory=True)
+    external_parent = tmp_path / "outside"
+    external_parent.mkdir()
+    os.link(target, external_parent / "shared.db")
+
+    result = calculate_set_reclaim(
+        [str(target), str(alias_parent / target.name)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader([(target, [(4_100, 100)])]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["unknown_target_count"] == 2
+    assert all(
+        "hard links outside target set" in row["reason"] for row in result["unknown_targets"]
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["same-size-write", "replacement", "deletion", "symlink", "link-count", "unverifiable"],
+)
+def test_set_reclaim_rejects_file_changes_during_extent_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "changing.db")
+    outside = _extent_file(tmp_path / "outside" / "other.db")
+    allow_lstat_failure = False
+    original_lstat = os.lstat
+
+    if mutation == "unverifiable":
+
+        def fail_post_read_lstat(path: str | os.PathLike[str]) -> os.stat_result:
+            if allow_lstat_failure:
+                raise OSError("synthetic post-read stat failure")
+            return original_lstat(path)
+
+        monkeypatch.setattr(msa_space_snapshot.os, "lstat", fail_post_read_lstat)
+
+    def mutating_reader(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+        nonlocal allow_lstat_failure
+        extents = _inode_extent_reader([(target, [(4_200, 100)])])(file_descriptor, file_size)
+        if mutation == "same-size-write":
+            target.write_bytes(b"y" * file_size)
+        elif mutation == "replacement":
+            replacement = _extent_file(tmp_path / "replacement.db", file_size)
+            os.replace(replacement, target)
+        elif mutation == "deletion":
+            target.unlink()
+        elif mutation == "symlink":
+            target.unlink()
+            target.symlink_to(outside)
+        elif mutation == "link-count":
+            os.link(target, outside.parent / "external-link.db")
+        elif mutation == "unverifiable":
+            allow_lstat_failure = True
+        return extents
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=mutating_reader,
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["unknown_target_count"] == 1
+
+
+def test_set_reclaim_rejects_directory_changes_after_enumeration(tmp_path: Path) -> None:
+    target = _extent_file(tmp_path / "targets" / "stable.db")
+
+    def reader_with_new_child(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+        extents = _inode_extent_reader([(target, [(4_300, 100)])])(file_descriptor, file_size)
+        _extent_file(target.parent / "appeared-after-enumeration.db")
+        return extents
+
+    result = calculate_set_reclaim(
+        [str(target.parent)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=reader_with_new_child,
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["scan_issues"]
+
+
+def test_set_reclaim_rejects_keeper_changes_during_extent_read(tmp_path: Path) -> None:
+    target = _extent_file(tmp_path / "targets" / "target.db")
+    keeper = _extent_file(tmp_path / "keepers" / "keeper.db")
+    reader = _inode_extent_reader([(target, [(4_400, 100)]), (keeper, [(4_500, 100)])])
+
+    def mutating_keeper_reader(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+        if os.fstat(file_descriptor).st_ino == keeper.stat().st_ino:
+            keeper.write_bytes(b"z" * file_size)
+        return reader(file_descriptor, file_size)
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper.parent)],
+        min_keeper_mib=0,
+        extent_reader=mutating_keeper_reader,
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["unknown_keeper_count"] == 1
+
+
 def test_target_extent_sweep_matches_byte_set_oracle_for_120_cases() -> None:
     rng = random.Random(20261219)
     snapshot_private = cast(Any, msa_space_snapshot)

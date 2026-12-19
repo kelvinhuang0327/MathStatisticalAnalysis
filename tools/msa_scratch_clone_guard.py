@@ -1360,9 +1360,7 @@ def holder_liveness(
         return HolderLiveness(
             str(record["holder"]), "UNKNOWN", errors=(f"holder liveness check failed: {exc}",)
         )
-    return HolderLiveness(
-        str(record["holder"]), status, tuple(evidence), tuple(errors)
-    )
+    return HolderLiveness(str(record["holder"]), status, tuple(evidence), tuple(errors))
 
 
 def _header_version_or_none(path: Path) -> tuple[int, int, int] | None:
@@ -1425,6 +1423,144 @@ def _validate_holders_root(root_path: str | os.PathLike[str]) -> Path:
     return _validate_scratch_dir(target)
 
 
+def _scan_holders_report_only(
+    root: Path,
+    *,
+    pid_checker: PidChecker,
+    run_guard_root: Path,
+    space_lease_root: Path,
+    now: datetime,
+) -> dict[str, Any]:
+    """Read holder records and lifecycle metadata without inspecting clone assets."""
+    sidecars: list[Path] = []
+    clone_directories: list[Path] = []
+    scan_errors: list[str] = []
+    for current, directories, files in os.walk(
+        root,
+        followlinks=False,
+        onerror=lambda exc: scan_errors.append(str(exc)),
+    ):
+        current_path = Path(current)
+        directories[:] = [name for name in directories if not (current_path / name).is_symlink()]
+        for name in files:
+            if name.endswith(_HOLDER_SUFFIX):
+                sidecars.append(current_path / name)
+        for name in directories:
+            if name.casefold().startswith(".msa-") and "clone" in name.casefold():
+                clone_directories.append(current_path / name)
+
+    items: list[dict[str, Any]] = []
+    record_directories = {sidecar.parent for sidecar in sidecars}
+    for sidecar in sorted(sidecars):
+        clone_path = Path(str(sidecar)[: -len(_HOLDER_SUFFIX)])
+        record, record_error = _record_from_sidecar(sidecar)
+        lifecycle_status = "UNKNOWN"
+        liveness_evidence: list[LivenessEvidence] = []
+        errors = [record_error] if record_error is not None else []
+        holder_value: str | None = None
+        pid_value: int | None = None
+        owner_pid_value: int | None = None
+        created_at: str | None = None
+        released_at: str | None = None
+        source_version: dict[str, Any] | None = None
+
+        if record is not None:
+            holder_value = str(record["holder"])
+            pid_value = int(record["pid"])
+            owner_pid_raw = record.get("owner_pid")
+            owner_pid_value = int(owner_pid_raw) if isinstance(owner_pid_raw, int) else None
+            created_at = str(record["created_at"])
+            released_value = record.get("released_at")
+            released_at = str(released_value) if isinstance(released_value, str) else None
+            source_version = _record_version(record)
+            try:
+                lifecycle_status, evidence, lifecycle_errors = _holder_lifecycle_status(
+                    record,
+                    pid_checker,
+                    run_guard_root=run_guard_root,
+                    space_lease_root=space_lease_root,
+                    now=now,
+                )
+                liveness_evidence = evidence
+                errors.extend(lifecycle_errors)
+            except Exception as exc:
+                errors.append(f"holder liveness check failed: {exc}")
+
+        items.append(
+            {
+                "path": str(clone_path),
+                "holder_path": str(sidecar),
+                "holder": holder_value,
+                "pid": pid_value,
+                "owner_pid": owner_pid_value,
+                "created_at": created_at,
+                "released_at": released_at,
+                "status": lifecycle_status,
+                "lifecycle_status": lifecycle_status,
+                "liveness_evidence": liveness_evidence,
+                "version_status": "UNKNOWN",
+                "source_version": source_version,
+                "clone_size_bytes": None,
+                "clone_exists": None,
+                "open_state": "NOT_CHECKED",
+                "process_clear": "NOT_CHECKED",
+                "delete_candidate": False,
+                "delete_assets": [],
+                "errors": errors,
+            }
+        )
+
+    for directory in sorted(set(clone_directories)):
+        if directory in record_directories:
+            continue
+        items.append(
+            {
+                "path": str(directory),
+                "holder_path": None,
+                "holder": None,
+                "pid": None,
+                "owner_pid": None,
+                "created_at": None,
+                "released_at": None,
+                "status": "UNKNOWN",
+                "lifecycle_status": "UNKNOWN",
+                "liveness_evidence": [],
+                "version_status": "UNKNOWN",
+                "source_version": None,
+                "clone_size_bytes": None,
+                "clone_exists": True,
+                "open_state": "NOT_CHECKED",
+                "process_clear": "NOT_CHECKED",
+                "delete_candidate": False,
+                "delete_assets": [],
+                "errors": ["legacy clone directory has no holder record"],
+            }
+        )
+
+    items.sort(key=lambda item: (str(item["status"]), str(item["path"])))
+    status_counts = {status: 0 for status in ("ACTIVE", "ORPHAN", "RELEASED", "UNKNOWN")}
+    for item in items:
+        lifecycle_status = str(item["lifecycle_status"])
+        status_counts[lifecycle_status] += 1
+    version_counts = {"CURRENT_VERSION": 0, "OLD_VERSION": 0, "UNKNOWN": len(items)}
+    return {
+        "scan_root": str(root),
+        "report_only": True,
+        "scan_complete": not scan_errors,
+        "scan_errors": scan_errors,
+        "item_count": len(items),
+        "status_counts": status_counts,
+        "version_counts": version_counts,
+        "groups": [],
+        "items": items,
+        "output_list_path": None,
+        "delete_list_path": None,
+        "delete_list": [],
+        "delete_candidate_count": 0,
+        "process_clear": "NOT_CHECKED",
+    }
+
+
 def scan_holders(
     root_path: str | os.PathLike[str],
     *,
@@ -1435,8 +1571,11 @@ def scan_holders(
     run_guard_root: str | os.PathLike[str] | None = None,
     space_lease_root: str | os.PathLike[str] | None = None,
     now: datetime | None = None,
+    report_only: bool = False,
 ) -> dict[str, Any]:
     """Inventory holder sidecars and legacy clone directories without deleting them."""
+    if report_only and delete_list_path is not None:
+        raise ValueError("report-only mode cannot be combined with a delete list")
     root = _validate_holders_root(root_path)
     check_pid = pid_checker or _pid_alive
     check_lsof = lsof_checker or _lsof_clear
@@ -1456,6 +1595,14 @@ def scan_holders(
     if observed_now.utcoffset() is None:
         raise ValueError("now must be a timezone-aware datetime")
     observed_now = observed_now.astimezone(UTC)
+    if report_only:
+        return _scan_holders_report_only(
+            root,
+            pid_checker=check_pid,
+            run_guard_root=guard_root,
+            space_lease_root=lease_root,
+            now=observed_now,
+        )
     # The shared lsof helper creates its open sentinel under this validated scratch root.
     root_device = root.lstat().st_dev
     requested_list = Path(delete_list_path) if delete_list_path is not None else None
@@ -1818,16 +1965,22 @@ def _holders_table(report: dict[str, Any]) -> str:
             )
         else:
             version = cast(str, item_value["version_status"])
-        size_bytes = str(cast(int, item_value["clone_size_bytes"]))
+        size_value = item_value["clone_size_bytes"]
+        size_bytes = str(size_value) if isinstance(size_value, int) else "UNKNOWN"
         path = cast(str, item_value["path"])
         holder = (holder_value or "-")[:29]
         pid = str(pid_value or "-")
         rows.append(
             f"{status_value:10}  {version:13}  {holder:29}  {pid:8}  {size_bytes:10}  {path}"
         )
-    delete_list_path = cast(str, report["delete_list_path"])
-    delete_list = cast(list[str], report["delete_list"])
-    rows.append(f"DELETE_LIST {delete_list_path} ({len(delete_list)} paths)")
+    if report.get("report_only") is True:
+        rows.append("OUTPUT_LIST none (report-only; no file created)")
+        rows.append("DELETE_CANDIDATES 0")
+        rows.append("PROCESS_CLEAR NOT_CHECKED")
+    else:
+        delete_list_path = cast(str, report["delete_list_path"])
+        delete_list = cast(list[str], report["delete_list"])
+        rows.append(f"DELETE_LIST {delete_list_path} ({len(delete_list)} paths)")
     return "\n".join(rows)
 
 
@@ -1992,6 +2145,11 @@ def main(argv: list[str] | None = None) -> int:
         "--root", type=Path, default=_canonical_project_root() / ".task-data" / "_scratch"
     )
     holders_parser.add_argument("--delete-list", type=Path)
+    holders_parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="read holder/lifecycle metadata without probing clone files or writing a list",
+    )
     release_parser = subparsers.add_parser("release", help="mark a clone holder as released")
     release_parser.add_argument("--clone", type=Path, required=True)
     release_parser.add_argument("--holder", required=True)
@@ -2001,8 +2159,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "clone":
         return _clone_cli(args.source, args.dest, args.holder, args.purpose, args.owner_pid)
     if args.command == "holders":
+        if args.report_only and args.delete_list is not None:
+            print(
+                "HOLDERS ERROR: --report-only cannot be combined with --delete-list",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            report = scan_holders(args.root, delete_list_path=args.delete_list)
+            report = scan_holders(
+                args.root,
+                delete_list_path=args.delete_list,
+                report_only=args.report_only,
+            )
         except (OSError, ValueError) as exc:
             print(f"HOLDERS ERROR: {exc}", file=sys.stderr)
             return 2

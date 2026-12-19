@@ -41,6 +41,14 @@ PAGE_ALIASES = {
     "predictive_gain": ("predictiveGain", "predictive_gain"),
 }
 DISPLAY_LABEL = re.compile(r"^(?P<name>.+) \((?P<strategy_id>[^()]+)\)$")
+PAGE_IDENTITY_ALIASES = {
+    "strategy_version": ("strategyVersion", "strategy_version"),
+    "execution_version": ("executionVersion", "execution_version"),
+    "dataset_identity": ("datasetIdentity", "dataset_identity"),
+    "run_id": ("runId", "run_id"),
+    "scope_status": ("scopeStatus", "scope_status"),
+    "ticket_count": ("ticketCount", "ticket_count"),
+}
 
 
 class InputError(ValueError):
@@ -90,9 +98,21 @@ def _identity_error(row: JsonObject) -> str | None:
         value = row.get(field)
         if not isinstance(value, str) or not value:
             return f"INVALID_OR_MISSING_{field.upper()}"
-    ticket_count = row.get("ticket_count")
-    if type(ticket_count) is not int or ticket_count < 0:
-        return "INVALID_OR_MISSING_TICKET_COUNT"
+    if "ticket_count" not in row:
+        return "MISSING_TICKET_COUNT_FIELD"
+    ticket_count = row["ticket_count"]
+    if ticket_count is None:
+        if not all(field in row for field in ("rank", "evaluated", "rate")):
+            return "NULL_TICKET_COUNT_MISSING_UNRANKED_EVIDENCE"
+        if (
+            row["rank"] is not None
+            or type(row["evaluated"]) is not int
+            or row["evaluated"] != 0
+            or row["rate"] is not None
+        ):
+            return "NULL_TICKET_COUNT_NOT_UNRANKED"
+    elif type(ticket_count) is not int or ticket_count < 0:
+        return "INVALID_TICKET_COUNT"
     return None
 
 
@@ -232,26 +252,53 @@ def _page_identity_compatible(
     page_row: JsonObject,
     api_row: JsonObject,
 ) -> bool:
-    aliases = {
-        "strategy_version": ("strategyVersion", "strategy_version"),
-        "execution_version": ("executionVersion", "execution_version"),
-        "dataset_identity": ("datasetIdentity", "dataset_identity"),
-        "run_id": ("runId", "run_id"),
-        "scope_status": ("scopeStatus", "scope_status"),
-        "ticket_count": ("ticketCount", "ticket_count"),
-    }
-    for field, names in aliases.items():
+    api_ticket_count = api_row.get("ticket_count")
+    if api_ticket_count is None:
+        if (
+            "ticket_count" not in api_row
+            or _identity_error(api_row) is not None
+            or page_row.get("ticket_count_state") != "UNKNOWN_VISIBLE"
+            or page_row.get("ticket_count") != "UNKNOWN"
+        ):
+            return False
+        for field, names in PAGE_IDENTITY_ALIASES.items():
+            if field == "ticket_count":
+                continue
+            present = next((name for name in names if name in page_row), None)
+            if present is None:
+                return False
+            value = page_row[present]
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or value == "UNKNOWN"
+                or value != api_row.get(field)
+            ):
+                return False
+        return True
+
+    for field, names in PAGE_IDENTITY_ALIASES.items():
         present = next((name for name in names if name in page_row), None)
+        if field == "ticket_count":
+            if present is None:
+                return False
+            value = page_row[present]
+            if value is None or value == "UNKNOWN":
+                return False
+            expected = api_row.get(field)
+            if isinstance(value, str):
+                if value != str(expected):
+                    return False
+            elif type(value) is not int or value != expected:
+                return False
+            continue
         if present is None:
             continue
         value = page_row[present]
         if value is None or value == "UNKNOWN":
             continue
         expected = api_row.get(field)
-        if field == "ticket_count" and isinstance(value, str):
-            if value != str(expected):
-                return False
-        elif value != expected:
+        if value != expected:
             return False
     return True
 
@@ -332,6 +379,7 @@ def compare_api_page(
     metric_differences: list[JsonObject] = []
     missing_page_metrics: list[JsonObject] = []
     identity_conflicts: list[JsonObject] = []
+    matched_explicit_null_ticket_rows = 0
 
     for page_index, page_row in enumerate(page_rows):
         label = _parse_label(page_row.get("strategy"))
@@ -388,6 +436,8 @@ def compare_api_page(
             continue
         used_api.add(api_index)
         matched += 1
+        if api_row.get("ticket_count") is None:
+            matched_explicit_null_ticket_rows += 1
         fields = COMMON_METRICS + (BIG_LOTTO_METRICS if lottery == "BIG_LOTTO" else ())
         for field in fields:
             actual = _actual_page_metric(page_row, field)
@@ -464,6 +514,14 @@ def compare_api_page(
         "hidden_structural_variants": len(api_rows) - len(visible),
         "page_rows": len(page_rows),
         "one_to_one_identity_matches": matched,
+        "explicit_null_ticket_api_rows": sum(
+            "ticket_count" in row and row["ticket_count"] is None for _, row in visible
+        ),
+        "matched_explicit_null_ticket_rows": matched_explicit_null_ticket_rows,
+        "unmatched_explicit_null_ticket_api_rows": sum(
+            "ticket_count" in row and row["ticket_count"] is None and index not in used_api
+            for index, row in visible
+        ),
         "unmatched_api_rows": len(unmatched_api),
         "unmatched_page_rows": len(unmatched_page),
         "unparseable_page_rows": sum(

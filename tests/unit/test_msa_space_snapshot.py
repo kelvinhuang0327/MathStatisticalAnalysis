@@ -111,6 +111,262 @@ def _snapshot(
     return snapshot
 
 
+def _reference_flatten_items(
+    snapshot: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    for root in snapshot.get("roots", []):
+        for item in root.get("items", []):
+            candidates.setdefault(item["path"], []).append(item)
+    flattened: dict[str, dict[str, Any]] = {}
+    for path, items in candidates.items():
+        flattened[path] = next((item for item in items if item.get("is_root")), items[0])
+    return flattened
+
+
+def _reference_is_descendant(path: str, ancestor: str) -> bool:
+    prefix = ancestor.rstrip(os.sep) + os.sep
+    return path != ancestor and path.startswith(prefix)
+
+
+def _reference_known_absence(snapshot: dict[str, Any], path: str) -> bool:
+    covering_roots = [
+        root
+        for root in snapshot.get("roots", [])
+        if path == root.get("path") or _reference_is_descendant(path, root.get("path", ""))
+    ]
+    if not covering_roots:
+        return False
+    nearest_root = max(covering_roots, key=lambda root: len(root.get("path", "")))
+    return nearest_root.get("errors", 1) == 0
+
+
+def _reference_swap_delta(
+    before: dict[str, Any], after: dict[str, Any], field: str
+) -> tuple[int | None, int | None, int | None, bool]:
+    values: list[int | None] = []
+    missing_values: list[bool] = []
+    for snapshot in (before, after):
+        swap = snapshot.get("swap")
+        if not isinstance(swap, dict) or field not in swap:
+            values.append(None)
+            missing_values.append(True)
+            continue
+        swap_values = cast(dict[str, object], swap)
+        value = swap_values[field]
+        if type(value) is not int or value < 0:
+            values.append(None)
+            missing_values.append(False)
+            continue
+        values.append(value)
+        missing_values.append(False)
+    old_value, new_value = values
+    delta = new_value - old_value if old_value is not None and new_value is not None else None
+    return old_value, new_value, delta, any(missing_values)
+
+
+def _reference_compare_snapshots(
+    before: dict[str, Any], after: dict[str, Any], *, limit: int = 30
+) -> dict[str, Any]:
+    """Original compare implementation retained as a JSON-equivalence oracle."""
+    before_items = _reference_flatten_items(before)
+    after_items = _reference_flatten_items(after)
+    all_paths = set(before_items) | set(after_items)
+    rows: list[dict[str, Any]] = []
+
+    for path in all_paths:
+        old_item = before_items.get(path)
+        new_item = after_items.get(path)
+        old_value = (
+            (0 if _reference_known_absence(before, path) else None)
+            if old_item is None
+            else old_item.get("private_bytes")
+        )
+        new_value = (
+            (0 if _reference_known_absence(after, path) else None)
+            if new_item is None
+            else new_item.get("private_bytes")
+        )
+        delta = None if old_value is None or new_value is None else int(new_value) - int(old_value)
+        rows.append(
+            {
+                "path": path,
+                "before_private_bytes": old_value,
+                "after_private_bytes": new_value,
+                "delta_private_bytes": delta,
+            }
+        )
+
+    rows.sort(
+        key=lambda row: (
+            row["delta_private_bytes"] is None,
+            -abs(row["delta_private_bytes"] or 0),
+            row["path"],
+        )
+    )
+    leaf_paths = [
+        path
+        for path in all_paths
+        if not any(_reference_is_descendant(other, path) for other in all_paths)
+    ]
+    known_leaf_rows = [
+        row for row in rows if row["path"] in leaf_paths and row["delta_private_bytes"] is not None
+    ]
+    private_delta_total = sum(int(row["delta_private_bytes"]) for row in known_leaf_rows)
+    available_before = before.get("data_volume_available_bytes")
+    available_after = after.get("data_volume_available_bytes")
+    if available_before is None or available_after is None:
+        available_decrease = None
+        unattributed = None
+    else:
+        available_decrease = int(available_before) - int(available_after)
+        unattributed = available_decrease - private_delta_total
+
+    (
+        swap_total_before,
+        swap_total_after,
+        swap_total_delta,
+        swap_total_missing,
+    ) = _reference_swap_delta(before, after, "total_bytes")
+    swap_used_before, swap_used_after, swap_used_delta, swap_used_missing = _reference_swap_delta(
+        before, after, "used_bytes"
+    )
+    swap_vm_root_included = any(
+        root.get("path") == "/System/Volumes/VM"
+        for snapshot in (before, after)
+        for root in snapshot.get("roots", [])
+    )
+    if unattributed is None:
+        unattributed_after_swap = None
+        swap_adjustment = None
+    elif swap_vm_root_included:
+        unattributed_after_swap = unattributed
+        swap_adjustment = 0
+    elif swap_total_delta is None:
+        unattributed_after_swap = None
+        swap_adjustment = None
+    else:
+        swap_adjustment = swap_total_delta
+        unattributed_after_swap = unattributed - swap_adjustment
+
+    displayed_rows = [
+        row for row in rows if row["delta_private_bytes"] is None or row["delta_private_bytes"] != 0
+    ]
+    return {
+        "before_captured_at": before.get("captured_at"),
+        "after_captured_at": after.get("captured_at"),
+        "available_before_bytes": available_before,
+        "available_after_bytes": available_after,
+        "available_decrease_bytes": available_decrease,
+        "private_delta_total_bytes": private_delta_total,
+        "unattributed_bytes": unattributed,
+        "swap_total_before_bytes": swap_total_before,
+        "swap_total_after_bytes": swap_total_after,
+        "swap_total_delta_bytes": swap_total_delta,
+        "swap_total_field_missing": swap_total_missing,
+        "swap_used_before_bytes": swap_used_before,
+        "swap_used_after_bytes": swap_used_after,
+        "swap_used_delta_bytes": swap_used_delta,
+        "swap_used_field_missing": swap_used_missing,
+        "swap_vm_root_included": swap_vm_root_included,
+        "swap_adjustment_bytes": swap_adjustment,
+        "unattributed_after_swap_bytes": unattributed_after_swap,
+        "unknown_item_count": sum(1 for row in rows if row["delta_private_bytes"] is None),
+        "items": displayed_rows[:limit],
+    }
+
+
+def test_diff_leaf_index_matches_original_json_for_path_edge_cases() -> None:
+    before = _snapshot(
+        "before",
+        10_000,
+        [
+            (
+                "/",
+                900,
+                [
+                    ("/a", 100),
+                    ("/a/", 5),
+                    ("/a2", 200),
+                    ("/a-", 300),
+                    ("/a/b", 40),
+                    ("/a/b/c", 20),
+                    ("/a/deleted", 50),
+                    ("/a/read-error", 0),
+                    ("/a/unknown", 10),
+                ],
+            ),
+            ("/broken", 25, [("/broken/missing", 5)]),
+        ],
+    )
+    after = _snapshot(
+        "after",
+        9_000,
+        [
+            (
+                "/",
+                950,
+                [
+                    ("/a", 90),
+                    ("/a/", 8),
+                    ("/a2", 250),
+                    ("/a-", 300),
+                    ("/a/b", 35),
+                    ("/a/b/c", 30),
+                    ("/a/new", 70),
+                    ("/a/read-error", 0),
+                    ("/a/unknown", 10),
+                ],
+            ),
+            ("/broken", 25, []),
+        ],
+    )
+    before["roots"][1]["errors"] = 1
+    after["roots"][1]["errors"] = 1
+    before_item = next(
+        item for item in before["roots"][0]["items"] if item["path"] == "/a/read-error"
+    )
+    before_item["private_bytes"] = None
+    before_item["errors"] = 1
+    after_item = next(
+        item for item in after["roots"][0]["items"] if item["path"] == "/a/read-error"
+    )
+    after_item["private_bytes"] = None
+    after_item["errors"] = 1
+    unknown_item = next(item for item in after["roots"][0]["items"] if item["path"] == "/a/unknown")
+    unknown_item["private_bytes"] = None
+
+    expected = _reference_compare_snapshots(before, after, limit=5)
+    actual = compare_snapshots(before, after, limit=5)
+
+    assert json.loads(json.dumps(actual)) == json.loads(json.dumps(expected))
+    rows = {row["path"]: row for row in actual["items"]}
+    assert rows["/a/deleted"]["delta_private_bytes"] == -50
+    assert rows["/a/new"]["delta_private_bytes"] == 70
+
+
+def test_diff_leaf_index_matches_original_when_vm_root_is_scanned() -> None:
+    before = _snapshot(
+        "before",
+        1_000,
+        [("/System/Volumes/VM", 200, [("/System/Volumes/VM/swapfile0", 200)])],
+        swap={"total_bytes": 200, "used_bytes": 100},
+    )
+    after = _snapshot(
+        "after",
+        900,
+        [("/System/Volumes/VM", 300, [("/System/Volumes/VM/swapfile0", 300)])],
+        swap={"total_bytes": 300, "used_bytes": 150},
+    )
+
+    expected = _reference_compare_snapshots(before, after)
+    actual = compare_snapshots(before, after)
+
+    assert json.loads(json.dumps(actual)) == json.loads(json.dumps(expected))
+    assert actual["swap_adjustment_bytes"] == 0
+    assert actual["unattributed_after_swap_bytes"] == 0
+
+
 def _scanned_items(snapshot: dict[str, object]) -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], snapshot["items"])
 
@@ -171,9 +427,7 @@ def test_diff_sorts_items_and_uses_non_overlapping_totals() -> None:
         ),
     ],
 )
-def test_parse_swapusage_in_binary_bytes(
-    sample: str, total_bytes: int, used_bytes: int
-) -> None:
+def test_parse_swapusage_in_binary_bytes(sample: str, total_bytes: int, used_bytes: int) -> None:
     assert parse_swapusage(sample) == (total_bytes, used_bytes)
 
 
@@ -333,9 +587,7 @@ def _extent_file(path: Path, size: int = 100) -> Path:
 def _inode_extent_reader(
     paths_and_extents: list[tuple[Path, list[tuple[int, int]]]],
 ) -> Any:
-    extents_by_inode = {
-        path.stat().st_ino: extents for path, extents in paths_and_extents
-    }
+    extents_by_inode = {path.stat().st_ino: extents for path, extents in paths_and_extents}
 
     def read(file_descriptor: int, _file_size: int) -> list[tuple[int, int]]:
         inode = os.fstat(file_descriptor).st_ino
@@ -361,9 +613,7 @@ def test_set_reclaim_reports_zero_when_all_target_extents_are_kept(
         [str(target)],
         [str(keeper.parent)],
         min_keeper_mib=0,
-        extent_reader=_inode_extent_reader(
-            [(target, [(1_000, 100)]), (keeper, [(1_000, 100)])]
-        ),
+        extent_reader=_inode_extent_reader([(target, [(1_000, 100)]), (keeper, [(1_000, 100)])]),
         snapshot_counter=_no_snapshots,
     )
 
@@ -382,9 +632,7 @@ def test_set_reclaim_subtracts_only_partial_keeper_overlap(tmp_path: Path) -> No
         [str(target)],
         [str(keeper.parent)],
         min_keeper_mib=0,
-        extent_reader=_inode_extent_reader(
-            [(target, [(1_000, 100)]), (keeper, [(1_050, 100)])]
-        ),
+        extent_reader=_inode_extent_reader([(target, [(1_000, 100)]), (keeper, [(1_050, 100)])]),
         snapshot_counter=_two_snapshots,
     )
 
@@ -423,9 +671,7 @@ def test_read_file_physical_extents_skips_negative_offsets_and_hole_flags(
     responses = [(-1, 10), (500, 10), (900, 10)]
     requested_offsets: list[int] = []
 
-    def fake_fcntl(
-        _file_descriptor: int, command: int, request: bytes
-    ) -> bytes:
+    def fake_fcntl(_file_descriptor: int, command: int, request: bytes) -> bytes:
         assert command == 65
         _flags, _length, offset = struct.unpack("=Iqq", request)
         requested_offsets.append(offset)
@@ -517,9 +763,7 @@ def test_set_reclaim_reports_unsupported_without_numbers(
     target_list.write_text("/synthetic/target.db\n", encoding="utf-8")
     monkeypatch.setattr(msa_space_snapshot.sys, "platform", "linux")
 
-    exit_code = msa_space_snapshot.main(
-        ["set-reclaim", "--from-list", str(target_list), "--json"]
-    )
+    exit_code = msa_space_snapshot.main(["set-reclaim", "--from-list", str(target_list), "--json"])
 
     output = json.loads(capsys.readouterr().out)
     assert exit_code != 0

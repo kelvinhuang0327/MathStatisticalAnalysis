@@ -57,6 +57,9 @@ def _row(
 def _page(row: JsonObject, **overrides: Any) -> JsonObject:
     result: JsonObject = {
         "strategy": f"{row['strategy_name']} ({row['strategy_id']})",
+        "ticket_count": (
+            "UNKNOWN" if row.get("ticket_count") is None else str(row["ticket_count"])
+        ),
         "rank": str(row["rank"]) if row["rank"] is not None else "—",
         "success": (
             "UNKNOWN"
@@ -69,6 +72,24 @@ def _page(row: JsonObject, **overrides: Any) -> JsonObject:
         "baseline": ("UNKNOWN" if row["baseline"] is None else f"{row['baseline'] * 100:.2f}%"),
         "delta": "UNKNOWN" if row["delta"] is None else f"{row['delta'] * 100:.2f} pp",
     }
+    result.update(overrides)
+    return result
+
+
+def _identified_page(row: JsonObject, **overrides: Any) -> JsonObject:
+    result = _page(row)
+    for field in (
+        "strategy_version",
+        "execution_version",
+        "dataset_identity",
+        "run_id",
+        "scope_status",
+    ):
+        result[field] = row[field]
+    if row.get("ticket_count") is None:
+        result["ticket_count_state"] = "UNKNOWN_VISIBLE"
+    else:
+        result["ticket_count_state"] = "VALUE_VISIBLE"
     result.update(overrides)
     return result
 
@@ -185,6 +206,127 @@ def test_null_metrics_are_distinct_from_zero_with_no_denominator() -> None:
     assert result["status"] == "FAIL"
     difference = result["comparisons"]["api_page"]["differences"]
     assert any(item.get("field") == "rate" for item in difference)
+
+
+def test_explicit_null_ticket_count_matches_only_explicit_unranked_page_row() -> None:
+    api = _row(
+        "alpha",
+        lottery="BIG_LOTTO",
+        successes=0,
+        evaluated=0,
+        rank=None,
+        rate=None,
+        baseline=None,
+        delta=None,
+    )
+    api["ticket_count"] = None
+    page = _identified_page(
+        api,
+        success="UNKNOWN",
+        evaluated="0",
+        ticket_count="UNKNOWN",
+        structural_gain="UNKNOWN",
+        predictive_gain="UNKNOWN",
+    )
+    result = _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "PASS"
+    assert comparison["one_to_one_identity_matches"] == 1
+    assert comparison["matched_explicit_null_ticket_rows"] == 1
+
+
+def test_null_ticket_count_does_not_accept_missing_or_ranked_api_evidence() -> None:
+    missing = _row("missing")
+    missing.pop("ticket_count")
+    missing_page = _page(missing)
+    missing_result = _compare([missing], [missing_page], mode="api-page")
+    assert missing_result["status"] == "INDETERMINATE"
+    assert missing_result["comparisons"]["api_page"]["invalid_api_rows"][0]["reason"] == (
+        "MISSING_TICKET_COUNT_FIELD"
+    )
+
+    complete_unranked = _row("missing-evidence", successes=0, evaluated=0, rank=None, rate=None)
+    complete_unranked["ticket_count"] = None
+    missing_unranked_evidence = dict(complete_unranked)
+    missing_unranked_evidence.pop("evaluated")
+    missing_evidence_result = _compare(
+        [missing_unranked_evidence], [_identified_page(complete_unranked)], mode="api-page"
+    )
+    assert missing_evidence_result["status"] == "INDETERMINATE"
+    assert missing_evidence_result["comparisons"]["api_page"]["invalid_api_rows"][0]["reason"] == (
+        "NULL_TICKET_COUNT_MISSING_UNRANKED_EVIDENCE"
+    )
+
+    for overrides in ({"rank": 1}, {"evaluated": 1}, {"rate": 0.2}):
+        ranked = _row("ranked", successes=0, evaluated=0, rank=None, rate=None)
+        ranked["ticket_count"] = None
+        ranked.update(overrides)
+        result = _compare([ranked], [_identified_page(ranked)], mode="api-page")
+        assert result["status"] == "INDETERMINATE"
+        assert result["comparisons"]["api_page"]["invalid_api_rows"][0]["reason"] == (
+            "NULL_TICKET_COUNT_NOT_UNRANKED"
+        )
+
+
+def test_null_ticket_count_rejects_weak_or_unknown_source_identity() -> None:
+    api = _row("alpha", successes=0, evaluated=0, rank=None, rate=None)
+    api["ticket_count"] = None
+    weak_page = _page(api)
+    result = _compare([api], [weak_page], mode="api-page")
+    assert result["status"] == "INDETERMINATE"
+    assert result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 0
+
+    complete_page_without_ticket_state = _identified_page(api)
+    complete_page_without_ticket_state.pop("ticket_count_state")
+    missing_state = _compare([api], [complete_page_without_ticket_state], mode="api-page")
+    assert missing_state["status"] == "INDETERMINATE"
+    assert missing_state["comparisons"]["api_page"]["one_to_one_identity_matches"] == 0
+
+
+def test_zero_ticket_count_is_not_treated_as_null_and_bool_is_invalid() -> None:
+    zero = _row("zero")
+    zero["ticket_count"] = 0
+    zero_page = _page(zero)
+    result = _compare([zero], [zero_page], mode="api-page")
+    assert result["status"] == "PASS"
+    assert result["comparisons"]["api_page"]["matched_explicit_null_ticket_rows"] == 0
+
+    boolean = _row("boolean")
+    boolean["ticket_count"] = True
+    invalid = _compare([boolean], [_page(boolean)], mode="api-page")
+    assert invalid["status"] == "INDETERMINATE"
+    assert invalid["comparisons"]["api_page"]["invalid_api_rows"][0]["reason"] == (
+        "INVALID_TICKET_COUNT"
+    )
+
+    positive = _row("positive")
+    unknown_page = _identified_page(
+        positive, ticket_count="UNKNOWN", ticket_count_state="UNKNOWN_VISIBLE"
+    )
+    unknown_source_result = _compare([positive], [unknown_page], mode="api-page")
+    assert unknown_source_result["status"] == "INDETERMINATE"
+    assert unknown_source_result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 0
+
+
+def test_null_ticket_page_wrong_window_is_rejected() -> None:
+    api = _row("alpha", lottery="BIG_LOTTO", successes=0, evaluated=0, rank=None, rate=None)
+    api["ticket_count"] = None
+    page = _identified_page(api, window="RECENT_50")
+    with pytest.raises(parity.InputError, match="page row 0 has window outside requested scope"):
+        _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+
+
+def test_null_ticket_rows_with_same_name_across_runs_match_by_complete_identity() -> None:
+    unranked = _row("alpha", run_id="run-null", successes=0, evaluated=0, rank=None, rate=None)
+    unranked["ticket_count"] = None
+    ranked = _row("alpha", run_id="run-positive", name="Strategy alpha")
+    rows = [unranked, ranked]
+    pages = [_identified_page(unranked), _identified_page(ranked)]
+    result = _compare(rows, pages, mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "PASS"
+    assert comparison["one_to_one_identity_matches"] == 2
+    assert comparison["matched_explicit_null_ticket_rows"] == 1
 
 
 def test_empty_scope_is_indeterminate_not_vacuously_passed() -> None:

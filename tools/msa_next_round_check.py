@@ -633,6 +633,8 @@ def check_batch(
         ):
             if key in job:
                 argv.extend((option, str(job[key])))
+        if "output_root" in job:
+            argv.extend(("--output-root", str(ROOT / job["output_root"])))
         argv.append("--check-only")
         guard_run = subprocess.run(
             argv,

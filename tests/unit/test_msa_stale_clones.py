@@ -51,6 +51,7 @@ def _fake_external_commands(
     open_paths: set[str] | None = None,
     unknown_paths: set[str] | None = None,
     pr_bodies: list[str] | None = None,
+    pr_result: subprocess.CompletedProcess[str] | None = None,
 ) -> sweep.LsofExecutor:
     opened: set[str] = open_paths if open_paths is not None else set()
     unknown: set[str] = unknown_paths if unknown_paths is not None else set()
@@ -66,7 +67,30 @@ def _fake_external_commands(
     ) -> subprocess.CompletedProcess[str]:
         del capture_output, text, check, timeout
         if args[0] == "gh":
-            rows = [{"number": index + 1, "body": body} for index, body in enumerate(bodies)]
+            assert args == [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--json",
+                "number,headRefName,title,body",
+                "--limit",
+                "1000",
+            ]
+            if pr_result is not None:
+                return subprocess.CompletedProcess(
+                    args, pr_result.returncode, pr_result.stdout, pr_result.stderr
+                )
+            rows = [
+                {
+                    "number": index + 1,
+                    "headRefName": f"synthetic-branch-{index + 1}",
+                    "title": f"Synthetic pull request {index + 1}",
+                    "body": body,
+                }
+                for index, body in enumerate(bodies)
+            ]
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
         raise AssertionError(f"unexpected external command: {args}")
 
@@ -204,14 +228,10 @@ def test_lsof_status_can_match_open_paths_beneath_a_directory(tmp_path: Path) ->
         args: list[str], *, capture_output: bool, text: bool, check: bool, timeout: float
     ) -> subprocess.CompletedProcess[str]:
         del capture_output, text, check, timeout
-        output = _valid_lsof_output(
-            output_dir, opened_paths={str(opened_file)}
-        )
+        output = _valid_lsof_output(output_dir, opened_paths={str(opened_file)})
         return subprocess.CompletedProcess(args, 0, output, "")
 
-    observed = sweep.lsof_status(
-        [target], output_dir, executor=fake_run, match_descendants=True
-    )
+    observed = sweep.lsof_status([target], output_dir, executor=fake_run, match_descendants=True)
 
     assert observed == {target: (True, "413")}
 
@@ -331,9 +351,7 @@ def _run(
     now: datetime = NOW,
     lsof_executor: sweep.LsofExecutor,
 ) -> sweep.ScanSummary:
-    return sweep.scan_and_write(
-        project, out, min_bytes=100, now=now, lsof_executor=lsof_executor
-    )
+    return sweep.scan_and_write(project, out, min_bytes=100, now=now, lsof_executor=lsof_executor)
 
 
 def test_non_sqlite_large_file_is_not_listed(
@@ -425,6 +443,169 @@ def test_each_file_and_review_retention_condition_is_reported(
     assert str(database) not in summary.list_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("field_name", ["headRefName", "title", "body"])
+def test_open_pr_reference_matching_ignores_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field_name: str
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    reference = {
+        "number": 1,
+        "headRefName": "unrelated-branch",
+        "title": "Unrelated pull request",
+        "body": "Unrelated description",
+    }
+    reference[field_name] = "Investigate WORKING-COPY"
+    lsof_executor = _fake_external_commands(
+        monkeypatch,
+        output_dir,
+        pr_result=subprocess.CompletedProcess([], 0, json.dumps([reference]), ""),
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    assert summary.deletable_clone_count == 0
+    assert "開放 PR 說明" in summary.report_path.read_text(encoding="utf-8")
+    assert str(database) not in summary.list_path.read_text(encoding="utf-8")
+
+
+def test_open_pr_query_at_limit_is_incomplete_and_retains_clones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    rows = [
+        {
+            "number": index + 1,
+            "headRefName": f"branch-{index + 1}",
+            "title": f"Pull request {index + 1}",
+            "body": "No clone reference",
+        }
+        for index in range(1000)
+    ]
+    lsof_executor = _fake_external_commands(
+        monkeypatch,
+        output_dir,
+        pr_result=subprocess.CompletedProcess([], 0, json.dumps(rows), ""),
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    report = summary.report_path.read_text(encoding="utf-8")
+    assert summary.deletable_clone_count == 0
+    assert "達上限 1000 筆" in report
+    assert "結果可能截斷" in report
+    assert str(database) not in summary.list_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("rows", "reason"),
+    [
+        ([{"number": 1, "headRefName": "branch", "title": "title"}], "body"),
+        (
+            [{"number": 1, "headRefName": "branch", "title": 7, "body": "body"}],
+            "title",
+        ),
+        (
+            [{"number": 1, "headRefName": "branch", "title": "title", "body": None}],
+            "body",
+        ),
+        (
+            [{"number": 1, "headRefName": 42, "title": "title", "body": "body"}],
+            "headRefName",
+        ),
+        ([{"number": "1", "headRefName": "branch", "title": "title", "body": "body"}], "number"),
+    ],
+)
+def test_open_pr_required_fields_must_be_complete_strings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rows: list[dict[str, object]],
+    reason: str,
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    lsof_executor = _fake_external_commands(
+        monkeypatch,
+        output_dir,
+        pr_result=subprocess.CompletedProcess([], 0, json.dumps(rows), ""),
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    report = summary.report_path.read_text(encoding="utf-8")
+    assert summary.deletable_clone_count == 0
+    assert reason in report
+    assert "引用覆蓋不完整" in report
+    assert str(database) not in summary.list_path.read_text(encoding="utf-8")
+
+
+def test_invalid_open_pr_json_retains_clones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    lsof_executor = _fake_external_commands(
+        monkeypatch,
+        output_dir,
+        pr_result=subprocess.CompletedProcess([], 0, "{not-json", ""),
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    report = summary.report_path.read_text(encoding="utf-8")
+    assert summary.deletable_clone_count == 0
+    assert "開放 PR 回傳 JSON 無效" in report
+    assert str(database) not in summary.list_path.read_text(encoding="utf-8")
+
+
+def test_failed_open_pr_query_retains_clones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    lsof_executor = _fake_external_commands(
+        monkeypatch,
+        output_dir,
+        pr_result=subprocess.CompletedProcess([], 1, "", "synthetic gh failure"),
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    report = summary.report_path.read_text(encoding="utf-8")
+    assert summary.deletable_clone_count == 0
+    assert "無法查詢開放 PR" in report
+    assert "引用覆蓋不完整" in report
+    assert str(database) not in summary.list_path.read_text(encoding="utf-8")
+
+
+def test_complete_open_pr_listing_without_reference_allows_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, scratch = _project(tmp_path)
+    database = scratch / "working-copy" / "formal-clone.sqlite3"
+    _make_sqlite(database)
+    output_dir = scratch / "out"
+    lsof_executor = _fake_external_commands(
+        monkeypatch, output_dir, pr_bodies=["Unrelated maintenance task"]
+    )
+
+    summary = _run(project, output_dir, lsof_executor=lsof_executor)
+
+    assert summary.deletable_clone_count == 1
+    assert str(database) in summary.list_path.read_text(encoding="utf-8")
+
+
 def test_all_versions_are_listed_only_when_the_whole_group_is_deletable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -437,9 +618,7 @@ def test_all_versions_are_listed_only_when_the_whole_group_is_deletable(
     wal.write_bytes(b"open wal")
     os.utime(wal, ns=(OLD_NS, OLD_NS))
     output_dir = scratch / "out"
-    lsof_executor = _fake_external_commands(
-        monkeypatch, output_dir, open_paths={str(wal)}
-    )
+    lsof_executor = _fake_external_commands(monkeypatch, output_dir, open_paths={str(wal)})
 
     summary = _run(project, output_dir, lsof_executor=lsof_executor)
 
@@ -466,9 +645,7 @@ def test_unknown_sidecar_keeps_every_version_out_of_candidate_list(
     sidecar.write_bytes(b"synthetic sidecar")
     os.utime(sidecar, ns=(OLD_NS, OLD_NS))
     output_dir = scratch / "out"
-    lsof_executor = _fake_external_commands(
-        monkeypatch, output_dir, unknown_paths={str(sidecar)}
-    )
+    lsof_executor = _fake_external_commands(monkeypatch, output_dir, unknown_paths={str(sidecar)})
 
     summary = _run(project, output_dir, lsof_executor=lsof_executor)
     assert summary.group_count == 1

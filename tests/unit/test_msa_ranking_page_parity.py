@@ -57,8 +57,16 @@ def _row(
 def _page(row: JsonObject, **overrides: Any) -> JsonObject:
     result: JsonObject = {
         "strategy": f"{row['strategy_name']} ({row['strategy_id']})",
+        "strategy_version": row["strategy_version"],
+        "execution_version": row["execution_version"],
+        "dataset_identity": row["dataset_identity"],
+        "run_id": row["run_id"],
+        "scope_status": row["scope_status"],
         "ticket_count": (
             "UNKNOWN" if row.get("ticket_count") is None else str(row["ticket_count"])
+        ),
+        "ticket_count_state": (
+            "UNKNOWN_VISIBLE" if row.get("ticket_count") is None else "VALUE_VISIBLE"
         ),
         "rank": str(row["rank"]) if row["rank"] is not None else "—",
         "success": (
@@ -94,6 +102,51 @@ def _identified_page(row: JsonObject, **overrides: Any) -> JsonObject:
     return result
 
 
+def _weak_page(row: JsonObject) -> JsonObject:
+    result = _page(row)
+    for field in (
+        "strategy_version",
+        "execution_version",
+        "dataset_identity",
+        "run_id",
+        "scope_status",
+        "ticket_count_state",
+    ):
+        result.pop(field)
+    return result
+
+
+def _page_envelope(
+    page_rows: list[JsonObject], lottery: str, window: str, **overrides: Any
+) -> JsonObject:
+    result: JsonObject = {
+        "status": "PASS",
+        "lottery_type": lottery,
+        "window": window,
+        "requested_scope": {"lottery_type": lottery, "window": window},
+        "filters": {
+            "selected_lottery": lottery,
+            "selected_window": window,
+            "ticket_count_filter": "ALL",
+            "all_ticket_counts": True,
+            "original_visibility": "SHOWN",
+        },
+        "items": page_rows,
+        "issues": [],
+        "truncation": {
+            "dom_rows": len(page_rows),
+            "visible_rows": len(page_rows),
+            "captured_rows": len(page_rows),
+            "hidden_rows": 0,
+            "pagination_controls": 0,
+            "server_side_completeness": "UNKNOWN",
+            "viewport_scrolled": False,
+        },
+    }
+    result.update(overrides)
+    return result
+
+
 def _compare(
     api_rows: list[JsonObject],
     page_rows: list[JsonObject],
@@ -102,12 +155,17 @@ def _compare(
     lottery: str = "DAILY_539",
     window: str = "FULL",
     mode: str = "all",
+    page_input: object | None = None,
+    envelope: bool = True,
 ) -> JsonObject:
     actual_snapshot = api_rows if snapshot_rows is None else snapshot_rows
+    actual_page: object = page_input
+    if page_input is None:
+        actual_page = _page_envelope(page_rows, lottery, window) if envelope else page_rows
     return parity.compare_files(
         {"rankings": {f"{lottery}/{window}": actual_snapshot}},
         {"lottery_type": lottery, "window": window, "items": api_rows},
-        page_rows,
+        actual_page,
         lottery,
         window,
         mode,
@@ -122,12 +180,13 @@ def test_unique_identity_passes_all_three_sources() -> None:
     assert result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 1
 
 
-def test_same_display_identity_with_multiple_versions_is_ambiguous() -> None:
+def test_same_display_identity_with_complete_identity_matches_exact_versions() -> None:
     first = _row("alpha", version="v1", run_id="run-v1")
     second = _row("alpha", version="v2", run_id="run-v2")
     result = _compare([first, second], [_page(first), _page(second)], mode="api-page")
-    assert result["status"] == "INDETERMINATE"
-    assert result["comparisons"]["api_page"]["ambiguous_page_rows"] == 2
+    assert result["status"] == "PASS"
+    assert result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 2
+    assert result["comparisons"]["api_page"]["ambiguous_page_rows"] == 0
     assert result["comparisons"]["api_page"]["unmatched_api_rows"] == 0
 
 
@@ -271,7 +330,7 @@ def test_null_ticket_count_does_not_accept_missing_or_ranked_api_evidence() -> N
 def test_null_ticket_count_rejects_weak_or_unknown_source_identity() -> None:
     api = _row("alpha", successes=0, evaluated=0, rank=None, rate=None)
     api["ticket_count"] = None
-    weak_page = _page(api)
+    weak_page = _weak_page(api)
     result = _compare([api], [weak_page], mode="api-page")
     assert result["status"] == "INDETERMINATE"
     assert result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 0
@@ -308,12 +367,197 @@ def test_zero_ticket_count_is_not_treated_as_null_and_bool_is_invalid() -> None:
     assert unknown_source_result["comparisons"]["api_page"]["one_to_one_identity_matches"] == 0
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("execution_version", "UNKNOWN", "UNKNOWN_EXECUTION_VERSION"),
+        ("dataset_identity", "   ", "INVALID_OR_MISSING_DATASET_IDENTITY"),
+        ("strategy_version", None, "INVALID_OR_MISSING_STRATEGY_VERSION"),
+    ],
+)
+def test_unknown_or_blank_required_api_identity_is_isolated(
+    field: str, value: object, reason: str
+) -> None:
+    api = _row("alpha")
+    api[field] = value
+    result = _compare([api], [_page(api)], mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert comparison["invalid_api_rows"][0]["reason"] == reason
+
+
+def test_page_display_label_without_complete_identity_is_not_a_match() -> None:
+    api = _row("alpha")
+    result = _compare([api], [_weak_page(api)], mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert comparison["one_to_one_identity_matches"] == 0
+    assert comparison["invalid_page_rows"][0]["reason"] == (
+        "MISSING_PAGE_IDENTITY_STRATEGY_VERSION"
+    )
+
+
+def test_page_unknown_execution_version_is_not_matched_to_an_api_run() -> None:
+    api = _row("alpha")
+    page = _identified_page(api, execution_version="UNKNOWN")
+    result = _compare([api], [page], mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert comparison["one_to_one_identity_matches"] == 0
+    assert comparison["invalid_page_rows"][0]["reason"] == ("UNKNOWN_PAGE_EXECUTION_VERSION")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_reason"),
+    [
+        ("status", "PAGE_CAPTURE_STATUS_NOT_PASS"),
+        ("reported_issue", "PAGE_CAPTURE_REPORTED_ISSUES"),
+        ("scope", "PAGE_REQUESTED_SCOPE_MISMATCH"),
+        ("ticket_filter", "PAGE_TICKET_FILTER_NOT_ALL"),
+        ("originals_hidden", "PAGE_ORIGINALS_NOT_SHOWN"),
+        ("hidden_row", "PAGE_ROWS_HIDDEN_OR_TRUNCATED"),
+        ("pagination", "PAGE_PAGINATION_PRESENT"),
+        ("truncated", "PAGE_ROWS_HIDDEN_OR_TRUNCATED"),
+    ],
+)
+def test_incomplete_page_capture_never_passes(scenario: str, expected_reason: str) -> None:
+    api = _row("alpha")
+    page = _page(api)
+    envelope = _page_envelope([page], "DAILY_539", "FULL")
+    if scenario == "status":
+        envelope["status"] = "INDETERMINATE"
+    elif scenario == "reported_issue":
+        envelope["issues"] = [{"code": "PAGE_LOADING"}]
+    elif scenario == "scope":
+        envelope["requested_scope"]["window"] = "RECENT_50"
+    elif scenario == "ticket_filter":
+        envelope["filters"]["ticket_count_filter"] = "1"
+    elif scenario == "originals_hidden":
+        envelope["filters"]["original_visibility"] = "HIDDEN"
+    elif scenario == "hidden_row":
+        envelope["truncation"]["hidden_rows"] = 1
+    elif scenario == "pagination":
+        envelope["truncation"]["pagination_controls"] = 1
+    elif scenario == "truncated":
+        envelope["truncation"]["captured_rows"] = 0
+
+    result = _compare([api], [page], mode="api-page", page_input=envelope)
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert result["page_capture"]["status"] == "PARTIAL_OR_UNVERIFIED"
+    assert any(item["reason"] == expected_reason for item in result["page_capture"]["issues"])
+    assert comparison["one_to_one_identity_matches"] == 1
+
+
+def test_legacy_page_rows_remain_readable_but_cannot_claim_complete_pass() -> None:
+    api = _row("alpha")
+    result = _compare([api], [_page(api)], mode="api-page", envelope=False)
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert result["page_capture"]["status"] == "UNVERIFIED"
+    assert comparison["one_to_one_identity_matches"] == 1
+    assert comparison["differences"][0]["reason"] == "PAGE_CAPTURE_ENVELOPE_MISSING"
+
+
+def test_not_applicable_original_toggle_depends_on_structural_rows() -> None:
+    api = _row("alpha")
+    page = _page(api)
+    no_toggle = _page_envelope([page], "DAILY_539", "FULL")
+    no_toggle["filters"]["original_visibility"] = "NOT_APPLICABLE"
+    ordinary = _compare([api], [page], mode="api-page", page_input=no_toggle)
+    assert ordinary["status"] == "PASS"
+
+    structural_original = _row("alpha")
+    structural_original["structural_parent_id"] = "alpha-structural"
+    structural_page = _page(structural_original)
+    no_toggle_with_original = _page_envelope([structural_page], "DAILY_539", "FULL")
+    no_toggle_with_original["filters"]["original_visibility"] = "NOT_APPLICABLE"
+    partial = _compare(
+        [structural_original],
+        [structural_page],
+        mode="api-page",
+        page_input=no_toggle_with_original,
+    )
+    assert partial["status"] == "INDETERMINATE"
+    assert any(
+        item["reason"] == "PAGE_ORIGINALS_NOT_SHOWN" for item in partial["page_capture"]["issues"]
+    )
+
+
+def test_page_capture_envelope_requires_items_array() -> None:
+    api = _row("alpha")
+    envelope = _page_envelope([], "DAILY_539", "FULL")
+    envelope.pop("items")
+    result = _compare([api], [], mode="api-page", page_input=envelope)
+    assert result["status"] == "INDETERMINATE"
+    assert result["page_capture"]["issues"][0]["reason"] == ("PAGE_ITEMS_MISSING_OR_INVALID")
+
+
+def test_known_metric_mismatch_survives_partial_capture_diagnostics() -> None:
+    api = _row("alpha")
+    page = _page(api, delta="9.00 pp")
+    envelope = _page_envelope(
+        [page], "DAILY_539", "FULL", status="INDETERMINATE", issues=[{"code": "PAGE_LOADING"}]
+    )
+    result = _compare([api], [page], mode="api-page", page_input=envelope)
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "FAIL"
+    assert any(
+        item.get("field") == "delta" and item["reason"] == "PAGE_METRIC_MISMATCH"
+        for item in comparison["differences"]
+    )
+    assert any(
+        item["reason"] == "PAGE_CAPTURE_STATUS_NOT_PASS" for item in comparison["differences"]
+    )
+
+
+def test_big_lotto_gains_use_percentage_points_and_preserve_nulls() -> None:
+    api = _row(
+        "alpha",
+        lottery="BIG_LOTTO",
+        rate=0.25,
+        baseline=0.1,
+        delta=0.0,
+        structural_gain=0.02,
+        predictive_gain=-0.005,
+    )
+    page = _identified_page(
+        api,
+        rate="25.00%",
+        baseline="10.00%",
+        delta="0.00 pp",
+        structuralGain="2.00 pp",
+        predictiveGain="-0.50 pp",
+    )
+    result = _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+    assert result["status"] == "PASS"
+
+    wrong_unit = dict(page, structuralGain="2.00%")
+    mismatch = _compare([api], [wrong_unit], lottery="BIG_LOTTO", mode="api-page")
+    assert mismatch["status"] == "FAIL"
+    assert any(
+        item.get("field") == "structural_gain"
+        for item in mismatch["comparisons"]["api_page"]["differences"]
+    )
+
+
+def test_null_big_lotto_gain_remains_unknown_not_zero() -> None:
+    api = _row("alpha", lottery="BIG_LOTTO", structural_gain=0.0, predictive_gain=None)
+    page = _identified_page(api, structuralGain="0.00 pp", predictiveGain="UNKNOWN")
+    result = _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+    assert result["status"] == "PASS"
+
+
 def test_null_ticket_page_wrong_window_is_rejected() -> None:
     api = _row("alpha", lottery="BIG_LOTTO", successes=0, evaluated=0, rank=None, rate=None)
     api["ticket_count"] = None
     page = _identified_page(api, window="RECENT_50")
-    with pytest.raises(parity.InputError, match="page row 0 has window outside requested scope"):
-        _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+    result = _compare([api], [page], lottery="BIG_LOTTO", mode="api-page")
+    comparison = result["comparisons"]["api_page"]
+    assert result["status"] == "INDETERMINATE"
+    assert comparison["invalid_page_rows"] == [
+        {"row": 0, "reason": "PAGE_ROW_WINDOW_SCOPE_MISMATCH"}
+    ]
 
 
 def test_null_ticket_rows_with_same_name_across_runs_match_by_complete_identity() -> None:
@@ -403,7 +647,7 @@ def test_cli_reads_explicit_files_and_reports_machine_readable_status(
     files: dict[str, object] = {
         "snapshot.json": {"rankings": {"DAILY_539/FULL": [api]}},
         "api.json": {"lottery_type": "DAILY_539", "window": "FULL", "items": [api]},
-        "page.json": [_page(api)],
+        "page.json": _page_envelope([_page(api)], "DAILY_539", "FULL"),
     }
     paths: dict[str, Path] = {}
     for name, value in files.items():

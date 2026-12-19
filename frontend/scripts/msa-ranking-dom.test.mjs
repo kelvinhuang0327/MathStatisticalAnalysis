@@ -53,6 +53,15 @@ async function mountPanel(rows) {
   return wrapper
 }
 
+function setRankColumn(wrapper, heading, markup, rowIndex = 0) {
+  const rankHeader = wrapper.findAll('thead th').find(header => ['排名', '同組排名'].includes(header.text()))
+  const rankCell = wrapper.findAll('tbody tr')[rowIndex].element.children[0]
+  rankHeader.element.textContent = heading
+  rankCell.setAttribute('data-testid', 'ranking-cell')
+  rankCell.innerHTML = markup
+  return rankCell
+}
+
 afterEach(() => {
   mounted.splice(0).forEach(wrapper => wrapper.unmount())
   document.body.replaceChildren()
@@ -194,4 +203,90 @@ it('is independently serializable and remains explicit when requested scope is a
   expect(missingRequest.status).toBe('INDETERMINATE')
   expect(missingRequest.issues).toContainEqual({ code: 'REQUEST_SCOPE_REQUIRED' })
   expect(missingRequest.items).toHaveLength(1)
+})
+
+it('captures the visible rank without joining the cohort-size annotation', async () => {
+  const wrapper = await mountPanel([baseRow()])
+  setRankColumn(wrapper, '同組排名', '<span>1</span><br><small data-testid="ranking-cohort-size">第 1 名／組內 1 項</small>')
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('1')
+  expect(captured.items[0].rank).not.toContain('組內')
+})
+
+it('strips only the four explicit cohort explanations when their rank agrees', async () => {
+  const rows = [
+    baseRow({ run_id: 'single' }),
+    baseRow({ run_id: 'cohort', rank: 2 }),
+    baseRow({ run_id: 'unknown-cohort', rank: 3 }),
+    baseRow({ run_id: 'unranked', rank: null }),
+  ]
+  const wrapper = await mountPanel(rows)
+  setRankColumn(wrapper, '同組排名', '<span>1</span><br><small data-testid="ranking-cohort-size">單一策略，無同組比較</small>', 0)
+  setRankColumn(wrapper, '同組排名', '<span>2</span><br><small data-testid="ranking-cohort-size">第 2 名／同組共 12 個策略</small>', 1)
+  setRankColumn(wrapper, '同組排名', '<span>3</span><br><small data-testid="ranking-cohort-size">第 3 名；比較組未知</small>', 2)
+  setRankColumn(wrapper, '同組排名', '<span>—</span><br><small data-testid="ranking-cohort-size">未排名</small>', 3)
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items.map(item => item.rank)).toEqual(['1', '2', '3', '—'])
+  expect(captured.issues).not.toContainEqual(expect.objectContaining({ code: 'RANK_ANNOTATION_AMBIGUOUS' }))
+})
+
+it('keeps the visible unranked marker and the legacy English rank heading', async () => {
+  const wrapper = await mountPanel([baseRow({ rank: null })])
+  setRankColumn(wrapper, '同組排名', '<span>—</span>')
+  const unranked = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+  expect(unranked.items[0].rank).toBe('—')
+
+  const rankHeader = wrapper.findAll('thead th').find(header => header.text() === '同組排名')
+  rankHeader.element.textContent = 'Rank'
+  wrapper.get('tbody tr').element.children[0].textContent = '1'
+  const english = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+  expect(english.items[0].rank).toBe('1')
+})
+
+it('preserves ambiguous rank annotation text and reports it instead of choosing a number', async () => {
+  const wrapper = await mountPanel([baseRow()])
+  setRankColumn(wrapper, '同組排名', '<span>1</span><span>2</span><br><small data-testid="ranking-cohort-size">第 1 名／組內 2 項</small>')
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('12 第 1 名／組內 2 項')
+  expect(captured.issues).toContainEqual({ code: 'RANK_ANNOTATION_AMBIGUOUS', row: 0 })
+})
+
+it('does not infer a rank when the annotated cell has no primary value', async () => {
+  const wrapper = await mountPanel([baseRow()])
+  setRankColumn(wrapper, '同組排名', '<br><small data-testid="ranking-cohort-size">第 1 名／組內 1 項</small>')
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('第 1 名／組內 1 項')
+  expect(captured.issues).toContainEqual({ code: 'RANK_ANNOTATION_AMBIGUOUS', row: 0 })
+})
+
+it('preserves a rank whose annotated position conflicts instead of correcting it', async () => {
+  const wrapper = await mountPanel([baseRow({ rank: 2 })])
+  setRankColumn(wrapper, '同組排名', '<span>2</span><br><small data-testid="ranking-cohort-size">第 3 名；比較組未知</small>')
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('2 第 3 名；比較組未知')
+  expect(captured.issues).toContainEqual({ code: 'RANK_ANNOTATION_AMBIGUOUS', row: 0 })
+})
+
+it('keeps values from duplicate rank columns visible without selecting the first', async () => {
+  const wrapper = await mountPanel([baseRow()])
+  const headerRow = wrapper.find('thead tr').element
+  const duplicateHeader = document.createElement('th')
+  duplicateHeader.textContent = '同組排名'
+  headerRow.appendChild(duplicateHeader)
+  wrapper.get('tbody tr').element.insertAdjacentHTML('beforeend', '<td>2</td>')
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('1 | 2')
+  expect(captured.issues).toContainEqual({ code: 'HEADER_CONFLICT', field: 'rank' })
 })

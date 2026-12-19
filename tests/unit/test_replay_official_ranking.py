@@ -711,7 +711,7 @@ def test_aggregate_ranks_rows_only_with_the_same_evaluated_target_set():
 def test_numeric_draw_tiebreak_at_recent_window_boundary():
     tied = [RankingPeriod(i, "2024-01-01", "EVALUATED", i == "31", 1) for i in ("9", "10", "31")]
     later = [
-        RankingPeriod(f"later-{i}", f"2024-02-{i:02}", "EVALUATED", False, 1) for i in range(1, 50)
+        RankingPeriod(str(100 + i), f"2024-02-{i:02}", "EVALUATED", False, 1) for i in range(1, 50)
     ]
     result = summarize_periods("BIG_LOTTO", list(reversed(tied + later)), "RECENT_50")
     assert [i for i in result["target_ids"] if i in ("9", "10", "31")] == ["31"]
@@ -720,8 +720,8 @@ def test_numeric_draw_tiebreak_at_recent_window_boundary():
 
 def test_draw_order_dates_leading_zero_and_non_ascii_or_nonnumeric():
     ids = ["x", "10", "09", "9", "31", "\uff19", "A"]
-    periods = [RankingPeriod(i, "2024-01-01", "EVALUATED", False, 1) for i in ids]
-    periods += [RankingPeriod("0", "2024-01-02", "EVALUATED", False, 1)]
+    periods = [RankingPeriod(i, "2024-01-01", "UNKNOWN") for i in ids]
+    periods += [RankingPeriod("0", "2024-01-02", "UNKNOWN")]
     result = summarize_periods("BIG_LOTTO", periods, "FULL")
     assert result["target_ids"] == ["09", "9", "10", "31", "A", "x", "\uff19", "0"]
 
@@ -733,7 +733,7 @@ def _ranking_cell(
     tickets = [] if ticket_main is None else [(1, json.dumps(ticket_main), "[]")]
     return {
         "run_id": "r",
-        "target_draw_id": "1",
+        "target_draw_id": "103000081",
         "target_draw_date": "2026-01-01",
         "strategy_id": strategy_id,
         "strategy_version": "v1",
@@ -802,7 +802,7 @@ def test_aggregate_ranking_uses_exact_rate_then_strategy_id_for_real_cohort():
     targets = [
         {
             "run_id": "r",
-            "target_draw_id": "1",
+            "target_draw_id": "103000081",
             "target_draw_date": "2026-01-01",
             "main": "[1,2,3,4,5,6]",
             "special": "[7]",
@@ -872,7 +872,7 @@ def test_big_lotto_only_normalizes_ticket_order() -> None:
 def _big_lotto_target() -> JsonObject:
     return {
         "run_id": "r",
-        "target_draw_id": "1",
+        "target_draw_id": "103000081",
         "target_draw_date": "2026-01-01",
         "main": "[1,2,3,4,5,6]",
         "special": "[7]",
@@ -890,9 +890,9 @@ def test_verified_scoring_copy_preserves_ticket_positions_cost_and_evidence(
     seen: list[tuple[tuple[int, ...], ...]] = []
     exact = ranking.exact_portfolio_probability
 
-    def capture(tickets: tuple[tuple[int, ...], ...]) -> Fraction:
+    def capture(tickets: tuple[tuple[int, ...], ...], *, rule_o: bool) -> Fraction:
         seen.append(tickets)
-        return exact(tickets)
+        return exact(tickets, rule_o=rule_o)
 
     monkeypatch.setattr(ranking, "exact_portfolio_probability", capture)
 

@@ -95,7 +95,7 @@ def _insert_ranking_run(
     targets = [
         {
             "draw_number": draw_id,
-            "draw_date": (date(2026, 1, 1) + timedelta(days=int(draw_id) - 1)).isoformat(),
+            "draw_date": (date(2026, 1, 1) + timedelta(days=int(draw_id[-6:]) - 1)).isoformat(),
             "main_numbers": [1, 2, 3, 4, 5, 6],
             "special_numbers": [7],
             "source_identity": "dataset",
@@ -169,7 +169,7 @@ def _insert_ranking_cell(
     provenance: str | None = "VERIFIED",
 ) -> None:
     cell_id = f"{run_id}:{strategy_id}:{strategy_version}:{draw_id}"
-    draw_date = (date(2026, 1, 1) + timedelta(days=int(draw_id) - 1)).isoformat()
+    draw_date = (date(2026, 1, 1) + timedelta(days=int(draw_id[-6:]) - 1)).isoformat()
     ticket = [1, 2, 7, 8, 9, 10]
     payload: dict[str, Any] = {}
     if provenance is not None:
@@ -425,6 +425,34 @@ def _ranking_client(
     return TestClient(app)
 
 
+def test_official_ranking_api_selects_rule_by_target_within_one_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "era.sqlite3"
+    issues = ["103000080", "103000081"]
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(connection, "mixed", [("synthetic", "v1")], issues)
+        for issue in issues:
+            _insert_ranking_cell(connection, "mixed", "synthetic", "v1", issue)
+    client = _ranking_client(database, monkeypatch)
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+    assert response.status_code == 200
+    row, = response.json()["items"]
+    mean = (Fraction(4654, 249711) + Fraction(7729, 249711)) / 2
+    assert row["target_ids"] == issues
+    assert (row["successes"], row["evaluated"], row["missing"], row["rate"]) == (1, 2, 0, 0.5)
+    assert row["baseline"] == row["exact_expectation"] == float(mean)
+    assert row["structural_gain"] == 0
+    assert row["predictive_gain"] == row["delta"] == float(Fraction(1, 2) - mean)
+
+
 def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -435,6 +463,7 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
             "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
         )
         for lottery, run in [("BIG_LOTTO", "b"), ("POWER_LOTTO", "p"), ("DAILY_539", "d")]:
+            issue = "103000081" if lottery == "BIG_LOTTO" else "1"
             is_daily = lottery == "DAILY_539"
             is_power = lottery == "POWER_LOTTO"
             winning = [1, 2, 3, 4, 5] if is_daily else [1, 2, 3, 4, 5, 6]
@@ -464,11 +493,11 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
                                     "strategy_name": "Unregistered",
                                 }
                             ],
-                            "target_draw_ids": ["1"],
+                            "target_draw_ids": [issue],
                             "expected_cells": 1,
                             "targets": [
                                 {
-                                    "draw_number": "1",
+                                    "draw_number": issue,
                                     "draw_date": "2026-01-01",
                                     "main_numbers": winning,
                                     "special_numbers": [] if special is None else [special],
@@ -486,7 +515,7 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
                 (
                     run,
                     lottery,
-                    "1",
+                    issue,
                     "2026-01-01",
                     json.dumps(winning),
                     json.dumps([] if special is None else [special]),
@@ -516,7 +545,7 @@ def test_official_ranking_api_uses_saved_tickets_for_all_three_lotteries(
                     "v",
                     "e",
                     "d",
-                    "1",
+                    issue,
                     "2026-01-01",
                     "COMPLETE",
                     "result",
@@ -1112,7 +1141,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     database = tmp_path / "numeric-boundary.sqlite3"
     # This is the independent expected target table, deliberately in reverse order.
     target_table = [(str(i), "2024-01-01") for i in (9, 10, 31)] + [
-        (f"later-{i:02}", (date(2024, 1, 1) + timedelta(days=i)).isoformat()) for i in range(1, 50)
+        (str(100 + i), (date(2024, 1, 1) + timedelta(days=i)).isoformat()) for i in range(1, 50)
     ]
     with sqlite3.connect(database) as conn:
         conn.executescript(SCHEMA_SQL)
@@ -1166,7 +1195,7 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                 ticket = (
                     ([1, 2, 8, 9, 10] if draw_id == "31" else [1, 8, 9, 10, 11])
                     if daily
-                    else ([1, 2, 7, 8, 9, 10] if draw_id == "31" else [1, 8, 9, 10, 11, 12])
+                    else ([1, 2, 3, 8, 9, 10] if draw_id == "31" else [1, 8, 9, 10, 11, 12])
                 )
                 ident = lottery + draw_id
                 ticket_special = (7 if draw_id == "31" else 8) if lottery == "POWER_LOTTO" else None
@@ -1239,9 +1268,8 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     app.include_router(api_module.create_replay_backfill_router(store))
     client = TestClient(app)
     single_ticket_probability = Fraction(
-        sum(comb(6, matches) * comb(43, 6 - matches) * 43 for matches in (3, 4, 5, 6))
-        + comb(6, 2) * comb(43, 4) * 4,
-        comb(49, 6) * 43,
+        sum(comb(6, matches) * comb(43, 6 - matches) for matches in (3, 4, 5, 6)),
+        comb(49, 6),
     )
     numeric_key = ranking.ranking_target_sort_key
     results = {}
@@ -1443,7 +1471,7 @@ def test_manifest_expected_rows_keep_missing_failed_and_out_of_scope_distinct(
     assert (complete["evaluated"], complete["missing"], complete["rate"], complete["rank"]) == (
         2,
         0,
-        1.0,
+        0.0,  # Issue 1 and 2 precede the seventh prize.
         1,
     )
     with sqlite3.connect(database) as connection:
@@ -2277,16 +2305,15 @@ def test_default_official_ranking_excludes_unverifiable_versions_and_reports_rea
 def _write_one_ticket_expectation_cache(
     database: Path, numerator: str = "7729", denominator: str = "249711"
 ) -> None:
+    key = "[[0,43],[1,6]]"
+    pair = ranking_module.BigLottoExpectations(
+        Fraction(4654, 249711), Fraction(int(numerator), int(denominator))
+    )
     with sqlite3.connect(database) as connection:
+        connection.execute(ranking_module.EXACT_EXPECTATION_SCHEMA)
         connection.execute(
-            "CREATE TABLE exact_any_prize_expectation ("
-            "ticket_count INTEGER NOT NULL,geometry_key TEXT NOT NULL,"
-            "numerator TEXT NOT NULL,denominator TEXT NOT NULL,"
-            "PRIMARY KEY(ticket_count,geometry_key)) WITHOUT ROWID"
-        )
-        connection.execute(
-            "INSERT INTO exact_any_prize_expectation VALUES (1,'[[0,43],[1,6]]',?,?)",
-            (numerator, denominator),
+            "INSERT INTO exact_any_prize_expectation VALUES (1,?,?,?,?)",
+            (key, *pair.cache_values(1, key)),
         )
 
 
@@ -2304,7 +2331,9 @@ def test_official_ranking_response_is_identical_with_persistent_expectation_cach
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
+        return SimpleNamespace(
+            m3_plus=Fraction(4654, 249711), official_any_prize=Fraction(7729, 249711)
+        )
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2346,7 +2375,9 @@ def test_official_ranking_ignores_wrong_one_ticket_cache_value(
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
+        return SimpleNamespace(
+            m3_plus=Fraction(4654, 249711), official_any_prize=Fraction(7729, 249711)
+        )
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2358,7 +2389,7 @@ def test_official_ranking_ignores_wrong_one_ticket_cache_value(
         )
         assert response.status_code == 200, response.text
         row = response.json()["items"][0]
-        assert row["exact_expectation"] == pytest.approx(float(Fraction(7729, 249711)))
+        assert row["exact_expectation"] == pytest.approx(float(Fraction(4654, 249711)))
         assert calls == 1
     finally:
         ranking_module.configure_exact_expectation_cache(None)
@@ -2384,7 +2415,9 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
     def evaluate(*_args: object, **_kwargs: object) -> object:
         nonlocal calls
         calls += 1
-        return SimpleNamespace(official_any_prize=Fraction(7729, 249711))
+        return SimpleNamespace(
+            m3_plus=Fraction(4654, 249711), official_any_prize=Fraction(7729, 249711)
+        )
 
     monkeypatch.setattr(ranking_module, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking_module, "evaluate_portfolio", evaluate)
@@ -2396,7 +2429,7 @@ def test_official_ranking_ignores_cache_without_expected_table_schema(
         )
         assert response.status_code == 200, response.text
         assert response.json()["items"][0]["exact_expectation"] == pytest.approx(
-            float(Fraction(7729, 249711))
+            float(Fraction(4654, 249711))
         )
         assert calls == 1
     finally:

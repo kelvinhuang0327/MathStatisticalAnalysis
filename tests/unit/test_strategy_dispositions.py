@@ -57,7 +57,7 @@ def test_zero_gain_flag() -> None:
 def _cell(strategy_id: str, ticket: tuple[int, ...]) -> dict[str, object]:
     return {
         "run_id": "r",
-        "target_draw_id": "1",
+        "target_draw_id": "103000081",
         "target_draw_date": "2026-01-01",
         "strategy_id": strategy_id,
         "strategy_version": "v1",
@@ -78,7 +78,7 @@ def test_ranking_lists_a_duplicate_alias_once_and_without_rank(
     targets = [
         {
             "run_id": "r",
-            "target_draw_id": "1",
+            "target_draw_id": "103000081",
             "target_draw_date": "2026-01-01",
             "main": "[1,2,3,4,5,6]",
             "special": "[7]",

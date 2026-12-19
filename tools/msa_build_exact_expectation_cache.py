@@ -13,15 +13,14 @@ import sqlite3
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
 from time import perf_counter
 from typing import cast
 
 from lottolab.application import replay_official_ranking as ranking
 from lottolab.application.replay_official_ranking import (
-    EXACT_EXPECTATION_CACHE_DB_ENV,
-    _geometry_probability,
+    BigLottoExpectations,
+    compute_geometry_expectations,
     open_exact_expectation_cache_read_only,
     portfolio_geometry_key,
     portfolio_geometry_key_json,
@@ -34,19 +33,11 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 
 REPLAY_BACKFILL_DB_ENV = "LOTTOLAB_REPLAY_BACKFILL_DB"
 PROJECT_ROOT = canonical_project_root()
-EXACT_EXPECTATION_SCHEMA = """
-CREATE TABLE exact_any_prize_expectation (
-    ticket_count INTEGER NOT NULL,
-    geometry_key TEXT NOT NULL,
-    numerator TEXT NOT NULL,
-    denominator TEXT NOT NULL,
-    PRIMARY KEY(ticket_count,geometry_key)
-) WITHOUT ROWID
-"""
+EXACT_EXPECTATION_SCHEMA = ranking.EXACT_EXPECTATION_SCHEMA
 
 GeometryKey = tuple[tuple[int, int], ...]
 CacheKey = tuple[int, str]
-CacheValue = tuple[str, str]
+CacheValue = BigLottoExpectations
 
 
 @dataclass(frozen=True)
@@ -61,9 +52,13 @@ class CachePlan:
     output_key_count: int
     missing_keys: tuple[CacheKey, ...]
     seed_sample_count: int
-    measured_key_count: int
+    measured_rows: dict[CacheKey, CacheValue]
     seconds_per_key: float
     estimated_seconds: float
+
+    @property
+    def measured_key_count(self) -> int:
+        return len(self.measured_rows)
 
 
 def _open_read_only(database: Path) -> sqlite3.Connection:
@@ -99,8 +94,8 @@ def _read_cache_rows(database: Path) -> dict[CacheKey, CacheValue]:
     connection = open_exact_expectation_cache_read_only(database)
     rows: dict[CacheKey, CacheValue] = {}
     try:
-        for ticket_count, geometry_text, numerator, denominator in connection.execute(
-            "SELECT ticket_count,geometry_key,numerator,denominator "
+        for ticket_count, geometry_text, old, current, checksum in connection.execute(
+            "SELECT ticket_count,geometry_key,rule_o,current,checksum "
             "FROM exact_any_prize_expectation ORDER BY ticket_count,geometry_key"
         ):
             if type(ticket_count) is not int or ticket_count < 1:
@@ -109,12 +104,9 @@ def _read_cache_rows(database: Path) -> dict[CacheKey, CacheValue]:
             tickets = representative_tickets_from_geometry_key(geometry_key, ticket_count)
             if portfolio_geometry_key(tickets) != geometry_key:
                 raise ValueError("cache geometry_key does not round-trip")
-            if not isinstance(numerator, str) or not isinstance(denominator, str):
-                raise ValueError("cache numerator and denominator must be text")
-            probability = Fraction(int(numerator), int(denominator))
-            if not 0 <= probability <= 1:
-                raise ValueError("cached probability is outside [0, 1]")
-            rows[(ticket_count, geometry_text)] = (numerator, denominator)
+            rows[(ticket_count, geometry_text)] = BigLottoExpectations.from_cache(
+                ticket_count, geometry_text, old, current, checksum
+            )
     finally:
         connection.close()
     return rows
@@ -202,63 +194,32 @@ def _validate_output_path(
     return resolved
 
 
-def _exact_probability_without_persistent_cache(
-    key: GeometryKey, ticket_count: int
-) -> Fraction:
-    return _geometry_probability(key, ticket_count)
-
-
-def _verify_seed_sample(seed_rows: dict[CacheKey, CacheValue]) -> int:
-    if not seed_rows:
-        return 0
-    sample_size = min(len(seed_rows), max(20, (len(seed_rows) + 99) // 100))
-    samples = random.Random(0).sample(list(seed_rows.items()), sample_size)
-    previous_environment = os.environ.pop(EXACT_EXPECTATION_CACHE_DB_ENV, None)
-    ranking.configure_exact_expectation_cache(None)
-    ranking._geometry_probability.cache_clear()
-    try:
-        for (ticket_count, geometry_text), (numerator, denominator) in samples:
-            key = _decode_geometry_key(geometry_text)
-            stored = Fraction(int(numerator), int(denominator))
-            calculated = _exact_probability_without_persistent_cache(key, ticket_count)
-            if calculated != stored:
-                raise ValueError(
-                    "seed cache verification failed for "
-                    f"ticket_count={ticket_count}, geometry_key={geometry_text}"
-                )
-    finally:
-        if previous_environment is not None:
-            os.environ[EXACT_EXPECTATION_CACHE_DB_ENV] = previous_environment
-            ranking.configure_exact_expectation_cache(previous_environment)
-        ranking._geometry_probability.cache_clear()
+def _verify_sample(rows: dict[CacheKey, CacheValue], label: str) -> int:
+    """Verify both eras without consulting process memory or the configured SQLite cache."""
+    sample_size = min(len(rows), max(20, (len(rows) + 99) // 100))
+    samples = random.Random(0).sample(list(rows.items()), sample_size)
+    for (ticket_count, geometry_text), stored in samples:
+        key = _decode_geometry_key(geometry_text)
+        if compute_geometry_expectations(key, ticket_count) != stored:
+            raise ValueError(
+                f"{label} cache verification failed for "
+                f"ticket_count={ticket_count}, geometry_key={geometry_text}"
+            )
     return sample_size
 
 
 def _measure_missing_keys(
     geometries: dict[CacheKey, GeometryKey], missing_keys: tuple[CacheKey, ...]
-) -> tuple[int, float, float]:
-    candidates = missing_keys if missing_keys else tuple(sorted(geometries))
-    if not candidates:
-        return 0, 0.0, 0.0
-    sample_size = min(20, len(candidates))
-    sample = random.Random(1).sample(list(candidates), sample_size)
-    previous_environment = os.environ.pop(EXACT_EXPECTATION_CACHE_DB_ENV, None)
-    ranking.configure_exact_expectation_cache(None)
-    ranking._geometry_probability.cache_clear()
+) -> tuple[dict[CacheKey, CacheValue], float, float]:
+    if not missing_keys:
+        return {}, 0.0, 0.0
+    sample = random.Random(1).sample(missing_keys, min(20, len(missing_keys)))
     started = perf_counter()
-    try:
-        for ticket_count, geometry_text in sample:
-            _exact_probability_without_persistent_cache(
-                geometries[(ticket_count, geometry_text)], ticket_count
-            )
-        elapsed = perf_counter() - started
-    finally:
-        if previous_environment is not None:
-            os.environ[EXACT_EXPECTATION_CACHE_DB_ENV] = previous_environment
-            ranking.configure_exact_expectation_cache(previous_environment)
-        ranking._geometry_probability.cache_clear()
-    seconds_per_key = elapsed / sample_size
-    return sample_size, seconds_per_key, seconds_per_key * len(missing_keys)
+    measured = {
+        key: compute_geometry_expectations(geometries[key], key[0]) for key in sample
+    }
+    seconds_per_key = (perf_counter() - started) / len(sample)
+    return measured, seconds_per_key, seconds_per_key * (len(missing_keys) - len(sample))
 
 
 def prepare_plan(
@@ -278,13 +239,17 @@ def prepare_plan(
     )
     grid_count, geometries = _collect_source_geometries(source)
     seed_rows = {} if seed is None else _read_cache_rows(seed)
-    seed_sample_count = _verify_seed_sample(seed_rows)
     output_rows = _read_existing_output_rows(selected_output)
+    seed_sample_count = _verify_sample(seed_rows, "seed")
+    _verify_sample(output_rows, "output")
+    for key in seed_rows.keys() & output_rows.keys():
+        if seed_rows[key] != output_rows[key]:
+            raise ValueError("seed and output caches disagree")
     source_keys = set(geometries)
     seed_key_count = len(source_keys.intersection(seed_rows))
     output_key_count = len(source_keys.intersection(output_rows))
     missing = tuple(sorted(source_keys - seed_rows.keys() - output_rows.keys()))
-    measured_count, seconds_per_key, estimated = _measure_missing_keys(geometries, missing)
+    measured_rows, seconds_per_key, estimated = _measure_missing_keys(geometries, missing)
     return CachePlan(
         source_database=source,
         output_database=selected_output,
@@ -296,7 +261,7 @@ def prepare_plan(
         output_key_count=output_key_count,
         missing_keys=missing,
         seed_sample_count=seed_sample_count,
-        measured_key_count=measured_count,
+        measured_rows=measured_rows,
         seconds_per_key=seconds_per_key,
         estimated_seconds=estimated,
     )
@@ -344,20 +309,13 @@ def execute_plan(plan: CachePlan) -> int:
             cache_key = (ticket_count, geometry_text)
             if cache_key in output_keys:
                 continue
-            seed_value = plan.seed_rows.get(cache_key)
-            if seed_value is None:
-                probability = _exact_probability_without_persistent_cache(
-                    plan.geometries[cache_key], ticket_count
-                )
-                if not 0 <= probability <= 1:
-                    raise ValueError("calculated probability is outside [0, 1]")
-                numerator, denominator = str(probability.numerator), str(probability.denominator)
-            else:
-                numerator, denominator = seed_value
+            pair = plan.seed_rows.get(cache_key) or plan.measured_rows.get(cache_key)
+            if pair is None:
+                pair = compute_geometry_expectations(plan.geometries[cache_key], ticket_count)
             connection.execute(
                 "INSERT INTO exact_any_prize_expectation "
-                "(ticket_count,geometry_key,numerator,denominator) VALUES (?,?,?,?)",
-                (ticket_count, geometry_text, numerator, denominator),
+                "(ticket_count,geometry_key,rule_o,current,checksum) VALUES (?,?,?,?,?)",
+                (ticket_count, geometry_text, *pair.cache_values(ticket_count, geometry_text)),
             )
             output_keys.add(cache_key)
             pending += 1
@@ -376,7 +334,7 @@ def _print_plan(plan: CachePlan) -> None:
     print(f"不同鍵數: {len(plan.geometries)}")
     print(f"種子快取已有鍵數: {plan.seed_key_count}")
     print(f"輸出快取已有鍵數: {plan.output_key_count}")
-    print(f"尚需計算鍵數: {len(plan.missing_keys)}")
+    print(f"尚需計算鍵數: {len(plan.missing_keys) - plan.measured_key_count}")
     print(f"實測鍵數: {plan.measured_key_count}")
     print(f"每鍵估計秒數: {plan.seconds_per_key:.6f}")
     print(f"剩餘估計秒數: {plan.estimated_seconds:.1f}")

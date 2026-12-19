@@ -289,7 +289,7 @@ def test_all_two_ticket_overlaps() -> None:
 
 
 def test_missing_exact_and_other_lotteries() -> None:
-    p = ranking.RankingPeriod("1", "2026-01-01", "EVALUATED", True, 1)
+    p = ranking.RankingPeriod("103000081", "2026-01-01", "EVALUATED", True, 1)
     for lottery in ("BIG_LOTTO", "DAILY_539"):
         row = ranking.summarize_periods(lottery, [p], "FULL")
         assert (row["exact_expectation"], row["structural_gain"], row["predictive_gain"]) == (
@@ -323,7 +323,8 @@ def _hand_check_cells(
     tickets: tuple[tuple[tuple[int, ...], int | None], ...],
     draws: list[tuple[tuple[int, ...], tuple[int, ...]]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    start = date(2007, 1, 1)
+    # This helper checks the current-rule reference values on synthetic targets.
+    start = date(2015, 1, 1)
     targets: list[dict[str, Any]] = []
     cells: list[dict[str, Any]] = []
     saved = [
@@ -331,7 +332,7 @@ def _hand_check_cells(
         for position, (main, zone) in enumerate(tickets, start=1)
     ]
     for index, (winning_main, winning_special) in enumerate(draws):
-        draw_id = str(96000002 + index)
+        draw_id = str(104000001 + index)
         draw_date = (start + timedelta(days=index)).isoformat()
         targets.append(
             {

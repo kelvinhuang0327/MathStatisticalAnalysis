@@ -105,22 +105,36 @@ def _git_output(project_root: Path, *args: str) -> subprocess.CompletedProcess[s
 
 def collect_worktrees(project_root: Path) -> tuple[list[WorktreeState], bool]:
     """Find scratch-owning worktrees and whether each HEAD is in origin/main."""
-    listing = _git_output(project_root, "worktree", "list", "--porcelain")
-    if listing.returncode != 0:
+    try:
+        listing = _git_output(project_root, "worktree", "list", "--porcelain", "-z")
+    except (OSError, UnicodeError):
+        return [], False
+    if listing.returncode != 0 or not listing.stdout.endswith("\0\0"):
         return [], False
     main_result = _git_output(project_root, "rev-parse", "--verify", "origin/main^{commit}")
     main_head = main_result.stdout.strip() if main_result.returncode == 0 else ""
     worktrees: list[WorktreeState] = []
-    for block in listing.stdout.strip().split("\n\n"):
-        values: dict[str, str] = {}
-        for line in block.splitlines():
-            key, separator, value = line.partition(" ")
-            if separator:
-                values[key] = value
-        raw_path = values.get("worktree")
-        head = values.get("HEAD")
-        if raw_path is None or head is None:
+    inventory_known = bool(main_head)
+    for block in listing.stdout.removesuffix("\0\0").split("\0\0"):
+        fields = block.split("\0")
+        paths = [
+            field.removeprefix("worktree ") for field in fields if field.startswith("worktree ")
+        ]
+        heads = [field.removeprefix("HEAD ") for field in fields if field.startswith("HEAD ")]
+        if len(paths) != 1 or not Path(paths[0]).is_absolute() or "\n" in paths[0]:
+            # Text-mode subprocess output cannot distinguish CR from LF.
+            inventory_known = False
             continue
+        try:
+            worktree_path = Path(paths[0]).resolve(strict=True)
+        except (OSError, RuntimeError):
+            inventory_known = False
+            continue
+        if len(heads) != 1 or not heads[0].strip():
+            inventory_known = False
+            worktrees.append(WorktreeState(worktree_path, "", None, None))
+            continue
+        head = heads[0]
         merged: bool | None = None
         if main_head:
             ancestor = _git_output(
@@ -132,13 +146,12 @@ def collect_worktrees(project_root: Path) -> tuple[list[WorktreeState], bool]:
             )
             if ancestor.returncode in (0, 1):
                 merged = ancestor.returncode == 0
-        worktree_path = Path(raw_path).resolve()
         status = _git_output(worktree_path, "status", "--porcelain", "--untracked-files=normal")
         clean = status.returncode == 0 and not status.stdout.strip()
         if status.returncode != 0:
             clean = None
         worktrees.append(WorktreeState(worktree_path, head, merged, clean))
-    return worktrees, bool(main_head)
+    return worktrees, inventory_known
 
 
 def probe_active_processes(directory: Path) -> tuple[list[int] | None, str]:
@@ -327,11 +340,10 @@ def inspect_scratch(
                     exclusion_reasons.append("scan_incomplete")
                 if active_pids:
                     exclusion_reasons.append("active_process")
-                elif (
-                    active_pids is None
-                    or process_status != TRUSTED_NO_ACTIVE_PROCESSES
-                ):
+                elif active_pids is None or process_status != TRUSTED_NO_ACTIVE_PROCESSES:
                     exclusion_reasons.append("process_status_unknown")
+                if any(directory in registered.path.parents for registered in worktrees):
+                    exclusion_reasons.append("contains_registered_worktree")
                 if not worktree_inventory_known or worktree_status == "unknown":
                     exclusion_reasons.append("worktree_status_unknown")
                 elif worktree_status in {"unmerged", "dirty"}:

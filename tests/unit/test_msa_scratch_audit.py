@@ -80,9 +80,7 @@ def _install_lsof_result(
     )
 
     def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            ["lsof"], returncode, stdout=stdout, stderr=stderr
-        )
+        return subprocess.CompletedProcess(["lsof"], returncode, stdout=stdout, stderr=stderr)
 
     monkeypatch.setattr(msa_scratch_audit.subprocess, "run", fake_run)
 
@@ -394,8 +392,12 @@ def test_unreadable_manifest_directory_is_recorded_and_excluded(
     assert report["cleanup_candidates"] == []
 
 
+@pytest.mark.parametrize("nested", [False, True])
 def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    nested: bool,
 ) -> None:
     scratch = tmp_path / "scratch"
     fake_project = tmp_path / "project"
@@ -404,6 +406,8 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     db.parent.mkdir(parents=True)
     _sparse_file(db, 100)
     _sparse_file(scratch / "experiment-json" / "snapshot.db", 1049)
+    child = scratch / "experiment-json" / "nested"
+    child.mkdir()
     before = _snapshot(scratch)
 
     def fake_roots() -> tuple[Path, Path]:
@@ -414,11 +418,14 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     def no_active_processes(_directory: Path) -> tuple[list[int], str]:
         return [], msa_scratch_audit.TRUSTED_NO_ACTIVE_PROCESSES
 
-    def no_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
-        return [], True
+    def synthetic_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
+        trees = [msa_scratch_audit.WorktreeState(scratch.resolve(), "parent", True)]
+        if nested:
+            trees.append(msa_scratch_audit.WorktreeState(child.resolve(), "child", True))
+        return trees, True
 
     monkeypatch.setattr(msa_scratch_audit, "probe_active_processes", no_active_processes)
-    monkeypatch.setattr(msa_scratch_audit, "collect_worktrees", no_worktrees)
+    monkeypatch.setattr(msa_scratch_audit, "collect_worktrees", synthetic_worktrees)
 
     candidate_list = tmp_path / "candidate-list.txt"
     exit_code = msa_scratch_audit.main(
@@ -441,7 +448,7 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     assert report["merge_required_bytes"] == 200
     assert report["shortfall_bytes"] == 0
     assert report["oversized_subdirectory_count"] == 1
-    assert report["cleanup_candidate_count"] == 1
+    assert report["cleanup_candidate_count"] == int(not nested)
     assert report["merge_pending_manifest_count"] == 0
     assert report["manifest_scan_complete"] is True
     assert candidate_list.read_text(encoding="utf-8").splitlines() == report["cleanup_candidates"]
@@ -578,3 +585,68 @@ def test_real_tools_and_lottolab_scan_has_no_unprotected_named_copies() -> None:
     exit_code = msa_scratch_audit.main(["--check-code-copies", "--format", "json"])
 
     assert exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("merged", "clean"), [(True, True), (True, False), (False, True), (None, None)]
+)
+def test_strict_descendant_blocks_parent_for_any_worktree_state(
+    tmp_path: Path, merged: bool | None, clean: bool | None
+) -> None:
+    root = tmp_path.resolve() / "scratch"
+    independent = root / "experiment"
+    protected = root / "experiment-longer"
+    nested = protected / "some" / "levels" / "child"
+    _sparse_file(independent / "blob", 12)
+    _sparse_file(nested / "blob", 12)
+    (protected / "second").mkdir()
+    tree = msa_scratch_audit.WorktreeState
+
+    report = msa_scratch_audit.inspect_scratch(
+        root,
+        tmp_path / "synthetic.db",
+        10,
+        worktrees=[
+            tree(root, "outer", True),
+            tree(independent, "self", True),
+            tree(nested, "child", merged, clean),
+            tree(protected / "second", "other", merged, clean),
+        ],
+        process_probe=_trusted_clear,
+    )
+
+    by_name = {row["name"]: row for row in report["oversized_subdirectories"]}
+    assert by_name[protected.name]["cleanup_exclusion_reasons"] == ["contains_registered_worktree"]
+    assert report["cleanup_candidates"] == [str(independent)]
+
+
+@pytest.mark.parametrize("record", ["missing-head", "relative", "unresolvable", "incomplete"])
+def test_incomplete_git_inventory_withholds_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str
+) -> None:
+    scratch = tmp_path / "scratch"
+    child = scratch / "parent" / "child"
+    _sparse_file(child / "blob", 12)
+    listing = {
+        "missing-head": f"worktree {child}\0detached\0\0",
+        "relative": "worktree ambiguous\0HEAD abc\0\0",
+        "unresolvable": f"worktree {child / 'absent'}\0HEAD abc\0\0",
+        "incomplete": f"worktree {child}\0HEAD abc",
+    }[record]
+
+    def fake_git(_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            return subprocess.CompletedProcess(args, 0, listing)
+        assert args == ("rev-parse", "--verify", "origin/main^{commit}")
+        return subprocess.CompletedProcess(args, 0, "abc")
+
+    monkeypatch.setattr(msa_scratch_audit, "_git_output", fake_git)
+    report = msa_scratch_audit.inspect_scratch(
+        scratch, tmp_path / "fake.db", 10, project_root=tmp_path, process_probe=_trusted_clear
+    )
+    assert report["worktree_inventory_known"] is False
+    assert report["cleanup_candidates"] == []
+    reasons = report["oversized_subdirectories"][0]["cleanup_exclusion_reasons"]
+    assert "worktree_status_unknown" in reasons
+    if record == "missing-head":
+        assert "contains_registered_worktree" in reasons

@@ -235,15 +235,156 @@ def test_duplicate_api_identity_is_not_accepted() -> None:
     assert result["comparisons"]["api_page"]["duplicate_visible_api_identity_groups"] == 1
 
 
-def test_structural_variant_is_hidden_from_page_population_but_in_acceptance() -> None:
-    visible = _row("alpha")
-    hidden = _row("alpha-layout", structural_variant_id="alpha-layout")
-    result = _compare([visible, hidden], [_page(visible)])
-    assert result["status"] == "PASS"
+def test_hidden_structural_original_is_only_a_partial_page_projection() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    envelope = _page_envelope([_page(layout)], "DAILY_539", "FULL")
+    envelope["filters"]["original_visibility"] = "HIDDEN"
+    result = _compare(
+        [original, layout],
+        [_page(layout)],
+        page_input=envelope,
+    )
+    assert result["status"] == "INDETERMINATE"
     page_result = result["comparisons"]["api_page"]
     assert page_result["visible_api_rows"] == 1
     assert page_result["hidden_structural_variants"] == 1
     assert result["comparisons"]["api_acceptance"]["acceptance_rows"] == 2
+    assert any(
+        item["reason"] == "PAGE_ORIGINALS_NOT_SHOWN" for item in result["page_capture"]["issues"]
+    )
+
+
+def test_shown_structural_original_and_layout_are_both_in_page_population() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    pages = [_page(original), _page(layout)]
+    envelope = _page_envelope(pages, "DAILY_539", "FULL")
+
+    result = _compare(
+        [original, layout],
+        pages,
+        mode="api-page",
+        page_input=envelope,
+    )
+
+    assert result["status"] == "PASS"
+    page_result = result["comparisons"]["api_page"]
+    assert page_result["visible_api_rows"] == 2
+    assert page_result["one_to_one_identity_matches"] == 2
+    assert page_result["unmatched_api_rows"] == 0
+    assert page_result["unmatched_page_rows"] == 0
+
+
+@pytest.mark.parametrize("missing", ["original", "layout"])
+def test_shown_structural_pair_missing_either_page_row_fails(missing: str) -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    api_rows = [original, layout]
+    missing_id = "alpha" if missing == "original" else "alpha-layout"
+    page_rows = [_page(row) for row in api_rows if row["strategy_id"] != missing_id]
+
+    result = _compare(api_rows, page_rows, mode="api-page")
+
+    assert result["status"] == "FAIL"
+    assert result["comparisons"]["api_page"]["unmatched_api_rows"] == 1
+
+
+def test_shown_structural_original_metric_mismatch_fails() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    original_page = _page(original)
+    original_page["rate"] = "99.00%"
+
+    result = _compare(
+        [original, layout],
+        [original_page, _page(layout)],
+        mode="api-page",
+    )
+
+    assert result["status"] == "FAIL"
+    assert any(item["field"] == "rate" for item in result["comparisons"]["api_page"]["differences"])
+
+
+def test_shown_structural_pair_with_duplicate_page_row_cannot_pass() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    result = _compare(
+        [original, layout],
+        [_page(original), _page(original), _page(layout)],
+        mode="api-page",
+    )
+
+    assert result["status"] == "INDETERMINATE"
+    assert result["comparisons"]["api_page"]["duplicate_page_rows"] == 1
+
+
+def test_structural_relation_mismatch_makes_page_capture_partial() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "someone-else"
+    result = _compare([original, layout], [_page(original), _page(layout)], mode="api-page")
+
+    assert result["status"] == "INDETERMINATE"
+    assert any(
+        item["reason"] == "PAGE_STRUCTURAL_RELATION_INVALID"
+        for item in result["page_capture"]["issues"]
+    )
+
+
+def test_structural_rows_without_visibility_metadata_cannot_pass() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    envelope = _page_envelope([_page(original), _page(layout)], "DAILY_539", "FULL")
+    envelope["filters"].pop("original_visibility")
+
+    result = _compare(
+        [original, layout],
+        [_page(original), _page(layout)],
+        mode="api-page",
+        page_input=envelope,
+    )
+
+    assert result["status"] == "INDETERMINATE"
+    assert any(
+        item["reason"] == "PAGE_ORIGINAL_VISIBILITY_MISSING_OR_INVALID"
+        for item in result["page_capture"]["issues"]
+    )
+
+
+def test_hidden_visibility_with_original_row_in_capture_is_contradictory() -> None:
+    original = _row("alpha", name="Alpha")
+    original["structural_variant_id"] = "alpha-layout"
+    layout = _row("alpha-layout", name="Alpha layout")
+    layout["structural_parent_id"] = "alpha"
+    envelope = _page_envelope([_page(original), _page(layout)], "DAILY_539", "FULL")
+    envelope["filters"]["original_visibility"] = "HIDDEN"
+
+    result = _compare(
+        [original, layout],
+        [_page(original), _page(layout)],
+        mode="api-page",
+        page_input=envelope,
+    )
+
+    assert result["status"] == "INDETERMINATE"
+    assert any(
+        item["reason"] == "PAGE_ORIGINALS_VISIBLE_WHILE_HIDDEN"
+        for item in result["page_capture"]["issues"]
+    )
 
 
 def test_null_metrics_are_distinct_from_zero_with_no_denominator() -> None:

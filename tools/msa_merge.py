@@ -771,6 +771,7 @@ def _merge_repair_delta(source: Path) -> int:
             _restore(backup, target, original_hash)
             raise
     print(f"Repair delta applied; backup: {backup}; updated: {json.dumps(dict(counts))}")
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -804,6 +805,118 @@ def _backup(
 
 def _restore(backup: Path, target: Path, original_hash: str) -> None:
     restore_backup(backup, target, original_hash)
+
+
+def _post_merge_reclaim_hint(root: Path) -> None:
+    """Show read-only reclaim estimates and Owner commands after a successful write."""
+
+    def required_nonnegative_int(value: object, field: str) -> int:
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"preview is missing valid {field}")
+        return value
+
+    tools_dir = Path(__file__).resolve().parent
+    retention_command = [
+        sys.executable,
+        "-B",
+        str(tools_dir / "msa_backup_retention.py"),
+        "--json",
+    ]
+    holders_command = [
+        sys.executable,
+        "-B",
+        str(tools_dir / "msa_scratch_clone_guard.py"),
+        "holders",
+    ]
+    try:
+        retention = subprocess.run(
+            retention_command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if retention.returncode != 0:
+            raise ValueError(f"backup preview exited {retention.returncode}")
+        retention_value: object = json.loads(retention.stdout)
+        if not isinstance(retention_value, dict):
+            raise ValueError("backup preview JSON is not an object")
+        retention_report = cast(dict[str, object], retention_value)
+        counts_value = retention_report.get("counts")
+        if not isinstance(counts_value, dict):
+            raise ValueError("backup preview is missing counts")
+        counts = cast(dict[str, object], counts_value)
+        backup_count = required_nonnegative_int(counts.get("DELETE"), "DELETE count")
+        backup_bytes = required_nonnegative_int(
+            retention_report.get("estimated_delete_private_bytes_known"), "known bytes"
+        )
+        unknown_count = required_nonnegative_int(
+            retention_report.get("delete_private_bytes_unknown_count"), "unknown count"
+        )
+
+        holders = subprocess.run(
+            holders_command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if holders.returncode != 0:
+            raise ValueError(f"clone holders preview exited {holders.returncode}")
+        holders_prefix, json_marker, holders_body = holders.stdout.partition("JSON\n")
+        if holders_prefix or not json_marker:
+            raise ValueError("clone holders output is missing its JSON section")
+        holders_json, table_marker, _ = holders_body.partition("\nTABLE\n")
+        if not table_marker:
+            raise ValueError("clone holders output is missing its table section")
+        holders_value: object = json.loads(holders_json)
+        if not isinstance(holders_value, dict):
+            raise ValueError("clone holders JSON is not an object")
+        holders_report = cast(dict[str, object], holders_value)
+        clone_count = holders_report.get("delete_candidate_count")
+        delete_list_value = holders_report.get("delete_list")
+        delete_list_path = holders_report.get("delete_list_path")
+        if not isinstance(delete_list_value, list):
+            raise ValueError("clone holders output is missing its delete list")
+        delete_list = cast(list[object], delete_list_value)
+        if clone_count is None:
+            # Older holders output exposes candidates as the generated delete list.
+            clone_count = len(delete_list)
+        else:
+            clone_count = required_nonnegative_int(clone_count, "clone candidate count")
+            if clone_count != len(delete_list):
+                raise ValueError("clone candidate count does not match the delete list")
+        if not isinstance(delete_list_path, str) or not delete_list_path:
+            raise ValueError("clone holders output is missing its delete-list path")
+    except Exception as exc:
+        warning = " ".join(str(exc).split()) or type(exc).__name__
+        print(f"清理提示警告：{warning}")  # noqa: RUF001
+        return
+
+    if backup_count == 0 and clone_count == 0:
+        print("目前沒有可回收的舊備份或已釋放複本")
+    else:
+        backup_gib = backup_bytes / (1024**3)
+        print(
+            f"舊備份可刪 {backup_count} 份；精確估計私有空間 {backup_bytes} bytes "  # noqa: RUF001
+            f"({backup_gib:.2f} GiB)，未知 {unknown_count} 份"  # noqa: RUF001
+        )
+        print(f"已釋放複本候選 {clone_count} 個")
+        owner_python = root / ".venv" / "bin" / "python"
+        retention_script = root / "tools" / "msa_backup_retention.py"
+        delete_script = root / "tools" / "msa_delete.py"
+        print(
+            f"Owner 清理舊備份：{owner_python} -B {retention_script} --execute"  # noqa: RUF001
+        )
+        print(
+            f"Owner 清理已釋放複本：{owner_python} -B {delete_script} "  # noqa: RUF001
+            f"--execute --from-list {delete_list_path}"
+        )
+    print(
+        "兩者可能共用區塊；一起清理的實際回收量可能大於分別預估之和，請以 df 為準。"  # noqa: RUF001
+    )
 
 
 def _readback(
@@ -1312,6 +1425,7 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
             f"layers: {', '.join(locked_preflight.layers_to_install)}; "
             f"backup: {backup}"
         )
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -1491,6 +1605,7 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
         f"multi-version cohorts left unchanged: {len(recorded.multi_version_cohorts)}; "
         f"backup: {backup} ({backup_artifact.kind})"
     )
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -1606,6 +1721,7 @@ def _activate_explicit_run(
             _restore(backup, target, backup_artifact.original_sha256)
             raise
     print(f"ACTIVATE decisions recorded: {len(recorded)}; backup: {backup}")
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -1698,11 +1814,14 @@ def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
     skipped_by_lottery = Counter(item.cohort_key[0] for item in plan.skipped)
     skipped_reasons = Counter((item.cohort_key[0], item.reason) for item in plan.skipped)
     for lottery_type in sorted(chained_by_lottery.keys() | skipped_by_lottery.keys()):
-        reasons = ", ".join(
-            f"{reason}:{count}"
-            for (lottery, reason), count in sorted(skipped_reasons.items())
-            if lottery == lottery_type
-        ) or "none"
+        reasons = (
+            ", ".join(
+                f"{reason}:{count}"
+                for (lottery, reason), count in sorted(skipped_reasons.items())
+                if lottery == lottery_type
+            )
+            or "none"
+        )
         print(
             f"LOTTERY {lottery_type}: will_chain={chained_by_lottery[lottery_type]}, "
             f"skipped={skipped_by_lottery[lottery_type]}, skip_reasons={reasons}"
@@ -1739,15 +1858,11 @@ def _print_terminal_plan(plan: TerminalEvidencePlan) -> None:
 def _print_extension_plan(plan: ExtensionPlan) -> None:
     decision_count = sum(len(item.decisions) for item in plan.candidates)
     supersedes = sum(
-        decision.action == "SUPERSEDE"
-        for item in plan.candidates
-        for decision in item.decisions
+        decision.action == "SUPERSEDE" for item in plan.candidates for decision in item.decisions
     )
     retires = decision_count - supersedes
     for item in plan.skipped:
-        print(
-            f"SKIPPED {'|'.join(item.cohort_key)}|old_tip=unresolved|reason={item.reason}"
-        )
+        print(f"SKIPPED {'|'.join(item.cohort_key)}|old_tip=unresolved|reason={item.reason}")
     for item in plan.candidates:
         cohort = "|".join(item.cohort_key)
         for decision in item.decisions:
@@ -1858,6 +1973,7 @@ def _commit_lineage_plan[LineagePlan](
             _restore(backup, target, backup_artifact.original_sha256)
             raise
     print(f"{summary(recorded)}; backup: {backup} ({backup_artifact.kind})")
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -1950,10 +2066,12 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
         registry_sha256=registry_sha256,
         lease=lease,
         backup_directory=backup_directory,
-        backup_path=lambda: backup_directory
-        / (
-            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}"
-            ".pre-extend-existing-lineage-chains.sqlite3"
+        backup_path=lambda: (
+            backup_directory
+            / (
+                f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}"
+                ".pre-extend-existing-lineage-chains.sqlite3"
+            )
         ),
         plan=plan,
         plan_identity=_extension_plan_identity,
@@ -2040,9 +2158,7 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     def terminal_details(recorded: TerminalEvidencePlan) -> dict[str, Any]:
         return {
             "chained_cohorts": len(recorded.candidates),
-            "activated_terminals": sum(
-                1 for item in recorded.candidates if item.activate_terminal
-            ),
+            "activated_terminals": sum(1 for item in recorded.candidates if item.activate_terminal),
             "retired_versions": sum(len(item.priors) for item in recorded.candidates),
             "skipped_cohorts": len(recorded.skipped),
         }
@@ -2214,6 +2330,7 @@ def _chain_multi_version_cohorts(
         f"skipped cohorts: {len(recorded.skipped)}; "
         f"backup: {backup} ({backup_artifact.kind})"
     )
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -2336,9 +2453,7 @@ def _merge_and_activate_single_version_cohorts(
             f"available {available_space}, required {required_space} bytes"
         )
 
-    overlap_summary = _check_target(
-        target, source, allow_identical_overlap=allow_identical_overlap
-    )
+    overlap_summary = _check_target(target, source, allow_identical_overlap=allow_identical_overlap)
     activated_holds = _activated_holds(target, source)
     bounds = {
         lottery: cast(int, draw_upper_bound(lottery, DrawReadMode.EXPERIMENT))
@@ -2365,10 +2480,7 @@ def _merge_and_activate_single_version_cohorts(
     print("Predicted post-import activation plan:")
     _print_activation_plan(predicted_plan)
     for lottery_type, strategy_id, strategy_version, run_id in predicted_pending:
-        print(
-            "PENDING_OUTSIDE_STAGE "
-            f"{lottery_type}|{strategy_id}|{strategy_version}|run={run_id}"
-        )
+        print(f"PENDING_OUTSIDE_STAGE {lottery_type}|{strategy_id}|{strategy_version}|run={run_id}")
     if activated_holds:
         for line in format_activated_holds(activated_holds):
             print(line)
@@ -2526,16 +2638,12 @@ def _merge_and_activate_single_version_cohorts(
                 "skipped_rows": result["skipped_rows"],
                 "overlap_summary": overlap_summary,
                 "activated_cohorts": len(recorded.candidates),
-                "multi_version_cohorts_not_activated": len(
-                    recorded.multi_version_cohorts
-                ),
+                "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
                 "activation_skipped_cohorts": len(recorded.skipped),
                 "authorization": "interactive terminal confirmation",
             }
             if activated_holds:
-                record["accepted_activated_holds"] = [
-                    "|".join(hold) for hold in activated_holds
-                ]
+                record["accepted_activated_holds"] = ["|".join(hold) for hold in activated_holds]
             log_path = (
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -2569,6 +2677,7 @@ def _merge_and_activate_single_version_cohorts(
         f"multi-version cohorts not activated: {len(recorded.multi_version_cohorts)}; "
         f"backup: {backup} ({backup_artifact.kind})"
     )
+    _post_merge_reclaim_hint(root)
     return 0
 
 
@@ -2981,9 +3090,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"; skipped identical: {json.dumps(result['skipped_rows'])}"
                 f"; overlap: {overlap_summary}"
             )
-            print(
-                "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
-            )
+        _post_merge_reclaim_hint(root)
         return 0
     except Exception as exc:
         print(f"msa_merge: {exc}", file=sys.stderr)

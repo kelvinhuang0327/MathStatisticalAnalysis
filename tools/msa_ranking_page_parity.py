@@ -236,9 +236,74 @@ def compare_api_acceptance(
     }
 
 
-def _api_visible(row: JsonObject) -> bool:
+def _api_visible(row: JsonObject, original_visibility: object = None) -> bool:
     variant = row.get("structural_variant_id")
-    return variant is None or variant == ""
+    is_structural_original = isinstance(variant, str) and bool(variant.strip())
+    return original_visibility != "HIDDEN" or not is_structural_original
+
+
+def _has_structural_relation(row: JsonObject) -> bool:
+    return any(
+        row.get(field) not in (None, "")
+        for field in ("structural_parent_id", "structural_variant_id")
+    )
+
+
+def _structural_context(row: JsonObject) -> tuple[str, ...]:
+    return tuple(_canonical(row.get(field)) for field in IDENTITY_FIELDS[1:])
+
+
+def _structural_relation_issues(api_rows: list[JsonObject]) -> list[JsonObject]:
+    issues: list[JsonObject] = []
+    rows_by_identity: dict[tuple[str, tuple[str, ...]], list[JsonObject]] = {}
+    for row in api_rows:
+        strategy_id = row.get("strategy_id")
+        if isinstance(strategy_id, str):
+            key = (strategy_id, _structural_context(row))
+            rows_by_identity.setdefault(key, []).append(row)
+
+    for index, row in enumerate(api_rows):
+        variant_id = row.get("structural_variant_id")
+        parent_id = row.get("structural_parent_id")
+        for field, value in (
+            ("structural_variant_id", variant_id),
+            ("structural_parent_id", parent_id),
+        ):
+            if value not in (None, "") and (not isinstance(value, str) or not value.strip()):
+                issues.append(
+                    {
+                        "reason": "PAGE_STRUCTURAL_RELATION_INVALID",
+                        "api_row": index,
+                        "relationship": field.upper(),
+                    }
+                )
+        if isinstance(variant_id, str) and variant_id.strip():
+            candidates = rows_by_identity.get((variant_id, _structural_context(row)), [])
+            if len(candidates) != 1 or candidates[0].get("structural_parent_id") != row.get(
+                "strategy_id"
+            ):
+                issues.append(
+                    {
+                        "reason": "PAGE_STRUCTURAL_RELATION_INVALID",
+                        "api_row": index,
+                        "relationship": "ORIGINAL_TO_VARIANT",
+                        "target_strategy_id": variant_id,
+                    }
+                )
+        if isinstance(parent_id, str) and parent_id.strip():
+            candidates = rows_by_identity.get((parent_id, _structural_context(row)), [])
+            if len(candidates) != 1 or candidates[0].get("structural_variant_id") != row.get(
+                "strategy_id"
+            ):
+                issues.append(
+                    {
+                        "reason": "PAGE_STRUCTURAL_RELATION_INVALID",
+                        "api_row": index,
+                        "relationship": "VARIANT_TO_ORIGINAL",
+                        "target_strategy_id": parent_id,
+                    }
+                )
+    return issues
 
 
 def _parse_label(value: object) -> tuple[str, str] | None:
@@ -434,12 +499,20 @@ def _page_capture_assessment(
         ):
             issues.append({"reason": "PAGE_TICKET_FILTER_NOT_ALL"})
         original_visibility = filters.get("original_visibility")
-        structural_rows_present = any(
-            row.get("structural_parent_id") or row.get("structural_variant_id") for row in api_rows
-        )
-        if original_visibility == "HIDDEN" or (
-            original_visibility != "SHOWN"
-            and (original_visibility != "NOT_APPLICABLE" or structural_rows_present)
+        structural_rows_present = any(_has_structural_relation(row) for row in api_rows)
+        if not isinstance(original_visibility, str) or original_visibility not in (
+            "SHOWN",
+            "HIDDEN",
+            "NOT_APPLICABLE",
+        ):
+            issues.append(
+                {
+                    "reason": "PAGE_ORIGINAL_VISIBILITY_MISSING_OR_INVALID",
+                    "structural_rows_present": structural_rows_present,
+                }
+            )
+        elif original_visibility == "HIDDEN" or (
+            original_visibility == "NOT_APPLICABLE" and structural_rows_present
         ):
             issues.append(
                 {
@@ -447,6 +520,36 @@ def _page_capture_assessment(
                     "actual": original_visibility,
                 }
             )
+        if original_visibility == "HIDDEN":
+            original_ids = {
+                row.get("strategy_id")
+                for row in api_rows
+                if isinstance(row.get("structural_variant_id"), str)
+                and cast(str, row["structural_variant_id"]).strip()
+            }
+            page_items = page.get("items")
+            if isinstance(page_items, list):
+                for page_index, item in enumerate(cast(list[object], page_items)):
+                    if not isinstance(item, dict):
+                        continue
+                    page_row = cast(JsonObject, item)
+                    label = _parse_label(page_row.get("strategy"))
+                    strategy_id = page_row.get("strategy_id")
+                    displayed_id = (
+                        strategy_id
+                        if isinstance(strategy_id, str)
+                        else (label[1] if label is not None else None)
+                    )
+                    if displayed_id in original_ids:
+                        issues.append(
+                            {
+                                "reason": "PAGE_ORIGINALS_VISIBLE_WHILE_HIDDEN",
+                                "page_row": page_index,
+                                "strategy_id": displayed_id,
+                            }
+                        )
+
+    issues.extend(_structural_relation_issues(api_rows))
 
     truncation_value = page.get("truncation")
     server_side_completeness: object = None
@@ -496,9 +599,10 @@ def compare_api_page(
     lottery: str,
     window: str,
     page_capture_issues: list[JsonObject] | None = None,
+    original_visibility: object = None,
 ) -> JsonObject:
     visible: list[tuple[int, JsonObject]] = [
-        (index, row) for index, row in enumerate(api_rows) if _api_visible(row)
+        (index, row) for index, row in enumerate(api_rows) if _api_visible(row, original_visibility)
     ]
     invalid_api: list[JsonObject] = []
     for index, row in visible:
@@ -645,7 +749,7 @@ def compare_api_page(
     elif ambiguous or duplicate_page or identity_conflicts:
         status = "INDETERMINATE"
         reason = ambiguous + duplicate_page + identity_conflicts
-    elif any(item["reason"] == "UNPARSEABLE_DISPLAY_IDENTITY" for item in unmatched_page):
+    elif any(item.get("reason") == "UNPARSEABLE_DISPLAY_IDENTITY" for item in unmatched_page):
         status = "INDETERMINATE"
         reason = unmatched_page
     elif unmatched_page or unmatched_api:
@@ -681,7 +785,7 @@ def compare_api_page(
         "unmatched_api_rows": len(unmatched_api),
         "unmatched_page_rows": len(unmatched_page),
         "unparseable_page_rows": sum(
-            item["reason"] == "UNPARSEABLE_DISPLAY_IDENTITY"
+            item.get("reason") == "UNPARSEABLE_DISPLAY_IDENTITY"
             for item in unmatched_page + invalid_page
         ),
         "ambiguous_page_rows": len(ambiguous),
@@ -722,6 +826,12 @@ def compare_files(
     page_capture_status, page_capture_issues, server_side_completeness = _page_capture_assessment(
         page_value, lottery, window, api_rows
     )
+    original_visibility: object = None
+    if isinstance(page_value, dict):
+        page_object = cast(JsonObject, page_value)
+        filters_value = page_object.get("filters")
+        if isinstance(filters_value, dict):
+            original_visibility = cast(JsonObject, filters_value).get("original_visibility")
     page_rows = _rows(cast(object, page_payload), "page rows")
 
     results: dict[str, object] = {}
@@ -732,7 +842,12 @@ def compare_files(
         selected.append(result)
     if mode in {"all", "api-page"}:
         result = compare_api_page(
-            api_rows, page_rows, lottery, window, page_capture_issues=page_capture_issues
+            api_rows,
+            page_rows,
+            lottery,
+            window,
+            page_capture_issues=page_capture_issues,
+            original_visibility=original_visibility,
         )
         results["api_page"] = result
         selected.append(result)

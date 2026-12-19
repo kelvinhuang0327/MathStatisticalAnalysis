@@ -10,10 +10,11 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -81,6 +82,85 @@ def _scratch_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
     return project_root, scratch_dir
 
 
+def _tree_snapshot(root: Path) -> dict[str, tuple[object, ...]]:
+    snapshot: dict[str, tuple[object, ...]] = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        directory_paths = [current_path / name for name in directories]
+        directories[:] = [name for name in directories if not (current_path / name).is_symlink()]
+        candidates = [current_path, *directory_paths]
+        candidates.extend(current_path / name for name in files)
+        for path in candidates:
+            metadata = path.lstat()
+            content: str | None = None
+            link_target: str | None = None
+            if stat.S_ISREG(metadata.st_mode):
+                content = hashlib.sha256(path.read_bytes()).hexdigest()
+            elif stat.S_ISLNK(metadata.st_mode):
+                link_target = os.readlink(path)
+            snapshot[str(path.relative_to(root))] = (
+                metadata.st_mode,
+                metadata.st_size,
+                metadata.st_mtime_ns,
+                content,
+                link_target,
+            )
+    return snapshot
+
+
+def _observe_write_events(root: Path, action: Callable[[], object]) -> tuple[object, list[str]]:
+    active = True
+    events: list[str] = []
+    root_path = Path(os.path.abspath(root))
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND | os.O_EXCL
+
+    def is_under_root(value: object) -> bool:
+        if isinstance(value, Path):
+            raw_path = str(value)
+        elif isinstance(value, (str, bytes)):
+            raw_path = os.fsdecode(value)
+        else:
+            return False
+        path = Path(os.path.abspath(raw_path))
+        return path == root_path or path.is_relative_to(root_path)
+
+    def audit(event: str, arguments: tuple[object, ...]) -> None:
+        if not active:
+            return
+        if event == "open" and arguments:
+            path = arguments[0]
+            mode = arguments[1] if len(arguments) > 1 else None
+            flags = arguments[2] if len(arguments) > 2 else None
+            mode_writes = isinstance(mode, str) and any(token in mode for token in "wax+")
+            flags_write = isinstance(flags, int) and bool(flags & write_flags)
+            if (
+                is_under_root(path)
+                and isinstance(path, (str, bytes))
+                and (mode_writes or flags_write)
+            ):
+                events.append(f"open:{os.fsdecode(path)}")
+            return
+        if event in {
+            "os.mkdir",
+            "os.remove",
+            "os.rename",
+            "os.rmdir",
+            "os.chmod",
+            "os.link",
+            "os.symlink",
+            "os.truncate",
+            "os.utime",
+        } and any(is_under_root(argument) for argument in arguments[:2]):
+            events.append(event)
+
+    sys.addaudithook(audit)
+    try:
+        result = action()
+    finally:
+        active = False
+    return result, events
+
+
 def _allow_space(monkeypatch: pytest.MonkeyPatch, free_bytes: int = 1_000_000) -> None:
     def fake_disk_usage(_path: str | os.PathLike[str]) -> _FakeDiskUsage:
         return _FakeDiskUsage(free_bytes, 0, free_bytes)
@@ -99,8 +179,8 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     source = tmp_path / "source.sqlite3"
     _make_database(source)
     holder = "run-guard-holder"
-    created_at = (_TEST_NOW - timedelta(minutes=31)).isoformat(timespec="seconds").replace(
-        "+00:00", "Z"
+    created_at = (
+        (_TEST_NOW - timedelta(minutes=31)).isoformat(timespec="seconds").replace("+00:00", "Z")
     )
     clone = scratch_dir / "run-guarded.sqlite3"
     sidecar = _write_holder_clone(source, clone, holder=holder, pid=111, created_at=created_at)
@@ -1231,6 +1311,211 @@ def test_holders_groups_lifecycle_versions_and_only_lists_closed_or_released_ass
     observed_paths, output_dir = observation_calls[0]
     assert output_dir == scratch_dir
     assert set(observed_paths) == {orphan_clone, orphan_sidecar, released_clone, released_sidecar}
+
+
+def test_report_only_does_not_create_default_list_or_probe_clone_assets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "synthetic-source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "released.sqlite3"
+    sidecar = _write_holder_clone(
+        source, clone, holder="released-report-only", pid=818, released=True
+    )
+    before = _tree_snapshot(scratch_dir)
+
+    def forbidden_probe(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("report-only mode called a clone/probe/write helper")
+
+    for helper_name in (
+        "_atomic_write_json",
+        "_atomic_write_text",
+        "_clone_size",
+        "_extra_sqlite_sidecar_error",
+        "_header_version_or_none",
+        "_lsof_clear",
+        "_observed_directory_versions",
+        "_regular_file_snapshot",
+        "_safe_asset",
+        "_sqlite_header_version",
+        "lsof_status",
+    ):
+        monkeypatch.setattr(guard, helper_name, forbidden_probe)
+
+    result, write_events = _observe_write_events(
+        scratch_dir,
+        lambda: guard.scan_holders(
+            scratch_dir,
+            now=_TEST_NOW,
+            pid_checker=lambda _pid: False,
+            report_only=True,
+        ),
+    )
+    report = result
+    assert isinstance(report, dict)
+    safe_report = cast(dict[str, Any], json.loads(json.dumps(report)))
+    item = safe_report["items"][0]
+
+    assert safe_report["report_only"] is True
+    assert safe_report["scan_complete"] is True
+    assert safe_report["output_list_path"] is None
+    assert safe_report["delete_list_path"] is None
+    assert safe_report["delete_list"] == []
+    assert safe_report["delete_candidate_count"] == 0
+    assert safe_report["process_clear"] == "NOT_CHECKED"
+    assert item["path"] == str(clone)
+    assert item["holder_path"] == str(sidecar)
+    assert item["status"] == "RELEASED"
+    assert item["version_status"] == "UNKNOWN"
+    assert item["clone_exists"] is None
+    assert item["clone_size_bytes"] is None
+    assert item["open_state"] == item["process_clear"] == "NOT_CHECKED"
+    assert item["delete_candidate"] is False
+    assert item["delete_assets"] == []
+    table = guard._holders_table(safe_report)  # pyright: ignore[reportPrivateUsage]
+    assert "OUTPUT_LIST none (report-only; no file created)" in table
+    assert "DELETE_CANDIDATES 0" in table
+    assert "PROCESS_CLEAR NOT_CHECKED" in table
+    assert "DELETE_LIST " not in table
+    assert not (scratch_dir / ".msa-holder-delete-list.txt").exists()
+    assert _tree_snapshot(scratch_dir) == before
+    assert write_events == []
+
+    cli_result, cli_write_events = _observe_write_events(
+        scratch_dir,
+        lambda: guard.main(["holders", "--root", str(scratch_dir), "--report-only"]),
+    )
+    captured = capsys.readouterr()
+    assert cli_result == 0
+    cli_json = captured.out.partition("JSON\n")[2].partition("\nTABLE\n")[0]
+    cli_report = cast(dict[str, Any], json.loads(cli_json))
+    assert cli_report["report_only"] is True
+    assert cli_report["output_list_path"] is None
+    assert cli_report["delete_list"] == []
+    assert cli_report["process_clear"] == "NOT_CHECKED"
+    assert "OUTPUT_LIST none (report-only; no file created)" in captured.out
+    assert "DELETE_CANDIDATES 0" in captured.out
+    assert "PROCESS_CLEAR NOT_CHECKED" in captured.out
+    assert _tree_snapshot(scratch_dir) == before
+    assert cli_write_events == []
+
+
+def test_report_only_preserves_existing_list_and_reports_legacy_malformed_and_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "synthetic-source.sqlite3"
+    _make_database(source)
+    released_clone = scratch_dir / "released.sqlite3"
+    _write_holder_clone(
+        source, released_clone, holder="released-existing-list", pid=919, released=True
+    )
+    malformed_sidecar = scratch_dir / "malformed.sqlite3.holder.json"
+    malformed_sidecar.write_text("{invalid json", encoding="utf-8")
+    outside_record = tmp_path / "outside-holder.json"
+    outside_record.write_text('{"holder":"must-not-be-read"}', encoding="utf-8")
+    linked_sidecar = scratch_dir / "linked.sqlite3.holder.json"
+    linked_sidecar.symlink_to(outside_record)
+    legacy_directory = scratch_dir / ".msa-apfs-clone-legacy-without-holder"
+    legacy_directory.mkdir()
+    (legacy_directory / "snapshot.sqlite3").write_bytes(b"synthetic clone bytes")
+    outside_directory = tmp_path / "outside-clone-directory"
+    outside_directory.mkdir()
+    (outside_directory / "outside.sqlite3.holder.json").write_text(
+        '{"holder":"must-not-be-walked"}', encoding="utf-8"
+    )
+    linked_directory = scratch_dir / ".msa-apfs-clone-linked-directory"
+    linked_directory.symlink_to(outside_directory, target_is_directory=True)
+    delete_list = scratch_dir / ".msa-holder-delete-list.txt"
+    delete_list.write_text("preserve this old list\n", encoding="utf-8")
+    before = _tree_snapshot(scratch_dir)
+
+    def forbidden_probe(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("report-only mode called a clone/probe/write helper")
+
+    for helper_name in (
+        "_atomic_write_json",
+        "_atomic_write_text",
+        "_clone_size",
+        "_extra_sqlite_sidecar_error",
+        "_header_version_or_none",
+        "_lsof_clear",
+        "_observed_directory_versions",
+        "_regular_file_snapshot",
+        "_safe_asset",
+        "_sqlite_header_version",
+        "lsof_status",
+    ):
+        monkeypatch.setattr(guard, helper_name, forbidden_probe)
+
+    result, write_events = _observe_write_events(
+        scratch_dir,
+        lambda: guard.scan_holders(
+            scratch_dir,
+            now=_TEST_NOW,
+            pid_checker=lambda _pid: False,
+            report_only=True,
+        ),
+    )
+    report = cast(dict[str, Any], result)
+    assert isinstance(report, dict)
+    report_items = cast(list[dict[str, Any]], report["items"])
+    items: dict[str, dict[str, Any]] = {Path(str(item["path"])).name: item for item in report_items}
+    assert items["released.sqlite3"]["status"] == "RELEASED"
+    assert items["malformed.sqlite3"]["status"] == "UNKNOWN"
+    malformed_errors = cast(list[str], items["malformed.sqlite3"]["errors"])
+    assert any(
+        "not a JSON object" in error or "cannot be read" in error for error in malformed_errors
+    )
+    assert items["linked.sqlite3"]["status"] == "UNKNOWN"
+    linked_errors = cast(list[str], items["linked.sqlite3"]["errors"])
+    assert any("non-symlink" in error for error in linked_errors)
+    assert items[legacy_directory.name]["status"] == "UNKNOWN"
+    assert items[legacy_directory.name]["version_status"] == "UNKNOWN"
+    assert items[legacy_directory.name]["source_version"] is None
+    assert items[legacy_directory.name]["clone_size_bytes"] is None
+    assert linked_directory.name not in items
+    assert report["delete_list_path"] is None
+    assert report["delete_list"] == []
+    assert all(item["delete_candidate"] is False for item in report_items)
+    assert all(item["delete_assets"] == [] for item in report_items)
+    assert delete_list.read_text(encoding="utf-8") == "preserve this old list\n"
+    assert _tree_snapshot(scratch_dir) == before
+    assert write_events == []
+
+
+def test_report_only_rejects_delete_list_for_function_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    delete_list = scratch_dir / "existing-delete-list.txt"
+    delete_list.write_text("preserved\n", encoding="utf-8")
+    before = _tree_snapshot(scratch_dir)
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        guard.scan_holders(scratch_dir, delete_list_path=delete_list, report_only=True)
+
+    exit_code = guard.main(
+        [
+            "holders",
+            "--root",
+            str(scratch_dir),
+            "--delete-list",
+            str(delete_list),
+            "--report-only",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "cannot be combined" in captured.err
+    assert _tree_snapshot(scratch_dir) == before
+    assert delete_list.read_text(encoding="utf-8") == "preserved\n"
 
 
 @pytest.mark.parametrize(

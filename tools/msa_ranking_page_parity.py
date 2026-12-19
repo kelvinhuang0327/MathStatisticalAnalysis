@@ -96,8 +96,10 @@ def _check_scope(row: JsonObject, lottery: str, window: str, label: str) -> None
 def _identity_error(row: JsonObject) -> str | None:
     for field in IDENTITY_FIELDS[:-1]:
         value = row.get(field)
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
             return f"INVALID_OR_MISSING_{field.upper()}"
+        if value.strip().casefold() == "unknown":
+            return f"UNKNOWN_{field.upper()}"
     if "ticket_count" not in row:
         return "MISSING_TICKET_COUNT_FIELD"
     ticket_count = row["ticket_count"]
@@ -252,55 +254,66 @@ def _page_identity_compatible(
     page_row: JsonObject,
     api_row: JsonObject,
 ) -> bool:
-    api_ticket_count = api_row.get("ticket_count")
-    if api_ticket_count is None:
-        if (
-            "ticket_count" not in api_row
-            or _identity_error(api_row) is not None
-            or page_row.get("ticket_count_state") != "UNKNOWN_VISIBLE"
-            or page_row.get("ticket_count") != "UNKNOWN"
-        ):
-            return False
-        for field, names in PAGE_IDENTITY_ALIASES.items():
-            if field == "ticket_count":
-                continue
-            present = next((name for name in names if name in page_row), None)
-            if present is None:
-                return False
-            value = page_row[present]
-            if (
-                not isinstance(value, str)
-                or not value.strip()
-                or value == "UNKNOWN"
-                or value != api_row.get(field)
-            ):
-                return False
-        return True
-
+    if _page_identity_error(page_row) is not None or _identity_error(api_row) is not None:
+        return False
     for field, names in PAGE_IDENTITY_ALIASES.items():
         present = next((name for name in names if name in page_row), None)
+        if present is None:
+            return False
+        value = page_row[present]
+        expected = api_row.get(field)
         if field == "ticket_count":
-            if present is None:
-                return False
-            value = page_row[present]
-            if value is None or value == "UNKNOWN":
-                return False
-            expected = api_row.get(field)
-            if isinstance(value, str):
+            if expected is None:
+                if value != "UNKNOWN" or page_row.get("ticket_count_state") != "UNKNOWN_VISIBLE":
+                    return False
+            elif isinstance(value, str):
                 if value != str(expected):
                     return False
             elif type(value) is not int or value != expected:
                 return False
-            continue
-        if present is None:
-            continue
-        value = page_row[present]
-        if value is None or value == "UNKNOWN":
-            continue
-        expected = api_row.get(field)
-        if value != expected:
+        elif value != expected:
             return False
     return True
+
+
+def _page_identity_error(page_row: JsonObject) -> str | None:
+    label = _parse_label(page_row.get("strategy"))
+    if label is None:
+        return "UNPARSEABLE_DISPLAY_IDENTITY"
+    name, strategy_id = label
+    if not name.strip() or name.strip().casefold() == "unknown":
+        return "INVALID_PAGE_STRATEGY_NAME"
+    if not strategy_id.strip() or strategy_id.strip().casefold() == "unknown":
+        return "INVALID_PAGE_STRATEGY_ID"
+    for field, names in PAGE_IDENTITY_ALIASES.items():
+        if field == "ticket_count":
+            continue
+        present = next((name for name in names if name in page_row), None)
+        if present is None:
+            return f"MISSING_PAGE_IDENTITY_{field.upper()}"
+        value = page_row[present]
+        if not isinstance(value, str) or not value.strip():
+            return f"INVALID_PAGE_IDENTITY_{field.upper()}"
+        if value.strip().casefold() == "unknown":
+            return f"UNKNOWN_PAGE_{field.upper()}"
+    ticket_key = next(
+        (name for name in PAGE_IDENTITY_ALIASES["ticket_count"] if name in page_row), None
+    )
+    if ticket_key is None or page_row[ticket_key] is None:
+        return "MISSING_PAGE_TICKET_COUNT"
+    ticket_count = page_row[ticket_key]
+    if ticket_count == "UNKNOWN":
+        if page_row.get("ticket_count_state") != "UNKNOWN_VISIBLE":
+            return "UNKNOWN_PAGE_TICKET_COUNT_WITHOUT_VISIBLE_STATE"
+        return None
+    if isinstance(ticket_count, str):
+        if not re.fullmatch(r"\d+", ticket_count):
+            return "INVALID_PAGE_TICKET_COUNT"
+    elif type(ticket_count) is not int or ticket_count < 0:
+        return "INVALID_PAGE_TICKET_COUNT"
+    if page_row.get("ticket_count_state") not in (None, "VALUE_VISIBLE"):
+        return "INVALID_PAGE_TICKET_COUNT_STATE"
+    return None
 
 
 def _format_count(value: object) -> str:
@@ -337,9 +350,9 @@ def _expected_page_metric(row: JsonObject, field: str) -> str:
         return _format_count(value)
     if field in {"evaluated", "missing"}:
         return _format_count(value)
-    if field in {"rate", "baseline", "structural_gain", "predictive_gain"}:
+    if field in {"rate", "baseline"}:
         return _format_percent(value)
-    if field == "delta":
+    if field in {"delta", "structural_gain", "predictive_gain"}:
         return _format_delta(value)
     raise AssertionError(f"unsupported metric {field}")
 
@@ -352,11 +365,137 @@ def _actual_page_metric(row: JsonObject, field: str) -> str | None:
     return None
 
 
+def _page_capture_assessment(
+    page_value: object, lottery: str, window: str, api_rows: list[JsonObject]
+) -> tuple[str, list[JsonObject], object]:
+    if not isinstance(page_value, dict):
+        return "UNVERIFIED", [{"reason": "PAGE_CAPTURE_ENVELOPE_MISSING"}], None
+    page = cast(JsonObject, page_value)
+    envelope_fields = {"status", "issues", "truncation", "filters", "requested_scope"}
+    if not envelope_fields.intersection(page):
+        return "UNVERIFIED", [{"reason": "PAGE_CAPTURE_ENVELOPE_MISSING"}], None
+
+    issues: list[JsonObject] = []
+    if not isinstance(page.get("items"), list):
+        issues.append({"reason": "PAGE_ITEMS_MISSING_OR_INVALID"})
+    if page.get("status") != "PASS":
+        issues.append({"reason": "PAGE_CAPTURE_STATUS_NOT_PASS", "status": page.get("status")})
+    reported_issues_value = page.get("issues")
+    if not isinstance(reported_issues_value, list):
+        issues.append({"reason": "PAGE_CAPTURE_ISSUES_MISSING_OR_INVALID"})
+    else:
+        reported_issues = cast(list[object], reported_issues_value)
+        if reported_issues:
+            issues.append(
+                {
+                    "reason": "PAGE_CAPTURE_REPORTED_ISSUES",
+                    "count": len(reported_issues),
+                    "sample": reported_issues[:DIFFERENCE_SAMPLE_LIMIT],
+                }
+            )
+
+    for field, expected in (("lottery_type", lottery), ("window", window)):
+        if page.get(field) != expected:
+            issues.append(
+                {"reason": "PAGE_CAPTURE_SCOPE_MISMATCH", "field": field, "actual": page.get(field)}
+            )
+    requested_scope_value = page.get("requested_scope")
+    if not isinstance(requested_scope_value, dict):
+        issues.append({"reason": "PAGE_REQUESTED_SCOPE_MISSING_OR_INVALID"})
+    else:
+        requested_scope = cast(JsonObject, requested_scope_value)
+        for field, expected in (("lottery_type", lottery), ("window", window)):
+            if requested_scope.get(field) != expected:
+                issues.append(
+                    {
+                        "reason": "PAGE_REQUESTED_SCOPE_MISMATCH",
+                        "field": field,
+                        "actual": requested_scope.get(field),
+                    }
+                )
+
+    filters_value = page.get("filters")
+    if not isinstance(filters_value, dict):
+        issues.append({"reason": "PAGE_FILTERS_MISSING_OR_INVALID"})
+    else:
+        filters = cast(JsonObject, filters_value)
+        for field, expected in (("selected_lottery", lottery), ("selected_window", window)):
+            if filters.get(field) != expected:
+                issues.append(
+                    {
+                        "reason": "PAGE_FILTER_SCOPE_MISMATCH",
+                        "field": field,
+                        "actual": filters.get(field),
+                    }
+                )
+        if (
+            filters.get("ticket_count_filter") != "ALL"
+            or filters.get("all_ticket_counts") is not True
+        ):
+            issues.append({"reason": "PAGE_TICKET_FILTER_NOT_ALL"})
+        original_visibility = filters.get("original_visibility")
+        structural_rows_present = any(
+            row.get("structural_parent_id") or row.get("structural_variant_id") for row in api_rows
+        )
+        if original_visibility == "HIDDEN" or (
+            original_visibility != "SHOWN"
+            and (original_visibility != "NOT_APPLICABLE" or structural_rows_present)
+        ):
+            issues.append(
+                {
+                    "reason": "PAGE_ORIGINALS_NOT_SHOWN",
+                    "actual": original_visibility,
+                }
+            )
+
+    truncation_value = page.get("truncation")
+    server_side_completeness: object = None
+    if not isinstance(truncation_value, dict):
+        issues.append({"reason": "PAGE_TRUNCATION_MISSING_OR_INVALID"})
+    else:
+        truncation = cast(JsonObject, truncation_value)
+        server_side_completeness = truncation.get("server_side_completeness")
+        count_fields = (
+            "dom_rows",
+            "visible_rows",
+            "captured_rows",
+            "hidden_rows",
+            "pagination_controls",
+        )
+        counts: dict[str, int] = {}
+        for field in count_fields:
+            value = truncation.get(field)
+            if type(value) is not int or value < 0:
+                issues.append(
+                    {"reason": "PAGE_TRUNCATION_COUNT_MISSING_OR_INVALID", "field": field}
+                )
+            else:
+                counts[field] = value
+        if len(counts) == len(count_fields):
+            if counts["dom_rows"] == 0:
+                issues.append({"reason": "PAGE_DOM_EMPTY"})
+            if not (
+                counts["dom_rows"] == counts["visible_rows"] == counts["captured_rows"]
+                and counts["hidden_rows"] == 0
+            ):
+                issues.append({"reason": "PAGE_ROWS_HIDDEN_OR_TRUNCATED", **counts})
+            if counts["pagination_controls"] > 0:
+                issues.append(
+                    {"reason": "PAGE_PAGINATION_PRESENT", "count": counts["pagination_controls"]}
+                )
+    return (
+        ("COMPLETE_DOM" if not issues else "PARTIAL_OR_UNVERIFIED"),
+        issues,
+        server_side_completeness,
+    )
+
+
 def compare_api_page(
     api_rows: list[JsonObject],
     page_rows: list[JsonObject],
     lottery: str,
     window: str,
+    page_capture_issues: list[JsonObject] | None = None,
 ) -> JsonObject:
     visible: list[tuple[int, JsonObject]] = [
         (index, row) for index, row in enumerate(api_rows) if _api_visible(row)
@@ -367,8 +506,19 @@ def compare_api_page(
         error = _identity_error(row)
         if error:
             invalid_api.append({"row": index, "reason": error})
+    invalid_page: list[JsonObject] = []
+    invalid_page_indexes: set[int] = set()
     for index, row in enumerate(page_rows):
-        _check_scope(row, lottery, window, f"page row {index}")
+        if row.get("lottery_type", lottery) != lottery:
+            invalid_page.append({"row": index, "reason": "PAGE_ROW_LOTTERY_SCOPE_MISMATCH"})
+            invalid_page_indexes.add(index)
+        elif row.get("window", window) != window:
+            invalid_page.append({"row": index, "reason": "PAGE_ROW_WINDOW_SCOPE_MISMATCH"})
+            invalid_page_indexes.add(index)
+        identity_error = _page_identity_error(row)
+        if identity_error:
+            invalid_page.append({"row": index, "reason": identity_error})
+            invalid_page_indexes.add(index)
 
     used_api: set[int] = set()
     page_identity_candidates: set[int] = set()
@@ -382,6 +532,8 @@ def compare_api_page(
     matched_explicit_null_ticket_rows = 0
 
     for page_index, page_row in enumerate(page_rows):
+        if page_index in invalid_page_indexes:
+            continue
         label = _parse_label(page_row.get("strategy"))
         if label is None:
             unmatched_page.append(
@@ -484,9 +636,12 @@ def compare_api_page(
     if not visible and not page_rows:
         status = "INDETERMINATE"
         reason = [{"reason": "EMPTY_SCOPE"}]
-    elif invalid_api or invalid_rows:
+    elif metric_differences:
+        status = "FAIL"
+        reason = metric_differences
+    elif invalid_api or invalid_rows or invalid_page:
         status = "INDETERMINATE"
-        reason = invalid_api + invalid_rows
+        reason = invalid_api + invalid_rows + invalid_page
     elif ambiguous or duplicate_page or identity_conflicts:
         status = "INDETERMINATE"
         reason = ambiguous + duplicate_page + identity_conflicts
@@ -494,11 +649,8 @@ def compare_api_page(
         status = "INDETERMINATE"
         reason = unmatched_page
     elif unmatched_page or unmatched_api:
-        status = "FAIL"
+        status = "INDETERMINATE" if page_capture_issues else "FAIL"
         reason = unmatched_page + unmatched_api
-    elif metric_differences:
-        status = "FAIL"
-        reason = metric_differences
     elif missing_page_metrics or duplicate_api_groups:
         status = "INDETERMINATE"
         reason = missing_page_metrics + [
@@ -507,6 +659,10 @@ def compare_api_page(
     else:
         status = "PASS"
         reason = []
+    if page_capture_issues:
+        if status == "PASS":
+            status = "INDETERMINATE"
+        reason = reason + page_capture_issues
     return {
         "status": status,
         "all_api_rows": len(api_rows),
@@ -525,7 +681,8 @@ def compare_api_page(
         "unmatched_api_rows": len(unmatched_api),
         "unmatched_page_rows": len(unmatched_page),
         "unparseable_page_rows": sum(
-            item["reason"] == "UNPARSEABLE_DISPLAY_IDENTITY" for item in unmatched_page
+            item["reason"] == "UNPARSEABLE_DISPLAY_IDENTITY"
+            for item in unmatched_page + invalid_page
         ),
         "ambiguous_page_rows": len(ambiguous),
         "duplicate_page_rows": len(duplicate_page),
@@ -534,6 +691,7 @@ def compare_api_page(
         "metric_differences": len(metric_differences),
         "missing_required_page_metrics": len(missing_page_metrics),
         "invalid_api_rows": invalid_api,
+        "invalid_page_rows": invalid_page,
         "differences": reason[:DIFFERENCE_SAMPLE_LIMIT],
         "omitted_differences": max(0, len(reason) - DIFFERENCE_SAMPLE_LIMIT),
     }
@@ -554,16 +712,17 @@ def compare_files(
     if api_payload.get("lottery_type") != lottery or api_payload.get("window") != window:
         raise InputError("API response scope does not match requested lottery/window")
     api_rows = _rows(api_payload.get("items"), "API items")
-    page_payload = page_value
+    page_payload: object = page_value
     if isinstance(page_payload, dict):
         page_obj = _object(cast(object, page_payload), "page response")
-        if (
-            page_obj.get("lottery_type", lottery) != lottery
-            or page_obj.get("window", window) != window
-        ):
-            raise InputError("page response scope does not match requested lottery/window")
-        page_payload = page_obj.get("items")
-    page_rows = _rows(page_payload, "page rows")
+        raw_page_items: object = page_obj.get("items", [])
+        page_payload = (
+            cast(list[object], raw_page_items) if isinstance(raw_page_items, list) else []
+        )
+    page_capture_status, page_capture_issues, server_side_completeness = _page_capture_assessment(
+        page_value, lottery, window, api_rows
+    )
+    page_rows = _rows(cast(object, page_payload), "page rows")
 
     results: dict[str, object] = {}
     selected: list[JsonObject] = []
@@ -572,7 +731,9 @@ def compare_files(
         results["api_acceptance"] = result
         selected.append(result)
     if mode in {"all", "api-page"}:
-        result = compare_api_page(api_rows, page_rows, lottery, window)
+        result = compare_api_page(
+            api_rows, page_rows, lottery, window, page_capture_issues=page_capture_issues
+        )
         results["api_page"] = result
         selected.append(result)
     statuses = [result["status"] for result in selected]
@@ -588,6 +749,12 @@ def compare_files(
         "window": window,
         "mode": mode,
         "status": overall,
+        "page_capture": {
+            "status": page_capture_status,
+            "server_side_completeness": server_side_completeness,
+            "issues": page_capture_issues[:DIFFERENCE_SAMPLE_LIMIT],
+            "omitted_issues": max(0, len(page_capture_issues) - DIFFERENCE_SAMPLE_LIMIT),
+        },
         "sources": {
             "snapshot_rows": len(snapshot_rows),
             "api_rows": len(api_rows),

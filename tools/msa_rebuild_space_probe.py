@@ -145,8 +145,18 @@ class Phase:
     change: Components | None
     overlaps: tuple[tuple[str, ...], ...]
     replaced: tuple[str, ...]
+    primary_continuity: tuple[PrimaryContinuity, ...]
     journal_private_bytes: int | None
     observed_lower_bound_bytes: int | None
+
+
+@dataclass(frozen=True)
+class PrimaryContinuity:
+    role: str
+    path: str
+    status: str
+    reason: str | None = None
+    broken_at_phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -179,14 +189,99 @@ def _diff(current: int | None, previous: int | None) -> int | None:
     return None if current is None or previous is None else current - previous
 
 
+def _primary_continuity(history: Sequence[Sample]) -> tuple[PrimaryContinuity, ...]:
+    """Keep a primary file's identity gap visible for the rest of the window."""
+    if not history:
+        return ()
+    continuity: list[PrimaryContinuity] = []
+    baseline = history[0]
+    for first in baseline.files:
+        for role in ("delta", "clone"):
+            if role not in first.roles:
+                continue
+            expected = first.identity
+            initial_delta_absence = role == "delta" and first.issue == "ABSENT"
+            if expected is None and not initial_delta_absence:
+                continuity.append(
+                    PrimaryContinuity(
+                        role,
+                        first.path,
+                        "BASELINE_IDENTITY_UNAVAILABLE",
+                        first.issue or "IDENTITY_UNAVAILABLE",
+                        baseline.phase,
+                    )
+                )
+                continue
+
+            broken: PrimaryContinuity | None = None
+            for sample in history[1:]:
+                current = next((item for item in sample.files if item.path == first.path), None)
+                if current is None:
+                    broken = PrimaryContinuity(
+                        role,
+                        first.path,
+                        "BROKEN_IDENTITY_UNAVAILABLE",
+                        "MISSING_READING",
+                        sample.phase,
+                    )
+                    break
+                if current.identity is None:
+                    if initial_delta_absence and expected is None and current.issue == "ABSENT":
+                        continue
+                    status = (
+                        "BROKEN_IDENTITY_MISSING"
+                        if current.issue == "ABSENT"
+                        else "BROKEN_IDENTITY_UNAVAILABLE"
+                    )
+                    broken = PrimaryContinuity(
+                        role,
+                        first.path,
+                        status,
+                        current.issue or "IDENTITY_UNAVAILABLE",
+                        sample.phase,
+                    )
+                    break
+                if expected is None:
+                    # The documented delta contract permits the primary delta
+                    # not to exist at baseline; its first readable identity starts
+                    # the continuous interval.
+                    expected = current.identity
+                elif current.identity != expected:
+                    broken = PrimaryContinuity(
+                        role,
+                        first.path,
+                        "BROKEN_IDENTITY_REPLACED",
+                        "IDENTITY_CHANGED",
+                        sample.phase,
+                    )
+                    break
+
+            if broken is not None:
+                continuity.append(broken)
+            elif initial_delta_absence:
+                status = (
+                    "INITIAL_DELTA_ABSENT_ALLOWED"
+                    if expected is None
+                    else "CONTINUOUS_AFTER_INITIAL_ABSENCE"
+                )
+                continuity.append(PrimaryContinuity(role, first.path, status))
+            else:
+                continuity.append(PrimaryContinuity(role, first.path, "CONTINUOUS"))
+    return tuple(continuity)
+
+
 def _observe(
-    sample: Sample, baseline: Sample, previous: Phase | None, baseline_private: int | None
+    sample: Sample,
+    baseline: Sample,
+    previous: Phase | None,
+    baseline_private: int | None,
+    history: Sequence[Sample],
 ) -> Phase:
     # A repeated path has a single reading with multiple roles. Group hard links
     # before charging anything, including links from sidecars to primary files.
     groups: dict[Identity | str, list[Reading]] = defaultdict(list)
     replaced: list[str] = []
-    invalid: set[str] = set()
+    invalid_scope: set[str] = set()
     previous_files = previous.sample.files if previous else baseline.files
     for file, first, last in zip(sample.files, baseline.files, previous_files, strict=True):
         if (file.path, file.roles) != (first.path, first.roles):
@@ -196,7 +291,6 @@ def _observe(
             old.identity and old.identity != file.identity for old in (first, last)
         ):
             replaced.append(file.path)
-            invalid.update(file.roles)
 
     delta: list[int | None] = []
     clone: list[int | None] = []
@@ -210,7 +304,7 @@ def _observe(
             overlaps.append(tuple(alias.path for alias in aliases))
         primary = roles & {"delta", "clone"}
         if len(primary) > 1:
-            invalid.update(primary)
+            invalid_scope.update(primary)
         if "delta" in primary:
             delta.append(file.logical_bytes)
         elif "clone" in primary:
@@ -222,29 +316,49 @@ def _observe(
         if "journal" in roles and file.issue != "ABSENT":
             journal.append(file.private_bytes)
 
-    d = None if "delta" in invalid else _sum(delta)
-    private = None if "clone" in invalid else _sum(clone)
+    d = None if "delta" in invalid_scope else _sum(delta)
+    private = None if "clone" in invalid_scope else _sum(clone)
+    continuity = _primary_continuity(history)
+    lost_roles = {
+        item.role
+        for item in continuity
+        if item.status.startswith("BROKEN_") or item.status == "BASELINE_IDENTITY_UNAVAILABLE"
+    }
     base = previous and previous.observed
-    growth = _diff(private, baseline_private if previous else private)
+    growth = (
+        None if "clone" in lost_roles else _diff(private, baseline_private if previous else private)
+    )
     g = None if growth is None else max(0, growth)
     j = _sum(extra)
-    total = _sum((d, g, j))
+    total = None if lost_roles else _sum((d, g, j))
     observed = Components(d, private, g, j, total)
     change = None
     if base is not None:
-        sidecar_replaced = bool(invalid - {"clone", "delta"})
+        sidecar_replaced = bool(invalid_scope - {"clone", "delta"})
         change = Components(
-            _diff(d, base.delta_bytes),
-            _diff(private, base.clone_private_bytes),
-            _diff(g, base.clone_growth_bytes),
+            None if "delta" in lost_roles else _diff(d, base.delta_bytes),
+            None if "clone" in lost_roles else _diff(private, base.clone_private_bytes),
+            None if "clone" in lost_roles else _diff(g, base.clone_growth_bytes),
             None if sidecar_replaced else _diff(j, base.extra_private_bytes),
-            None if sidecar_replaced else _diff(total, base.total_bytes),
+            None if sidecar_replaced or lost_roles else _diff(total, base.total_bytes),
         )
     # Even when no journal was observable, a measured D+G is a lower
     # bound on the combined footprint. Keep the incomplete total null.
-    known_extra = sum(v for v in extra if v is not None)
-    lower = _sum((d, g, known_extra))
-    return Phase(sample, observed, change, tuple(overlaps), tuple(replaced), _sum(journal), lower)
+    known_extra = [v for v in extra if v is not None]
+    lower_parts = [v for v in (d, g) if v is not None]
+    if known_extra:
+        lower_parts.append(sum(known_extra))
+    lower = sum(lower_parts) if lower_parts else None
+    return Phase(
+        sample,
+        observed,
+        change,
+        tuple(overlaps),
+        tuple(replaced),
+        continuity,
+        _sum(journal),
+        lower,
+    )
 
 
 def summarize(samples: Sequence[Sample], *, final_delta: bool = False) -> Report:
@@ -255,7 +369,8 @@ def summarize(samples: Sequence[Sample], *, final_delta: bool = False) -> Report
         if previous and sample.time_ns <= previous.sample.time_ns:
             raise ValueError("timestamps must increase")
         baseline_private = phases[0].observed.clone_private_bytes if phases else None
-        phases.append(_observe(sample, samples[0], previous, baseline_private))
+        history = samples[: len(phases) + 1]
+        phases.append(_observe(sample, samples[0], previous, baseline_private, history))
 
     def peak(values: Iterable[int | None]) -> int | None:
         # Only positive observations establish a useful peak lower bound.
@@ -263,7 +378,15 @@ def summarize(samples: Sequence[Sample], *, final_delta: bool = False) -> Report
 
     d = phases[-1].observed.delta_bytes if phases and final_delta else None
     g = phases[-1].observed.clone_growth_bytes if len(phases) >= 2 else None
-    n = planning_gib(d, g)
+    allowed_continuity = {
+        "CONTINUOUS",
+        "INITIAL_DELTA_ABSENT_ALLOWED",
+        "CONTINUOUS_AFTER_INITIAL_ABSENCE",
+    }
+    continuity_ok = bool(phases) and all(
+        item.status in allowed_continuity for item in phases[-1].primary_continuity
+    )
+    n = planning_gib(d, g) if continuity_ok else None
     return Report(
         tuple(phases),
         peak(p.observed_lower_bound_bytes for p in phases),

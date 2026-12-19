@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -337,6 +339,19 @@ def _parse_time(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise _DuplicateKeyError
+        fields[key] = value
+    return fields
+
+
 def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
     """Return one entry per backup path (the latest) and the number of changelog rows."""
     try:
@@ -349,7 +364,11 @@ def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
         if not line.strip():
             continue
         try:
-            value: object = json.loads(line)
+            value: object = json.loads(line, object_pairs_hook=_unique_fields)
+        except _DuplicateKeyError as exc:
+            raise RetentionError(
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行含重複 JSON 欄位；整批停止。"
+            ) from exc
         except json.JSONDecodeError as exc:
             raise RetentionError(
                 f"MERGE_CHANGELOG.jsonl 第 {line_number} 行不是合法 JSON；"
@@ -644,6 +663,32 @@ def _format_bytes(value: int | None, *, missing: str = "未知") -> str:
     if value >= 1024**2:
         return f"{value / 1024**2:.1f} MiB"
     return f"{value} B"
+
+
+def _write_json_preview(plan: Plan, output: TextIO) -> None:
+    known, unknown = plan.reclaim_estimate()
+    counts = {"KEEP": 0, "SKIP": 0, "DELETE": 0}
+    rows: list[dict[str, object]] = []
+    for row in plan.rows:
+        counts[row.action] += 1
+        rows.append(
+            {
+                "path": str(row.path),
+                "action": row.action,
+                "reason": row.reason,
+                "logical_bytes": row.logical_bytes,
+                "private_bytes": row.private_bytes,
+            }
+        )
+    report = {
+        "preview_only": True,
+        "rows": rows,
+        "counts": counts,
+        "estimated_delete_private_bytes_known": known,
+        "delete_private_bytes_unknown_count": unknown,
+        "physical_reclaimed_bytes": None,
+    }
+    output.write(json.dumps(report, ensure_ascii=False) + "\n")
 
 
 def print_plan(plan: Plan, output: TextIO) -> None:
@@ -1133,7 +1178,9 @@ def main(
     input_stream = stdin or sys.stdin
     parser = argparse.ArgumentParser(description="預覽或刪除舊的 msa_merge 寫入前 APFS clone 備份")
     parser.add_argument("--keep", type=int, default=1, help="保留最新幾份（預設 1，最少 1）")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", help="以 JSON 預覽精確位元組")
+    mode.add_argument(
         "--execute",
         action="store_true",
         help="互動確認後才刪除；必須輸入小寫 y；刪除後無法復原",
@@ -1141,15 +1188,27 @@ def main(
     parsed = parser.parse_args(action_args)
     try:
         active = runtime or default_runtime()
-        freshness_status = active.freshness(action_args)
+        if parsed.json:
+            diagnostics = io.StringIO()
+            with redirect_stdout(diagnostics), redirect_stderr(diagnostics):
+                freshness_status = active.freshness(action_args)
+            if diagnostics.tell():
+                sys.stderr.write(diagnostics.getvalue())
+                return freshness_status or 1
+        else:
+            freshness_status = active.freshness(action_args)
         if freshness_status != 0:
             return freshness_status
         if parsed.execute:
             return _execute(action_args, active, parsed.keep, input_stream, output)
         plan = build_plan(active, parsed.keep)
     except (RetentionError, OSError, ValueError) as exc:
-        output.write(f"{TOOL_NAME}: {exc}\n")
+        errors = sys.stderr if parsed.json else output
+        errors.write(f"{TOOL_NAME}: {exc}\n")
         return 1
+    if parsed.json:
+        _write_json_preview(plan, output)
+        return 0
     output.write("只預覽，沒有刪除任何東西。\n")
     print_plan(plan, output)
     output.write("要刪除請加 --execute，由 Owner 在終端機輸入 y 確認。\n")

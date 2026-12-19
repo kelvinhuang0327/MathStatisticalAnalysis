@@ -810,6 +810,10 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 def _post_merge_reclaim_hint(root: Path) -> None:
     """Show read-only reclaim estimates and Owner commands after a successful write."""
 
+    if root.resolve() != Path(__file__).resolve().parents[1]:
+        print(_LEGACY_RECLAIM_NOTICE)
+        return
+
     def required_nonnegative_int(value: object, field: str) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"preview is missing valid {field}")
@@ -3095,6 +3099,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"msa_merge: {exc}", file=sys.stderr)
         return 1
+
+
+_LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
 
 
 if __name__ == "__main__":

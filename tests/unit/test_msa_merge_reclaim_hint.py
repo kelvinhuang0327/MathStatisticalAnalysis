@@ -52,6 +52,7 @@ def _completed(
 def test_success_prints_exact_estimate_and_owner_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(msa_merge, "__file__", str(tmp_path / "tools" / "msa_merge.py"))
     calls: list[tuple[list[str], dict[str, Any]]] = []
     outputs = [
         _retention_output(),
@@ -95,6 +96,7 @@ def test_success_prints_exact_estimate_and_owner_commands(
 def test_zero_candidates_prints_summary_without_owner_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(msa_merge, "__file__", str(tmp_path / "tools" / "msa_merge.py"))
     outputs = [
         _retention_output(delete_count=0, known_bytes=0, unknown_count=0),
         _holders_output(candidate_count=0),
@@ -136,6 +138,7 @@ def test_preview_errors_only_warn_and_return_normally(
     capsys: pytest.CaptureFixture[str],
     failure: str,
 ) -> None:
+    monkeypatch.setattr(msa_merge, "__file__", str(tmp_path / "tools" / "msa_merge.py"))
     call_count = 0
 
     def fake_run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:

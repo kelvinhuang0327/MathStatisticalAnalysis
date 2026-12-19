@@ -2175,6 +2175,342 @@ def build_reference_source_requests(source_gap_report: object) -> dict[str, Any]
     return cast(dict[str, Any], json.loads(json.dumps(output, sort_keys=True)))
 
 
+def _validated_candidate_coverage_report(coverage_report: object) -> dict[str, Any]:
+    """Validate and canonicalize the masked per-candidate coverage snapshot."""
+    fields = {
+        "schema_version",
+        "input_impact_sha256",
+        "index_sha256",
+        "evidence_sha256",
+        "scope",
+        "coverage",
+        "status",
+        "observed_at",
+        "output_mode",
+        "disposition",
+        "missing_reference_source_roots_sha256",
+        "counts",
+        "candidates",
+    }
+    if not isinstance(coverage_report, dict):
+        raise ArchiveError("candidate coverage 必須是 JSON 物件")
+    report = cast(dict[str, Any], coverage_report)
+    if set(report) != fields:
+        raise ArchiveError("candidate coverage 欄位不符")
+    if type(report["schema_version"]) is not int or report["schema_version"] != 1:
+        raise ArchiveError("candidate coverage schema_version 不符")
+    if (
+        report["scope"] != "INDEX_ONLY"
+        or report["output_mode"] != "HASH_PATHS"
+        or report["disposition"] != "NO_RELEASE_AUTHORIZED"
+    ):
+        raise ArchiveError("candidate coverage scope/output/disposition 不符")
+    if not isinstance(report["status"], str) or not isinstance(report["coverage"], str):
+        raise ArchiveError("candidate coverage status 欄位格式錯誤")
+    _aware_timestamp(report["observed_at"], "candidate coverage observed_at")
+    input_impact_sha256 = _sha256_value(report["input_impact_sha256"], "input_impact_sha256")
+    index_sha256 = _sha256_value(report["index_sha256"], "index_sha256")
+    evidence_sha256 = report["evidence_sha256"]
+    if evidence_sha256 is not None:
+        evidence_sha256 = _sha256_value(evidence_sha256, "evidence_sha256")
+
+    roots = _sha256_set(
+        report["missing_reference_source_roots_sha256"],
+        "missing_reference_source_roots_sha256",
+    )
+    raw_counts = report["counts"]
+    count_fields = {
+        "candidate_count",
+        "unique_source_count",
+        "singleton_source_count",
+        "expected",
+        "matched",
+        "missing",
+        "missing_reference_source_root_count",
+    }
+    if not isinstance(raw_counts, dict):
+        raise ArchiveError("candidate coverage counts 欄位不符")
+    counts = cast(dict[str, Any], raw_counts)
+    if set(counts) != count_fields:
+        raise ArchiveError("candidate coverage counts 欄位不符")
+    if any(type(value) is not int or value < 0 for value in counts.values()):
+        raise ArchiveError("candidate coverage counts 必須是非負整數")
+    if counts["missing_reference_source_root_count"] != len(roots):
+        raise ArchiveError("candidate coverage missing-root count 不符")
+
+    raw_candidates = report["candidates"]
+    if not isinstance(raw_candidates, list):
+        raise ArchiveError("candidate coverage candidates 必須是陣列")
+    candidate_fields = {
+        "candidate_path_sha256",
+        "expected",
+        "matched",
+        "missing",
+        "matched_source_path_sha256",
+        "missing_source_path_sha256",
+        "has_evidence",
+        "listed_status",
+    }
+    candidates: list[dict[str, Any]] = []
+    seen_candidates: set[str] = set()
+    source_counts: dict[str, int] = {}
+    expected_total = 0
+    matched_total = 0
+    missing_total = 0
+    for raw_candidate in cast(list[Any], raw_candidates):
+        if not isinstance(raw_candidate, dict):
+            raise ArchiveError("candidate coverage row 欄位不符")
+        candidate = cast(dict[str, Any], raw_candidate)
+        if set(candidate) != candidate_fields:
+            raise ArchiveError("candidate coverage row 欄位不符")
+        candidate_id = _sha256_value(candidate["candidate_path_sha256"], "candidate_path_sha256")
+        if candidate_id in seen_candidates:
+            raise ArchiveError("candidate coverage contains duplicate candidate")
+        seen_candidates.add(candidate_id)
+        numbers = (candidate["expected"], candidate["matched"], candidate["missing"])
+        if any(type(value) is not int or value < 0 for value in numbers):
+            raise ArchiveError("candidate coverage row counts must be non-negative integers")
+        matched_sources = _sha256_set(
+            candidate["matched_source_path_sha256"], "matched_source_path_sha256"
+        )
+        missing_sources = _sha256_set(
+            candidate["missing_source_path_sha256"], "missing_source_path_sha256"
+        )
+        if set(matched_sources) & set(missing_sources):
+            raise ArchiveError("candidate coverage matched/missing source overlap")
+        if (
+            candidate["expected"] != len(matched_sources) + len(missing_sources)
+            or candidate["matched"] != len(matched_sources)
+            or candidate["missing"] != len(missing_sources)
+        ):
+            raise ArchiveError("candidate coverage row counts do not match source ids")
+        if type(candidate["has_evidence"]) is not bool:
+            raise ArchiveError("candidate coverage has_evidence must be boolean")
+        expected_status = (
+            "NO_LISTED_SOURCES"
+            if candidate["expected"] == 0
+            else "ALL_LISTED_MATCHED"
+            if candidate["missing"] == 0
+            else "PARTIAL"
+            if candidate["matched"]
+            else "NO_EVIDENCE"
+        )
+        if (
+            candidate["has_evidence"] != bool(matched_sources)
+            or candidate["listed_status"] != expected_status
+        ):
+            raise ArchiveError("candidate coverage evidence status does not match source ids")
+        for source_id in [*matched_sources, *missing_sources]:
+            source_counts[source_id] = source_counts.get(source_id, 0) + 1
+        expected_total += candidate["expected"]
+        matched_total += candidate["matched"]
+        missing_total += candidate["missing"]
+        candidates.append(
+            {
+                "candidate_path_sha256": candidate_id,
+                "expected": candidate["expected"],
+                "matched": candidate["matched"],
+                "missing": candidate["missing"],
+                "matched_source_path_sha256": matched_sources,
+                "missing_source_path_sha256": missing_sources,
+                "has_evidence": candidate["has_evidence"],
+                "listed_status": expected_status,
+            }
+        )
+
+    if (
+        counts["candidate_count"] != len(candidates)
+        or counts["unique_source_count"] != len(source_counts)
+        or counts["singleton_source_count"] != sum(value == 1 for value in source_counts.values())
+        or counts["expected"] != expected_total
+        or counts["matched"] != matched_total
+        or counts["missing"] != missing_total
+    ):
+        raise ArchiveError("candidate coverage aggregate counts do not match rows")
+
+    normalized = {
+        "schema_version": 1,
+        "input_impact_sha256": input_impact_sha256,
+        "index_sha256": index_sha256,
+        "evidence_sha256": evidence_sha256,
+        "scope": report["scope"],
+        "coverage": report["coverage"],
+        "status": report["status"],
+        "observed_at": report["observed_at"],
+        "output_mode": report["output_mode"],
+        "disposition": report["disposition"],
+        "missing_reference_source_roots_sha256": roots,
+        "counts": dict(counts),
+        "candidates": sorted(candidates, key=lambda item: item["candidate_path_sha256"]),
+    }
+    return cast(dict[str, Any], _json_safe(normalized))
+
+
+def build_complete_reference_source_requests(coverage_report: object) -> dict[str, Any]:
+    """List every still-missing masked source once; never authorizes release."""
+    report = _validated_candidate_coverage_report(coverage_report)
+    source_candidates: dict[str, set[str]] = {}
+    requestable_candidates: set[str] = set()
+    no_source_candidates: list[str] = []
+    all_candidates = {cast(str, item["candidate_path_sha256"]) for item in report["candidates"]}
+    missing_pairs: set[tuple[str, str]] = set()
+    for candidate in report["candidates"]:
+        candidate_id = cast(str, candidate["candidate_path_sha256"])
+        missing_sources = cast(list[str], candidate["missing_source_path_sha256"])
+        if candidate["listed_status"] == "NO_LISTED_SOURCES":
+            no_source_candidates.append(candidate_id)
+        for source_id in missing_sources:
+            pair = (candidate_id, source_id)
+            if pair in missing_pairs:
+                raise ArchiveError("candidate coverage contains duplicate missing pair")
+            missing_pairs.add(pair)
+            requestable_candidates.add(candidate_id)
+            source_candidates.setdefault(source_id, set()).add(candidate_id)
+
+    pending = dict(source_candidates)
+    requested_pairs: set[tuple[str, str]] = set()
+    supplemented_candidates: set[str] = set()
+    requests: list[dict[str, Any]] = []
+    while pending:
+        ranked = [
+            (
+                -len(candidate_ids - supplemented_candidates),
+                -len(candidate_ids),
+                source_id,
+            )
+            for source_id, candidate_ids in pending.items()
+        ]
+        _, _, selected_source = min(ranked)
+        selected_candidates = pending.pop(selected_source)
+        newly_supplemented = selected_candidates - supplemented_candidates
+        supplemented_candidates.update(selected_candidates)
+        selected_pairs = {(candidate_id, selected_source) for candidate_id in selected_candidates}
+        if not selected_pairs <= missing_pairs or selected_pairs & requested_pairs:
+            raise ArchiveError("complete source requests contain a repeated or unexpected pair")
+        requested_pairs.update(selected_pairs)
+        requests.append(
+            {
+                "request_number": len(requests) + 1,
+                "source_path_sha256": selected_source,
+                "missing_candidate_count": len(selected_candidates),
+                "missing_candidate_path_sha256": sorted(selected_candidates),
+                "newly_supplemented_candidate_count": len(newly_supplemented),
+                "cumulative_supplemented_candidate_count": len(supplemented_candidates),
+                "remaining_candidate_count": len(
+                    (requestable_candidates - supplemented_candidates) | set(no_source_candidates)
+                ),
+                "missing_association_count": len(selected_pairs),
+                "remaining_missing_association_count": len(missing_pairs - requested_pairs),
+            }
+        )
+
+    if requested_pairs != missing_pairs:
+        raise ArchiveError("complete source request plan does not cover each missing pair once")
+    output = {
+        "schema_version": 1,
+        "status": report["status"],
+        "coverage": report["coverage"],
+        "observed_at": report["observed_at"],
+        "output_mode": "COMPLETE_SOURCE_REQUESTS",
+        "input_impact_sha256": report["input_impact_sha256"],
+        "index_sha256": report["index_sha256"],
+        "candidate_coverage_sha256": None,
+        "disposition": "NO_RELEASE_AUTHORIZED",
+        "planning_assumption": (
+            "排序假設每個來源都能補齊其列出的缺漏關聯；這不是已取得來源證明，也不宣稱全域最優。"
+        ),
+        "counts": {
+            "candidate_count": len(all_candidates),
+            "unique_source_count": report["counts"]["unique_source_count"],
+            "singleton_source_count": report["counts"]["singleton_source_count"],
+            "expected_association_count": report["counts"]["expected"],
+            "matched_association_count": report["counts"]["matched"],
+            "missing_association_count": report["counts"]["missing"],
+            "unique_missing_source_count": len(source_candidates),
+            "requestable_candidate_count": len(requestable_candidates),
+            "unrequestable_no_source_candidate_count": len(no_source_candidates),
+            "missing_reference_source_root_count": len(
+                report["missing_reference_source_roots_sha256"]
+            ),
+            "request_count": len(requests),
+            "planned_supplemented_candidate_count": len(supplemented_candidates),
+            "remaining_candidate_count": len(
+                (requestable_candidates - supplemented_candidates) | set(no_source_candidates)
+            ),
+        },
+        "missing_reference_source_roots_sha256": report["missing_reference_source_roots_sha256"],
+        "unrequestable_no_source_candidate_path_sha256": sorted(no_source_candidates),
+        "requests": requests,
+    }
+    return cast(dict[str, Any], _json_safe(output))
+
+
+def write_complete_reference_source_requests(
+    impact_path: Path,
+    impact_sha256: str,
+    coverage_path: Path,
+    coverage_sha256: str,
+    output: Path,
+) -> None:
+    """Verify a pinned coverage file against its impact, then write one masked plan."""
+    try:
+        impact_payload = _read_pinned_regular_file(impact_path, "impact")
+        actual_impact_sha256 = hashlib.sha256(impact_payload).hexdigest()
+        if actual_impact_sha256 != _sha256_value(impact_sha256, "impact_sha256"):
+            raise ArchiveError("impact SHA-256 不符")
+        coverage_payload = _read_pinned_regular_file(coverage_path, "candidate coverage")
+        actual_coverage_sha256 = hashlib.sha256(coverage_payload).hexdigest()
+        if actual_coverage_sha256 != _sha256_value(coverage_sha256, "coverage_sha256"):
+            raise ArchiveError("candidate coverage SHA-256 不符")
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value: dict[str, Any] = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ArchiveError("輸入含重複 JSON key")
+                value[key] = item
+            return value
+
+        impact_data = json.loads(impact_payload, object_pairs_hook=unique_object)
+        coverage_data = json.loads(coverage_payload, object_pairs_hook=unique_object)
+        recomputed = build_reference_source_gaps(
+            impact_data, actual_impact_sha256, candidate_coverage=True
+        )
+        normalized_coverage = _validated_candidate_coverage_report(coverage_data)
+        normalized_recomputed = _validated_candidate_coverage_report(recomputed)
+        if _json_safe(normalized_coverage) != _json_safe(normalized_recomputed):
+            raise ArchiveError("candidate coverage does not match the pinned impact")
+        requests = build_complete_reference_source_requests(normalized_coverage)
+        requests["candidate_coverage_sha256"] = actual_coverage_sha256
+        requests = cast(dict[str, Any], _json_safe(requests))
+
+        if hashlib.sha256(_read_pinned_regular_file(impact_path, "impact")).hexdigest() != (
+            actual_impact_sha256
+        ):
+            raise ArchiveError("產生補件清單期間 impact 已變動")
+        if (
+            hashlib.sha256(
+                _read_pinned_regular_file(coverage_path, "candidate coverage")
+            ).hexdigest()
+            != actual_coverage_sha256
+        ):
+            raise ArchiveError("產生補件清單期間 candidate coverage 已變動")
+        if not output.is_absolute() or output.is_symlink():
+            raise ArchiveError("output 必須是絕對且非 symlink 路徑")
+        fd = os.open(
+            output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(_json_safe(requests), ensure_ascii=False, sort_keys=True, indent=2)
+                + "\n"
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (ValueError, OSError) as exc:
+        raise ArchiveError(f"無法產生完整離線來源補件清單：{exc}") from exc
+
+
 def write_reference_source_gaps(
     impact_path: Path,
     impact_sha256: str,
@@ -3335,6 +3671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     evidence_parser.add_argument("--impact-sha256", required=True)
     evidence_parser.add_argument("--evidence")
     evidence_parser.add_argument("--evidence-sha256")
+    evidence_parser.add_argument("--candidate-coverage-input")
+    evidence_parser.add_argument("--candidate-coverage-sha256")
     evidence_parser.add_argument("--output", required=True)
     mode = evidence_parser.add_mutually_exclusive_group()
     mode.add_argument("--requests-output")
@@ -3342,6 +3680,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--candidate-coverage",
         action="store_true",
         help="Count evidence for every listed candidate/source pair, including singletons",
+    )
+    mode.add_argument(
+        "--complete-source-requests",
+        action="store_true",
+        help="Write a complete masked request plan from pinned candidate coverage",
     )
 
     args = parser.parse_args(argv)
@@ -3353,15 +3696,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "reference-impact":
             write_reference_impact(Path(args.report), args.report_sha256, Path(args.output))
         elif args.command == "reference-evidence":
-            write_reference_source_gaps(
-                Path(args.impact),
-                args.impact_sha256,
-                Path(args.evidence) if args.evidence else None,
-                args.evidence_sha256,
-                Path(args.output),
-                Path(args.requests_output) if args.requests_output else None,
-                candidate_coverage=args.candidate_coverage,
-            )
+            if args.complete_source_requests:
+                if (
+                    args.evidence
+                    or args.evidence_sha256
+                    or args.requests_output
+                    or args.candidate_coverage
+                    or not args.candidate_coverage_input
+                    or not args.candidate_coverage_sha256
+                ):
+                    raise ArchiveError(
+                        "complete-source-requests requires only impact and "
+                        "pinned candidate coverage"
+                    )
+                write_complete_reference_source_requests(
+                    Path(args.impact),
+                    args.impact_sha256,
+                    Path(args.candidate_coverage_input),
+                    args.candidate_coverage_sha256,
+                    Path(args.output),
+                )
+            else:
+                if args.candidate_coverage_input or args.candidate_coverage_sha256:
+                    raise ArchiveError(
+                        "candidate-coverage input is only valid with complete-source-requests"
+                    )
+                write_reference_source_gaps(
+                    Path(args.impact),
+                    args.impact_sha256,
+                    Path(args.evidence) if args.evidence else None,
+                    args.evidence_sha256,
+                    Path(args.output),
+                    Path(args.requests_output) if args.requests_output else None,
+                    candidate_coverage=args.candidate_coverage,
+                )
         elif args.command == "upload":
             upload_selection(
                 Path(args.selection),

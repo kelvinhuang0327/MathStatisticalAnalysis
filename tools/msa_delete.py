@@ -79,6 +79,8 @@ PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
 _PARSE_CACHE_MAX_ENTRIES = 256
 _PARSE_CACHE_MAX_TOTAL_BYTES = 2 * 1024 * 1024
 _PARSE_CACHE_MAX_INPUT_BYTES = 64 * 1024
+_PRODUCT_REFERENCE_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_PRODUCT_REFERENCE_CACHE_BYTES_PER_PATH = 512
 
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -116,6 +118,17 @@ class ProtectedPath:
     path: Path
     source: str
     container: bool = False
+
+
+@dataclass(frozen=True)
+class _ProductReferenceCacheEntry:
+    ref: str | None
+    stdout_sha256: bytes
+    stdout_size: int
+    home: str
+    main_checkout_aliases: tuple[str, ...]
+    paths: tuple[ProtectedPath, ...]
+    estimated_size: int
 
 
 @dataclass(frozen=True)
@@ -631,6 +644,11 @@ class DeleteManager:
         self._path_parse_cache_hits = 0
         self._path_parse_cache_misses = 0
         self._path_parse_cache_bypasses = 0
+        self._product_reference_cache: dict[str, _ProductReferenceCacheEntry] = {}
+        self._product_reference_cache_bytes = 0
+        self._product_reference_cache_hits = 0
+        self._product_reference_cache_misses = 0
+        self._product_reference_cache_enabled = True
 
     def _cached_path_references(self, source_kind: str, raw: bytes) -> tuple[Path, ...]:
         """Reuse parsing only when the exact successfully read bytes match."""
@@ -1712,16 +1730,61 @@ class DeleteManager:
         if result.returncode not in (0, 1):
             raise RuntimeError(_command_error(result))
 
+        source_kind = "worktree" if ref is None else "origin"
         source_name = f"src/lottolab or tools ({ref or '目前工作樹'})"
-        paths: list[ProtectedPath] = []
         main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        main_checkout_alias_key = tuple(sorted(str(alias) for alias in main_checkout_aliases))
+        home_key = str(self.runtime.home)
+        stdout_bytes = result.stdout.encode("utf-8")
+        stdout_sha256 = hashlib.sha256(stdout_bytes).digest()
+        cached = self._product_reference_cache.get(source_kind)
+        if (
+            self._product_reference_cache_enabled
+            and cached is not None
+            and cached.ref == ref
+            and cached.stdout_sha256 == stdout_sha256
+            and cached.stdout_size == len(stdout_bytes)
+            and cached.home == home_key
+            and cached.main_checkout_aliases == main_checkout_alias_key
+        ):
+            self._product_reference_cache_hits += 1
+            return list(cached.paths)
+
+        self._product_reference_cache_misses += 1
+        if cached is not None:
+            self._product_reference_cache_bytes -= cached.estimated_size
+            del self._product_reference_cache[source_kind]
+
+        paths: list[ProtectedPath] = []
         for output_line in result.stdout.splitlines():
             pieces = output_line.split(":", 2)
             content = pieces[2] if len(pieces) == 3 else output_line
-            source_kind = "product:worktree" if ref is None else f"product:ref:{ref}"
-            for value in self._cached_path_references(source_kind, content.encode("utf-8")):
+            for value in _paths_in_text(content, self.runtime.home):
                 is_container = _is_container_reference(value, main_checkout_aliases)
                 paths.append(ProtectedPath(value, source_name, container=is_container))
+
+        if self._product_reference_cache_enabled:
+            paths_tuple = tuple(paths)
+            estimated_size = 128 + sum(
+                _PRODUCT_REFERENCE_CACHE_BYTES_PER_PATH
+                + len(str(item.path).encode("utf-8"))
+                + len(item.source.encode("utf-8"))
+                for item in paths_tuple
+            )
+            if (
+                estimated_size + self._product_reference_cache_bytes
+                <= _PRODUCT_REFERENCE_CACHE_MAX_TOTAL_BYTES
+            ):
+                self._product_reference_cache[source_kind] = _ProductReferenceCacheEntry(
+                    ref=ref,
+                    stdout_sha256=stdout_sha256,
+                    stdout_size=len(stdout_bytes),
+                    home=home_key,
+                    main_checkout_aliases=main_checkout_alias_key,
+                    paths=paths_tuple,
+                    estimated_size=estimated_size,
+                )
+                self._product_reference_cache_bytes += estimated_size
         return paths
 
     def _launchd_references(self) -> tuple[list[ProtectedPath], set[str]]:

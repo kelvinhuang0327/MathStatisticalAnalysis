@@ -1426,7 +1426,7 @@ def _validate_hashed_reference_report(
     if len(candidates_list) != count:
         raise ArchiveError("candidate_count 與 candidates 不符")
     coverage = data["coverage"]
-    if coverage not in {"UNKNOWN", "NO_MISSING_ROOTS_REPORTED"}:
+    if coverage not in ("UNKNOWN", "NO_MISSING_ROOTS_REPORTED"):
         raise ArchiveError("coverage 值不符")
     observed_at = data["observed_at"]
     if observed_at is not None:
@@ -1733,6 +1733,8 @@ _REFERENCE_SOURCE_EVIDENCE_FIELDS = frozenset(
 
 def _validate_reference_impact_snapshot(
     impact: object,
+    *,
+    strict_types: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(impact, dict):
         raise ArchiveError("impact 必須是 JSON 物件")
@@ -1762,7 +1764,11 @@ def _validate_reference_impact_snapshot(
     expected["schema_version"] = 1
     round_tripped_data = json.loads(json.dumps(data))
     round_tripped_expected = json.loads(json.dumps(expected))
-    if round_tripped_data != round_tripped_expected:
+    if round_tripped_data != round_tripped_expected or (
+        strict_types
+        and json.dumps(round_tripped_data, sort_keys=True)
+        != json.dumps(round_tripped_expected, sort_keys=True)
+    ):
         raise ArchiveError("impact 內部欄位或關聯不一致")
     return data, cast(list[dict[str, Any]], data["source_impacts"])
 
@@ -1860,16 +1866,93 @@ def _load_source_evidence(
     return sorted(clean_entries, key=lambda item: item["source_path_sha256"]), entries_by_source
 
 
+def _candidate_source_coverage(
+    impact: Mapping[str, Any],
+    impact_sha256: str,
+    evidence_sha256: str | None,
+    entries: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Count only validated (candidate path, source path) pairs within this index."""
+    path_ids = {source["source_sha256"] for source in impact["source_impacts"]}
+    path_ids.update(row["candidate_path_sha256"] for row in impact["candidates"])
+    matched: dict[str, set[str]] = {}
+    for entry in entries:
+        if entry["source_content_sha256"] in path_ids:
+            raise ArchiveError("來源內容 SHA-256 與已列路徑識別碼混用")
+        for candidate_id in entry["candidate_path_sha256"]:
+            matched.setdefault(candidate_id, set()).add(entry["source_path_sha256"])
+
+    rows: list[dict[str, Any]] = []
+    matched_count = 0
+    for candidate in impact["candidates"]:
+        candidate_id = candidate["candidate_path_sha256"]
+        expected = set(cast(list[str], candidate["reference_sources_sha256"]))
+        verified = matched.get(candidate_id, set())
+        missing = expected - verified
+        matched_count += len(verified)
+        rows.append(
+            {
+                "candidate_path_sha256": candidate_id,
+                "expected": len(expected),
+                "matched": len(verified),
+                "missing": len(missing),
+                "matched_source_path_sha256": sorted(verified),
+                "missing_source_path_sha256": sorted(missing),
+                "has_evidence": bool(verified),
+                "listed_status": (
+                    "NO_LISTED_SOURCES"
+                    if not expected
+                    else "ALL_LISTED_MATCHED"
+                    if not missing
+                    else "PARTIAL"
+                    if verified
+                    else "NO_EVIDENCE"
+                ),
+            }
+        )
+    pair_count = impact["counts"]["reference_association_count"]
+    return {
+        "schema_version": 1,
+        "input_impact_sha256": impact_sha256,
+        "index_sha256": impact["index_sha256"],
+        "evidence_sha256": evidence_sha256,
+        "scope": impact["scope"],
+        "coverage": impact["coverage"],
+        "status": impact["status"],
+        "observed_at": impact["observed_at"],
+        "output_mode": "HASH_PATHS",
+        "disposition": "NO_RELEASE_AUTHORIZED",
+        "missing_reference_source_roots_sha256": impact["missing_reference_source_roots_sha256"],
+        "counts": {
+            "candidate_count": len(rows),
+            "unique_source_count": impact["counts"]["unique_source_count"],
+            "singleton_source_count": sum(
+                s["candidate_count"] == 1 for s in impact["source_impacts"]
+            ),
+            "expected": pair_count,
+            "matched": matched_count,
+            "missing": pair_count - matched_count,
+            "missing_reference_source_root_count": len(
+                impact["missing_reference_source_roots_sha256"]
+            ),
+        },
+        "candidates": rows,
+    }
+
+
 def build_reference_source_gaps(
     impact: object,
     impact_sha256: str,
     *,
     evidence: object | None = None,
     evidence_sha256: str | None = None,
+    candidate_coverage: bool = False,
 ) -> dict[str, Any]:
     """Reconcile independently timestamped, masked source evidence in memory only."""
     expected_impact_sha256 = _sha256_value(impact_sha256, "impact_sha256")
-    clean_impact, source_impacts = _validate_reference_impact_snapshot(impact)
+    clean_impact, source_impacts = _validate_reference_impact_snapshot(
+        impact, strict_types=candidate_coverage
+    )
     evidence_entries: list[dict[str, Any]] = []
     entries_by_source: dict[str, dict[str, Any]] = {}
     if evidence is None:
@@ -1884,6 +1967,16 @@ def build_reference_source_gaps(
             impact=clean_impact,
             impact_sha256=expected_impact_sha256,
             source_impacts=source_impacts,
+        )
+
+    if candidate_coverage:
+        if (
+            isinstance(evidence, dict)
+            and type(cast(dict[str, Any], evidence)["schema_version"]) is not int
+        ):
+            raise ArchiveError("evidence schema_version 必須是整數")
+        return _candidate_source_coverage(
+            clean_impact, expected_impact_sha256, evidence_sha256, evidence_entries
         )
 
     gaps: list[dict[str, Any]] = []
@@ -2089,6 +2182,8 @@ def write_reference_source_gaps(
     evidence_sha256: str | None,
     output: Path,
     requests_output: Path | None = None,
+    *,
+    candidate_coverage: bool = False,
 ) -> None:
     """Validate pinned masked inputs and exclusively write a hashed-only report."""
     try:
@@ -2124,9 +2219,12 @@ def write_reference_source_gaps(
             actual_impact_sha256,
             evidence=evidence_data,
             evidence_sha256=actual_evidence_sha256,
+            candidate_coverage=candidate_coverage,
         )
         outputs = [(output, report)]
         if requests_output is not None:
+            if candidate_coverage:
+                raise ArchiveError("requests-output requires the shared-source report")
             if requests_output == output:
                 raise ArchiveError("output and requests_output must differ")
             outputs.append((requests_output, build_reference_source_requests(report)))
@@ -3238,7 +3336,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     evidence_parser.add_argument("--evidence")
     evidence_parser.add_argument("--evidence-sha256")
     evidence_parser.add_argument("--output", required=True)
-    evidence_parser.add_argument("--requests-output")
+    mode = evidence_parser.add_mutually_exclusive_group()
+    mode.add_argument("--requests-output")
+    mode.add_argument(
+        "--candidate-coverage",
+        action="store_true",
+        help="Count evidence for every listed candidate/source pair, including singletons",
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -3256,6 +3360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.evidence_sha256,
                 Path(args.output),
                 Path(args.requests_output) if args.requests_output else None,
+                candidate_coverage=args.candidate_coverage,
             )
         elif args.command == "upload":
             upload_selection(

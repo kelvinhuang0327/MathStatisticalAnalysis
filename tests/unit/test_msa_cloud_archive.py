@@ -1659,8 +1659,9 @@ def test_reference_evidence_matches_source_ids_and_keeps_partial_gaps_and_hash_r
         "bad_content_hash",
     ],
 )
+@pytest.mark.parametrize("coverage_args", [[], ["--candidate-coverage"]])
 def test_reference_evidence_rejects_conflicting_or_stale_rows(
-    tmp_path: Path, mutation: str
+    tmp_path: Path, mutation: str, coverage_args: list[str]
 ) -> None:
     source = _impact_sha("source")
     report = _impact_report(
@@ -1711,6 +1712,7 @@ def test_reference_evidence_rejects_conflicting_or_stale_rows(
                 evidence_path=evidence_path,
                 evidence_sha256=evidence_sha256,
             )
+            + coverage_args
         )
         == 1
     )
@@ -2043,3 +2045,90 @@ def test_reference_source_requests_reject_wrong_sha_and_existing_second_output(
     empty_impact = archive.build_reference_impact(_impact_report([]), _impact_sha("empty"))
     empty_gaps = archive.build_reference_source_gaps(empty_impact, "0" * 64)
     assert archive.build_reference_source_requests(empty_gaps)["requests"] == []
+
+
+def test_candidate_coverage_counts_only_listed_pairs_and_preserves_unknown_scope(
+    tmp_path: Path,
+) -> None:
+    shared, unique, solo = [_impact_sha(name) for name in ("shared", "unique", "solo")]
+    root = _impact_sha("missing root")
+    report = _impact_report(
+        [
+            _impact_candidate("a", planning=[shared], other=[unique]),
+            _impact_candidate("b", planning=[shared], other=[]),
+            _impact_candidate("c", planning=[], other=[solo]),
+            _impact_candidate("empty", planning=[], other=[]),
+        ],
+        missing_roots=[root],
+    )
+    impact_path, digest, impact = _write_source_gap_impact(tmp_path, report)
+    a, b, c, empty = [_impact_sha(name) for name in ("a", "b", "c", "empty")]
+    entries = [
+        _source_evidence_entry(shared, impact, [a]),
+        _source_evidence_entry(solo, impact, [c]),
+    ]
+    for entry in entries:
+        entry["impact_sha256"] = digest
+    observed: list[list[dict[str, Any]]] = []
+    evidence_path = tmp_path / "proof.json"
+    for i, ordered in enumerate((entries, list(reversed(entries)))):
+        archive.write_json(evidence_path, {"schema_version": 1, "entries": ordered})
+        output = tmp_path / f"coverage-{i}.json"
+        args = _source_evidence_args(
+            impact_path,
+            digest,
+            output,
+            evidence_path=evidence_path,
+            evidence_sha256=hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+        )
+        assert archive.main([*args, "--candidate-coverage"]) == 0
+        coverage = archive.read_json(output)
+        preserved = output.read_bytes()
+        assert archive.main([*args, "--candidate-coverage"]) == 1
+        assert output.read_bytes() == preserved
+        assert coverage["counts"] == {
+            "candidate_count": 4,
+            "unique_source_count": 3,
+            "singleton_source_count": 2,
+            "expected": 4,
+            "matched": 2,
+            "missing": 2,
+            "missing_reference_source_root_count": 1,
+        }
+        assert coverage["missing_reference_source_roots_sha256"] == [root]
+        assert coverage["status"] == "UNKNOWN_SCOPE"
+        assert coverage["disposition"] == "NO_RELEASE_AUTHORIZED"
+        rows = {row["candidate_path_sha256"]: row for row in coverage["candidates"]}
+        assert rows[a]["missing_source_path_sha256"] == [unique]
+        assert rows[a]["listed_status"] == "PARTIAL"
+        assert rows[b]["missing_source_path_sha256"] == [shared]
+        assert rows[b]["has_evidence"] is False
+        assert rows[c]["listed_status"] == "ALL_LISTED_MATCHED"
+        assert rows[c]["has_evidence"] is True
+        assert rows[empty]["listed_status"] == "NO_LISTED_SOURCES"
+        for row in rows.values():
+            assert row["expected"] == row["matched"] + row["missing"]
+            assert not set(row["matched_source_path_sha256"]).intersection(
+                row["missing_source_path_sha256"]
+            )
+        observed.append(coverage["candidates"])
+    assert observed[0] == observed[1]
+    entries[0]["source_content_sha256"] = unique
+    with pytest.raises(archive.ArchiveError, match="路徑識別碼混用"):
+        archive.build_reference_source_gaps(
+            impact,
+            digest,
+            evidence={"schema_version": 1, "entries": entries},
+            evidence_sha256=_impact_sha("evidence"),
+            candidate_coverage=True,
+        )
+
+
+def test_candidate_coverage_empty_index_and_invalid_count_type() -> None:
+    impact = archive.build_reference_impact(_impact_report([]), _impact_sha("empty"))
+    result = archive.build_reference_source_gaps(impact, "0" * 64, candidate_coverage=True)
+    assert result["candidates"] == []
+    assert result["counts"]["expected"] == 0
+    impact["counts"]["reference_association_count"] = False
+    with pytest.raises(archive.ArchiveError):
+        archive.build_reference_source_gaps(impact, "0" * 64, candidate_coverage=True)

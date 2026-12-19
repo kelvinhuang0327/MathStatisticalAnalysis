@@ -88,6 +88,7 @@ def _parse_invocation(command: str, line_number: int) -> dict[str, Any]:
         "code": None,
         "goal": None,
         "branch": None,
+        "output_root": None,
         "pr": None,
         "continued_from": None,
         "check_only": False,
@@ -105,6 +106,7 @@ def _parse_invocation(command: str, line_number: int) -> dict[str, Any]:
     positions = {
         "--goal": "goal",
         "--branch": "branch",
+        "--output-root": "output_root",
         "--pr": "pr",
         "--continue-of": "continued_from",
     }
@@ -227,7 +229,29 @@ def _owner_records(scratch_root: Path, code: str) -> list[dict[str, Any]]:
     return records
 
 
-def _owner_matches(owner_record: dict[str, Any], invocation: dict[str, Any]) -> bool:
+def _output_root_identity(value: Any, scratch_root: Path) -> tuple[str, str] | None:
+    """Return the run-guard's lexical output-root identity without claiming it."""
+    if not isinstance(value, str) or not value:
+        return None
+    supplied = Path(value)
+    if not supplied.is_absolute() or ".." in supplied.parts:
+        return None
+    scratch = Path(os.path.abspath(os.fspath(scratch_root)))
+    candidate = Path(os.path.abspath(os.fspath(supplied)))
+    try:
+        relative = candidate.relative_to(scratch)
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    normalized = unicodedata.normalize("NFKC", relative.as_posix()).casefold()
+    key = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return normalized, key
+
+
+def _owner_matches(
+    owner_record: dict[str, Any], invocation: dict[str, Any], scratch_root: Path
+) -> bool:
     raw_owner = owner_record.get("owner")
     if not isinstance(raw_owner, dict) or "error" in owner_record:
         return False
@@ -235,13 +259,54 @@ def _owner_matches(owner_record: dict[str, Any], invocation: dict[str, Any]) -> 
     code = invocation.get("code")
     goal = invocation.get("goal")
     branch = invocation.get("branch")
-    if not isinstance(code, str) or not isinstance(goal, str) or not isinstance(branch, str):
+    if not isinstance(code, str) or not isinstance(goal, str):
+        return False
+    if branch is None:
+        output_root = invocation.get("output_root")
+        identity = _output_root_identity(output_root, scratch_root)
+        if identity is None:
+            return False
+        normalized, key = identity
+        owner_key = owner.get("output_root_key")
+        owner_normalized = owner.get("output_root_normalized")
+        if (
+            "branch" not in owner
+            or owner.get("branch") is not None
+            or not isinstance(owner_key, str)
+            or not isinstance(owner_normalized, str)
+            or not _SHA256.fullmatch(owner_key)
+            or hashlib.sha256(owner_normalized.encode("utf-8")).hexdigest() != owner_key
+        ):
+            return False
+        owner_goal = owner.get("goal_normalized")
+        return (
+            owner.get("code") == code
+            and isinstance(owner_goal, str)
+            and _normalize_goal(owner_goal) == _normalize_goal(goal)
+            and "continued_from" in owner
+            and owner.get("continued_from") == invocation.get("continued_from")
+            and owner_normalized == normalized
+            and owner_key == key
+        )
+    if not isinstance(branch, str):
         return False
     owner_goal = owner.get("goal_normalized")
     if not isinstance(owner_goal, str):
         owner_goal = owner.get("goal")
     if not isinstance(owner_goal, str):
         owner_goal = owner.get("goal_raw")
+    output_root_matches = True
+    if invocation.get("output_root") is not None:
+        identity = _output_root_identity(invocation.get("output_root"), scratch_root)
+        if identity is None:
+            return False
+        normalized, key = identity
+        output_root_matches = (
+            owner.get("output_root_normalized") == normalized
+            and owner.get("output_root_key") == key
+        )
+    elif "output_root_normalized" in owner or "output_root_key" in owner:
+        output_root_matches = False
     return (
         owner.get("code") == code
         and isinstance(owner_goal, str)
@@ -249,32 +314,101 @@ def _owner_matches(owner_record: dict[str, Any], invocation: dict[str, Any]) -> 
         and owner.get("branch") == branch
         and "continued_from" in owner
         and owner.get("continued_from") == invocation.get("continued_from")
+        and output_root_matches
     )
 
 
-def _claim_evidence(invocation: dict[str, Any], owners: list[dict[str, Any]]) -> dict[str, Any]:
+def _claim_evidence(
+    invocation: dict[str, Any], owners: list[dict[str, Any]], scratch_root: Path
+) -> dict[str, Any]:
+    if invocation.get("parse_errors"):
+        return {
+            "status": "AMBIGUOUS",
+            "basis": [],
+            "reasons": ["msa_start arguments are conflicting or incomplete"],
+        }
     if any("error" in owner for owner in owners):
         return {
             "status": "UNKNOWN",
             "basis": [],
             "reasons": ["owner record is missing, unreadable, or inconsistent"],
         }
-    matching = [owner for owner in owners if _owner_matches(owner, invocation)]
-    if len(matching) > 1:
+    if len(owners) > 1:
         return {
             "status": "AMBIGUOUS",
-            "basis": [item["path"] for item in matching],
-            "reasons": [f"multiple exact owner records match ({len(matching)})"],
+            "basis": [item["path"] for item in owners],
+            "reasons": [f"multiple owner records found ({len(owners)})"],
         }
+    branch = invocation.get("branch")
+    if branch is None:
+        identity = _output_root_identity(invocation.get("output_root"), scratch_root)
+        if identity is None:
+            return {
+                "status": "UNKNOWN",
+                "basis": [],
+                "reasons": [
+                    "data-task claim requires a valid absolute --output-root under shared scratch"
+                ],
+            }
+        if not owners:
+            return {
+                "status": "UNCLAIMED",
+                "basis": [],
+                "reasons": [
+                    "no exact data-task owner match; UNCLAIMED does not authorize re-dispatch"
+                ],
+            }
+        owner_record = owners[0]
+        owner = owner_record.get("owner")
+        if not isinstance(owner, dict):
+            return {"status": "UNKNOWN", "basis": [], "reasons": ["owner record is incomplete"]}
+        owner_object = cast(dict[str, Any], owner)
+        required = (
+            "code",
+            "goal_normalized",
+            "branch",
+            "continued_from",
+            "output_root_normalized",
+            "output_root_key",
+        )
+        missing = [field for field in required if field not in owner_object]
+        if missing:
+            return {
+                "status": "UNKNOWN",
+                "basis": [],
+                "reasons": [f"owner record is missing required fields: {', '.join(missing)}"],
+            }
+        owner_normalized = owner_object.get("output_root_normalized")
+        owner_key = owner_object.get("output_root_key")
+        if (
+            owner_object.get("branch") is not None
+            or not isinstance(owner_object.get("code"), str)
+            or not isinstance(owner_object.get("goal_normalized"), str)
+            or not owner_object.get("goal_normalized")
+            or not (
+                owner_object.get("continued_from") is None
+                or isinstance(owner_object.get("continued_from"), str)
+            )
+            or not isinstance(owner_normalized, str)
+            or not isinstance(owner_key, str)
+            or not _SHA256.fullmatch(owner_key)
+            or hashlib.sha256(owner_normalized.encode("utf-8")).hexdigest() != owner_key
+        ):
+            return {
+                "status": "UNKNOWN",
+                "basis": [],
+                "reasons": ["owner data-task claim fields are malformed or inconsistent"],
+            }
+    matching = [owner for owner in owners if _owner_matches(owner, invocation, scratch_root)]
     if matching:
         return {
             "status": "CLAIMED",
             "basis": [matching[0]["path"]],
-            "reasons": ["owner code, goal, branch, and continued_from match"],
+            "reasons": ["one exact owner record matches the task identity and claim target"],
         }
     reason = "no exact matching owner record"
     if owners:
-        reason = "owner records exist but code, goal, branch, or continued_from differs"
+        reason = "owner record differs; this does not authorize re-dispatch"
     return {"status": "UNCLAIMED", "basis": [], "reasons": [reason]}
 
 
@@ -404,8 +538,137 @@ def _acceptance_status(payload: dict[str, Any]) -> tuple[str, list[str]]:
     return "PASS", ["all required acceptance fields report success"]
 
 
+def _diagnostic_gaps(record: dict[str, Any], code: str) -> dict[str, Any]:
+    """Describe named local evidence gaps without changing acceptance verdicts."""
+    identity_fields = [field for field in ("task_code", "task_id") if field in record]
+    identity_conflicts: list[str] = []
+    identity_missing: list[str] = []
+    if not identity_fields:
+        identity_missing = ["task_code or task_id"]
+    else:
+        for field in identity_fields:
+            value = record[field]
+            if not isinstance(value, str) or _normalize_goal(value) != _normalize_goal(code):
+                identity_conflicts.append(field)
+
+    prompt_hash = record.get("prompt_sha256")
+    prompt_hash_missing: list[str] = []
+    prompt_hash_conflicts: list[str] = []
+    if not isinstance(prompt_hash, str) or not _SHA256.fullmatch(prompt_hash):
+        prompt_hash_missing = ["prompt_sha256"]
+
+    acceptance = record.get("acceptance")
+    acceptance_record: dict[str, Any] = (
+        cast(dict[str, Any], acceptance) if isinstance(acceptance, dict) else {}
+    )
+    missing_fields: list[str] = []
+    conflicting_fields: list[str] = []
+
+    focused_candidates: list[tuple[str, dict[str, Any]]] = []
+    for key, value in acceptance_record.items():
+        if key.startswith("focused_pytest") and isinstance(value, dict):
+            focused_candidates.append((key, cast(dict[str, Any], value)))
+    focused_finals: list[tuple[str, dict[str, Any]]] = [
+        item
+        for item in focused_candidates
+        if item[0] == "focused_pytest_final" or item[0].startswith("focused_pytest_final_")
+    ]
+    selected: tuple[str, dict[str, Any]] | None = None
+    if len(focused_finals) == 1:
+        selected = focused_finals[0]
+    elif len(focused_finals) > 1 or len(focused_candidates) > 1:
+        conflicting_fields.extend(f"acceptance.{key}" for key, _ in focused_candidates)
+    elif focused_candidates:
+        selected = focused_candidates[0]
+
+    if selected is None:
+        prefix = "acceptance.focused_pytest_final"
+        missing_fields.extend(
+            f"{prefix}.{field}" for field in ("exit", "passed", "failed", "skipped")
+        )
+        selected_name = None
+        focused_exit_conflicts: list[str] = []
+    else:
+        selected_name, focused_check = selected
+        prefix = f"acceptance.{selected_name}"
+        for field in ("exit", "passed", "failed", "skipped"):
+            if field not in focused_check or type(focused_check[field]) is not int:
+                missing_fields.append(f"{prefix}.{field}")
+        exits = [focused_check[key] for key in ("exit", "final_exit") if key in focused_check]
+        focused_exit_conflicts = []
+        if len(exits) > 1 and (
+            any(type(value) is not int for value in exits) or len(set(exits)) != 1
+        ):
+            focused_exit_conflicts = [f"{prefix}.exit", f"{prefix}.final_exit"]
+            conflicting_fields.extend(focused_exit_conflicts)
+
+    for category, fields in (
+        ("pyright", ("exit", "errors")),
+        ("ruff_check", ("exit",)),
+        ("ruff_format_check", ("exit",)),
+        ("git_diff_check", ("exit",)),
+    ):
+        raw_check = acceptance_record.get(category)
+        if not isinstance(raw_check, dict):
+            missing_fields.append(f"acceptance.{category}")
+            continue
+        check = cast(dict[str, Any], raw_check)
+        for field in fields:
+            if field not in check or type(check[field]) is not int:
+                missing_fields.append(f"acceptance.{category}.{field}")
+
+    if isinstance(prompt_hash, str) and _SHA256.fullmatch(prompt_hash):
+        # The caller adds the expected digest comparison, where the original bytes are available.
+        prompt_hash_status = "PRESENT"
+    else:
+        prompt_hash_status = "MISSING_OR_INVALID"
+    if identity_conflicts:
+        identity_status = "CONFLICT"
+    elif identity_missing:
+        identity_status = "MISSING"
+    else:
+        identity_status = "PRESENT"
+    return {
+        "task_identity": {
+            "status": identity_status,
+            "missing_fields": identity_missing,
+            "conflicting_fields": identity_conflicts,
+        },
+        "prompt_sha256": {
+            "status": prompt_hash_status,
+            "missing_fields": prompt_hash_missing,
+            "conflicting_fields": prompt_hash_conflicts,
+        },
+        "focused_pytest": {
+            "selected_field": selected_name,
+            "missing_fields": [
+                field for field in missing_fields if field.startswith("acceptance.focused_pytest")
+            ],
+            "conflicting_fields": focused_exit_conflicts
+            or [
+                field
+                for field in conflicting_fields
+                if field.startswith("acceptance.focused_pytest")
+            ],
+            "skipped_recorded": bool(
+                selected is not None
+                and type(selected[1].get("skipped")) is int
+                and selected[1]["skipped"] >= 0
+            ),
+        },
+        "acceptance": {
+            "missing_fields": missing_fields,
+            "conflicting_fields": conflicting_fields,
+        },
+    }
+
+
 def _verification_evidence(
-    path: Path, code: str, prompt_bytes: bytes, content: bytes | None = None
+    path: Path,
+    code: str,
+    prompt_bytes: bytes,
+    content: bytes | None = None,
+    include_diagnostic_gaps: bool = False,
 ) -> dict[str, Any]:
     evidence: dict[str, Any] = {
         "source": str(path),
@@ -433,6 +696,17 @@ def _verification_evidence(
         evidence["reasons"] = ["verification.json is not a JSON object"]
         return evidence
     record = cast(dict[str, Any], payload)
+    if include_diagnostic_gaps:
+        gaps = _diagnostic_gaps(record, code)
+        recorded_hash = record.get("prompt_sha256")
+        if (
+            isinstance(recorded_hash, str)
+            and _SHA256.fullmatch(recorded_hash)
+            and recorded_hash.lower() != hashlib.sha256(prompt_bytes).hexdigest()
+        ):
+            gaps["prompt_sha256"]["status"] = "CONFLICT"
+            gaps["prompt_sha256"]["conflicting_fields"] = ["prompt_sha256"]
+        evidence["diagnostic_gaps"] = gaps
 
     identities = [record[key] for key in ("task_code", "task_id") if key in record]
     if not identities:
@@ -551,7 +825,12 @@ def parse_evidence_bindings(
     return bindings
 
 
-def _explicit_evidence(binding: dict[str, Any], code: str, prompt_bytes: bytes) -> dict[str, Any]:
+def _explicit_evidence(
+    binding: dict[str, Any],
+    code: str,
+    prompt_bytes: bytes,
+    include_diagnostic_gaps: bool = False,
+) -> dict[str, Any]:
     path = cast(Path, binding["path"])
     content = cast(bytes, binding["content"])
     digest = cast(str, binding["sha256"])
@@ -562,7 +841,13 @@ def _explicit_evidence(binding: dict[str, Any], code: str, prompt_bytes: bytes) 
     if isinstance(payload, dict):
         record = cast(dict[str, Any], payload)
         if any(key in record for key in ("task_code", "task_id", "prompt_sha256", "acceptance")):
-            evidence = _verification_evidence(path, code, prompt_bytes, content=content)
+            evidence = _verification_evidence(
+                path,
+                code,
+                prompt_bytes,
+                content=content,
+                include_diagnostic_gaps=include_diagnostic_gaps,
+            )
             evidence["external_sha256"] = digest
             evidence["basis"].append("external SHA-256 matches")
             return evidence
@@ -637,13 +922,21 @@ def _output_evidence(
     code: str,
     outputs: list[dict[str, Any]],
     prompt_bytes: bytes,
+    include_diagnostic_gaps: bool = False,
 ) -> list[dict[str, Any]]:
     evidence: list[dict[str, Any]] = []
     for output in outputs:
         output_dir = Path(cast(str, output["path"]))
         verification = output_dir / "verification.json"
         if verification.exists() or verification.is_symlink():
-            evidence.append(_verification_evidence(verification, code, prompt_bytes))
+            evidence.append(
+                _verification_evidence(
+                    verification,
+                    code,
+                    prompt_bytes,
+                    include_diagnostic_gaps=include_diagnostic_gaps,
+                )
+            )
         else:
             basis = ["output directory exists"]
             if output.get("status_source") is not None:
@@ -780,6 +1073,8 @@ def _status_for(
         return "OUTPUT_PRESENT", reasons
     if claim_status == "CLAIMED":
         return "CLAIMED_NO_OUTPUT", reasons
+    if claim_status == "UNKNOWN":
+        return "UNKNOWN", [*reasons, "claim evidence is incomplete"]
     return "UNCLAIMED", reasons
 
 
@@ -788,6 +1083,7 @@ def analyze_prompt(
     scratch_root: Path,
     check_gh: bool = False,
     evidence_bindings: dict[str, dict[str, Any]] | None = None,
+    include_diagnostic_gaps: bool = False,
 ) -> dict[str, Any]:
     """Analyze one prompt and all exact-code matches below the scratch root."""
     try:
@@ -805,13 +1101,15 @@ def analyze_prompt(
         if isinstance(code, str) and _CODE.fullmatch(code):
             owners = _owner_records(scratch_root, code)
             outputs = _output_folders(scratch_root, code)
-            output_evidence = _output_evidence(scratch_root, code, outputs, prompt_bytes)
+            output_evidence = _output_evidence(
+                scratch_root, code, outputs, prompt_bytes, include_diagnostic_gaps
+            )
         else:
             owners = []
             outputs = []
             output_evidence = []
         gh = _gh_record(invocation, project_root, check_gh)
-        claim = _claim_evidence(invocation, owners)
+        claim = _claim_evidence(invocation, owners, scratch_root)
         invocation["owners"] = owners
         invocation["output_folders"] = outputs
         invocation["gh"] = gh
@@ -831,12 +1129,14 @@ def analyze_prompt(
             if isinstance(code, str) and _CODE.fullmatch(code):
                 owners = _owner_records(scratch_root, code)
                 outputs = _output_folders(scratch_root, code)
-                output_evidence = _output_evidence(scratch_root, code, outputs, prompt_bytes)
+                output_evidence = _output_evidence(
+                    scratch_root, code, outputs, prompt_bytes, include_diagnostic_gaps
+                )
             else:
                 owners = []
                 output_evidence = []
             preview["owners"] = owners
-            preview["claim"] = _claim_evidence(preview, owners)
+            preview["claim"] = _claim_evidence(preview, owners, scratch_root)
             preview["evidence"] = output_evidence
             preview["evidence_status"], preview["evidence_reasons"] = _aggregate_evidence(
                 output_evidence
@@ -865,7 +1165,10 @@ def analyze_prompt(
             isinstance(code, str)
             and bool(_CODE.fullmatch(code))
             and isinstance(preview.get("goal"), str)
-            and isinstance(preview.get("branch"), str)
+            and (
+                isinstance(preview.get("branch"), str)
+                or (preview.get("branch") is None and isinstance(preview.get("output_root"), str))
+            )
             and preview.get("check_only") is True
         )
         claim = preview["claim"]
@@ -890,7 +1193,9 @@ def analyze_prompt(
         code = code_candidates[0]
         binding = evidence_bindings.get(code)
         if binding is not None:
-            explicit_evidence = _explicit_evidence(binding, code, prompt_bytes)
+            explicit_evidence = _explicit_evidence(
+                binding, code, prompt_bytes, include_diagnostic_gaps
+            )
             evidence_items.append(explicit_evidence)
     elif evidence_bindings and len(set(code_candidates)) > 1:
         evidence_items.append(
@@ -1023,6 +1328,7 @@ def _compact_result(result: dict[str, Any]) -> dict[str, Any]:
         {
             "status": item.get("evidence_status"),
             "artifact_status": item.get("artifact_status"),
+            **({"diagnostic_gaps": item["diagnostic_gaps"]} if "diagnostic_gaps" in item else {}),
         }
         for item in result.get("evidence", [])
     ]
@@ -1080,6 +1386,11 @@ def _parser() -> argparse.ArgumentParser:
         help="print only code, claim, evidence, and reason as JSON",
     )
     parser.add_argument(
+        "--diagnostic-gaps",
+        action="store_true",
+        help="include named local verification gaps in JSON output (requires --json or --compact)",
+    )
+    parser.add_argument(
         "--evidence",
         action="append",
         default=[],
@@ -1100,6 +1411,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.diagnostic_gaps and not (args.json or args.compact):
+        parser.error("--diagnostic-gaps requires --json or --compact")
     try:
         prompts, scratch_root = _collect_inputs(args.inputs)
         evidence_bindings = parse_evidence_bindings(
@@ -1111,6 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
                 scratch_root,
                 check_gh=args.gh,
                 evidence_bindings=evidence_bindings,
+                include_diagnostic_gaps=args.diagnostic_gaps,
             )
             for prompt in prompts
         ]

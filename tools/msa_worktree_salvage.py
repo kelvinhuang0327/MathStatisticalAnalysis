@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, cast
 
@@ -509,11 +510,20 @@ def assess_worktree(
     return candidate, None
 
 
-def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
+def preview(
+    runtime: msa_delete.Runtime,
+    only_paths: Collection[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Assess every candidate worktree, or only explicitly requested paths."""
     source = runtime.main_checkout or runtime.repo
+    requested = (
+        None if only_paths is None else list(dict.fromkeys(Path(path) for path in only_paths))
+    )
     original = msa_delete.DeleteManager(runtime)
     trees = worktrees(source)
     locked = worktree_locks(source)
+    if requested == []:
+        return {"observed_at": dt.datetime.now(TAIPEI).isoformat(), "candidates": [], "kept": {}}
     if not trees:
         raise RuntimeError("no worktrees")
     # This established check obtains protected paths, open PRs and errors.
@@ -531,9 +541,17 @@ def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
     secondary = [tree for tree in trees if tree != source]
     aliases = {tree: msa_delete._path_aliases(tree) for tree in secondary}  # pyright: ignore[reportPrivateUsage]
     roots = candidate_roots(runtime)
-    for index, tree in enumerate(trees, start=1):
+    targets = trees if requested is None else requested
+    for index, tree in enumerate(targets, start=1):
         if index == 1 or index % 5 == 0:
-            print(f"preview progress {index}/{len(trees)}", file=sys.stderr, flush=True)
+            print(f"preview progress {index}/{len(targets)}", file=sys.stderr, flush=True)
+        if requested is not None and (
+            tree == source
+            or tree not in trees
+            or not any(tree.is_relative_to(root) for root in roots)
+        ):
+            kept[str(tree)] = ["worktree unavailable"]
+            continue
         if tree in locked:
             kept[str(tree)] = [f"{LOCKED_REASON_PREFIX}{locked[tree]}"]
             continue
@@ -859,6 +877,8 @@ class BatchAssessment:
     skipped_bytes: int
     skipped_unknown_sizes: int
     new_candidate_bytes: int
+    # True means unlisted worktrees were not scanned for new_candidates.
+    manifest_scoped: bool = False
 
 
 def _safe_saved_directory(root: Path, row: dict[str, Any]) -> Path | None:
@@ -902,8 +922,13 @@ def _json_roundtrip(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
-def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAssessment:
-    """Read a salvage manifest and classify eligible, stale, and newly found rows."""
+def assess_batch(
+    runtime: msa_delete.Runtime,
+    manifest_path: Path,
+    *,
+    scope_to_manifest: bool = False,
+) -> BatchAssessment:
+    """Classify manifest rows; optionally leave unlisted worktrees unscanned."""
     if manifest_path.is_dir():
         manifest_path = manifest_path / "manifest.json"
     root = manifest_path.parent
@@ -926,7 +951,9 @@ def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAsses
     if len(prepared_paths) != len(set(prepared_paths)):
         raise RuntimeError("duplicate candidate path in manifest")
 
-    assessed = preview(runtime)
+    assessed = (
+        preview(runtime, only_paths=prepared_paths) if scope_to_manifest else preview(runtime)
+    )
     current: dict[str, dict[str, Any]] = {}
     current_rows = cast(list[dict[str, Any]], assessed["candidates"])
     for item in current_rows:
@@ -1076,6 +1103,7 @@ def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAsses
         skipped_bytes=skipped_bytes,
         skipped_unknown_sizes=skipped_unknown_sizes,
         new_candidate_bytes=new_candidate_bytes,
+        manifest_scoped=scope_to_manifest,
     )
 
 
@@ -1088,13 +1116,18 @@ def verify_batch(
 
 
 def print_batch_assessment(assessment: BatchAssessment, phase: str) -> None:
+    new_candidate_summary = (
+        "新候選未掃描 manifest 以外的 worktree"
+        if assessment.manifest_scoped
+        else f"新候選 {len(assessment.new_candidates)} 個 / "
+        f"{assessment.new_candidate_bytes / GIB:.3f} GiB (需重新 prepare)"
+    )
     print(
         f"{phase}: 可執行 {len(assessment.executable)} 個 / "
         f"{assessment.executable_bytes / GIB:.3f} GiB; "
         f"跳過 {len(assessment.skipped)} 個 / {assessment.skipped_bytes / GIB:.3f} GiB "
         f"({assessment.skipped_unknown_sizes} 個大小未知); "
-        f"新候選 {len(assessment.new_candidates)} 個 / "
-        f"{assessment.new_candidate_bytes / GIB:.3f} GiB (需重新 prepare)"
+        f"{new_candidate_summary}"
     )
     for row in assessment.skipped:
         size = row["estimated_bytes"]
@@ -1235,7 +1268,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             raise RuntimeError("owner confirmation requires an interactive terminal")
         source = runtime.main_checkout or runtime.repo
         main_is_current(source)
-        before = assess_batch(runtime, manifest_path)
+        before = assess_batch(runtime, manifest_path, scope_to_manifest=True)
         print_batch_assessment(before, "確認前核對")
         for row in before.skipped:
             reason = row.get("reason")
@@ -1265,7 +1298,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             print("未確認, 未移除")
             return 1
         main_is_current(source)
-        after = assess_batch(runtime, manifest_path)
+        after = assess_batch(runtime, manifest_path, scope_to_manifest=True)
         print_batch_assessment(after, "確認後核對")
         for row in after.skipped:
             reason = row.get("reason")

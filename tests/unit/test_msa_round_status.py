@@ -125,6 +125,34 @@ def test_unclaimed_and_claimed_without_output_are_distinct(tmp_path: Path) -> No
     assert unclaimed_result["claim_status"] == "UNCLAIMED"
 
 
+def test_check_only_without_claim_target_is_unknown_when_owner_exists(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "owned-preview")
+    prompt = write_prompt(
+        round_dir,
+        "owned-preview.txt",
+        "msa_start owned-preview --goal g --check-only",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNKNOWN"
+    assert any("no claim target" in reason for reason in result["claim_reasons"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["msa_start free --check-only", "msa_start free --goal '' --check-only"],
+)
+def test_check_only_without_a_goal_is_not_unclaimed(tmp_path: Path, command: str) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    prompt = write_prompt(round_dir, "missing-goal.txt", command)
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNKNOWN"
+
+
 @pytest.mark.parametrize("option_style", ["separate", "equals"])
 def test_data_task_without_branch_requires_exact_output_root(
     tmp_path: Path, option_style: str

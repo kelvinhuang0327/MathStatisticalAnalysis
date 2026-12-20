@@ -340,6 +340,32 @@ def _claim_evidence(
             "reasons": [f"multiple owner records found ({len(owners)})"],
         }
     branch = invocation.get("branch")
+    code = invocation.get("code")
+    goal = invocation.get("goal")
+    if (
+        invocation.get("check_only") is True
+        and branch is None
+        and invocation.get("output_root") is None
+        and invocation.get("pr") is None
+        and invocation.get("continued_from") is None
+        and isinstance(code, str)
+        and _CODE.fullmatch(code)
+        and isinstance(goal, str)
+        and bool(goal.strip())
+    ):
+        if owners:
+            return {
+                "status": "UNKNOWN",
+                "basis": [],
+                "reasons": ["check-only invocation has no claim target to match the owner record"],
+            }
+        return {
+            "status": "UNCLAIMED",
+            "basis": [],
+            "reasons": [
+                "no owner record for check-only preview; UNCLAIMED does not authorize re-dispatch"
+            ],
+        }
     if branch is None:
         identity = _output_root_identity(invocation.get("output_root"), scratch_root)
         if identity is None:

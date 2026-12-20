@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,6 +15,7 @@ from tools import msa_delete, msa_stale_clones
 from tools import msa_worktree_salvage as salvage
 
 LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
+OLD_SYNTHETIC_MTIME = 1_000_000_000.0
 
 
 def git(repo: Path, *args: str) -> str:
@@ -324,7 +326,12 @@ def test_execute_does_not_remove_when_single_tree_recheck_detects_open_worktree(
     )
     removals: list[list[str]] = []
 
-    def assess(_runtime: msa_delete.Runtime, _root: Path) -> salvage.BatchAssessment:
+    def assess(
+        _runtime: msa_delete.Runtime,
+        _root: Path,
+        *,
+        scope_to_manifest: bool = False,
+    ) -> salvage.BatchAssessment:
         return assessment
 
     def protections(
@@ -637,7 +644,12 @@ def test_no_confirmation_never_removes(
         new_candidate_bytes=0,
     )
 
-    def saved_assessment(_runtime: msa_delete.Runtime, _root: Path) -> salvage.BatchAssessment:
+    def saved_assessment(
+        _runtime: msa_delete.Runtime,
+        _root: Path,
+        *,
+        scope_to_manifest: bool = False,
+    ) -> salvage.BatchAssessment:
         return assessment
 
     monkeypatch.setattr(salvage, "main_is_current", current)
@@ -742,7 +754,9 @@ def test_missing_saved_artifact_is_skipped_as_lost_product(
     manifest = write_manifest(tmp_path / "batch", [record])
     (Path(str(record["directory"])) / "tracked.patch").unlink()
 
-    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def candidate_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         return {"candidates": [item]}
 
     monkeypatch.setattr(salvage, "preview", candidate_preview)
@@ -773,7 +787,9 @@ def test_execute_returns_nonzero_without_removing_when_every_row_is_invalid(
         def isatty(self) -> bool:
             return True
 
-    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def candidate_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         return {"candidates": [item]}
 
     def no_main_check(_source: Path) -> None:
@@ -826,10 +842,15 @@ def test_execute_removes_only_intersection_after_confirmation(
     calls = 0
     assessed_trees: list[Path] = []
 
-    def changing_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def changing_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         nonlocal calls
         result = candidate_sets[min(calls, len(candidate_sets) - 1)]
         calls += 1
+        if only_paths is not None:
+            requested = {str(path) for path in only_paths}
+            result = [row for row in result if row.get("path") in requested]
         return {"candidates": result}
 
     original_assess_worktree = salvage.assess_worktree
@@ -902,8 +923,145 @@ def test_execute_removes_only_intersection_after_confirmation(
     assert "確認前核對: 可執行 2 個" in output
     assert "確認後核對: 可執行 1 個" in output
     assert "不再是候選" in output
-    assert "需重新 prepare" in output
+    assert "新候選未掃描 manifest 以外的 worktree" in output
     assert "兩次核對皆可執行 1 個" in output
+
+
+def test_execute_scopes_both_confirmation_scans_to_manifest_worktrees(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, target = repos
+    unrelated: list[Path] = []
+    for index in range(3):
+        tree = tmp_path / ".codex" / "worktrees" / f"unrelated-{index}"
+        git(repo, "worktree", "add", "-b", f"unrelated-{index}", str(tree), "main")
+        changed = tree / "tracked.txt"
+        changed.write_text(f"unrelated change {index}\n", encoding="utf-8")
+        os.utime(changed, (OLD_SYNTHETIC_MTIME, OLD_SYNTHETIC_MTIME))
+        unrelated.append(tree)
+
+    target_file = target / "tracked.txt"
+    target_file.write_text("manifest change\n", encoding="utf-8")
+    os.utime(target_file, (OLD_SYNTHETIC_MTIME, OLD_SYNTHETIC_MTIME))
+    _item, record = save_candidate(target, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    checked: list[Path] = []
+    original_assess = salvage.assess_worktree
+
+    def count_assessment(
+        runtime: msa_delete.Runtime,
+        tree: Path,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        checked.append(tree)
+        return original_assess(runtime, tree, **kwargs)
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        path: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, path, Path(path), "none", None, "synthetic")
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def no_recent_use(_manager: msa_delete.DeleteManager, _target: str, **_kwargs: object) -> None:
+        return None
+
+    def not_recent(_tree: Path) -> bool:
+        return False
+
+    def not_open(_tree: Path) -> bool:
+        return False
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    monkeypatch.setattr(salvage, "assess_worktree", count_assessment)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(salvage, "recent_file", not_recent)
+    monkeypatch.setattr(salvage, "is_open", not_open)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    assert salvage.execute(runtime, manifest) == 0
+    assert checked == [target, target, target]
+    assert not target.exists()
+    assert all(tree.is_dir() for tree in unrelated)
+    assert "新候選未掃描 manifest 以外的 worktree" in capsys.readouterr().out
+
+
+def test_scoped_assessment_skips_manifest_worktree_removed_from_registration(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    unrelated = tmp_path / ".codex" / "worktrees" / "unrelated"
+    git(repo, "worktree", "add", "-b", "unrelated", str(unrelated), "main")
+    (tree / "tracked.txt").write_text("saved change\n", encoding="utf-8")
+    _item, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    git(repo, "worktree", "remove", "--force", str(tree))
+    checked: list[Path] = []
+
+    def count_assessment(
+        _runtime: msa_delete.Runtime, checked_tree: Path, **_kwargs: Any
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        checked.append(checked_tree)
+        return None, ["unexpected assessment"]
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    monkeypatch.setattr(salvage, "assess_worktree", count_assessment)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    assessment = salvage.assess_batch(runtime, manifest, scope_to_manifest=True)
+
+    assert assessment.executable == []
+    assert assessment.skipped == [
+        {"path": str(tree), "reason": "不再是候選", "estimated_bytes": 10}
+    ]
+    assert checked == []
 
 
 def test_execute_skips_locked_worktree_and_continues_with_other_candidate(
@@ -949,7 +1107,9 @@ def test_execute_skips_locked_worktree_and_continues_with_other_candidate(
     def no_busy_branches(_root: Path) -> set[str]:
         return set()
 
-    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def candidate_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         return {"candidates": [locked_item, remaining_item]}
 
     def no_main_check(_source: Path) -> None:
@@ -1033,7 +1193,9 @@ def test_execute_logs_failure_after_partial_removal(
     ) -> msa_delete.Decision:
         return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
 
-    def candidate_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def candidate_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         return {"candidates": [first_item, failing_item]}
 
     def no_main_check(_source: Path) -> None:
@@ -1135,7 +1297,12 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
         def isatty(self) -> bool:
             return True
 
-    def confirmed_batch(_runtime: msa_delete.Runtime, _manifest: Path) -> salvage.BatchAssessment:
+    def confirmed_batch(
+        _runtime: msa_delete.Runtime,
+        _manifest: Path,
+        *,
+        scope_to_manifest: bool = False,
+    ) -> salvage.BatchAssessment:
         return assessment
 
     def refreshed_protections(
@@ -1169,7 +1336,9 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
     def no_main_check(_source: Path) -> None:
         return None
 
-    def fail_if_full_preview(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+    def fail_if_full_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
         pytest.fail("full preview called")
 
     def no_busy_branches(_root: Path) -> set[str]:
@@ -1277,6 +1446,9 @@ def test_preview_does_not_inspect_protected_worktree(
     )
     result = salvage.preview(runtime)
     assert result["kept"][str(tree)] == ["msa_delete: protected: protected"]
+    scoped = salvage.preview(runtime, only_paths=[tree])
+    assert scoped["kept"][str(tree)] == ["msa_delete: protected: protected"]
+    assert scoped["candidates"] == []
 
 
 def test_preview_ignores_worktrees_outside_four_candidate_roots(
@@ -1316,6 +1488,9 @@ def test_preview_ignores_worktrees_outside_four_candidate_roots(
     result = salvage.preview(runtime)
     assert outside not in [Path(row["path"]) for row in result["candidates"]]
     assert str(outside) not in result["kept"]
+    scoped = salvage.preview(runtime, only_paths=[outside])
+    assert scoped["candidates"] == []
+    assert scoped["kept"][str(outside)] == ["worktree unavailable"]
     assert tree.is_dir()
 
 

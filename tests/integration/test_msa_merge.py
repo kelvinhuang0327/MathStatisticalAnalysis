@@ -73,6 +73,46 @@ class MergeCase:
     database_dir: Path
 
 
+def _make_safe_scratch_case_dir(scratch_root: Path, *, prefix: str = "case-") -> Path:
+    for _attempt in range(32):
+        candidate = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch_root))
+        name = candidate.name.lower()
+        if "b649" not in name and "lotterynew" not in name:
+            return candidate
+        candidate.rmdir()
+    raise RuntimeError(
+        f"Could not create a safe scratch case directory after 32 attempts in {scratch_root}"
+    )
+
+
+def test_make_safe_scratch_case_dir_retries_reserved_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch_root = tmp_path / "scratch"
+    scratch_root.mkdir()
+    reserved_b649 = scratch_root / "case-fdb649m0"
+    reserved_lotterynew = scratch_root / "case-lotterynew1"
+    safe = scratch_root / "case-safe"
+    candidates = (reserved_b649, reserved_lotterynew, safe)
+    attempts = iter(candidates)
+
+    def make_candidate(*, prefix: str, dir: str | os.PathLike[str]) -> str:
+        candidate = next(attempts)
+        assert candidate.name.startswith(prefix)
+        assert candidate.parent == Path(dir)
+        candidate.mkdir()
+        return str(candidate)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", make_candidate)
+
+    result = _make_safe_scratch_case_dir(scratch_root)
+
+    assert result == safe
+    assert not reserved_b649.exists()
+    assert not reserved_lotterynew.exists()
+    assert safe.is_dir()
+
+
 def test_terminal_preview_accepts_registered_readonly_clone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -84,13 +124,18 @@ def test_terminal_preview_accepts_registered_readonly_clone(
     counter, pages, size = merge._sqlite_header_version(target)
     sidecar = Path(f"{target}.holder.json")
     holder = {
-        "holder": "synthetic", "pid": 1, "created_at": "2026-12-15T00:00:00Z",
-        "source_path": str(registered), "source_change_counter": counter,
-        "source_page_count": pages, "source_size_bytes": size,
+        "holder": "synthetic",
+        "pid": 1,
+        "created_at": "2026-12-15T00:00:00Z",
+        "source_path": str(registered),
+        "source_change_counter": counter,
+        "source_page_count": pages,
+        "source_size_bytes": size,
     }
     sidecar.write_text(json.dumps(holder))
     monkeypatch.setattr(merge, "canonical_project_root", lambda: tmp_path)
     monkeypatch.setattr(merge, "_registered_backfill_database", lambda: registered)
+
     def allow_scratch(_path: Path, _root: Path) -> bool:
         return True
 
@@ -108,9 +153,7 @@ def test_terminal_preview_accepts_registered_readonly_clone(
 
     monkeypatch.setattr(merge, "is_project_scratch_database_boundary", allow_scratch)
     monkeypatch.setattr(merge, "verify_execution_lineage_schema", verify_schema)
-    monkeypatch.setattr(
-        merge, "plan_terminal_evidence_chains", empty_plan
-    )
+    monkeypatch.setattr(merge, "plan_terminal_evidence_chains", empty_plan)
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     assert merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target) == 0
     writable_output = capsys.readouterr().out
@@ -142,6 +185,7 @@ def test_terminal_preview_accepts_registered_readonly_clone(
     with pytest.raises(ValueError, match="symlink"):
         merge._chain_terminal_evidence_cohorts(execute=False, clone_target=link)
     with monkeypatch.context() as patch:
+
         def outside(_path: Path, _root: Path) -> bool:
             return False
 
@@ -149,6 +193,7 @@ def test_terminal_preview_accepts_registered_readonly_clone(
         with pytest.raises(ValueError, match="scratch directory"):
             merge._chain_terminal_evidence_cohorts(execute=False, clone_target=target)
     with monkeypatch.context() as patch:
+
         def unreadable(_path: Path) -> sqlite3.Connection:
             raise PermissionError("synthetic read denied")
 
@@ -169,7 +214,7 @@ def test_terminal_preview_accepts_registered_readonly_clone(
 @pytest.fixture
 def case(monkeypatch: pytest.MonkeyPatch) -> Generator[MergeCase]:
     SCRATCH.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="case-", dir=SCRATCH))
+    root = _make_safe_scratch_case_dir(SCRATCH)
     try:
         stage_dir = root / "stage"
         stage_dir.mkdir()
@@ -228,9 +273,7 @@ def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, .
         connection.close()
 
 
-def run_lineage_install_interactive(
-    monkeypatch: pytest.MonkeyPatch, answer: str
-) -> int:
+def run_lineage_install_interactive(monkeypatch: pytest.MonkeyPatch, answer: str) -> int:
     master, slave = os.openpty()
     try:
         os.write(master, (answer + "\n").encode())
@@ -364,8 +407,7 @@ def prepare_repair_delta(
             )
             if int(big_lotto_target_draw_id) <= _big_lotto_selection_end():
                 ticket = target.execute(
-                    "SELECT * FROM replay_backfill_tickets "
-                    "WHERE cell_identity='G1_TEST_BIG_CELL'"
+                    "SELECT * FROM replay_backfill_tickets WHERE cell_identity='G1_TEST_BIG_CELL'"
                 ).fetchone()
                 assert ticket is not None
                 ticket_columns = tuple(
@@ -781,9 +823,7 @@ def test_run_cell_scope_lookup_uses_temporary_cell_identity_index(case: MergeCas
             ("G1_TEST_BIG_CELL",),
         ).fetchall()
         descriptions = [str(row[3]).upper() for row in plan]
-        assert any(
-            "SEARCH SCOPED_RUN_CELLS USING COVERING INDEX" in item for item in descriptions
-        )
+        assert any("SEARCH SCOPED_RUN_CELLS USING COVERING INDEX" in item for item in descriptions)
     finally:
         index.close()
 
@@ -939,9 +979,7 @@ def test_lineage_check_is_read_only_for_all_schema_states(
         assert "只會新增必要的 lineage schema marker rows" not in output
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_partial_lineage_schema_is_rejected_without_writing(
@@ -958,9 +996,7 @@ def test_partial_lineage_schema_is_rejected_without_writing(
     assert "unsupported or incomplete replay lineage schema" in capsys.readouterr().err
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_lineage_install_rejects_non_interactive_stdin_without_writing(
@@ -974,9 +1010,7 @@ def test_lineage_install_rejects_non_interactive_stdin_without_writing(
     assert "interactive terminal confirmation is required" in capsys.readouterr().err
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_lineage_install_cancelled_without_exact_y_has_no_writes(
@@ -989,15 +1023,14 @@ def test_lineage_install_cancelled_without_exact_y_has_no_writes(
     assert "Cancelled" in capsys.readouterr().out
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_low_space_refuses_lineage_install_before_backup(
     monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     before = case.target.read_bytes()
+
     def no_space(_path: str | os.PathLike[str]) -> SimpleNamespace:
         return SimpleNamespace(total=1, used=1, free=0)
 
@@ -1008,9 +1041,7 @@ def test_low_space_refuses_lineage_install_before_backup(
     assert "insufficient space for clone-backed lineage installation" in capsys.readouterr().err
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_execution_install_failure_restores_exact_original_bytes(
@@ -1161,9 +1192,7 @@ def test_cli_requires_exactly_one_mode_and_allows_source_preflight(
     case: MergeCase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as both_modes:
-        merge.main(
-            ["--source", str(case.source), "--install-lineage-schema"]
-        )
+        merge.main(["--source", str(case.source), "--install-lineage-schema"])
     assert both_modes.value.code == 2
     assert "not allowed with argument" in capsys.readouterr().err
 
@@ -1213,9 +1242,7 @@ def test_source_preflight_prints_quoted_owner_command_only_after_all_gates(
     assert "Verified stage SHA-256: " in output
     assert "Verified stage cells: " in output
     assert "Acceptance: SOURCE_PREFLIGHT_PASS_ONLY" in output
-    command_prefix = (
-        "Owner command (interactive; review it and type y yourself to confirm): "
-    )
+    command_prefix = "Owner command (interactive; review it and type y yourself to confirm): "
     command_line = next(line for line in output.splitlines() if line.startswith(command_prefix))
     argv = shlex.split(command_line.removeprefix(command_prefix))
     assert argv == [
@@ -1299,9 +1326,7 @@ def test_source_preflight_reports_overlap_failure_without_writes(
     assert case.target.read_bytes() == before
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()
-    assert not (
-        case.database_dir / "locks" / f"{case.target.name}.lease.json"
-    ).exists()
+    assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
 def test_writer_lock_is_held_during_backup_and_api_readback(
@@ -1517,8 +1542,10 @@ def test_source_preflight_overlap_accepts_reordered_rows_and_mapped_identities(
         ).fetchone()[0]
         new_identity = old_identity + "-mapped"
         for table in (
-            "replay_backfill_cells", "replay_backfill_run_cells",
-            "replay_backfill_tickets", "replay_backfill_training",
+            "replay_backfill_cells",
+            "replay_backfill_run_cells",
+            "replay_backfill_tickets",
+            "replay_backfill_training",
         ):
             connection.execute(
                 f'UPDATE "{table}" SET cell_identity=? WHERE cell_identity=?',

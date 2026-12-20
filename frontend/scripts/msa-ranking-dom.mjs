@@ -136,7 +136,7 @@ export function captureOfficialRankingDom(request) {
     return result
   }
   const fieldAliases = {
-    rank: ['排名', 'rank'],
+    rank: ['排名', '同組排名', 'rank'],
     strategy: ['策略', 'strategy'],
     ticket_count: ['注數', 'ticketcount'],
     strategy_version: ['策略版本', 'strategyversion'],
@@ -157,12 +157,18 @@ export function captureOfficialRankingDom(request) {
     for (const alias of aliases) aliasMap[normalizeHeader(alias)] = field
   }
   const columns = Object.create(null)
+  const duplicateHeaderIndexes = Object.create(null)
   const duplicateHeaders = []
   Array.from(headerRow.children).forEach((cell, index) => {
     const field = aliasMap[normalizeHeader(cell.textContent)]
     if (!field) return
-    if (Object.prototype.hasOwnProperty.call(columns, field)) duplicateHeaders.push(field)
-    else columns[field] = index
+    if (Object.prototype.hasOwnProperty.call(columns, field)) {
+      duplicateHeaders.push(field)
+      if (!Object.prototype.hasOwnProperty.call(duplicateHeaderIndexes, field)) {
+        duplicateHeaderIndexes[field] = [columns[field]]
+      }
+      duplicateHeaderIndexes[field].push(index)
+    } else columns[field] = index
   })
   for (const field of duplicateHeaders) issue('HEADER_CONFLICT', { field })
   for (const field of Object.keys(fieldAliases)) {
@@ -179,6 +185,66 @@ export function captureOfficialRankingDom(request) {
   if (result.truncation.hidden_rows > 0) issue('HIDDEN_TABLE_ROWS', { count: result.truncation.hidden_rows })
 
   const cellText = cell => normalize(cell ? cell.textContent : '')
+  const rankCellText = (cell, rowIndex) => {
+    if (!cell) return null
+    const raw = normalize(Array.from(cell.childNodes)
+      .map(node => node.nodeName === 'BR' ? ' ' : node.textContent || '')
+      .join(''))
+    if (cell.getAttribute('data-testid') !== 'ranking-cell') return raw || null
+
+    const cohortNotes = Array.from(cell.querySelectorAll('[data-testid="ranking-cohort-size"]'))
+    const rankSpans = Array.from(cell.querySelectorAll('span'))
+    const contentNodes = Array.from(cell.childNodes).filter(node =>
+      node.nodeType !== 3 || normalize(node.nodeValue || '') !== '')
+    const isRankValue = value => /^(?:\d+|—|–)$/.test(value)
+    const ambiguous = () => {
+      issue('RANK_ANNOTATION_AMBIGUOUS', { row: rowIndex })
+      return raw || null
+    }
+
+    if (cohortNotes.length === 0) {
+      if (contentNodes.length === 1 && contentNodes[0].nodeName === 'SPAN' && rankSpans.length === 1) {
+        const value = normalize(rankSpans[0].textContent)
+        return isRankValue(value) && visible(rankSpans[0]) ? value : ambiguous()
+      }
+      if (contentNodes.length === 1 && contentNodes[0].nodeType === 3) {
+        return isRankValue(raw) ? raw : ambiguous()
+      }
+      return ambiguous()
+    }
+
+    const [rankNode, breakNode, noteNode] = contentNodes
+    const rankValue = rankSpans.length === 1 ? normalize(rankSpans[0].textContent) : ''
+    const noteText = cohortNotes.length === 1 ? normalize(cohortNotes[0].textContent) : ''
+    const annotationMatchesRank = () => {
+      if (noteText === '單一策略，無同組比較') return rankValue === '1'
+      if (noteText === '未排名') return rankValue === '—' || rankValue === '–'
+
+      const rankedCohort = /^第\s*(\d+)\s*名\s*[／/]\s*同組共\s*(\d+)\s*個策略$/.exec(noteText)
+      if (rankedCohort) return rankedCohort[1] === rankValue && Number(rankedCohort[2]) >= 2
+
+      const unknownCohort = /^第\s*(\d+)\s*名[；;]\s*比較組未知$/.exec(noteText)
+      if (unknownCohort) return unknownCohort[1] === rankValue
+
+      const syntheticCohort = /^第\s*(\d+)\s*名\s*[／/]\s*組內\s*(\d+)\s*項$/.exec(noteText)
+      if (syntheticCohort) return syntheticCohort[1] === rankValue && Number(syntheticCohort[2]) >= 1
+      return false
+    }
+    const exactStructure = contentNodes.length === 3
+      && cohortNotes.length === 1
+      && rankNode === rankSpans[0]
+      && rankNode.nodeName === 'SPAN'
+      && breakNode.nodeName === 'BR'
+      && noteNode === cohortNotes[0]
+      && noteNode.nodeName === 'SMALL'
+      && rankNode.parentElement === cell
+      && breakNode.parentElement === cell
+      && noteNode.parentElement === cell
+    if (!exactStructure || !isRankValue(rankValue)
+      || !visible(rankNode) || !visible(noteNode)
+      || !annotationMatchesRank()) return ambiguous()
+    return rankValue
+  }
   const runLines = cell => {
     const lines = ['']
     const visit = node => {
@@ -263,7 +329,13 @@ export function captureOfficialRankingDom(request) {
       },
     }
     for (const field of metrics) {
-      if (columns[field] === undefined) item[field] = null
+      if (field === 'rank' && duplicateHeaderIndexes.rank) {
+        item[field] = duplicateHeaderIndexes.rank
+          .map(index => cellText(cells[index]) || '(empty)')
+          .join(' | ')
+      } else if (field === 'rank' && columns.rank !== undefined) {
+        item[field] = rankCellText(cellFor(field), rowIndex)
+      } else if (columns[field] === undefined) item[field] = null
       else item[field] = cellText(cellFor(field)) || null
       if (columns[field] !== undefined && !cellFor(field)) issue('CELL_MISSING', { row: rowIndex, field })
     }

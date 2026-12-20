@@ -1310,11 +1310,22 @@ def calculate_set_reclaim(
             keeper_snapshots,
         ) = _collect_regular_files(keep_roots, device_filter=target_devices)
         target_path_set = set(targets)
+        target_directory_entries = {
+            (entry.device, entry.inode, entry.directory_entry_identity)
+            for entry in targets.values()
+            if entry.directory_entry_identity is not None
+        }
         min_keeper_bytes = min_keeper_mib * 1024**2
         keepers = {
             path: entry
             for path, entry in all_keepers.items()
-            if path not in target_path_set and entry.size_bytes >= min_keeper_bytes
+            if path not in target_path_set
+            and entry.size_bytes >= min_keeper_bytes
+            and (
+                entry.directory_entry_identity is None
+                or (entry.device, entry.inode, entry.directory_entry_identity)
+                not in target_directory_entries
+            )
         }
 
     target_inode_entry_keys: dict[tuple[int, int], set[tuple[int, int, str]]] = {}

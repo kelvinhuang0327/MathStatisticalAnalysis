@@ -644,6 +644,166 @@ def test_set_reclaim_subtracts_only_partial_keeper_overlap(tmp_path: Path) -> No
     assert result["snapshot_note"] == "快照仍會釘住區塊，實收可能較少"  # noqa: RUF001
 
 
+@pytest.mark.parametrize("target_uses_alias", [False, True])
+def test_set_reclaim_excludes_same_directory_entry_through_parent_alias(
+    tmp_path: Path, target_uses_alias: bool
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "shared.db")
+    alias_parent = tmp_path / "target-alias"
+    alias_parent.symlink_to(target.parent, target_is_directory=True)
+    alias_entry = alias_parent / target.name
+    target_path = alias_entry if target_uses_alias else target
+    keeper_path = target if target_uses_alias else alias_entry
+    reader = _inode_extent_reader([(target, [(1_100, 100)])])
+    snapshot_calls: list[None] = []
+
+    def count_snapshots() -> tuple[int, None]:
+        snapshot_calls.append(None)
+        return 2, None
+
+    result = calculate_set_reclaim(
+        [str(target_path)],
+        [str(keeper_path)],
+        min_keeper_mib=0,
+        extent_reader=reader,
+        snapshot_counter=count_snapshots,
+    )
+    same_string_result = calculate_set_reclaim(
+        [str(target)],
+        [str(target)],
+        min_keeper_mib=0,
+        extent_reader=reader,
+        snapshot_counter=count_snapshots,
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["target_file_count"] == 1
+    assert result["keeper_file_count"] == 0
+    assert result["target_extent_union_bytes"] == 100
+    assert result["target_shared_with_keep_bytes"] == 0
+    assert result["exact_reclaim_bytes"] == 100
+    assert result["snapshot_note"] == "快照仍會釘住區塊，實收可能較少"  # noqa: RUF001
+    assert {
+        key: result[key]
+        for key in (
+            "status",
+            "target_file_count",
+            "keeper_file_count",
+            "target_extent_union_bytes",
+            "target_shared_with_keep_bytes",
+            "exact_reclaim_bytes",
+        )
+    } == {
+        key: same_string_result[key]
+        for key in (
+            "status",
+            "target_file_count",
+            "keeper_file_count",
+            "target_extent_union_bytes",
+            "target_shared_with_keep_bytes",
+            "exact_reclaim_bytes",
+        )
+    }
+    assert snapshot_calls == [None, None]
+
+
+def test_set_reclaim_keeps_distinct_same_basename_file_with_shared_extents(
+    tmp_path: Path,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "shared.db")
+    keeper = _extent_file(tmp_path / "keepers" / "shared.db")
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper)],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader([(target, [(1_200, 100)]), (keeper, [(1_200, 100)])]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["keeper_file_count"] == 1
+    assert result["target_shared_with_keep_bytes"] == 100
+    assert result["exact_reclaim_bytes"] == 0
+
+
+def test_set_reclaim_keeps_different_hardlink_directory_entry_as_keeper(
+    tmp_path: Path,
+) -> None:
+    target = _extent_file(tmp_path / "targets" / "shared.db")
+    keeper = tmp_path / "keepers" / target.name
+    keeper.parent.mkdir(parents=True)
+    os.link(target, keeper)
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper)],
+        min_keeper_mib=0,
+        extent_reader=_inode_extent_reader([(target, [(1_300, 100)])]),
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["unknown_target_count"] == 1
+    assert result["keeper_file_count"] == 1
+    assert result["exact_reclaim_bytes"] is None
+
+
+def test_set_reclaim_rejects_parent_alias_switch_during_extent_read(tmp_path: Path) -> None:
+    target = _extent_file(tmp_path / "first-parent" / "shared.db")
+    replacement = _extent_file(tmp_path / "second-parent" / "shared.db")
+    alias_parent = tmp_path / "target-alias"
+    alias_parent.symlink_to(target.parent, target_is_directory=True)
+    target_path = alias_parent / target.name
+    reader = _inode_extent_reader([(target, [(1_400, 100)])])
+
+    def switching_reader(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+        extents = reader(file_descriptor, file_size)
+        alias_parent.unlink()
+        alias_parent.symlink_to(replacement.parent, target_is_directory=True)
+        return extents
+
+    result = calculate_set_reclaim(
+        [str(target_path)],
+        [],
+        min_keeper_mib=0,
+        extent_reader=switching_reader,
+        snapshot_counter=_two_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["unknown_target_count"] == 1
+    assert result["exact_reclaim_bytes"] is None
+
+
+def test_set_reclaim_rejects_excluded_keeper_alias_switch_during_scan(tmp_path: Path) -> None:
+    target = _extent_file(tmp_path / "first-parent" / "shared.db")
+    replacement = _extent_file(tmp_path / "second-parent" / "shared.db")
+    alias_parent = tmp_path / "keeper-alias"
+    alias_parent.symlink_to(target.parent, target_is_directory=True)
+    keeper_alias_path = alias_parent / target.name
+    reader = _inode_extent_reader([(target, [(1_500, 100)])])
+
+    def switching_reader(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+        extents = reader(file_descriptor, file_size)
+        alias_parent.unlink()
+        alias_parent.symlink_to(replacement.parent, target_is_directory=True)
+        return extents
+
+    result = calculate_set_reclaim(
+        [str(target)],
+        [str(keeper_alias_path)],
+        min_keeper_mib=0,
+        extent_reader=switching_reader,
+        snapshot_counter=_no_snapshots,
+    )
+
+    assert result["status"] == "PARTIAL"
+    assert result["exact_reclaim_bytes"] is None
+    assert result["keeper_file_count"] == 0
+    assert any(issue["path"] == str(keeper_alias_path) for issue in result["scan_issues"])
+
+
 def test_set_reclaim_unions_targets_that_share_blocks(tmp_path: Path) -> None:
     target_one = _extent_file(tmp_path / "targets" / "one.db")
     target_two = _extent_file(tmp_path / "targets" / "two.db")

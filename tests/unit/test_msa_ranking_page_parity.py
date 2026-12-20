@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tools import msa_ranking_page_parity as parity
@@ -169,6 +169,236 @@ def _compare(
         lottery,
         window,
         mode,
+    )
+
+
+def _ranking_partition_fixture() -> tuple[
+    list[JsonObject], list[JsonObject], list[JsonObject], JsonObject
+]:
+    mixed_included = _row("mixed", run_id="run-included")
+    mixed_excluded = _row("mixed", run_id="run-excluded", rank=None)
+    mixed_excluded["scope_status"] = "OUTSIDE_MANIFEST"
+    no_manifest = _row("no-manifest", rank=None)
+    no_manifest["scope_status"] = "UNLINKED"
+    cutoff_unknown = _row("cutoff-unknown", rank=None)
+    cutoff_unknown["scope_status"] = "WINDOW_UNDETERMINED"
+    source_unknown = _row("source-unknown", rank=None)
+    source_unknown.update(
+        {
+            "target_ids": ["draw-1"],
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-01",
+            "unknown_reason": "RANK_QUALIFICATION_SOURCE_HISTORY_PROVENANCE_UNKNOWN",
+        }
+    )
+    legal_unranked = _row("legal-unranked", rank=None)
+    legal_unranked.update(
+        {
+            "target_ids": ["draw-1"],
+            "start_date": "2026-01-01",
+            "end_date": "2026-01-01",
+            "unknown_reason": "INSUFFICIENT_EVALUATION",
+        }
+    )
+    snapshot_rows = [
+        mixed_included,
+        mixed_excluded,
+        no_manifest,
+        cutoff_unknown,
+        source_unknown,
+        legal_unranked,
+    ]
+    api_items = [mixed_included, legal_unranked]
+    api_excluded = [
+        {**mixed_excluded, "ranking_exclusion_reason": "NO_MANIFEST"},
+        {**no_manifest, "ranking_exclusion_reason": "NO_MANIFEST"},
+        {**cutoff_unknown, "ranking_exclusion_reason": "CUTOFF_UNKNOWN"},
+        {**source_unknown, "ranking_exclusion_reason": "SOURCE_UNKNOWN"},
+    ]
+    eligibility_summary: JsonObject = {
+        "strategy_versions": 5,
+        "included": 2,
+        "excluded": 3,
+        "excluded_by_reason": {
+            "NO_MANIFEST": 1,
+            "CUTOFF_UNKNOWN": 1,
+            "SOURCE_UNKNOWN": 1,
+        },
+    }
+    return snapshot_rows, api_items, api_excluded, eligibility_summary
+
+
+def _compare_partitioned(
+    *,
+    api_items: list[JsonObject] | None = None,
+    api_excluded: list[JsonObject] | None = None,
+    eligibility_summary: object | None = None,
+    page_input: object | None = None,
+) -> JsonObject:
+    snapshot_rows, expected_items, expected_excluded, expected_summary = (
+        _ranking_partition_fixture()
+    )
+    selected_items = expected_items if api_items is None else api_items
+    selected_excluded = expected_excluded if api_excluded is None else api_excluded
+    selected_summary = expected_summary if eligibility_summary is None else eligibility_summary
+    if page_input is None:
+        page_input = _page_envelope([_page(row) for row in selected_items], "DAILY_539", "FULL")
+    return parity.compare_files(
+        {"rankings": {"DAILY_539/FULL": snapshot_rows}},
+        {
+            "lottery_type": "DAILY_539",
+            "window": "FULL",
+            "items": selected_items,
+            "excluded_items": selected_excluded,
+            "eligibility_summary": selected_summary,
+        },
+        page_input,
+        "DAILY_539",
+        "FULL",
+        "all",
+    )
+
+
+def test_partitioned_acceptance_matches_all_exclusion_classes_and_version_summary() -> None:
+    snapshot_rows, api_items, _, _ = _ranking_partition_fixture()
+    old_items_only_result = parity.compare_api_acceptance(
+        api_items, snapshot_rows, "DAILY_539", "FULL"
+    )
+    result = _compare_partitioned()
+    acceptance = result["comparisons"]["api_acceptance"]
+
+    assert old_items_only_result["status"] == "FAIL"
+    assert old_items_only_result["acceptance_identity_missing_from_api"] == 4
+    assert result["status"] == "PASS"
+    assert acceptance["status"] == "PASS"
+    assert acceptance["snapshot_rows"] == 6
+    assert acceptance["api_rows"] == 2
+    assert acceptance["api_excluded_rows"] == 4
+    assert acceptance["api_partition_rows"] == 6
+    assert acceptance["expected_item_rows"] == 2
+    assert acceptance["expected_excluded_rows"] == 4
+    assert acceptance["item_partition"]["exact_identity_matches"] == 2
+    assert acceptance["excluded_partition"]["exact_identity_matches"] == 4
+    assert acceptance["partition_overlap_identity_groups"] == 0
+    assert acceptance["partition_duplicate_identity_groups"] == 0
+    assert acceptance["eligibility_summary"] == {
+        "status": "PASS",
+        "strategy_versions": 5,
+        "included_versions_numerator": 2,
+        "version_denominator": 5,
+        "excluded_versions": 3,
+        "excluded_by_reason": {
+            "NO_MANIFEST": 1,
+            "CUTOFF_UNKNOWN": 1,
+            "SOURCE_UNKNOWN": 1,
+        },
+    }
+    assert result["comparisons"]["api_page"]["status"] == "PASS"
+    assert result["page_capture"]["status"] == "COMPLETE_DOM"
+    assert result["page_capture"]["server_side_completeness"] == "UNKNOWN"
+
+
+def test_partitioned_acceptance_fails_when_an_expected_excluded_row_is_missing() -> None:
+    _, _, excluded, _ = _ranking_partition_fixture()
+    result = _compare_partitioned(api_excluded=excluded[:-1])
+    acceptance = result["comparisons"]["api_acceptance"]
+
+    assert result["status"] == "FAIL"
+    assert acceptance["status"] == "FAIL"
+    assert acceptance["excluded_partition"]["acceptance_identity_missing_from_api"] == 1
+
+
+def test_partitioned_acceptance_fails_when_an_exclusion_reason_is_wrong() -> None:
+    _, _, excluded, _ = _ranking_partition_fixture()
+    excluded[0]["ranking_exclusion_reason"] = "SOURCE_UNKNOWN"
+    result = _compare_partitioned(api_excluded=excluded)
+    acceptance = result["comparisons"]["api_acceptance"]
+
+    assert result["status"] == "FAIL"
+    assert acceptance["wrong_exclusion_reasons"] == 1
+    assert any(
+        item["reason"] == "API_EXCLUSION_REASON_MISMATCH" for item in acceptance["differences"]
+    )
+
+
+def test_partitioned_acceptance_marks_missing_reason_or_unknown_identity_indeterminate() -> None:
+    _, _, excluded, _ = _ranking_partition_fixture()
+    del excluded[0]["ranking_exclusion_reason"]
+    missing_reason = _compare_partitioned(api_excluded=excluded)
+    missing_acceptance = missing_reason["comparisons"]["api_acceptance"]
+    assert missing_reason["status"] == "INDETERMINATE"
+    assert missing_acceptance["missing_exclusion_reasons"] == 1
+
+    _, _, excluded, _ = _ranking_partition_fixture()
+    excluded[0]["dataset_identity"] = "unknown"
+    unknown_identity = _compare_partitioned(api_excluded=excluded)
+    unknown_acceptance = unknown_identity["comparisons"]["api_acceptance"]
+    assert unknown_identity["status"] == "INDETERMINATE"
+    assert unknown_acceptance["invalid_api_excluded_items"]
+
+
+def test_partitioned_acceptance_rejects_excluded_rows_in_items() -> None:
+    _, items, excluded, _ = _ranking_partition_fixture()
+    result = _compare_partitioned(api_items=[*items, excluded[0]], api_excluded=excluded[1:])
+    acceptance = result["comparisons"]["api_acceptance"]
+
+    assert result["status"] == "FAIL"
+    assert any(item["reason"] == "EXCLUDED_ROW_IN_API_ITEMS" for item in acceptance["differences"])
+
+    overlapping = _compare_partitioned(api_items=[*items, excluded[0]], api_excluded=excluded)
+    overlap_acceptance = overlapping["comparisons"]["api_acceptance"]
+    assert overlapping["status"] == "FAIL"
+    assert overlap_acceptance["partition_overlap_identity_groups"] == 1
+    assert overlap_acceptance["partition_duplicate_identity_groups"] == 1
+
+
+def test_partitioned_acceptance_requires_a_complete_eligibility_summary() -> None:
+    snapshot_rows, items, excluded, _ = _ranking_partition_fixture()
+    result = parity.compare_files(
+        {"rankings": {"DAILY_539/FULL": snapshot_rows}},
+        {
+            "lottery_type": "DAILY_539",
+            "window": "FULL",
+            "items": items,
+            "excluded_items": excluded,
+        },
+        _page_envelope([_page(row) for row in items], "DAILY_539", "FULL"),
+        "DAILY_539",
+        "FULL",
+        "api-acceptance",
+    )
+
+    assert result["status"] == "INDETERMINATE"
+    comparisons = cast(JsonObject, result["comparisons"])
+    acceptance = cast(JsonObject, comparisons["api_acceptance"])
+    summary = cast(JsonObject, acceptance["eligibility_summary"])
+    assert summary["reason"] == ("API_ELIGIBILITY_SUMMARY_MISSING_OR_INVALID")
+
+
+def test_partitioned_acceptance_keeps_known_summary_errors_ahead_of_missing_fields() -> None:
+    result = _compare_partitioned(eligibility_summary={"strategy_versions": 99})
+    summary = result["comparisons"]["api_acceptance"]["eligibility_summary"]
+
+    assert result["status"] == "FAIL"
+    assert summary["reason"] == "API_ELIGIBILITY_SUMMARY_MISMATCH"
+    assert summary["field_differences"] == [
+        {"field": "strategy_versions", "expected": 5, "actual": 99}
+    ]
+
+
+def test_page_capture_counts_must_match_actual_items_when_all_counters_agree() -> None:
+    api = _row("alpha")
+    page = _page(api)
+    envelope = _page_envelope([page], "DAILY_539", "FULL")
+    envelope["truncation"].update({"dom_rows": 2, "visible_rows": 2, "captured_rows": 2})
+
+    result = _compare([api], [page], mode="api-page", page_input=envelope)
+
+    assert result["status"] == "INDETERMINATE"
+    assert result["page_capture"]["server_side_completeness"] == "UNKNOWN"
+    assert any(
+        item["reason"] == "PAGE_CAPTURED_ROWS_ITEM_COUNT_MISMATCH"
+        for item in result["page_capture"]["issues"]
     )
 
 

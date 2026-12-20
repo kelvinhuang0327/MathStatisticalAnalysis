@@ -31,6 +31,9 @@ MAIN = msa_delete.CANONICAL_REPO
 SCRATCH = MAIN / ".task-data/_scratch"
 SALVAGE_ROOT = SCRATCH / "worktree-salvage"
 LOG_ROOT = SCRATCH / "msa_worktree_salvage_log"
+IGNORED_ARCHIVE = "ignored.tar.gz"
+IGNORED_MAX_FILE_BYTES = 50 * 1024**2
+IGNORED_MAX_TOTAL_BYTES = 100 * 1024**2
 
 
 def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
@@ -152,6 +155,93 @@ def snapshot(repo: Path) -> dict[str, Any]:
     }
 
 
+def _rebuildable_dir_name(name: str) -> bool:
+    return name in msa_delete._REGENERABLE_CACHE_DIRECTORIES  # pyright: ignore[reportPrivateUsage]
+
+
+def _rebuildable_file_name(name: str) -> bool:
+    return name in (".DS_Store", ".coverage") or name.endswith((".pyc", ".pyo"))
+
+
+def plan_ignored(
+    repo: Path, status_lines: tuple[str, ...]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """List non-rebuildable ignored files to pack, or the reasons they cannot be packed."""
+    reasons: set[str] = set()
+    found: dict[str, int] = {}
+
+    def add_file(relative: str, info: os.stat_result) -> None:
+        if stat.S_ISREG(info.st_mode):
+            found[relative] = info.st_size
+        else:
+            reasons.add(f"ignored non-regular file: {relative}")
+
+    for line in status_lines:
+        raw = msa_delete.ignored_status_path(line)
+        relative_path = Path(raw.rstrip("/")) if raw else Path()
+        if (
+            not raw
+            or relative_path.is_absolute()
+            or ".." in relative_path.parts
+            or not relative_path.parts
+        ):
+            reasons.add(f"ignored unsafe path: {line}")
+            continue
+        current = repo
+        symlink_parent = False
+        for part in relative_path.parts[:-1]:
+            current = current / part
+            if current.is_symlink():
+                symlink_parent = True
+        if symlink_parent:
+            reasons.add(f"ignored symlink parent: {relative_path.as_posix()}")
+            continue
+        target = repo / relative_path
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            reasons.add(f"ignored path vanished: {relative_path.as_posix()}")
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            reasons.add(f"ignored symlink: {relative_path.as_posix()}")
+        elif stat.S_ISDIR(info.st_mode):
+            for root, dirs, files in os.walk(target, followlinks=False):
+                root_path = Path(root)
+                kept_dirs: list[str] = []
+                for name in dirs:
+                    child = root_path / name
+                    if child.is_symlink():
+                        reasons.add(f"ignored symlink: {child.relative_to(repo).as_posix()}")
+                    elif not _rebuildable_dir_name(name):
+                        kept_dirs.append(name)
+                dirs[:] = kept_dirs
+                for name in files:
+                    child = root_path / name
+                    child_relative = child.relative_to(repo).as_posix()
+                    child_info = child.lstat()
+                    if stat.S_ISLNK(child_info.st_mode):
+                        reasons.add(f"ignored symlink: {child_relative}")
+                    elif _rebuildable_file_name(name):
+                        continue
+                    else:
+                        add_file(child_relative, child_info)
+        else:
+            if _rebuildable_file_name(relative_path.name):
+                continue
+            add_file(relative_path.as_posix(), info)
+    for relative, size in found.items():
+        if size > IGNORED_MAX_FILE_BYTES:
+            reasons.add(f"ignored file over 50 MiB: {relative}")
+    if sum(found.values()) > IGNORED_MAX_TOTAL_BYTES:
+        reasons.add("ignored files over 100 MiB")
+    if reasons:
+        return [], sorted(reasons)
+    return [
+        {"path": relative, "size": found[relative], "sha256": sha(repo / relative)}
+        for relative in sorted(found)
+    ], []
+
+
 def recent_file(repo: Path) -> bool:
     cutoff = time.time() - 48 * 3600
 
@@ -243,7 +333,10 @@ class ReviewManager(msa_delete.DeleteManager):
     def _collect_protections(self, target: Path | None = None) -> msa_delete.ProtectionSnapshot:
         return dataclasses.replace(
             self.protections,
-            worktrees=[dataclasses.replace(w, dirty=False, unpushed=False) for w in self.current],
+            worktrees=[
+                dataclasses.replace(w, dirty=False, unpushed=False, ignored_artifacts=())
+                for w in self.current
+            ],
         )
 
 
@@ -356,7 +449,7 @@ def assess_worktree(
     if state is None or state.state_error:
         raise RuntimeError("cannot determine worktree state")
     not_main = not git_ok(tree, "merge-base", "--is-ancestor", "HEAD", "origin/main")
-    if not (state.dirty or state.unpushed or not_main):
+    if not (state.dirty or state.unpushed or not_main or state.ignored_artifacts):
         return None, None
 
     # A recent file is sufficient to retain the whole worktree. Check before
@@ -366,6 +459,10 @@ def assess_worktree(
 
     reviewer.current = states
     reasons: list[str] = []
+    ignored_files: list[dict[str, Any]] = []
+    if state.ignored_artifacts:
+        ignored_files, ignored_reasons = plan_ignored(tree, state.ignored_artifacts)
+        reasons.extend(ignored_reasons)
     decision = reviewer.evaluate(str(tree))
     if not decision.allowed:
         reasons.append(f"msa_delete: {decision.reason}")
@@ -401,10 +498,15 @@ def assess_worktree(
     size = du_size(tree)
     if size >= GIB:
         return None, ["worktree exceeds 1 GiB; not saved"]
-    return (
-        {"path": str(tree), "snapshot": snap, "size": size, "ignored_count": len(ignored)},
-        None,
-    )
+    candidate: dict[str, Any] = {
+        "path": str(tree),
+        "snapshot": snap,
+        "size": size,
+        "ignored_count": len(ignored),
+    }
+    if ignored_files:
+        candidate["ignored_files"] = ignored_files
+    return candidate, None
 
 
 def preview(runtime: msa_delete.Runtime) -> dict[str, Any]:
@@ -521,6 +623,33 @@ def write_json(target: Path, value: object, budget: Budget) -> None:
         writer.close()
 
 
+def verify_ignored_archive(archive_path: Path, expected: list[dict[str, Any]]) -> None:
+    """Check the archive holds exactly the listed files with the recorded hashes."""
+    wanted = {entry["path"]: entry for entry in expected}
+    seen: set[str] = set()
+    with tarfile.open(archive_path, mode="r:gz") as archive:
+        for member in archive:
+            relative = Path(member.name)
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                raise RuntimeError("unsafe ignored archive path")
+            if not member.isfile() or member.name not in wanted or member.name in seen:
+                raise RuntimeError(f"unexpected ignored archive entry: {member.name}")
+            source = archive.extractfile(member)
+            if source is None:
+                raise RuntimeError(f"unreadable ignored archive entry: {member.name}")
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+            entry = wanted[member.name]
+            if digest.hexdigest() != entry["sha256"] or size != entry["size"]:
+                raise RuntimeError(f"ignored archive hash mismatch: {member.name}")
+            seen.add(member.name)
+    if seen != set(wanted):
+        raise RuntimeError("ignored archive is missing files")
+
+
 def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[str, Any]:
     tree = Path(item["path"])
     before = snapshot(tree)
@@ -588,8 +717,24 @@ def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[s
                 archive.add(tree / name, arcname=name, recursive=False)
     finally:
         writer.close()
+    ignored_files = cast(list[dict[str, Any]], item.get("ignored_files") or [])
+    if ignored_files:
+        writer = BudgetWriter(directory / IGNORED_ARCHIVE, budget)
+        try:
+            with tarfile.open(fileobj=cast(Any, writer), mode="w|gz", dereference=False) as archive:
+                for entry in ignored_files:
+                    archive.add(tree / entry["path"], arcname=entry["path"], recursive=False)
+        finally:
+            writer.close()
+        verify_ignored_archive(directory / IGNORED_ARCHIVE, ignored_files)
     if snapshot(tree) != before:
         raise RuntimeError(f"changed during save: {tree}")
+    if ignored_files:
+        current_files, current_reasons = plan_ignored(
+            tree, tuple(f"!! {entry['path']}" for entry in ignored_files)
+        )
+        if current_reasons or current_files != ignored_files:
+            raise RuntimeError(f"ignored files changed during save: {tree}")
     artifacts = {entry.name: sha(entry) for entry in sorted(directory.iterdir()) if entry.is_file()}
     meta: dict[str, Any] = {
         "format": 1,
@@ -600,6 +745,7 @@ def prepare_one(item: dict[str, Any], directory: Path, budget: Budget) -> dict[s
         "origin_main": main_head,
         "du_bytes": item["size"],
         "ignored_count": item["ignored_count"],
+        "ignored_files": ignored_files,
         "created_at": dt.datetime.now(TAIPEI).isoformat(),
         "artifacts": artifacts,
     }
@@ -646,9 +792,12 @@ def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
                     or meta.get("snapshot") != item["snapshot"]
                     or meta.get("du_bytes") != item["size"]
                     or meta.get("origin_main") != main_head
+                    or _json_roundtrip(meta.get("ignored_files") or [])
+                    != _json_roundtrip(item.get("ignored_files") or [])
                     or not isinstance(artifacts, dict)
                     or not {"tracked.patch", "index.patch", "unstaged.patch", "untracked.tar.gz"}
                     <= artifacts.keys()
+                    or (bool(item.get("ignored_files")) and IGNORED_ARCHIVE not in artifacts)
                 ):
                     continue
                 byte_count = (directory / "meta.json").stat().st_size + sum(
@@ -857,6 +1006,13 @@ def assess_batch(runtime: msa_delete.Runtime, manifest_path: Path) -> BatchAsses
         if not required <= set(artifacts):
             skip(row, "成品遺失: 必要 patch 不完整", estimated_size)
             continue
+        saved_ignored: Any = meta_value.get("ignored_files") or []
+        if _json_roundtrip(saved_ignored) != _json_roundtrip(item.get("ignored_files") or []):
+            skip(row, "狀態已改變: 忽略檔雜湊不符", estimated_size)
+            continue
+        if saved_ignored and IGNORED_ARCHIVE not in artifacts:
+            skip(row, "成品遺失: 忽略檔打包不完整", estimated_size)
+            continue
         missing_artifact = False
         for name in artifacts:
             if Path(name).name != name:
@@ -961,6 +1117,25 @@ def append_salvage_record(record: dict[str, Any]) -> None:
         os.fsync(output.fileno())
 
 
+def restore_ignored(archive_path: Path, destination: Path, expected: list[dict[str, Any]]) -> None:
+    verify_ignored_archive(archive_path, expected)
+    with tarfile.open(archive_path, mode="r:gz") as archive:
+        for member in archive.getmembers():
+            relative = Path(member.name)
+            parent = destination
+            for part in relative.parts[:-1]:
+                parent = parent / part
+                if parent.is_symlink():
+                    raise RuntimeError("ignored archive traverses a symlink")
+            if os.path.lexists(destination / relative):
+                raise RuntimeError("ignored archive would overwrite an existing path")
+        archive.extractall(destination, filter="data")
+    for entry in expected:
+        restored = destination / entry["path"]
+        if restored.is_symlink() or not restored.is_file() or sha(restored) != entry["sha256"]:
+            raise RuntimeError(f"ignored restore verification failed: {entry['path']}")
+
+
 def restore(repo: Path, directory: Path, destination: Path) -> None:
     meta = read_meta(directory)
     if destination.exists() or destination.is_symlink():
@@ -1000,6 +1175,11 @@ def restore(repo: Path, directory: Path, destination: Path) -> None:
                 raise RuntimeError("archive would overwrite an existing path")
         # Fully validate all paths and links before extracting.
         archive.extractall(destination, filter="data")
+    ignored_files: list[dict[str, Any]] = meta.get("ignored_files") or []
+    if ignored_files:
+        if IGNORED_ARCHIVE not in meta["artifacts"]:
+            raise RuntimeError("ignored archive missing from metadata")
+        restore_ignored(directory / IGNORED_ARCHIVE, destination, ignored_files)
     for name, info in meta["snapshot"]["files"].items():
         if info["kind"] == "file":
             os.chmod(destination / name, info["mode"])
@@ -1148,6 +1328,10 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
                 raise RuntimeError("worktree protection changed before removal") from exc
             if candidate is None:
                 raise RuntimeError("worktree protection changed before removal")
+            if _json_roundtrip(candidate.get("ignored_files") or []) != _json_roundtrip(
+                meta.get("ignored_files") or []
+            ):
+                raise RuntimeError("ignored files changed before removal")
             git(source, "worktree", "remove", "--force", str(tree))
             removed_count += 1
             record = {

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -62,8 +63,17 @@ class _ReclaimFile:
     inode: int
     size_bytes: int
     file_flags: int
+    identity: tuple[int, ...] | None = None
+    link_count: int = 1
+    directory_entry_identity: tuple[int, int, str] | None = None
     extents: list[tuple[int, int]] | None = None
     unknown_reason: str | None = None
+
+
+@dataclass(slots=True)
+class _PathSnapshot:
+    identity: tuple[int, ...] | None
+    children: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -868,10 +878,17 @@ def read_file_physical_extents(file_descriptor: int, file_size: int) -> list[tup
 
 def _collect_regular_files(
     paths: list[str], *, device_filter: set[int] | None = None
-) -> tuple[dict[str, _ReclaimFile], list[str], list[dict[str, str]], int]:
+) -> tuple[
+    dict[str, _ReclaimFile],
+    list[str],
+    list[dict[str, str]],
+    int,
+    dict[str, _PathSnapshot],
+]:
     files: dict[str, _ReclaimFile] = {}
     missing: list[str] = []
     issues: list[dict[str, str]] = []
+    path_snapshots: dict[str, _PathSnapshot] = {}
     skipped_symlinks = 0
     pending = [_absolute_path(path) for path in reversed(paths)]
     visited_paths: set[str] = set()
@@ -886,11 +903,15 @@ def _collect_regular_files(
             info = os.lstat(path)
         except FileNotFoundError:
             missing.append(path)
+            path_snapshots[path] = _PathSnapshot(identity=None)
             continue
         except OSError as exc:
             issues.append({"path": path, "error": str(exc)})
+            path_snapshots[path] = _PathSnapshot(identity=None)
             continue
 
+        identity = _stat_identity(info)
+        path_snapshots[path] = _PathSnapshot(identity=identity)
         if stat.S_ISLNK(info.st_mode):
             skipped_symlinks += 1
             continue
@@ -903,7 +924,11 @@ def _collect_regular_files(
             visited_directories.add(directory_identity)
             try:
                 with os.scandir(path) as directory:
-                    children = sorted((entry.path for entry in directory), reverse=True)
+                    child_paths = tuple(
+                        sorted(os.path.join(path, entry.name) for entry in directory)
+                    )
+                    children = list(reversed(child_paths))
+                path_snapshots[path] = _PathSnapshot(identity=identity, children=child_paths)
             except OSError as exc:
                 issues.append({"path": path, "error": str(exc)})
                 continue
@@ -912,21 +937,130 @@ def _collect_regular_files(
         if not stat.S_ISREG(info.st_mode):
             continue
 
+        try:
+            directory_entry_identity = _directory_entry_identity(path)
+        except OSError as exc:
+            issues.append({"path": path, "error": f"parent directory identity unavailable: {exc}"})
+            directory_entry_identity = None
         files[path] = _ReclaimFile(
             path=path,
             device=info.st_dev,
             inode=info.st_ino,
             size_bytes=info.st_size,
             file_flags=int(getattr(info, "st_flags", 0)),
+            identity=identity,
+            link_count=info.st_nlink,
+            directory_entry_identity=directory_entry_identity,
+            unknown_reason=(
+                None
+                if directory_entry_identity is not None
+                else "parent directory identity unavailable"
+            ),
         )
 
-    return files, sorted(set(missing)), issues, skipped_symlinks
+    return files, sorted(set(missing)), issues, skipped_symlinks, path_snapshots
+
+
+def _stat_identity(info: os.stat_result) -> tuple[int, ...]:
+    """Return metadata that must remain stable while measuring a file tree."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_nlink,
+        int(getattr(info, "st_flags", 0)),
+    )
+
+
+def _directory_entry_identity(path: str) -> tuple[int, int, str]:
+    parent = os.stat(os.path.dirname(path) or os.sep)
+    basename = unicodedata.normalize("NFC", os.path.basename(path)).casefold()
+    return parent.st_dev, parent.st_ino, basename
+
+
+def _validate_path_snapshots(
+    snapshots: dict[str, _PathSnapshot], *, scope: str, skip_paths: set[str] | None = None
+) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for path, snapshot in snapshots.items():
+        if skip_paths is not None and path in skip_paths:
+            continue
+        if snapshot.identity is None:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                issues.append(
+                    {"path": path, "error": f"{scope} path could not be rechecked: {exc}"}
+                )
+            else:
+                issues.append({"path": path, "error": f"{scope} path appeared during scan"})
+            continue
+
+        try:
+            info = os.lstat(path)
+            if _stat_identity(info) != snapshot.identity:
+                issues.append({"path": path, "error": f"{scope} path identity changed during scan"})
+                continue
+            if snapshot.children is not None:
+                with os.scandir(path) as directory:
+                    children = tuple(sorted(os.path.join(path, entry.name) for entry in directory))
+                if children != snapshot.children:
+                    issues.append(
+                        {"path": path, "error": f"{scope} directory entries changed during scan"}
+                    )
+        except OSError as exc:
+            issues.append({"path": path, "error": f"{scope} path could not be rechecked: {exc}"})
+    return issues
+
+
+def _mark_changed_census_entries(
+    files: dict[str, _ReclaimFile], issues: list[dict[str, str]]
+) -> None:
+    issue_by_path = {os.path.normpath(issue["path"]): issue for issue in issues}
+    for entry in files.values():
+        parent = entry.path
+        while parent:
+            issue = issue_by_path.get(os.path.normpath(parent))
+            if issue is not None:
+                entry.extents = None
+                entry.unknown_reason = f"filesystem changed during scan: {issue['error']}"
+                break
+            next_parent = os.path.dirname(parent)
+            if next_parent == parent:
+                break
+            parent = next_parent
+
+
+def _validate_file_entries(files: dict[str, _ReclaimFile], *, scope: str) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for entry in files.values():
+        try:
+            info = os.lstat(entry.path)
+            if entry.identity is None or _stat_identity(info) != entry.identity:
+                raise OSError("file identity or metadata changed during scan")
+            directory_entry_identity = _directory_entry_identity(entry.path)
+            if directory_entry_identity != entry.directory_entry_identity:
+                raise OSError("file directory-entry identity changed during scan")
+        except OSError as exc:
+            issues.append(
+                {"path": entry.path, "error": f"{scope} file could not be verified: {exc}"}
+            )
+            entry.extents = None
+            entry.unknown_reason = f"filesystem changed during scan: {exc}"
+    return issues
 
 
 def _read_entry_extents(
     entry: _ReclaimFile,
     extent_reader: Callable[[int, int], list[tuple[int, int]]],
 ) -> None:
+    if entry.unknown_reason is not None:
+        return
     if is_compressed_file(entry.file_flags):
         entry.unknown_reason = "compressed file (UF_COMPRESSED)"
         return
@@ -941,6 +1075,9 @@ def _read_entry_extents(
 
     try:
         info = os.fstat(file_descriptor)
+        if entry.identity is None or _stat_identity(info) != entry.identity:
+            entry.unknown_reason = "file identity or metadata changed before extent read"
+            return
         if not stat.S_ISREG(info.st_mode):
             entry.unknown_reason = "file changed type during scan"
             return
@@ -955,6 +1092,17 @@ def _read_entry_extents(
             return
 
         physical_extents = extent_reader(file_descriptor, info.st_size)
+        after_read = os.fstat(file_descriptor)
+        if _stat_identity(after_read) != entry.identity:
+            entry.unknown_reason = "file identity or metadata changed during extent read"
+            return
+        path_info = os.lstat(entry.path)
+        if _stat_identity(path_info) != entry.identity:
+            entry.unknown_reason = "file path changed during extent read"
+            return
+        if _directory_entry_identity(entry.path) != entry.directory_entry_identity:
+            entry.unknown_reason = "file directory-entry identity changed during extent read"
+            return
         ranges: list[tuple[int, int]] = []
         for device_offset, length in physical_extents:
             if device_offset < 0 or length <= 0:
@@ -1139,17 +1287,28 @@ def calculate_set_reclaim(
     read_extents = extent_reader or read_file_physical_extents
     count_snapshots = snapshot_counter or _local_snapshot_count
 
-    targets, target_missing, target_issues, target_symlinks = _collect_regular_files(target_paths)
+    (
+        targets,
+        target_missing,
+        target_issues,
+        target_symlinks,
+        target_snapshots,
+    ) = _collect_regular_files(target_paths)
     target_devices = {entry.device for entry in targets.values()}
 
     keeper_roots_missing: list[str] = []
     keeper_issues: list[dict[str, str]] = []
     keeper_symlinks = 0
     keepers: dict[str, _ReclaimFile] = {}
+    keeper_snapshots: dict[str, _PathSnapshot] = {}
     if target_devices:
-        all_keepers, keeper_roots_missing, keeper_issues, keeper_symlinks = _collect_regular_files(
-            keep_roots, device_filter=target_devices
-        )
+        (
+            all_keepers,
+            keeper_roots_missing,
+            keeper_issues,
+            keeper_symlinks,
+            keeper_snapshots,
+        ) = _collect_regular_files(keep_roots, device_filter=target_devices)
         target_path_set = set(targets)
         min_keeper_bytes = min_keeper_mib * 1024**2
         keepers = {
@@ -1158,8 +1317,37 @@ def calculate_set_reclaim(
             if path not in target_path_set and entry.size_bytes >= min_keeper_bytes
         }
 
+    target_inode_entry_keys: dict[tuple[int, int], set[tuple[int, int, str]]] = {}
+    for entry in targets.values():
+        key = (entry.device, entry.inode)
+        if entry.directory_entry_identity is not None:
+            target_inode_entry_keys.setdefault(key, set()).add(entry.directory_entry_identity)
+    for entry in targets.values():
+        if entry.directory_entry_identity is None:
+            entry.unknown_reason = "target directory-entry identity unavailable"
+            continue
+        target_path_count = len(target_inode_entry_keys[(entry.device, entry.inode)])
+        if entry.link_count != target_path_count:
+            entry.unknown_reason = (
+                "target inode has hard links outside target set "
+                f"(link count {entry.link_count}, target paths {target_path_count})"
+            )
+
     for entry in (*targets.values(), *keepers.values()):
         _read_entry_extents(entry, read_extents)
+
+    target_census_issues = _validate_path_snapshots(
+        target_snapshots, scope="target", skip_paths=set(targets)
+    )
+    keeper_census_issues = _validate_path_snapshots(
+        keeper_snapshots, scope="keeper", skip_paths=set(keepers)
+    )
+    target_census_issues.extend(_validate_file_entries(targets, scope="target"))
+    keeper_census_issues.extend(_validate_file_entries(keepers, scope="keeper"))
+    _mark_changed_census_entries(targets, target_census_issues)
+    _mark_changed_census_entries(keepers, keeper_census_issues)
+    target_issues.extend(target_census_issues)
+    keeper_issues.extend(keeper_census_issues)
 
     target_ranges, target_unique_bytes = _target_ranges_and_unique_bytes(targets)
     keeper_ranges = _ranges_by_device(keepers)

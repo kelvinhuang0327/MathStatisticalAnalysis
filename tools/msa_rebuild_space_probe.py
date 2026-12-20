@@ -148,6 +148,7 @@ class Phase:
     primary_continuity: tuple[PrimaryContinuity, ...]
     journal_private_bytes: int | None
     observed_lower_bound_bytes: int | None
+    sidecar_replaced: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ def _observe(
     # before charging anything, including links from sidecars to primary files.
     groups: dict[Identity | str, list[Reading]] = defaultdict(list)
     replaced: list[str] = []
+    sidecar_replaced: list[str] = []
     invalid_scope: set[str] = set()
     previous_files = previous.sample.files if previous else baseline.files
     for file, first, last in zip(sample.files, baseline.files, previous_files, strict=True):
@@ -291,6 +293,13 @@ def _observe(
             old.identity and old.identity != file.identity for old in (first, last)
         ):
             replaced.append(file.path)
+        if (
+            set(file.roles) & {"journal", "wal", "shm", "temp"}
+            and file.identity
+            and last.identity
+            and file.identity != last.identity
+        ):
+            sidecar_replaced.append(file.path)
 
     delta: list[int | None] = []
     clone: list[int | None] = []
@@ -334,7 +343,6 @@ def _observe(
     observed = Components(d, private, g, j, total)
     change = None
     if base is not None:
-        sidecar_replaced = bool(invalid_scope - {"clone", "delta"})
         change = Components(
             None if "delta" in lost_roles else _diff(d, base.delta_bytes),
             None if "clone" in lost_roles else _diff(private, base.clone_private_bytes),
@@ -358,6 +366,7 @@ def _observe(
         continuity,
         _sum(journal),
         lower,
+        tuple(sidecar_replaced),
     )
 
 

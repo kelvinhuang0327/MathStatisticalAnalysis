@@ -34,10 +34,138 @@ def format_activated_holds(holds: Sequence[ActivatedHold]) -> list[str]:
     """Return one WOULD_HOLD line per execution version outside a chain, then the totals."""
     lines = [f"WOULD_HOLD {'|'.join(hold)}" for hold in holds]
     lines.append(
-        f"WOULD_HOLD total: {held_cohort_count(holds)} cohorts, "
-        f"{len(holds)} execution versions"
+        f"WOULD_HOLD total: {held_cohort_count(holds)} cohorts, {len(holds)} execution versions"
     )
     return lines
+
+
+@dataclass(frozen=True)
+class HeldVersionDiagnostic:
+    hold: ActivatedHold
+    total_cells: int
+    complete_cells: int
+    leading_not_eligible: int
+    nonleading_not_eligible: int
+    failed_cells: int
+    other_status_cells: int
+    classification: str
+
+
+def _parse_positive_ascii_draw_id(value: object) -> int | None:
+    if not isinstance(value, str) or not value or not value.isascii() or not value.isdigit():
+        return None
+    parsed = int(value)
+    return parsed if parsed > 0 else None
+
+
+def inspect_held_version_completeness(
+    connection: sqlite3.Connection, hold: ActivatedHold
+) -> HeldVersionDiagnostic:
+    """Classify a held execution version's cell statuses in numeric draw order."""
+    raw_rows: list[tuple[Any, Any]] = connection.execute(
+        """
+        SELECT target_draw_id, execution_status
+        FROM replay_backfill_cells
+        WHERE lottery_type = ?
+          AND strategy_id = ?
+          AND strategy_version = ?
+          AND execution_version = ?
+        """,
+        hold,
+    ).fetchall()
+
+    parsed_rows: list[tuple[int, str, str]] = []
+    non_numeric = False
+    for raw_draw_id, raw_status in raw_rows:
+        status = str(raw_status)
+        numeric_id = _parse_positive_ascii_draw_id(raw_draw_id)
+        if numeric_id is None:
+            non_numeric = True
+            break
+        parsed_rows.append((numeric_id, str(raw_draw_id), status))
+
+    if non_numeric:
+        total_cells = len(raw_rows)
+        statuses = [str(raw_status) for _, raw_status in raw_rows]
+        complete_cells = sum(1 for status in statuses if status == "COMPLETE")
+        nonleading_not_eligible = sum(1 for status in statuses if status == "NOT_ELIGIBLE")
+        failed_cells = sum(1 for status in statuses if status == "FAILED")
+        other_status_cells = total_cells - complete_cells - nonleading_not_eligible - failed_cells
+        return HeldVersionDiagnostic(
+            hold=hold,
+            total_cells=total_cells,
+            complete_cells=complete_cells,
+            leading_not_eligible=0,
+            nonleading_not_eligible=nonleading_not_eligible,
+            failed_cells=failed_cells,
+            other_status_cells=other_status_cells,
+            classification="NON_NUMERIC_TARGET_ID",
+        )
+
+    parsed_rows.sort()
+    total_cells = len(parsed_rows)
+    complete_cells = 0
+    leading_not_eligible = 0
+    nonleading_not_eligible = 0
+    failed_cells = 0
+    other_status_cells = 0
+    seen_non_not_eligible = False
+
+    for _, _, status in parsed_rows:
+        if status == "NOT_ELIGIBLE":
+            if not seen_non_not_eligible:
+                leading_not_eligible += 1
+            else:
+                nonleading_not_eligible += 1
+        else:
+            seen_non_not_eligible = True
+            if status == "COMPLETE":
+                complete_cells += 1
+            elif status == "FAILED":
+                failed_cells += 1
+            else:
+                other_status_cells += 1
+
+    if failed_cells > 0:
+        classification = "HAS_FAILED_CELLS"
+    elif nonleading_not_eligible > 0:
+        classification = "HAS_NONLEADING_NOT_ELIGIBLE"
+    elif total_cells == 0 or complete_cells == 0:
+        classification = "NO_COMPLETE_CELLS"
+    elif complete_cells == total_cells:
+        classification = "ALL_COMPLETE"
+    elif leading_not_eligible > 0 and other_status_cells == 0:
+        classification = "LEADING_WARMUP_ONLY"
+    else:
+        classification = "OTHER_INCOMPLETE"
+
+    return HeldVersionDiagnostic(
+        hold=hold,
+        total_cells=total_cells,
+        complete_cells=complete_cells,
+        leading_not_eligible=leading_not_eligible,
+        nonleading_not_eligible=nonleading_not_eligible,
+        failed_cells=failed_cells,
+        other_status_cells=other_status_cells,
+        classification=classification,
+    )
+
+
+def format_held_version_diagnostics(
+    diagnostics: Sequence[HeldVersionDiagnostic],
+) -> list[str]:
+    """Return deterministic read-only HOLD_DETAIL lines for held execution versions."""
+    return [
+        f"HOLD_DETAIL {'|'.join(item.hold)} "
+        f"classification={item.classification} "
+        f"total={item.total_cells} "
+        f"complete={item.complete_cells} "
+        f"leading_warmup={item.leading_not_eligible} "
+        f"nonleading_not_eligible={item.nonleading_not_eligible} "
+        f"failed={item.failed_cells} "
+        f"other={item.other_status_cells}"
+        for item in diagnostics
+    ]
 
 
 @dataclass(frozen=True)
@@ -99,10 +227,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         hooks.validate_database_path(source)
         if target is not None and source == target:
             raise ValueError("stage and target must differ")
-        if any(
-            Path(str(source) + suffix).exists()
-            for suffix in ("-wal", "-shm", "-journal")
-        ):
+        if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
             raise ValueError("stage has SQLite sidecars; checkpoint it before merging")
         manifest_path = source.parent / "MERGE_PENDING.json"
         if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -203,6 +328,18 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             holds = hooks.activated_holds(target, source)
             if holds:
                 hold_lines = format_activated_holds(holds)
+                if schema_ok:
+                    try:
+                        with closing(hooks.readonly(source)) as connection:
+                            connection.execute("BEGIN")
+                            diagnostics = [
+                                inspect_held_version_completeness(connection, hold)
+                                for hold in holds
+                            ]
+                        hold_lines.extend(format_held_version_diagnostics(diagnostics))
+                    except Exception as diag_exc:
+                        detail = " ".join(str(diag_exc).splitlines()) or type(diag_exc).__name__
+                        hold_lines.append(f"HOLD_DETAIL unavailable: {detail}")
                 checks.append(
                     _Check(
                         "activated cohort holds",
@@ -229,12 +366,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             fallback_required = full_copy_space_requirement(target.stat().st_size)
             available = shutil.disk_usage(target.parent).free
             equation = f"{stage_bytes} * 2 + 2 GiB = {required} bytes"
-            fallback_equation = (
-                f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes"
-            )
-            fallback_capacity = (
-                "available" if available >= fallback_required else "insufficient"
-            )
+            fallback_equation = f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes"
+            fallback_capacity = "available" if available >= fallback_required else "insufficient"
             checks.append(
                 _Check(
                     "space",

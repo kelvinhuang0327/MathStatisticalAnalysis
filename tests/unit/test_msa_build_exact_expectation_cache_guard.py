@@ -1,0 +1,355 @@
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from collections.abc import Mapping
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from tools import msa_build_exact_expectation_cache as builder
+
+from lottolab.application import replay_official_ranking as ranking
+from lottolab.application.replay_official_ranking import (
+    BigLottoExpectations,
+    configure_exact_expectation_cache,
+)
+
+SINGLE = BigLottoExpectations(Fraction(4654, 249711), Fraction(7729, 249711))
+ONE_TICKET = ((1, 2, 3, 4, 5, 6),)
+
+
+def _empty_registry(_env: Mapping[str, str]) -> dict[str, str]:
+    return {}
+
+
+def _forbid_registry(_env: Mapping[str, str]) -> dict[str, str]:
+    pytest.fail("must not read registry when CLI args are missing")
+
+
+def _install_fast_probability(monkeypatch: pytest.MonkeyPatch) -> None:
+    def evaluate(_tickets: object, **_kwargs: object) -> object:
+        return SimpleNamespace(m3_plus=SINGLE.rule_o, official_any_prize=SINGLE.current)
+
+    monkeypatch.setattr(ranking, "ranking_draws", lambda: object())
+    monkeypatch.setattr(ranking, "evaluate_portfolio", evaluate)
+    configure_exact_expectation_cache(None)
+    ranking._geometry_probability.cache_clear()
+
+
+def _scratch_output(root: Path) -> Path:
+    scratch = root / ".task-data" / "_scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    return scratch / "output.sqlite3"
+
+
+def _write_source_db(
+    database: Path,
+    cells: list[tuple[str, str, str, object, tuple[tuple[int, ...], ...]]],
+) -> None:
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(database) as connection:
+        connection.executescript(
+            "CREATE TABLE replay_backfill_cells("
+            "cell_identity TEXT PRIMARY KEY,"
+            "lottery_type TEXT NOT NULL,"
+            "execution_status TEXT NOT NULL,"
+            "target_draw_id);"
+            "CREATE TABLE replay_backfill_tickets("
+            "cell_identity TEXT NOT NULL,"
+            "ticket_position INTEGER NOT NULL,"
+            "main_numbers_json TEXT NOT NULL,"
+            "PRIMARY KEY(cell_identity,ticket_position));"
+        )
+        for cell_identity, lottery_type, status, target_draw_id, tickets in cells:
+            connection.execute(
+                "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+                (cell_identity, lottery_type, status, target_draw_id),
+            )
+            for position, ticket in enumerate(tickets, start=1):
+                connection.execute(
+                    "INSERT INTO replay_backfill_tickets VALUES (?,?,?)",
+                    (cell_identity, position, json.dumps(ticket)),
+                )
+
+
+def _forbid_db_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbid(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        pytest.fail("database must not be opened on invalid arguments or forbidden source")
+
+    monkeypatch.setattr(sqlite3, "connect", forbid)
+
+
+def test_main_missing_db_fails_without_opening_registered_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registered = tmp_path / "official.sqlite3"
+    _write_source_db(registered, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    monkeypatch.setenv("LOTTOLAB_REPLAY_BACKFILL_DB", str(registered))
+    monkeypatch.setattr(builder, "project_database_environment", _forbid_registry)
+    _forbid_db_open(monkeypatch)
+    output = _scratch_output(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        builder.main(["--max-draw-id", "115000011", "--output", str(output)])
+
+    assert exc.value.code != 0
+    assert not output.exists()
+
+
+def test_main_missing_max_draw_id_fails_without_opening_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(source, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    monkeypatch.setattr(builder, "project_database_environment", _forbid_registry)
+    _forbid_db_open(monkeypatch)
+    output = _scratch_output(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        builder.main(["--db", str(source), "--output", str(output)])
+
+    assert exc.value.code != 0
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    ["0", "-1", "abc", "115.5", "+115", "\uff11\uff11\uff15"],
+)
+def test_main_rejects_invalid_max_draw_id_without_opening_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_value: str
+) -> None:
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(source, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    _forbid_db_open(monkeypatch)
+    output = _scratch_output(tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        builder.main(["--db", str(source), "--max-draw-id", raw_value, "--output", str(output)])
+
+    assert exc.value.code != 0
+    assert not output.exists()
+
+
+def test_rejects_source_inside_project_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    data_db = tmp_path / "data" / "databases" / "official.sqlite3"
+    _write_source_db(data_db, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    missing_data_db = tmp_path / "data" / "missing.sqlite3"
+    _forbid_db_open(monkeypatch)
+
+    with pytest.raises(ValueError, match="data/"):
+        builder.prepare_plan(data_db, output, project_root=tmp_path, max_draw_id=115000011)
+    with pytest.raises(ValueError, match="data/"):
+        builder.prepare_plan(missing_data_db, output, project_root=tmp_path, max_draw_id=115000011)
+
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "project_database_environment", _empty_registry)
+    assert (
+        builder.main(["--db", str(data_db), "--max-draw-id", "115000011", "--output", str(output)])
+        != 0
+    )
+    assert "data/" in capsys.readouterr().err
+
+
+def test_rejects_symlink_source_leaf_parent_broken_and_relative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    real_dir = tmp_path / "real"
+    real_db = real_dir / "source.sqlite3"
+    _write_source_db(real_db, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    leaf_link = tmp_path / "leaf.sqlite3"
+    leaf_link.symlink_to(real_db)
+    parent_link = tmp_path / "dir_link"
+    parent_link.symlink_to(real_dir)
+    broken_link = tmp_path / "broken.sqlite3"
+    broken_link.symlink_to(tmp_path / "does-not-exist.sqlite3")
+    _forbid_db_open(monkeypatch)
+
+    for candidate in (leaf_link, parent_link / "source.sqlite3", broken_link):
+        with pytest.raises(ValueError, match="symlink"):
+            builder.prepare_plan(candidate, output, project_root=tmp_path, max_draw_id=115000011)
+
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "project_database_environment", _empty_registry)
+    assert (
+        builder.main(
+            ["--db", str(leaf_link), "--max-draw-id", "115000011", "--output", str(output)]
+        )
+        != 0
+    )
+    assert "symlink" in capsys.readouterr().err
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        builder._validate_source_path(Path("leaf.sqlite3"), project_root=tmp_path)
+
+
+def test_rejects_registered_db_by_resolved_path_and_samefile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    registered = tmp_path / "outside" / "official.sqlite3"
+    _write_source_db(registered, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    hardlink = tmp_path / "outside" / "hardlink.sqlite3"
+    os.link(registered, hardlink)
+    nonexistent_registered = tmp_path / "outside" / "absent.sqlite3"
+    _forbid_db_open(monkeypatch)
+
+    def registry(_env: Mapping[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(registered)}
+
+    with pytest.raises(ValueError, match="registered"):
+        builder.prepare_plan(
+            registered,
+            output,
+            project_root=tmp_path,
+            max_draw_id=115000011,
+            registered_databases=(nonexistent_registered, registered),
+        )
+    with pytest.raises(ValueError, match="registered"):
+        builder.prepare_plan(
+            hardlink,
+            output,
+            project_root=tmp_path,
+            max_draw_id=115000011,
+            registered_databases=(registered,),
+        )
+    with pytest.raises(ValueError, match="registered"):
+        builder._validate_source_path(
+            nonexistent_registered,
+            project_root=tmp_path,
+            registered_databases=(nonexistent_registered,),
+        )
+
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "project_database_environment", registry)
+    assert (
+        builder.main(["--db", str(hardlink), "--max-draw-id", "115000011", "--output", str(output)])
+        != 0
+    )
+    assert "registered" in capsys.readouterr().err
+
+
+def test_validate_source_path_rejects_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "folder"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="file"):
+        builder._validate_source_path(directory, project_root=tmp_path)
+
+
+def test_max_draw_id_allows_in_bounds_and_ignores_non_big_lotto_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(
+        source,
+        [
+            ("c1", "BIG_LOTTO", "COMPLETE", "115000010", ONE_TICKET),
+            ("c2", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET),
+            ("c3", "DAILY_539", "COMPLETE", "115999999", ONE_TICKET),
+            ("c4", "BIG_LOTTO", "FAILED", "115999999", ONE_TICKET),
+        ],
+    )
+    nonexistent_registered = tmp_path / "absent-official.sqlite3"
+
+    def registry(_env: Mapping[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(nonexistent_registered)}
+
+    plan = builder.prepare_plan(
+        source,
+        output,
+        project_root=tmp_path,
+        max_draw_id=115000011,
+        registered_databases=(nonexistent_registered,),
+    )
+    assert plan.grid_count == 2
+
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "project_database_environment", registry)
+    assert (
+        builder.main(["--db", str(source), "--max-draw-id", "115000011", "--output", str(output)])
+        == 0
+    )
+    assert not output.exists()
+
+
+def test_max_draw_id_rejects_out_of_bounds_before_reading_tickets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(
+        source,
+        [
+            ("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET),
+            ("c2", "BIG_LOTTO", "COMPLETE", "115000012", ONE_TICKET),
+        ],
+    )
+
+    def forbid_geometry(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("must not read or process out-of-bounds tickets")
+
+    monkeypatch.setattr(builder, "portfolio_geometry_key", forbid_geometry)
+
+    with pytest.raises(ValueError, match="exceeds max_draw_id"):
+        builder.prepare_plan(source, output, project_root=tmp_path, max_draw_id=115000011)
+
+
+@pytest.mark.parametrize(
+    "bad_draw_id",
+    [
+        "",
+        "0",
+        "000",
+        "-1",
+        "+115000011",
+        "115000011a",
+        "115 000011",
+        "\uff11\uff11\uff15\uff10\uff10\uff10\uff10\uff11\uff11",
+        "115.0",
+        115000011,
+        None,
+    ],
+)
+def test_max_draw_id_rejects_non_decimal_target_draw_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_draw_id: object
+) -> None:
+    _install_fast_probability(monkeypatch)
+    output = _scratch_output(tmp_path)
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(source, [("c1", "BIG_LOTTO", "COMPLETE", bad_draw_id, ONE_TICKET)])
+
+    with pytest.raises(ValueError, match="invalid target_draw_id"):
+        builder.prepare_plan(source, output, project_root=tmp_path, max_draw_id=115000011)
+
+
+@pytest.mark.parametrize("bad_cap", [0, -1, True, False, "115000011"])
+def test_prepare_plan_rejects_invalid_max_draw_id_without_opening_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_cap: object
+) -> None:
+    output = _scratch_output(tmp_path)
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(source, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    _forbid_db_open(monkeypatch)
+
+    with pytest.raises(ValueError, match="positive integer"):
+        builder.prepare_plan(
+            source,
+            output,
+            project_root=tmp_path,
+            max_draw_id=bad_cap,  # type: ignore[arg-type]
+        )

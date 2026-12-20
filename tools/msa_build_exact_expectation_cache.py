@@ -31,7 +31,6 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     project_database_environment,
 )
 
-REPLAY_BACKFILL_DB_ENV = "LOTTOLAB_REPLAY_BACKFILL_DB"
 PROJECT_ROOT = canonical_project_root()
 EXACT_EXPECTATION_SCHEMA = ranking.EXACT_EXPECTATION_SCHEMA
 
@@ -63,9 +62,7 @@ class CachePlan:
 
 def _open_read_only(database: Path) -> sqlite3.Connection:
     resolved = database.expanduser().resolve(strict=True)
-    connection = sqlite3.connect(
-        f"{resolved.as_uri()}?mode=ro", uri=True, timeout=30
-    )
+    connection = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=30)
     connection.execute("PRAGMA query_only=ON")
     return connection
 
@@ -112,7 +109,67 @@ def _read_cache_rows(database: Path) -> dict[CacheKey, CacheValue]:
     return rows
 
 
-def _collect_source_geometries(database: Path) -> tuple[int, dict[CacheKey, GeometryKey]]:
+def _validate_positive_draw_id(value: int) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("max_draw_id must be a positive integer")
+    return value
+
+
+def _parse_positive_int(raw: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
+def _paths_match(candidate_resolved: Path, registered: Path) -> bool:
+    registered_expanded = registered.expanduser()
+    if candidate_resolved == registered_expanded.resolve(strict=False):
+        return True
+    try:
+        return candidate_resolved.samefile(registered_expanded)
+    except OSError:
+        return False
+
+
+def _validate_source_path(
+    database: Path,
+    *,
+    project_root: Path,
+    registered_databases: Sequence[Path] = (),
+) -> Path:
+    expanded = database.expanduser()
+    if expanded.is_absolute():
+        current = Path(expanded.anchor)
+        parts = expanded.parts[1:]
+    else:
+        current = Path.cwd().resolve(strict=False)
+        parts = expanded.parts
+    for part in parts:
+        current /= part
+        if current.is_symlink():
+            raise ValueError("--db path must not contain symlinks")
+    candidate_resolved = expanded.resolve(strict=False)
+    data_root = (project_root.expanduser() / "data").resolve(strict=False)
+    if candidate_resolved.is_relative_to(data_root):
+        raise ValueError("--db is forbidden inside the project's data/ directory")
+    for registered in registered_databases:
+        if _paths_match(candidate_resolved, registered):
+            raise ValueError("--db must not be a registered project database")
+    resolved = expanded.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError("--db must be a file path")
+    return resolved
+
+
+def _collect_source_geometries(
+    database: Path,
+    *,
+    max_draw_id: int | None = None,
+) -> tuple[int, dict[CacheKey, GeometryKey]]:
+    checked_max_draw_id = None if max_draw_id is None else _validate_positive_draw_id(max_draw_id)
     connection = _open_read_only(database)
     geometries: dict[CacheKey, GeometryKey] = {}
     grid_count = 0
@@ -133,6 +190,26 @@ def _collect_source_geometries(database: Path) -> tuple[int, dict[CacheKey, Geom
         saved_tickets = []
 
     try:
+        if checked_max_draw_id is not None:
+            for (target_draw_id,) in connection.execute(
+                "SELECT DISTINCT target_draw_id "
+                "FROM replay_backfill_cells "
+                "WHERE lottery_type='BIG_LOTTO' AND execution_status='COMPLETE'"
+            ):
+                if (
+                    not isinstance(target_draw_id, str)
+                    or not target_draw_id
+                    or not target_draw_id.isascii()
+                    or not target_draw_id.isdigit()
+                    or int(target_draw_id) < 1
+                ):
+                    raise ValueError(
+                        f"complete Big Lotto cell has invalid target_draw_id: {target_draw_id!r}"
+                    )
+                if int(target_draw_id) > checked_max_draw_id:
+                    raise ValueError(
+                        f"target_draw_id {target_draw_id} exceeds max_draw_id {checked_max_draw_id}"
+                    )
         cursor = connection.execute(
             "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
             "FROM replay_backfill_cells AS c "
@@ -215,9 +292,7 @@ def _measure_missing_keys(
         return {}, 0.0, 0.0
     sample = random.Random(1).sample(missing_keys, min(20, len(missing_keys)))
     started = perf_counter()
-    measured = {
-        key: compute_geometry_expectations(geometries[key], key[0]) for key in sample
-    }
+    measured = {key: compute_geometry_expectations(geometries[key], key[0]) for key in sample}
     seconds_per_key = (perf_counter() - started) / len(sample)
     return measured, seconds_per_key, seconds_per_key * (len(missing_keys) - len(sample))
 
@@ -228,16 +303,20 @@ def prepare_plan(
     *,
     seed_cache: Path | None = None,
     project_root: Path = PROJECT_ROOT,
+    max_draw_id: int | None = None,
+    registered_databases: Sequence[Path] = (),
 ) -> CachePlan:
-    source = database.expanduser().resolve(strict=True)
+    source = _validate_source_path(
+        database,
+        project_root=project_root,
+        registered_databases=registered_databases,
+    )
     inputs = [source]
     seed = seed_cache.expanduser().resolve(strict=True) if seed_cache is not None else None
     if seed is not None:
         inputs.append(seed)
-    selected_output = _validate_output_path(
-        output, project_root=project_root, input_paths=inputs
-    )
-    grid_count, geometries = _collect_source_geometries(source)
+    selected_output = _validate_output_path(output, project_root=project_root, input_paths=inputs)
+    grid_count, geometries = _collect_source_geometries(source, max_draw_id=max_draw_id)
     seed_rows = {} if seed is None else _read_cache_rows(seed)
     output_rows = _read_existing_output_rows(selected_output)
     seed_sample_count = _verify_sample(seed_rows, "seed")
@@ -342,7 +421,15 @@ def _print_plan(plan: CachePlan) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, help="source Replay backfill database (read-only)")
+    parser.add_argument(
+        "--db", type=Path, required=True, help="source Replay backfill database (read-only)"
+    )
+    parser.add_argument(
+        "--max-draw-id",
+        type=_parse_positive_int,
+        required=True,
+        help="selection-period positive integer draw ID upper bound",
+    )
     parser.add_argument(
         "--seed-cache", type=Path, help="existing exact expectation cache (read-only)"
     )
@@ -354,17 +441,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         environment = project_database_environment(os.environ)
-        configured_database = args.db or (
-            Path(environment[REPLAY_BACKFILL_DB_ENV])
-            if environment.get(REPLAY_BACKFILL_DB_ENV)
-            else None
+        registered_databases = tuple(
+            Path(value)
+            for key, value in environment.items()
+            if key.startswith("LOTTOLAB_") and key.endswith("_DB") and value
         )
-        if configured_database is None:
-            raise ValueError("--db is required when LOTTOLAB_REPLAY_BACKFILL_DB is not registered")
         plan = prepare_plan(
-            configured_database,
+            args.db,
             args.output,
             seed_cache=args.seed_cache,
+            project_root=PROJECT_ROOT,
+            max_draw_id=args.max_draw_id,
+            registered_databases=registered_databases,
         )
         _print_plan(plan)
         if not args.execute:

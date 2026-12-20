@@ -93,7 +93,72 @@ def test_exact_sqlite_siblings_only_and_disappearance(tmp_path: Path) -> None:
     assert report.phases[1].observed.extra_private_bytes == 21
     assert report.phases[2].journal_private_bytes is None
     assert report.phases[2].observed.extra_private_bytes == 14
+    assert report.phases[2].change and report.phases[2].change.extra_private_bytes == -7
+    assert all(item.status == "CONTINUOUS" for item in report.phases[2].primary_continuity)
     assert report.journal_peak_bytes is None
+
+
+@pytest.mark.parametrize("kind", ["journal", "wal", "shm", "temp"])
+def test_sidecar_replacement_invalidates_only_adjacent_j_change(tmp_path: Path, kind: str) -> None:
+    delta, clone = _primaries(tmp_path)
+    target = Path(f"{clone}-{kind}") if kind != "temp" else tmp_path / "caller-temp"
+    target.write_bytes(b"first")
+    scope: list[tuple[Role, Path]] = [("delta", delta), ("clone", clone)]
+    if kind == "temp":
+        scope.append(("temp", target))
+
+    private_by_phase = {
+        "baseline": 10,
+        "stable-first": 12,
+        "replacement": 50,
+        "stable-replacement": 55,
+        "restored": 13,
+        "stable-restored": 17,
+    }
+
+    def take(phase: str, timestamp: int) -> Sample:
+        return sample_phase(
+            phase,
+            timestamp,
+            scope,
+            private_size=lambda path: private_by_phase[phase] if path == target else 100,
+        )
+
+    baseline = take("baseline", 1)
+    stable_first = take("stable-first", 2)
+    old = tmp_path / "original-sidecar"
+    target.rename(old)
+    target.write_bytes(b"replacement")
+    replacement = take("replacement", 3)
+    stable_replacement = take("stable-replacement", 4)
+    target.unlink()
+    old.rename(target)
+    restored = take("restored", 5)
+    stable_restored = take("stable-restored", 6)
+
+    report = summarize(
+        [baseline, stable_first, replacement, stable_replacement, restored, stable_restored],
+        final_delta=True,
+    )
+    phases = report.phases
+    target_name = str(target)
+    assert phases[1].change and phases[1].change.extra_private_bytes == 2
+    for phase in (phases[2], phases[4]):
+        assert phase.sidecar_replaced == (target_name,)
+        assert phase.replaced == (target_name,)
+        assert phase.change
+        assert phase.change.extra_private_bytes is None
+        assert phase.change.total_bytes is None
+        assert phase.observed.extra_private_bytes in (13, 50)
+        assert phase.observed.total_bytes is not None
+    assert phases[3].sidecar_replaced == ()
+    assert phases[3].change and phases[3].change.extra_private_bytes == 5
+    assert phases[3].change.total_bytes == 5
+    assert phases[5].sidecar_replaced == ()
+    assert phases[5].change and phases[5].change.extra_private_bytes == 4
+    assert phases[5].change.total_bytes == 4
+    assert all(item.status == "CONTINUOUS" for item in phases[-1].primary_continuity)
+    assert report.n_gib == 16 and report.n_plus_4_gib == 20
 
 
 def test_no_window_or_sidecar_is_not_a_zero_peak(tmp_path: Path) -> None:

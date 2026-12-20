@@ -476,7 +476,7 @@ def _check_exit(check: dict[str, Any], *, require_errors: bool = False) -> bool 
     if any(type(value) is int and value != 0 for value in exit_values):
         return False
     invalid_count = False
-    for key in ("passed", "failed", "errors"):
+    for key in ("passed", "failed", "skipped", "errors"):
         if key not in check:
             continue
         value = check[key]
@@ -548,10 +548,11 @@ def _acceptance_status(payload: dict[str, Any]) -> tuple[str, list[str]]:
             reasons.append(f"acceptance is missing {category}")
             results.append(None)
             continue
+        check_result = _check_exit(check, require_errors=category == "pyright")
         if category == "focused_pytest" and not {"passed", "failed"}.issubset(check):
-            passed = None
+            passed = False if check_result is False else None
         else:
-            passed = _check_exit(check, require_errors=category == "pyright")
+            passed = check_result
         results.append(passed)
         if passed is False:
             reasons.append(f"acceptance check failed: {category}")

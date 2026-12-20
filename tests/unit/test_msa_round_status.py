@@ -551,6 +551,10 @@ def _private_helper(name: str) -> Any:
         ({"exit": 0, "passed": True, "failed": 0}, False, None),
         ({"exit": 0, "passed": 0, "failed": 0}, False, None),
         ({"exit": 0, "passed": 4, "failed": -1}, False, None),
+        ({"exit": 0, "passed": 4, "failed": 0, "skipped": -1}, False, None),
+        ({"exit": 0, "passed": 4, "failed": 0, "skipped": True}, False, None),
+        ({"exit": 0, "passed": 4, "failed": 0, "skipped": None}, False, None),
+        ({"exit": 0, "passed": 4, "failed": 0, "skipped": 0}, False, True),
         ({"exit": 0, "passed": 4, "failed": 1}, False, False),
         ({"exit": 1, "result": "4 passed"}, False, False),
         ({"exit": 0, "errors": True}, False, None),
@@ -572,13 +576,45 @@ def test_acceptance_requires_typed_pytest_counts_and_unique_final_result() -> No
     passing = _passing_acceptance()
     passing["focused_pytest_final"] = {"exit": 0, "passed": True, "failed": 0}
     assert acceptance_status({"acceptance": passing})[0] == "UNKNOWN"
-
     passing["focused_pytest_final"] = {"exit": 0, "passed": 3, "failed": 0}
     passing["focused_pytest_first"] = {"exit": 1, "passed": 2, "failed": 1}
     assert acceptance_status({"acceptance": passing})[0] == "PASS"
 
     passing["focused_pytest_final_retry"] = {"exit": 1, "passed": 0, "failed": 1}
     assert acceptance_status({"acceptance": passing})[0] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("check", "expected"),
+    [
+        ({"exit": 1}, "FAIL"),
+        ({"exit": 0, "failed": 1}, "FAIL"),
+        ({"exit": 0, "errors": 1}, "FAIL"),
+        ({"exit": 0, "failed": 0}, "UNKNOWN"),
+        ({"exit": 0, "passed": 3}, "UNKNOWN"),
+        ({"exit": 0, "passed": 3, "failed": 0, "skipped": True}, "UNKNOWN"),
+    ],
+)
+def test_explicit_pytest_failure_precedes_missing_counts(
+    check: dict[str, Any], expected: str
+) -> None:
+    acceptance_status = _private_helper("_acceptance_status")
+    payload = {"acceptance": _passing_acceptance()}
+    payload["acceptance"]["focused_pytest_final"] = check
+
+    if expected == "FAIL":
+        legacy_verdict = (
+            None
+            if not {"passed", "failed"}.issubset(check)
+            else _private_helper("_check_exit")(check)
+        )
+        assert legacy_verdict is None
+        assert acceptance_status(payload) == (
+            "FAIL",
+            ["acceptance check failed: focused_pytest"],
+        )
+    else:
+        assert acceptance_status(payload)[0] == expected
 
 
 def test_verification_rejects_duplicate_json_keys(tmp_path: Path) -> None:

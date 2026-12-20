@@ -31,7 +31,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -186,11 +186,51 @@ def take_snapshot(
     return {"rankings": rankings}
 
 
+_POSITIVE_DRAW_ID_RE = re.compile(r"[0-9]+")
+
+
+def _max_observed_target_draw_id(
+    targets: Sequence[Any], lottery: str, window: str, bound: int
+) -> str | None:
+    max_draw_num: int | None = None
+    max_draw_id: str | None = None
+    for index, target in enumerate(targets):
+        if not isinstance(target, Mapping):
+            raise ValueError(f"{lottery}/{window}: target at index {index} must be a mapping")
+        target_map = cast(Mapping[str, Any], target)
+        raw_id = target_map.get("target_draw_id")
+        if not isinstance(raw_id, str) or not _POSITIVE_DRAW_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"{lottery}/{window}: invalid target_draw_id at index {index}: {raw_id!r}"
+            )
+        draw_num = int(raw_id)
+        if draw_num <= 0:
+            raise ValueError(
+                f"{lottery}/{window}: target_draw_id must be positive at index {index}: {raw_id!r}"
+            )
+        if draw_num > bound:
+            raise ValueError(
+                f"{lottery}/{window}: target_draw_id {raw_id!r} exceeds selection upper bound "
+                f"{bound}"
+            )
+        if max_draw_num is None or draw_num > max_draw_num:
+            max_draw_num = draw_num
+            max_draw_id = raw_id
+    return max_draw_id
+
+
 def take_strict_snapshot(
-    store: RankingStore, lotteries: Iterable[str], windows: Iterable[str]
+    store: RankingStore,
+    lotteries: Iterable[str],
+    windows: Iterable[str],
+    selection_bounds_path: Path | None = None,
 ) -> Snapshot:
     """Hash the exact bounded ranking inputs in the same transaction as aggregation."""
-    from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+    from lottolab.application.holdout.promotion import (
+        BOUNDARIES,
+        DrawReadMode,
+        selection_upper_bound,
+    )
     from lottolab.application.replay_official_ranking import aggregate_ranking
     from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 
@@ -203,13 +243,13 @@ def take_strict_snapshot(
         capture_output=True,
         text=True,
     ).stdout.strip()
+    bounds_path = BOUNDARIES if selection_bounds_path is None else selection_bounds_path
     rankings: dict[str, Items] = {}
     fingerprints: dict[str, str] = {}
     bounds: dict[str, int] = {}
+    max_observed_draw_ids: dict[str, str | None] = {}
     for lottery in lotteries:
-        bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
-        if bound is None:
-            raise ValueError("experiment read boundary unavailable")
+        bound = selection_upper_bound(lottery, path=bounds_path)
         bounds[lottery] = bound
         names = {
             (item.strategy_id, item.strategy_version or ""): item.display_name
@@ -219,6 +259,9 @@ def take_strict_snapshot(
         for window in windows:
             name = f"{lottery}/{window}"
             with store.official_ranking_snapshot(lottery, window) as (targets, cells, lineage):
+                max_observed_draw_ids[name] = _max_observed_target_draw_id(
+                    targets, lottery, window, bound
+                )
                 cell_rows = list(cells)
                 payload = json.loads(
                     json.dumps(
@@ -249,7 +292,9 @@ def take_strict_snapshot(
             "version": 1,
             "revision": revision,
             "mode": "experiment",
+            "boundary_isolation": "selection_end_only",
             "bounds": bounds,
+            "max_observed_draw_ids": max_observed_draw_ids,
             "fingerprints": fingerprints,
         },
     }
@@ -786,6 +831,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     snapshot.add_argument("--lottery", choices=LOTTERIES, action="append")
     snapshot.add_argument("--window", choices=WINDOWS, action="append")
     snapshot.add_argument("--strict", action="store_true", help="record bounded input provenance")
+    snapshot.add_argument(
+        "--selection-bounds",
+        type=Path,
+        help="optional selection_end-only JSON path for --strict snapshots",
+    )
     compare = commands.add_parser("compare", help="compare two snapshots")
     compare.add_argument(
         "--require-rate",
@@ -807,6 +857,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "compare-full-bytes":
         return _compare_full_bytes_files(args.base, args.new)
     if args.command == "snapshot":
+        if args.selection_bounds is not None and not args.strict:
+            print("NOT COMPARABLE: --selection-bounds requires --strict", file=sys.stderr)
+            return 2
         from lottolab.infrastructure.persistence.replay_backfill_store import (
             SQLiteBackfillStore,
         )
@@ -831,7 +884,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 database, read_only=True, ranking_read_mode=DrawReadMode.EXPERIMENT
             )
             try:
-                result = take_strict_snapshot(store, args.lottery or LOTTERIES, args.window)
+                result = take_strict_snapshot(
+                    store,
+                    args.lottery or LOTTERIES,
+                    args.window,
+                    selection_bounds_path=args.selection_bounds,
+                )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
                 return 2

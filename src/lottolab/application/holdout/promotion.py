@@ -71,6 +71,49 @@ def _successor(left: str, right: str, year_ends: Mapping[str, str]) -> bool:
     )
 
 
+_EXPECTED_LOTTERIES = frozenset({"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"})
+
+
+def load_selection_ends(path: Path = BOUNDARIES) -> dict[str, str]:
+    """Load and validate only each lottery's ``selection_end`` draw ID.
+
+    This entry point never reads, validates, or retains holdout, deferred, or
+    outcome-hash fields from the boundary file.
+    """
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("boundary lotteries invalid")
+    data = cast(dict[str, Any], raw)
+    missing_lotteries = _EXPECTED_LOTTERIES - set(data)
+    if missing_lotteries:
+        missing = ", ".join(sorted(missing_lotteries))
+        raise ValueError(f"selection end is not configured for lottery: {missing}")
+    if set(data) - _EXPECTED_LOTTERIES:
+        raise ValueError("boundary lotteries invalid")
+    selection_ends: dict[str, str] = {}
+    for lottery in sorted(_EXPECTED_LOTTERIES):
+        raw_boundary = data[lottery]
+        if not isinstance(raw_boundary, dict):
+            raise ValueError("invalid boundary")
+        boundary = cast(dict[str, Any], raw_boundary)
+        selection_end = boundary.get("selection_end")
+        if not isinstance(selection_end, str):
+            raise ValueError(f"selection end is not configured for lottery: {lottery}")
+        selection_ends[lottery] = _draw_id(selection_end)
+    return selection_ends
+
+
+def selection_upper_bound(lottery: str, *, path: Path = BOUNDARIES) -> int:
+    """Return the final selectable draw number without loading holdout fields."""
+    selection_end = load_selection_ends(path).get(lottery)
+    if selection_end is None:
+        raise ValueError(
+            f"experiment mode is unavailable: no selection end is configured "
+            f"for lottery {lottery!r}"
+        )
+    return int(_draw_id(selection_end))
+
+
 @lru_cache(maxsize=8)
 def load_boundaries(path: Path = BOUNDARIES) -> dict[str, Any]:
     raw: object = json.loads(path.read_text(encoding="utf-8"))

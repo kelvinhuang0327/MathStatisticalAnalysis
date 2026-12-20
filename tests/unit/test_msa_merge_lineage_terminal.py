@@ -236,9 +236,7 @@ def test_out_of_selection_incomplete_run_does_not_block_valid_terminal(
         candidate = plan.candidates[0]
         assert candidate.terminal.run_id == "selection-run"
         assert candidate.effective_execution_version == "exec-selection"
-        assert [prior.execution_version for prior in candidate.priors] == [
-            "exec-full-period"
-        ]
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-full-period"]
         assert not plan.skipped
     finally:
         connection.close()
@@ -754,9 +752,7 @@ def test_activated_big_lotto_cohort_is_restored_after_late_version(
             ("ACTIVATE", "exec-active", None),
             ("SUPERSEDE", "exec-late", retired_execution_marker("exec-late")),
         ]
-        resolved = {
-            item.cohort_key: item for item in resolve_execution_lineage_groups(connection)
-        }
+        resolved = {item.cohort_key: item for item in resolve_execution_lineage_groups(connection)}
         assert resolved[BIG_LOTTO_COHORT].lineage_status == "RESOLVED"
         assert resolved[BIG_LOTTO_COHORT].effective_execution_version == "exec-active"
     finally:
@@ -870,8 +866,7 @@ def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
     assert "Terminal-evidence lineage plans: 2" in output
     assert "LOTTERY BIG_LOTTO: will_chain=1, skipped=0, skip_reasons=none" in output
     assert (
-        "LOTTERY DAILY_539: will_chain=1, skipped=1, "
-        "skip_reasons=NO_MATCHING_RUN_MANIFEST:1"
+        "LOTTERY DAILY_539: will_chain=1, skipped=1, skip_reasons=NO_MATCHING_RUN_MANIFEST:1"
     ) in output
     assert "RETIRE DAILY_539|multi|v1|exec-old" in output
     assert "EFFECTIVE DAILY_539|multi|v1|exec-new" in output
@@ -1064,5 +1059,229 @@ def test_mismatched_retirement_edge_is_refused() -> None:
                 ),
             )
         connection.rollback()
+    finally:
+        connection.close()
+
+
+def _seed_existing_ab_chain(connection: sqlite3.Connection, evidence: Path) -> None:
+    _seed_run(
+        connection,
+        run_id="run-a",
+        created_at="2026-01-01T00:00:00Z",
+        execution_version="exec-a",
+    )
+    _seed_run(
+        connection,
+        run_id="run-b",
+        created_at="2026-02-01T00:00:00Z",
+        execution_version="exec-b",
+    )
+    connection.commit()
+    connection.execute("BEGIN IMMEDIATE")
+    record_latest_complete_chains(connection, evidence, decision_actor="test-owner")
+    connection.commit()
+
+
+@pytest.mark.parametrize(
+    ("warmup_count", "complete_count"),
+    [(1, 2092), (300, 1793)],
+)
+def test_leading_warmup_version_requires_opt_in_and_advances_when_enabled(
+    tmp_path: Path, warmup_count: int, complete_count: int
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        total = warmup_count + complete_count
+        statuses = ("NOT_ELIGIBLE",) * warmup_count + ("COMPLETE",) * complete_count
+        targets = tuple(str(110000001 + i) for i in range(total))
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-c",
+            statuses=statuses,
+            targets=targets,
+        )
+        connection.commit()
+
+        default_plan = plan_terminal_evidence_chains(connection, evidence)
+        assert len(default_plan.candidates) == 1
+        default_candidate = default_plan.candidates[0]
+        assert default_candidate.superseded_terminal is None
+        assert default_candidate.effective_execution_version == "exec-b"
+        assert [prior.execution_version for prior in default_candidate.priors] == ["exec-c"]
+
+        opt_in_plan = plan_terminal_evidence_chains(connection, evidence, allow_leading_warmup=True)
+        assert len(opt_in_plan.candidates) == 1
+        opt_in_candidate = opt_in_plan.candidates[0]
+        assert not opt_in_candidate.activate_terminal
+        assert opt_in_candidate.superseded_terminal == "exec-b"
+        assert opt_in_candidate.effective_execution_version == "exec-c"
+        assert not opt_in_candidate.priors
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(
+            connection,
+            evidence,
+            decision_actor="test-owner",
+            allow_leading_warmup=True,
+        )
+        connection.commit()
+        resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "exec-c"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("statuses", "targets"),
+    [
+        (
+            ("COMPLETE", "NOT_ELIGIBLE", "COMPLETE"),
+            ("110000001", "110000002", "110000003"),
+        ),
+        (
+            ("NOT_ELIGIBLE", "COMPLETE", "NOT_ELIGIBLE", "COMPLETE"),
+            ("110000001", "110000002", "110000003", "110000004"),
+        ),
+        (
+            ("COMPLETE", "COMPLETE", "NOT_ELIGIBLE"),
+            ("110000001", "110000002", "110000003"),
+        ),
+    ],
+)
+def test_non_leading_not_eligible_still_retires_with_opt_in(
+    tmp_path: Path, statuses: tuple[str, ...], targets: tuple[str, ...]
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-c",
+            statuses=statuses,
+            targets=targets,
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence, allow_leading_warmup=True)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert candidate.superseded_terminal is None
+        assert candidate.effective_execution_version == "exec-b"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-c"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        record_terminal_evidence_chains(
+            connection,
+            evidence,
+            decision_actor="test-owner",
+            allow_leading_warmup=True,
+        )
+        connection.commit()
+        resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert resolution.effective_execution_version == "exec-b"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("bad_status", ["FAILED", "TYPED_CLOSURE"])
+def test_failed_or_typed_closure_still_retires_with_opt_in(tmp_path: Path, bad_status: str) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-c",
+            statuses=("NOT_ELIGIBLE", "COMPLETE", bad_status),
+            targets=("110000001", "110000002", "110000003"),
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence, allow_leading_warmup=True)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert candidate.superseded_terminal is None
+        assert candidate.effective_execution_version == "exec-b"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-c"]
+    finally:
+        connection.close()
+
+
+def test_zero_complete_all_not_eligible_still_retires_with_opt_in(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        _seed_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="exec-c",
+            statuses=("NOT_ELIGIBLE", "NOT_ELIGIBLE", "NOT_ELIGIBLE"),
+            targets=("110000001", "110000002", "110000003"),
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, evidence, allow_leading_warmup=True)
+        assert len(plan.candidates) == 1
+        candidate = plan.candidates[0]
+        assert candidate.superseded_terminal is None
+        assert candidate.effective_execution_version == "exec-b"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-c"]
+    finally:
+        connection.close()
+
+
+def test_undecided_cohort_activates_leading_warmup_terminal_when_enabled(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_run(
+            connection,
+            run_id="run-old",
+            created_at="2026-01-01T00:00:00Z",
+            execution_version="exec-old",
+            valid_manifest=False,
+        )
+        _seed_run(
+            connection,
+            run_id="run-new",
+            created_at="2026-02-01T00:00:00Z",
+            execution_version="exec-new",
+            statuses=("NOT_ELIGIBLE", "COMPLETE"),
+            targets=("99000001", "100000001"),
+        )
+        connection.commit()
+
+        default_plan = plan_terminal_evidence_chains(connection, evidence)
+        assert not default_plan.candidates
+        assert [item.reason for item in default_plan.skipped] == ["NO_MATCHING_RUN_MANIFEST"]
+
+        opt_in_plan = plan_terminal_evidence_chains(connection, evidence, allow_leading_warmup=True)
+        assert len(opt_in_plan.candidates) == 1
+        candidate = opt_in_plan.candidates[0]
+        assert candidate.activate_terminal
+        assert candidate.effective_execution_version == "exec-new"
+        assert [prior.execution_version for prior in candidate.priors] == ["exec-old"]
     finally:
         connection.close()

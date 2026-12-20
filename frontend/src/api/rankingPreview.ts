@@ -22,8 +22,13 @@ export interface RankingPreviewResponse {
 export type RankingPreviewErrorKind = 'NETWORK' | 'HTTP_ERROR' | 'MALFORMED_RESPONSE'
 
 export class RankingPreviewError extends Error {
-  constructor(readonly kind: RankingPreviewErrorKind, message: string, readonly status: number | null = null) {
+  readonly kind: RankingPreviewErrorKind
+  readonly status: number | null
+
+  constructor(kind: RankingPreviewErrorKind, message: string, status: number | null = null) {
     super(message)
+    this.kind = kind
+    this.status = status
     this.name = 'RankingPreviewError'
   }
 }

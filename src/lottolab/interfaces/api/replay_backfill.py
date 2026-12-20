@@ -68,7 +68,7 @@ _MAX_ID_LENGTH = 200
 _PERIODS = {"50": 50, "300": 300, "750": 750, "ALL": None}
 ReplayWindowDrawReader = Callable[[LotteryType, date, date], tuple[tuple[str, str], ...]]
 READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
-_READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal", ".writer.lock")
+_READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
@@ -88,7 +88,7 @@ def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
         raise ValueError("read-only preview database must be an owner-owned regular file")
     if any(Path(f"{database}{suffix}").exists() for suffix in _READ_ONLY_PREVIEW_SUFFIXES):
         raise ValueError("read-only preview database has an active SQLite sidecar or writer lock")
-    return SQLiteBackfillStore(database, read_only=True)
+    return SQLiteBackfillStore(database, read_only=True, immutable_read_only=True)
 
 
 class ReplayBackfillErrorResponse(BaseModel):
@@ -956,6 +956,7 @@ def create_replay_backfill_router(
             root = canonical_project_root()
             if (
                 not read_only_preview_store.read_only
+                or not read_only_preview_store.immutable_read_only
                 or not is_project_scratch_database_boundary(database, root)
                 or any(
                     Path(f"{database}{suffix}").exists()
@@ -965,6 +966,7 @@ def create_replay_backfill_router(
                 return _error(503, "REPLAY_BACKFILL_PREVIEW_NOT_READ_ONLY")
             if validate_database_path(database) != database:
                 return _error(503, "REPLAY_BACKFILL_PREVIEW_DATABASE_INVALID")
+            read_only_preview_store.assert_immutable_database_identity()
             return ranking_response(read_only_preview_store, lottery_type, window, include_excluded)
         except Exception:
             return _error(503, "REPLAY_BACKFILL_PREVIEW_UNAVAILABLE")

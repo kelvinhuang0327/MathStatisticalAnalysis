@@ -6091,6 +6091,92 @@
         }
       }
     },
+    "/api/v1/replay-backfill/official-ranking/readonly-preview": {
+      "get": {
+        "tags": [
+          "replay-backfill"
+        ],
+        "summary": "Official Ranking Readonly Preview",
+        "description": "Read only the separately configured scratch clone; never fall back to official.",
+        "operationId": "official_ranking_readonly_preview_api_v1_replay_backfill_official_ranking_readonly_preview_get",
+        "parameters": [
+          {
+            "name": "lottery_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LotteryType"
+            }
+          },
+          {
+            "name": "window",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "FULL",
+                "RECENT_750",
+                "RECENT_300",
+                "RECENT_50"
+              ],
+              "type": "string",
+              "default": "FULL",
+              "title": "Window"
+            }
+          },
+          {
+            "name": "include_excluded",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Excluded"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OfficialRankingResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
+                    }
+                  ],
+                  "title": "Response 422 Official Ranking Readonly Preview Api V1 Replay Backfill Official Ranking Readonly Preview Get"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/replay-backfill/strategy-runs": {
       "get": {
         "tags": [

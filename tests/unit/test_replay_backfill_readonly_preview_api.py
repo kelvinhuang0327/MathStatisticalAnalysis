@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import fcntl
+import sqlite3
+
 # pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -19,7 +22,11 @@ class PreviewStore:
     def __init__(self, database: Path, *, read_only: bool = True) -> None:
         self.database = database
         self.read_only = read_only
+        self.immutable_read_only = True
         self.calls = 0
+
+    def assert_immutable_database_identity(self) -> None:
+        return None
 
     @contextmanager
     def official_ranking_snapshot(
@@ -70,7 +77,12 @@ def test_preview_route_uses_only_explicit_read_only_store_and_get(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     database = tmp_path / "isolated.sqlite3"
-    database.write_bytes(b"synthetic placeholder")
+    with sqlite3.connect(database):
+        pass
+    lock_path = Path(f"{database}.writer.lock")
+    lock_path.write_bytes(b"")
+    lock_path = Path(f"{database}.writer.lock")
+    lock_path.write_bytes(b"")
     store = PreviewStore(database)
     fallback = FallbackStore()
     client = _client(fallback, store, monkeypatch)
@@ -148,7 +160,10 @@ def test_preview_store_requires_explicit_scratch_database(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     database = tmp_path / "isolated.sqlite3"
-    database.write_bytes(b"synthetic placeholder")
+    with sqlite3.connect(database):
+        pass
+    lock_path = Path(f"{database}.writer.lock")
+    lock_path.write_bytes(b"")
     monkeypatch.setenv(api_module.READ_ONLY_PREVIEW_DATABASE_ENV, str(database))
     monkeypatch.setattr(api_module, "canonical_project_root", lambda: Path("/project"))
     monkeypatch.setattr(api_module, "is_project_scratch_database_boundary", lambda path, root: True)
@@ -158,8 +173,61 @@ def test_preview_store_requires_explicit_scratch_database(
     assert store is not None
     assert store.database == database
     assert store.read_only is True
+    assert store.immutable_read_only is True
+    with store._acquire_immutable_reader_lock(store.database):
+        assert lock_path.stat().st_size == 0
+    with store._open_connection(store.database, write=False, verify_schema=False) as connection:
+        assert connection.execute("PRAGMA query_only").fetchone() == (1,)
+        connection.execute("SELECT 1").fetchone()
+    assert not any(
+        Path(f"{database}{suffix}").exists()
+        for suffix in ("-wal", "-shm", "-journal")
+    )
     with pytest.raises(ValueError, match="read-only store"), store._connect(write=True):
         raise AssertionError("read-only preview store opened a write connection")
+
+
+def test_preview_store_refuses_a_concurrent_repository_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database = tmp_path / "isolated.sqlite3"
+    with sqlite3.connect(database):
+        pass
+    lock_path = Path(f"{database}.writer.lock")
+    lock_path.write_bytes(b"")
+    monkeypatch.setenv(api_module.READ_ONLY_PREVIEW_DATABASE_ENV, str(database))
+    monkeypatch.setattr(api_module, "canonical_project_root", lambda: Path("/project"))
+    monkeypatch.setattr(api_module, "is_project_scratch_database_boundary", lambda path, root: True)
+
+    store = api_module.read_only_preview_store_from_environment()
+
+    assert store is not None
+    with lock_path.open("rb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(BlockingIOError), store._acquire_immutable_reader_lock(database):
+                pass
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def test_preview_store_rejects_database_replacement_after_configuration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database = tmp_path / "isolated.sqlite3"
+    database.write_bytes(b"synthetic placeholder")
+    monkeypatch.setenv(api_module.READ_ONLY_PREVIEW_DATABASE_ENV, str(database))
+    monkeypatch.setattr(api_module, "canonical_project_root", lambda: Path("/project"))
+    monkeypatch.setattr(api_module, "is_project_scratch_database_boundary", lambda path, root: True)
+
+    store = api_module.read_only_preview_store_from_environment()
+    replacement = tmp_path / "replacement.sqlite3"
+    replacement.write_bytes(b"different synthetic file")
+    replacement.replace(database)
+
+    assert store is not None
+    with pytest.raises(ValueError, match="identity changed"):
+        store.assert_immutable_database_identity()
 
 
 def test_preview_store_rejects_path_traversal(

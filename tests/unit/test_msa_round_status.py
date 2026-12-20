@@ -48,6 +48,24 @@ def add_owner(
     return path
 
 
+def add_data_owner(scratch: Path, date_dir: str, code: str, output_root: Path) -> Path:
+    guard_dir = scratch / f"run-guard-{date_dir}" / code
+    guard_dir.mkdir(parents=True)
+    normalized = output_root.relative_to(scratch).as_posix().casefold()
+    owner: dict[str, Any] = {
+        "code": code,
+        "goal": "fixture goal",
+        "goal_normalized": "fixture-goal",
+        "branch": None,
+        "continued_from": None,
+        "output_root_normalized": normalized,
+        "output_root_key": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+    }
+    path = guard_dir / "owner.json"
+    path.write_text(json.dumps(owner), encoding="utf-8")
+    return path
+
+
 def add_output(scratch: Path, code: str, date: str, status_text: str) -> Path:
     output = scratch / f"{code}-{date}"
     output.mkdir()
@@ -105,6 +123,166 @@ def test_unclaimed_and_claimed_without_output_are_distinct(tmp_path: Path) -> No
     assert unclaimed_result["status"] == "UNCLAIMED"
     assert unclaimed_result["invocations"] == []
     assert unclaimed_result["claim_status"] == "UNCLAIMED"
+
+
+def test_check_only_without_claim_target_is_unknown_when_owner_exists(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "owned-preview")
+    prompt = write_prompt(
+        round_dir,
+        "owned-preview.txt",
+        "msa_start owned-preview --goal g --check-only",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNKNOWN"
+    assert any("no claim target" in reason for reason in result["claim_reasons"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["msa_start free --check-only", "msa_start free --goal '' --check-only"],
+)
+def test_check_only_without_a_goal_is_not_unclaimed(tmp_path: Path, command: str) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    prompt = write_prompt(round_dir, "missing-goal.txt", command)
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("option_style", ["separate", "equals"])
+def test_data_task_without_branch_requires_exact_output_root(
+    tmp_path: Path, option_style: str
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "data-task"
+    target = scratch / f"{code}-20261216"
+    add_data_owner(scratch, "20261216", code, target)
+    option = f"--output-root {target}" if option_style == "separate" else f"--output-root={target}"
+    prompt = write_prompt(
+        round_dir,
+        f"{option_style}.txt",
+        f"msa_start {code} --goal fixture-goal {option}",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "CLAIMED"
+    assert result["status"] == "CLAIMED_NO_OUTPUT"
+    assert result["invocations"][0]["output_root"] == str(target)
+
+
+def test_check_only_data_task_can_confirm_an_existing_exact_claim(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "preview-data"
+    target = scratch / f"{code}-20261216"
+    add_data_owner(scratch, "20261216", code, target)
+    prompt = write_prompt(
+        round_dir,
+        "preview-data.txt",
+        f"msa_start {code} --goal fixture-goal --output-root {target} --check-only",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "CLAIMED"
+    assert result["status"] == "CLAIMED_NO_OUTPUT"
+    assert result["invocations"] == []
+
+
+@pytest.mark.parametrize(
+    ("output_argument", "expected_claim"),
+    [
+        ("relative/path", "UNKNOWN"),
+        ("{outside_prefix}", "UNKNOWN"),
+        ("{traversal}", "UNKNOWN"),
+        ("conflicting", "AMBIGUOUS"),
+    ],
+)
+def test_data_claim_rejects_unsafe_or_conflicting_output_roots(
+    tmp_path: Path, output_argument: str, expected_claim: str
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "safe-data"
+    target = scratch / f"{code}-20261216"
+    add_data_owner(scratch, "20261216", code, target)
+    outside_prefix = scratch.parent / f"{scratch.name}-other" / target.name
+    traversal = scratch / ".." / "outside" / target.name
+    if output_argument == "conflicting":
+        options = f"--output-root {target} --output-root {target}-other"
+    else:
+        options = "--output-root " + output_argument.format(
+            outside_prefix=outside_prefix, traversal=traversal
+        )
+    prompt = write_prompt(
+        round_dir,
+        f"{expected_claim}.txt",
+        f"msa_start {code} --goal fixture-goal {options}",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == expected_claim
+
+
+def test_data_claim_requires_complete_consistent_owner_and_unique_record(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "incomplete-data"
+    target = scratch / f"{code}-20261216"
+    owner_path = add_data_owner(scratch, "20261216", code, target)
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    del owner["continued_from"]
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    prompt = write_prompt(
+        round_dir,
+        "incomplete-data.txt",
+        f"msa_start {code} --goal fixture-goal --output-root {target}",
+    )
+
+    incomplete = status.analyze_prompt(prompt, scratch)
+    assert incomplete["claim_status"] == "UNKNOWN"
+
+    owner_path.write_text(
+        json.dumps(
+            {
+                "code": code,
+                "goal_normalized": "fixture-goal",
+                "branch": None,
+                "continued_from": None,
+                "output_root_normalized": target.relative_to(scratch).as_posix(),
+                "output_root_key": "0" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    malformed = status.analyze_prompt(prompt, scratch)
+    assert malformed["claim_status"] == "UNKNOWN"
+
+    add_data_owner(scratch, "2026-12-17", code, target)
+    multiple = status.analyze_prompt(prompt, scratch)
+    assert multiple["claim_status"] == "AMBIGUOUS"
+
+
+def test_branchless_claim_cannot_be_forged_with_a_branch_or_prefix_code(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    target = scratch / "data-task-20261216"
+    add_data_owner(scratch, "20261216", "data-task", target)
+    forged = write_prompt(
+        round_dir,
+        "forged-branch.txt",
+        f"msa_start data-task --goal fixture-goal --branch codex/fake --output-root {target}",
+    )
+    prefix = write_prompt(
+        round_dir,
+        "prefix-code.txt",
+        f"msa_start data-task-extra --goal fixture-goal --output-root {target}",
+    )
+
+    assert status.analyze_prompt(forged, scratch)["claim_status"] != "CLAIMED"
+    assert status.analyze_prompt(prefix, scratch)["claim_status"] == "UNCLAIMED"
 
 
 def test_multiple_matching_output_folders_are_ambiguous(tmp_path: Path) -> None:
@@ -446,6 +624,131 @@ def test_complete_verification_requires_matching_identity_hash_and_acceptance(
     assert result["claim_status"] == "CLAIMED"
     assert result["evidence_status"] == "PASS"
     assert result["evidence"][0]["acceptance_status"] == "PASS"
+
+
+def test_diagnostic_gaps_are_opt_in_and_name_missing_local_evidence(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "ci-green", "20261216", "CI_GREEN")
+    prompt = write_prompt(
+        round_dir,
+        "ci-green.txt",
+        "msa_start ci-green --goal fixture-goal --branch codex/ci-green "
+        "--continue-of previous-code",
+    )
+    (output / "verification.json").write_text(
+        json.dumps({"status": "CI_GREEN", "ci": {"state": "SUCCESS"}}),
+        encoding="utf-8",
+    )
+
+    default_result = status.analyze_prompt(prompt, scratch)
+    diagnostic_result = status.analyze_prompt(prompt, scratch, include_diagnostic_gaps=True)
+    evidence = diagnostic_result["evidence"][0]
+
+    assert default_result["evidence_status"] == "UNKNOWN"
+    assert "diagnostic_gaps" not in default_result["evidence"][0]
+    assert evidence["diagnostic_gaps"]["task_identity"]["status"] == "MISSING"
+    assert evidence["diagnostic_gaps"]["prompt_sha256"]["status"] == "MISSING_OR_INVALID"
+    assert evidence["diagnostic_gaps"]["focused_pytest"]["selected_field"] is None
+    acceptance_gaps = evidence["diagnostic_gaps"]["acceptance"]["missing_fields"]
+    assert "acceptance.focused_pytest_final.exit" in acceptance_gaps
+    assert "acceptance.focused_pytest_final.skipped" in acceptance_gaps
+
+
+def test_diagnostic_gaps_are_available_in_json_output_only_when_requested(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "json-gaps", "20261216", "CI_GREEN")
+    prompt = write_prompt(round_dir, "json-gaps.txt", "msa_start json-gaps --goal g")
+    (output / "verification.json").write_text('{"status":"CI_GREEN"}', encoding="utf-8")
+
+    exit_code = status.main([str(prompt), "--json", "--diagnostic-gaps"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload[0]["evidence"][0]["diagnostic_gaps"]["task_identity"]["status"] == "MISSING"
+    with pytest.raises(SystemExit):
+        status.main([str(prompt), "--diagnostic-gaps"])
+
+
+def test_diagnostic_gaps_report_wrong_prompt_hash_and_conflicting_identity(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "identity-conflict", "20261216", "PRESENT")
+    prompt = write_prompt(
+        round_dir,
+        "identity-conflict.txt",
+        "msa_start identity-conflict --goal fixture-goal --branch codex/identity",
+    )
+    (output / "verification.json").write_text(
+        json.dumps(
+            {
+                "task_code": "some-other-task",
+                "task_id": "identity-conflict",
+                "prompt_sha256": "0" * 64,
+                "acceptance": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evidence = status.analyze_prompt(prompt, scratch, include_diagnostic_gaps=True)["evidence"][0]
+
+    assert evidence["evidence_status"] == "AMBIGUOUS"
+    assert evidence["diagnostic_gaps"]["task_identity"]["status"] == "CONFLICT"
+    assert evidence["diagnostic_gaps"]["task_identity"]["conflicting_fields"] == ["task_code"]
+    assert evidence["diagnostic_gaps"]["prompt_sha256"]["status"] == "CONFLICT"
+    assert evidence["diagnostic_gaps"]["prompt_sha256"]["conflicting_fields"] == ["prompt_sha256"]
+
+
+def test_diagnostic_gaps_select_unique_final_after_historical_failure(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "historical-retry")
+    output = add_output(scratch, "historical-retry", "20261216", "COMPLETED")
+    prompt = write_prompt(
+        round_dir,
+        "historical-retry.txt",
+        "msa_start historical-retry --goal fixture-goal --branch codex/retry "
+        "--continue-of previous-code",
+    )
+    acceptance = _passing_acceptance()
+    acceptance["focused_pytest_first"] = {"exit": 1, "passed": 2, "failed": 1, "skipped": 0}
+    acceptance["focused_pytest_final"] = {"exit": 0, "passed": 3, "failed": 0}
+    (output / "verification.json").write_text(
+        json.dumps(
+            {
+                "task_code": "historical-retry",
+                "prompt_sha256": hashlib.sha256(prompt.read_bytes()).hexdigest(),
+                "acceptance": acceptance,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evidence = status.analyze_prompt(prompt, scratch, include_diagnostic_gaps=True)["evidence"][0]
+
+    assert evidence["acceptance_status"] == "PASS"
+    focused_gaps = evidence["diagnostic_gaps"]["focused_pytest"]
+    assert focused_gaps["selected_field"] == "focused_pytest_final"
+    assert evidence["diagnostic_gaps"]["focused_pytest"]["skipped_recorded"] is False
+    assert "acceptance.focused_pytest_final.skipped" in focused_gaps["missing_fields"]
+
+
+def test_exact_data_claim_with_empty_output_is_claimed_but_not_accepted(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "empty-data"
+    output_root = scratch / f"{code}-20261216"
+    add_data_owner(scratch, "20261216", code, output_root)
+    prompt = write_prompt(
+        round_dir,
+        "empty-data.txt",
+        f"msa_start {code} --goal fixture-goal --output-root {output_root}",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "CLAIMED"
+    assert result["status"] == "CLAIMED_NO_OUTPUT"
+    assert result["evidence_status"] == "UNKNOWN"
 
 
 def test_failed_verification_acceptance_is_separate_from_unknown_scope(

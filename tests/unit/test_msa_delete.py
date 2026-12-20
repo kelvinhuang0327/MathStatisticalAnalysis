@@ -1617,7 +1617,30 @@ def test_protected_paths_file_contains_g2_fixed_items() -> None:
         "/Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/"
         in contents
     )
-    assert "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/" in contents
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/"
+        "B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f/"
+        in contents
+    )
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/"
+        "B649_PRODUCTION_a124f55d2713b7ecb7fa071abb4c224a5b8853e5/"
+        in contents
+    )
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/"
+        "B649_K20_MIN_S2_CURSOR_DYNAMIC_OWNER_CHASE_R25/"
+        in contents
+    )
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/"
+        "B649_K20_MIN_S2_OWNER_LEDGER_RECONCILE_AND_REFINE_R24/"
+        in contents
+    )
+    assert (
+        "/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/"
+        not in {line.strip() for line in contents.splitlines()}
+    )
     assert f"{local_worktrees}MathStatisticalAnalysis/" not in contents
     assert f"{local_task_data}_scratch/" in contents
     assert "/data/" in contents

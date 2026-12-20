@@ -234,9 +234,7 @@ def test_pass_fail_and_k(monkeypatch: pytest.MonkeyPatch) -> None:
         assert record["draw_sha256"] == h.canonical_sha256(draws)
         assert record["passed"] == win
         assert record["status"] == (
-            "凍結版未在保留期被推翻 (仍需前瞻追蹤)"
-            if win
-            else "凍結版保留期核對未通過"
+            "凍結版未在保留期被推翻 (仍需前瞻追蹤)" if win else "凍結版保留期核對未通過"
         )
 
 
@@ -542,3 +540,98 @@ def test_verify_source_commit_requires_origin_main_ancestor(tmp_path: Path) -> N
     for commit in (unmerged, "b" * 40):
         with pytest.raises(ValueError, match="not on origin/main"):
             cli.verify_source_commit(commit, repo=tmp_path / "repo")
+
+
+def test_load_selection_ends_minimal_and_ignores_non_selection_fields(tmp_path: Path) -> None:
+    minimal: dict[str, dict[str, Any]] = {
+        "BIG_LOTTO": {"selection_end": "115000011"},
+        "DAILY_539": {"selection_end": "115000102"},
+        "POWER_LOTTO": {"selection_end": "114000065"},
+    }
+    path = tmp_path / "selection_only.json"
+    path.write_text(json.dumps(minimal), encoding="utf-8")
+
+    assert h.load_selection_ends(path) == {
+        "BIG_LOTTO": "115000011",
+        "DAILY_539": "115000102",
+        "POWER_LOTTO": "114000065",
+    }
+    assert h.selection_upper_bound("BIG_LOTTO", path=path) == 115000011
+    assert h.selection_upper_bound("DAILY_539", path=path) == 115000102
+    assert h.selection_upper_bound("POWER_LOTTO", path=path) == 114000065
+    with pytest.raises(ValueError, match="no selection end is configured"):
+        h.selection_upper_bound("UNKNOWN", path=path)
+
+    noisy = json.loads(json.dumps(minimal))
+    noisy["BIG_LOTTO"].update(
+        {
+            "holdout_draw_ids": "ignored-invalid",
+            "deferred_selection_draw_ids": 123,
+            "holdout_outcome_sha256": "not-a-sha256",
+            "pinned_date": "1999-01-01",
+        }
+    )
+    noisy_path = tmp_path / "selection_with_extra.json"
+    noisy_path.write_text(json.dumps(noisy), encoding="utf-8")
+    assert h.load_selection_ends(noisy_path) == {
+        "BIG_LOTTO": "115000011",
+        "DAILY_539": "115000102",
+        "POWER_LOTTO": "114000065",
+    }
+    assert h.selection_upper_bound("BIG_LOTTO", path=noisy_path) == 115000011
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        "not-a-dict",
+        {"BIG_LOTTO": {"selection_end": "115000011"}, "DAILY_539": {"selection_end": "115000102"}},
+        {
+            "BIG_LOTTO": {"selection_end": "115000011"},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+            "EXTRA": {"selection_end": "115000001"},
+        },
+        {
+            "BIG_LOTTO": "115000011",
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {"selection_end": 115000011},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {"selection_end": "11500001"},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {"selection_end": "1150000110"},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {"selection_end": "11500001a"},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+        {
+            "BIG_LOTTO": {"selection_end": ""},
+            "DAILY_539": {"selection_end": "115000102"},
+            "POWER_LOTTO": {"selection_end": "114000065"},
+        },
+    ],
+)
+def test_load_selection_ends_rejects_invalid_documents(tmp_path: Path, payload: object) -> None:
+    path = tmp_path / "bad_selection.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError):
+        h.load_selection_ends(path)

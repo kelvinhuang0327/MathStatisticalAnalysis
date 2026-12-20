@@ -59,12 +59,8 @@ def _standard_full_snapshot(
 ) -> dict[str, Any]:
     return {
         "rankings": {
-            "BIG_LOTTO/FULL": big_lotto
-            if big_lotto is not None
-            else [_full_bytes_row("big-a")],
-            "DAILY_539/FULL": daily_539
-            if daily_539 is not None
-            else [_full_bytes_row("daily-a")],
+            "BIG_LOTTO/FULL": big_lotto if big_lotto is not None else [_full_bytes_row("big-a")],
+            "DAILY_539/FULL": daily_539 if daily_539 is not None else [_full_bytes_row("daily-a")],
             "POWER_LOTTO/FULL": power_lotto
             if power_lotto is not None
             else [_full_bytes_row("power-a")],
@@ -281,9 +277,7 @@ def test_snapshot_command_opens_copy_read_only(
         return _FakeStore()
 
     Path(f"{copy}.holder.json").write_text(
-        json.dumps(
-            {"source_path": str(official), "source_size_bytes": official.stat().st_size}
-        )
+        json.dumps({"source_path": str(official), "source_size_bytes": official.stat().st_size})
     )
 
     def no_registry(_: object) -> dict[str, str]:
@@ -311,9 +305,7 @@ def test_refuses_clone_when_registered_source_size_changed(
     copy.write_bytes(b"original source+lineage")
     copy.chmod(0o444)
     Path(f"{copy}.holder.json").write_text(
-        json.dumps(
-            {"source_path": str(official), "source_size_bytes": official.stat().st_size}
-        )
+        json.dumps({"source_path": str(official), "source_size_bytes": official.stat().st_size})
     )
     official.write_bytes(b"source changed after cloning")
 
@@ -324,9 +316,7 @@ def test_refuses_clone_when_registered_source_size_changed(
     monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: tmp_path)
 
     with pytest.raises(SystemExit, match="registered source size changed since clone creation"):
-        acceptance.main(
-            ["snapshot", "--db", str(copy), "--out", str(tmp_path / "out.json")]
-        )
+        acceptance.main(["snapshot", "--db", str(copy), "--out", str(tmp_path / "out.json")])
 
 
 def test_refuses_registered_official_database(
@@ -416,9 +406,7 @@ def test_compare_full_bytes_reports_missing_and_changed_rows_without_row_content
     new = tmp_path / "new.json"
     base.write_text(
         json.dumps(
-            _standard_full_snapshot(
-                big_lotto=[_full_bytes_row("a"), _full_bytes_row("b", 2)]
-            )
+            _standard_full_snapshot(big_lotto=[_full_bytes_row("a"), _full_bytes_row("b", 2)])
         )
     )
     new.write_text(json.dumps(_standard_full_snapshot(big_lotto=[_full_bytes_row("a")])))
@@ -427,7 +415,7 @@ def test_compare_full_bytes_reports_missing_and_changed_rows_without_row_content
     output = capsys.readouterr().out
     assert "rows base=2 new=1; position-different rows=1" in output
     assert "complete-row multiset removed=1 added=0" in output
-    assert "\"strategy_id\"" not in output
+    assert '"strategy_id"' not in output
 
     before = _full_bytes_row("score")
     after = _full_bytes_row("score", rate=1.0, successes=2, delta=0.75)
@@ -443,8 +431,8 @@ def test_compare_full_bytes_reports_missing_and_changed_rows_without_row_content
 @pytest.mark.parametrize(
     ("raw", "diagnostic"),
     [
-        ("{\"rankings\":", "invalid JSON"),
-        ("{\"rankings\":{},\"rankings\":{}}", "duplicate JSON key"),
+        ('{"rankings":', "invalid JSON"),
+        ('{"rankings":{},"rankings":{}}', "duplicate JSON key"),
         (
             json.dumps(_standard_full_snapshot()).replace(
                 '"rate": 0.5', '"rate": 0.5, "extra": 1e999', 1
@@ -778,7 +766,7 @@ def test_strict_snapshot_fingerprints_the_aggregated_inputs(
         def official_ranking_snapshot(
             self, lottery_type: str, window: str = "FULL"
         ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
-            yield [{"target": 1}], iter([{"value": self.cell_value}]), ()
+            yield [{"target_draw_id": "1"}], iter([{"value": self.cell_value}]), ()
 
     def fake_aggregate(*_: Any, **__: Any) -> list[dict[str, Any]]:
         return [_strict_row(0)]
@@ -786,10 +774,10 @@ def test_strict_snapshot_fingerprints_the_aggregated_inputs(
     def fake_git(*_: Any, **__: Any) -> SimpleNamespace:
         return SimpleNamespace(stdout="a" * 40)
 
-    def fake_bound(*_: object) -> int:
+    def fake_bound(*_: object, **__: object) -> int:
         return 123
 
-    monkeypatch.setattr(promotion, "draw_upper_bound", fake_bound)
+    monkeypatch.setattr(promotion, "selection_upper_bound", fake_bound)
     monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", fake_aggregate)
     monkeypatch.setattr(
         replay_strategy_inventory,
@@ -803,3 +791,215 @@ def test_strict_snapshot_fingerprints_the_aggregated_inputs(
     store.cell_value = 2
     second = acceptance.take_strict_snapshot(store, ["BIG_LOTTO"], ["FULL"])
     assert acceptance.compare_snapshots(first, second, strict=True)[0] == 2
+
+
+def _write_selection_only_bounds(tmp_path: Path) -> Path:
+    path = tmp_path / "selection_only_bounds.json"
+    path.write_text(
+        json.dumps(
+            {
+                "BIG_LOTTO": {"selection_end": "115000011"},
+                "DAILY_539": {"selection_end": "115000102"},
+                "POWER_LOTTO": {"selection_end": "114000065"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_take_strict_snapshot_uses_selection_end_only_without_loading_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application.holdout import promotion
+
+    bounds_path = _write_selection_only_bounds(tmp_path)
+
+    def forbid_full_boundaries(*_: object, **__: object) -> Any:
+        raise AssertionError("full boundary loader must not be called")
+
+    def fake_aggregate(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        return [_strict_row(0)]
+
+    def fake_git(*_: Any, **__: Any) -> SimpleNamespace:
+        return SimpleNamespace(stdout="a" * 40)
+
+    monkeypatch.setattr(promotion, "load_boundaries", forbid_full_boundaries)
+    monkeypatch.setattr(promotion, "draw_upper_bound", forbid_full_boundaries)
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", fake_aggregate)
+    monkeypatch.setattr(
+        replay_strategy_inventory,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(items=[]),
+    )
+    monkeypatch.setattr(acceptance.subprocess, "run", fake_git)
+
+    class Store:
+        ranking_read_mode = promotion.DrawReadMode.EXPERIMENT
+
+        @contextmanager
+        def official_ranking_snapshot(
+            self, lottery_type: str, window: str = "FULL"
+        ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
+            if window == "FULL":
+                yield (
+                    [{"target_draw_id": "115000009"}, {"target_draw_id": "115000011"}],
+                    iter(()),
+                    (),
+                )
+            else:
+                yield [], iter(()), ()
+
+    snapshot = acceptance.take_strict_snapshot(
+        Store(),
+        ["BIG_LOTTO"],
+        ["FULL", "RECENT_50"],
+        selection_bounds_path=bounds_path,
+    )
+    provenance = snapshot["provenance"]
+    assert provenance["boundary_isolation"] == "selection_end_only"
+    assert provenance["bounds"] == {"BIG_LOTTO": 115000011}
+    assert provenance["max_observed_draw_ids"] == {
+        "BIG_LOTTO/FULL": "115000011",
+        "BIG_LOTTO/RECENT_50": None,
+    }
+    assert acceptance.compare_snapshots(snapshot, snapshot, strict=True)[0] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        {"target_draw_id": "115000012"},
+        {"target_draw_id": "abc"},
+        {"target_draw_id": ""},
+        {"target_draw_id": "000000000"},
+        {"target_draw_id": "-1"},
+        {"target_draw_id": 115000011},
+        {"target_draw_id": None},
+        {},
+        "115000011",
+    ],
+)
+def test_take_strict_snapshot_rejects_out_of_bound_or_invalid_target_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_target: object
+) -> None:
+    from lottolab.application.holdout import promotion
+
+    bounds_path = _write_selection_only_bounds(tmp_path)
+
+    def forbid_full_boundaries(*_: object, **__: object) -> Any:
+        raise AssertionError("full boundary loader must not be called")
+
+    def fake_aggregate(*_: Any, **__: Any) -> list[dict[str, Any]]:
+        return [_strict_row(0)]
+
+    def fake_git(*_: Any, **__: Any) -> SimpleNamespace:
+        return SimpleNamespace(stdout="a" * 40)
+
+    monkeypatch.setattr(promotion, "load_boundaries", forbid_full_boundaries)
+    monkeypatch.setattr(promotion, "draw_upper_bound", forbid_full_boundaries)
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", fake_aggregate)
+    monkeypatch.setattr(
+        replay_strategy_inventory,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(items=[]),
+    )
+    monkeypatch.setattr(acceptance.subprocess, "run", fake_git)
+
+    class Store:
+        ranking_read_mode = promotion.DrawReadMode.EXPERIMENT
+
+        @contextmanager
+        def official_ranking_snapshot(
+            self, lottery_type: str, window: str = "FULL"
+        ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
+            yield [bad_target], iter(()), ()
+
+    with pytest.raises(ValueError):
+        acceptance.take_strict_snapshot(
+            Store(),
+            ["BIG_LOTTO"],
+            ["FULL"],
+            selection_bounds_path=bounds_path,
+        )
+
+
+def test_snapshot_cli_selection_bounds_requires_strict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bounds_path = _write_selection_only_bounds(tmp_path)
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(tmp_path / "copy.db"),
+            "--out",
+            str(tmp_path / "out.json"),
+            "--selection-bounds",
+            str(bounds_path),
+        ]
+    )
+    assert code == 2
+    assert "--selection-bounds requires --strict" in capsys.readouterr().err
+
+
+def test_snapshot_cli_passes_selection_bounds_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application.holdout import promotion
+
+    scratch = tmp_path / ".task-data" / "_scratch" / "test"
+    scratch.mkdir(parents=True)
+    copy, out = scratch / "copy.db", tmp_path / "out.json"
+    official = tmp_path / "official.db"
+    official.write_bytes(b"official-source")
+    copy.write_bytes(b"official-source")
+    copy.chmod(0o444)
+    Path(f"{copy}.holder.json").write_text(
+        json.dumps({"source_path": str(official), "source_size_bytes": official.stat().st_size})
+    )
+    bounds_path = _write_selection_only_bounds(tmp_path)
+    seen: list[Path | None] = []
+
+    def open_copy(database: Path, *, read_only: bool, ranking_read_mode: Any) -> _FakeStore:
+        assert database == copy.resolve()
+        assert read_only is True
+        assert ranking_read_mode == promotion.DrawReadMode.EXPERIMENT
+        return _FakeStore()
+
+    def fake_strict(
+        store: Any,
+        lotteries: Any,
+        windows: Any,
+        selection_bounds_path: Path | None = None,
+    ) -> dict[str, Any]:
+        seen.append(selection_bounds_path)
+        return _strict_snapshot([_strict_row(0)])
+
+    def fake_env(_: object) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(official)}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", fake_env)
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", open_copy)
+    monkeypatch.setattr(acceptance, "take_strict_snapshot", fake_strict)
+
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(copy),
+            "--out",
+            str(out),
+            "--lottery",
+            "BIG_LOTTO",
+            "--window",
+            "FULL",
+            "--strict",
+            "--selection-bounds",
+            str(bounds_path),
+        ]
+    )
+    assert code == 0
+    assert seen == [bounds_path]
+    assert json.loads(out.read_text(encoding="utf-8")) == _strict_snapshot([_strict_row(0)])

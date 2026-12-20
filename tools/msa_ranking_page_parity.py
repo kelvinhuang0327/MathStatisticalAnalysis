@@ -236,6 +236,291 @@ def compare_api_acceptance(
     }
 
 
+def _compare_acceptance_partition(
+    api_rows: list[JsonObject],
+    snapshot_rows: list[JsonObject],
+    lottery: str,
+    window: str,
+) -> JsonObject:
+    if not api_rows and not snapshot_rows:
+        return {
+            "status": "PASS",
+            "api_rows": 0,
+            "acceptance_rows": 0,
+            "exact_identity_matches": 0,
+            "api_identity_missing_from_acceptance": 0,
+            "acceptance_identity_missing_from_api": 0,
+            "duplicate_api_identity_groups": 0,
+            "duplicate_acceptance_identity_groups": 0,
+            "invalid_api_rows": [],
+            "invalid_acceptance_rows": [],
+            "missing_metric_evidence": 0,
+            "differences": [],
+            "omitted_differences": 0,
+        }
+    return compare_api_acceptance(api_rows, snapshot_rows, lottery, window)
+
+
+def _snapshot_ranking_partitions(
+    snapshot_rows: list[JsonObject],
+) -> tuple[list[JsonObject], list[JsonObject], JsonObject]:
+    try:
+        from lottolab.application.replay_official_ranking import (
+            ranking_eligibility_summary,
+            ranking_exclusion_reason,
+        )
+    except ImportError as exc:
+        raise InputError(
+            "ranking eligibility contract is unavailable; set PYTHONPATH to this worktree's src"
+        ) from exc
+
+    included: list[JsonObject] = []
+    excluded: list[JsonObject] = []
+    for row in snapshot_rows:
+        reason = ranking_exclusion_reason(row)
+        if reason is None:
+            included.append(row)
+        else:
+            excluded.append({**row, "ranking_exclusion_reason": reason})
+
+    try:
+        summary = json.loads(
+            json.dumps(
+                ranking_eligibility_summary(snapshot_rows), ensure_ascii=False, allow_nan=False
+            )
+        )
+    except (TypeError, ValueError) as exc:
+        raise InputError(f"ranking eligibility summary is not JSON-compatible: {exc}") from exc
+    if not isinstance(summary, dict):
+        raise InputError("ranking eligibility summary is not a JSON object")
+    return included, excluded, cast(JsonObject, summary)
+
+
+def _eligibility_summary_comparison(actual_value: object, expected: JsonObject) -> JsonObject:
+    required_reasons = ("NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN")
+    if not isinstance(actual_value, dict):
+        return {
+            "status": "INDETERMINATE",
+            "reason": "API_ELIGIBILITY_SUMMARY_MISSING_OR_INVALID",
+            "expected": expected,
+            "actual": actual_value,
+        }
+    actual = cast(JsonObject, actual_value)
+    excluded_by_reason = actual.get("excluded_by_reason")
+    expected_excluded_by_reason = cast(JsonObject, expected["excluded_by_reason"])
+    scalar_fields = ("strategy_versions", "included", "excluded")
+    missing_fields = [field for field in scalar_fields if type(actual.get(field)) is not int]
+    known_mismatches = [
+        {"field": field, "expected": expected[field], "actual": actual[field]}
+        for field in scalar_fields
+        if type(actual.get(field)) is int and actual.get(field) != expected.get(field)
+    ]
+    if not isinstance(excluded_by_reason, dict):
+        missing_fields.append("excluded_by_reason")
+    else:
+        actual_reasons = cast(dict[str, object], excluded_by_reason)
+        for reason in required_reasons:
+            value = actual_reasons.get(reason)
+            if type(value) is not int:
+                missing_fields.append(f"excluded_by_reason.{reason}")
+            elif value != expected_excluded_by_reason.get(reason):
+                known_mismatches.append(
+                    {
+                        "field": f"excluded_by_reason.{reason}",
+                        "expected": expected_excluded_by_reason.get(reason),
+                        "actual": value,
+                    }
+                )
+    if known_mismatches:
+        return {
+            "status": "FAIL",
+            "reason": "API_ELIGIBILITY_SUMMARY_MISMATCH",
+            "expected": expected,
+            "actual": actual,
+            "field_differences": known_mismatches[:DIFFERENCE_SAMPLE_LIMIT],
+            "omitted_field_differences": max(0, len(known_mismatches) - DIFFERENCE_SAMPLE_LIMIT),
+        }
+    if missing_fields:
+        return {
+            "status": "INDETERMINATE",
+            "reason": "API_ELIGIBILITY_SUMMARY_INCOMPLETE",
+            "expected": expected,
+            "actual": actual,
+            "missing_fields": missing_fields,
+        }
+    try:
+        actual_json = json.loads(json.dumps(actual, ensure_ascii=False, allow_nan=False))
+        expected_json = json.loads(json.dumps(expected, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError):
+        return {
+            "status": "INDETERMINATE",
+            "reason": "API_ELIGIBILITY_SUMMARY_NOT_JSON_COMPATIBLE",
+            "expected": expected,
+            "actual": actual,
+        }
+    if _canonical(actual_json) != _canonical(expected_json):
+        return {
+            "status": "FAIL",
+            "reason": "API_ELIGIBILITY_SUMMARY_MISMATCH",
+            "expected": expected_json,
+            "actual": actual_json,
+        }
+    return {
+        "status": "PASS",
+        "strategy_versions": expected_json["strategy_versions"],
+        "included_versions_numerator": expected_json["included"],
+        "version_denominator": expected_json["strategy_versions"],
+        "excluded_versions": expected_json["excluded"],
+        "excluded_by_reason": expected_json["excluded_by_reason"],
+    }
+
+
+def compare_api_partitioned_acceptance(
+    api_items: list[JsonObject],
+    api_excluded_items: list[JsonObject],
+    eligibility_summary: object,
+    snapshot_rows: list[JsonObject],
+    lottery: str,
+    window: str,
+) -> JsonObject:
+    expected_items, expected_excluded, expected_summary = _snapshot_ranking_partitions(
+        snapshot_rows
+    )
+    included_result = _compare_acceptance_partition(api_items, expected_items, lottery, window)
+    excluded_result = _compare_acceptance_partition(
+        api_excluded_items, expected_excluded, lottery, window
+    )
+    summary_result = _eligibility_summary_comparison(eligibility_summary, expected_summary)
+
+    item_index, invalid_items = _index_rows(api_items, lottery, window)
+    excluded_index, invalid_excluded = _index_rows(api_excluded_items, lottery, window)
+    combined_counts: dict[tuple[object, ...], int] = {}
+    for index in (item_index, excluded_index):
+        for key, rows in index.items():
+            combined_counts[key] = combined_counts.get(key, 0) + len(rows)
+    overlapping_identities = set(item_index) & set(excluded_index)
+    duplicate_partition_identities = sum(count > 1 for count in combined_counts.values())
+
+    differences: list[JsonObject] = []
+    for partition, result in (("items", included_result), ("excluded_items", excluded_result)):
+        for difference in cast(list[JsonObject], result["differences"]):
+            differences.append({"partition": partition, **difference})
+
+    reason_mismatches: list[JsonObject] = []
+    missing_reasons: list[JsonObject] = []
+    expected_excluded_index, _ = _index_rows(expected_excluded, lottery, window)
+    for index, row in enumerate(api_excluded_items):
+        if _identity_error(row) is not None:
+            continue
+        expected_rows = expected_excluded_index.get(_identity(row), [])
+        if len(expected_rows) != 1:
+            continue
+        expected_reason = expected_rows[0].get("ranking_exclusion_reason")
+        if "ranking_exclusion_reason" not in row or not isinstance(
+            row.get("ranking_exclusion_reason"), str
+        ):
+            missing_reasons.append(
+                {
+                    "row": index,
+                    "reason": "API_EXCLUSION_REASON_MISSING",
+                    "expected": expected_reason,
+                }
+            )
+        elif row.get("ranking_exclusion_reason") != expected_reason:
+            reason_mismatches.append(
+                {
+                    "row": index,
+                    "reason": "API_EXCLUSION_REASON_MISMATCH",
+                    "expected": expected_reason,
+                    "actual": row.get("ranking_exclusion_reason"),
+                    "identity": _identity_summary(row),
+                }
+            )
+    for index, row in enumerate(api_items):
+        reason = row.get("ranking_exclusion_reason")
+        if reason is not None:
+            reason_mismatches.append(
+                {
+                    "row": index,
+                    "reason": "EXCLUDED_ROW_IN_API_ITEMS",
+                    "actual": reason,
+                    "identity": _identity_summary(row),
+                }
+            )
+
+    differences.extend(reason_mismatches)
+    differences.extend(missing_reasons)
+    if overlapping_identities:
+        differences.append(
+            {
+                "reason": "API_INCLUDED_EXCLUDED_PARTITION_OVERLAP",
+                "identity_groups": len(overlapping_identities),
+            }
+        )
+    if duplicate_partition_identities:
+        differences.append(
+            {
+                "reason": "API_PARTITION_DUPLICATE_IDENTITY",
+                "identity_groups": duplicate_partition_identities,
+            }
+        )
+    if invalid_items or invalid_excluded:
+        differences.append(
+            {
+                "reason": "API_PARTITION_IDENTITY_UNVERIFIED",
+                "invalid_items": invalid_items,
+                "invalid_excluded_items": invalid_excluded,
+            }
+        )
+    if summary_result["status"] != "PASS":
+        differences.append(
+            {
+                "reason": str(summary_result.get("reason", "API_ELIGIBILITY_SUMMARY_MISMATCH")),
+                "expected": summary_result.get("expected"),
+                "actual": summary_result.get("actual"),
+            }
+        )
+    if not snapshot_rows:
+        differences.append({"reason": "EMPTY_SCOPE"})
+
+    statuses = [
+        str(included_result["status"]),
+        str(excluded_result["status"]),
+        str(summary_result["status"]),
+    ]
+    if reason_mismatches or overlapping_identities or duplicate_partition_identities:
+        statuses.append("FAIL")
+    elif missing_reasons or invalid_items or invalid_excluded or not snapshot_rows:
+        statuses.append("INDETERMINATE")
+    if "FAIL" in statuses:
+        status = "FAIL"
+    elif "INDETERMINATE" in statuses:
+        status = "INDETERMINATE"
+    else:
+        status = "PASS"
+
+    return {
+        "status": status,
+        "api_rows": len(api_items),
+        "api_excluded_rows": len(api_excluded_items),
+        "api_partition_rows": len(api_items) + len(api_excluded_items),
+        "snapshot_rows": len(snapshot_rows),
+        "expected_item_rows": len(expected_items),
+        "expected_excluded_rows": len(expected_excluded),
+        "item_partition": included_result,
+        "excluded_partition": excluded_result,
+        "eligibility_summary": summary_result,
+        "partition_overlap_identity_groups": len(overlapping_identities),
+        "partition_duplicate_identity_groups": duplicate_partition_identities,
+        "missing_exclusion_reasons": len(missing_reasons),
+        "wrong_exclusion_reasons": len(reason_mismatches),
+        "invalid_api_items": invalid_items,
+        "invalid_api_excluded_items": invalid_excluded,
+        "differences": differences[:DIFFERENCE_SAMPLE_LIMIT],
+        "omitted_differences": max(0, len(differences) - DIFFERENCE_SAMPLE_LIMIT),
+    }
+
+
 def _api_visible(row: JsonObject, original_visibility: object = None) -> bool:
     variant = row.get("structural_variant_id")
     is_structural_original = isinstance(variant, str) and bool(variant.strip())
@@ -574,6 +859,20 @@ def _page_capture_assessment(
                 )
             else:
                 counts[field] = value
+        page_items_value = page.get("items")
+        captured_rows_value = truncation.get("captured_rows")
+        if type(captured_rows_value) is int and isinstance(page_items_value, list):
+            page_items = cast(list[object], page_items_value)
+        else:
+            page_items = None
+        if page_items is not None and captured_rows_value != len(page_items):
+            issues.append(
+                {
+                    "reason": "PAGE_CAPTURED_ROWS_ITEM_COUNT_MISMATCH",
+                    "captured_rows": captured_rows_value,
+                    "items_rows": len(page_items),
+                }
+            )
         if len(counts) == len(count_fields):
             if counts["dom_rows"] == 0:
                 issues.append({"reason": "PAGE_DOM_EMPTY"})
@@ -816,6 +1115,14 @@ def compare_files(
     if api_payload.get("lottery_type") != lottery or api_payload.get("window") != window:
         raise InputError("API response scope does not match requested lottery/window")
     api_rows = _rows(api_payload.get("items"), "API items")
+    api_excluded_rows: list[JsonObject] = []
+    has_excluded_partition = "excluded_items" in api_payload
+    excluded_partition_error = False
+    if has_excluded_partition:
+        try:
+            api_excluded_rows = _rows(api_payload.get("excluded_items"), "API excluded_items")
+        except InputError:
+            excluded_partition_error = True
     page_payload: object = page_value
     if isinstance(page_payload, dict):
         page_obj = _object(cast(object, page_payload), "page response")
@@ -837,7 +1144,24 @@ def compare_files(
     results: dict[str, object] = {}
     selected: list[JsonObject] = []
     if mode in {"all", "api-acceptance"}:
-        result = compare_api_acceptance(api_rows, snapshot_rows, lottery, window)
+        if has_excluded_partition and not excluded_partition_error:
+            result = compare_api_partitioned_acceptance(
+                api_rows,
+                api_excluded_rows,
+                api_payload.get("eligibility_summary"),
+                snapshot_rows,
+                lottery,
+                window,
+            )
+        else:
+            result = compare_api_acceptance(api_rows, snapshot_rows, lottery, window)
+            if excluded_partition_error:
+                if result["status"] != "FAIL":
+                    result["status"] = "INDETERMINATE"
+                result["differences"] = [
+                    *cast(list[JsonObject], result["differences"]),
+                    {"reason": "API_EXCLUDED_ITEMS_MISSING_OR_INVALID"},
+                ][:DIFFERENCE_SAMPLE_LIMIT]
         results["api_acceptance"] = result
         selected.append(result)
     if mode in {"all", "api-page"}:
@@ -873,6 +1197,10 @@ def compare_files(
         "sources": {
             "snapshot_rows": len(snapshot_rows),
             "api_rows": len(api_rows),
+            "api_excluded_rows": len(api_excluded_rows) if has_excluded_partition else None,
+            "api_partition_rows": (
+                len(api_rows) + len(api_excluded_rows) if has_excluded_partition else None
+            ),
             "page_rows": len(page_rows),
         },
         "comparisons": results,

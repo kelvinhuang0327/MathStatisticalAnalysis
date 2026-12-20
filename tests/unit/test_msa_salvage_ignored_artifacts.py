@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
@@ -29,14 +28,16 @@ def ignored_lines(tree: Path) -> tuple[str, ...]:
     return tuple(line for line in out.splitlines() if line.startswith("!! "))
 
 
-def age(tree: Path, hours: int = 72) -> None:
-    stamp = time.time() - hours * 3600
+OLD_MTIME = 1_000_000_000.0
+
+
+def age(tree: Path) -> None:
     for root, dirs, files in os.walk(tree):
         dirs[:] = [name for name in dirs if name != ".git"]
         for name in files:
             target = Path(root) / name
             if not target.is_symlink():
-                os.utime(target, (stamp, stamp))
+                os.utime(target, (OLD_MTIME, OLD_MTIME))
 
 
 @pytest.fixture

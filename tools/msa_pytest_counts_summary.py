@@ -208,6 +208,34 @@ def _normalize_group(
             issues.append("completed_exceeds_started")
         if passed is not None and completed is not None and passed > completed:
             issues.append("passed_exceeds_completed")
+        if complete is True and all(
+            counts[field] is not None
+            for field in (
+                "completed",
+                "passed",
+                "failed",
+                "skipped",
+                "errors",
+                "collection_errors",
+                "xfailed",
+                "xpassed",
+            )
+        ):
+            item_errors = cast(int, errors) - cast(int, collection_errors)
+            outcome_counts = {
+                "passed": cast(int, counts["passed"]),
+                "failed": cast(int, counts["failed"]),
+                "skipped": cast(int, counts["skipped"]),
+                "xfailed": cast(int, counts["xfailed"]),
+                "xpassed": cast(int, counts["xpassed"]),
+                "item_errors": item_errors,
+            }
+            completed_count = cast(int, completed)
+            for field, value in outcome_counts.items():
+                if value > completed_count:
+                    issues.append(f"outcome_count_exceeds_completed:{field}")
+            if sum(outcome_counts.values()) < completed_count:
+                issues.append("outcome_counts_below_completed")
         if collection_errors is not None and errors is not None and collection_errors > errors:
             issues.append("collection_errors_exceed_errors")
         if selected == 0 and exit_code is not None and exit_code != 5:
@@ -219,8 +247,10 @@ def _normalize_group(
 
     structurally_valid = not any(
         issue.startswith(("invalid_", "missing_", "unknown_count:", "mixed_"))
+        or issue.startswith("outcome_count_exceeds_completed:")
         or issue
         in {
+            "outcome_counts_below_completed",
             "group_envelope_not_object",
             "group_record_not_object",
             "group_count_mismatch",

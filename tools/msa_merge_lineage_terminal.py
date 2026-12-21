@@ -73,6 +73,7 @@ from tools.msa_merge_lineage_extend import (
     _warmup_eligibility_by_version,
     _WarmupVersionStatus,
 )
+from tools.msa_merge_preflight import _trusted_insufficient_history_reason
 
 PRIOR_IDENTITY_SCHEMA = "msa-terminal-evidence-prior-identity/1"
 DECISION_BASIS_TERMINAL = (
@@ -217,6 +218,7 @@ def _plan_in_snapshot(
         game: draw_upper_bound(game, DrawReadMode.EXPERIMENT) for game in {key[0] for key in scopes}
     }
     warmup_by_cohort: dict[ExecutionCohortKey, dict[str, _WarmupVersionStatus]] = {}
+    untrusted_warmup_versions: set[tuple[ExecutionCohortKey, str]] = set()
     if allow_leading_warmup and scopes:
         warmup_targets: set[tuple[ExecutionCohortKey, str]] = set()
         for key, scope in scopes.items():
@@ -225,7 +227,11 @@ def _plan_in_snapshot(
             for version in scope.versions:
                 status = cohort_warmup.get(version)
                 if status is not None and status.eligible and status.has_not_eligible:
-                    warmup_targets.add((key, version))
+                    version_key = (key, version)
+                    if _trusted_leading_warmup_reasons(connection, key, version):
+                        warmup_targets.add(version_key)
+                    else:
+                        untrusted_warmup_versions.add(version_key)
         _refresh_warmup_run_evidence(
             connection,
             warmup_targets,
@@ -236,6 +242,9 @@ def _plan_in_snapshot(
     candidates: list[TerminalEvidenceCandidate] = []
     for key, scope in sorted(scopes.items()):
         cohort_warmup = warmup_by_cohort.get(key, {})
+        if any(untrusted_key == key for untrusted_key, _ in untrusted_warmup_versions):
+            skipped.append(SkippedCohort(key, "UNTRUSTED_LEADING_WARMUP_REASON"))
+            continue
         order_keys: dict[str, RunKey] = {}
         for version in scope.versions:
             selected = evidence.get((key, version))
@@ -259,6 +268,9 @@ def _plan_in_snapshot(
             continue
         order = sorted(scope.versions, key=lambda v: (*order_keys[v], v))
         terminal_version = order[-1]
+        if (key, terminal_version) in untrusted_warmup_versions:
+            skipped.append(SkippedCohort(key, "UNTRUSTED_LEADING_WARMUP_REASON"))
+            continue
         terminal_run = evidence.get((key, terminal_version))
         if terminal_run is None:
             skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
@@ -314,7 +326,12 @@ def _plan_in_snapshot(
             if contract is None:
                 skipped.append(SkippedCohort(key, "INDEPENDENT_ROSTER_UNKNOWN"))
                 continue
-            reason = _independent_roster_reason(connection, candidate, contract)
+            reason = _independent_roster_reason(
+                connection,
+                candidate,
+                contract,
+                allow_leading_warmup=allow_leading_warmup,
+            )
             if reason is not None:
                 skipped.append(SkippedCohort(key, reason))
                 continue
@@ -327,6 +344,8 @@ def _independent_roster_reason(
     connection: sqlite3.Connection,
     candidate: TerminalEvidenceCandidate,
     contract: dict[str, object],
+    *,
+    allow_leading_warmup: bool = False,
 ) -> str | None:
     """Require an independently hashed, precommitted roster to match this run."""
     required = (
@@ -437,7 +456,7 @@ def _independent_roster_reason(
             return "INDEPENDENT_ROSTER_MISMATCH"
         rows = connection.execute(
             "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,"
-            "c.dataset_identity,c.target_draw_id,c.execution_status "
+            "c.dataset_identity,c.target_draw_id,c.execution_status,c.payload_json "
             "FROM replay_backfill_run_cells rc JOIN replay_backfill_cells c "
             "ON c.cell_identity=rc.cell_identity WHERE rc.run_id=? AND c.lottery_type=? "
             "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
@@ -452,13 +471,49 @@ def _independent_roster_reason(
         ).fetchall()
         if tuple(item[5] for item in rows) != tuple(target_ids):
             return "INDEPENDENT_ROSTER_MISMATCH"
-        if any(
-            item[4] != contract.get("dataset_identity") or item[6] != "COMPLETE" for item in rows
-        ):
+        if any(item[4] != contract.get("dataset_identity") for item in rows):
             return "INDEPENDENT_ROSTER_MISMATCH"
+        statuses = [cast(str, item[6]) for item in rows]
+        if not allow_leading_warmup:
+            if any(status != "COMPLETE" for status in statuses):
+                return "INDEPENDENT_ROSTER_MISMATCH"
+        else:
+            first_complete = next(
+                (index for index, status in enumerate(statuses) if status == "COMPLETE"),
+                None,
+            )
+            if first_complete is None or any(
+                status != "NOT_ELIGIBLE" for status in statuses[:first_complete]
+            ):
+                return "INDEPENDENT_ROSTER_MISMATCH"
+            if any(status != "COMPLETE" for status in statuses[first_complete:]):
+                return "INDEPENDENT_ROSTER_MISMATCH"
+            if not all(
+                _trusted_insufficient_history_reason(rows[index][7])
+                for index in range(first_complete)
+            ):
+                return "INDEPENDENT_ROSTER_MISMATCH"
     except (TypeError, ValueError, sqlite3.Error):
         return "INDEPENDENT_ROSTER_UNKNOWN"
     return None
+
+
+def _trusted_leading_warmup_reasons(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    execution_version: str,
+) -> bool:
+    """Require every status-based warmup cell to carry the controller's trusted reason."""
+    try:
+        payloads = connection.execute(
+            "SELECT payload_json FROM replay_backfill_cells WHERE lottery_type=? "
+            "AND strategy_id=? AND strategy_version=? AND execution_version=? "
+            "AND execution_status='NOT_ELIGIBLE'",
+            (*key, execution_version),
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    return bool(payloads) and all(_trusted_insufficient_history_reason(row[0]) for row in payloads)
 
 
 def _terminal_link(

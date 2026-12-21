@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -33,7 +34,16 @@ def _run_guard(
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     if extra_env is not None:
-        environment.update(extra_env)
+        extra_values = dict(extra_env)
+        preserve_parent_activity = extra_values.pop("TEST_PRESERVE_PARENT_ACTIVITY", None)
+        environment.update(extra_values)
+    else:
+        preserve_parent_activity = None
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    if "--continue-of" in arguments and preserve_parent_activity is None:
+        current = datetime.fromisoformat(environment["MSA_RUN_GUARD_NOW"])
+        environment["MSA_RUN_GUARD_NOW"] = (current + timedelta(minutes=31)).isoformat()
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), *arguments],
         cwd=ROOT,
@@ -42,6 +52,50 @@ def _run_guard(
         capture_output=True,
         text=True,
     )
+
+
+def _load_guard_module():
+    spec = importlib.util.spec_from_file_location("msa_run_guard_under_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(repo: Path, *arguments: str, env: dict[str, str] | None = None) -> str:
+    environment = os.environ.copy()
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    if env is not None:
+        environment.update(env)
+    result = subprocess.run(
+        ["git", *arguments],
+        cwd=repo,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir()
+    _git(path, "init", "--initial-branch=main")
+    _git(path, "config", "user.name", "Guard Tests")
+    _git(path, "config", "user.email", "guard-tests@example.invalid")
+    return path
+
+
+def _git_commit(repo: Path, message: str, date: str) -> str:
+    _git(
+        repo,
+        "commit",
+        "-m",
+        message,
+        env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+    )
+    return _git(repo, "rev-parse", "HEAD")
 
 
 def _run_guards_concurrently(
@@ -1139,3 +1193,489 @@ def test_releasing_output_claim_allows_a_new_writer(
     assert first.returncode == released.returncode == second.returncode == 0
     assert (isolate_guard_root / "first-writer" / "RELEASED").is_file()
     assert (isolate_guard_root / "second-writer" / "owner.json").is_file()
+
+
+def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    first = _run_guard("reason-claimed", "--goal", "claimed target")
+    preview = _run_guard("reason-preview", "--goal", "preview target", "--check-only")
+    active = _run_guard("reason-claimed", "--goal", "claimed target")
+    released_task = _run_guard("reason-released", "--goal", "released target")
+    released = _run_guard("--release", "reason-released")
+    released_duplicate = _run_guard("reason-released", "--goal", "different target")
+    branch_owner = _run_guard("reason-branch-a", "--branch", "shared-branch", "--goal", "branch a")
+    branch_block = _run_guard("reason-branch-b", "--branch", "shared-branch", "--goal", "branch b")
+    pr_owner = _run_guard("reason-pr-a", "--pr", "913")
+    pr_block = _run_guard("reason-pr-b", "--pr", "913")
+    goal_owner = _run_guard("reason-goal-a", "--goal", "exact target wording")
+    goal_block = _run_guard("reason-goal-b", "--goal", "exact target wording")
+    similar_owner = _run_guard("reason-similar-a", "--goal", "build shared docs metrics guard")
+    similar_block = _run_guard("reason-similar-b", "--goal", "build shared docs metrics report")
+    output_root = tmp_path / "reason-output"
+    output_owner = _run_guard(
+        "reason-output-a", "--goal", "output a", "--output-root", str(output_root)
+    )
+    output_block = _run_guard(
+        "reason-output-b", "--goal", "output b", "--output-root", str(output_root)
+    )
+    parent = _run_guard("reason-parent", "--goal", "parent goal")
+    continued = _run_guard(
+        "reason-continuation-a",
+        "--continue-of",
+        "reason-parent",
+        "--goal",
+        "continued goal",
+    )
+    sibling_block = _run_guard(
+        "reason-continuation-b",
+        "--continue-of",
+        "reason-parent",
+        "--goal",
+        "continued goal",
+    )
+    missing_parent = _run_guard(
+        "reason-missing-child", "--continue-of", "missing-parent", "--goal", "missing goal"
+    )
+    active_output = tmp_path / "reason-active-output"
+    active_parent = _run_guard(
+        "reason-active-parent",
+        "--goal",
+        "recent session alpha beta",
+        "--output-root",
+        str(active_output),
+    )
+    active_output.mkdir()
+    active_file = active_output / "recent.txt"
+    active_file.write_text("recent", encoding="utf-8")
+    recent_time = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).timestamp() - 120
+    os.utime(active_file, (recent_time, recent_time))
+    active_parent_block = _run_guard(
+        "reason-active-child",
+        "--continue-of",
+        "reason-active-parent",
+        "--goal",
+        "fresh child topic gamma",
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+    bad_args = _run_guard("reason-arg-error")
+    invalid_root = tmp_path / "not-a-guard-directory"
+    invalid_root.write_text("invalid", encoding="utf-8")
+    io_error = _run_guard(
+        "reason-io-error",
+        "--goal",
+        "io error target",
+        extra_env={"MSA_RUN_GUARD_ROOT": str(invalid_root)},
+    )
+    done_task = _run_guard("reason-finished", "--goal", "finished target")
+    finished = _run_guard("--finish", "reason-finished", "--result", "914")
+    already_done = _run_guard("--finish", "reason-finished", "--result", "914")
+
+    successful = (
+        first,
+        preview,
+        released_task,
+        released,
+        branch_owner,
+        pr_owner,
+        goal_owner,
+        similar_owner,
+        output_owner,
+        parent,
+        active_parent,
+        continued,
+        done_task,
+        finished,
+        already_done,
+    )
+    failures = [
+        (result.args[-5:], result.returncode, result.stdout, result.stderr)
+        for result in successful
+        if result.returncode != 0
+    ]
+    assert not failures, failures
+    assert all(
+        result.returncode == expected
+        for result, expected in (
+            (active, 3),
+            (released_duplicate, 3),
+            (branch_block, 3),
+            (pr_block, 3),
+            (goal_block, 3),
+            (similar_block, 3),
+            (output_block, 3),
+            (sibling_block, 3),
+            (missing_parent, 2),
+            (active_parent_block, 3),
+            (bad_args, 2),
+            (io_error, 1),
+        )
+    )
+
+    log = isolate_guard_root.parent / "msa-guard-attempts" / f"{datetime.now(TAIPEI):%Y%m%d}.jsonl"
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    reasons = {record["reason"] for record in records}
+    assert {
+        "CLAIMED",
+        "PREVIEW_OK",
+        "IDENTIFIER_ACTIVE",
+        "IDENTIFIER_RELEASED",
+        "BRANCH",
+        "PR",
+        "GOAL_EXACT",
+        "SIMILAR",
+        "OUTPUT_ROOT",
+        "CONTINUATION_CONFLICT",
+        "CONTINUE_NOT_FOUND",
+        "PARENT_ACTIVE",
+        "ARG_ERROR",
+        "IO_ERROR",
+        "RELEASED",
+        "FINISHED",
+        "ALREADY_DONE",
+    } <= reasons
+    assert all(
+        {
+            "ts",
+            "pid",
+            "code",
+            "goal_normalized",
+            "branch",
+            "pr",
+            "continue_of",
+            "output_root_normalized",
+            "check_only",
+            "mode",
+            "exit",
+            "reason",
+            "matched_path",
+        }
+        <= record.keys()
+        for record in records
+    )
+
+    broken_root = tmp_path / "attempt-failure" / "run-guard-root"
+    broken_log_dir = broken_root.parent / "msa-guard-attempts"
+    broken_log_dir.parent.mkdir()
+    broken_log_dir.write_text("not a directory", encoding="utf-8")
+    failure = _run_guard(
+        "attempt-log-failure",
+        "--goal",
+        "still claimed",
+        extra_env={"MSA_RUN_GUARD_ROOT": str(broken_root)},
+    )
+    assert failure.returncode == 0
+    assert "WARN=attempt log write failed" in failure.stderr
+    assert (broken_root / "attempt-log-failure" / "owner.json").is_file()
+
+
+def test_attempt_directory_is_outside_run_guard_namespaces(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "scanner-project"
+    scratch = project / ".task-data" / "_scratch"
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    root = scratch / f"run-guard-{now:%Y%m%d}"
+    root.mkdir(parents=True)
+    claimed = _run_guard(
+        "scanner-safe",
+        "--goal",
+        "scanner safe",
+        extra_env={"MSA_RUN_GUARD_ROOT": str(root)},
+    )
+    assert claimed.returncode == 0
+    attempts = scratch / "msa-guard-attempts"
+    assert attempts.is_dir()
+    assert not attempts.name.startswith("run-guard-")
+    assert not any(parent.name.startswith("run-guard-") for parent in attempts.parents)
+
+    duplicate_spec = importlib.util.spec_from_file_location(
+        "msa_duplicate_lookup_under_test", ROOT / "tools" / "msa_duplicate_lookup.py"
+    )
+    assert duplicate_spec is not None and duplicate_spec.loader is not None
+    duplicate_module = importlib.util.module_from_spec(duplicate_spec)
+    sys.modules[duplicate_spec.name] = duplicate_module
+    duplicate_spec.loader.exec_module(duplicate_module)
+    scan = duplicate_module._scan_continuations(project, now)
+    assert [node.code for node in scan.nodes] == ["scanner-safe"]
+    assert scan.errors == ()
+
+
+def test_finish_normal_duplicate_unknown_released_and_result_validation(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard("finish-normal", "--goal", "finish target")
+    finished = _run_guard("--finish", "finish-normal", "--result", "915", "--reason", "PR is ready")
+    marker = json.loads((isolate_guard_root / "finish-normal" / "DONE").read_text())
+    duplicate = _run_guard("--finish", "finish-normal", "--result", "916")
+    unknown = _run_guard("--finish", "unknown-finish", "--result", "915")
+    released_claim = _run_guard("finish-released", "--goal", "released finish target")
+    released = _run_guard("--release", "finish-released")
+    rejected_released = _run_guard("--finish", "finish-released", "--result", "915")
+    bad_result = _run_guard("--finish", "finish-normal", "--result", "not-a-valid-result")
+
+    assert (
+        claimed.returncode
+        == finished.returncode
+        == released_claim.returncode
+        == released.returncode
+        == 0
+    )
+    assert marker["code"] == "finish-normal"
+    assert marker["result"] == "915"
+    assert marker["reason"] == "PR is ready"
+    assert duplicate.returncode == 0 and "ALREADY_DONE=" in duplicate.stdout
+    assert unknown.returncode == 2 and "NOT_FOUND=unknown-finish" in unknown.stdout
+    assert rejected_released.returncode == 2 and "RELEASED=" in rejected_released.stdout
+    assert bad_result.returncode == 0 and "ALREADY_DONE=" in bad_result.stdout
+
+
+def test_done_claim_is_skipped_for_similarity_but_exact_goal_reports_done(
+    isolate_guard_root: Path,
+) -> None:
+    original = _run_guard("done-similarity-source", "--goal", "build shared docs metrics guard")
+    done = _run_guard("--finish", "done-similarity-source", "--result", "917")
+    similar = _run_guard("done-similarity-new", "--goal", "build shared docs metrics report")
+    exact = _run_guard("done-similarity-exact", "--goal", "build shared docs metrics guard")
+
+    assert original.returncode == done.returncode == similar.returncode == 0
+    assert exact.returncode == 3
+    assert "DONE=" in exact.stdout
+
+
+def test_merge_commit_infers_done_and_zero_commit_branch_does_not(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_guard_module()
+    merged_repo = _git_repo(tmp_path / "merged-repo")
+    (merged_repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(merged_repo, "add", "base.txt")
+    _git_commit(merged_repo, "base", "2026-12-01T00:00:00+00:00")
+    _git(merged_repo, "switch", "-c", "codex/merged-task")
+    (merged_repo / "topic.txt").write_text("topic", encoding="utf-8")
+    _git(merged_repo, "add", "topic.txt")
+    topic_tip = _git_commit(merged_repo, "topic", "2026-12-03T00:00:00+00:00")
+    _git(merged_repo, "switch", "main")
+    _git(
+        merged_repo,
+        "merge",
+        "--no-ff",
+        "codex/merged-task",
+        "-m",
+        "merge topic",
+        env={
+            "GIT_AUTHOR_DATE": "2026-12-04T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2026-12-04T00:00:00+00:00",
+        },
+    )
+    merge_tip = _git(merged_repo, "rev-parse", "HEAD")
+    _git(merged_repo, "update-ref", "refs/remotes/origin/main", merge_tip)
+    _git(merged_repo, "update-ref", "refs/remotes/origin/codex/merged-task", topic_tip)
+    monkeypatch.setattr(module, "REPOSITORY_ROOT", merged_repo)
+    owner_path = tmp_path / "merged-owner"
+    owner_path.mkdir()
+    owner = {
+        "code": "merged-task",
+        "branch": "codex/merged-task",
+        "created_at": "2026-12-02T00:00:00+00:00",
+    }
+    assert module._inferred_done(owner_path, owner)
+
+    empty_repo = _git_repo(tmp_path / "empty-repo")
+    (empty_repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(empty_repo, "add", "base.txt")
+    base_tip = _git_commit(empty_repo, "base", "2026-12-01T00:00:00+00:00")
+    _git(empty_repo, "branch", "codex/empty-task")
+    _git(
+        empty_repo,
+        "merge",
+        "--no-ff",
+        "codex/empty-task",
+        "-m",
+        "merge empty branch",
+        env={
+            "GIT_AUTHOR_DATE": "2026-12-04T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2026-12-04T00:00:00+00:00",
+        },
+    )
+    empty_merge = _git(empty_repo, "rev-parse", "HEAD")
+    _git(empty_repo, "update-ref", "refs/remotes/origin/main", empty_merge)
+    _git(empty_repo, "update-ref", "refs/remotes/origin/codex/empty-task", base_tip)
+    monkeypatch.setattr(module, "REPOSITORY_ROOT", empty_repo)
+    assert not module._inferred_done(
+        owner_path,
+        {
+            "code": "empty-task",
+            "branch": "codex/empty-task",
+            "created_at": "2026-12-02T00:00:00+00:00",
+        },
+    )
+
+
+@pytest.mark.parametrize("mode", ["check-only", "claim"])
+def test_recent_output_activity_blocks_continue_of(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    output_root = tmp_path / "parent-output"
+    parent = _run_guard(
+        "active-parent",
+        "--goal",
+        "parent task target",
+        "--output-root",
+        str(output_root),
+    )
+    output_root.mkdir()
+    changed = output_root / "active.txt"
+    changed.write_text("active", encoding="utf-8")
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    recent = now.timestamp() - 5 * 60
+    os.utime(changed, (recent, recent))
+    arguments = ["active-child", "--continue-of", "active-parent", "--goal", "child target"]
+    if mode == "check-only":
+        arguments.append("--check-only")
+    continuation = _run_guard(
+        *arguments,
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+
+    assert parent.returncode == 0
+    assert continuation.returncode == 3
+    assert "PARENT_ACTIVE=" in continuation.stdout
+    assert not (isolate_guard_root / "active-child").exists()
+
+
+@pytest.mark.parametrize("activity", ["untracked", "index"])
+def test_worktree_untracked_and_index_activity_are_detected(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    activity: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_guard_module()
+    repo = _git_repo(tmp_path / f"worktree-{activity}")
+    (repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git_commit(repo, "base", "2026-12-01T00:00:00+00:00")
+    _git(repo, "switch", "-c", "codex/active-parent")
+    _git(repo, "switch", "main")
+    worktree = tmp_path / f"checkout-{activity}"
+    _git(repo, "worktree", "add", str(worktree), "codex/active-parent")
+    for name in ("HEAD", "index", "logs/HEAD"):
+        target = Path(_git(worktree, "rev-parse", "--absolute-git-dir")) / name
+        old = datetime(2026, 12, 18, 10, 0, tzinfo=TAIPEI).timestamp()
+        os.utime(target, (old, old))
+    if activity == "untracked":
+        activity_file = worktree / "new-untracked.txt"
+        activity_file.write_text("working", encoding="utf-8")
+        _gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+        old = datetime(2026, 12, 18, 10, 0, tzinfo=TAIPEI).timestamp()
+        for name in ("HEAD", "index", "logs/HEAD"):
+            os.utime(_gitdir / name, (old, old))
+        expected_time = datetime.now(TAIPEI).timestamp() - 5 * 60
+        os.utime(activity_file, (expected_time, expected_time))
+    else:
+        activity_file = worktree / "staged.txt"
+        activity_file.write_text("staged", encoding="utf-8")
+        _git(worktree, "add", "staged.txt")
+        gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+        expected_time = datetime.now(TAIPEI).timestamp() - 5 * 60
+        os.utime(gitdir / "HEAD", (expected_time - 3600, expected_time - 3600))
+        os.utime(gitdir / "logs" / "HEAD", (expected_time - 3600, expected_time - 3600))
+        os.utime(gitdir / "index", (expected_time, expected_time))
+    owner_path = tmp_path / f"{activity}-owner"
+    owner_path.mkdir()
+    now = datetime.now(TAIPEI)
+    owner = {
+        "code": "active-parent",
+        "branch": "codex/active-parent",
+        "created_at": "2026-12-18T10:00:00+08:00",
+    }
+    (owner_path / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    monkeypatch.setattr(module, "REPOSITORY_ROOT", repo)
+    latest, overflow = module._parent_activity(owner_path, isolate_guard_root, now.timestamp())
+
+    assert not overflow
+    assert latest >= expected_time
+    assert latest > now.timestamp() - 30 * 60
+
+
+def test_idle_parent_can_be_continued_and_done_parent_only_warns(
+    isolate_guard_root: Path,
+) -> None:
+    old = _run_guard("idle-parent", "--goal", "idle parent goal")
+    old_owner_path = isolate_guard_root / "idle-parent" / "owner.json"
+    owner = json.loads(old_owner_path.read_text(encoding="utf-8"))
+    owner["created_at"] = "2026-12-18T10:00:00+08:00"
+    old_owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    if now.date() != datetime(2026, 12, 18).date():
+        owner["created_at"] = (now - timedelta(hours=1)).isoformat()
+        old_owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    idle_continuation = _run_guard(
+        "idle-child",
+        "--continue-of",
+        "idle-parent",
+        "--goal",
+        "idle child goal",
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+    done_parent = _run_guard("done-parent", "--goal", "done parent goal")
+    done = _run_guard("--finish", "done-parent", "--result", "918")
+    done_continuation = _run_guard(
+        "done-child",
+        "--continue-of",
+        "done-parent",
+        "--goal",
+        "done child goal",
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+
+    assert (
+        old.returncode
+        == idle_continuation.returncode
+        == done_parent.returncode
+        == done.returncode
+        == 0
+    )
+    assert done_continuation.returncode == 0
+    assert "WARN=PARENT_DONE" in done_continuation.stdout
+
+
+def test_output_activity_scan_limit_is_treated_as_recent_activity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_guard_module()
+    monkeypatch.setattr(module, "OUTPUT_SCAN_MAX_FILES", 1)
+    output_root = tmp_path / "many-files"
+    output_root.mkdir()
+    (output_root / "one.txt").write_text("one", encoding="utf-8")
+    (output_root / "two.txt").write_text("two", encoding="utf-8")
+
+    latest, overflow = module._output_activity(output_root)
+
+    assert latest is None
+    assert overflow
+
+
+def test_attempt_summary_counts_modes_reasons_and_block_rate(
+    isolate_guard_root: Path,
+) -> None:
+    first = _run_guard("summary-a", "--goal", "summary target a")
+    second = _run_guard("summary-b", "--goal", "summary target b")
+    blocked = _run_guard("summary-b", "--goal", "summary target b")
+    summary = _run_guard("--attempt-summary", "--days", "1")
+
+    assert first.returncode == second.returncode == 0
+    assert blocked.returncode == 3
+    assert summary.returncode == 0
+    assert "MODE claim=3" in summary.stdout
+    assert "REASON CLAIMED=2" in summary.stdout
+    assert "REASON IDENTIFIER_ACTIVE=1" in summary.stdout
+    assert "CLAIMED=2" in summary.stdout
+    assert "BLOCKED=1" in summary.stdout
+    assert "BLOCKED_RATE=1/3=33.3%" in summary.stdout

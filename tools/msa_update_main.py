@@ -14,12 +14,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
 
-if __package__:
-    from . import msa_delete
-else:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_delete
-
 
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
@@ -318,7 +312,20 @@ def _clean_worktree_status(path: Path, main_checkout: Path) -> bool:
     return not result.stdout
 
 
+def _load_msa_delete_module():
+    if __package__:
+        from . import msa_delete
+    else:
+        tools_dir = Path(__file__).resolve().parent
+        if not (tools_dir / "msa_delete.py").is_file():
+            raise ImportError(f"cannot find {tools_dir / 'msa_delete.py'}")
+        sys.path.insert(0, str(tools_dir.parent))
+        from tools import msa_delete
+    return msa_delete
+
+
 def _merged_clean_worktrees(main_checkout: Path) -> list[Path]:
+    msa_delete = _load_msa_delete_module()
     listing = _git_output(["worktree", "list", "--porcelain"], main_checkout)
     second_parents, first_parent_chain = _recent_merge_second_parents(main_checkout)
     protected = msa_delete.ProtectionSnapshot(

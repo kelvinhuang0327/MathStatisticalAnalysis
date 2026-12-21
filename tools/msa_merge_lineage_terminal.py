@@ -136,6 +136,7 @@ def plan_terminal_evidence_chains(
     evidence_directory: Path,
     *,
     allow_leading_warmup: bool = False,
+    independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
 ) -> TerminalEvidencePlan:
     """Plan terminal-evidence decisions for multi-version cohorts in one read snapshot."""
     owns_snapshot = not connection.in_transaction
@@ -146,6 +147,7 @@ def plan_terminal_evidence_chains(
             connection,
             evidence_directory,
             allow_leading_warmup=allow_leading_warmup,
+            independent_rosters=independent_rosters,
         )
     except BaseException:
         if owns_snapshot and connection.in_transaction:
@@ -161,6 +163,7 @@ def _plan_in_snapshot(
     evidence_directory: Path,
     *,
     allow_leading_warmup: bool = False,
+    independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
 ) -> TerminalEvidencePlan:
     verify_execution_lineage_schema(connection)
     versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
@@ -299,17 +302,163 @@ def _plan_in_snapshot(
             for version in order[:-1]
             if version != superseded_terminal
         )
-        candidates.append(
-            TerminalEvidenceCandidate(
-                cohort_key=key,
-                terminal=terminal,
-                activate_terminal=scope.existing_terminal is None,
-                priors=priors,
-                superseded_terminal=superseded_terminal,
-            )
+        candidate = TerminalEvidenceCandidate(
+            cohort_key=key,
+            terminal=terminal,
+            activate_terminal=scope.existing_terminal is None,
+            priors=priors,
+            superseded_terminal=superseded_terminal,
         )
+        if independent_rosters is not None:
+            contract = independent_rosters.get(key)
+            if contract is None:
+                skipped.append(SkippedCohort(key, "INDEPENDENT_ROSTER_UNKNOWN"))
+                continue
+            reason = _independent_roster_reason(connection, candidate, contract)
+            if reason is not None:
+                skipped.append(SkippedCohort(key, reason))
+                continue
+        candidates.append(candidate)
     skipped.sort(key=lambda item: item.cohort_key)
     return TerminalEvidencePlan(tuple(candidates), tuple(skipped))
+
+
+def _independent_roster_reason(
+    connection: sqlite3.Connection,
+    candidate: TerminalEvidenceCandidate,
+    contract: dict[str, object],
+) -> str | None:
+    """Require an independently hashed, precommitted roster to match this run."""
+    required = (
+        "contract_id",
+        "lottery_type",
+        "strategy_id",
+        "strategy_version",
+        "dataset_identity",
+        "target_draw_ids",
+        "precommitted_at",
+        "selection_boundary",
+        "precommitted",
+        "source_summary_sha256",
+    )
+    if any(name not in contract for name in required) or contract.get("precommitted") is not True:
+        return "INDEPENDENT_ROSTER_UNKNOWN"
+    targets = contract.get("target_draw_ids")
+    boundary = contract.get("selection_boundary")
+    if (
+        not isinstance(targets, list)
+        or not targets
+        or not isinstance(boundary, str)
+        or not boundary.isascii()
+        or not boundary.isdigit()
+    ):
+        return "INDEPENDENT_ROSTER_UNKNOWN"
+    raw_target_ids = cast(list[object], targets)
+    if any(type(item) is not str for item in raw_target_ids):
+        return "INDEPENDENT_ROSTER_UNKNOWN"
+    target_ids = cast(list[str], raw_target_ids)
+    if len(set(target_ids)) != len(target_ids):
+        return "INDEPENDENT_ROSTER_MISMATCH"
+    if any(
+        not item.isascii() or not item.isdigit() or int(item) > int(boundary) for item in target_ids
+    ):
+        return "INDEPENDENT_ROSTER_MISMATCH"
+    lottery_type, strategy_id, strategy_version = candidate.cohort_key
+    if (
+        contract.get("lottery_type") != lottery_type
+        or contract.get("strategy_id") != strategy_id
+        or contract.get("strategy_version") != strategy_version
+    ):
+        return "INDEPENDENT_ROSTER_MISMATCH"
+    summary = {
+        name: contract[name]
+        for name in required
+        if name not in ("precommitted", "source_summary_sha256")
+    }
+    encoded = json.dumps(
+        json.loads(json.dumps(summary)), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    if hashlib.sha256(encoded).hexdigest() != contract.get("source_summary_sha256"):
+        return "INDEPENDENT_ROSTER_MISMATCH"
+    try:
+        committed_at = datetime.fromisoformat(
+            str(contract["precommitted_at"]).replace("Z", "+00:00")
+        )
+        run_created_at = datetime.fromisoformat(
+            candidate.terminal.run_created_at.replace("Z", "+00:00")
+        )
+        if committed_at.tzinfo is None or run_created_at.tzinfo is None:
+            return "INDEPENDENT_ROSTER_UNKNOWN"
+        if committed_at.astimezone(UTC) > run_created_at.astimezone(UTC):
+            return "INDEPENDENT_ROSTER_MISMATCH"
+    except (TypeError, ValueError):
+        return "INDEPENDENT_ROSTER_UNKNOWN"
+
+    try:
+        row = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?",
+            (candidate.terminal.run_id,),
+        ).fetchone()
+        if row is None or not isinstance(row[0], str):
+            return "INDEPENDENT_ROSTER_UNKNOWN"
+        parsed_manifest = json.loads(row[0])
+        if not isinstance(parsed_manifest, dict):
+            return "INDEPENDENT_ROSTER_UNKNOWN"
+        manifest = cast(dict[str, object], parsed_manifest)
+        manifest_fields = (
+            "run_id",
+            "lottery_type",
+            "dataset_identity",
+            "selection_contract_id",
+            "target_draw_ids",
+            "source_summary_sha256",
+            "strategies",
+        )
+        if any(name not in manifest for name in manifest_fields):
+            return "INDEPENDENT_ROSTER_UNKNOWN"
+        if (
+            manifest.get("run_id") != candidate.terminal.run_id
+            or manifest.get("lottery_type") != lottery_type
+            or manifest.get("dataset_identity") != contract.get("dataset_identity")
+            or manifest.get("selection_contract_id") != contract.get("contract_id")
+            or manifest.get("target_draw_ids") != targets
+            or manifest.get("source_summary_sha256") != contract.get("source_summary_sha256")
+        ):
+            return "INDEPENDENT_ROSTER_MISMATCH"
+        strategies = manifest.get("strategies")
+        if not isinstance(strategies, list) or not any(
+            isinstance(item, dict)
+            and cast(dict[str, object], item).get("strategy_id") == strategy_id
+            and cast(dict[str, object], item).get("strategy_version") == strategy_version
+            and cast(dict[str, object], item).get("execution_version")
+            == candidate.terminal.execution_version
+            for item in cast(list[object], strategies)
+        ):
+            return "INDEPENDENT_ROSTER_MISMATCH"
+        rows = connection.execute(
+            "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,"
+            "c.dataset_identity,c.target_draw_id,c.execution_status "
+            "FROM replay_backfill_run_cells rc JOIN replay_backfill_cells c "
+            "ON c.cell_identity=rc.cell_identity WHERE rc.run_id=? AND c.lottery_type=? "
+            "AND c.strategy_id=? AND c.strategy_version=? AND c.execution_version=? "
+            "ORDER BY c.target_draw_date,c.target_draw_id,c.cell_identity",
+            (
+                candidate.terminal.run_id,
+                lottery_type,
+                strategy_id,
+                strategy_version,
+                candidate.terminal.execution_version,
+            ),
+        ).fetchall()
+        if tuple(item[5] for item in rows) != tuple(target_ids):
+            return "INDEPENDENT_ROSTER_MISMATCH"
+        if any(
+            item[4] != contract.get("dataset_identity") or item[6] != "COMPLETE" for item in rows
+        ):
+            return "INDEPENDENT_ROSTER_MISMATCH"
+    except (TypeError, ValueError, sqlite3.Error):
+        return "INDEPENDENT_ROSTER_UNKNOWN"
+    return None
 
 
 def _terminal_link(
@@ -473,6 +622,7 @@ def record_terminal_evidence_chains(
     *,
     decision_actor: str = "msa_merge",
     allow_leading_warmup: bool = False,
+    independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
 ) -> TerminalEvidencePlan:
     """Materialise the evidence, record each planned cohort, then read it back."""
     if not connection.in_transaction:
@@ -483,6 +633,7 @@ def record_terminal_evidence_chains(
         connection,
         evidence_directory,
         allow_leading_warmup=allow_leading_warmup,
+        independent_rosters=independent_rosters,
     )
     if plan.candidates:
         prepare_evidence_directory(evidence_directory)

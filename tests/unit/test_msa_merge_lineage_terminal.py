@@ -1285,3 +1285,180 @@ def test_undecided_cohort_activates_leading_warmup_terminal_when_enabled(
         assert [prior.execution_version for prior in candidate.priors] == ["exec-old"]
     finally:
         connection.close()
+
+
+def _roster_digest(summary: dict[str, object]) -> str:
+    normalized = json.loads(json.dumps(summary))
+    encoded = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _roster_contract(
+    targets: tuple[str, ...], *, contract_id: str = "roster-v1"
+) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "contract_id": contract_id,
+        "lottery_type": "DAILY_539",
+        "strategy_id": "multi",
+        "strategy_version": "v1",
+        "dataset_identity": "roster-dataset-v1",
+        "target_draw_ids": list(targets),
+        "precommitted_at": "2025-12-01T00:00:00Z",
+        "selection_boundary": "115000102",
+    }
+    return {
+        **summary,
+        "precommitted": True,
+        "source_summary_sha256": _roster_digest(summary),
+    }
+
+
+def _seed_roster_candidate(
+    connection: sqlite3.Connection,
+    contract: dict[str, object],
+    *,
+    run_id: str,
+    targets: tuple[str, ...],
+    statuses: tuple[str, ...] | None = None,
+    row_dataset: str = "roster-dataset-v1",
+    manifest_dataset: str = "roster-dataset-v1",
+    source_hash: str | None = None,
+    omit_source_hash: bool = False,
+) -> None:
+    actual_statuses = statuses or ("COMPLETE",) * len(targets)
+    _seed_run(
+        connection,
+        run_id=run_id,
+        created_at="2026-02-01T00:00:00Z",
+        execution_version="exec-new",
+        targets=targets,
+        statuses=actual_statuses,
+    )
+    manifest: dict[str, object] = {
+        "run_id": run_id,
+        "lottery_type": "DAILY_539",
+        "target_draw_ids": list(targets),
+        "dataset_identity": manifest_dataset,
+        "selection_contract_id": contract["contract_id"],
+        "strategies": [
+            {
+                "strategy_id": "multi",
+                "strategy_version": "v1",
+                "execution_version": "exec-new",
+            }
+        ],
+    }
+    if not omit_source_hash:
+        manifest["source_summary_sha256"] = (
+            contract["source_summary_sha256"] if source_hash is None else source_hash
+        )
+    connection.execute(
+        "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+        (json.dumps(manifest), run_id),
+    )
+    connection.execute(
+        "UPDATE replay_backfill_cells SET dataset_identity=? WHERE cell_identity IN "
+        "(SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
+        (row_dataset, run_id),
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "accepted"),
+    [
+        ("full", True),
+        ("half", False),
+        ("wrong_ids", False),
+        ("wrong_dataset", False),
+        ("wrong_hash", False),
+        ("missing_hash", False),
+        ("duplicate", False),
+        ("no_complete", False),
+        ("sparse", True),
+    ],
+)
+def test_independent_roster_opt_in_p5rt_cases(tmp_path: Path, case: str, accepted: bool) -> None:
+    full = tuple(str(115000001 + index) for index in range(8))
+    sparse = (full[1], full[3], full[7])
+    targets = sparse if case == "sparse" else full
+    contract = _roster_contract(targets, contract_id=f"{case}-contract")
+    observed = targets
+    statuses = None
+    row_dataset = "roster-dataset-v1"
+    manifest_dataset = "roster-dataset-v1"
+    source_hash = None
+    omit_source_hash = False
+    if case == "half":
+        observed = full[:4]
+    elif case == "wrong_ids":
+        observed = (*full[:-1], "115000099")
+    elif case == "wrong_dataset":
+        row_dataset = manifest_dataset = "other-dataset"
+    elif case == "wrong_hash":
+        source_hash = "f" * 64
+    elif case == "missing_hash":
+        omit_source_hash = True
+    elif case == "duplicate":
+        observed = (*full[:-1], full[-2])
+    elif case == "no_complete":
+        statuses = ("TYPED_CLOSURE",) * len(full)
+
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_run(
+            connection,
+            run_id="run-old",
+            created_at="2026-01-01T00:00:00Z",
+            execution_version="exec-old",
+            valid_manifest=False,
+        )
+        _seed_roster_candidate(
+            connection,
+            contract,
+            run_id="run-new",
+            targets=observed,
+            statuses=statuses,
+            row_dataset=row_dataset,
+            manifest_dataset=manifest_dataset,
+            source_hash=source_hash,
+            omit_source_hash=omit_source_hash,
+        )
+        connection.commit()
+        key = ("DAILY_539", "multi", "v1")
+        plan = plan_terminal_evidence_chains(
+            connection, evidence, independent_rosters={key: contract}
+        )
+        assert bool(plan.candidates) is accepted
+        if accepted:
+            assert plan.candidates[0].effective_execution_version == "exec-new"
+        else:
+            assert any(
+                item.reason
+                in {
+                    "INDEPENDENT_ROSTER_MISMATCH",
+                    "INDEPENDENT_ROSTER_UNKNOWN",
+                    "NO_MATCHING_RUN_MANIFEST",
+                    "NO_COMPLETE_EXECUTION",
+                }
+                for item in plan.skipped
+            )
+        assert not connection.in_transaction
+    finally:
+        connection.close()
+
+
+def test_independent_roster_opt_in_missing_roster_is_unknown(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_prior_and_terminal(connection)
+        connection.commit()
+        plan = plan_terminal_evidence_chains(
+            connection, tmp_path / "evidence", independent_rosters={}
+        )
+        assert plan.candidates == ()
+        assert [item.reason for item in plan.skipped] == ["INDEPENDENT_ROSTER_UNKNOWN"]
+    finally:
+        connection.close()

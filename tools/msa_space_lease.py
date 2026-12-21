@@ -472,6 +472,7 @@ def _parser() -> argparse.ArgumentParser:
     preview.add_argument("--code", required=True, type=_code)
     preview.add_argument("--need-gib", required=True, type=_positive_float)
     preview.add_argument("--max-heavy", type=_positive_int, default=2)
+    preview.add_argument("--path", action="append", type=_path_argument, default=[])
     release = commands.add_parser("release")
     release.add_argument("--code", required=True, type=_code)
     check = commands.add_parser("check")
@@ -489,10 +490,29 @@ def main(argv: list[str] | None = None) -> int:
             leases = _read_preview_snapshot(root)
             now = _now_taipei()
             states = _lease_states(leases, now)
+            duplicate = any(lease["code"] == args.code for lease in leases)
             active = [lease for lease, state in states if state == "ACTIVE"]
             usage_by_lease = {
                 id(lease): _lease_usage(lease) for lease, _ in states if lease.get("paths")
             }
+            if duplicate:
+                decision = _reservation_decision(
+                    active,
+                    _read_available_bytes(),
+                    args.need_gib,
+                    args.max_heavy,
+                    usage_by_lease,
+                )
+                _print_preview(args.code, decision, states, True, usage_by_lease)
+                return 3
+
+            clone_paths = _find_apfs_clone_paths(args.path)
+            if clone_paths:
+                for clone_path in clone_paths:
+                    print(f"APFS_CLONE_IN_PATH clone={clone_path}")
+                    print(_APFS_CLONE_PATH_GUIDANCE)
+                return _APFS_CLONE_EXIT
+
             decision = _reservation_decision(
                 active,
                 _read_available_bytes(),
@@ -500,10 +520,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_heavy,
                 usage_by_lease,
             )
-            duplicate = any(lease["code"] == args.code for lease in leases)
-            _print_preview(args.code, decision, states, duplicate, usage_by_lease)
-            if duplicate:
-                return 3
+            _print_preview(args.code, decision, states, False, usage_by_lease)
             return 0 if decision.allowed else 4
 
         with _locked(root):

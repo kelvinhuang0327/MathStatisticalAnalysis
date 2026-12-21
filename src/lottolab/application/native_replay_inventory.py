@@ -110,6 +110,13 @@ _LAYOUT_SOURCES = (
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
+    "marginal_coverage": (
+        "src/lottolab/application/biglotto_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/research/biglotto_multi_ticket_constructors_r1.py",
+    ),
     "weighted_subset": (
         "src/lottolab/strategies/adapters/biglotto_causal_weighted_subset_odds.py",
     ),
@@ -222,7 +229,12 @@ def _native_implementation_fingerprint(
     implementation: NativeReplayStrategyImplementation,
     *,
     algorithm: Literal[
-        "renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair", "layout"
+        "renewal_hazard",
+        "conditional_te",
+        "weighted_subset",
+        "disjoint_repair",
+        "marginal_coverage",
+        "layout",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -248,7 +260,9 @@ def _native_implementation_fingerprint(
         source_hashes[relative_path] = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
     runtime_dependencies = (
-        {"numpy": distribution_version("numpy")} if algorithm == "conditional_te" else {}
+        {"numpy": distribution_version("numpy")}
+        if algorithm in {"conditional_te", "marginal_coverage"}
+        else {}
     )
     strategy = {
         "contract": "NATIVE_STRATEGY_BEHAVIOR_FINGERPRINT_V1",

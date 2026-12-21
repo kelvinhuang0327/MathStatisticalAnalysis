@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import math
+import os
 import statistics
 import subprocess
 import sys
@@ -121,9 +122,7 @@ def build_assignment_plan(
     stale_timing_files = tuple(sorted((set(timings) | defaulted_files) - current_files))
     known_durations = [timings[path] for path in known_files]
     default_seconds = (
-        float(statistics.median(known_durations))
-        if known_durations
-        else DEFAULT_TEST_FILE_SECONDS
+        float(statistics.median(known_durations)) if known_durations else DEFAULT_TEST_FILE_SECONDS
     )
 
     for path in sorted(known_files, key=lambda path: (-timings[path], path)):
@@ -237,7 +236,7 @@ def check_integrity(
     return 0 if passed else 1
 
 
-def _run_pytest_files(paths: tuple[str, ...] | list[str]) -> int:
+def run_pytest_files(paths: tuple[str, ...] | list[str], *, shard_id: str | None = None) -> int:
     if not paths:
         print("No pytest files were assigned", file=sys.stderr)
         return 2
@@ -247,7 +246,16 @@ def _run_pytest_files(paths: tuple[str, ...] | list[str]) -> int:
             print(f"::error::Assigned pytest file does not exist: {path}", file=sys.stderr)
         return 2
     launcher = ROOT / "tools/run_focused_pytest.sh"
-    result = subprocess.run([str(launcher), *paths], cwd=ROOT, check=False)
+    env = os.environ.copy()
+    if shard_id is not None:
+        configured_plugins = [
+            plugin.strip() for plugin in env.get("PYTEST_PLUGINS", "").split(",") if plugin.strip()
+        ]
+        if "tools.backend_test_durations" not in configured_plugins:
+            configured_plugins.append("tools.backend_test_durations")
+        env["PYTEST_PLUGINS"] = ",".join(configured_plugins)
+        env["MSA_BACKEND_TEST_SHARD"] = shard_id
+    result = subprocess.run([str(launcher), *paths], cwd=ROOT, check=False, env=env)
     return result.returncode
 
 
@@ -352,7 +360,7 @@ def main() -> int:
     _report_timing_differences(plan)
     paths = plan.assignments[args.run_shard]
     print(f"CI_TEST_SHARD={args.run_shard} FILES={len(paths)}", flush=True)
-    return _run_pytest_files(paths)
+    return run_pytest_files(paths, shard_id=args.run_shard)
 
 
 if __name__ == "__main__":

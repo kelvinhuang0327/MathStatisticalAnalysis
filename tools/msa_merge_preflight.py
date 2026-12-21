@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import shutil
@@ -49,6 +50,29 @@ class HeldVersionDiagnostic:
     failed_cells: int
     other_status_cells: int
     classification: str
+
+
+@dataclass(frozen=True)
+class HeldVersionEvidenceDiagnostic:
+    """Aggregated source evidence for a held identity; never includes target rows."""
+
+    hold: ActivatedHold
+    cell_count: int | None
+    dataset_count: int | None
+    dataset_fingerprint: str | None
+    run_ids: tuple[str, ...] | None
+    missing_run_link_cells: int | None
+    multiple_run_link_cells: int | None
+    missing_run_rows: int | None
+    invalid_target_ids: int | None
+    duplicate_numeric_target_ids: int | None
+    manifest_binding: str
+    roster_target_count: int | None
+    same_run_coverage: str
+    status_reason: str
+    reason_cells: int | None
+    unknown_reason_cells: int | None
+    evidence_state: str
 
 
 def _parse_positive_ascii_draw_id(value: object) -> int | None:
@@ -151,6 +175,316 @@ def inspect_held_version_completeness(
     )
 
 
+def _manifest_draw_number(value: object) -> int | None:
+    if type(value) is int:
+        return value if value > 0 else None
+    return _parse_positive_ascii_draw_id(value)
+
+
+def _trusted_insufficient_history_reason(payload_json: object) -> bool:
+    """Recognize only the controller's persisted insufficient-history reason forms."""
+    if not isinstance(payload_json, str):
+        return False
+    try:
+        payload: object = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    payload_object = cast(dict[str, Any], payload)
+    if payload_object.get("source_history_provenance_status") != "VERIFIED":
+        return False
+    reason = payload_object.get("error_reason")
+    if not isinstance(reason, str):
+        return False
+    if reason.startswith("InsufficientHistory: "):
+        return bool(reason.removeprefix("InsufficientHistory: ").strip())
+    prefix = "INSUFFICIENT_CAUSAL_HISTORY_REQUIRED_"
+    if not reason.startswith(prefix):
+        return False
+    required, separator, observed = reason.removeprefix(prefix).partition("_GOT_")
+    return (
+        separator == "_GOT_"
+        and required.isascii()
+        and required.isdigit()
+        and int(required) > 0
+        and observed.isascii()
+        and observed.isdigit()
+        and int(observed) < int(required)
+    )
+
+
+def _unverified_held_version_evidence(
+    hold: ActivatedHold, cell_count: int | None, evidence_state: str
+) -> HeldVersionEvidenceDiagnostic:
+    return HeldVersionEvidenceDiagnostic(
+        hold=hold,
+        cell_count=cell_count,
+        dataset_count=None,
+        dataset_fingerprint=None,
+        run_ids=None,
+        missing_run_link_cells=None,
+        multiple_run_link_cells=None,
+        missing_run_rows=None,
+        invalid_target_ids=None,
+        duplicate_numeric_target_ids=None,
+        manifest_binding="UNVERIFIED",
+        roster_target_count=None,
+        same_run_coverage="UNVERIFIED",
+        status_reason="UNKNOWN",
+        reason_cells=None,
+        unknown_reason_cells=None,
+        evidence_state=evidence_state,
+    )
+
+
+def _manifest_evidence(
+    manifest_json: str | None,
+    run_id: str,
+    hold: ActivatedHold,
+    dataset_identities: set[str],
+) -> tuple[str, set[int] | None, int | None]:
+    if manifest_json is None:
+        return "UNVERIFIED", None, None
+    try:
+        manifest: object = json.loads(manifest_json)
+    except (json.JSONDecodeError, TypeError):
+        return "UNVERIFIED", None, None
+    if not isinstance(manifest, dict):
+        return "UNVERIFIED", None, None
+    manifest_object = cast(dict[str, Any], manifest)
+    if manifest_object.get("run_id") != run_id or manifest_object.get("lottery_type") != hold[0]:
+        return "MISMATCH", None, None
+
+    raw_strategies = manifest_object.get("strategies")
+    if not isinstance(raw_strategies, list):
+        return "UNVERIFIED", None, None
+    strategy_rows: list[dict[str, Any]] = []
+    for raw_strategy in cast(list[Any], raw_strategies):
+        if not isinstance(raw_strategy, dict):
+            continue
+        strategy_object = cast(dict[str, Any], raw_strategy)
+        if (
+            strategy_object.get("strategy_id") == hold[1]
+            and strategy_object.get("strategy_version") == hold[2]
+        ):
+            strategy_rows.append(strategy_object)
+    if len(strategy_rows) != 1:
+        return "MISMATCH" if strategy_rows else "UNVERIFIED", None, None
+    strategy = strategy_rows[0]
+    manifest_execution_version = strategy.get(
+        "execution_version", manifest_object.get("execution_version")
+    )
+    if manifest_execution_version != hold[3]:
+        return "MISMATCH" if manifest_execution_version is not None else "UNVERIFIED", None, None
+    manifest_dataset_identity = strategy.get(
+        "dataset_identity", manifest_object.get("dataset_identity")
+    )
+    if not isinstance(manifest_dataset_identity, str) or not manifest_dataset_identity:
+        return "UNVERIFIED", None, None
+    if dataset_identities != {manifest_dataset_identity}:
+        return "MISMATCH", None, None
+
+    raw_target_roster = manifest_object.get("source_targets", manifest_object.get("targets"))
+    if not isinstance(raw_target_roster, list):
+        return "UNVERIFIED", None, None
+    target_roster = cast(list[Any], raw_target_roster)
+    target_numbers: list[int] = []
+    for target in target_roster:
+        if not isinstance(target, dict):
+            return "UNVERIFIED", None, len(target_roster)
+        target_object = cast(dict[str, Any], target)
+        draw_number = _manifest_draw_number(target_object.get("draw_number"))
+        if draw_number is None:
+            return "UNVERIFIED", None, len(target_roster)
+        target_numbers.append(draw_number)
+    if len(target_numbers) != len(set(target_numbers)):
+        return "MISMATCH", set(target_numbers), len(target_roster)
+    return "VERIFIED", set(target_numbers), len(target_roster)
+
+
+def inspect_held_version_evidence(
+    connection: sqlite3.Connection,
+    hold: ActivatedHold,
+    status_diagnostic: HeldVersionDiagnostic,
+) -> HeldVersionEvidenceDiagnostic:
+    """Summarize Run links, data identity, manifest coverage, and explicit reasons."""
+    try:
+        rows = connection.execute(
+            """
+            SELECT c.cell_identity, c.dataset_identity, c.target_draw_id,
+                   c.execution_status, c.payload_json, rc.run_id, r.manifest_json
+            FROM replay_backfill_cells AS c
+            LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+            LEFT JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
+            WHERE c.lottery_type = ?
+              AND c.strategy_id = ?
+              AND c.strategy_version = ?
+              AND c.execution_version = ?
+            ORDER BY c.cell_identity, rc.run_id
+            """,
+            hold,
+        ).fetchall()
+    except sqlite3.Error:
+        return _unverified_held_version_evidence(
+            hold, status_diagnostic.total_cells, "UNSUPPORTED_RUN_LINK_SCHEMA"
+        )
+
+    if not rows:
+        return HeldVersionEvidenceDiagnostic(
+            hold=hold,
+            cell_count=0,
+            dataset_count=0,
+            dataset_fingerprint=None,
+            run_ids=(),
+            missing_run_link_cells=0,
+            multiple_run_link_cells=0,
+            missing_run_rows=0,
+            invalid_target_ids=0,
+            duplicate_numeric_target_ids=0,
+            manifest_binding="UNVERIFIED",
+            roster_target_count=0,
+            same_run_coverage="NO_DATA",
+            status_reason="UNKNOWN",
+            reason_cells=0,
+            unknown_reason_cells=0,
+            evidence_state="UNVERIFIED_NO_DATA",
+        )
+
+    cells: dict[str, tuple[str, str, str, object]] = {}
+    links_by_cell: dict[str, set[str]] = {}
+    manifests_by_run: dict[str, set[str | None]] = {}
+    dataset_identities: set[str] = set()
+    invalid_dataset_identity = False
+    for cell_id, dataset_identity, target_draw_id, status, payload, run_id, manifest_json in rows:
+        identity = str(cell_id)
+        cell = (str(target_draw_id), str(status), str(dataset_identity), payload)
+        existing = cells.get(identity)
+        if existing is not None and existing != cell:
+            return _unverified_held_version_evidence(
+                hold, status_diagnostic.total_cells, "INCONSISTENT_CELL_ROWS"
+            )
+        cells[identity] = cell
+        if isinstance(dataset_identity, str) and dataset_identity:
+            dataset_identities.add(dataset_identity)
+        else:
+            invalid_dataset_identity = True
+        links = links_by_cell.setdefault(identity, set())
+        if isinstance(run_id, str) and run_id:
+            links.add(run_id)
+            manifests_by_run.setdefault(run_id, set()).add(
+                manifest_json if isinstance(manifest_json, str) else None
+            )
+
+    missing_run_link_cells = sum(1 for links in links_by_cell.values() if not links)
+    multiple_run_link_cells = sum(1 for links in links_by_cell.values() if len(links) > 1)
+    run_ids = tuple(sorted({run_id for links in links_by_cell.values() for run_id in links}))
+    missing_run_rows = sum(
+        1 for manifest_values in manifests_by_run.values() if manifest_values == {None}
+    )
+    manifest_conflict = any(len(values) != 1 for values in manifests_by_run.values())
+
+    raw_target_ids = [cell[0] for cell in cells.values()]
+    numeric_target_ids = [_parse_positive_ascii_draw_id(value) for value in raw_target_ids]
+    invalid_target_ids = sum(1 for value in numeric_target_ids if value is None)
+    valid_target_ids = [value for value in numeric_target_ids if value is not None]
+    duplicate_numeric_target_ids = len(valid_target_ids) - len(set(valid_target_ids))
+
+    reason_cells = 0
+    unknown_reason_cells = 0
+    not_eligible_cells = 0
+    failed_cells = 0
+    for _, status, _, payload in cells.values():
+        if status == "FAILED":
+            failed_cells += 1
+        elif status == "NOT_ELIGIBLE":
+            not_eligible_cells += 1
+            if _trusted_insufficient_history_reason(payload):
+                reason_cells += 1
+            else:
+                unknown_reason_cells += 1
+    if failed_cells:
+        status_reason = "FAILED_STATUS"
+    elif not_eligible_cells and reason_cells == not_eligible_cells:
+        status_reason = "INSUFFICIENT_HISTORY"
+    elif not_eligible_cells:
+        status_reason = "UNKNOWN"
+    elif cells:
+        status_reason = "NOT_APPLICABLE"
+    else:
+        status_reason = "UNKNOWN"
+
+    manifest_binding = "VERIFIED" if run_ids else "UNVERIFIED"
+    roster_target_count: int | None = None
+    manifest_targets: set[int] | None = None
+    for run_id in run_ids:
+        manifest_values = manifests_by_run.get(run_id, {None})
+        if len(manifest_values) != 1 or missing_run_rows:
+            manifest_binding = "UNVERIFIED"
+            continue
+        manifest_status, targets, roster_count = _manifest_evidence(
+            next(iter(manifest_values)), run_id, hold, dataset_identities
+        )
+        if manifest_status != "VERIFIED":
+            manifest_binding = manifest_status
+        if len(run_ids) == 1:
+            manifest_targets = targets
+            roster_target_count = roster_count
+
+    dataset_values = sorted(dataset_identities)
+    dataset_fingerprint = (
+        hashlib.sha256("\0".join(dataset_values).encode("utf-8")).hexdigest()[:16]
+        if dataset_values and not invalid_dataset_identity
+        else None
+    )
+    if not run_ids or missing_run_link_cells:
+        same_run_coverage = "MISSING_RUN_LINK"
+    elif multiple_run_link_cells:
+        same_run_coverage = "MULTIPLE_RUN_LINKS"
+    elif len(run_ids) != 1:
+        same_run_coverage = "CROSS_RUN"
+    elif missing_run_rows or manifest_binding == "UNVERIFIED":
+        same_run_coverage = "UNVERIFIED_RUN_MANIFEST"
+    elif manifest_binding == "MISMATCH":
+        same_run_coverage = "RUN_MANIFEST_MISMATCH"
+    elif invalid_dataset_identity or len(dataset_identities) != 1:
+        same_run_coverage = "DATASET_IDENTITY_UNVERIFIED"
+    elif invalid_target_ids:
+        same_run_coverage = "INVALID_TARGET_ID"
+    elif duplicate_numeric_target_ids:
+        same_run_coverage = "DUPLICATE_NUMERIC_TARGET_ID"
+    elif manifest_targets is None:
+        same_run_coverage = "UNVERIFIED_TARGET_ROSTER"
+    elif set(valid_target_ids) != manifest_targets:
+        same_run_coverage = "TARGET_ROSTER_MISMATCH"
+    elif manifest_binding == "VERIFIED":
+        same_run_coverage = "SINGLE_RUN_COMPLETE"
+    else:
+        same_run_coverage = "UNVERIFIED"
+
+    return HeldVersionEvidenceDiagnostic(
+        hold=hold,
+        cell_count=len(cells),
+        dataset_count=len(dataset_identities) if not invalid_dataset_identity else None,
+        dataset_fingerprint=dataset_fingerprint,
+        run_ids=run_ids,
+        missing_run_link_cells=missing_run_link_cells,
+        multiple_run_link_cells=multiple_run_link_cells,
+        missing_run_rows=missing_run_rows,
+        invalid_target_ids=invalid_target_ids,
+        duplicate_numeric_target_ids=duplicate_numeric_target_ids,
+        manifest_binding="UNVERIFIED" if manifest_conflict else manifest_binding,
+        roster_target_count=roster_target_count,
+        same_run_coverage=("UNVERIFIED_RUN_MANIFEST" if manifest_conflict else same_run_coverage),
+        status_reason=status_reason,
+        reason_cells=reason_cells,
+        unknown_reason_cells=unknown_reason_cells,
+        evidence_state=(
+            "RUN_COVERAGE_VERIFIED" if same_run_coverage == "SINGLE_RUN_COMPLETE" else "UNVERIFIED"
+        ),
+    )
+
+
 def format_held_version_diagnostics(
     diagnostics: Sequence[HeldVersionDiagnostic],
 ) -> list[str]:
@@ -166,6 +500,55 @@ def format_held_version_diagnostics(
         f"other={item.other_status_cells}"
         for item in diagnostics
     ]
+
+
+def _safe_run_id(run_id: str) -> str:
+    if (
+        run_id
+        and len(run_id) <= 96
+        and run_id.isascii()
+        and all(character.isalnum() or character in "._:-" for character in run_id)
+    ):
+        return run_id
+    return "opaque-" + hashlib.sha256(run_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def format_held_version_evidence_diagnostics(
+    diagnostics: Sequence[HeldVersionEvidenceDiagnostic],
+) -> list[str]:
+    """Return aggregate Run evidence without cell, score, or target-level detail."""
+
+    def value_or_unknown(value: int | None) -> str:
+        return "UNKNOWN" if value is None else str(value)
+
+    lines: list[str] = []
+    for item in diagnostics:
+        run_ids = (
+            "UNKNOWN"
+            if item.run_ids is None
+            else ",".join(_safe_run_id(run_id) for run_id in item.run_ids) or "NONE"
+        )
+        dataset_fingerprint = item.dataset_fingerprint or "UNKNOWN"
+        lines.append(
+            f"HOLD_EVIDENCE {'|'.join(item.hold)} "
+            f"cells={value_or_unknown(item.cell_count)} "
+            f"datasets={value_or_unknown(item.dataset_count)} "
+            f"dataset_fingerprint={dataset_fingerprint} "
+            f"runs={run_ids} "
+            f"missing_run_links={value_or_unknown(item.missing_run_link_cells)} "
+            f"multiple_run_link_cells={value_or_unknown(item.multiple_run_link_cells)} "
+            f"missing_run_rows={value_or_unknown(item.missing_run_rows)} "
+            f"invalid_target_ids={value_or_unknown(item.invalid_target_ids)} "
+            f"duplicate_numeric_targets={value_or_unknown(item.duplicate_numeric_target_ids)} "
+            f"manifest={item.manifest_binding} "
+            f"roster_targets={value_or_unknown(item.roster_target_count)} "
+            f"single_run_coverage={item.same_run_coverage} "
+            f"status_reason={item.status_reason} "
+            f"reason_cells={value_or_unknown(item.reason_cells)} "
+            f"unknown_reason_cells={value_or_unknown(item.unknown_reason_cells)} "
+            f"evidence={item.evidence_state}"
+        )
+    return lines
 
 
 @dataclass(frozen=True)
@@ -332,14 +715,60 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                     try:
                         with closing(hooks.readonly(source)) as connection:
                             connection.execute("BEGIN")
-                            diagnostics = [
-                                inspect_held_version_completeness(connection, hold)
-                                for hold in holds
-                            ]
-                        hold_lines.extend(format_held_version_diagnostics(diagnostics))
+                            diagnostics: list[HeldVersionDiagnostic] = []
+                            evidence_diagnostics: list[HeldVersionEvidenceDiagnostic] = []
+                            for hold in holds:
+                                diagnostic = inspect_held_version_completeness(connection, hold)
+                                diagnostics.append(diagnostic)
+                                try:
+                                    evidence_diagnostics.append(
+                                        inspect_held_version_evidence(connection, hold, diagnostic)
+                                    )
+                                except Exception:
+                                    evidence_diagnostics.append(
+                                        _unverified_held_version_evidence(
+                                            hold,
+                                            diagnostic.total_cells,
+                                            "UNVERIFIED_EVIDENCE_READ",
+                                        )
+                                    )
+                            hold_lines.extend(format_held_version_diagnostics(diagnostics))
+                            hold_lines.extend(
+                                format_held_version_evidence_diagnostics(evidence_diagnostics)
+                            )
                     except Exception as diag_exc:
                         detail = " ".join(str(diag_exc).splitlines()) or type(diag_exc).__name__
                         hold_lines.append(f"HOLD_DETAIL unavailable: {detail}")
+                        hold_lines.extend(
+                            format_held_version_evidence_diagnostics(
+                                [
+                                    _unverified_held_version_evidence(
+                                        hold, None, "UNVERIFIED_EVIDENCE_READ"
+                                    )
+                                    for hold in holds
+                                ]
+                            )
+                        )
+                else:
+                    try:
+                        with closing(hooks.readonly(source)) as connection:
+                            connection.execute("BEGIN")
+                            unsupported_schema_evidence = [
+                                _unverified_held_version_evidence(
+                                    hold,
+                                    inspect_held_version_completeness(connection, hold).total_cells,
+                                    "UNVERIFIED_STAGE_SCHEMA",
+                                )
+                                for hold in holds
+                            ]
+                    except Exception:
+                        unsupported_schema_evidence = [
+                            _unverified_held_version_evidence(hold, None, "UNVERIFIED_STAGE_SCHEMA")
+                            for hold in holds
+                        ]
+                    hold_lines.extend(
+                        format_held_version_evidence_diagnostics(unsupported_schema_evidence)
+                    )
                 checks.append(
                     _Check(
                         "activated cohort holds",

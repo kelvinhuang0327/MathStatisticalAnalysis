@@ -16,7 +16,12 @@ from contextlib import contextmanager
 from datetime import date
 from typing import TYPE_CHECKING, Any, cast
 
-from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    SelectionBoundProjection,
+    draw_upper_bound,
+    selection_upper_bound,
+)
 from lottolab.application.replay_official_ranking import ranking_target_sort_key
 from lottolab.domain.historical_replay import (
     SourceHistoryProvenanceStatus,
@@ -48,7 +53,11 @@ def _as_json_object(value: object) -> JsonObject | None:
 
 @contextmanager
 def official_ranking_data(
-    store: SQLiteBackfillStore, lottery_type: str, window: str = "FULL"
+    store: SQLiteBackfillStore,
+    lottery_type: str,
+    window: str = "FULL",
+    *,
+    selection_projection: SelectionBoundProjection | None = None,
 ) -> Generator[tuple[list[JsonObject], Generator[JsonObject]]]:
     """Retain the legacy two-value ranking-data view for existing callers.
 
@@ -56,13 +65,22 @@ def official_ranking_data(
     lineage is present and validated rather than inferred from these rows.
     """
     with _official_ranking_snapshot(
-        store, lottery_type, window, include_execution_lineage=False
+        store,
+        lottery_type,
+        window,
+        include_execution_lineage=False,
+        selection_projection=selection_projection,
     ) as (targets, cells, _lineage_resolutions):
         yield targets, cells
 
+
 @contextmanager
 def official_ranking_snapshot(
-    store: SQLiteBackfillStore, lottery_type: str, window: str = "FULL"
+    store: SQLiteBackfillStore,
+    lottery_type: str,
+    window: str = "FULL",
+    *,
+    selection_projection: SelectionBoundProjection | None = None,
 ) -> Generator[
     tuple[
         list[JsonObject],
@@ -78,11 +96,16 @@ def official_ranking_snapshot(
     execution-lineage schema raises instead of returning a permissive result.
     """
     with _official_ranking_snapshot(
-        store, lottery_type, window, include_execution_lineage=True
+        store,
+        lottery_type,
+        window,
+        include_execution_lineage=True,
+        selection_projection=selection_projection,
     ) as (targets, cells, lineage_resolutions):
         if lineage_resolutions is None:
             raise RuntimeError("execution lineage snapshot was not resolved")
         yield targets, cells, lineage_resolutions
+
 
 @contextmanager
 def _official_ranking_snapshot(
@@ -91,6 +114,7 @@ def _official_ranking_snapshot(
     window: str,
     *,
     include_execution_lineage: bool,
+    selection_projection: object | None = None,
 ) -> Generator[
     tuple[
         list[JsonObject],
@@ -102,15 +126,32 @@ def _official_ranking_snapshot(
     window_sizes = {"FULL": None, "RECENT_750": 750, "RECENT_300": 300, "RECENT_50": 50}
     if window not in window_sizes:
         raise ValueError("unsupported ranking window")
+    try:
+        read_mode = DrawReadMode(getattr(store, "ranking_read_mode", None))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("unsupported ranking read mode") from exc
+    if read_mode not in (DrawReadMode.EXPERIMENT, DrawReadMode.STANDARD):
+        raise ValueError("ranking cannot use promotion read mode")
+    if selection_projection is not None:
+        if read_mode is not DrawReadMode.EXPERIMENT:
+            raise ValueError("selection projection requires experiment read mode")
+        if not isinstance(selection_projection, SelectionBoundProjection):
+            raise ValueError("selection projection is invalid")
+        projection = selection_projection
+        upper_bound = projection.verified_upper_bound(lottery_type)
+        configured_upper_bound = selection_upper_bound(lottery_type)
+        if upper_bound != configured_upper_bound:
+            raise ValueError("selection projection upper bound conflicts with selection end")
+    else:
+        upper_bound = (
+            draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+            if read_mode is DrawReadMode.EXPERIMENT
+            else None
+        )
     with store.read_connection() as connection:
         connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("BEGIN")
         try:
-            upper_bound = (
-                draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
-                if store.ranking_read_mode is DrawReadMode.EXPERIMENT
-                else None
-            )
             safe_run_ids: set[str] | None = None
             if upper_bound is not None:
                 # Check identities inside SQLite before fetching a manifest:
@@ -160,9 +201,7 @@ def _official_ranking_snapshot(
                 "FROM replay_backfill_strategy_inventory WHERE lottery_type=?",
                 (lottery_type,),
             ):
-                inventory_identities.setdefault(run_id, set()).add(
-                    (strategy_id, strategy_version)
-                )
+                inventory_identities.setdefault(run_id, set()).add((strategy_id, strategy_version))
 
             def matrix_error(run_id: str, reason: str) -> None:
                 errors = manifest_matrix_errors.setdefault(run_id, [])
@@ -191,9 +230,7 @@ def _official_ranking_snapshot(
                     run_expected_cells[run_id] = stored_expected_cells
                     manifest_scoring_metadata[run_id] = {
                         "manifest_rule": manifest.get("rule"),
-                        "manifest_rule_boundary_exclusive": manifest.get(
-                            "rule_boundary_exclusive"
-                        ),
+                        "manifest_rule_boundary_exclusive": manifest.get("rule_boundary_exclusive"),
                         "manifest_scorer_identity": manifest.get("scorer_sha256"),
                         "manifest_prize_rule_version": manifest.get("prize_rule_version"),
                     }
@@ -236,8 +273,7 @@ def _official_ranking_snapshot(
                             ]
                             if (
                                 len(listed) != len(set(v for v in listed if isinstance(v, str)))
-                                or set(v for v in listed if isinstance(v, str))
-                                != set(valid_ids)
+                                or set(v for v in listed if isinstance(v, str)) != set(valid_ids)
                                 or any(
                                     not isinstance(t, dict)
                                     or not isinstance(cast(JsonObject, t).get("draw_date"), str)
@@ -386,17 +422,15 @@ def _official_ranking_snapshot(
                                 and special_items[0] not in main_items
                             )
                         else:
-                            valid = (
-                                valid and len(special_items) == 1 and 1 <= special_items[0] <= 8
-                            )
+                            valid = valid and len(special_items) == 1 and 1 <= special_items[0] <= 8
                         if "main_numbers" in manifest_target:
                             valid = valid and sorted(manifest_target["main_numbers"]) == sorted(
                                 main_items
                             )
                         if "special_numbers" in manifest_target:
-                            valid = valid and sorted(
-                                manifest_target["special_numbers"]
-                            ) == sorted(special_items)
+                            valid = valid and sorted(manifest_target["special_numbers"]) == sorted(
+                                special_items
+                            )
                         if "source_identity" in manifest_target:
                             valid = (
                                 valid
@@ -470,8 +504,7 @@ def _official_ranking_snapshot(
                     target["target_draw_id"]
                 )
             target_ids_by_run = {
-                run_id: tuple(target_ids)
-                for run_id, target_ids in target_ids_by_run_lists.items()
+                run_id: tuple(target_ids) for run_id, target_ids in target_ids_by_run_lists.items()
             }
 
             del source, manifest_targets, manifest_dates
@@ -506,15 +539,11 @@ def _official_ranking_snapshot(
 
                 def source_history_provenance(payload_json: object) -> str:
                     try:
-                        return source_history_provenance_value(
-                            json.loads(cast(str, payload_json))
-                        )
+                        return source_history_provenance_value(json.loads(cast(str, payload_json)))
                     except (ValueError, TypeError, AttributeError):
                         return SourceHistoryProvenanceStatus.UNKNOWN.value
 
-                def emit_joined_cells(
-                    cursor: sqlite3.Cursor, run_id: str
-                ) -> Generator[JsonObject]:
+                def emit_joined_cells(cursor: sqlite3.Cursor, run_id: str) -> Generator[JsonObject]:
                     def finish(cell: JsonObject, saved: list[tuple[object, ...]]) -> JsonObject:
                         try:
                             payload_value = json.loads(cell.pop("payload_json"))
@@ -525,15 +554,9 @@ def _official_ranking_snapshot(
                             cell["source_history_provenance_status"] = (
                                 source_history_provenance_value(payload_fields)
                             )
-                            expected: object = payload_fields.get(
-                                "expected_native_ticket_count"
-                            )
-                            cell["payload_winning_present"] = (
-                                "winning_numbers" in payload_fields
-                            )
-                            cell["payload_winning_numbers"] = payload_fields.get(
-                                "winning_numbers"
-                            )
+                            expected: object = payload_fields.get("expected_native_ticket_count")
+                            cell["payload_winning_present"] = "winning_numbers" in payload_fields
+                            cell["payload_winning_numbers"] = payload_fields.get("winning_numbers")
                             details = saved_ticket_group_details(
                                 cast(JsonObject, payload_fields),
                                 saved,
@@ -627,9 +650,7 @@ def _official_ranking_snapshot(
                     }
                     for cell_id in cell_id_chunk:
                         row = rows_by_cell[cell_id]
-                        item: JsonObject = dict(
-                            zip(columns, row[: len(columns)], strict=True)
-                        )
+                        item: JsonObject = dict(zip(columns, row[: len(columns)], strict=True))
                         item.update(
                             {
                                 "run_id": "UNLINKED",
@@ -639,8 +660,8 @@ def _official_ranking_snapshot(
                                 "ranking_window_included": True,
                             }
                         )
-                        item["source_history_provenance_status"] = (
-                            source_history_provenance(row[len(columns)])
+                        item["source_history_provenance_status"] = source_history_provenance(
+                            row[len(columns)]
                         )
                         yield item
 
@@ -656,7 +677,8 @@ def _official_ranking_snapshot(
                         "c.execution_version,c.dataset_identity,c.target_draw_id "
                         "FROM replay_backfill_run_cells rc "
                         "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-                        "WHERE rc.run_id=? AND c.lottery_type=?" + cell_bound
+                        "WHERE rc.run_id=? AND c.lottery_type=?"
+                        + cell_bound
                         + " ORDER BY rc.cell_identity",
                         (run_id, *cell_parameters),
                     )
@@ -692,9 +714,7 @@ def _official_ranking_snapshot(
                             + " ORDER BY c.cell_identity",
                             (run_id, *cell_id_chunk, *cell_parameters[1:]),
                         ):
-                            item: JsonObject = dict(
-                                zip(columns, row[: len(columns)], strict=True)
-                            )
+                            item: JsonObject = dict(zip(columns, row[: len(columns)], strict=True))
                             item.update(
                                 {
                                     "scope_status": scope_status_by_cell[str(row[0])],
@@ -711,16 +731,14 @@ def _official_ranking_snapshot(
                                         payload is not None and "winning_numbers" in payload
                                     )
                                     item["payload_winning_numbers"] = (
-                                        None
-                                        if payload is None
-                                        else payload.get("winning_numbers")
+                                        None if payload is None else payload.get("winning_numbers")
                                     )
                                 except (ValueError, TypeError, AttributeError):
                                     item["payload_winning_present"] = False
                                     item["payload_winning_numbers"] = None
                             item.update(manifest_scoring_metadata.get(run_id, {}))
-                            item["source_history_provenance_status"] = (
-                                source_history_provenance(row[len(columns)])
+                            item["source_history_provenance_status"] = source_history_provenance(
+                                row[len(columns)]
                             )
                             yield item
                     for strategy, version, execution, dataset in sorted(expected_identities):
@@ -731,9 +749,7 @@ def _official_ranking_snapshot(
                             ),
                             "run_id": run_id,
                             "scope_status": (
-                                "WINDOW_UNDETERMINED"
-                                if run_id in unresolved_runs
-                                else "MANIFEST"
+                                "WINDOW_UNDETERMINED" if run_id in unresolved_runs else "MANIFEST"
                             ),
                             "strategy_id": strategy,
                             "strategy_version": version,

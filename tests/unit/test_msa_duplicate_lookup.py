@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Sequence
 from datetime import datetime
@@ -16,6 +17,127 @@ from tools import msa_duplicate_lookup as lookup
 _NOW = datetime(2026, 12, 15, 12, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
+def _git_env(**overrides: str) -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment.update(overrides)
+    return environment
+
+
+def _git(repo: Path, *arguments: str, environment: dict[str, str] | None = None) -> str:
+    result = subprocess.run(
+        ["git", *arguments],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment or _git_env(),
+    )
+    return result.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True)
+    subprocess.run(
+        ["git", "init", "--quiet", "--initial-branch=main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+    )
+    _git(repo, "config", "user.name", "Temporary Test")
+    _git(repo, "config", "user.email", "temporary@example.invalid")
+    (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    _git(repo, "add", "seed.txt")
+    _git(
+        repo,
+        "commit",
+        "--quiet",
+        "-m",
+        "seed",
+        environment=_git_env(
+            GIT_AUTHOR_DATE="2026-12-10T00:00:00+08:00",
+            GIT_COMMITTER_DATE="2026-12-10T00:00:00+08:00",
+        ),
+    )
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
+def _set_merge_history(repo: Path, *, unique_topic_commit: bool) -> None:
+    initial = _git(repo, "rev-parse", "HEAD")
+    if unique_topic_commit:
+        _git(repo, "switch", "--quiet", "-c", "topic")
+        (repo / "topic.txt").write_text("topic\n", encoding="utf-8")
+        _git(repo, "add", "topic.txt")
+        _git(
+            repo,
+            "commit",
+            "--quiet",
+            "-m",
+            "topic commit",
+            environment=_git_env(
+                GIT_AUTHOR_DATE="2026-12-15T10:30:00+08:00",
+                GIT_COMMITTER_DATE="2026-12-15T10:30:00+08:00",
+            ),
+        )
+        topic_tip = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "switch", "--quiet", "main")
+        _git(
+            repo,
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "topic",
+            environment=_git_env(
+                GIT_AUTHOR_DATE="2026-12-15T11:00:00+08:00",
+                GIT_COMMITTER_DATE="2026-12-15T11:00:00+08:00",
+            ),
+        )
+        main_tip = _git(repo, "rev-parse", "HEAD")
+    else:
+        _git(repo, "branch", "topic", initial)
+        (repo / "main-only.txt").write_text("main\n", encoding="utf-8")
+        _git(repo, "add", "main-only.txt")
+        _git(
+            repo,
+            "commit",
+            "--quiet",
+            "-m",
+            "main only",
+            environment=_git_env(
+                GIT_AUTHOR_DATE="2026-12-15T10:30:00+08:00",
+                GIT_COMMITTER_DATE="2026-12-15T10:30:00+08:00",
+            ),
+        )
+        first_parent = _git(repo, "rev-parse", "HEAD")
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        main_tip = _git(
+            repo,
+            "commit-tree",
+            tree,
+            "-p",
+            first_parent,
+            "-p",
+            initial,
+            "-m",
+            "empty topic merge",
+            environment=_git_env(
+                GIT_AUTHOR_NAME="Temporary Test",
+                GIT_AUTHOR_EMAIL="temporary@example.invalid",
+                GIT_COMMITTER_NAME="Temporary Test",
+                GIT_COMMITTER_EMAIL="temporary@example.invalid",
+                GIT_AUTHOR_DATE="2026-12-15T11:00:00+08:00",
+                GIT_COMMITTER_DATE="2026-12-15T11:00:00+08:00",
+            ),
+        )
+        topic_tip = initial
+    _git(repo, "update-ref", "refs/remotes/origin/codex/topic", topic_tip)
+    _git(repo, "update-ref", "refs/remotes/origin/main", main_tip)
+
+
 class FakeRunner:
     def __init__(
         self,
@@ -23,10 +145,12 @@ class FakeRunner:
         *,
         pull_requests: list[dict[str, object]],
         fail_gh: bool = False,
+        raw_stdout: str | None = None,
     ) -> None:
         self.repo = repo
         self.pull_requests = pull_requests
         self.fail_gh = fail_gh
+        self.raw_stdout = raw_stdout
         self.calls: list[list[str]] = []
 
     def __call__(
@@ -43,16 +167,16 @@ class FakeRunner:
         if arguments[:3] == ["gh", "pr", "list"]:
             if self.fail_gh:
                 return subprocess.CompletedProcess(arguments, 1, "", "network unavailable")
-            return subprocess.CompletedProcess(
-                arguments, 0, json.dumps(self.pull_requests), ""
-            )
+            if self.raw_stdout is not None:
+                return subprocess.CompletedProcess(arguments, 0, self.raw_stdout, "")
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(self.pull_requests), "")
         if arguments[:3] == ["gh", "pr", "view"]:
             if self.fail_gh:
                 return subprocess.CompletedProcess(arguments, 1, "", "network unavailable")
+            if self.raw_stdout is not None:
+                return subprocess.CompletedProcess(arguments, 0, self.raw_stdout, "")
             matching = [
-                item
-                for item in self.pull_requests
-                if item.get("number") == int(arguments[3])
+                item for item in self.pull_requests if item.get("number") == int(arguments[3])
             ]
             if not matching:
                 return subprocess.CompletedProcess(arguments, 1, "", "HTTP 404")
@@ -80,7 +204,7 @@ def _pr(
 
 def _make_guard(tmp_path: Path, date_dir: str) -> tuple[Path, Path]:
     repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    _init_git_repo(repo)
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     guard = repo / ".task-data" / "_scratch" / date_dir / "branch-codex__ag1-agents-pr-ownership"
@@ -102,7 +226,7 @@ def _make_guard(tmp_path: Path, date_dir: str) -> tuple[Path, Path]:
 
 def _make_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    _init_git_repo(repo)
     (tmp_path / "worktree").mkdir()
     return repo
 
@@ -139,8 +263,34 @@ def _make_continuation_node(
         encoding="utf-8",
     )
     if released:
-        (guard / "RELEASED").write_text('{"reason":"test"}\n', encoding="utf-8")
+        (guard / "RELEASED").write_text(
+            json.dumps(
+                {
+                    "released_at": "2026-12-15T10:01:00+08:00",
+                    "code": code,
+                    "reason": "test release",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
     return guard
+
+
+def _write_done(guard: Path, *, result: str = "932") -> None:
+    code = json.loads((guard / "owner.json").read_text(encoding="utf-8"))["code"]
+    (guard / "DONE").write_text(
+        json.dumps(
+            {
+                "finished_at": "2026-12-15T11:00:00+08:00",
+                "code": code,
+                "result": result,
+                "reason": "completed",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def _tree_snapshot(root: Path) -> tuple[list[str], dict[str, bytes]]:
@@ -309,13 +459,16 @@ def test_continuations_reads_compact_and_dashed_roots_without_writes_or_network(
     fake = FakeRunner(repo, pull_requests=[], fail_gh=True)
     before = _tree_snapshot(root)
 
-    assert lookup.run(
-        str(start),
-        tmp_path / "worktree",
-        fake,
-        continuations=True,
-        now=_NOW,
-    ) == 0
+    assert (
+        lookup.run(
+            str(start),
+            tmp_path / "worktree",
+            fake,
+            continuations=True,
+            now=_NOW,
+        )
+        == 0
+    )
 
     output = capsys.readouterr().out
     assert "起點：I1 @ 2026-12-15T10:00:00+08:00" in output
@@ -355,9 +508,7 @@ def test_continuations_reports_multiple_children_and_released_markers(
     )
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
-    ) == 0
+    assert lookup.run(str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
 
     output = capsys.readouterr().out
     assert "起點：I1R @" in output
@@ -379,9 +530,7 @@ def test_continuations_marks_duplicate_codes_and_missing_owner_unknown(
     missing.mkdir()
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
-    ) == 0
+    assert lookup.run(str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
 
     output = capsys.readouterr().out
     assert "資料狀態：UNKNOWN" in output
@@ -408,13 +557,16 @@ def test_continuations_does_not_read_out_of_window_parent(
     )
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(repo / ".task-data" / "_scratch" / "run-guard-20261215" / "I1R"),
-        tmp_path / "worktree",
-        fake,
-        continuations=True,
-        now=_NOW,
-    ) == 0
+    assert (
+        lookup.run(
+            str(repo / ".task-data" / "_scratch" / "run-guard-20261215" / "I1R"),
+            tmp_path / "worktree",
+            fake,
+            continuations=True,
+            now=_NOW,
+        )
+        == 0
+    )
 
     output = capsys.readouterr().out
     assert "parent OLD not found within the 7-day window" in output
@@ -443,9 +595,7 @@ def test_continuations_rejects_symlink_and_oversized_owner_files(
     )
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
-    ) == 0
+    assert lookup.run(str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
 
     output = capsys.readouterr().out
     assert "資料狀態：UNKNOWN" in output
@@ -472,9 +622,7 @@ def test_continuations_detects_cycles_from_explicit_edges(
     )
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(first), tmp_path / "worktree", fake, continuations=True, now=_NOW
-    ) == 0
+    assert lookup.run(str(first), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
 
     output = capsys.readouterr().out
     assert "continuation cycle detected" in output
@@ -505,11 +653,276 @@ def test_continuations_validates_shared_component_claim_copies(
     (claim / "owner.json").write_bytes((child / "owner.json").read_bytes())
     fake = FakeRunner(repo, pull_requests=[])
 
-    assert lookup.run(
-        str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW
-    ) == 0
+    assert lookup.run(str(start), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
 
     output = capsys.readouterr().out
     assert "I1R @" in output
     assert "資料狀態：KNOWN" in output
     assert not any(call[0] == "gh" for call in fake.calls)
+
+
+@pytest.mark.parametrize(
+    "owner_text",
+    [
+        '{"code":"first","code":"second","created_at":"2026-12-15T10:00:00+08:00",'
+        '"branch":"codex/unsafe","pr":725,"goal":"strict"}',
+        '{"code":"I1","created_at":"2026-12-15T10:00:00+08:00",'
+        '"branch":"codex/i1","pr":725,"goal":"strict",'
+        '"nested":{"x":1,"\\u0078":2}}',
+    ],
+)
+def test_single_lookup_rejects_top_level_and_nested_duplicate_owner_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], owner_text: str
+) -> None:
+    repo, guard = _make_guard(tmp_path, "run-guard-20261215")
+    (guard / "owner.json").write_text(owner_text, encoding="utf-8")
+    fake = FakeRunner(repo, pull_requests=[_pr()])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake) == 0
+
+    output = capsys.readouterr().out
+    assert "owner.json contains duplicate JSON keys" in output
+    assert "本機完成狀態：UNKNOWN" in output
+    assert "本機 owner.json 欄位：" in output
+    assert "pr=UNKNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        (b"\xff\xfe", "owner.json is not valid UTF-8"),
+        (b"[]", "owner.json must be a JSON object"),
+        (b'{"branch":"x","value":NaN}', "owner.json contains non-standard JSON constants"),
+    ],
+)
+def test_single_lookup_reports_fixed_owner_json_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    payload: bytes,
+    error: str,
+) -> None:
+    repo, guard = _make_guard(tmp_path, "run-guard-20261215")
+    (guard / "owner.json").write_bytes(payload)
+    fake = FakeRunner(repo, pull_requests=[_pr()])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake) == 0
+
+    output = capsys.readouterr().out
+    assert error in output
+    assert "本機完成狀態：UNKNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_owner_read_detects_change_during_descriptor_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, guard = _make_guard(tmp_path, "run-guard-20261215")
+    original_read = os.read
+    changed = False
+
+    def mutate_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal changed
+        data = original_read(descriptor, size)
+        if data and not changed:
+            changed = True
+            with (guard / "owner.json").open("ab") as owner_file:
+                owner_file.write(b" ")
+        return data
+
+    monkeypatch.setattr(lookup.os, "read", mutate_after_read)
+    fake = FakeRunner(repo, pull_requests=[_pr()])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake) == 0
+
+    output = capsys.readouterr().out
+    assert "owner.json changed while it was being read" in output
+    assert "本機完成狀態：UNKNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '[{"number":1,"number":2}]',
+        '[{"nested":{"key":1,"key":2}}]',
+        '[{"number":NaN}]',
+    ],
+)
+def test_github_json_parser_rejects_duplicate_keys_and_nonstandard_constants(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    payload: str,
+) -> None:
+    repo, guard = _make_guard(tmp_path, "run-guard-20261215")
+    fake = FakeRunner(repo, pull_requests=[], raw_stdout=payload)
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake) == 0
+
+    output = capsys.readouterr().out
+    assert "PR 狀態：UNKNOWN" in output
+    assert "gh returned JSON" in output
+
+
+def test_github_pr_view_rejects_duplicate_json_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, guard = _make_guard(tmp_path, "run-guard-20261215")
+    owner_path = guard / "owner.json"
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    owner["pr"] = 725
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+    fake = FakeRunner(
+        repo,
+        pull_requests=[],
+        raw_stdout='{"number":725,"number":726,"headRefName":"codex/ag1-agents-pr-ownership"}',
+    )
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake) == 0
+
+    output = capsys.readouterr().out
+    assert "PR 狀態：UNKNOWN（gh returned JSON with duplicate keys）" in output
+
+
+def test_continuations_reports_explicit_done_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    guard = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    _write_done(guard)
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert "completion=DONE(explicit, result=932)" in output
+    assert "資料狀態：KNOWN" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+@pytest.mark.parametrize("marker_kind", ["duplicate", "symlink"])
+def test_continuations_marks_corrupt_or_symlink_done_as_unknown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], marker_kind: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    guard = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    done = guard / "DONE"
+    if marker_kind == "duplicate":
+        done.write_text(
+            '{"finished_at":"2026-12-15T11:00:00+08:00",'
+            '"finished_at":"2026-12-15T11:01:00+08:00","code":"I1",'
+            '"result":"932","reason":"completed"}',
+            encoding="utf-8",
+        )
+    else:
+        target = tmp_path / "outside-done.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "finished_at": "2026-12-15T11:00:00+08:00",
+                    "code": "I1",
+                    "result": "932",
+                    "reason": "completed",
+                }
+            ),
+            encoding="utf-8",
+        )
+        done.symlink_to(target)
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert "completion=UNKNOWN" in output
+    assert "資料狀態：UNKNOWN" in output
+    if marker_kind == "duplicate":
+        assert "DONE contains duplicate JSON keys" in output
+    else:
+        assert "DONE cannot be opened safely" in output
+
+
+@pytest.mark.parametrize(
+    ("unique_topic_commit", "expected"), [(True, "DONE(inferred_merged)"), (False, "ACTIVE")]
+)
+def test_continuations_infers_only_merge_with_unique_second_parent_commit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    unique_topic_commit: bool,
+    expected: str,
+) -> None:
+    repo = _make_repo(tmp_path)
+    _set_merge_history(repo, unique_topic_commit=unique_topic_commit)
+    guard = _make_continuation_node(
+        repo,
+        "run-guard-20261215",
+        "I1",
+        branch="codex/topic",
+        created_at="2026-12-15T10:00:00+08:00",
+    )
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert f"completion={expected}" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_released_and_done_markers_conflict_conservatively(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    guard = _make_continuation_node(repo, "run-guard-20261215", "I1", released=True)
+    _write_done(guard)
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert "completion=UNKNOWN" in output
+    assert "RELEASED and DONE markers conflict" in output
+    assert "資料狀態：UNKNOWN" in output
+
+
+def test_continuation_chain_displays_done_and_active_nodes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    child = _make_continuation_node(
+        repo,
+        "run-guard-20261214",
+        "I1R",
+        continued_from="I1",
+    )
+    _write_done(parent, result="932")
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(child), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert "I1 @ 2026-12-15T10:00:00+08:00" in output
+    assert "completion=DONE(explicit, result=932)" in output
+    assert "I1R @ 2026-12-15T10:00:00+08:00" in output
+    assert "completion=ACTIVE" in output
+    assert not any(call[0] == "gh" for call in fake.calls)
+
+
+def test_continuations_ignores_msa_guard_attempts_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _make_repo(tmp_path)
+    guard = _make_continuation_node(repo, "run-guard-20261215", "I1")
+    attempts = repo / ".task-data" / "_scratch" / "msa-guard-attempts"
+    attempts.mkdir(parents=True)
+    (attempts / "corrupt.jsonl").write_bytes(b"not json\xff")
+    fake = FakeRunner(repo, pull_requests=[])
+
+    assert lookup.run(str(guard), tmp_path / "worktree", fake, continuations=True, now=_NOW) == 0
+
+    output = capsys.readouterr().out
+    assert "completion=ACTIVE" in output
+    assert "資料狀態：KNOWN" in output
+    assert "msa-guard-attempts" not in output

@@ -5,11 +5,20 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
+
+if __package__:
+    from . import msa_delete
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools import msa_delete
 
 
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -24,9 +33,7 @@ def find_main_checkout(script_path: Path | None = None) -> Path:
     """Find the primary worktree by following this checkout's common Git dir."""
     script = (script_path or Path(__file__)).resolve()
     repo_hint = script.parent.parent if script.is_file() else script
-    common = _git(
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=repo_hint
-    )
+    common = _git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=repo_hint)
     if common.returncode != 0:
         raise ValueError(common.stderr.strip() or "cannot find the Git common dir")
     common_dir = Path(common.stdout.strip()).resolve()
@@ -67,8 +74,7 @@ def _process_kind(comm: str, command_line: str) -> str | None:
     if command_executable:
         executable_names.append(Path(command_executable[0]).name.lower())
     if any(
-        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable)
-        for executable in executable_names
+        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable) for executable in executable_names
     ):
         return "python"
     names = {Path(token).name.lower() for token in command_line.split()[:3]}
@@ -173,9 +179,7 @@ def _can_fast_forward(main_checkout: Path) -> bool:
 
 def _pending_update(main_checkout: Path) -> tuple[int, list[str]] | None:
     commit_count = int(
-        _git_output(
-            ["rev-list", "--count", "HEAD..refs/remotes/origin/main"], main_checkout
-        )
+        _git_output(["rev-list", "--count", "HEAD..refs/remotes/origin/main"], main_checkout)
     )
     if commit_count == 0:
         return None
@@ -185,9 +189,7 @@ def _pending_update(main_checkout: Path) -> tuple[int, list[str]] | None:
     return commit_count, changed_files
 
 
-def _print_pending_update(
-    pending_update: tuple[int, list[str]], stdout: TextIO
-) -> None:
+def _print_pending_update(pending_update: tuple[int, list[str]], stdout: TextIO) -> None:
     commit_count, changed_files = pending_update
     category_files: dict[str, list[str]] = {
         "src/": [],
@@ -204,8 +206,7 @@ def _print_pending_update(
         category_files[category].append(filename)
 
     print(
-        f"Pending origin/main updates: commits={commit_count} "
-        f"changed_files={len(changed_files)}",
+        f"Pending origin/main updates: commits={commit_count} changed_files={len(changed_files)}",
         file=stdout,
     )
     print("Changed files by top-level directory:", file=stdout)
@@ -236,9 +237,210 @@ def _print_pending_update(
         )
 
 
-def _confirm_idle_processes(
-    main_checkout: Path, stdin: TextIO, stdout: TextIO
-) -> bool:
+def _parse_worktrees(output: str) -> list[dict[str, str | bool]]:
+    worktrees: list[dict[str, str | bool]] = []
+    current: dict[str, str | bool] = {}
+    for line in output.splitlines():
+        if not line:
+            if current:
+                worktrees.append(current)
+                current = {}
+            continue
+        key, _, value = line.partition(" ")
+        if key == "locked":
+            current["locked"] = True
+        elif key == "prunable":
+            current["prunable"] = True
+        elif key in {"worktree", "HEAD"}:
+            current[key] = value
+    if current:
+        worktrees.append(current)
+    return worktrees
+
+
+def _protected_worktree_paths(main_checkout: Path) -> list[tuple[Path, bool]]:
+    protected_file = main_checkout / "tools" / "protected_paths.txt"
+    lines = protected_file.read_text(encoding="utf-8").splitlines()
+    scratch_root = (main_checkout / ".task-data" / "_scratch").resolve()
+    paths: list[tuple[Path, bool]] = []
+    for raw_line in lines:
+        value = raw_line.strip()
+        if not value or value.startswith("#"):
+            continue
+        path = Path(value)
+        if path.is_absolute():
+            container = path.name in {".task-data", ".worktrees"} or path.resolve() == scratch_root
+            paths.append((path, container))
+    return paths
+
+
+def _recent_merge_second_parents(main_checkout: Path) -> tuple[set[str], set[str]]:
+    main_ref = "refs/remotes/origin/main"
+    cutoff = int((datetime.now(UTC) - timedelta(days=30)).timestamp())
+    merges = _git_output(
+        ["log", "--merges", f"--since=@{cutoff}", "--format=%ct %H %P", main_ref],
+        main_checkout,
+    )
+    second_parents: set[str] = set()
+    for line in merges.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        try:
+            commit_time = int(fields[0])
+        except ValueError:
+            continue
+        if commit_time >= cutoff:
+            second_parents.add(fields[3])
+
+    first_parent_output = _git_output(["rev-list", "--first-parent", main_ref], main_checkout)
+    first_parent_chain = set(first_parent_output.splitlines())
+    return second_parents, first_parent_chain
+
+
+def _clean_worktree_status(path: Path, main_checkout: Path) -> bool:
+    result = _git(
+        [
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "-C",
+            str(path),
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ],
+        main_checkout,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"cannot inspect worktree status for {path}: {result.stderr.strip()}")
+    return not result.stdout
+
+
+def _merged_clean_worktrees(main_checkout: Path) -> list[Path]:
+    listing = _git_output(["worktree", "list", "--porcelain"], main_checkout)
+    second_parents, first_parent_chain = _recent_merge_second_parents(main_checkout)
+    protected = msa_delete.ProtectionSnapshot(
+        paths=[
+            msa_delete.ProtectedPath(path, "tools/protected_paths.txt", container)
+            for path, container in _protected_worktree_paths(main_checkout)
+        ]
+    )
+    prepared_protections = msa_delete.prepare_protected_paths(protected)
+    primary = main_checkout.resolve()
+    candidates: list[Path] = []
+    for record in _parse_worktrees(listing):
+        raw_path = record.get("worktree")
+        head = record.get("HEAD")
+        if not isinstance(raw_path, str) or not isinstance(head, str):
+            continue
+        path = Path(raw_path).resolve()
+        if path == primary:
+            continue
+        if record.get("locked") or record.get("prunable"):
+            continue
+        if head not in second_parents or head in first_parent_chain:
+            continue
+        if msa_delete.protected_overlap(path, protected, prepared_protections) is not None:
+            continue
+        if _clean_worktree_status(path, main_checkout):
+            candidates.append(path)
+    return sorted(candidates, key=str)
+
+
+def _worktree_du_bytes(path: Path) -> int | None:
+    try:
+        result = subprocess.run(
+            ["du", "-sk", str(path)],
+            cwd=path.parent,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return int(result.stdout.split(maxsplit=1)[0]) * 1024
+    except (IndexError, ValueError):
+        return None
+
+
+def _candidate_du_total(candidates: list[Path]) -> tuple[int, int]:
+    if not candidates:
+        return 0, 0
+    with ThreadPoolExecutor(max_workers=min(64, len(candidates))) as executor:
+        sizes = list(executor.map(_worktree_du_bytes, candidates))
+    known = [size for size in sizes if size is not None]
+    return sum(known), len(sizes) - len(known)
+
+
+def _write_reclaim_list(main_checkout: Path, candidates: list[Path]) -> Path:
+    reclaim_root = main_checkout / ".task-data" / "_scratch" / "post-merge-reclaim"
+    reclaim_root.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    output_dir = reclaim_root / timestamp
+    output_dir.mkdir(exist_ok=False)
+    listing = output_dir / "worktrees-delete.txt"
+    listing.write_text("".join(f"{path}\n" for path in candidates), encoding="utf-8")
+    return listing
+
+
+def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
+    candidates = _merged_clean_worktrees(main_checkout)
+    if not candidates:
+        print("Reclaim hint: candidates=0; no clean merged worktrees are eligible.", file=stdout)
+        return
+
+    total_bytes, unknown_count = _candidate_du_total(candidates)
+    listing = _write_reclaim_list(main_checkout, candidates)
+    root = main_checkout.resolve()
+    command = " ".join(
+        [
+            shlex.quote(str(root / ".venv/bin/python")),
+            "-B",
+            shlex.quote(str(root / "tools/msa_delete.py")),
+            "--execute",
+            "--from-list",
+            shlex.quote(str(listing.resolve())),
+        ]
+    )
+    print(
+        f"Reclaim hint: candidates={len(candidates)} du_total_bytes={total_bytes} "
+        f"du_unknown={unknown_count}",
+        file=stdout,
+    )
+    print(f"List: {listing.resolve()}", file=stdout)
+    print(f"Owner command: {command}", file=stdout)
+    print(
+        "msa_delete 會在 y 前重新預覽，被擋的項目會自動略過；執行期間不要合併 PR；"  # noqa: RUF001
+        "y 要在同一分頁輸入。",
+        file=stdout,
+    )
+
+
+def _safe_print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
+    try:
+        _print_reclaim_hint(main_checkout, stdout)
+    except Exception as exc:
+        print(f"WARN: reclaim hint failed: {exc}", file=sys.stderr)
+
+
+def _hint_only(main_checkout: Path | None, stdout: TextIO) -> int:
+    if main_checkout is None:
+        try:
+            main_checkout = find_main_checkout()
+        except Exception as exc:
+            print(f"WARN: reclaim hint failed: {exc}", file=sys.stderr)
+            return 0
+    _safe_print_reclaim_hint(main_checkout, stdout)
+    return 0
+
+
+def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) -> bool:
     processes = list_relevant_processes(main_checkout)
     if not processes:
         return True
@@ -276,17 +478,39 @@ def main(
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
     arguments = list(argv or ())
-    usage = "usage: msa_update_main.py [-h | --help]"
+    usage = "usage: msa_update_main.py [-h | --help] [--no-reclaim-hint | --reclaim-hint-only]"
+    no_reclaim_hint = "--no-reclaim-hint" in arguments
+    reclaim_hint_only = "--reclaim-hint-only" in arguments
     if arguments:
         if len(arguments) == 1 and arguments[0] in {"-h", "--help"}:
             print(usage, file=output_stream)
             return 0
-        print(
-            f"error: unrecognized arguments: {' '.join(arguments)}",
-            file=sys.stderr,
-        )
-        print(usage, file=sys.stderr)
-        return 2
+        unknown = [
+            argument
+            for argument in arguments
+            if argument not in {"--no-reclaim-hint", "--reclaim-hint-only"}
+        ]
+        if (
+            unknown
+            or len(arguments) != len(set(arguments))
+            or (no_reclaim_hint and reclaim_hint_only)
+        ):
+            message = (
+                f"error: unrecognized arguments: {' '.join(unknown)}"
+                if unknown
+                else "error: reclaim hint options cannot be combined or repeated"
+            )
+            print(message, file=sys.stderr)
+            print(usage, file=sys.stderr)
+            return 2
+
+    if reclaim_hint_only:
+        try:
+            main_checkout = find_main_checkout(script_path)
+        except Exception as exc:
+            print(f"WARN: reclaim hint failed: {exc}", file=sys.stderr)
+            return 0
+        return _hint_only(main_checkout, output_stream)
 
     try:
         main_checkout = find_main_checkout(script_path)
@@ -348,10 +572,11 @@ def main(
         return 1
     changed_count = len([line for line in changed.stdout.splitlines() if line])
     print(
-        f"Fast-forward complete: before={before} after={after} "
-        f"changed_files={changed_count}",
+        f"Fast-forward complete: before={before} after={after} changed_files={changed_count}",
         file=output_stream,
     )
+    if not no_reclaim_hint:
+        _safe_print_reclaim_hint(main_checkout, output_stream)
     return 0
 
 

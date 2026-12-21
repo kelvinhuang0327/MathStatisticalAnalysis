@@ -1,0 +1,274 @@
+{
+  "source_revision": "a08398010f963f21495a5ddb84315dce860e9e90",
+  "generator": "generate_family_verdict_fixtures.py",
+  "cases": [
+    {
+      "id": "layout-expectation-but-lower-observed-rate",
+      "scenario": "結構期望高於隨機，但觀測成功率低於精確期望",
+      "rows": [
+        {
+          "strategy_id": "低於期望",
+          "strategy_name": "低於期望",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.03,
+          "baseline": 0.02,
+          "success_rate": 0.01,
+          "predictive_gain": -0.02,
+          "predictive_gain_p_value": 0.8
+        }
+      ],
+      "actual": {
+        "verdict": "LAYOUT_ONLY",
+        "alpha": 0.05,
+        "ranked": 1,
+        "layout_above_random": 1,
+        "tested": 1,
+        "holm_significant": 0,
+        "bh_significant": 0,
+        "best": {
+          "strategy_id": "低於期望",
+          "strategy_name": "低於期望",
+          "ticket_count": 5,
+          "predictive_gain": -0.02,
+          "p_value": 0.8,
+          "p_holm": 0.8
+        }
+      },
+      "legacy_text": "全頁 1 組已排名，1 組可檢定（Holm 校正，α = 0.05）：沒有策略的預測增益在校正後顯著大於 0；勝過隨機票的 1 組全部來自票組排法（精確計算，不靠運氣）。"
+    },
+    {
+      "id": "positive-observed-difference-not-holm-significant",
+      "scenario": "觀測差值為正，但 Holm 不顯著",
+      "rows": [
+        {
+          "strategy_id": "正差未顯著",
+          "strategy_name": "正差未顯著",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.02,
+          "baseline": 0.02,
+          "success_rate": 0.021,
+          "predictive_gain": 0.001,
+          "predictive_gain_p_value": 0.4
+        }
+      ],
+      "actual": {
+        "verdict": "NO_EDGE",
+        "alpha": 0.05,
+        "ranked": 1,
+        "layout_above_random": 0,
+        "tested": 1,
+        "holm_significant": 0,
+        "bh_significant": 0,
+        "best": {
+          "strategy_id": "正差未顯著",
+          "strategy_name": "正差未顯著",
+          "ticket_count": 5,
+          "predictive_gain": 0.001,
+          "p_value": 0.4,
+          "p_holm": 0.4
+        }
+      },
+      "legacy_text": "全頁 1 組已排名，1 組可檢定（Holm 校正，α = 0.05）：沒有策略勝過隨機票，排法與預測都沒有。"
+    },
+    {
+      "id": "no-testable-rows-with-layout-advantage",
+      "scenario": "沒有可檢定列，但精確結構期望高於隨機",
+      "rows": [
+        {
+          "strategy_id": "只有精確期望",
+          "strategy_name": "只有精確期望",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.03,
+          "baseline": 0.02,
+          "success_rate": null,
+          "predictive_gain": null,
+          "predictive_gain_p_value": null
+        }
+      ],
+      "actual": {
+        "verdict": "LAYOUT_ONLY",
+        "alpha": 0.05,
+        "ranked": 1,
+        "layout_above_random": 1,
+        "tested": 0,
+        "holm_significant": 0,
+        "bh_significant": 0,
+        "best": null
+      },
+      "legacy_text": "全頁 1 組已排名，0 組可檢定（Holm 校正，α = 0.05）：沒有策略的預測增益在校正後顯著大於 0；勝過隨機票的 1 組全部來自票組排法（精確計算，不靠運氣）。"
+    },
+    {
+      "id": "all-identities-or-values-missing",
+      "scenario": "全缺，沒有可排名或可檢定列",
+      "rows": [
+        {
+          "strategy_id": "缺來源甲",
+          "strategy_name": "缺來源甲",
+          "ticket_count": 5,
+          "rank": null,
+          "exact_expectation": null,
+          "baseline": null,
+          "success_rate": null,
+          "predictive_gain": null,
+          "predictive_gain_p_value": null
+        },
+        {
+          "strategy_id": "缺來源乙",
+          "strategy_name": "缺來源乙",
+          "ticket_count": 5,
+          "rank": null,
+          "exact_expectation": null,
+          "baseline": null,
+          "success_rate": null,
+          "predictive_gain": null,
+          "predictive_gain_p_value": null
+        }
+      ],
+      "actual": {
+        "verdict": "NOT_ENOUGH_DATA",
+        "alpha": 0.05,
+        "ranked": 0,
+        "layout_above_random": 0,
+        "tested": 0,
+        "holm_significant": 0,
+        "bh_significant": 0,
+        "best": null
+      },
+      "legacy_text": "資料不足，無法判斷是否有策略勝過隨機票。"
+    },
+    {
+      "id": "significant-residual-but-random-baseline-higher",
+      "scenario": "預測殘差顯著，但隨機基準高於精確期望及實際率",
+      "rows": [
+        {
+          "strategy_id": "殘差顯著但未超隨機",
+          "strategy_name": "殘差顯著但未超隨機",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.1,
+          "baseline": 0.2,
+          "success_rate": 0.14,
+          "predictive_gain": 0.04,
+          "predictive_gain_p_value": 0.001
+        }
+      ],
+      "actual": {
+        "verdict": "PREDICTION_SIGNIFICANT",
+        "alpha": 0.05,
+        "ranked": 1,
+        "layout_above_random": 0,
+        "tested": 1,
+        "holm_significant": 1,
+        "bh_significant": 1,
+        "best": {
+          "strategy_id": "殘差顯著但未超隨機",
+          "strategy_name": "殘差顯著但未超隨機",
+          "ticket_count": 5,
+          "predictive_gain": 0.04,
+          "p_value": 0.001,
+          "p_holm": 0.001
+        }
+      },
+      "legacy_text": "全頁 1 組已排名，1 組可檢定（Holm 校正，α = 0.05）：有 1 組的中獎率顯著高於自己票組排法的精確期望，勝過隨機票不只靠排法。"
+    },
+    {
+      "id": "partial-testability-whole-page-holm",
+      "scenario": "混合可檢定列；兩列小組 Holm 顯著、全頁 Holm 不顯著",
+      "rows": [
+        {
+          "strategy_id": "小組甲一",
+          "strategy_name": "小組甲一",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.03,
+          "baseline": 0.02,
+          "success_rate": 0.02,
+          "predictive_gain": 0.001,
+          "predictive_gain_p_value": 0.014
+        },
+        {
+          "strategy_id": "小組甲二",
+          "strategy_name": "小組甲二",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.02,
+          "baseline": 0.02,
+          "success_rate": 0.02,
+          "predictive_gain": 0.001,
+          "predictive_gain_p_value": 0.019
+        },
+        {
+          "strategy_id": "其他組乙",
+          "strategy_name": "其他組乙",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.02,
+          "baseline": 0.02,
+          "success_rate": 0.02,
+          "predictive_gain": 0.0,
+          "predictive_gain_p_value": 0.03
+        },
+        {
+          "strategy_id": "其他組丙",
+          "strategy_name": "其他組丙",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.02,
+          "baseline": 0.02,
+          "success_rate": 0.02,
+          "predictive_gain": 0.0,
+          "predictive_gain_p_value": 0.04
+        },
+        {
+          "strategy_id": "不可檢定丁",
+          "strategy_name": "不可檢定丁",
+          "ticket_count": 5,
+          "rank": 1,
+          "exact_expectation": 0.02,
+          "baseline": 0.02,
+          "success_rate": 0.02,
+          "predictive_gain": null,
+          "predictive_gain_p_value": null
+        }
+      ],
+      "actual": {
+        "verdict": "LAYOUT_ONLY",
+        "alpha": 0.05,
+        "ranked": 5,
+        "layout_above_random": 1,
+        "tested": 4,
+        "holm_significant": 0,
+        "bh_significant": 4,
+        "best": {
+          "strategy_id": "小組甲一",
+          "strategy_name": "小組甲一",
+          "ticket_count": 5,
+          "predictive_gain": 0.001,
+          "p_value": 0.014,
+          "p_holm": 0.056
+        }
+      },
+      "legacy_text": "全頁 5 組已排名，4 組可檢定（Holm 校正，α = 0.05）：沒有策略的預測增益在校正後顯著大於 0；勝過隨機票的 1 組全部來自票組排法（精確計算，不靠運氣）。",
+      "subgroup_actual": {
+        "verdict": "PREDICTION_SIGNIFICANT",
+        "alpha": 0.05,
+        "ranked": 2,
+        "layout_above_random": 1,
+        "tested": 2,
+        "holm_significant": 2,
+        "bh_significant": 2,
+        "best": {
+          "strategy_id": "小組甲一",
+          "strategy_name": "小組甲一",
+          "ticket_count": 5,
+          "predictive_gain": 0.001,
+          "p_value": 0.014,
+          "p_holm": 0.028
+        }
+      }
+    }
+  ]
+}

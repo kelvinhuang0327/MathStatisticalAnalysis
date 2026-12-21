@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Callable
 from datetime import date
 from fractions import Fraction
@@ -88,7 +89,37 @@ def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
         raise ValueError("read-only preview database must be an owner-owned regular file")
     if any(Path(f"{database}{suffix}").exists() for suffix in _READ_ONLY_PREVIEW_SUFFIXES):
         raise ValueError("read-only preview database has an active SQLite sidecar or writer lock")
-    return SQLiteBackfillStore(database, read_only=True, immutable_read_only=True)
+    holder_path = Path(f"{database}.holder.json")
+    holder_metadata = holder_path.lstat()
+    if (
+        not stat.S_ISREG(holder_metadata.st_mode)
+        or holder_metadata.st_nlink != 1
+        or holder_metadata.st_uid != os.getuid()
+    ):
+        raise ValueError("read-only preview holder must be an owner-owned regular file")
+    holder_record = _as_json_object(json.loads(holder_path.read_text(encoding="utf-8")))
+    lock_identity_record = (
+        _as_json_object(holder_record.get("writer_lock_identity"))
+        if holder_record is not None
+        else None
+    )
+    if lock_identity_record is None:
+        raise ValueError("read-only preview holder lacks writer lock identity")
+    device = lock_identity_record.get("device")
+    inode = lock_identity_record.get("inode")
+    if type(device) is not int or type(inode) is not int or device < 0 or inode < 1:
+        raise ValueError("read-only preview holder has invalid writer lock identity")
+    lock_path = Path(f"{database}.writer.lock")
+    lock_metadata = lock_path.lstat()
+    lock_identity = (lock_metadata.st_dev, lock_metadata.st_ino)
+    if lock_identity != (device, inode):
+        raise ValueError("read-only preview writer lock was replaced after clone creation")
+    return SQLiteBackfillStore(
+        database,
+        read_only=True,
+        immutable_read_only=True,
+        immutable_lock_identity=lock_identity,
+    )
 
 
 class ReplayBackfillErrorResponse(BaseModel):
@@ -184,9 +215,9 @@ class OfficialRankingRow(BaseModel):
     )
     unknown_reason: str | None
     rank: int | None
-    ranking_exclusion_reason: Literal[
-        "NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"
-    ] | None = None
+    ranking_exclusion_reason: Literal["NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"] | None = (
+        None
+    )
 
 
 class OfficialRankingRunDiagnostic(BaseModel):
@@ -959,8 +990,7 @@ def create_replay_backfill_router(
                 or not read_only_preview_store.immutable_read_only
                 or not is_project_scratch_database_boundary(database, root)
                 or any(
-                    Path(f"{database}{suffix}").exists()
-                    for suffix in _READ_ONLY_PREVIEW_SUFFIXES
+                    Path(f"{database}{suffix}").exists() for suffix in _READ_ONLY_PREVIEW_SUFFIXES
                 )
             ):
                 return _error(503, "REPLAY_BACKFILL_PREVIEW_NOT_READ_ONLY")

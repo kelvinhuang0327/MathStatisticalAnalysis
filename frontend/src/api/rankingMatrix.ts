@@ -1,4 +1,5 @@
 import type { components } from './generated/openapi'
+import { fetchOfficialRankingReadOnlyPreview, isValidOfficialRankingResponse } from './rankingPreview'
 import {
   fetchB649ExactNativeRecords,
   fetchB649MultiTicketRecords,
@@ -63,9 +64,16 @@ function nonNegativeCount(value: unknown): number {
 }
 
 export async function fetchOfficialRanking(lottery: LotteryType, window: RankingWindow): Promise<OfficialRankingResponse> {
+  if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') {
+    const preview = await fetchOfficialRankingReadOnlyPreview(lottery, window)
+    if (!isValidOfficialRankingResponse(preview, lottery, window)) throw new Error('唯讀排行預覽回應欄位無效')
+    return preview as OfficialRankingResponse
+  }
   const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
   const response = await fetch(`/api/v1/replay-backfill/official-ranking?${query}`)
   if (!response.ok) throw new Error(`正式庫排行載入失敗（${response.status}）`)
+  // Preserve the established write-capable route contract. The stricter runtime
+  // shape check belongs to the separate read-only preview route above.
   const payload = await response.json() as OfficialRankingResponse
   const exclusions = (payload.excluded_items ?? []).flatMap((row) => {
     const reason = row.ranking_exclusion_reason
@@ -92,6 +100,12 @@ export async function fetchOfficialRanking(lottery: LotteryType, window: Ranking
       not_eligible_count: nonNegativeCount(row.not_eligible_count),
       warmup_excluded_count: nonNegativeCount(row.warmup_excluded_count),
     })),
+    excluded_items: payload.excluded_items?.map((row) => ({
+      ...row,
+      failed_count: nonNegativeCount(row.failed_count),
+      not_eligible_count: nonNegativeCount(row.not_eligible_count),
+      warmup_excluded_count: nonNegativeCount(row.warmup_excluded_count),
+    })) ?? payload.excluded_items,
   }
 }
 export type B649Sealed084Window = 'FULL' | 'RECENT_750' | 'RECENT_300' | 'RECENT_50'

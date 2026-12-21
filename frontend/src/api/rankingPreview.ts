@@ -19,6 +19,119 @@ export interface RankingPreviewResponse {
   [key: string]: unknown
 }
 
+const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
+const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
+const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isNullableFiniteNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function isNullableInteger(value: unknown): value is number | null {
+  return value === null || isCount(value)
+}
+
+function isOptionalNullableFiniteNumber(row: Record<string, unknown>, key: string): boolean {
+  const value = row[key]
+  return value === undefined || isNullableFiniteNumber(value)
+}
+
+function isOfficialRankingRow(value: unknown): value is RankingRow {
+  if (!isRecord(value)) return false
+  const row = value
+  if (!['strategy_id', 'strategy_name', 'strategy_version', 'execution_version', 'dataset_identity', 'run_id']
+    .every(key => typeof row[key] === 'string')) return false
+  if (typeof row.registered !== 'boolean' || typeof row.scope_status !== 'string' || !SCOPE_STATUSES.has(row.scope_status)) return false
+  if (!['missing_target_evidence', 'conflicting_target_evidence', 'successes', 'evaluated', 'missing', 'unknown']
+    .every(key => isCount(row[key]))) return false
+  if (!['failed_count', 'not_eligible_count', 'warmup_excluded_count']
+    .every(key => row[key] === undefined || isCount(row[key]))) return false
+  if (!isNullableInteger(row.ticket_count)
+    || !Array.isArray(row.target_ids)
+    || !row.target_ids.every(id => typeof id === 'string')
+    || !(row.start_date === null || typeof row.start_date === 'string')
+    || !(row.end_date === null || typeof row.end_date === 'string')) return false
+  if (!['rate', 'baseline', 'delta', 'exact_expectation', 'structural_gain', 'predictive_gain']
+    .every(key => isNullableFiniteNumber(row[key]))) return false
+  if (!['original_rate', 'predictive_gain_ci_low', 'predictive_gain_ci_high', 'predictive_gain_p_value',
+    'predictive_gain_p_holm', 'predictive_gain_shrunk', 'minimum_detectable_gain']
+    .every(key => isOptionalNullableFiniteNumber(row, key))) return false
+  if (row.original_evaluated !== undefined && !isNullableInteger(row.original_evaluated)) return false
+  if (!((row.unknown_reason === null) || typeof row.unknown_reason === 'string')) return false
+  if (row.rank !== null && !isCount(row.rank)) return false
+  if (row.structural_parent_id !== undefined && !(row.structural_parent_id === null || typeof row.structural_parent_id === 'string')) return false
+  if (row.structural_variant_id !== undefined && !(row.structural_variant_id === null || typeof row.structural_variant_id === 'string')) return false
+  if (row.merged_into !== undefined && !(row.merged_into === null || typeof row.merged_into === 'string')) return false
+  if (row.zero_predictive_gain !== undefined && typeof row.zero_predictive_gain !== 'boolean') return false
+  if (row.ranking_exclusion_reason !== undefined
+      && row.ranking_exclusion_reason !== null
+      && (typeof row.ranking_exclusion_reason !== 'string' || !EXCLUSION_REASONS.has(row.ranking_exclusion_reason))) return false
+  return true
+}
+
+function isRunDiagnostic(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  return value.kind === 'INVALID_MANIFEST_NO_STRATEGY_IDENTITY'
+    && typeof value.run_id === 'string'
+    && typeof value.matrix_reason === 'string'
+    && value.successes === 0
+    && value.evaluated === 0
+    && value.denominator === 0
+    && value.rate === null
+    && value.baseline === null
+    && value.delta === null
+    && value.rank === null
+}
+
+function isFamilyVerdict(value: unknown): boolean {
+  if (value === null) return true
+  if (!isRecord(value)) return false
+  if (typeof value.verdict !== 'string'
+      || !['PREDICTION_SIGNIFICANT', 'LAYOUT_ONLY', 'NO_EDGE', 'NOT_ENOUGH_DATA'].includes(value.verdict)) return false
+  if (!isNullableFiniteNumber(value.alpha)
+      || value.alpha === null
+      || !['ranked', 'layout_above_random', 'tested', 'holm_significant', 'bh_significant'].every(key => isCount(value[key]))) return false
+  if (value.best === null) return true
+  if (!isRecord(value.best)) return false
+  const best = value.best
+  return typeof best.strategy_id === 'string'
+    && typeof best.strategy_name === 'string'
+    && isNullableInteger(best.ticket_count)
+    && isNullableFiniteNumber(best.predictive_gain)
+    && typeof best.p_value === 'number' && Number.isFinite(best.p_value)
+    && typeof best.p_holm === 'number' && Number.isFinite(best.p_holm)
+}
+
+/** Validates the actual Pydantic wire contract before preview or legacy behavior can consume it. */
+export function isValidOfficialRankingResponse(
+  value: unknown,
+  lottery: LotteryType,
+  window: RankingWindow,
+): value is RankingPreviewResponse {
+  if (!isRecord(value)
+      || value.lottery_type !== lottery
+      || value.window !== window
+      || value.baseline_policy !== BASELINE_POLICY
+      || !Array.isArray(value.items)
+      || !value.items.every(isOfficialRankingRow)
+      || (value.excluded_items !== undefined
+        && value.excluded_items !== null
+        && (!Array.isArray(value.excluded_items) || !value.excluded_items.every(isOfficialRankingRow)))) return false
+  if (!isRecord(value.eligibility_summary)) return false
+  const summary = value.eligibility_summary
+  if (!['strategy_versions', 'included', 'excluded'].every(key => isCount(summary[key]))) return false
+  const reasonCounts = summary.excluded_by_reason
+  if (!isRecord(reasonCounts)
+      || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))) return false
+  if (value.run_diagnostics !== undefined
+      && (!Array.isArray(value.run_diagnostics) || !value.run_diagnostics.every(isRunDiagnostic))) return false
+  return value.family_verdict === undefined || isFamilyVerdict(value.family_verdict)
+}
+
 export type RankingPreviewErrorKind = 'NETWORK' | 'HTTP_ERROR' | 'MALFORMED_RESPONSE'
 
 export class RankingPreviewError extends Error {
@@ -31,10 +144,6 @@ export class RankingPreviewError extends Error {
     this.status = status
     this.name = 'RankingPreviewError'
   }
-}
-
-function nonNegativeCount(value: unknown): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -67,30 +176,22 @@ export async function fetchOfficialRankingReadOnlyPreview(
   } catch {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應不是有效 JSON')
   }
-  if (!isRecord(payload)
-      || payload.lottery_type !== lottery
-      || payload.window !== window
-      || !Array.isArray(payload.items)
-      || (payload.excluded_items !== undefined && payload.excluded_items !== null && !Array.isArray(payload.excluded_items))
-      || !isRecord(payload.eligibility_summary)
-      || (payload.run_diagnostics !== undefined && !Array.isArray(payload.run_diagnostics))
-      || !isRecord(payload.family_verdict)) {
+  if (!isValidOfficialRankingResponse(payload, lottery, window)) {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應缺少必要資料或與請求不符')
   }
+
+  const normalizeOptionalCounts = (row: RankingRow): RankingRow => ({
+    ...row,
+    failed_count: row.failed_count === undefined ? 0 : row.failed_count,
+    not_eligible_count: row.not_eligible_count === undefined ? 0 : row.not_eligible_count,
+    warmup_excluded_count: row.warmup_excluded_count === undefined ? 0 : row.warmup_excluded_count,
+  })
 
   return {
     ...payload,
     run_diagnostics: payload.run_diagnostics ?? [],
-    items: payload.items.map((row) => {
-      if (!isRecord(row)) throw new RankingPreviewError('MALFORMED_RESPONSE', '排行 items 含無效資料列')
-      return {
-        ...row,
-        failed_count: nonNegativeCount(row.failed_count),
-        not_eligible_count: nonNegativeCount(row.not_eligible_count),
-        warmup_excluded_count: nonNegativeCount(row.warmup_excluded_count),
-      }
-    }),
-    excluded_items: payload.excluded_items,
+    items: payload.items.map(normalizeOptionalCounts),
+    excluded_items: payload.excluded_items?.map(normalizeOptionalCounts) ?? payload.excluded_items,
   } as RankingPreviewResponse
 }
 

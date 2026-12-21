@@ -1779,10 +1779,18 @@ def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(
         clone_file=_copy_clone,
     )
     sidecar = Path(str(destination) + guard._HOLDER_SUFFIX)  # pyright: ignore[reportPrivateUsage]
+    writer_lock = Path(f"{destination}.writer.lock")
     assert result["path"] == str(destination)
+    assert result["writer_lock_path"] == str(writer_lock)
     assert destination.is_file() and sidecar.is_file()
+    assert writer_lock.is_file()
     assert stat.S_IMODE(destination.stat().st_mode) == 0o444
-    assert json.loads(sidecar.read_text(encoding="utf-8"))["owner_pid"] == 613
+    holder_record = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert holder_record["owner_pid"] == 613
+    assert holder_record["writer_lock_identity"] == {
+        "device": writer_lock.stat().st_dev,
+        "inode": writer_lock.stat().st_ino,
+    }
     original_record = sidecar.read_bytes()
 
     wrong_holder_code = guard._release_cli(destination, "different-task")  # pyright: ignore[reportPrivateUsage]

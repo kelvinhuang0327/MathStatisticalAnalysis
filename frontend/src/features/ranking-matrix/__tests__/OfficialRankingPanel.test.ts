@@ -2,6 +2,70 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
+import familyVerdictCases from './fixtures/family-verdict-cases.json'
+import type { FamilyVerdict } from '../familyVerdictText'
+
+interface VerdictSeedRow {
+  strategy_id: string
+  strategy_name: string
+  ticket_count: number
+  rank: number | null
+  exact_expectation: number | null
+  success_rate: number | null
+  predictive_gain: number | null
+  predictive_gain_p_value: number | null
+}
+
+interface VerdictSeedCase {
+  id: string
+  rows: VerdictSeedRow[]
+  actual: FamilyVerdict
+}
+
+const verdictSeedCases = familyVerdictCases.cases as unknown as VerdictSeedCase[]
+
+function verdictSeedRow(seed: VerdictSeedCase, row: VerdictSeedRow, ticketCount = row.ticket_count) {
+  const rate = row.success_rate
+  const exact = row.exact_expectation
+  const baseline = rate === null && exact === null
+    ? null
+    : seed.id === 'significant-residual-but-random-baseline-higher' ? 0.2 : 0.02
+  const evaluated = rate === null ? 0 : 1000
+  const best = seed.actual.best
+
+  return {
+    strategy_id: row.strategy_id,
+    strategy_name: row.strategy_name,
+    registered: true,
+    strategy_version: 'v1',
+    execution_version: 'exec-v1',
+    dataset_identity: 'seed',
+    run_id: seed.id,
+    scope_status: 'MANIFEST',
+    missing_target_evidence: 0,
+    conflicting_target_evidence: 0,
+    ticket_count: ticketCount,
+    target_ids: ['seed'],
+    start_date: '2026-01-01',
+    end_date: '2026-01-01',
+    successes: rate === null ? 0 : Math.round(rate * evaluated),
+    evaluated,
+    missing: 0,
+    unknown: 0,
+    failed_count: 0,
+    not_eligible_count: 0,
+    rate,
+    baseline,
+    delta: rate === null || baseline === null ? null : rate - baseline,
+    exact_expectation: exact,
+    structural_gain: exact === null || baseline === null ? null : exact - baseline,
+    predictive_gain: row.predictive_gain,
+    predictive_gain_p_value: row.predictive_gain_p_value,
+    predictive_gain_p_holm: best?.strategy_id === row.strategy_id ? best.p_holm : null,
+    unknown_reason: null,
+    rank: row.rank,
+  }
+}
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -377,14 +441,175 @@ it('shows the family verdict line above the table', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   const line = wrapper.get('[data-testid="family-verdict"]').text()
-  expect(line).toContain('全頁 12 組已排名，10 組可檢定')
-  expect(line).toContain('勝過隨機票的 3 組全部來自票組排法')
-  expect(line).toContain('結構版五注（5 注）：p 值 0.0300，Holm 校正後 0.3000')
-  expect(line).toContain('BH 校正有 1 組')
+  expect(line).toContain('全頁排名 12 組；可檢定 10 組。')
+  expect(line).toContain('結構期望：3 組票組的精確期望高於隨機選票基準。')
+  expect(line).toContain('Holm 範圍：全頁排名中的 10 組可檢定列')
+  expect(line).toContain('0/10 組通過')
+  expect(line).toContain('未顯著不證明效果為零。')
+  expect(line).toContain('本頁原始 p 值最低的策略：結構版五注（5 注）')
+  expect(line).toContain('不是全頁排名第一或效果最佳的結論。')
+  expect(line).toContain('較寬鬆的 BH 校正顯著 1 組')
 })
 
-it('omits the family verdict when an older server sends none', async () => {
-  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [] }) } as Response)))
+it('mounts all six pinned seed verdicts without recalculating page statistics', async () => {
+  let payload: Record<string, unknown> = {}
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => payload } as Response)))
+
+  for (const seed of verdictSeedCases) {
+    payload = {
+      items: seed.rows.map(row => verdictSeedRow(seed, row)),
+      family_verdict: seed.actual,
+    }
+    const wrapper = mount(OfficialRankingPanel)
+    await flushPromises()
+    const line = wrapper.get('[data-testid="family-verdict"]').text()
+
+    expect(line).toContain(`全頁排名 ${seed.actual.ranked} 組；可檢定 ${seed.actual.tested} 組。`)
+    expect(line).toContain(`結構期望：${seed.actual.layout_above_random} 組票組`)
+    if (seed.actual.best === null) {
+      expect(line).not.toContain('本頁原始 p 值最低的策略')
+    } else {
+      expect(line).toContain(`本頁原始 p 值最低的策略：${seed.actual.best.strategy_name}`)
+    }
+
+    if (seed.id === 'layout-expectation-but-lower-observed-rate') {
+      expect(line).toContain('未顯著不證明效果為零。')
+      expect(wrapper.get('tbody tr').findAll('td').slice(13, 19).map(cell => cell.text())).toEqual([
+        '1.00%', '2.00%', '-1.00 pp', '3.00%', '1.00 pp', '-2.00 pp',
+      ])
+    } else if (seed.id === 'positive-observed-difference-not-holm-significant') {
+      expect(line).toContain('沒有預測增益通過全頁 Holm')
+    } else if (seed.id === 'no-testable-rows-with-layout-advantage') {
+      expect(line).toContain('無 Holm 檢定分母')
+      expect(line).toContain('沒有可檢定列，不能評估預測增益。')
+    } else if (seed.id === 'all-identities-or-values-missing') {
+      expect(line).toContain('全頁排名 0 組；可檢定 0 組。')
+      expect(line).toContain('可用資料不足，不能判定預測效果。')
+    } else if (seed.id === 'significant-residual-but-random-baseline-higher') {
+      expect(line).toContain('觀測成功率高於各自的精確結構期望')
+      expect(line).toContain('不代表觀測成功率高於隨機選票基準')
+      expect(wrapper.get('tbody tr').findAll('td').slice(13, 19).map(cell => cell.text())).toEqual([
+        '14.00%', '20.00%', '-6.00 pp', '10.00%', '-10.00 pp', '4.00 pp',
+      ])
+    } else if (seed.id === 'partial-testability-whole-page-holm') {
+      expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+      expect(line).toContain('0/4 組通過')
+      expect(line).toContain('較寬鬆的 BH 校正顯著 4 組')
+      expect(line).toContain('不是全頁排名第一或效果最佳的結論。')
+    }
+
+    wrapper.unmount()
+  }
+})
+
+it('keeps the family verdict denominator at whole-page scope after ticket filtering', async () => {
+  const seed = verdictSeedCases.find(item => item.id === 'partial-testability-whole-page-holm')
+  expect(seed).toBeDefined()
+  let payload: Record<string, unknown> = {
+    items: seed!.rows.map((row, index) => verdictSeedRow(seed!, row, index < 2 ? 5 : 3)),
+    family_verdict: seed!.actual,
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => payload } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const line = wrapper.get('[data-testid="family-verdict"]').text()
+  const ticketFilter = wrapper.get('select:not([data-testid])')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(5)
+  expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+
+  await ticketFilter.setValue('3')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(3)
+  expect(wrapper.get('[data-testid="family-verdict"]').text()).toBe(line)
+  await ticketFilter.setValue('5')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(wrapper.get('[data-testid="family-verdict"]').text()).toBe(line)
+})
+
+it('does not describe the minimum-p strategy as the highest-rate or top-ranked strategy', async () => {
+  const base = {
+    registered: true, strategy_version: 'v1', execution_version: 'exec-v1', dataset_identity: 'seed',
+    run_id: 'min-p-vs-rate', scope_status: 'MANIFEST', missing_target_evidence: 0,
+    conflicting_target_evidence: 0, ticket_count: 5, target_ids: ['seed'],
+    start_date: '2026-01-01', end_date: '2026-01-01', evaluated: 100, missing: 0, unknown: 0,
+    failed_count: 0, not_eligible_count: 0, baseline: 0.02, exact_expectation: 0.02,
+    structural_gain: 0, delta: null, predictive_gain_ci_low: null, predictive_gain_ci_high: null,
+    predictive_gain_shrunk: null, minimum_detectable_gain: null, unknown_reason: null,
+  }
+  const items = [
+    {
+      ...base, strategy_id: 'highest-rate', strategy_name: '高成功率策略', rank: 1,
+      successes: 90, rate: 0.9, predictive_gain: 0.88,
+      predictive_gain_p_value: 0.4, predictive_gain_p_holm: 0.8,
+    },
+    {
+      ...base, strategy_id: 'minimum-p', strategy_name: '低 p 策略', rank: 2,
+      successes: 10, rate: 0.1, predictive_gain: 0.08,
+      predictive_gain_p_value: 0.01, predictive_gain_p_holm: 0.02,
+    },
+  ]
+  const family_verdict = {
+    verdict: 'NO_EDGE', alpha: 0.05, ranked: 2, tested: 2, layout_above_random: 0,
+    holm_significant: 0, bh_significant: 1,
+    best: {
+      strategy_id: 'minimum-p', strategy_name: '低 p 策略', ticket_count: 5,
+      predictive_gain: 0.08, p_value: 0.01, p_holm: 0.02,
+    },
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items, family_verdict }) } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const line = wrapper.get('[data-testid="family-verdict"]').text()
+  const rows = wrapper.findAll('tbody tr')
+
+  expect(rows[0]?.findAll('td')[1]?.text()).toContain('高成功率策略')
+  expect(rows[0]?.findAll('td')[13]?.text()).toBe('90.00%')
+  expect(rows[1]?.findAll('td')[1]?.text()).toContain('低 p 策略')
+  expect(rows[1]?.findAll('td')[13]?.text()).toBe('10.00%')
+  expect(line).toContain('本頁原始 p 值最低的策略：低 p 策略')
+  expect(line).toContain('不是全頁排名第一或效果最佳的結論。')
+})
+
+it('clears a prior family verdict when a new window fails to load', async () => {
+  const oldVerdict = {
+    verdict: 'PREDICTION_SIGNIFICANT', alpha: 0.05, ranked: 1, tested: 1,
+    layout_above_random: 0, holm_significant: 1, bh_significant: 1,
+    best: {
+      strategy_id: 'stale', strategy_name: '舊資料策略', ticket_count: 5,
+      predictive_gain: 0.1, p_value: 0.001, p_holm: 0.001,
+    },
+  }
+  let rejectPending: ((reason: Error) => void) | undefined
+  const fetchMock = vi.fn((url: string) => {
+    if (url.includes('window=RECENT_300')) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ items: [], family_verdict: oldVerdict }),
+      } as Response)
+    }
+    return new Promise<Response>((_resolve, reject) => { rejectPending = reject })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('舊資料策略')
+
+  await wrapper.get('[data-testid="official-window"]').setValue('FULL')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+
+  expect(rejectPending).toBeTypeOf('function')
+  rejectPending!(new Error('transport failed'))
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('transport failed')
+  expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('舊資料策略')
+})
+
+it('omits the family verdict when the server sends null', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [], family_verdict: null }) } as Response)))
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)

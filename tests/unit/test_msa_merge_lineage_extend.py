@@ -113,6 +113,66 @@ def _seed_run(
     )
 
 
+def _seed_multi_cell_run(
+    connection: sqlite3.Connection,
+    *,
+    run_id: str,
+    created_at: str,
+    execution_version: str,
+    statuses: Sequence[str],
+    targets: Sequence[str],
+    valid_manifest: bool = True,
+) -> None:
+    assert len(statuses) == len(targets)
+    manifest: dict[str, object] = (
+        {
+            "run_id": run_id,
+            "lottery_type": COHORT[0],
+            "target_draw_ids": list(targets),
+            "strategies": [
+                {
+                    "strategy_id": COHORT[1],
+                    "strategy_version": COHORT[2],
+                    "execution_version": execution_version,
+                }
+            ],
+        }
+        if valid_manifest
+        else {}
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+        "VALUES(?,?,?,?)",
+        (run_id, json.dumps(manifest, separators=(",", ":")), len(statuses), created_at),
+    )
+    cell_rows = [
+        (
+            f"cell:{run_id}:{index}",
+            *COHORT,
+            execution_version,
+            f"dataset:{run_id}",
+            targets[index],
+            "2026-01-01",
+            status,
+            f"result:{run_id}:{index}",
+            "{}",
+        )
+        for index, status in enumerate(statuses)
+    ]
+    run_cell_rows = [(run_id, f"cell:{run_id}:{index}") for index in range(len(statuses))]
+    connection.executemany(
+        "INSERT INTO replay_backfill_cells(cell_identity,lottery_type,strategy_id,"
+        "strategy_version,execution_version,dataset_identity,target_draw_id,target_draw_date,"
+        "execution_status,result_identity,payload_json,attempts) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+        cell_rows,
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+        run_cell_rows,
+    )
+
+
 def _seed_chain(connection: sqlite3.Connection, evidence: Path) -> None:
     _seed_run(
         connection,
@@ -132,9 +192,19 @@ def _seed_chain(connection: sqlite3.Connection, evidence: Path) -> None:
     connection.commit()
 
 
-def _record_plan(connection: sqlite3.Connection, evidence: Path) -> None:
+def _record_plan(
+    connection: sqlite3.Connection,
+    evidence: Path,
+    *,
+    allow_leading_warmup: bool = False,
+) -> None:
     connection.execute("BEGIN IMMEDIATE")
-    record_existing_chain_extensions(connection, evidence, decision_actor="test-owner")
+    record_existing_chain_extensions(
+        connection,
+        evidence,
+        decision_actor="test-owner",
+        allow_leading_warmup=allow_leading_warmup,
+    )
     connection.commit()
 
 
@@ -469,3 +539,186 @@ def test_cli_lineage_modes_are_mutually_exclusive() -> None:
     with pytest.raises(SystemExit) as error:
         merge_module.main(["--extend-existing-chains", "--chain-multi-version-cohorts"])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("warmup_count", "complete_count"),
+    [(1, 2092), (300, 1793)],
+)
+def test_leading_warmup_version_requires_opt_in_and_advances_when_enabled(
+    tmp_path: Path, warmup_count: int, complete_count: int
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        total = warmup_count + complete_count
+        statuses = ("NOT_ELIGIBLE",) * warmup_count + ("COMPLETE",) * complete_count
+        targets = tuple(str(110000001 + i) for i in range(total))
+        _seed_multi_cell_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            statuses=statuses,
+            targets=targets,
+        )
+        connection.commit()
+
+        default_plan = plan_existing_chain_extensions(connection, evidence)
+        assert len(default_plan.candidates) == 1
+        default_decision = default_plan.candidates[0].decisions[0]
+        assert default_decision.action == "RETIRE"
+        assert default_decision.reason == "VERSION_HAS_NON_COMPLETE_CELLS"
+
+        opt_in_plan = plan_existing_chain_extensions(
+            connection, evidence, allow_leading_warmup=True
+        )
+        assert len(opt_in_plan.candidates) == 1
+        opt_in_decision = opt_in_plan.candidates[0].decisions[0]
+        assert (
+            opt_in_decision.chain_tip,
+            opt_in_decision.action,
+            opt_in_decision.execution_version,
+        ) == ("B", "SUPERSEDE", "C")
+
+        _record_plan(connection, evidence, allow_leading_warmup=True)
+        resolution = _resolution(connection)
+        assert resolution.lineage_status == "RESOLVED"
+        assert resolution.effective_execution_version == "C"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("statuses", "targets"),
+    [
+        (
+            ("COMPLETE", "NOT_ELIGIBLE", "COMPLETE"),
+            ("110000001", "110000002", "110000003"),
+        ),
+        (
+            ("NOT_ELIGIBLE", "COMPLETE", "NOT_ELIGIBLE", "COMPLETE"),
+            ("110000001", "110000002", "110000003", "110000004"),
+        ),
+        (
+            ("COMPLETE", "COMPLETE", "NOT_ELIGIBLE"),
+            ("110000001", "110000002", "110000003"),
+        ),
+    ],
+)
+def test_non_leading_not_eligible_still_retires_with_opt_in(
+    tmp_path: Path, statuses: tuple[str, ...], targets: tuple[str, ...]
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_multi_cell_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            statuses=statuses,
+            targets=targets,
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence, allow_leading_warmup=True)
+        assert len(plan.candidates) == 1
+        decision = plan.candidates[0].decisions[0]
+        assert decision.action == "RETIRE"
+        assert decision.reason == "VERSION_HAS_NON_COMPLETE_CELLS"
+
+        _record_plan(connection, evidence, allow_leading_warmup=True)
+        assert _resolution(connection).effective_execution_version == "B"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("bad_status", ["FAILED", "TYPED_CLOSURE"])
+def test_failed_or_typed_closure_still_retires_with_opt_in(tmp_path: Path, bad_status: str) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_multi_cell_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            statuses=("NOT_ELIGIBLE", "COMPLETE", bad_status),
+            targets=("110000001", "110000002", "110000003"),
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence, allow_leading_warmup=True)
+        decision = plan.candidates[0].decisions[0]
+        assert decision.action == "RETIRE"
+        assert decision.reason == "VERSION_HAS_NON_COMPLETE_CELLS"
+
+        _record_plan(connection, evidence, allow_leading_warmup=True)
+        assert _resolution(connection).effective_execution_version == "B"
+    finally:
+        connection.close()
+
+
+def test_zero_complete_all_not_eligible_still_retires_with_opt_in(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        _seed_multi_cell_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            statuses=("NOT_ELIGIBLE", "NOT_ELIGIBLE", "NOT_ELIGIBLE"),
+            targets=("110000001", "110000002", "110000003"),
+        )
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(connection, evidence, allow_leading_warmup=True)
+        decision = plan.candidates[0].decisions[0]
+        assert decision.action == "RETIRE"
+        assert decision.reason == "VERSION_HAS_NON_COMPLETE_CELLS"
+
+        _record_plan(connection, evidence, allow_leading_warmup=True)
+        assert _resolution(connection).effective_execution_version == "B"
+    finally:
+        connection.close()
+
+
+def test_leading_warmup_numeric_draw_order_and_chain_tip_ordering(tmp_path: Path) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_chain(connection, evidence)
+        # 8-digit 99000001 < 9-digit 100000001 numerically (lexically "99..." > "10...").
+        _seed_multi_cell_run(
+            connection,
+            run_id="run-c",
+            created_at="2026-03-01T00:00:00Z",
+            execution_version="C",
+            statuses=("NOT_ELIGIBLE", "COMPLETE"),
+            targets=("99000001", "100000001"),
+        )
+        connection.commit()
+
+        _record_plan(connection, evidence, allow_leading_warmup=True)
+        assert _resolution(connection).effective_execution_version == "C"
+
+        # An older COMPLETE version arriving after C became tip must not beat C.
+        _seed_run(
+            connection,
+            run_id="run-d-older",
+            created_at="2026-02-15T00:00:00Z",
+            execution_version="D",
+        )
+        connection.commit()
+        plan = plan_existing_chain_extensions(connection, evidence, allow_leading_warmup=True)
+        decision = plan.candidates[0].decisions[0]
+        assert decision.action == "RETIRE"
+        assert decision.reason == "NOT_NEWER_THAN_CHAIN_TIP"
+    finally:
+        connection.close()

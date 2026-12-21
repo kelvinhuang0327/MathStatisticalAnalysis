@@ -68,6 +68,11 @@ from tools.msa_merge_lineage_decisions import SkippedCohort
 from tools.msa_merge_lineage_decisions import (
     _prepare_evidence_directory as prepare_evidence_directory,
 )
+from tools.msa_merge_lineage_extend import (
+    _refresh_warmup_run_evidence,
+    _warmup_eligibility_by_version,
+    _WarmupVersionStatus,
+)
 
 PRIOR_IDENTITY_SCHEMA = "msa-terminal-evidence-prior-identity/1"
 DECISION_BASIS_TERMINAL = (
@@ -127,14 +132,21 @@ class _Scope:
 
 
 def plan_terminal_evidence_chains(
-    connection: sqlite3.Connection, evidence_directory: Path
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    allow_leading_warmup: bool = False,
 ) -> TerminalEvidencePlan:
     """Plan terminal-evidence decisions for multi-version cohorts in one read snapshot."""
     owns_snapshot = not connection.in_transaction
     if owns_snapshot:
         connection.execute("BEGIN")
     try:
-        plan = _plan_in_snapshot(connection, evidence_directory)
+        plan = _plan_in_snapshot(
+            connection,
+            evidence_directory,
+            allow_leading_warmup=allow_leading_warmup,
+        )
     except BaseException:
         if owns_snapshot and connection.in_transaction:
             connection.execute("ROLLBACK")
@@ -145,7 +157,10 @@ def plan_terminal_evidence_chains(
 
 
 def _plan_in_snapshot(
-    connection: sqlite3.Connection, evidence_directory: Path
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    allow_leading_warmup: bool = False,
 ) -> TerminalEvidencePlan:
     verify_execution_lineage_schema(connection)
     versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
@@ -198,8 +213,26 @@ def _plan_in_snapshot(
     bounds = {
         game: draw_upper_bound(game, DrawReadMode.EXPERIMENT) for game in {key[0] for key in scopes}
     }
+    warmup_by_cohort: dict[ExecutionCohortKey, dict[str, _WarmupVersionStatus]] = {}
+    if allow_leading_warmup and scopes:
+        warmup_targets: set[tuple[ExecutionCohortKey, str]] = set()
+        for key, scope in scopes.items():
+            cohort_warmup = _warmup_eligibility_by_version(connection, key)
+            warmup_by_cohort[key] = cohort_warmup
+            for version in scope.versions:
+                status = cohort_warmup.get(version)
+                if status is not None and status.eligible and status.has_not_eligible:
+                    warmup_targets.add((key, version))
+        _refresh_warmup_run_evidence(
+            connection,
+            warmup_targets,
+            bounds,
+            newest_runs,
+            evidence,
+        )
     candidates: list[TerminalEvidenceCandidate] = []
     for key, scope in sorted(scopes.items()):
+        cohort_warmup = warmup_by_cohort.get(key, {})
         order_keys: dict[str, RunKey] = {}
         for version in scope.versions:
             selected = evidence.get((key, version))
@@ -209,6 +242,14 @@ def _plan_in_snapshot(
                 else newest_runs.get((key, version))
             )
             if run_key is not None:
+                if (
+                    allow_leading_warmup
+                    and not cohort_warmup.get(
+                        version,
+                        _WarmupVersionStatus(eligible=False, has_not_eligible=False),
+                    ).eligible
+                ):
+                    run_key = (False, run_key[1], run_key[2])
                 order_keys[version] = run_key
         if len(order_keys) != len(scope.versions):
             skipped.append(SkippedCohort(key, "EXECUTION_VERSION_WITHOUT_RUN"))
@@ -219,7 +260,14 @@ def _plan_in_snapshot(
         if terminal_run is None:
             skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
             continue
-        if not terminal_run.complete:
+        terminal_complete = terminal_run.complete and (
+            not allow_leading_warmup
+            or cohort_warmup.get(
+                terminal_version,
+                _WarmupVersionStatus(eligible=False, has_not_eligible=False),
+            ).eligible
+        )
+        if not terminal_complete:
             skipped.append(SkippedCohort(key, "NO_COMPLETE_EXECUTION"))
             continue
         before = order_keys[order[-2]]
@@ -424,13 +472,18 @@ def record_terminal_evidence_chains(
     evidence_directory: Path,
     *,
     decision_actor: str = "msa_merge",
+    allow_leading_warmup: bool = False,
 ) -> TerminalEvidencePlan:
     """Materialise the evidence, record each planned cohort, then read it back."""
     if not connection.in_transaction:
         raise ValueError("cohort decisions require an active write transaction")
     if not decision_actor.strip():
         raise ValueError("decision actor must not be empty")
-    plan = plan_terminal_evidence_chains(connection, evidence_directory)
+    plan = plan_terminal_evidence_chains(
+        connection,
+        evidence_directory,
+        allow_leading_warmup=allow_leading_warmup,
+    )
     if plan.candidates:
         prepare_evidence_directory(evidence_directory)
     timestamp = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

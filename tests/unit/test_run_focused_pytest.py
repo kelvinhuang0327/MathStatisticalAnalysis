@@ -758,6 +758,174 @@ def test_keep_basetemp_environment_preserves_successful_run(
     assert "MSA_PYTEST_BASETEMP_CLEANUP_SKIPPED=MSA_PYTEST_KEEP_BASETEMP=1" in result.stdout
 
 
+def _counts_record(stdout: str) -> dict[str, Any]:
+    prefix = "MSA_PYTEST_COUNTS_JSON="
+    records = [line.removeprefix(prefix) for line in stdout.splitlines() if line.startswith(prefix)]
+    assert len(records) == 1, stdout
+    value = json.loads(records[0])
+    assert isinstance(value, dict)
+    return cast(dict[str, Any], value)
+
+
+def test_isolated_pytest_process_emits_actual_outcome_counts(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_counts_probe.py"
+    probe.write_text(
+        "import pytest\n\n"
+        "def test_passes():\n    assert True\n\n"
+        "@pytest.mark.skip(reason='synthetic')\n"
+        "def test_skips():\n    assert False\n\n"
+        "@pytest.mark.xfail(reason='synthetic')\n"
+        "def test_xfails():\n    assert False\n\n"
+        "@pytest.mark.xfail(reason='synthetic')\n"
+        "def test_xpasses():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper(str(probe), tmpdir=scratch)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    basetemp = _reported_basetemp(result.stdout)
+    record = _counts_record(result.stdout)
+    assert record == {
+        "certificate_group": False,
+        "collected": 4,
+        "collection_errors": 0,
+        "complete": True,
+        "completed": 4,
+        "count_unit": "unique pytest item per outcome; collection errors count once per collector",
+        "errors": 0,
+        "exit_code": 0,
+        "failed": 0,
+        "group_count": 1,
+        "group_index": 0,
+        "incomplete_reasons": [],
+        "passed": 1,
+        "schema_version": 1,
+        "selected": 4,
+        "skipped": 1,
+        "source": "pytest_hooks",
+        "started": 4,
+        "xfailed": 1,
+        "xpassed": 1,
+    }
+    assert not basetemp.exists()
+    record_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("MSA_PYTEST_COUNTS_JSON=")
+    )
+    assert "test_counts_probe.py" not in record_line
+    assert "test_passes" not in record_line
+
+
+def test_counts_report_setup_and_teardown_errors_as_items(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_counts_errors_probe.py"
+    probe.write_text(
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def setup_error():\n    raise RuntimeError('synthetic setup error')\n\n"
+        "def test_setup_error(setup_error):\n    assert setup_error is None\n\n"
+        "@pytest.fixture\n"
+        "def teardown_error():\n    yield\n    raise RuntimeError('synthetic teardown error')\n\n"
+        "def test_teardown_error(teardown_error):\n    assert teardown_error is None\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper(str(probe), tmpdir=scratch)
+    record = _counts_record(result.stdout)
+
+    assert result.returncode == 1
+    assert record["collected"] == 2
+    assert record["selected"] == 2
+    assert record["completed"] == 2
+    assert record["errors"] == 2
+    assert record["collection_errors"] == 0
+    assert record["complete"] is True
+
+
+def test_early_stop_does_not_claim_unrun_items_completed(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_counts_early_stop_probe.py"
+    probe.write_text(
+        "def test_a_fails():\n    assert False\n\n"
+        "def test_b_not_run():\n    assert True\n\n"
+        "def test_c_not_run():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper("-x", str(probe), tmpdir=scratch)
+    record = _counts_record(result.stdout)
+
+    assert result.returncode == 1
+    assert record["selected"] == 3
+    assert record["started"] == 1
+    assert record["completed"] == 1
+    assert record["failed"] == 1
+    assert record["passed"] == 0
+    assert record["complete"] is False
+    assert "selected_tests_did_not_all_finish" in record["incomplete_reasons"]
+
+
+def test_no_matching_tests_is_exit_five_with_zero_selected(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_counts_filter_probe.py"
+    probe.write_text("def test_present():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper("-k", "no_name_matches_this", str(probe), tmpdir=scratch)
+    record = _counts_record(result.stdout)
+
+    assert result.returncode == 5
+    assert record["collected"] == 1
+    assert record["selected"] == 0
+    assert record["completed"] == 0
+    assert record["passed"] == 0
+    assert record["complete"] is False
+    assert "pytest_selected_no_tests" in record["incomplete_reasons"]
+
+
+def test_collection_failure_is_distinct_from_empty_collection(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    probe = tmp_path / "test_counts_collection_probe.py"
+    probe.write_text("def test_broken(:\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper(str(probe), tmpdir=scratch)
+    record = _counts_record(result.stdout)
+
+    assert result.returncode == 2
+    assert record["selected"] is None or record["selected"] == 0
+    assert record["collection_errors"] == 1
+    assert record["errors"] == 1
+    assert record["complete"] is False
+
+
+def test_process_metadata_distinguishes_certificate_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    environment = cast(Callable[[int, list[list[str]]], dict[str, str]], module._group_environment)
+    certificate = "tests/unit/test_b649_three_max_profiles_shared_certificate_r2.py"
+    groups = [[certificate], ["tests/unit/test_helper_probe.py"]]
+
+    certificate_environment = environment(0, groups)
+    regular_environment = environment(1, groups)
+
+    assert certificate_environment == {
+        "MSA_PYTEST_GROUP_INDEX": "0",
+        "MSA_PYTEST_GROUP_COUNT": "2",
+        "MSA_PYTEST_GROUP_CERTIFICATE": "1",
+    }
+    assert regular_environment == {
+        "MSA_PYTEST_GROUP_INDEX": "1",
+        "MSA_PYTEST_GROUP_COUNT": "2",
+        "MSA_PYTEST_GROUP_CERTIFICATE": "0",
+    }
+
+
 @pytest.mark.parametrize(
     "unsafe_target", ["wrong-prefix", "outside-root", "different-created-path"]
 )

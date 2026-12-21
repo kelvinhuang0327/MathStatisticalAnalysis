@@ -118,6 +118,17 @@ def partition(arguments: list[str]) -> tuple[list[str], list[list[str]]]:
     return options, groups
 
 
+def _group_environment(index: int, groups: list[list[str]]) -> dict[str, str]:
+    group = groups[index]
+    return {
+        "MSA_PYTEST_GROUP_INDEX": str(index),
+        "MSA_PYTEST_GROUP_COUNT": str(len(groups)),
+        "MSA_PYTEST_GROUP_CERTIFICATE": (
+            "1" if len(group) == 1 and group[0] in CERTIFICATE_FILES else "0"
+        ),
+    }
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         return 4
@@ -145,12 +156,16 @@ def main() -> int:
             "pytest",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "tools.msa_pytest_counts",
             f"--basetemp={process_base}",
             *options,
             *group,
         ]
         print(f"MSA_PYTEST_PROCESS={index} TARGETS={group}", flush=True)
-        rc = subprocess.run(command, cwd=ROOT, check=False).returncode
+        child_environment = os.environ.copy()
+        child_environment.update(_group_environment(index, groups))
+        rc = subprocess.run(command, cwd=ROOT, env=child_environment, check=False).returncode
         if rc == 5:
             all_groups_returned_zero = False
             continue

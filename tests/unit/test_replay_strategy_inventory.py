@@ -39,6 +39,10 @@ _NATIVE_K235_IDENTITIES = {
     )
     for ticket_count in (2, 3, 5)
 }
+_COVERAGE_IDENTITIES = {
+    (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_k5", "CWMC_V1")
+    for arm in ("weighted", "uniform", "low_overlap", "fixed")
+}
 _WEIGHTED_SUBSET_IDENTITIES = {
     (
         LotteryType.BIG_LOTTO,
@@ -125,6 +129,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     native_identities = (
         _NATIVE_K235_IDENTITIES
         | _WEIGHTED_SUBSET_IDENTITIES
+        | _COVERAGE_IDENTITIES
         | _DISJOINT_REPAIR_IDENTITIES
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
@@ -147,8 +152,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert len(_LAYOUT_IDENTITIES) == 144
-    assert native_identity_count == 161
+    assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
+    assert native_identity_count == 161 + 2 * len(_COVERAGE_IDENTITIES)
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(eh5_identities) == 5
     assert len(added_identities) == (
@@ -244,6 +249,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         + len(
             _NATIVE_K235_IDENTITIES
             | _WEIGHTED_SUBSET_IDENTITIES
+            | _COVERAGE_IDENTITIES
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES

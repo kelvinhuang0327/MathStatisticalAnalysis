@@ -162,24 +162,74 @@ def _new_errors() -> list[str]:
     return []
 
 
-def _is_ignored_regenerable_cache_entry(status_line: str) -> bool:
+def ignored_status_path(status_line: str) -> str | None:
+    """Return the path of a `!! ` status line, or None when it is not one."""
     if not status_line.startswith("!! "):
-        return False
-
+        return None
     raw_path = status_line[3:]
-    path = raw_path
     if raw_path.startswith('"'):
         try:
             decoded_path = ast.literal_eval(raw_path)
         except (SyntaxError, ValueError):
-            return False
+            return None
         if not isinstance(decoded_path, str):
+            return None
+        return decoded_path
+    return raw_path
+
+
+def _is_plain_directory(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _is_plain_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _is_regenerable_artifact(path: str, worktree: Path) -> bool:
+    """Extra rebuildable kinds; they need the worktree to rule out symlinks."""
+    parts = path.rstrip("/").split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return False
+    is_directory = path.endswith("/")
+    if not is_directory and parts[-1] == ".DS_Store":
+        current = worktree
+        for part in parts[:-1]:
+            current = current / part
+            if not _is_plain_directory(current):
+                return False
+        return _is_plain_file(current / parts[-1])
+    if parts[0] == "frontend" and parts[1:2] == ["dist"] and (len(parts) >= 3 or is_directory):
+        if not (
+            _is_plain_directory(worktree / "frontend")
+            and _is_plain_directory(worktree / "frontend" / "dist")
+        ):
             return False
-        path = decoded_path
+        if len(parts) >= 3:
+            current = worktree / "frontend" / "dist"
+            for part in parts[2:-1]:
+                current = current / part
+                if not _is_plain_directory(current):
+                    return False
+            leaf = current / parts[-1]
+            return _is_plain_directory(leaf) if is_directory else _is_plain_file(leaf)
+        return True
+    if is_directory and parts == [".venv"]:
+        venv = worktree / ".venv"
+        return _is_plain_directory(venv) and _is_plain_file(venv / "pyvenv.cfg")
+    return False
+
+
+def _is_ignored_regenerable_cache_entry(status_line: str, worktree: Path | None = None) -> bool:
+    path = ignored_status_path(status_line)
+    if path is None:
+        return False
 
     is_directory = path.endswith("/")
     path_parts = path.rstrip("/").split("/")
     if any(part in _REGENERABLE_CACHE_DIRECTORIES for part in path_parts):
+        return True
+    if worktree is not None and _is_regenerable_artifact(path, worktree):
         return True
     if is_directory:
         return False
@@ -1921,7 +1971,7 @@ class DeleteManager:
             ignored_artifacts = tuple(
                 line
                 for line in status_lines
-                if line.startswith("!! ") and not _is_ignored_regenerable_cache_entry(line)
+                if line.startswith("!! ") and not _is_ignored_regenerable_cache_entry(line, path)
             )
             unpushed, push_error = self._has_unpushed_commits(path)
             worktrees.append(

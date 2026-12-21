@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 import pytest
-from tests.fixtures.biglotto_layout import COVERAGE_K5_IDENTITIES, LAYOUT_IDENTITIES
+from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
@@ -40,7 +40,8 @@ _NATIVE_K235_IDENTITIES = {
     for ticket_count in (2, 3, 5)
 }
 _COVERAGE_IDENTITIES = {
-    (LotteryType.BIG_LOTTO, sid, version) for sid, version in COVERAGE_K5_IDENTITIES
+    (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_k5", "CWMC_V1")
+    for arm in ("weighted", "uniform", "low_overlap", "fixed")
 }
 _WEIGHTED_SUBSET_IDENTITIES = {
     (

@@ -54,7 +54,13 @@ type StrategyKey = tuple[tuple[str, str | int | None], ...]
 
 
 class RankingStore(Protocol):
-    def official_ranking_snapshot(self, lottery_type: str, window: str = "FULL") -> Any: ...
+    def official_ranking_snapshot(
+        self,
+        lottery_type: str,
+        window: str = "FULL",
+        *,
+        selection_projection: Any | None = None,
+    ) -> Any: ...
 
 
 def _strategy_key(item: dict[str, Any]) -> StrategyKey:
@@ -229,6 +235,8 @@ def take_strict_snapshot(
     from lottolab.application.holdout.promotion import (
         BOUNDARIES,
         DrawReadMode,
+        build_selection_bound_projection,
+        load_selection_ends,
         selection_upper_bound,
     )
     from lottolab.application.replay_official_ranking import aggregate_ranking
@@ -244,12 +252,29 @@ def take_strict_snapshot(
         text=True,
     ).stdout.strip()
     bounds_path = BOUNDARIES if selection_bounds_path is None else selection_bounds_path
+    selection_ends = load_selection_ends(bounds_path) if selection_bounds_path is not None else None
     rankings: dict[str, Items] = {}
     fingerprints: dict[str, str] = {}
     bounds: dict[str, int] = {}
     max_observed_draw_ids: dict[str, str | None] = {}
+    selection_projections: dict[str, dict[str, str]] = {}
     for lottery in lotteries:
-        bound = selection_upper_bound(lottery, path=bounds_path)
+        projection = None
+        if selection_ends is None:
+            bound = selection_upper_bound(lottery, path=bounds_path)
+        else:
+            selection_end = selection_ends.get(lottery)
+            if selection_end is None:
+                raise ValueError(f"selection end is not configured for lottery: {lottery}")
+            projection = build_selection_bound_projection(
+                lottery_type=lottery,
+                selection_end_draw_id=selection_end,
+            )
+            bound = projection.verified_upper_bound(lottery)
+            selection_projections[lottery] = {
+                "selection_end_draw_id": projection.selection_end_draw_id,
+                "upper_bound": str(bound),
+            }
         bounds[lottery] = bound
         names = {
             (item.strategy_id, item.strategy_version or ""): item.display_name
@@ -258,7 +283,16 @@ def take_strict_snapshot(
         }
         for window in windows:
             name = f"{lottery}/{window}"
-            with store.official_ranking_snapshot(lottery, window) as (targets, cells, lineage):
+            snapshot_context = (
+                store.official_ranking_snapshot(lottery, window)
+                if projection is None
+                else store.official_ranking_snapshot(
+                    lottery,
+                    window,
+                    selection_projection=projection,
+                )
+            )
+            with snapshot_context as (targets, cells, lineage):
                 max_observed_draw_ids[name] = _max_observed_target_draw_id(
                     targets, lottery, window, bound
                 )
@@ -294,6 +328,7 @@ def take_strict_snapshot(
             "mode": "experiment",
             "boundary_isolation": "selection_end_only",
             "bounds": bounds,
+            "selection_projections": selection_projections,
             "max_observed_draw_ids": max_observed_draw_ids,
             "fingerprints": fingerprints,
         },

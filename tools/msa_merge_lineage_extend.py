@@ -25,7 +25,12 @@ from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     verify_execution_lineage_schema,
 )
 from tools.msa_merge_lineage_chain import _latest_run_by_cohort, _RunEvidence
-from tools.msa_merge_lineage_decisions import SkippedCohort, _prepare_evidence_directory
+from tools.msa_merge_lineage_decisions import (
+    SkippedCohort,
+    _manifest_covers_cohort,
+    _prepare_evidence_directory,
+    _selection_manifest_filter,
+)
 
 DecisionAction = Literal["SUPERSEDE", "RETIRE"]
 IDENTITY_SCHEMA = "msa-existing-chain-extension-retirement/1"
@@ -59,15 +64,28 @@ class ExtensionPlan:
     skipped: tuple[SkippedCohort, ...]
 
 
+@dataclass(frozen=True)
+class _WarmupVersionStatus:
+    eligible: bool
+    has_not_eligible: bool
+
+
 def plan_existing_chain_extensions(
-    connection: sqlite3.Connection, evidence_directory: Path
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    allow_leading_warmup: bool = False,
 ) -> ExtensionPlan:
     """Plan one chain advance at most, retiring all other unaccounted versions."""
     owns_snapshot = not connection.in_transaction
     if owns_snapshot:
         connection.execute("BEGIN")
     try:
-        plan = _plan_in_snapshot(connection, evidence_directory)
+        plan = _plan_in_snapshot(
+            connection,
+            evidence_directory,
+            allow_leading_warmup=allow_leading_warmup,
+        )
     except BaseException:
         if owns_snapshot and connection.in_transaction:
             connection.execute("ROLLBACK")
@@ -77,7 +95,12 @@ def plan_existing_chain_extensions(
     return plan
 
 
-def _plan_in_snapshot(connection: sqlite3.Connection, evidence_directory: Path) -> ExtensionPlan:
+def _plan_in_snapshot(
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    allow_leading_warmup: bool = False,
+) -> ExtensionPlan:
     verify_execution_lineage_schema(connection)
     versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
     for lottery, strategy, version, execution in connection.execute(
@@ -125,20 +148,48 @@ def _plan_in_snapshot(connection: sqlite3.Connection, evidence_directory: Path) 
         lottery: draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
         for lottery in {key[0] for key in scopes}
     }
+    warmup_by_cohort: dict[ExecutionCohortKey, dict[str, _WarmupVersionStatus]] = {}
+    if allow_leading_warmup and scopes:
+        warmup_targets: set[tuple[ExecutionCohortKey, str]] = set()
+        for key, (chain_tip, outside) in scopes.items():
+            cohort_warmup = _warmup_eligibility_by_version(connection, key)
+            warmup_by_cohort[key] = cohort_warmup
+            for version in (chain_tip, *outside):
+                status = cohort_warmup.get(version)
+                if status is not None and status.eligible and status.has_not_eligible:
+                    warmup_targets.add((key, version))
+        _refresh_warmup_run_evidence(
+            connection,
+            warmup_targets,
+            bounds,
+            newest_runs,
+            selection_evidence,
+        )
     candidates: list[ExtensionCandidate] = []
     for key, (chain_tip, outside) in sorted(scopes.items()):
         tip_latest = newest_runs.get((key, chain_tip))
         tip_latest_complete = tip_latest if tip_latest is not None and tip_latest[0] else None
         selection_end = bounds[key[0]]
         statistics = _version_statistics(connection, key, selection_end)
+        cohort_warmup = warmup_by_cohort.get(key, {})
+        cells_eligible_by_version = {
+            version: (
+                cohort_warmup[version].eligible
+                if allow_leading_warmup and version in cohort_warmup
+                else (
+                    statistics.get(version, (0, 0, 0))[0] > 0
+                    and statistics.get(version, (0, 0, 0))[2]
+                    == statistics.get(version, (0, 0, 0))[0]
+                )
+            )
+            for version in outside
+        }
         qualified: list[tuple[tuple[str, str], str, _RunEvidence]] = []
         for version in sorted(outside):
             evidence = selection_evidence.get((key, version))
             latest = newest_runs.get((key, version))
-            cells, _within, complete_cells = statistics.get(version, (0, 0, 0))
             if (
-                cells == 0
-                or complete_cells != cells
+                not cells_eligible_by_version[version]
                 or evidence is None
                 or not evidence.complete
                 or latest is None
@@ -178,12 +229,11 @@ def _plan_in_snapshot(connection: sqlite3.Connection, evidence_directory: Path) 
             else:
                 action = "RETIRE"
                 replacement = retired_execution_marker(version)
-                cells, _within, complete_cells = statistics.get(version, (0, 0, 0))
                 reason = _retirement_reason(
                     evidence,
                     latest,
                     tip_latest_complete,
-                    all_cells_complete=cells > 0 and cells == complete_cells,
+                    all_cells_complete=cells_eligible_by_version[version],
                 )
                 payload = _identity_evidence(
                     key,
@@ -243,6 +293,164 @@ def _retirement_reason(
     ):
         return "NOT_NEWER_THAN_CHAIN_TIP"
     return "NOT_SELECTED_AS_NEWEST_OUTSIDE_VERSION"
+
+
+def _draw_id_sort_key(draw_id: str) -> tuple[int, int, str]:
+    """Order ASCII decimal draw IDs numerically and other draw IDs lexically."""
+    if draw_id.isascii() and draw_id.isdecimal():
+        return (0, int(draw_id), "")
+    return (1, 0, draw_id)
+
+
+def _warmup_eligibility_by_version(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+) -> dict[str, _WarmupVersionStatus]:
+    """Evaluate leading-warmup eligibility per execution_version for one cohort.
+
+    A version qualifies iff:
+    (a) complete_count > 0;
+    (b) every cell is COMPLETE or NOT_ELIGIBLE (zero FAILED, TYPED_CLOSURE, or other);
+    (c) every NOT_ELIGIBLE target_draw_id is strictly less than min(COMPLETE target_draw_id).
+    """
+    complete_counts: dict[str, int] = {}
+    not_eligible_counts: dict[str, int] = {}
+    other_counts: dict[str, int] = {}
+    min_complete_draw: dict[str, tuple[int, int, str]] = {}
+    max_not_eligible_draw: dict[str, tuple[int, int, str]] = {}
+    versions: set[str] = set()
+
+    for version, target_draw_id, status in connection.execute(
+        "SELECT execution_version,target_draw_id,execution_status "
+        "FROM replay_backfill_cells "
+        "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?",
+        key,
+    ):
+        version_str = cast(str, version)
+        draw_key = _draw_id_sort_key(cast(str, target_draw_id))
+        status_str = cast(str, status)
+        versions.add(version_str)
+        if status_str == "COMPLETE":
+            complete_counts[version_str] = complete_counts.get(version_str, 0) + 1
+            current_min = min_complete_draw.get(version_str)
+            if current_min is None or draw_key < current_min:
+                min_complete_draw[version_str] = draw_key
+        elif status_str == "NOT_ELIGIBLE":
+            not_eligible_counts[version_str] = not_eligible_counts.get(version_str, 0) + 1
+            current_max = max_not_eligible_draw.get(version_str)
+            if current_max is None or draw_key > current_max:
+                max_not_eligible_draw[version_str] = draw_key
+        else:
+            other_counts[version_str] = other_counts.get(version_str, 0) + 1
+
+    result: dict[str, _WarmupVersionStatus] = {}
+    for version_str in versions:
+        complete = complete_counts.get(version_str, 0)
+        not_eligible = not_eligible_counts.get(version_str, 0)
+        other = other_counts.get(version_str, 0)
+        eligible = (
+            complete > 0
+            and other == 0
+            and (
+                not_eligible == 0
+                or max_not_eligible_draw[version_str] < min_complete_draw[version_str]
+            )
+        )
+        result[version_str] = _WarmupVersionStatus(
+            eligible=eligible,
+            has_not_eligible=not_eligible > 0,
+        )
+    return result
+
+
+def _refresh_warmup_run_evidence(
+    connection: sqlite3.Connection,
+    target_pairs: set[tuple[ExecutionCohortKey, str]],
+    bounds: dict[str, int | None],
+    newest_runs: dict[tuple[ExecutionCohortKey, str], tuple[bool, str, str]],
+    selection_evidence: dict[tuple[ExecutionCohortKey, str], _RunEvidence],
+) -> None:
+    """Recompute run evidence for warmup-eligible versions that contain NOT_ELIGIBLE cells."""
+    if not target_pairs:
+        return
+    bounds_json = json.dumps(bounds)
+    for key, version in sorted(target_pairs):
+        version_key = (key, version)
+        newest_runs.pop(version_key, None)
+        selection_evidence.pop(version_key, None)
+        lottery = key[0]
+        end = bounds.get(lottery)
+        runs = connection.execute(
+            "SELECT DISTINCT r.run_id,r.created_at "
+            "FROM replay_backfill_runs AS r "
+            "JOIN replay_backfill_run_cells AS rc ON rc.run_id=r.run_id "
+            "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
+            "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+            "AND c.execution_version=? ORDER BY r.run_id",
+            (*key, version),
+        ).fetchall()
+        for run_id_value, created_at_value in runs:
+            if not isinstance(run_id_value, str):
+                continue
+            created_at = str(created_at_value)
+            has_complete_row = connection.execute(
+                "SELECT 1 FROM replay_backfill_run_cells AS rc "
+                "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
+                "WHERE rc.run_id=? AND c.lottery_type=? AND c.strategy_id=? "
+                "AND c.strategy_version=? AND c.execution_version=? "
+                "AND c.execution_status='COMPLETE' LIMIT 1",
+                (run_id_value, *key, version),
+            ).fetchone()
+            run_complete = has_complete_row is not None
+            run_key = (run_complete, created_at, run_id_value)
+            previous_newest = newest_runs.get(version_key)
+            if previous_newest is None or run_key > previous_newest:
+                newest_runs[version_key] = run_key
+
+            if end is None:
+                continue
+            out_of_window = connection.execute(
+                "SELECT 1 FROM replay_backfill_run_cells AS rc "
+                "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
+                "WHERE rc.run_id=? AND NOT ("
+                "typeof(c.target_draw_id)='text' AND length(c.target_draw_id) IN (8,9) "
+                "AND instr(c.target_draw_id,char(0))=0 AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                "AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 "
+                "AND json_extract(?,'$.' || c.lottery_type)"
+                ") LIMIT 1",
+                (run_id_value, bounds_json),
+            ).fetchone()
+            if out_of_window is not None:
+                continue
+            row = connection.execute(
+                "SELECT r.manifest_json FROM replay_backfill_runs r WHERE r.run_id=? AND "
+                "CASE WHEN json_valid(r.manifest_json) THEN "
+                "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+                + _selection_manifest_filter(),
+                (run_id_value, lottery, end, end, end),
+            ).fetchone()
+            if row is None or not isinstance(row[0], str):
+                continue
+            manifest = row[0]
+            if not _manifest_covers_cohort(manifest, run_id_value, key, version):
+                continue
+            evidence = _RunEvidence(
+                run_id=run_id_value,
+                created_at=created_at,
+                complete=run_complete,
+                manifest_text=manifest,
+            )
+            previous_evidence = selection_evidence.get(version_key)
+            if previous_evidence is None or (
+                evidence.complete,
+                evidence.created_at,
+                evidence.run_id,
+            ) > (
+                previous_evidence.complete,
+                previous_evidence.created_at,
+                previous_evidence.run_id,
+            ):
+                selection_evidence[version_key] = evidence
 
 
 def _version_statistics(
@@ -385,13 +593,18 @@ def record_existing_chain_extensions(
     evidence_directory: Path,
     *,
     decision_actor: str = "msa_merge",
+    allow_leading_warmup: bool = False,
 ) -> ExtensionPlan:
     """Materialise source evidence and append extension/retirement edges in caller's tx."""
     if not connection.in_transaction:
         raise ValueError("cohort decisions require an active write transaction")
     if not decision_actor.strip():
         raise ValueError("decision actor must not be empty")
-    plan = plan_existing_chain_extensions(connection, evidence_directory)
+    plan = plan_existing_chain_extensions(
+        connection,
+        evidence_directory,
+        allow_leading_warmup=allow_leading_warmup,
+    )
     decisions = tuple(row for cohort in plan.candidates for row in cohort.decisions)
     if decisions:
         _prepare_evidence_directory(evidence_directory)

@@ -2175,6 +2175,34 @@ export interface paths {
                 }
         }
     }
+  "/api/v1/replay-backfill/official-ranking/readonly-preview": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery_type": components['schemas']["LotteryType"]
+              "window"?: "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
+              "include_excluded"?: boolean
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["OfficialRankingResponse"]
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"] | components['schemas']["ReplayBackfillErrorResponse"]
+                                  }
+                        }
+                  503: {
+                          content: {
+                                    "application/json": components['schemas']["ReplayBackfillErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/replay-backfill/strategy-runs": {
       get: {
           parameters: {

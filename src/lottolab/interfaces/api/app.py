@@ -112,7 +112,10 @@ from lottolab.interfaces.api.multiwindow_success_windows import (
     create_multiwindow_success_windows_router,
 )
 from lottolab.interfaces.api.p638_historical import create_p638_historical_router
-from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
+from lottolab.interfaces.api.replay_backfill import (
+    create_replay_backfill_router,
+    read_only_preview_store_from_environment,
+)
 from lottolab.interfaces.api.replay_execution import (
     ReplayExecutor,
     create_replay_execution_router,
@@ -198,6 +201,7 @@ def create_app(
             else None
         )
     resolved_catalog = catalog if catalog is not None else production_catalog()
+    read_only_preview_store = read_only_preview_store_from_environment()
     resolved_paths_provider = (
         data_paths_provider if data_paths_provider is not None else resolve_local_data_paths
     )
@@ -352,7 +356,9 @@ def create_app(
     app.include_router(create_replay_execution_router(replay_executor))
     app.include_router(
         create_replay_backfill_router(
-            resolved_replay_backfill_store, window_draw_reader=replay_window_draw_reader
+            resolved_replay_backfill_store,
+            window_draw_reader=replay_window_draw_reader,
+            read_only_preview_store=read_only_preview_store,
         )
     )
     app.include_router(create_t539_historical_router(t539_historical_query_repository_factory))

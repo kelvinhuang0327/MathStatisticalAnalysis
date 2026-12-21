@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tracemalloc
 from io import StringIO
 from typing import Any, cast
 
@@ -218,6 +219,71 @@ def test_duplicate_group_index_is_incomplete() -> None:
     assert result["acceptance"]["focused_pytest"]["passed"] is None
 
 
+def test_unordered_but_contiguous_group_indexes_are_complete() -> None:
+    result = summarize_envelope(
+        envelope(
+            [
+                group(index=1, total=2),
+                group(index=0, total=2),
+            ]
+        )
+    )
+    assert result["summary_complete"] is True
+    assert result["execution_status"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("bad_index", "expected_issue"),
+    [
+        (-1, "invalid_group_index"),
+        (True, "invalid_group_index"),
+        (2, "group_index_partition_gap"),
+    ],
+)
+def test_invalid_group_index_cannot_become_complete(bad_index: object, expected_issue: str) -> None:
+    item = group(index=0, total=1)
+    item["record"]["group_index"] = bad_index
+    result = summarize_envelope(envelope([item]))
+    assert result["summary_complete"] is False
+    if expected_issue == "invalid_group_index":
+        assert expected_issue in result["groups"][0]["issues"]
+    else:
+        assert expected_issue in result["issues"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_issue"),
+    [
+        ({"collected": 1, "selected": 2}, "selected_exceeds_collected"),
+        ({"passed": 3}, "passed_exceeds_completed"),
+        ({"started": 1}, "completed_exceeds_started"),
+        ({"collection_errors": 1}, "collection_errors_exceed_errors"),
+    ],
+)
+def test_contradictory_count_fields_are_not_complete(
+    overrides: dict[str, int], expected_issue: str
+) -> None:
+    item = group()
+    item["record"].update(overrides)
+    result = summarize_envelope(envelope([item]))
+    assert result["summary_complete"] is False
+    assert expected_issue in result["groups"][0]["issues"]
+    assert result["acceptance"]["focused_pytest"]["passed"] is None
+
+
+def test_large_declared_group_count_uses_memory_for_observed_groups_only() -> None:
+    item = group(index=0, total=1_000_000_000)
+    tracemalloc.start()
+    result = summarize_envelope(envelope([item], group_count=1_000_000_000))
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_bytes < 1_000_000
+    assert result["summary_complete"] is False
+    assert result["observed_group_count"] == 1
+    assert result["expected_group_count"] == 1_000_000_000
+    assert result["acceptance"]["focused_pytest"]["passed"] is None
+
+
 def test_no_tests_exit_five_is_failure_not_empty_success() -> None:
     result = summarize_envelope(
         envelope(
@@ -229,12 +295,14 @@ def test_no_tests_exit_five_is_failure_not_empty_success() -> None:
                     started=0,
                     completed=0,
                     passed=0,
+                    complete=False,
+                    incomplete_reasons=["pytest_selected_no_tests"],
                 )
             ],
             wrapper_exit=5,
         )
     )
-    assert result["summary_complete"] is True
+    assert result["summary_complete"] is False
     assert result["execution_status"] == "FAIL"
     assert rs5_focused_check(result["acceptance"]["focused_pytest"]) is False
 

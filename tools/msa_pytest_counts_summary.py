@@ -196,12 +196,26 @@ def _normalize_group(
                 issues.append("selected_count_gap")
             elif completed > selected:
                 issues.append("completed_exceeds_selected")
+        collected = counts["collected"]
+        passed = counts["passed"]
+        collection_errors = counts["collection_errors"]
+        errors = counts["errors"]
+        if selected is not None and collected is not None and selected > collected:
+            issues.append("selected_exceeds_collected")
         if selected is not None and started is not None and started > selected:
             issues.append("started_exceeds_selected")
+        if completed is not None and started is not None and completed > started:
+            issues.append("completed_exceeds_started")
+        if passed is not None and completed is not None and passed > completed:
+            issues.append("passed_exceeds_completed")
+        if collection_errors is not None and errors is not None and collection_errors > errors:
+            issues.append("collection_errors_exceed_errors")
         if selected == 0 and exit_code is not None and exit_code != 5:
             issues.append("zero_selected_without_no_tests_exit")
         if selected is not None and selected > 0 and exit_code == 5:
             issues.append("no_tests_exit_with_selected_items")
+        if exit_code == 5 and complete is True:
+            issues.append("no_tests_exit_marked_complete")
 
     structurally_valid = not any(
         issue.startswith(("invalid_", "missing_", "unknown_count:", "mixed_"))
@@ -212,9 +226,14 @@ def _normalize_group(
             "group_count_mismatch",
             "complete_flag_conflicts_with_incomplete_reasons",
             "completed_exceeds_selected",
+            "selected_exceeds_collected",
             "started_exceeds_selected",
+            "completed_exceeds_started",
+            "passed_exceeds_completed",
+            "collection_errors_exceed_errors",
             "zero_selected_without_no_tests_exit",
             "no_tests_exit_with_selected_items",
+            "no_tests_exit_marked_complete",
             "unrecognized_incomplete_reason",
         }
         for issue in issues
@@ -336,21 +355,22 @@ def summarize_envelope(envelope: Any) -> dict[str, Any]:
     )
 
     indexes = [group["group_index"] for group in normalized if _is_int(group["group_index"])]
-    if len(indexes) != len(set(indexes)):
+    unique_indexes = set(indexes)
+    if len(indexes) != len(unique_indexes):
         issues.append("duplicate_group_index")
-    if expected_group_count is not None:
-        expected_indexes = set(range(expected_group_count))
-        if set(indexes) != expected_indexes:
-            issues.append("group_index_partition_gap")
-
-    valid_partition = (
+    complete_index_partition = (
         expected_group_count is not None
         and expected_group_count > 0
         and len(normalized) == expected_group_count
         and len(indexes) == expected_group_count
-        and set(indexes) == set(range(expected_group_count))
-        and len(indexes) == len(set(indexes))
-        and all(group["record_status"] != "INVALID" for group in normalized)
+        and len(unique_indexes) == len(indexes)
+        and min(unique_indexes) == 0
+        and max(unique_indexes) == expected_group_count - 1
+    )
+    if not complete_index_partition:
+        issues.append("group_index_partition_gap")
+    valid_partition = complete_index_partition and all(
+        group["record_status"] != "INVALID" for group in normalized
     )
     wrapper_consistent, wrapper_issues = _wrapper_consistent(
         wrapper_exit, normalized, valid_partition

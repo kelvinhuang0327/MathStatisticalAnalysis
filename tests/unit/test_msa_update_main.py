@@ -4,6 +4,7 @@ import io
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TextIO
 
 import pytest
 from tools import msa_update_main
@@ -21,9 +22,7 @@ class InteractiveStringIO(io.StringIO):
 
 
 @pytest.fixture(autouse=True)
-def isolate_git_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def isolate_git_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -34,9 +33,7 @@ def isolate_git_configuration(
 
 
 def git(*args: str, cwd: Path) -> str:
-    result = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
-    )
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
     return result.stdout.strip()
 
 
@@ -48,6 +45,7 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
     git("init", "-b", "main", str(seed), cwd=tmp_path)
     (seed / "tools").mkdir()
     shutil.copyfile(UPDATE_MAIN_SOURCE, seed / "tools" / "msa_update_main.py")
+    (seed / "tools" / "protected_paths.txt").write_text("", encoding="utf-8")
     (seed / "tracked.txt").write_text("base\n", encoding="utf-8")
     git("config", "user.name", "synthetic", cwd=seed)
     git("config", "user.email", "synthetic@example.invalid", cwd=seed)
@@ -77,13 +75,37 @@ def install_process_detector(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def run_update(
-    primary: Path, stdin: io.StringIO, stdout: io.StringIO
+    primary: Path,
+    stdin: io.StringIO,
+    stdout: io.StringIO,
+    argv: tuple[str, ...] = (),
 ) -> int:
     return msa_update_main.main(
+        argv=argv,
         script_path=primary / "tools" / "msa_update_main.py",
         stdin=stdin,
         stdout=stdout,
     )
+
+
+def make_recent_merge(primary: Path, seed: Path, tmp_path: Path) -> Path:
+    git("checkout", "-b", "topic", cwd=seed)
+    (seed / "topic.txt").write_text("topic\n", encoding="utf-8")
+    git("add", "topic.txt", cwd=seed)
+    git("commit", "-m", "topic commit", cwd=seed)
+    topic_head = git("rev-parse", "HEAD", cwd=seed)
+
+    git("checkout", "main", cwd=seed)
+    (seed / "main.txt").write_text("main\n", encoding="utf-8")
+    git("add", "main.txt", cwd=seed)
+    git("commit", "-m", "main first parent", cwd=seed)
+    git("merge", "--no-ff", "topic", "-m", "merge topic", cwd=seed)
+    git("push", "origin", "HEAD:refs/heads/main", cwd=seed)
+    git("fetch", "origin", cwd=primary)
+
+    worktree = tmp_path / "merged-worktree"
+    git("worktree", "add", "--detach", str(worktree), topic_head, cwd=primary)
+    return worktree
 
 
 def test_tools_only_update_prints_no_source_risk(
@@ -189,3 +211,180 @@ def test_fetch_advance_reprints_summary_and_asks_again(
     assert SOURCE_UNCHANGED in rendered
     assert SOURCE_CHANGED in rendered
     assert "    src/lottolab/fetched.py" in rendered
+
+
+def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
+    tmp_path: Path,
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    candidate = make_recent_merge(primary, seed, tmp_path)
+    output = io.StringIO()
+
+    result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
+
+    listing_lines = output.getvalue().splitlines()
+    assert result == 0
+    assert "Reclaim hint: candidates=1" in listing_lines[0]
+    assert f"List: {primary / '.task-data/_scratch/post-merge-reclaim'}" in output.getvalue()
+    owner_command = next(line for line in listing_lines if line.startswith("Owner command: "))
+    assert str(primary / ".venv/bin/python") in owner_command
+    assert str(primary / "tools/msa_delete.py") in owner_command
+    assert "--execute --from-list" in owner_command
+    assert "--force" not in owner_command
+
+    listing = Path(
+        next(line.removeprefix("List: ") for line in listing_lines if line.startswith("List: "))
+    )
+    assert listing.read_text(encoding="utf-8") == f"{candidate}\n"
+    assert "被擋的項目會自動略過" in listing_lines[-1]
+    assert "執行期間不要合併 PR" in listing_lines[-1]
+    assert "y 要在同一分頁輸入" in listing_lines[-1]
+
+
+def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_primary(
+    tmp_path: Path,
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    clean_candidate = make_recent_merge(primary, seed, tmp_path)
+    merged_head = git("rev-parse", "HEAD", cwd=clean_candidate)
+
+    dirty = tmp_path / "dirty-worktree"
+    git("worktree", "add", "--detach", str(dirty), merged_head, cwd=primary)
+    (dirty / "topic.txt").write_text("dirty\n", encoding="utf-8")
+
+    locked = tmp_path / "locked-worktree"
+    git("worktree", "add", "--detach", str(locked), merged_head, cwd=primary)
+    git("worktree", "lock", str(locked), cwd=primary)
+
+    protected_root = tmp_path / "protected"
+    protected = protected_root / "protected-worktree"
+    git("worktree", "add", "--detach", str(protected), merged_head, cwd=primary)
+    protected_file = primary / "tools" / "protected_paths.txt"
+    protected_file.write_text(f"{protected}\n", encoding="utf-8")
+
+    git("checkout", "-b", "unmerged", cwd=seed)
+    (seed / "unmerged.txt").write_text("not merged\n", encoding="utf-8")
+    git("add", "unmerged.txt", cwd=seed)
+    git("commit", "-m", "unmerged feature", cwd=seed)
+    git("push", "origin", "HEAD:refs/heads/unmerged", cwd=seed)
+    git("fetch", "origin", cwd=primary)
+    unmerged = tmp_path / "unmerged-worktree"
+    git(
+        "worktree",
+        "add",
+        "--detach",
+        str(unmerged),
+        "refs/remotes/origin/unmerged",
+        cwd=primary,
+    )
+
+    first_parent = git("rev-parse", "refs/remotes/origin/main^1", cwd=primary)
+    zero_commit = tmp_path / "zero-commit-worktree"
+    git("worktree", "add", "--detach", str(zero_commit), first_parent, cwd=primary)
+
+    output = io.StringIO()
+    result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
+
+    assert result == 0
+    list_line = next(line for line in output.getvalue().splitlines() if line.startswith("List: "))
+    listing = Path(list_line.removeprefix("List: "))
+    assert listing.read_text(encoding="utf-8").splitlines() == [str(clean_candidate)]
+    assert str(primary) not in listing.read_text(encoding="utf-8")
+    assert str(dirty) not in listing.read_text(encoding="utf-8")
+    assert str(locked) not in listing.read_text(encoding="utf-8")
+    assert str(protected) not in listing.read_text(encoding="utf-8")
+    assert str(unmerged) not in listing.read_text(encoding="utf-8")
+    assert str(zero_commit) not in listing.read_text(encoding="utf-8")
+
+
+def test_reclaim_hint_errors_warn_without_changing_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+
+    def fail_hint(_main_checkout: Path, _stdout: io.StringIO) -> None:
+        raise OSError("synthetic hint failure")
+
+    monkeypatch.setattr(msa_update_main, "_print_reclaim_hint", fail_hint)
+
+    def no_processes(_path: Path) -> list[str]:
+        return []
+
+    monkeypatch.setattr(msa_update_main, "list_relevant_processes", no_processes)
+    hint_only_result = run_update(
+        primary, io.StringIO(), io.StringIO(), argv=("--reclaim-hint-only",)
+    )
+    normal_output = io.StringIO()
+    normal_result = run_update(primary, io.StringIO(), normal_output)
+
+    assert hint_only_result == 0
+    assert normal_result == 0
+    assert "Fast-forward complete:" in normal_output.getvalue()
+    assert capsys.readouterr().err.count("WARN: reclaim hint failed: synthetic hint failure") == 2
+
+
+def test_no_reclaim_hint_skips_hint_after_successful_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    install_process_detector(monkeypatch)
+    calls: list[Path] = []
+
+    def record_hint(main_checkout: Path, _stdout: TextIO) -> None:
+        calls.append(main_checkout)
+
+    monkeypatch.setattr(
+        msa_update_main,
+        "_safe_print_reclaim_hint",
+        record_hint,
+    )
+
+    output = InteractiveStringIO()
+    result = run_update(
+        primary,
+        InteractiveStringIO("y\n"),
+        output,
+        argv=("--no-reclaim-hint",),
+    )
+
+    assert result == 0
+    assert "Reclaim hint:" not in output.getvalue()
+    assert calls == []
+
+
+def test_reclaim_hint_only_does_not_fast_forward_or_require_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    make_recent_merge(primary, seed, tmp_path)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+
+    def fail_if_fast_forward_path_is_entered(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("hint-only must not check or request fast-forward")
+
+    monkeypatch.setattr(
+        msa_update_main, "_confirm_idle_processes", fail_if_fast_forward_path_is_entered
+    )
+    output = io.StringIO()
+    result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
+
+    assert result == 0
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+    assert "Reclaim hint: candidates=1" in output.getvalue()
+
+
+def test_zero_reclaim_candidates_print_one_line_without_creating_directory(
+    tmp_path: Path,
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    output = io.StringIO()
+
+    result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
+
+    assert result == 0
+    assert output.getvalue().splitlines() == [
+        "Reclaim hint: candidates=0; no clean merged worktrees are eligible."
+    ]
+    assert not (primary / ".task-data/_scratch/post-merge-reclaim").exists()

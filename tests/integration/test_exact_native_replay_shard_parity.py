@@ -11,7 +11,10 @@ pytest ``tmp_path``, never to ``.task-data`` or a formal draw database.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import cast
@@ -19,6 +22,7 @@ from typing import cast
 from lottolab.application.holdout.promotion import draw_upper_bound
 from lottolab.application.use_cases.replay_exact_native_targets import (
     ReplayTargetRangeRequest,
+    ReplayTargetRangeResult,
     catalog_freeze,
     causal_row,
     replay_cell,
@@ -42,11 +46,7 @@ FIXTURE_PATH = (
     / "biglotto_exact_native_115000011_parity_slice.jsonl"
 )
 DRAW_HISTORY_FIXTURE_PATH = (
-    REPO_ROOT
-    / "tests"
-    / "fixtures"
-    / "replay"
-    / "biglotto_selection_draws_115000011.jsonl"
+    REPO_ROOT / "tests" / "fixtures" / "replay" / "biglotto_selection_draws_115000011.jsonl"
 )
 RUN_ID = "B649_K5_K10_K20_EXACT_NATIVE_REFRESH_115000011_R1"
 MAX_VISIBLE_DRAW = "115000011"
@@ -54,6 +54,11 @@ EXPECTED_MAIN_NUMBERS = (4, 12, 24, 25, 39, 48)
 EXPECTED_SPECIAL_NUMBER = 9
 EXPECTED_FULL_SELECTION_SHA256 = "ba47e0f0cbf5c5aadd8f2243aa53e9c054b8a5adf0df03a4cc197c61a3544553"
 EXPECTED_FULL_SELECTION_ROWS = 14651
+FULL_SELECTION_WORKERS = 4
+
+
+def _replay_range(request: ReplayTargetRangeRequest) -> ReplayTargetRangeResult:
+    return replay_exact_native_target_range(request)
 
 
 def _fixture_rows() -> list[dict[str, object]]:
@@ -63,9 +68,7 @@ def _fixture_rows() -> list[dict[str, object]]:
 
 def _selection_draw_rows() -> list[dict[str, object]]:
     with DRAW_HISTORY_FIXTURE_PATH.open("r", encoding="utf-8") as handle:
-        return [
-            cast(dict[str, object], json.loads(line)) for line in handle if line.strip()
-        ]
+        return [cast(dict[str, object], json.loads(line)) for line in handle if line.strip()]
 
 
 def _selection_draws() -> tuple[Draw, ...]:
@@ -192,7 +195,9 @@ def test_canonical_engine_reproduces_full_selection_evidence_byte_identically(
     tmp_path: Path,
 ) -> None:
     """Replays the complete experiment-visible history: 2093 targets x 7
-    bindings = 14651 cells. Writes only under ``tmp_path``."""
+    bindings = 14651 cells. Four contiguous ranges run in separate processes;
+    their evidence is concatenated in target order and checked against the
+    same full-selection digest. Writes only under ``tmp_path``."""
 
     all_draws = _current_universe()
     db_path = _write_draw_authority_fixture_db(tmp_path)
@@ -207,8 +212,34 @@ def test_canonical_engine_reproduces_full_selection_evidence_byte_identically(
         expected_main_numbers=EXPECTED_MAIN_NUMBERS,
         expected_special_number=EXPECTED_SPECIAL_NUMBER,
     )
-    result = replay_exact_native_target_range(request)
+    boundaries = [
+        (
+            len(all_draws) * index // FULL_SELECTION_WORKERS,
+            len(all_draws) * (index + 1) // FULL_SELECTION_WORKERS,
+        )
+        for index in range(FULL_SELECTION_WORKERS)
+    ]
+    partial_paths = [
+        tmp_path / f"target_evidence_{index}.jsonl" for index in range(FULL_SELECTION_WORKERS)
+    ]
+    requests = [
+        replace(request, output_path=output_path, start_index=start, end_index=end)
+        for (start, end), output_path in zip(boundaries, partial_paths, strict=True)
+    ]
 
-    assert result.actual_rows == EXPECTED_FULL_SELECTION_ROWS
-    assert result.binding_count == 7
-    assert result.evidence_sha256 == EXPECTED_FULL_SELECTION_SHA256
+    with ProcessPoolExecutor(max_workers=FULL_SELECTION_WORKERS) as executor:
+        results = tuple(executor.map(_replay_range, requests))
+
+    assert all(result.binding_count == 7 for result in results)
+    assert all(
+        result.actual_rows == (end - start) * result.binding_count
+        for result, (start, end) in zip(results, boundaries, strict=True)
+    )
+    assert sum(result.actual_rows for result in results) == EXPECTED_FULL_SELECTION_ROWS
+
+    with request.output_path.open("wb") as combined:
+        for partial_path in partial_paths:
+            with partial_path.open("rb") as partial:
+                shutil.copyfileobj(partial, combined)
+
+    assert sha256_file(request.output_path) == EXPECTED_FULL_SELECTION_SHA256

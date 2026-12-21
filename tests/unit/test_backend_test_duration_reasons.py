@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -22,6 +26,54 @@ def _reason_counts(summary: dict[str, Any]) -> dict[str, int]:
     counts: object = summary["missing_phase_reason_counts"]
     assert isinstance(counts, dict)
     return cast(dict[str, int], counts)
+
+
+def _run_real_pytest_case(
+    tmp_path: Path, name: str, fixture_source: str, test_source: str
+) -> tuple[int, dict[str, Any]]:
+    case_root = tmp_path / name
+    case_root.mkdir()
+    test_dir = case_root / "tests" / "unit"
+    test_dir.mkdir(parents=True)
+    (case_root / "conftest.py").write_text(
+        "from tools.backend_test_durations import BackendTestDurations\n"
+        "def pytest_configure(config):\n"
+        "    config.pluginmanager.register(BackendTestDurations(), 'duration-test')\n",
+        encoding="utf-8",
+    )
+    (test_dir / "test_case.py").write_text(fixture_source + "\n" + test_source, encoding="utf-8")
+    env = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env["PYTHONPATH"] = os.pathsep.join(
+        value for value in (repo_root, env.get("PYTHONPATH", "")) if value
+    )
+    env["MSA_BACKEND_TEST_SHARD"] = "shard-1"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--basetemp={tmp_path / (name + '-base')}",
+            "tests/unit/test_case.py",
+        ],
+        cwd=case_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prefix = "MSA_BACKEND_TEST_DURATION_JSON="
+    records = [
+        line[len(prefix) :] for line in completed.stdout.splitlines() if line.startswith(prefix)
+    ]
+    assert len(records) == 1, (
+        f"expected one safe summary, got {completed.stdout!r} {completed.stderr!r}"
+    )
+    return completed.returncode, cast(dict[str, Any], json.loads(records[0]))
 
 
 def test_all_three_phases_remain_complete_and_report_missing_counts_as_zero() -> None:
@@ -105,10 +157,10 @@ def test_missing_teardown_is_unexplained() -> None:
     "extra_event",
     [
         _event("setup", outcome="passed"),
-        _event("teardown", outcome="passed"),
+        _event("teardown", outcome="failed"),
         _event("mystery", outcome="skipped"),
     ],
-    ids=["duplicate-setup", "contradictory-teardown", "unknown-phase"],
+    ids=["duplicate-setup", "failed-teardown", "unknown-phase"],
 )
 def test_duplicate_conflicting_or_unknown_reports_do_not_prove_a_setup_skip(
     extra_event: durations.TimingEvent,
@@ -227,3 +279,92 @@ def test_plugin_hook_emits_one_private_safe_line_and_preserves_exit_code(
     assert "SECRET FAILURE DETAILS" not in output
     assert "ANOTHER PRIVATE DETAIL" not in output
     assert "/Users/" not in output
+
+
+def test_real_pytest_setup_skip_failure_and_pass_emit_expected_phase_reasons(
+    tmp_path: Path,
+) -> None:
+    skip_exit, skipped = _run_real_pytest_case(
+        tmp_path,
+        "setup-skip",
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def gate():\n"
+        "    pytest.skip('synthetic skip')",
+        "def test_case():\n    pass",
+    )
+    failed_exit, failed = _run_real_pytest_case(
+        tmp_path,
+        "setup-failed",
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def gate():\n"
+        "    raise RuntimeError('synthetic setup failure')",
+        "def test_case():\n    pass",
+    )
+    passed_exit, passed = _run_real_pytest_case(
+        tmp_path,
+        "normal-pass",
+        "",
+        "def test_case():\n    assert True",
+    )
+
+    observed = json.dumps(
+        {
+            "skip": [skip_exit, skipped["missing_phase_reason_counts"]],
+            "failed": [failed_exit, failed["missing_phase_reason_counts"]],
+            "passed": [passed_exit, passed["complete"]],
+        },
+        sort_keys=True,
+    )
+    assert skip_exit == 0, observed
+    assert failed_exit == 1, observed
+    assert passed_exit == 0, observed
+    assert skipped["pytest_exit_code"] == 0, observed
+    assert failed["pytest_exit_code"] == 1, observed
+    assert passed["pytest_exit_code"] == 0, observed
+    assert skipped["missing_phase_reason_counts"]["setup_skipped_call_missing"] == 1, observed
+    assert failed["missing_phase_reason_counts"]["setup_failed_call_missing"] == 1, observed
+    assert passed["complete"] is True, observed
+
+
+def test_duplicate_teardown_reports_do_not_prove_a_setup_skip() -> None:
+    summary = durations.build_summary(
+        [
+            _event("setup", outcome="skipped"),
+            _event("teardown", outcome="passed"),
+            _event("teardown", outcome="passed"),
+        ],
+        shard="shard-1",
+        exit_code=0,
+    )
+
+    assert summary["missing_phase_reason_counts"]["setup_skipped_call_missing"] == 0
+    assert summary["missing_phase_reason_counts"]["unexplained"] == 1
+
+
+def test_real_setup_skip_with_successful_teardown_only_classifies_missing_call(
+    tmp_path: Path,
+) -> None:
+    exit_code, summary = _run_real_pytest_case(
+        tmp_path,
+        "setup-skip-with-teardown",
+        "import pytest\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def gate():\n"
+        "    pytest.skip('synthetic skip')",
+        "def test_case():\n    pass",
+    )
+
+    assert exit_code == 0
+    assert summary["missing_phase_count"] == 1
+    assert summary["missing_phase_counts_by_phase"] == {
+        "setup": 0,
+        "call": 1,
+        "teardown": 0,
+    }
+    assert summary["missing_phase_reason_counts"] == {
+        "setup_skipped_call_missing": 1,
+        "setup_failed_call_missing": 0,
+        "unexplained": 0,
+    }

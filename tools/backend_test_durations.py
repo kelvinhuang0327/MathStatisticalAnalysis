@@ -21,6 +21,7 @@ class TimingEvent:
     node_id: str
     phase: str
     seconds: object
+    outcome: str | None = None
 
 
 def _repo_test_path(node_id: str) -> str | None:
@@ -42,10 +43,23 @@ def build_summary(
     """Aggregate only measured report durations and mark any incomplete run."""
     nodes: dict[str, dict[str, object]] = defaultdict(dict)
     node_paths: dict[str, str | None] = {}
+    reports_by_node: dict[str, list[TimingEvent]] = defaultdict(list)
+    phase_report_counts: dict[str, dict[str, int]] = defaultdict(dict)
+    duplicate_report_nodes: set[str] = set()
+    unknown_phase_nodes: set[str] = set()
+    invalid_timing_nodes: set[str] = set()
     invalid_report_count = 0
     for event in events:
         path = _repo_test_path(event.node_id)
         node_paths[event.node_id] = path
+        reports_by_node[event.node_id].append(event)
+        if event.phase in _PHASES:
+            phase_counts = phase_report_counts[event.node_id]
+            phase_counts[event.phase] = phase_counts.get(event.phase, 0) + 1
+            if phase_counts[event.phase] > 1:
+                duplicate_report_nodes.add(event.node_id)
+        else:
+            unknown_phase_nodes.add(event.node_id)
         if event.phase not in _PHASES or event.phase in nodes[event.node_id]:
             invalid_report_count += 1
             continue
@@ -56,17 +70,38 @@ def build_summary(
         seconds = float(value)
         if not math.isfinite(seconds) or seconds < 0:
             invalid_report_count += 1
+            invalid_timing_nodes.add(event.node_id)
             continue
         nodes[event.node_id][event.phase] = seconds
 
-    file_rows: dict[str, dict[str, float | int]] = {}
+    file_rows: dict[str, dict[str, Any]] = {}
     missing_phase_count = 0
     unknown_file_report_count = 0
+    missing_phase_counts_by_phase = {phase: 0 for phase in _PHASES}
+    missing_phase_reason_counts = {
+        "setup_skipped_call_missing": 0,
+        "setup_failed_call_missing": 0,
+        "unexplained": 0,
+    }
     for node_id, phase_values in nodes.items():
         path = node_paths[node_id]
         if path is None:
             unknown_file_report_count += 1
             continue
+        reports = reports_by_node[node_id]
+        phase_counts = phase_report_counts[node_id]
+        setup_reports = [report for report in reports if report.phase == "setup"]
+        setup_outcome = setup_reports[0].outcome if len(setup_reports) == 1 else None
+        setup_outcome_is_clear = (
+            setup_outcome in {"skipped", "failed"}
+            and "setup" in phase_values
+            and phase_counts.get("setup", 0) == 1
+            and phase_counts.get("call", 0) == 0
+            and phase_counts.get("teardown", 0) == 0
+            and node_id not in duplicate_report_nodes
+            and node_id not in unknown_phase_nodes
+            and node_id not in invalid_timing_nodes
+        )
         row = file_rows.setdefault(
             path,
             {
@@ -78,13 +113,25 @@ def build_summary(
                 "teardown_count": 0,
                 "missing_phase_count": 0,
                 "report_count": 0,
+                "missing_phase_counts_by_phase": {phase: 0 for phase in _PHASES},
+                "missing_phase_reason_counts": dict.fromkeys(missing_phase_reason_counts, 0),
             },
         )
         row["report_count"] = int(row["report_count"]) + 1
         for phase in _PHASES:
             if phase not in phase_values:
                 missing_phase_count += 1
+                missing_phase_counts_by_phase[phase] += 1
                 row["missing_phase_count"] = int(row["missing_phase_count"]) + 1
+                row["missing_phase_counts_by_phase"][phase] += 1
+                reason = "unexplained"
+                if phase == "call" and setup_outcome_is_clear:
+                    if setup_outcome == "skipped":
+                        reason = "setup_skipped_call_missing"
+                    elif setup_outcome == "failed":
+                        reason = "setup_failed_call_missing"
+                missing_phase_reason_counts[reason] += 1
+                row["missing_phase_reason_counts"][reason] += 1
                 continue
             key = f"{phase}_seconds"
             row[key] = float(row[key]) + cast(float, phase_values[phase])
@@ -117,6 +164,8 @@ def build_summary(
                 "observed_total_seconds": observed_total,
                 "report_count": raw_row["report_count"],
                 "missing_phase_count": raw_row["missing_phase_count"],
+                "missing_phase_counts_by_phase": raw_row["missing_phase_counts_by_phase"],
+                "missing_phase_reason_counts": raw_row["missing_phase_reason_counts"],
                 "complete": raw_row["missing_phase_count"] == 0,
             }
         )
@@ -160,6 +209,8 @@ def build_summary(
         "other_observed_total_seconds": other_total,
         "observed_total_seconds": observed_total,
         "missing_phase_count": missing_phase_count,
+        "missing_phase_counts_by_phase": missing_phase_counts_by_phase,
+        "missing_phase_reason_counts": missing_phase_reason_counts,
         "invalid_report_count": invalid_report_count,
         "unknown_file_report_count": unknown_file_report_count,
     }
@@ -172,7 +223,14 @@ class BackendTestDurations:
         self.events: list[TimingEvent] = []
 
     def pytest_runtest_logreport(self, report: Any) -> None:
-        self.events.append(TimingEvent(report.nodeid, report.when, report.duration))
+        self.events.append(
+            TimingEvent(
+                report.nodeid,
+                report.when,
+                report.duration,
+                getattr(report, "outcome", None),
+            )
+        )
 
     def pytest_terminal_summary(self, terminalreporter: Any, exitstatus: int, config: Any) -> None:
         del terminalreporter, config

@@ -57,7 +57,7 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         2: 25,
         3: 26,
         4: 6,
-        5: 13,
+        5: 22,
         6: 3,
         7: 9,
         8: 3,

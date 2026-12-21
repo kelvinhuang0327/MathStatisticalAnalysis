@@ -22,7 +22,7 @@ function row(overrides: Record<string, unknown> = {}) {
     missing_target_evidence: 0,
     conflicting_target_evidence: 0,
     ticket_count: 1,
-    target_ids: ['synthetic-1'],
+    target_ids: ['synthetic-1', 'synthetic-2'],
     start_date: '2026-01-01',
     end_date: '2026-01-01',
     successes: 1,
@@ -181,6 +181,58 @@ describe('explicit read-only ranking preview', () => {
     const malformed = [
       payload({ baseline_policy: 'IID' }),
       ...[-1, 1.5, null, '2'].map(failed_count => payload({ items: [row({ failed_count })] })),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('rejects impossible success counts and rates outside probability bounds', async () => {
+    const malformed = [
+      payload({ items: [row({ successes: 3, evaluated: 2, rate: 1.5 })] }),
+      payload({ items: [row({ successes: 0, evaluated: 2, rate: -0.01 })] }),
+      payload({ items: [row({ successes: 2, evaluated: 2, rate: 1.01 })] }),
+      payload({ items: [row({ successes: 0, evaluated: 0, target_ids: [], rate: 0.5 })] }),
+      payload({ items: [row({ successes: 1, evaluated: 2, rate: 0.25 })] }),
+      payload({ items: [row({ baseline: -0.01 })] }),
+      payload({ items: [row({ exact_expectation: 1.01 })] }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('preserves legal zero, one, null, and negative gain values', async () => {
+    const legalRows = [
+      row({ successes: 0, evaluated: 2, rate: 0, baseline: 0, exact_expectation: 0 }),
+      row({ successes: 2, evaluated: 2, rate: 1, baseline: 1, exact_expectation: 1 }),
+      row({ successes: 0, evaluated: 0, target_ids: [], rate: null, baseline: null, exact_expectation: null,
+        delta: -0.25, structural_gain: -0.5, predictive_gain: -0.25 }),
+    ]
+    for (const item of legalRows) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload({ items: [item] })))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request)).resolves.toBeDefined()
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('rejects invalid p-values and family counts inconsistent with tested rows', async () => {
+    const malformed = [
+      payload({ items: [row({ predictive_gain_p_value: -0.01 })] }),
+      payload({ items: [row({ predictive_gain_p_holm: 1.01 })] }),
+      payload({ family_verdict: { verdict: 'NO_EDGE', alpha: 0.05, ranked: 1, layout_above_random: 0,
+        tested: 1, holm_significant: 2, bh_significant: 0, best: null } }),
+      payload({ family_verdict: { verdict: 'NO_EDGE', alpha: 0.05, ranked: 1, layout_above_random: 0,
+        tested: 0, holm_significant: 0, bh_significant: 1, best: null } }),
     ]
     for (const body of malformed) {
       const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))

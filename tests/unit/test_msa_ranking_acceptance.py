@@ -228,7 +228,11 @@ class _FakeStore:
 
     @contextmanager
     def official_ranking_snapshot(
-        self, lottery_type: str, window: str = "FULL"
+        self,
+        lottery_type: str,
+        window: str = "FULL",
+        *,
+        selection_projection: Any | None = None,
     ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
         self.calls.append((lottery_type, window))
         yield [], iter(()), ()
@@ -764,7 +768,11 @@ def test_strict_snapshot_fingerprints_the_aggregated_inputs(
 
         @contextmanager
         def official_ranking_snapshot(
-            self, lottery_type: str, window: str = "FULL"
+            self,
+            lottery_type: str,
+            window: str = "FULL",
+            *,
+            selection_projection: Any | None = None,
         ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
             yield [{"target_draw_id": "1"}], iter([{"value": self.cell_value}]), ()
 
@@ -837,10 +845,18 @@ def test_take_strict_snapshot_uses_selection_end_only_without_loading_boundaries
     class Store:
         ranking_read_mode = promotion.DrawReadMode.EXPERIMENT
 
+        def __init__(self) -> None:
+            self.selection_projections: list[Any] = []
+
         @contextmanager
         def official_ranking_snapshot(
-            self, lottery_type: str, window: str = "FULL"
+            self,
+            lottery_type: str,
+            window: str = "FULL",
+            *,
+            selection_projection: Any | None = None,
         ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
+            self.selection_projections.append(selection_projection)
             if window == "FULL":
                 yield (
                     [{"target_draw_id": "115000009"}, {"target_draw_id": "115000011"}],
@@ -850,8 +866,9 @@ def test_take_strict_snapshot_uses_selection_end_only_without_loading_boundaries
             else:
                 yield [], iter(()), ()
 
+    store = Store()
     snapshot = acceptance.take_strict_snapshot(
-        Store(),
+        store,
         ["BIG_LOTTO"],
         ["FULL", "RECENT_50"],
         selection_bounds_path=bounds_path,
@@ -859,6 +876,12 @@ def test_take_strict_snapshot_uses_selection_end_only_without_loading_boundaries
     provenance = snapshot["provenance"]
     assert provenance["boundary_isolation"] == "selection_end_only"
     assert provenance["bounds"] == {"BIG_LOTTO": 115000011}
+    assert len(store.selection_projections) == 2
+    assert all(
+        isinstance(projection, promotion.SelectionBoundProjection)
+        and projection.verified_upper_bound("BIG_LOTTO") == 115000011
+        for projection in store.selection_projections
+    )
     assert provenance["max_observed_draw_ids"] == {
         "BIG_LOTTO/FULL": "115000011",
         "BIG_LOTTO/RECENT_50": None,
@@ -911,7 +934,11 @@ def test_take_strict_snapshot_rejects_out_of_bound_or_invalid_target_ids(
 
         @contextmanager
         def official_ranking_snapshot(
-            self, lottery_type: str, window: str = "FULL"
+            self,
+            lottery_type: str,
+            window: str = "FULL",
+            *,
+            selection_projection: Any | None = None,
         ) -> Generator[tuple[list[Any], Iterator[Any], tuple[Any, ...]]]:
             yield [bad_target], iter(()), ()
 

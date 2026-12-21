@@ -93,6 +93,12 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         (f"research_cwmc_{arm}_k5", "CWMC_V1")
         for arm in ("weighted", "uniform", "low_overlap", "fixed")
     )
+    native_identities.update(
+        (f"research_cwmc_{arm}_pool{width}_k5_r2", "CWMC_POOL_V2")
+        for arm in ("weighted", "uniform")
+        for width in (10, 12, 14, 15)
+    )
+    native_identities.add(("research_cwmc_fixed_disjoint_k5_r2", "CWMC_POOL_V2"))
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh06_k5_event_kernel_gate_v1",
@@ -100,7 +106,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 169
+    assert len(native_identities) == 187
     assert {
         (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
         for row in payload["strategies"]

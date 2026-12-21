@@ -31,6 +31,10 @@ function isNullableFiniteNumber(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value))
 }
 
+function isProbability(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1)
+}
+
 function isNullableInteger(value: unknown): value is number | null {
   return value === null || isCount(value)
 }
@@ -48,6 +52,8 @@ function isOfficialRankingRow(value: unknown): value is RankingRow {
   if (typeof row.registered !== 'boolean' || typeof row.scope_status !== 'string' || !SCOPE_STATUSES.has(row.scope_status)) return false
   if (!['missing_target_evidence', 'conflicting_target_evidence', 'successes', 'evaluated', 'missing', 'unknown']
     .every(key => isCount(row[key]))) return false
+  const successes = row.successes as number
+  const evaluated = row.evaluated as number
   if (!['failed_count', 'not_eligible_count', 'warmup_excluded_count']
     .every(key => row[key] === undefined || isCount(row[key]))) return false
   if (!isNullableInteger(row.ticket_count)
@@ -55,12 +61,32 @@ function isOfficialRankingRow(value: unknown): value is RankingRow {
     || !row.target_ids.every(id => typeof id === 'string')
     || !(row.start_date === null || typeof row.start_date === 'string')
     || !(row.end_date === null || typeof row.end_date === 'string')) return false
+  if (![row.rate, row.baseline, row.exact_expectation].every(isProbability)
+      || (row.original_rate !== undefined && !isProbability(row.original_rate))) return false
+  if (successes > evaluated || evaluated > row.target_ids.length) return false
+  const rate = row.rate as number | null
+  if (rate !== null) {
+    if (evaluated === 0 || Math.abs(rate - successes / evaluated) > 1e-9) return false
+  }
   if (!['rate', 'baseline', 'delta', 'exact_expectation', 'structural_gain', 'predictive_gain']
     .every(key => isNullableFiniteNumber(row[key]))) return false
   if (!['original_rate', 'predictive_gain_ci_low', 'predictive_gain_ci_high', 'predictive_gain_p_value',
     'predictive_gain_p_holm', 'predictive_gain_shrunk', 'minimum_detectable_gain']
     .every(key => isOptionalNullableFiniteNumber(row, key))) return false
   if (row.original_evaluated !== undefined && !isNullableInteger(row.original_evaluated)) return false
+  if (row.predictive_gain_p_value !== undefined && !isProbability(row.predictive_gain_p_value)) return false
+  if (row.predictive_gain_p_holm !== undefined && !isProbability(row.predictive_gain_p_holm)) return false
+  const ciLow = row.predictive_gain_ci_low
+  const ciHigh = row.predictive_gain_ci_high
+  if (ciLow !== undefined && ciLow !== null
+      && (!isNullableFiniteNumber(ciLow) || ciLow < -1 || ciLow > 1)) return false
+  if (ciHigh !== undefined && ciHigh !== null
+      && (!isNullableFiniteNumber(ciHigh) || ciHigh < -1 || ciHigh > 1)) return false
+  if (isNullableFiniteNumber(ciLow) && ciLow !== null
+      && isNullableFiniteNumber(ciHigh) && ciHigh !== null && ciLow > ciHigh) return false
+  const shrunkGain = row.predictive_gain_shrunk
+  if (shrunkGain !== undefined && shrunkGain !== null
+      && (!isNullableFiniteNumber(shrunkGain) || shrunkGain < -1 || shrunkGain > 1)) return false
   if (!((row.unknown_reason === null) || typeof row.unknown_reason === 'string')) return false
   if (row.rank !== null && !isCount(row.rank)) return false
   if (row.structural_parent_id !== undefined && !(row.structural_parent_id === null || typeof row.structural_parent_id === 'string')) return false
@@ -92,9 +118,14 @@ function isFamilyVerdict(value: unknown): boolean {
   if (!isRecord(value)) return false
   if (typeof value.verdict !== 'string'
       || !['PREDICTION_SIGNIFICANT', 'LAYOUT_ONLY', 'NO_EDGE', 'NOT_ENOUGH_DATA'].includes(value.verdict)) return false
-  if (!isNullableFiniteNumber(value.alpha)
+  if (!isProbability(value.alpha)
       || value.alpha === null
+      || value.alpha === 0
       || !['ranked', 'layout_above_random', 'tested', 'holm_significant', 'bh_significant'].every(key => isCount(value[key]))) return false
+  if ((value.layout_above_random as number) > (value.ranked as number)
+      || (value.tested as number) > (value.ranked as number)
+      || (value.holm_significant as number) > (value.tested as number)
+      || (value.bh_significant as number) > (value.tested as number)) return false
   if (value.best === null) return true
   if (!isRecord(value.best)) return false
   const best = value.best
@@ -102,8 +133,8 @@ function isFamilyVerdict(value: unknown): boolean {
     && typeof best.strategy_name === 'string'
     && isNullableInteger(best.ticket_count)
     && isNullableFiniteNumber(best.predictive_gain)
-    && typeof best.p_value === 'number' && Number.isFinite(best.p_value)
-    && typeof best.p_holm === 'number' && Number.isFinite(best.p_holm)
+    && isProbability(best.p_value) && best.p_value !== null
+    && isProbability(best.p_holm) && best.p_holm !== null
 }
 
 /** Validates the actual Pydantic wire contract before preview or legacy behavior can consume it. */

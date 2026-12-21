@@ -1326,6 +1326,7 @@ def _seed_roster_candidate(
     manifest_dataset: str = "roster-dataset-v1",
     source_hash: str | None = None,
     omit_source_hash: bool = False,
+    duplicate_last_target: bool = False,
 ) -> None:
     actual_statuses = statuses or ("COMPLETE",) * len(targets)
     _seed_run(
@@ -1333,9 +1334,15 @@ def _seed_roster_candidate(
         run_id=run_id,
         created_at="2026-02-01T00:00:00Z",
         execution_version="exec-new",
-        targets=targets,
+        targets=(*targets[:-1], "115000020") if duplicate_last_target else targets,
         statuses=actual_statuses,
     )
+    if duplicate_last_target:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET dataset_identity='duplicate-dataset', "
+            "target_draw_id=? WHERE cell_identity=?",
+            (targets[-1], f"cell:{run_id}:{len(targets) - 1}"),
+        )
     manifest: dict[str, object] = {
         "run_id": run_id,
         "lottery_type": "DAILY_539",
@@ -1358,11 +1365,12 @@ def _seed_roster_candidate(
         "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
         (json.dumps(manifest), run_id),
     )
-    connection.execute(
-        "UPDATE replay_backfill_cells SET dataset_identity=? WHERE cell_identity IN "
-        "(SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
-        (row_dataset, run_id),
-    )
+    if not duplicate_last_target:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET dataset_identity=? WHERE cell_identity IN "
+            "(SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
+            (row_dataset, run_id),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1390,6 +1398,7 @@ def test_independent_roster_opt_in_p5rt_cases(tmp_path: Path, case: str, accepte
     manifest_dataset = "roster-dataset-v1"
     source_hash = None
     omit_source_hash = False
+    duplicate_last_target = False
     if case == "half":
         observed = full[:4]
     elif case == "wrong_ids":
@@ -1401,7 +1410,7 @@ def test_independent_roster_opt_in_p5rt_cases(tmp_path: Path, case: str, accepte
     elif case == "missing_hash":
         omit_source_hash = True
     elif case == "duplicate":
-        observed = (*full[:-1], full[-2])
+        duplicate_last_target = True
     elif case == "no_complete":
         statuses = ("TYPED_CLOSURE",) * len(full)
 
@@ -1425,6 +1434,7 @@ def test_independent_roster_opt_in_p5rt_cases(tmp_path: Path, case: str, accepte
             manifest_dataset=manifest_dataset,
             source_hash=source_hash,
             omit_source_hash=omit_source_hash,
+            duplicate_last_target=duplicate_last_target,
         )
         connection.commit()
         key = ("DAILY_539", "multi", "v1")

@@ -28,7 +28,11 @@ class StrategyDescriptor:
     ticket_count: int
     replay_entry: type[PortfolioBetAdapter]
     fingerprint_algorithm: Literal[
-        "renewal_hazard", "conditional_te", "weighted_subset", "disjoint_repair"
+        "renewal_hazard",
+        "conditional_te",
+        "weighted_subset",
+        "disjoint_repair",
+        "marginal_coverage",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

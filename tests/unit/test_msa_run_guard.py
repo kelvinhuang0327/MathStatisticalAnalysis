@@ -18,6 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "msa_run_guard.py"
 TAIPEI = ZoneInfo("Asia/Taipei")
+FIXED_NOW = datetime(2026, 12, 21, 12, 0, tzinfo=TAIPEI)
 
 
 @pytest.fixture(autouse=True)
@@ -1313,7 +1314,8 @@ def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal
         )
     )
 
-    log = isolate_guard_root.parent / "msa-guard-attempts" / f"{datetime.now(TAIPEI):%Y%m%d}.jsonl"
+    attempt_day = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    log = isolate_guard_root.parent / "msa-guard-attempts" / f"{attempt_day:%Y%m%d}.jsonl"
     records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     reasons = {record["reason"] for record in records}
     assert {
@@ -1575,20 +1577,20 @@ def test_worktree_untracked_and_index_activity_are_detected(
         old = datetime(2026, 12, 18, 10, 0, tzinfo=TAIPEI).timestamp()
         for name in ("HEAD", "index", "logs/HEAD"):
             os.utime(_gitdir / name, (old, old))
-        expected_time = datetime.now(TAIPEI).timestamp() - 5 * 60
+        expected_time = FIXED_NOW.timestamp() - 5 * 60
         os.utime(activity_file, (expected_time, expected_time))
     else:
         activity_file = worktree / "staged.txt"
         activity_file.write_text("staged", encoding="utf-8")
         _git(worktree, "add", "staged.txt")
         gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
-        expected_time = datetime.now(TAIPEI).timestamp() - 5 * 60
+        expected_time = FIXED_NOW.timestamp() - 5 * 60
         os.utime(gitdir / "HEAD", (expected_time - 3600, expected_time - 3600))
         os.utime(gitdir / "logs" / "HEAD", (expected_time - 3600, expected_time - 3600))
         os.utime(gitdir / "index", (expected_time, expected_time))
     owner_path = tmp_path / f"{activity}-owner"
     owner_path.mkdir()
-    now = datetime.now(TAIPEI)
+    now = FIXED_NOW
     owner = {
         "code": "active-parent",
         "branch": "codex/active-parent",

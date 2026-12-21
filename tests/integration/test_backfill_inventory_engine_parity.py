@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
+from tests.fixtures.biglotto_layout import COVERAGE_K5_IDENTITIES, LAYOUT_IDENTITIES
 
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
@@ -29,6 +29,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             {(lottery, b.strategy.strategy_id, b.strategy.strategy_version): b for b in bindings}
         )
     expected_new_identities = {
+        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in COVERAGE_K5_IDENTITIES),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
@@ -105,11 +106,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
     assert other_lottery_layouts <= exposed
-    assert len(expected_new_identities) == 165
+    assert len(expected_new_identities) == 165 + 2 * len(COVERAGE_K5_IDENTITIES)
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 165
-    assert len(expected_new_identities & set(engine)) == 165
+    assert len(expected_new_identities & exposed) == 165 + 2 * len(COVERAGE_K5_IDENTITIES)
+    assert len(expected_new_identities & set(engine)) == 165 + 2 * len(COVERAGE_K5_IDENTITIES)
     assert len(exposed) == 211 + len(expected_new_identities) + len(other_lottery_layouts)
     assert len(exposed - expected_new_identities - other_lottery_layouts) == 211
     for identity, binding in engine.items():

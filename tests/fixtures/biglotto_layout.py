@@ -24,3 +24,9 @@ LAYOUT_IDENTITIES = {
     (f"{sid}_layout", f"{parent.strategy_version}+layout_v1")
     for sid, parent in SELECTION_PARENTS.items()
 }
+
+# These parents and their layout wrappers are independent inventory entries.
+COVERAGE_K5_IDENTITIES = {
+    (f"research_cwmc_{arm}_k5", "CWMC_V1")
+    for arm in ("weighted", "uniform", "low_overlap", "fixed")
+}

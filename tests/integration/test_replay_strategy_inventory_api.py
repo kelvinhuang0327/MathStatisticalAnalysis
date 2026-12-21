@@ -8,7 +8,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES, SELECTION_PARENTS
+from tests.fixtures.biglotto_layout import (
+    COVERAGE_K5_IDENTITIES,
+    LAYOUT_IDENTITIES,
+    SELECTION_PARENTS,
+)
 from tools import msa_regen_snapshots as regen
 
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
@@ -89,6 +93,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     )
     native_identities.add(("research_biglotto__quick_ml_corrected_successor_v2", "v2"))
     native_identities.update(LAYOUT_IDENTITIES)
+    native_identities.update(COVERAGE_K5_IDENTITIES)
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh06_k5_event_kernel_gate_v1",
@@ -96,7 +101,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 161
+    assert len(native_identities) == 161 + 2 * len(COVERAGE_K5_IDENTITIES)
     assert {
         (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
         for row in payload["strategies"]

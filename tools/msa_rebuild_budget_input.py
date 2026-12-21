@@ -19,6 +19,40 @@ _CONTINUOUS = {
     "INITIAL_DELTA_ABSENT_ALLOWED",
     "CONTINUOUS_AFTER_INITIAL_ABSENCE",
 }
+_PRIMARY_ROLES = {"delta", "clone"}
+
+
+class _DuplicateJSONKey(ValueError):
+    """Raised when a JSON object repeats a key."""
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJSONKey
+        result[key] = value
+    return result
+
+
+def _valid_continuity(role: str, statuses: list[str]) -> bool:
+    if not statuses or any(status not in _CONTINUOUS for status in statuses):
+        return False
+    if role == "clone":
+        return all(status == "CONTINUOUS" for status in statuses)
+    if all(status == "CONTINUOUS" for status in statuses):
+        return True
+    if statuses[0] != "INITIAL_DELTA_ABSENT_ALLOWED":
+        return False
+    established = False
+    for status in statuses[1:]:
+        if status == "INITIAL_DELTA_ABSENT_ALLOWED" and not established:
+            continue
+        if status == "CONTINUOUS_AFTER_INITIAL_ABSENCE":
+            established = True
+            continue
+        return False
+    return established
 
 
 def _mapping(value: object) -> dict[str, Any] | None:
@@ -119,11 +153,14 @@ def prepare(payload: object) -> dict[str, object]:
             if not isinstance(claimed_sha, str) or claimed_sha != report_sha:
                 missing.append("report.sha256")
             try:
-                parsed = json.loads(report_json)
+                parsed = json.loads(report_json, object_pairs_hook=_unique_object)
                 report_data = _mapping(json.loads(json.dumps(parsed, allow_nan=False)))
+            except _DuplicateJSONKey:
+                missing.append("report.json.duplicate_key")
+                report_data = None
             except (json.JSONDecodeError, TypeError, ValueError):
                 report_data = None
-            if report_data is None:
+            if report_data is None and "report.json.duplicate_key" not in missing:
                 missing.append("report.json_object")
 
     completion = _mapping(root.get("completion"))
@@ -143,6 +180,8 @@ def prepare(payload: object) -> dict[str, object]:
     delta_bytes: int | None = None
     clone_growth_bytes: int | None = None
     continuity: dict[str, bool] = {"delta": False, "clone": False}
+    continuity_sequences: dict[str, list[str]] = {"delta": [], "clone": []}
+    sidecar_replaced = False
     extra_lower_bound: int | None = None
     journal_lower_bound: int | None = None
     if report_data is not None:
@@ -160,6 +199,13 @@ def prepare(payload: object) -> dict[str, object]:
                     missing.append("report.phases.sample")
                     continue
                 phases.append(phase)
+                raw_replaced = phase.get("sidecar_replaced")
+                if not isinstance(raw_replaced, list) or any(
+                    not isinstance(path, str) for path in cast(list[object], raw_replaced)
+                ):
+                    missing.append("report.phases.sidecar_replaced")
+                elif raw_replaced:
+                    sidecar_replaced = True
                 time_ns = sample.get("time_ns")
                 if not _byte_count(time_ns):
                     missing.append("report.phases.time_ns")
@@ -188,7 +234,8 @@ def prepare(payload: object) -> dict[str, object]:
                 missing.append("report.final_delta_bytes")
             else:
                 delta_bytes = cast(int, raw_delta)
-                if final_observed is None or final_observed.get("delta_bytes") != delta_bytes:
+                observed_delta = final_observed.get("delta_bytes") if final_observed else None
+                if not _byte_count(observed_delta) or observed_delta != delta_bytes:
                     missing.append("report.final_delta_matches_last_phase")
             raw_growth = (
                 final_observed.get("clone_growth_bytes") if final_observed is not None else None
@@ -199,27 +246,44 @@ def prepare(payload: object) -> dict[str, object]:
                 clone_growth_bytes = cast(int, raw_growth)
 
             for role in ("delta", "clone"):
-                role_continuous = True
                 for phase_index, phase in enumerate(phases):
                     raw_continuity = phase.get("primary_continuity")
                     prefix = f"report.phases[{phase_index}].primary_continuity.{role}"
                     if not isinstance(raw_continuity, list):
                         missing.append(f"{prefix}.present")
-                        role_continuous = False
                         continue
                     matches: list[dict[str, Any]] = []
+                    seen_roles: set[str] = set()
                     for item in cast(list[object], raw_continuity):
                         continuity_item = _mapping(item)
-                        if continuity_item is not None and continuity_item.get("role") == role:
+                        if continuity_item is None:
+                            missing.append(f"report.phases[{phase_index}].primary_continuity.item")
+                            continue
+                        item_role = continuity_item.get("role")
+                        if type(item_role) is not str or item_role not in _PRIMARY_ROLES:
+                            missing.append(f"report.phases[{phase_index}].primary_continuity.role")
+                            continue
+                        if item_role in seen_roles:
+                            missing.append(
+                                f"report.phases[{phase_index}].primary_continuity.duplicate_role"
+                            )
+                        seen_roles.add(item_role)
+                        if item_role == role:
                             matches.append(continuity_item)
                     if len(matches) != 1:
                         missing.append(f"{prefix}.unique")
-                        role_continuous = False
                         continue
-                    if matches[0].get("status") not in _CONTINUOUS:
-                        missing.append(f"{prefix}.continuous")
-                        role_continuous = False
-                continuity[role] = role_continuous
+                    state = matches[0].get("status")
+                    if type(state) is not str:
+                        missing.append(f"{prefix}.status_type")
+                        continue
+                    continuity_sequences[role].append(state)
+                role_valid = len(continuity_sequences[role]) == len(phases) and _valid_continuity(
+                    role, continuity_sequences[role]
+                )
+                continuity[role] = role_valid
+                if not role_valid:
+                    missing.append(f"report.phases.primary_continuity.{role}.sequence")
 
         raw_extra = report_data.get("extra_peak_lower_bound_bytes")
         if raw_extra is not None:
@@ -268,6 +332,10 @@ def prepare(payload: object) -> dict[str, object]:
             missing.append("J.upper_bound_bytes")
         if journal.get("bound_kind") != "UPPER_BOUND":
             missing.append("J.bound_kind.UPPER_BOUND")
+        if journal.get("bound_basis") != "INDEPENDENT_WHOLE_WINDOW_UPPER_BOUND":
+            missing.append("J.bound_basis.INDEPENDENT_WHOLE_WINDOW_UPPER_BOUND")
+        if journal.get("coverage_scope") != "WHOLE_WINDOW":
+            missing.append("J.coverage_scope.WHOLE_WINDOW")
         j_source = _source(journal.get("source"), "J.source", missing)
         _same_window(journal, "J", window_id, volume_id, missing)
         j_accounting = journal.get("accounting")
@@ -281,6 +349,8 @@ def prepare(payload: object) -> dict[str, object]:
             ]
             if lower_bounds and j_bound < max(lower_bounds):
                 missing.append("J.upper_bound_covers_observed_lower_bound")
+        if sidecar_replaced and journal.get("covers_sidecar_replacements") is not True:
+            missing.append("J.covers_sidecar_replacements")
 
     capacity = _mapping(root.get("capacity"))
     if capacity is None:
@@ -337,6 +407,7 @@ def prepare(payload: object) -> dict[str, object]:
         "status": "UNKNOWN" if missing else "READY_FOR_R8T_EVALUATE",
         "probe_report_source": report_source,
         "probe_report_sha256": report_sha,
+        "sidecar_replacement_observed": sidecar_replaced,
         "execution_allowed": False,
         "missing_evidence": sorted(set(missing)),
     }
@@ -364,6 +435,10 @@ def prepare(payload: object) -> dict[str, object]:
                 "J": {
                     "upper_bound_bytes": j_bound,
                     "bound_kind": "UPPER_BOUND",
+                    "bound_basis": "INDEPENDENT_WHOLE_WINDOW_UPPER_BOUND",
+                    "coverage_scope": "WHOLE_WINDOW",
+                    "covers_sidecar_replacements": journal is not None
+                    and journal.get("covers_sidecar_replacements") is True,
                     "accounting": j_accounting,
                     "overlap_known": True,
                     "source": j_source,
@@ -384,8 +459,22 @@ def prepare(payload: object) -> dict[str, object]:
 
 def main() -> int:
     try:
-        raw = json.load(sys.stdin)
+        raw = json.load(sys.stdin, object_pairs_hook=_unique_object)
         round_tripped = json.loads(json.dumps(raw, allow_nan=False))
+    except _DuplicateJSONKey:
+        print(
+            json.dumps(
+                {
+                    "purpose": "PLANNING_ONLY_NOT_EXECUTION_APPROVAL",
+                    "status": "INVALID_INPUT",
+                    "execution_allowed": False,
+                    "missing_evidence": ["stdin.duplicate_json_key"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return 2
     except (json.JSONDecodeError, TypeError, ValueError):
         print(
             json.dumps(

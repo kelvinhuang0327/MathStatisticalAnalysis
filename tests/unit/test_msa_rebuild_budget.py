@@ -56,6 +56,30 @@ def _roundtrip(payload: dict[str, Any]) -> dict[str, object]:
     return rebuild_budget.evaluate(json.loads(json.dumps(payload)))
 
 
+def _run_cli(raw_input: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "tools.msa_rebuild_budget"],
+        input=raw_input,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _assert_cli_duplicate_rejected(raw_input: str) -> None:
+    completed = _run_cli(raw_input)
+    assert completed.returncode == 2
+    assert completed.stderr == ""
+    assert len(completed.stdout.splitlines()) == 1
+    result = json.loads(completed.stdout)
+    assert result == {
+        "purpose": "PLANNING_ONLY_NOT_EXECUTION_APPROVAL",
+        "status": "INVALID_INPUT",
+        "execution_allowed": False,
+        "missing_evidence": ["stdin.duplicate_json_key"],
+    }
+
+
 @pytest.mark.parametrize(
     ("combined_bytes", "expected_n"),
     [(13_215_283_987, 16), (13_215_283_988, 17)],
@@ -256,16 +280,54 @@ def test_invalid_available_and_reservation_bytes_are_rejected(value: object) -> 
 
 
 def test_cli_reads_one_json_object_and_keeps_planning_only_boundary() -> None:
-    payload = _payload()
-    completed = subprocess.run(
-        [sys.executable, "-B", "-m", "tools.msa_rebuild_budget"],
-        input=json.dumps(payload),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    completed = _run_cli(json.dumps(_payload()))
     assert completed.returncode == 0
     result = json.loads(completed.stdout)
     assert result["purpose"] == "PLANNING_ONLY_NOT_EXECUTION_APPROVAL"
     assert result["execution_allowed"] is False
     assert result["missing_evidence"] == []
+
+
+@pytest.mark.parametrize(
+    "duplicate_fragment",
+    [
+        '"available_bytes":21474836480,"available_bytes":1',
+        '"available_bytes":21474836480,"available_bytes":21474836480',
+        '"available_bytes":21474836480,"available\\u005fbytes":1',
+        '"purpose":"PLANNING_ONLY","purpose":"PLANNING_ONLY"',
+        '"upper_bound_bytes":0,"upper_bound_bytes":1',
+    ],
+    ids=["conflicting-capacity", "same-capacity", "escaped-capacity", "top-level", "journal"],
+)
+def test_cli_rejects_duplicate_json_keys_at_first_parse(duplicate_fragment: str) -> None:
+    raw_input = json.dumps(_payload(), separators=(",", ":"))
+    if duplicate_fragment.startswith('"purpose"'):
+        marker = '"purpose":"PLANNING_ONLY"'
+    elif duplicate_fragment.startswith('"upper_bound_bytes"'):
+        marker = '"upper_bound_bytes":0'
+    else:
+        marker = '"available_bytes":21474836480'
+    before, after = duplicate_fragment.split(",", maxsplit=1)
+    assert raw_input.count(marker) == 1
+    raw_input = raw_input.replace(marker, f"{before},{after}", 1)
+
+    _assert_cli_duplicate_rejected(raw_input)
+
+
+def test_cli_rejects_duplicate_reservation_object_key() -> None:
+    payload = _payload()
+    payload["capacity"]["active_reservations"] = [
+        {
+            "code": "other-task",
+            "unspent_bytes": 100,
+            "included_in_available": False,
+            "window_id": "window-1",
+            "volume_id": "volume-1",
+        }
+    ]
+    raw_input = json.dumps(payload, separators=(",", ":"))
+    marker = '"code":"other-task"'
+    assert raw_input.count(marker) == 1
+    raw_input = raw_input.replace(marker, f'{marker},"code":"other-task"', 1)
+
+    _assert_cli_duplicate_rejected(raw_input)

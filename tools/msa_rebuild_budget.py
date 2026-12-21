@@ -16,6 +16,19 @@ from tools.msa_rebuild_space_probe import planning_gib
 _GIB = 1 << 30
 
 
+class _DuplicateJSONKey(ValueError):
+    """Raised when one JSON object contains a key more than once."""
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateJSONKey
+        result[key] = value
+    return result
+
+
 def _nonnegative_int(value: object, name: str) -> int:
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer byte count")
@@ -243,9 +256,23 @@ def evaluate(payload: object) -> dict[str, object]:
 
 def main() -> int:
     try:
-        raw = json.load(sys.stdin)
+        raw = json.load(sys.stdin, object_pairs_hook=_unique_object)
         round_tripped = json.loads(json.dumps(raw, allow_nan=False))
         result = evaluate(round_tripped)
+    except _DuplicateJSONKey:
+        print(
+            json.dumps(
+                {
+                    "purpose": "PLANNING_ONLY_NOT_EXECUTION_APPROVAL",
+                    "status": "INVALID_INPUT",
+                    "execution_allowed": False,
+                    "missing_evidence": ["stdin.duplicate_json_key"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        return 2
     except (json.JSONDecodeError, TypeError, ValueError) as error:
         print(json.dumps({"status": "INVALID_INPUT", "error": str(error)}, sort_keys=True))
         return 2

@@ -212,9 +212,17 @@ def _owner_records(scratch_root: Path, code: str) -> list[dict[str, Any]]:
             )
             continue
         try:
-            owner = json.loads(owner_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            records.append({"path": str(owner_path), "owner": None, "error": str(exc)})
+            owner = json.loads(
+                owner_path.read_bytes().decode("utf-8"), object_pairs_hook=_unique_json_object
+            )
+        except (OSError, UnicodeError, ValueError):
+            records.append(
+                {
+                    "path": str(owner_path),
+                    "owner": None,
+                    "error": "owner.json is unreadable or invalid",
+                }
+            )
             continue
         if not isinstance(owner, dict):
             records.append(
@@ -453,9 +461,11 @@ def _summary_status(path: Path) -> tuple[str | None, str | None, str | None]:
 
 def _result_status(path: Path) -> tuple[str | None, str | None]:
     try:
-        payload: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return None, f"cannot read result.json: {exc}"
+        payload: Any = json.loads(
+            path.read_bytes().decode("utf-8"), object_pairs_hook=_unique_json_object
+        )
+    except (OSError, UnicodeError, ValueError):
+        return None, "result.json is unreadable or invalid"
     if not isinstance(payload, dict) or "status" not in payload:
         return None, "result.json has no top-level status field"
     payload_object = cast(dict[str, Any], payload)

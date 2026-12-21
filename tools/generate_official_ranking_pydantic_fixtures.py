@@ -2,22 +2,30 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
+from lottolab.domain.draws import LotteryType
 from lottolab.interfaces.api.replay_backfill import (
+    OfficialRankingEligibilitySummary,
+    OfficialRankingExclusionCounts,
     OfficialRankingFamilyVerdict,
     OfficialRankingResponse,
     OfficialRankingRow,
 )
 
-OUTPUT = Path(__file__).resolve().parents[1] / "frontend/src/api/__fixtures__/official-ranking-pydantic-responses.json"
-PAIRS = [
-    ("BIG_LOTTO", "FULL"),
-    ("BIG_LOTTO", "RECENT_50"),
-    ("BIG_LOTTO", "RECENT_300"),
-    ("DAILY_539", "FULL"),
-    ("DAILY_539", "RECENT_50"),
-    ("POWER_LOTTO", "FULL"),
-    ("POWER_LOTTO", "RECENT_50"),
+OUTPUT = (
+    Path(__file__).resolve().parents[1]
+    / "frontend/src/api/__fixtures__/official-ranking-pydantic-responses.json"
+)
+RankingWindow = Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
+PAIRS: list[tuple[LotteryType, RankingWindow]] = [
+    (LotteryType.BIG_LOTTO, "FULL"),
+    (LotteryType.BIG_LOTTO, "RECENT_50"),
+    (LotteryType.BIG_LOTTO, "RECENT_300"),
+    (LotteryType.DAILY_539, "FULL"),
+    (LotteryType.DAILY_539, "RECENT_50"),
+    (LotteryType.POWER_LOTTO, "FULL"),
+    (LotteryType.POWER_LOTTO, "RECENT_50"),
 ]
 
 
@@ -91,32 +99,36 @@ def row(*, pair: str, excluded: bool) -> OfficialRankingRow:
 
 fixtures: dict[str, object] = {}
 for lottery, window in PAIRS:
-    pair = f"{lottery}|{window}"
-    verdict = None if pair == "BIG_LOTTO|RECENT_300" else OfficialRankingFamilyVerdict(
-        verdict="NOT_ENOUGH_DATA",
-        alpha=0.05,
-        ranked=1,
-        layout_above_random=0,
-        tested=1,
-        holm_significant=0,
-        bh_significant=0,
-        best=None,
+    pair = f"{lottery.value}|{window}"
+    verdict = (
+        None
+        if pair == "BIG_LOTTO|RECENT_300"
+        else OfficialRankingFamilyVerdict(
+            verdict="NOT_ENOUGH_DATA",
+            alpha=0.05,
+            ranked=1,
+            layout_above_random=0,
+            tested=1,
+            holm_significant=0,
+            bh_significant=0,
+            best=None,
+        )
     )
     response = OfficialRankingResponse(
         lottery_type=lottery,
         window=window,
         baseline_policy="UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
         items=[row(pair=pair, excluded=False)],
-        eligibility_summary={
-            "strategy_versions": 2,
-            "included": 1,
-            "excluded": 1,
-            "excluded_by_reason": {
-                "NO_MANIFEST": 0,
-                "CUTOFF_UNKNOWN": 0,
-                "SOURCE_UNKNOWN": 1,
-            },
-        },
+        eligibility_summary=OfficialRankingEligibilitySummary(
+            strategy_versions=2,
+            included=1,
+            excluded=1,
+            excluded_by_reason=OfficialRankingExclusionCounts(
+                NO_MANIFEST=0,
+                CUTOFF_UNKNOWN=0,
+                SOURCE_UNKNOWN=1,
+            ),
+        ),
         excluded_items=[row(pair=pair, excluded=True)],
         family_verdict=verdict,
     )

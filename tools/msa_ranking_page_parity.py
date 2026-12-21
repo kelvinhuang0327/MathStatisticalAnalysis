@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 JsonObject = dict[str, object]
 DIFFERENCE_SAMPLE_LIMIT = 10
@@ -55,10 +55,21 @@ class InputError(ValueError):
     """A supplied evidence file is malformed or outside the requested scope."""
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous object members before a later value can overwrite one."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object member name")
+        result[key] = value
+    return result
+
+
 def read_json(path: Path) -> object:
     try:
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
             parse_constant=lambda token: (_ for _ in ()).throw(
                 ValueError(f"non-finite JSON number: {token}")
             ),

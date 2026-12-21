@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, TypeGuard, cast
 
 from lottolab.application.holdout.promotion import (
     DrawReadMode,
+    SelectionBoundProjection,
     draw_exclusion_clause,
     draw_upper_bound,
     visible_history,
@@ -651,7 +652,11 @@ class SQLiteBackfillStore:
         return self._connect()
 
     def official_ranking_data(
-        self, lottery_type: str, window: str = "FULL"
+        self,
+        lottery_type: str,
+        window: str = "FULL",
+        *,
+        selection_projection: SelectionBoundProjection | None = None,
     ) -> AbstractContextManager[tuple[list[JsonObject], Generator[JsonObject]]]:
         """Retain the legacy two-value ranking-data view for existing callers.
 
@@ -664,10 +669,19 @@ class SQLiteBackfillStore:
             official_ranking_data,
         )
 
-        return official_ranking_data(self, lottery_type, window)
+        return official_ranking_data(
+            self,
+            lottery_type,
+            window,
+            selection_projection=selection_projection,
+        )
 
     def official_ranking_snapshot(
-        self, lottery_type: str, window: str = "FULL"
+        self,
+        lottery_type: str,
+        window: str = "FULL",
+        *,
+        selection_projection: SelectionBoundProjection | None = None,
     ) -> AbstractContextManager[
         tuple[
             list[JsonObject],
@@ -684,7 +698,12 @@ class SQLiteBackfillStore:
             official_ranking_snapshot,
         )
 
-        return official_ranking_snapshot(self, lottery_type, window)
+        return official_ranking_snapshot(
+            self,
+            lottery_type,
+            window,
+            selection_projection=selection_projection,
+        )
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Generator[sqlite3.Connection]:

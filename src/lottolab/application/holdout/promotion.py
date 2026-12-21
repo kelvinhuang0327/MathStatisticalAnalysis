@@ -17,6 +17,7 @@ import itertools
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from fractions import Fraction
@@ -72,6 +73,35 @@ def _successor(left: str, right: str, year_ends: Mapping[str, str]) -> bool:
 
 
 _EXPECTED_LOTTERIES = frozenset({"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"})
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionBoundProjection:
+    """An explicit selection-end bound carried to ranking SQL without trust claims."""
+
+    lottery_type: str
+    selection_end_draw_id: str
+
+    def verified_upper_bound(self, lottery_type: str) -> int:
+        if lottery_type not in _EXPECTED_LOTTERIES or self.lottery_type != lottery_type:
+            raise ValueError("selection projection lottery mismatch")
+        selection_end = _draw_id(self.selection_end_draw_id)
+        upper_bound = int(selection_end)
+        if upper_bound <= 0:
+            raise ValueError("selection projection upper bound is invalid")
+        return upper_bound
+
+
+def build_selection_bound_projection(
+    *, lottery_type: str, selection_end_draw_id: str
+) -> SelectionBoundProjection:
+    """Build the mechanical opt-in bound passed from strict acceptance to Store SQL."""
+    projection = SelectionBoundProjection(
+        lottery_type=lottery_type,
+        selection_end_draw_id=selection_end_draw_id,
+    )
+    projection.verified_upper_bound(lottery_type)
+    return projection
 
 
 def load_selection_ends(path: Path = BOUNDARIES) -> dict[str, str]:

@@ -47,6 +47,25 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "research_cwmc_fixed_disjoint_k5_r2",
             "CWMC_POOL_V2",
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_rank30_consecutive_k5_r3",
+            "CWMC_RANK30_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_rank30_serpentine_k5_r3",
+            "CWMC_RANK30_V1",
+        ),
+        *(
+            (
+                LotteryType.BIG_LOTTO,
+                f"research_cwmc_{arm}_pool{width}_exchange_k5_r3",
+                "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+            )
+            for arm in ("weighted", "uniform")
+            for width in (14, 15)
+        ),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
@@ -123,11 +142,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
     assert other_lottery_layouts <= exposed
-    assert len(expected_new_identities) == 191
+    assert len(expected_new_identities) == 197
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 191
-    assert len(expected_new_identities & set(engine)) == 191
+    assert len(expected_new_identities & exposed) == 197
+    assert len(expected_new_identities & set(engine)) == 197
     assert len(exposed) == 211 + len(expected_new_identities) + len(other_lottery_layouts)
     assert len(exposed - expected_new_identities - other_lottery_layouts) == 211
     for identity, binding in engine.items():

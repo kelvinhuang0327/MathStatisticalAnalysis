@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import pytest
+
+from lottolab.application.biglotto_structural_variants import structural_strategy_id
+from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.domain.draws import LotteryType
+
+pytestmark = pytest.mark.synthetic
+
+
+K5_STRATEGIES = {
+    "research_cwmc_fixed_k5": "CWMC_V1",
+    "research_cwmc_low_overlap_k5": "CWMC_V1",
+    "research_cwmc_uniform_k5": "CWMC_V1",
+    "research_cwmc_weighted_k5": "CWMC_V1",
+    "research_cwmc_fixed_disjoint_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_weighted_pool10_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_uniform_pool10_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_weighted_pool12_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_uniform_pool12_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_weighted_pool14_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_uniform_pool14_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_weighted_pool15_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_uniform_pool15_k5_r2": "CWMC_POOL_V2",
+    **{
+        f"research_cwmc_{arm}_pool{width}_k5_r2_layout": "CWMC_POOL_V2+layout_v1"
+        for arm in ("weighted", "uniform")
+        for width in (10, 12, 14, 15)
+    },
+    "research_cwmc_rank30_consecutive_k5_r3": "CWMC_RANK30_V1",
+    "research_cwmc_rank30_serpentine_k5_r3": "CWMC_RANK30_V1",
+    "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+    "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+    "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+    "research_cwmc_uniform_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+}
+
+
+def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases() -> None:
+    bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    by_id = {binding.strategy.strategy_id: binding for binding in bindings}
+
+    assert len(K5_STRATEGIES) == 27
+    for strategy_id, version in K5_STRATEGIES.items():
+        binding = by_id[strategy_id]
+        assert binding.strategy.strategy_version == version
+        assert binding.strategy.native_ticket_count == 5
+        assert binding.strategy.min_history >= 751
+        assert accounts[strategy_id]["status"] == "EXECUTABLE"
+        assert accounts[strategy_id]["fingerprint"] == binding.strategy.fingerprint
+        assert binding.strategy.fingerprint
+
+    rank_and_exchange_ids = tuple(
+        strategy_id
+        for strategy_id in K5_STRATEGIES
+        if "rank30" in strategy_id or "exchange_k5_r3" in strategy_id
+    )
+    assert len(rank_and_exchange_ids) == 6
+    for strategy_id in rank_and_exchange_ids:
+        assert structural_strategy_id(strategy_id) not in by_id
+        assert accounts[strategy_id]["selection_layout_status"] == (
+            "NOT_DERIVED_EXPLICIT_K5_RESEARCH_PORTFOLIO"
+        )
+
+
+def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -> None:
+    inventory = load_replay_strategy_inventory()
+    by_identity = {
+        (item.strategy_id, item.strategy_version): item
+        for item in inventory.items
+        if item.lottery_type is LotteryType.BIG_LOTTO
+    }
+
+    for strategy_id, version in K5_STRATEGIES.items():
+        item = by_identity[(strategy_id, version)]
+        assert item.native_ticket_count == 5
+        assert item.backfill_native_binding is True
+        assert item.execution_block_reason is None
+
+
+def test_strategy_fingerprints_include_generation_sources_and_numpy_runtime() -> None:
+    bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    by_id = {binding.strategy.strategy_id: binding.strategy for binding in bindings}
+
+    for strategy_id in (
+        "research_cwmc_rank30_consecutive_k5_r3",
+        "research_cwmc_rank30_serpentine_k5_r3",
+    ):
+        source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
+        assert "src/lottolab/application/biglotto_rank30_k5.py" in source_hashes
+        assert (
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py"
+            in source_hashes
+        )
+        assert by_id[strategy_id].fingerprint == accounts[strategy_id]["fingerprint"]
+
+    for strategy_id in (
+        "research_cwmc_weighted_pool14_exchange_k5_r3",
+        "research_cwmc_uniform_pool14_exchange_k5_r3",
+        "research_cwmc_weighted_pool15_exchange_k5_r3",
+        "research_cwmc_uniform_pool15_exchange_k5_r3",
+    ):
+        source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
+        dependencies = accounts[strategy_id][
+            "implementation_fingerprint_runtime_dependencies"
+        ]
+        assert "src/lottolab/application/biglotto_swap_k5.py" in source_hashes
+        assert "src/lottolab/application/biglotto_wide_marginal_coverage.py" in source_hashes
+        assert "numpy" in dependencies
+        assert by_id[strategy_id].fingerprint == accounts[strategy_id]["fingerprint"]

@@ -14,11 +14,18 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES, BigLottoLayoutAdapter
+from lottolab.application.biglotto_rank30_k5 import Rank30K5, Rank30SerpentineK5
 from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
     BigLottoSelectionLayout,
 )
 from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
+from lottolab.application.biglotto_swap_k5 import (
+    ExchangeUniformPool14K5,
+    ExchangeUniformPool15K5,
+    ExchangeWeightedPool14K5,
+    ExchangeWeightedPool15K5,
+)
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
@@ -80,6 +87,17 @@ CONDITIONAL_TE_ADAPTERS_BY_K = {
     3: BigLottoConditionalTEK3Adapter,
     5: BigLottoConditionalTEK5Adapter,
 }
+SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
+    implementation_type.strategy_id
+    for implementation_type in (
+        Rank30K5,
+        Rank30SerpentineK5,
+        ExchangeWeightedPool14K5,
+        ExchangeUniformPool14K5,
+        ExchangeWeightedPool15K5,
+        ExchangeUniformPool15K5,
+    )
+)
 
 
 class _ReplayAprioriDisjointRepairAdapter(BigLottoAprioriDisjointRepairAdapter):
@@ -129,6 +147,19 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "layout": (
         "src/lottolab/application/biglotto_layout_replay.py",
         *_LAYOUT_SOURCES,
+    ),
+    "rank30": (
+        "src/lottolab/application/biglotto_rank30_k5.py",
+        "src/lottolab/strategies/adapters/base.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+    ),
+    "single_exchange": (
+        "src/lottolab/application/biglotto_swap_k5.py",
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/strategies/adapters/base.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
     ),
     "disjoint_repair": (
         "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
@@ -241,6 +272,8 @@ def _native_implementation_fingerprint(
         "disjoint_repair",
         "marginal_coverage",
         "marginal_coverage_wide",
+        "rank30",
+        "single_exchange",
         "layout",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -268,7 +301,8 @@ def _native_implementation_fingerprint(
 
     runtime_dependencies = (
         {"numpy": distribution_version("numpy")}
-        if algorithm in {"conditional_te", "marginal_coverage", "marginal_coverage_wide"}
+        if algorithm
+        in {"conditional_te", "marginal_coverage", "marginal_coverage_wide", "single_exchange"}
         else {}
     )
     strategy = {
@@ -425,6 +459,50 @@ def native_strategy_inventory(
             bindings[repair_id] = repair_binding
             fingerprint_sources_by_strategy[repair_id] = source_hashes
             fingerprint_dependencies_by_strategy[repair_id] = runtime_dependencies
+        research_implementations: tuple[
+            tuple[type[Any], Literal["rank30", "single_exchange"]], ...
+        ] = (
+            (Rank30K5, "rank30"),
+            (Rank30SerpentineK5, "rank30"),
+            (ExchangeWeightedPool14K5, "single_exchange"),
+            (ExchangeUniformPool14K5, "single_exchange"),
+            (ExchangeWeightedPool15K5, "single_exchange"),
+            (ExchangeUniformPool15K5, "single_exchange"),
+        )
+        for implementation_type, algorithm in research_implementations:
+            research_implementation = cast(
+                NativeReplayStrategyImplementation, implementation_type()
+            )
+            fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
+                research_implementation,
+                algorithm=algorithm,
+            )
+            research_binding = binding_from_implementation(
+                research_implementation,
+                behavior=ReplayBehavior.DETERMINISTIC,
+                fingerprint=fingerprint,
+            )
+            research_id = research_binding.strategy.strategy_id
+            if research_id in bindings:
+                raise ValueError(f"duplicate native BIG_LOTTO strategy id: {research_id}")
+            bindings[research_id] = research_binding
+            source_file = inspect.getsourcefile(type(research_implementation))
+            if source_file is None:
+                raise ValueError("research strategy source is unavailable")
+            source_sha256 = hashlib.sha256(Path(source_file).read_bytes()).hexdigest()
+            accounts[research_id] = {
+                "status": "EXECUTABLE",
+                "strategy_version": research_binding.strategy.strategy_version,
+                "source": "EXISTING_TARGET_NATIVE_REPLAY_BINDING",
+                "source_module": type(research_implementation).__module__,
+                "source_sha256": source_sha256,
+                "implementation_fingerprint_source_sha256": source_hashes,
+                "implementation_fingerprint_runtime_dependencies": runtime_dependencies,
+                "fingerprint": fingerprint,
+                "behavior": research_binding.strategy.behavior.value,
+            }
+            fingerprint_sources_by_strategy[research_id] = source_hashes
+            fingerprint_dependencies_by_strategy[research_id] = runtime_dependencies
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding
@@ -653,6 +731,11 @@ def _add_selection_layouts(
     }
     for parent in tuple(bindings.values()):
         strategy = parent.strategy
+        if strategy.strategy_id in SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS:
+            accounts[strategy.strategy_id]["selection_layout_status"] = (
+                "NOT_DERIVED_EXPLICIT_K5_RESEARCH_PORTFOLIO"
+            )
+            continue
         if (
             strategy.strategy_id.endswith(STRUCTURAL_SUFFIX)
             or strategy.native_ticket_count > MAX_LAYOUT_TICKETS

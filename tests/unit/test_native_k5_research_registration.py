@@ -39,7 +39,18 @@ K5_STRATEGIES = {
 
 
 def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases() -> None:
-    bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    legacy_bindings, _legacy_accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    research_ids = {
+        strategy_id
+        for strategy_id in K5_STRATEGIES
+        if "rank30" in strategy_id or "exchange_k5_r3" in strategy_id
+    }
+    assert not research_ids & {binding.strategy.strategy_id for binding in legacy_bindings}
+
+    bindings, accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO,
+        include_explicit_k5_research=True,
+    )
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 
     assert len(K5_STRATEGIES) == 27
@@ -81,7 +92,10 @@ def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -
 
 
 def test_strategy_fingerprints_include_generation_sources_and_numpy_runtime() -> None:
-    bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    bindings, accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO,
+        include_explicit_k5_research=True,
+    )
     by_id = {binding.strategy.strategy_id: binding.strategy for binding in bindings}
 
     for strategy_id in (

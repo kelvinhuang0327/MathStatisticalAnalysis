@@ -24,7 +24,10 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     rows = {(r.lottery_type, r.strategy_id, r.strategy_version): r for r in inventory.items}
     engine: dict[tuple[LotteryType, str, str], ReplayStrategyBinding] = {}
     for lottery in LotteryType:
-        bindings, _ = native_strategy_inventory(lottery)
+        bindings, _ = native_strategy_inventory(
+            lottery,
+            include_explicit_k5_research=True,
+        )
         engine.update(
             {(lottery, b.strategy.strategy_id, b.strategy.strategy_version): b for b in bindings}
         )

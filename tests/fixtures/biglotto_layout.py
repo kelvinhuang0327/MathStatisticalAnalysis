@@ -1,9 +1,6 @@
 """Frozen parent IDs, ticket counts and minimum histories for layout replay v1."""
 
-from lottolab.application.native_replay_inventory import (
-    SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS,
-    native_strategy_inventory,
-)
+from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.domain.draws import LotteryType
 
 LAYOUT_PARENTS = {
@@ -19,7 +16,6 @@ SELECTION_PARENTS = {
     binding.strategy.strategy_id: binding.strategy
     for binding in native_strategy_inventory(LotteryType.BIG_LOTTO)[0]
     if not binding.strategy.strategy_id.endswith("_layout")
-    and binding.strategy.strategy_id not in SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
     and 1 <= binding.strategy.native_ticket_count <= 10
 }
 LAYOUT_IDENTITIES = {

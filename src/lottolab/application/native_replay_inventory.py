@@ -326,8 +326,14 @@ def _native_implementation_fingerprint(
 
 def native_strategy_inventory(
     lottery_type: LotteryType,
+    *,
+    include_explicit_k5_research: bool = False,
 ) -> tuple[tuple[ReplayStrategyBinding, ...], JsonObject]:
     """Account for every current catalog identity and every native replay binding.
+
+    Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
+    their frozen parent population. Backfill and replay registry callers pass
+    ``include_explicit_k5_research=True`` to expose those six executable IDs.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
     bridge which only emits a first-zone ticket is explicitly excluded unless
@@ -459,50 +465,53 @@ def native_strategy_inventory(
             bindings[repair_id] = repair_binding
             fingerprint_sources_by_strategy[repair_id] = source_hashes
             fingerprint_dependencies_by_strategy[repair_id] = runtime_dependencies
-        research_implementations: tuple[
-            tuple[type[Any], Literal["rank30", "single_exchange"]], ...
-        ] = (
-            (Rank30K5, "rank30"),
-            (Rank30SerpentineK5, "rank30"),
-            (ExchangeWeightedPool14K5, "single_exchange"),
-            (ExchangeUniformPool14K5, "single_exchange"),
-            (ExchangeWeightedPool15K5, "single_exchange"),
-            (ExchangeUniformPool15K5, "single_exchange"),
-        )
-        for implementation_type, algorithm in research_implementations:
-            research_implementation = cast(
-                NativeReplayStrategyImplementation, implementation_type()
+        if include_explicit_k5_research:
+            research_implementations: tuple[
+                tuple[type[Any], Literal["rank30", "single_exchange"]], ...
+            ] = (
+                (Rank30K5, "rank30"),
+                (Rank30SerpentineK5, "rank30"),
+                (ExchangeWeightedPool14K5, "single_exchange"),
+                (ExchangeUniformPool14K5, "single_exchange"),
+                (ExchangeWeightedPool15K5, "single_exchange"),
+                (ExchangeUniformPool15K5, "single_exchange"),
             )
-            fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
-                research_implementation,
-                algorithm=algorithm,
-            )
-            research_binding = binding_from_implementation(
-                research_implementation,
-                behavior=ReplayBehavior.DETERMINISTIC,
-                fingerprint=fingerprint,
-            )
-            research_id = research_binding.strategy.strategy_id
-            if research_id in bindings:
-                raise ValueError(f"duplicate native BIG_LOTTO strategy id: {research_id}")
-            bindings[research_id] = research_binding
-            source_file = inspect.getsourcefile(type(research_implementation))
-            if source_file is None:
-                raise ValueError("research strategy source is unavailable")
-            source_sha256 = hashlib.sha256(Path(source_file).read_bytes()).hexdigest()
-            accounts[research_id] = {
-                "status": "EXECUTABLE",
-                "strategy_version": research_binding.strategy.strategy_version,
-                "source": "EXISTING_TARGET_NATIVE_REPLAY_BINDING",
-                "source_module": type(research_implementation).__module__,
-                "source_sha256": source_sha256,
-                "implementation_fingerprint_source_sha256": source_hashes,
-                "implementation_fingerprint_runtime_dependencies": runtime_dependencies,
-                "fingerprint": fingerprint,
-                "behavior": research_binding.strategy.behavior.value,
-            }
-            fingerprint_sources_by_strategy[research_id] = source_hashes
-            fingerprint_dependencies_by_strategy[research_id] = runtime_dependencies
+            for implementation_type, algorithm in research_implementations:
+                research_implementation = cast(
+                    NativeReplayStrategyImplementation, implementation_type()
+                )
+                fingerprint, source_hashes, runtime_dependencies = (
+                    _native_implementation_fingerprint(
+                        research_implementation,
+                        algorithm=algorithm,
+                    )
+                )
+                research_binding = binding_from_implementation(
+                    research_implementation,
+                    behavior=ReplayBehavior.DETERMINISTIC,
+                    fingerprint=fingerprint,
+                )
+                research_id = research_binding.strategy.strategy_id
+                if research_id in bindings:
+                    raise ValueError(f"duplicate native BIG_LOTTO strategy id: {research_id}")
+                bindings[research_id] = research_binding
+                source_file = inspect.getsourcefile(type(research_implementation))
+                if source_file is None:
+                    raise ValueError("research strategy source is unavailable")
+                source_sha256 = hashlib.sha256(Path(source_file).read_bytes()).hexdigest()
+                accounts[research_id] = {
+                    "status": "EXECUTABLE",
+                    "strategy_version": research_binding.strategy.strategy_version,
+                    "source": "EXISTING_TARGET_NATIVE_REPLAY_BINDING",
+                    "source_module": type(research_implementation).__module__,
+                    "source_sha256": source_sha256,
+                    "implementation_fingerprint_source_sha256": source_hashes,
+                    "implementation_fingerprint_runtime_dependencies": runtime_dependencies,
+                    "fingerprint": fingerprint,
+                    "behavior": research_binding.strategy.behavior.value,
+                }
+                fingerprint_sources_by_strategy[research_id] = source_hashes
+                fingerprint_dependencies_by_strategy[research_id] = runtime_dependencies
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding

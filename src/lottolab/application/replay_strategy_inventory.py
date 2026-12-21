@@ -12854,7 +12854,10 @@ def _native_engine_evidence(
     """Use the same exact bindings the Backfill worker actually accepts."""
     evidence: list[ReplayStrategyBindingEvidence] = []
     for lottery_type in LotteryType:
-        bindings, _accounts = native_strategy_inventory(lottery_type)
+        bindings, _accounts = native_strategy_inventory(
+            lottery_type,
+            include_explicit_k5_research=True,
+        )
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)

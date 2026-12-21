@@ -6,7 +6,7 @@ import sys
 from typing import Any
 
 import pytest
-from tools.msa_rebuild_budget import evaluate
+import tools.msa_rebuild_budget as rebuild_budget
 
 _GIB = 1 << 30
 
@@ -53,7 +53,7 @@ def _payload(d_bytes: int = 0, g_bytes: int = 0) -> dict[str, Any]:
 
 
 def _roundtrip(payload: dict[str, Any]) -> dict[str, object]:
-    return evaluate(json.loads(json.dumps(payload)))
+    return rebuild_budget.evaluate(json.loads(json.dumps(payload)))
 
 
 @pytest.mark.parametrize(

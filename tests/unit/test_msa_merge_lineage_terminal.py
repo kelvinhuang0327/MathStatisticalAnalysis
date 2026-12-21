@@ -1656,9 +1656,18 @@ def test_terminal_joint_warmup_independent_roster_p5wx1_matrix(
                 "error_reason": "InsufficientHistory:   ",
             }
         ),
+        '{"source_history_provenance_status":"UNKNOWN",'
+        '"source_history_provenance_status":"VERIFIED",'
+        '"error_reason":"InsufficientHistory: required causal history unavailable"}',
         "not-json",
     ],
-    ids=["missing-reason", "unverified-source", "empty-reason", "invalid-json"],
+    ids=[
+        "missing-reason",
+        "unverified-source",
+        "empty-reason",
+        "duplicate-provenance",
+        "invalid-json",
+    ],
 )
 def test_terminal_rejects_untrusted_leading_warmup_even_with_full_roster(
     tmp_path: Path, payload: str

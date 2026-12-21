@@ -368,3 +368,83 @@ def test_real_setup_skip_with_successful_teardown_only_classifies_missing_call(
         "setup_failed_call_missing": 0,
         "unexplained": 0,
     }
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "failed"])
+def test_reversed_teardown_and_setup_reports_do_not_classify_missing_call(
+    outcome: str,
+) -> None:
+    summary = durations.build_summary(
+        [
+            _event("teardown", outcome="passed"),
+            _event("setup", outcome=outcome),
+        ],
+        shard="shard-1",
+        exit_code=0 if outcome == "skipped" else 1,
+    )
+
+    assert summary["missing_phase_count"] == 1
+    assert summary["missing_phase_counts_by_phase"] == {
+        "setup": 0,
+        "call": 1,
+        "teardown": 0,
+    }
+    assert _reason_counts(summary) == {
+        "setup_skipped_call_missing": 0,
+        "setup_failed_call_missing": 0,
+        "unexplained": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("outcome", "classified_reason"),
+    [
+        ("skipped", "setup_skipped_call_missing"),
+        ("failed", "setup_failed_call_missing"),
+    ],
+)
+def test_setup_then_one_successful_teardown_classifies_only_missing_call(
+    outcome: str, classified_reason: str
+) -> None:
+    summary = durations.build_summary(
+        [
+            _event("setup", outcome=outcome),
+            _event("teardown", outcome="passed"),
+        ],
+        shard="shard-1",
+        exit_code=0 if outcome == "skipped" else 1,
+    )
+
+    assert summary["missing_phase_count"] == 1
+    assert summary["missing_phase_counts_by_phase"] == {
+        "setup": 0,
+        "call": 1,
+        "teardown": 0,
+    }
+    assert _reason_counts(summary) == {
+        "setup_skipped_call_missing": int(classified_reason == "setup_skipped_call_missing"),
+        "setup_failed_call_missing": int(classified_reason == "setup_failed_call_missing"),
+        "unexplained": 0,
+    }
+
+
+def test_interleaved_nodes_keep_each_nodes_original_phase_order() -> None:
+    reversed_node = "tests/unit/test_order.py::test_reversed"
+    valid_node = "tests/unit/test_order.py::test_valid"
+    summary = durations.build_summary(
+        [
+            _event("teardown", outcome="passed", node_id=reversed_node),
+            _event("setup", outcome="failed", node_id=valid_node),
+            _event("setup", outcome="skipped", node_id=reversed_node),
+            _event("teardown", outcome="passed", node_id=valid_node),
+        ],
+        shard="shard-1",
+        exit_code=1,
+    )
+
+    assert summary["missing_phase_count"] == 2
+    assert summary["missing_phase_reason_counts"] == {
+        "setup_skipped_call_missing": 0,
+        "setup_failed_call_missing": 1,
+        "unexplained": 1,
+    }

@@ -90,6 +90,7 @@ def build_summary(
             continue
         reports = reports_by_node[node_id]
         phase_counts = phase_report_counts[node_id]
+        phase_order = [report.phase for report in reports]
         setup_reports = [report for report in reports if report.phase == "setup"]
         teardown_reports = [report for report in reports if report.phase == "teardown"]
         setup_outcome = setup_reports[0].outcome if len(setup_reports) == 1 else None
@@ -105,6 +106,7 @@ def build_summary(
             and phase_counts.get("setup", 0) == 1
             and phase_counts.get("call", 0) == 0
             and teardown_is_valid
+            and phase_order in (["setup"], ["setup", "teardown"])
             and node_id not in duplicate_report_nodes
             and node_id not in unknown_phase_nodes
             and node_id not in invalid_timing_nodes

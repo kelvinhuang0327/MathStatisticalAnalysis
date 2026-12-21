@@ -179,6 +179,7 @@ _ALLOWED_OPENAPI_OPERATIONS = {
     "/api/v1/replay-backfill/coverage/scan": frozenset({"get"}),
     "/api/v1/replay-backfill/results": frozenset({"get"}),
     "/api/v1/replay-backfill/official-ranking": frozenset({"get"}),
+    "/api/v1/replay-backfill/official-ranking/readonly-preview": frozenset({"get"}),
     "/api/v1/replay-backfill/uniform-eight-reference": frozenset({"get"}),
     "/api/v1/replay-backfill/research-main-three-summary": frozenset({"get"}),
     "/api/v1/replay-backfill/runs": frozenset({"get"}),
@@ -208,6 +209,7 @@ _FORBIDDEN_ROUTE_WORD_EXCEPTION_PATHS = frozenset(
         "/api/v1/replay-scoring/{scoring_artifact_payload_sha256}/overall-aggregate",
         "/api/v1/replay-backfill/strategies",
         "/api/v1/replay-backfill/k3-comparison",
+        "/api/v1/replay-backfill/official-ranking/readonly-preview",
         "/api/v1/replay-backfill/predictions",
         "/api/v1/replay-backfill/coverage",
         "/api/v1/replay-backfill/coverage/scan",
@@ -252,7 +254,8 @@ and "/api/v1/replay-rankings/optimize") is still rejected, and the
 exact-operation-set check below still fails closed on method or path drift.
 
 The exact GET-only ``/api/v1/replay-backfill`` routes query the explicitly
-configured read-only backfill store; cursor values are returned to the caller
+configured read-only backfill store, including the separate immutable scratch
+clone preview; cursor values are returned to the caller
 and are not persisted. Strategy-run discovery filters that history by exact
 lottery and strategy identity. The uniform-eight reference route reads saved
 tickets and adds a read-only research projection without altering official

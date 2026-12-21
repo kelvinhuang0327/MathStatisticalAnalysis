@@ -554,15 +554,85 @@ class SQLiteBackfillStore:
         database: Path,
         *,
         read_only: bool = False,
+        immutable_read_only: bool = False,
         ranking_read_mode: DrawReadMode = DrawReadMode.STANDARD,
     ) -> None:
         # Construction and OpenAPI generation do not touch the database.
         self.database = database
         self.read_only = read_only
+        if immutable_read_only and not read_only:
+            raise ValueError("immutable database access requires a read-only store")
+        self.immutable_read_only = immutable_read_only
+        self._immutable_database_identity = (
+            self._file_identity(database) if immutable_read_only else None
+        )
         resolved_mode = DrawReadMode(ranking_read_mode)
         if resolved_mode not in (DrawReadMode.STANDARD, DrawReadMode.EXPERIMENT):
             raise ValueError("ranking cannot use promotion read mode")
         self.ranking_read_mode = resolved_mode
+
+    @staticmethod
+    def _file_identity(database: Path) -> tuple[int, int, int, int, int]:
+        metadata = database.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise ValueError("immutable database must remain a single-link regular file")
+        return (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+
+    def assert_immutable_database_identity(self) -> None:
+        if not self.immutable_read_only or self._immutable_database_identity is None:
+            raise ValueError("database is not pinned as an immutable read-only snapshot")
+        validate_database_path(self.database)
+        if self._file_identity(self.database) != self._immutable_database_identity:
+            raise ValueError("immutable read-only database identity changed")
+
+    @contextmanager
+    def _acquire_immutable_reader_lock(self, database: Path) -> Generator[None]:
+        """Hold a shared advisory lock so repository writers cannot change this snapshot."""
+        lock_path = database.parent / f"{database.name}.writer.lock"
+        lock_metadata = lock_path.lstat()
+        if (
+            not stat.S_ISREG(lock_metadata.st_mode)
+            or lock_metadata.st_nlink != 1
+            or lock_metadata.st_uid != os.getuid()
+        ):
+            raise ValueError("immutable snapshot writer lock must be an owner-owned regular file")
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(lock_path, flags)
+        with os.fdopen(descriptor, "rb") as lock_file:
+            opened = os.fstat(lock_file.fileno())
+            if self._identity_from_stat(opened) != self._identity_from_stat(lock_metadata):
+                raise ValueError("immutable snapshot writer lock identity changed while opening")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                if self._identity_from_stat(lock_path.lstat()) != self._identity_from_stat(opened):
+                    raise ValueError("immutable snapshot writer lock was replaced")
+                yield
+            finally:
+                try:
+                    current = lock_path.lstat()
+                except OSError as exc:
+                    raise ValueError("immutable snapshot writer lock disappeared") from exc
+                if self._identity_from_stat(current) != self._identity_from_stat(opened):
+                    raise ValueError("immutable snapshot writer lock was replaced")
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _identity_from_stat(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
 
     def read_connection(self) -> AbstractContextManager[sqlite3.Connection]:
         """Open the verified read-only connection that out-of-module readers share."""
@@ -609,6 +679,8 @@ class SQLiteBackfillStore:
         database = validate_database_path(self.database)
         if write and self.read_only:
             raise ValueError("read-only store")
+        if self.immutable_read_only:
+            self.assert_immutable_database_identity()
         if write:
             require_project_database_write_ready(database)
             with (
@@ -617,8 +689,16 @@ class SQLiteBackfillStore:
             ):
                 yield connection
             return
-        with self._open_connection(database, write=False) as connection:
-            yield connection
+        if self.immutable_read_only:
+            with self._acquire_immutable_reader_lock(database):
+                try:
+                    with self._open_connection(database, write=False) as connection:
+                        yield connection
+                finally:
+                    self.assert_immutable_database_identity()
+        else:
+            with self._open_connection(database, write=False) as connection:
+                yield connection
 
     @contextmanager
     def _open_connection(
@@ -629,8 +709,11 @@ class SQLiteBackfillStore:
         verify_schema: bool = True,
     ) -> Generator[sqlite3.Connection]:
         """Open a connection; write callers must already hold the writer lock."""
+        if self.immutable_read_only and write:
+            raise ValueError("immutable read-only store")
+        read_only_uri = "?mode=ro&immutable=1" if self.immutable_read_only else "?mode=ro"
         connection = sqlite3.connect(
-            database.as_uri() + "?mode=rw" if write else database.as_uri() + "?mode=ro",
+            database.as_uri() + "?mode=rw" if write else database.as_uri() + read_only_uri,
             uri=True,
             timeout=5,
         )

@@ -50,6 +50,8 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategyInventoryItem,
 )
 from lottolab.infrastructure.persistence.project_database_paths import (
+    canonical_project_root,
+    is_project_scratch_database_boundary,
     project_database_environment,
     require_project_database_write_ready,
 )
@@ -57,6 +59,7 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     JsonObject,
     SQLiteBackfillStore,
     canonical_json,
+    validate_database_path,
 )
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 from lottolab.strategies.catalog import production_catalog
@@ -64,6 +67,28 @@ from lottolab.strategies.catalog import production_catalog
 _MAX_ID_LENGTH = 200
 _PERIODS = {"50": 50, "300": 300, "750": 750, "ALL": None}
 ReplayWindowDrawReader = Callable[[LotteryType, date, date], tuple[tuple[str, str], ...]]
+READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
+_READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
+    """Load only an explicitly configured, isolated scratch database for preview reads."""
+    configured = os.environ.get(READ_ONLY_PREVIEW_DATABASE_ENV)
+    if not configured:
+        return None
+    raw_path = Path(configured)
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        raise ValueError("read-only preview database must be an absolute path without traversal")
+    database = validate_database_path(raw_path).resolve(strict=True)
+    root = canonical_project_root()
+    if not is_project_scratch_database_boundary(database, root):
+        raise ValueError("read-only preview database must be inside project scratch")
+    metadata = database.stat()
+    if not database.is_file() or metadata.st_nlink != 1 or metadata.st_uid != os.getuid():
+        raise ValueError("read-only preview database must be an owner-owned regular file")
+    if any(Path(f"{database}{suffix}").exists() for suffix in _READ_ONLY_PREVIEW_SUFFIXES):
+        raise ValueError("read-only preview database has an active SQLite sidecar or writer lock")
+    return SQLiteBackfillStore(database, read_only=True, immutable_read_only=True)
 
 
 class ReplayBackfillErrorResponse(BaseModel):
@@ -835,6 +860,7 @@ def create_replay_backfill_router(
     store: SQLiteBackfillStore | None,
     *,
     window_draw_reader: ReplayWindowDrawReader | None = None,
+    read_only_preview_store: SQLiteBackfillStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/replay-backfill", tags=["replay-backfill"])
 
@@ -858,48 +884,92 @@ def create_replay_backfill_router(
             if not registered or store.database.resolve() != Path(registered).resolve():
                 return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
             require_project_database_write_ready(store.database.resolve())
-            names = {
-                (item.strategy_id, item.strategy_version or ""): item.display_name
-                for item in load_replay_strategy_inventory().items
-                if item.lottery_type == lottery_type
-            }
-            with store.official_ranking_snapshot(lottery_type.value, window) as (
-                targets,
-                cells,
-                lineage_resolutions,
-            ):
-                run_diagnostics: list[JsonObject] = []
-                all_items = aggregate_ranking(
-                    lottery_type.value,
-                    window,
-                    targets,
-                    cells,
-                    names,
-                    run_diagnostics=run_diagnostics,
-                    lineage_resolutions=lineage_resolutions,
-                )
-            eligibility = ranking_eligibility_summary(all_items)
-            items = [item for item in all_items if ranking_exclusion_reason(item) is None]
-            excluded_items = [
-                {
-                    **item,
-                    "ranking_exclusion_reason": ranking_exclusion_reason(item),
-                }
-                for item in all_items
-                if ranking_exclusion_reason(item) is not None
-            ]
-            return {
-                "lottery_type": lottery_type.value,
-                "window": window,
-                "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
-                "items": items,
-                "eligibility_summary": eligibility,
-                **({"excluded_items": excluded_items} if include_excluded else {}),
-                "run_diagnostics": run_diagnostics,
-                "family_verdict": family_verdict(items),
-            }
+            return ranking_response(store, lottery_type, window, include_excluded)
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+
+    def ranking_response(
+        selected_store: SQLiteBackfillStore,
+        lottery_type: LotteryType,
+        window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"],
+        include_excluded: bool,
+    ) -> JsonObject:
+        names = {
+            (item.strategy_id, item.strategy_version or ""): item.display_name
+            for item in load_replay_strategy_inventory().items
+            if item.lottery_type == lottery_type
+        }
+        with selected_store.official_ranking_snapshot(lottery_type.value, window) as (
+            targets,
+            cells,
+            lineage_resolutions,
+        ):
+            run_diagnostics: list[JsonObject] = []
+            all_items = aggregate_ranking(
+                lottery_type.value,
+                window,
+                targets,
+                cells,
+                names,
+                run_diagnostics=run_diagnostics,
+                lineage_resolutions=lineage_resolutions,
+            )
+        eligibility = ranking_eligibility_summary(all_items)
+        items = [item for item in all_items if ranking_exclusion_reason(item) is None]
+        excluded_items = [
+            {
+                **item,
+                "ranking_exclusion_reason": ranking_exclusion_reason(item),
+            }
+            for item in all_items
+            if ranking_exclusion_reason(item) is not None
+        ]
+        return {
+            "lottery_type": lottery_type.value,
+            "window": window,
+            "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
+            "items": items,
+            "eligibility_summary": eligibility,
+            **({"excluded_items": excluded_items} if include_excluded else {}),
+            "run_diagnostics": run_diagnostics,
+            "family_verdict": family_verdict(items),
+        }
+
+    @router.get(
+        "/official-ranking/readonly-preview",
+        response_model=OfficialRankingResponse,
+        responses={
+            422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse},
+            503: {"model": ReplayBackfillErrorResponse},
+        },
+    )
+    def official_ranking_readonly_preview(
+        lottery_type: LotteryType,
+        window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
+        include_excluded: bool = True,
+    ) -> JsonObject | JSONResponse:
+        """Read only the separately configured scratch clone; never fall back to official."""
+        if read_only_preview_store is None:
+            return _error(503, "REPLAY_BACKFILL_PREVIEW_NOT_CONFIGURED")
+        try:
+            database = validate_database_path(read_only_preview_store.database).resolve(strict=True)
+            root = canonical_project_root()
+            if (
+                not read_only_preview_store.read_only
+                or not read_only_preview_store.immutable_read_only
+                or not is_project_scratch_database_boundary(database, root)
+                or any(
+                    Path(f"{database}{suffix}").exists()
+                    for suffix in _READ_ONLY_PREVIEW_SUFFIXES
+                )
+            ):
+                return _error(503, "REPLAY_BACKFILL_PREVIEW_NOT_READ_ONLY")
+            if validate_database_path(database) != database:
+                return _error(503, "REPLAY_BACKFILL_PREVIEW_DATABASE_INVALID")
+            read_only_preview_store.assert_immutable_database_identity()
+            return ranking_response(read_only_preview_store, lottery_type, window, include_excluded)
+        except Exception:
+            return _error(503, "REPLAY_BACKFILL_PREVIEW_UNAVAILABLE")
 
     @router.get(
         "/strategy-runs",
@@ -2578,5 +2648,9 @@ def create_app() -> FastAPI:
     configured = os.environ.get("LOTTOLAB_REPLAY_BACKFILL_DB")
     store = SQLiteBackfillStore(Path(configured), read_only=True) if configured else None
     app = FastAPI(title="LottoLab Replay Backfill Results", version="1")
-    app.include_router(create_replay_backfill_router(store))
+    app.include_router(
+        create_replay_backfill_router(
+            store, read_only_preview_store=read_only_preview_store_from_environment()
+        )
+    )
     return app

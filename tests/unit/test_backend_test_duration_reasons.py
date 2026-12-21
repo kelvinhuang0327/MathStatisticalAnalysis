@@ -12,6 +12,18 @@ import pytest
 import tools.backend_test_durations as durations
 
 
+def _without_inherited_duration_plugin(env: dict[str, str]) -> None:
+    configured = env.get("PYTEST_PLUGINS")
+    if configured is None:
+        return
+    plugins = [item.strip() for item in configured.split(",") if item.strip()]
+    remaining = [item for item in plugins if item != "tools.backend_test_durations"]
+    if remaining:
+        env["PYTEST_PLUGINS"] = ",".join(remaining)
+    else:
+        env.pop("PYTEST_PLUGINS", None)
+
+
 def _event(
     phase: str,
     seconds: object = 0.25,
@@ -47,6 +59,7 @@ def _run_real_pytest_case(
     env["PYTHONPATH"] = os.pathsep.join(
         value for value in (repo_root, env.get("PYTHONPATH", "")) if value
     )
+    _without_inherited_duration_plugin(env)
     env["MSA_BACKEND_TEST_SHARD"] = "shard-1"
     completed = subprocess.run(
         [
@@ -74,6 +87,26 @@ def _run_real_pytest_case(
         f"expected one safe summary, got {completed.stdout!r} {completed.stderr!r}"
     )
     return completed.returncode, cast(dict[str, Any], json.loads(records[0]))
+
+
+def test_child_environment_removes_only_inherited_duration_plugin() -> None:
+    env = {
+        "PYTEST_PLUGINS": " pytester, tools.backend_test_durations, another_plugin ",
+        "PRESERVED_SETTING": "yes",
+    }
+
+    _without_inherited_duration_plugin(env)
+
+    assert env["PYTEST_PLUGINS"] == "pytester,another_plugin"
+    assert env["PRESERVED_SETTING"] == "yes"
+
+
+def test_child_environment_removes_empty_plugin_list() -> None:
+    env = {"PYTEST_PLUGINS": "tools.backend_test_durations"}
+
+    _without_inherited_duration_plugin(env)
+
+    assert "PYTEST_PLUGINS" not in env
 
 
 def test_all_three_phases_remain_complete_and_report_missing_counts_as_zero() -> None:

@@ -480,6 +480,140 @@ def test_acquire_rejects_apfs_clone_holder_and_reports_guidance(
     assert not (tmp_path / "clone-path.json").exists()
 
 
+def test_preview_rejects_clone_before_capacity_check_and_matches_acquire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    clone = folder / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    Path(f"{clone}.holder.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 0)
+
+    assert preview("clone-path", "9", "--path", str(folder)) == 6
+    preview_output = capsys.readouterr().out
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in preview_output
+    assert "PREVIEW snapshot=" not in preview_output
+    assert not (tmp_path / "clone-path.json").exists()
+
+    assert acquire("clone-path", "9", "--path", str(folder)) == 6
+    acquire_output = capsys.readouterr().out
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in acquire_output
+    assert not (tmp_path / "clone-path.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("available_bytes", "expected_rc"),
+    [(lease.GIB, 0), (lease.GIB - 1, 4)],
+)
+def test_preview_and_acquire_share_capacity_decisions_with_output_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    available_bytes: int,
+    expected_rc: int,
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    (folder / "output.bin").write_bytes(b"output")
+    preview_root = tmp_path / "preview-root"
+    acquire_root = tmp_path / "acquire-root"
+    preview_root.mkdir()
+    acquire_root.mkdir()
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: available_bytes)
+
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(preview_root))
+    preview_rc = lease.main(["preview", "--code", "new", "--need-gib", "1", "--path", str(folder)])
+
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(acquire_root))
+    acquire_rc = lease.main(["acquire", "--code", "new", "--need-gib", "1", "--path", str(folder)])
+
+    assert preview_rc == acquire_rc == expected_rc
+
+
+def test_preview_duplicate_name_precedes_clone_path_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_lease(tmp_path, "same", expires_at="2025-12-31T23:59:59+08:00")
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    clone = folder / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    Path(f"{clone}.holder.json").write_text("{}\n", encoding="utf-8")
+
+    def unexpected_clone_scan(paths: list[str]) -> list[str]:
+        raise AssertionError(f"duplicate must win, received {paths}")
+
+    monkeypatch.setattr(lease, "_find_apfs_clone_paths", unexpected_clone_scan)
+
+    assert preview("same", "1", "--path", str(folder)) == 3
+
+    output = capsys.readouterr().out
+    assert "reason=DUPLICATE_NAME" in output
+    assert "APFS_CLONE_IN_PATH" not in output
+    assert (tmp_path / "same.json").is_file()
+
+
+def test_preview_rejects_unreadable_path_check_without_creating_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+
+    def unreadable(paths: list[str]) -> list[str]:
+        raise PermissionError("fixture path unreadable")
+
+    monkeypatch.setattr(lease, "_find_apfs_clone_paths", unreadable)
+
+    assert preview("unreadable", "1", "--path", str(folder)) == 1
+
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "fixture path unreadable" in output.err
+    assert not (tmp_path / "unreadable.json").exists()
+
+
+def test_preview_path_argument_is_repeatable_and_rejects_invalid_scope(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = allowed_scratch(tmp_path) / "task-output"
+    folder.mkdir()
+    ordinary = folder / "ordinary"
+    ordinary.mkdir()
+    clone = folder / "formal.sqlite3"
+    clone.write_bytes(b"clone")
+    Path(f"{clone}.holder.json").write_text("{}\n", encoding="utf-8")
+
+    assert (
+        preview(
+            "multi-path",
+            "1",
+            "--path",
+            str(ordinary),
+            "--path",
+            str(folder),
+            "--path",
+            str(folder),
+        )
+        == 6
+    )
+    assert f"APFS_CLONE_IN_PATH clone={clone}" in capsys.readouterr().out
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(SystemExit) as result:
+        preview("outside-path", "1", "--path", str(outside))
+
+    assert result.value.code == 2
+    assert "must be beneath" in capsys.readouterr().err
+    assert not (tmp_path / "outside-path.json").exists()
+
+
 def test_acquire_with_output_folder_without_clone_still_reserves(
     tmp_path: Path,
 ) -> None:

@@ -2,6 +2,12 @@
 com.lottolab.b649-goalc-r1
 # Reserved: formal scheduled worktree is provisioned only on the production workstation.
 /Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_PRODUCTION_56c9715ca60bb9af3afe3b5faae83b0dc0471d8f/
+# Reserved: formal production cutover target is provisioned only when promoted.
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_PRODUCTION_a124f55d2713b7ecb7fa071abb4c224a5b8853e5/
+# Reserved: R25 runtime validates this exact research worktree path.
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_K20_MIN_S2_CURSOR_DYNAMIC_OWNER_CHASE_R25/
+# Reserved: R24 runtime validates this exact research worktree path.
+/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/B649_K20_MIN_S2_OWNER_LEDGER_RECONCILE_AND_REFINE_R24/
 
 # MSA v2 process spec, 2026-12-09, section 2 G2: launchd-owned database and notices.
 # Reserved: LottoLab runtime support directory is provisioned only on the owner workstation.
@@ -28,9 +34,6 @@ com.lottolab.b649-goalc-r1
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_D_STANDARD_HISTORY_CONTRACT_READ_1030_R1/
 # Reserved: external research artifacts may not be provisioned in CI; keep protected when present.
 /Users/kelvin/VibeCoding-WorkSpace/.task-data/NUMBER2_1028_R_K235_INCREMENTAL_RANK_099_R1/
-# Reserved: the external worktree container may not be provisioned in CI; keep it protected when present.
-/Users/kelvin/VibeCoding-WorkSpace/.worktrees/MathStatisticalAnalysis/
-
 # Research artifacts replay_backfill._KNOWN_RESEARCH_ARTIFACTS reads by name under
 # /Users/kelvin/VibeCoding-WorkSpace/.task-data/ (result.json and backtest_rows.csv).
 # The product path scan only sees the .task-data container, so each folder is listed here.

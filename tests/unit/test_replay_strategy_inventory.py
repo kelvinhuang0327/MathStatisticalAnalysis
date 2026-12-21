@@ -42,6 +42,12 @@ _NATIVE_K235_IDENTITIES = {
 _COVERAGE_IDENTITIES = {
     (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_k5", "CWMC_V1")
     for arm in ("weighted", "uniform", "low_overlap", "fixed")
+} | {
+    (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_pool{width}_k5_r2", "CWMC_POOL_V2")
+    for arm in ("weighted", "uniform")
+    for width in (10, 12, 14, 15)
+} | {
+    (LotteryType.BIG_LOTTO, "research_cwmc_fixed_disjoint_k5_r2", "CWMC_POOL_V2")
 }
 _WEIGHTED_SUBSET_IDENTITIES = {
     (

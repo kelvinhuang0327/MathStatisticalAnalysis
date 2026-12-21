@@ -117,6 +117,12 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
         "src/lottolab/research/biglotto_multi_ticket_constructors_r1.py",
     ),
+    "marginal_coverage_wide": (
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+    ),
     "weighted_subset": (
         "src/lottolab/strategies/adapters/biglotto_causal_weighted_subset_odds.py",
     ),
@@ -234,6 +240,7 @@ def _native_implementation_fingerprint(
         "weighted_subset",
         "disjoint_repair",
         "marginal_coverage",
+        "marginal_coverage_wide",
         "layout",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -261,7 +268,7 @@ def _native_implementation_fingerprint(
 
     runtime_dependencies = (
         {"numpy": distribution_version("numpy")}
-        if algorithm in {"conditional_te", "marginal_coverage"}
+        if algorithm in {"conditional_te", "marginal_coverage", "marginal_coverage_wide"}
         else {}
     )
     strategy = {

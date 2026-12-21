@@ -33,6 +33,7 @@ class StrategyDescriptor:
         "weighted_subset",
         "disjoint_repair",
         "marginal_coverage",
+        "marginal_coverage_wide",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

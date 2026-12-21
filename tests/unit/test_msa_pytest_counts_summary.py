@@ -271,6 +271,69 @@ def test_contradictory_count_fields_are_not_complete(
     assert result["acceptance"]["focused_pytest"]["passed"] is None
 
 
+def test_complete_group_with_zero_outcomes_for_completed_items_is_incomplete() -> None:
+    item = group(completed=2, passed=0)
+    result = summarize_envelope(envelope([item]))
+
+    assert result["summary_complete"] is False
+    assert result["execution_status"] == "UNKNOWN"
+    assert "outcome_counts_below_completed" in result["groups"][0]["issues"]
+    assert all(value is None for value in result["totals"].values())
+    assert rs5_acceptance_status(result["acceptance"]) == "UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_issue"),
+    [
+        ("passed", 3, "outcome_count_exceeds_completed:passed"),
+        ("failed", 3, "outcome_count_exceeds_completed:failed"),
+        ("skipped", 3, "outcome_count_exceeds_completed:skipped"),
+        ("xfailed", 3, "outcome_count_exceeds_completed:xfailed"),
+        ("xpassed", 3, "outcome_count_exceeds_completed:xpassed"),
+        ("errors", 3, "outcome_count_exceeds_completed:item_errors"),
+    ],
+)
+def test_complete_group_rejects_each_outcome_count_above_completed(
+    field: str, value: int, expected_issue: str
+) -> None:
+    item = group(completed=2)
+    cast(dict[str, Any], item["record"])[field] = value
+    result = summarize_envelope(envelope([item]))
+
+    assert result["summary_complete"] is False
+    assert expected_issue in result["groups"][0]["issues"]
+    assert all(value is None for value in result["totals"].values())
+
+
+def test_collection_errors_are_removed_before_item_error_bound_check() -> None:
+    item = group(completed=2, passed=2, errors=5, collection_errors=5)
+    result = summarize_envelope(envelope([item]))
+
+    assert result["groups"][0]["record_status"] == "COMPLETE"
+    assert result["summary_complete"] is True
+    assert result["totals"]["errors"] == 5
+
+
+def test_outcome_counts_must_cover_completed_items_without_being_equal() -> None:
+    item = group(
+        exit_code=1,
+        completed=2,
+        passed=1,
+        failed=1,
+        skipped=1,
+        errors=1,
+        collection_errors=0,
+    )
+    result = summarize_envelope(envelope([item], wrapper_exit=1))
+
+    assert result["groups"][0]["record_status"] == "COMPLETE"
+    assert result["summary_complete"] is True
+    assert result["execution_status"] == "FAIL"
+    assert result["totals"]["passed"] == 1
+    assert result["totals"]["failed"] == 1
+    assert result["totals"]["errors"] == 1
+
+
 def test_large_declared_group_count_uses_memory_for_observed_groups_only() -> None:
     item = group(index=0, total=1_000_000_000)
     tracemalloc.start()
@@ -328,12 +391,27 @@ def test_interrupted_group_preserves_unknown_counts_and_exit() -> None:
 
 
 def test_wrapper_child_exit_conflict_is_unknown_not_pass() -> None:
-    result = summarize_envelope(envelope([group(exit_code=1, passed=1, failed=0)], wrapper_exit=0))
+    result = summarize_envelope(
+        envelope(
+            [
+                group(
+                    exit_code=1,
+                    selected=1,
+                    collected=1,
+                    started=1,
+                    completed=1,
+                    passed=1,
+                    errors=1,
+                )
+            ],
+            wrapper_exit=0,
+        )
+    )
     assert "wrapper_child_exit_conflict" in result["issues"]
     check = result["acceptance"]["focused_pytest"]
     assert check["exit"] == 0
     assert check["passed"] is None
-    assert rs5_focused_check(check) is None
+    assert rs5_focused_check(check) is False
 
 
 def test_mixed_execution_ids_are_rejected_without_echoing_other_data() -> None:

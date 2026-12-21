@@ -904,8 +904,11 @@ def _persistent_apfs_clone(
         raise ValueError("dest must be an absolute path without parent traversal")
     _validate_scratch_dir(destination.parent)
     sidecar = _holder_sidecar(destination)
-    if _lexists(destination) or _lexists(sidecar):
-        raise FileExistsError(f"clone destination or holder record already exists: {destination}")
+    writer_lock = Path(f"{destination}.writer.lock")
+    if _lexists(destination) or _lexists(sidecar) or _lexists(writer_lock):
+        raise FileExistsError(
+            f"clone destination, holder record, or writer lock already exists: {destination}"
+        )
 
     context = TemporaryApfsReadonlyScratchDbClone(
         source_db,
@@ -917,6 +920,7 @@ def _persistent_apfs_clone(
     )
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
+    writer_lock_identity: tuple[int, int] | None = None
     published = False
     try:
         with context as temporary_clone:
@@ -929,23 +933,52 @@ def _persistent_apfs_clone(
                 os.link(temporary_clone, destination)
                 if _identity(destination) != clone_identity:
                     raise RuntimeError("published clone identity changed")
+                lock_fd = os.open(writer_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    os.fsync(lock_fd)
+                    lock_stat = os.fstat(lock_fd)
+                    writer_lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+                finally:
+                    os.close(lock_fd)
+                if _identity(writer_lock) != writer_lock_identity:
+                    raise RuntimeError("published writer lock identity changed")
+                holder_record = json.loads(temporary_holder.read_text(encoding="utf-8"))
+                holder_record["writer_lock_identity"] = {
+                    "device": writer_lock_identity[0],
+                    "inode": writer_lock_identity[1],
+                }
+                with temporary_holder.open("w", encoding="utf-8") as stream:
+                    json.dump(holder_record, stream, ensure_ascii=False, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if _identity(temporary_holder) != holder_identity:
+                    raise RuntimeError(
+                        "temporary holder identity changed while binding writer lock"
+                    )
                 os.link(temporary_holder, sidecar)
                 if _identity(sidecar) != holder_identity:
                     raise RuntimeError("published holder record identity changed")
                 _fsync_directory(destination.parent)
                 published = True
             except BaseException:
+                _remove_owned_sidecar(writer_lock, writer_lock_identity)
                 _remove_owned_sidecar(sidecar, holder_identity)
                 _remove_owned_sidecar(destination, clone_identity)
                 raise
     except BaseException:
         if published:
+            _remove_owned_sidecar(writer_lock, writer_lock_identity)
             _remove_owned_sidecar(sidecar, holder_identity)
             _remove_owned_sidecar(destination, clone_identity)
         raise
 
     record = json.loads(sidecar.read_text(encoding="utf-8"))
-    return {"path": str(destination), "holder_path": str(sidecar), "holder": record}
+    return {
+        "path": str(destination),
+        "holder_path": str(sidecar),
+        "writer_lock_path": str(writer_lock),
+        "holder": record,
+    }
 
 
 def _record_from_sidecar(sidecar: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -2051,6 +2084,10 @@ def _release_cli(clone_path: Path, holder: str) -> int:
     print(
         f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
         f"{shlex.quote(str(_holder_sidecar(clone_path)))}"
+    )
+    print(
+        f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
+        f"{shlex.quote(str(Path(f'{clone_path}.writer.lock')))}"
     )
     return 0
 

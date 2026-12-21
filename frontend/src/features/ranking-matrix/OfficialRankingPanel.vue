@@ -9,6 +9,7 @@ import {
   type LotteryType,
   type RankingWindow,
 } from '../../api/rankingMatrix'
+import { renderBestTest, renderFamilyVerdict } from './familyVerdictText'
 
 const lottery = ref<LotteryType>('BIG_LOTTO')
 const windowSize = ref<RankingWindow>('RECENT_300')
@@ -62,25 +63,9 @@ function pValue(n: number | null | undefined): string {
   if (n === null || n === undefined) return 'UNKNOWN'
   return n < 0.0001 ? n.toExponential(2) : n.toFixed(4)
 }
-const verdictText = computed(() => {
-  const v = familyVerdict.value
-  if (v === null) return ''
-  const family = `全頁 ${v.ranked} 組已排名，${v.tested} 組可檢定（Holm 校正，α = ${v.alpha}）`
-  switch (v.verdict) {
-    case 'PREDICTION_SIGNIFICANT':
-      return `${family}：有 ${v.holm_significant} 組的中獎率顯著高於自己票組排法的精確期望，勝過隨機票不只靠排法。`
-    case 'LAYOUT_ONLY':
-      return `${family}：沒有策略的預測增益在校正後顯著大於 0；勝過隨機票的 ${v.layout_above_random} 組全部來自票組排法（精確計算，不靠運氣）。`
-    case 'NO_EDGE':
-      return `${family}：沒有策略勝過隨機票，排法與預測都沒有。`
-    default:
-      return '資料不足，無法判斷是否有策略勝過隨機票。'
-  }
-})
+const verdictText = computed(() => familyVerdict.value === null ? '' : renderFamilyVerdict(familyVerdict.value))
 function bestText(v: OfficialRankingFamilyVerdict): string {
-  if (v.best === null) return ''
-  const tickets = v.best.ticket_count === null ? '' : `（${v.best.ticket_count} 注）`
-  return `最接近的是 ${v.best.strategy_name}${tickets}：p 值 ${pValue(v.best.p_value)}，Holm 校正後 ${pValue(v.best.p_holm)}；較寬鬆的 BH 校正有 ${v.bh_significant} 組。`
+  return renderBestTest(v)
 }
 </script>
 

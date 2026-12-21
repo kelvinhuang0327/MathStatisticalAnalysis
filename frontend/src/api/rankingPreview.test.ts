@@ -9,16 +9,97 @@ import {
 const lottery: LotteryType = 'BIG_LOTTO'
 const window: RankingWindow = 'FULL'
 
+function row(overrides: Record<string, unknown> = {}) {
+  return {
+    strategy_id: 'included',
+    strategy_name: 'Included synthetic strategy',
+    registered: true,
+    strategy_version: 'v1',
+    execution_version: 'exec-1',
+    dataset_identity: 'dataset-1',
+    run_id: 'run-1',
+    scope_status: 'MANIFEST',
+    missing_target_evidence: 0,
+    conflicting_target_evidence: 0,
+    ticket_count: 1,
+    target_ids: ['synthetic-1', 'synthetic-2'],
+    start_date: '2026-01-01',
+    end_date: '2026-01-01',
+    successes: 1,
+    evaluated: 2,
+    missing: 0,
+    unknown: 0,
+    rate: 0.5,
+    baseline: 0.25,
+    delta: 0.25,
+    exact_expectation: 0.25,
+    structural_gain: 0,
+    predictive_gain: 0.25,
+    unknown_reason: null,
+    rank: 1,
+    ...overrides,
+  }
+}
+
+function excludedRow(reason: string = 'SOURCE_UNKNOWN') {
+  return row({
+    strategy_id: 'excluded',
+    registered: false,
+    scope_status: 'UNLINKED',
+    ticket_count: null,
+    target_ids: [],
+    start_date: null,
+    end_date: null,
+    successes: 0,
+    evaluated: 0,
+    unknown: 1,
+    rate: null,
+    baseline: null,
+    delta: null,
+    exact_expectation: null,
+    structural_gain: null,
+    predictive_gain: null,
+    unknown_reason: reason,
+    rank: null,
+    ranking_exclusion_reason: reason,
+  })
+}
+
 function payload(overrides: Record<string, unknown> = {}) {
   return {
     lottery_type: lottery,
     window,
-    baseline_policy: 'SYNTHETIC',
-    items: [{ strategy_id: 'included', rank: 1, failed_count: -1 }],
+    baseline_policy: 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT',
+    items: [row()],
     excluded_items: [],
-    eligibility_summary: { included: 1, excluded: 0 },
-    run_diagnostics: [{ run_id: 'synthetic-run' }],
-    family_verdict: { verdict: 'NOT_ENOUGH_DATA', ranked: 1 },
+    eligibility_summary: {
+      strategy_versions: 1,
+      included: 1,
+      excluded: 0,
+      excluded_by_reason: { NO_MANIFEST: 0, CUTOFF_UNKNOWN: 0, SOURCE_UNKNOWN: 0 },
+    },
+    run_diagnostics: [{
+      kind: 'INVALID_MANIFEST_NO_STRATEGY_IDENTITY',
+      run_id: 'synthetic-run',
+      matrix_reason: 'NO_STRATEGY_IDENTITY',
+      successes: 0,
+      evaluated: 0,
+      denominator: 0,
+      rate: null,
+      baseline: null,
+      delta: null,
+      rank: null,
+    }],
+    family_verdict: {
+      verdict: 'NOT_ENOUGH_DATA',
+      alpha: 0.05,
+      ranked: 1,
+      layout_above_random: 0,
+      tested: 1,
+      holm_significant: 0,
+      bh_significant: 0,
+      best: null,
+    },
     ...overrides,
   }
 }
@@ -32,8 +113,8 @@ afterEach(() => vi.restoreAllMocks())
 describe('explicit read-only ranking preview', () => {
   it('performs exactly one GET with excluded rows requested and preserves the complete response', async () => {
     const body = payload({
-      items: [{ strategy_id: 'included', failed_count: -1, not_eligible_count: 2, warmup_excluded_count: 3 }],
-      excluded_items: [{ strategy_id: 'excluded', ranking_exclusion_reason: 'SOURCE_UNKNOWN' }],
+      items: [row({ not_eligible_count: 2, warmup_excluded_count: 3 })],
+      excluded_items: [excludedRow()],
     })
     const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
     const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
@@ -77,12 +158,88 @@ describe('explicit read-only ranking preview', () => {
     }
   })
 
-  it('rejects missing family grouping evidence and malformed exclusion payloads', async () => {
-    for (const overrides of [{ family_verdict: null }, { family_verdict: undefined }, { excluded_items: {} }]) {
+  it('accepts nullable family verdict and rejects malformed verdict or exclusion payloads', async () => {
+    for (const family_verdict of [null, undefined]) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload({ family_verdict })))
+      const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
+      expect(result.family_verdict).toBe(family_verdict)
+      expect(request).toHaveBeenCalledTimes(1)
+    }
+    for (const overrides of [
+      { family_verdict: { verdict: 'UNKNOWN' } },
+      { family_verdict: { verdict: ['NO_EDGE'] } },
+      { excluded_items: {} },
+    ]) {
       const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload(overrides)))
       await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
         .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
       expect(request).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('rejects the legacy baseline label and malformed count values instead of coercing them to zero', async () => {
+    const malformed = [
+      payload({ baseline_policy: 'IID' }),
+      ...[-1, 1.5, null, '2'].map(failed_count => payload({ items: [row({ failed_count })] })),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('rejects impossible success counts and rates outside probability bounds', async () => {
+    const malformed = [
+      payload({ items: [row({ successes: 3, evaluated: 2, rate: 1.5 })] }),
+      payload({ items: [row({ successes: 0, evaluated: 2, rate: -0.01 })] }),
+      payload({ items: [row({ successes: 2, evaluated: 2, rate: 1.01 })] }),
+      payload({ items: [row({ successes: 0, evaluated: 0, target_ids: [], rate: 0.5 })] }),
+      payload({ items: [row({ successes: 1, evaluated: 2, rate: 0.25 })] }),
+      payload({ items: [row({ baseline: -0.01 })] }),
+      payload({ items: [row({ exact_expectation: 1.01 })] }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('preserves legal zero, one, null, and negative gain values', async () => {
+    const legalRows = [
+      row({ successes: 0, evaluated: 2, rate: 0, baseline: 0, exact_expectation: 0 }),
+      row({ successes: 2, evaluated: 2, rate: 1, baseline: 1, exact_expectation: 1 }),
+      row({ successes: 0, evaluated: 0, target_ids: [], rate: null, baseline: null, exact_expectation: null,
+        delta: -0.25, structural_gain: -0.5, predictive_gain: -0.25 }),
+    ]
+    for (const item of legalRows) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload({ items: [item] })))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request)).resolves.toBeDefined()
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('rejects invalid p-values and family counts inconsistent with tested rows', async () => {
+    const malformed = [
+      payload({ items: [row({ predictive_gain_p_value: -0.01 })] }),
+      payload({ items: [row({ predictive_gain_p_holm: 1.01 })] }),
+      payload({ family_verdict: { verdict: 'NO_EDGE', alpha: 0.05, ranked: 1, layout_above_random: 0,
+        tested: 1, holm_significant: 2, bh_significant: 0, best: null } }),
+      payload({ family_verdict: { verdict: 'NO_EDGE', alpha: 0.05, ranked: 1, layout_above_random: 0,
+        tested: 0, holm_significant: 0, bh_significant: 1, best: null } }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
     }
   })
 
@@ -101,7 +258,7 @@ describe('explicit read-only ranking preview', () => {
   it('keeps the existing exclusion-recording behavior distinct and reports a failed POST', async () => {
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(response(payload({
-        excluded_items: [{ strategy_id: 'excluded', ranking_exclusion_reason: 'CUTOFF_UNKNOWN' }],
+        excluded_items: [excludedRow('CUTOFF_UNKNOWN')],
       })))
       .mockResolvedValueOnce(response({}, 503))
     await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request))
@@ -112,10 +269,10 @@ describe('explicit read-only ranking preview', () => {
   })
 
   it('keeps excluded rows visible when the legacy route records them', async () => {
-    const body = payload({ excluded_items: [{ strategy_id: 'excluded', ranking_exclusion_reason: 'NO_MANIFEST' }] })
+    const body = payload({ excluded_items: [excludedRow('NO_MANIFEST')] })
     const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
     const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request)
-    expect(result.excluded_items).toEqual(body.excluded_items)
+    expect(result.excluded_items).toMatchObject(body.excluded_items)
     expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
   })
 })

@@ -555,6 +555,7 @@ class SQLiteBackfillStore:
         *,
         read_only: bool = False,
         immutable_read_only: bool = False,
+        immutable_lock_identity: tuple[int, int] | None = None,
         ranking_read_mode: DrawReadMode = DrawReadMode.STANDARD,
     ) -> None:
         # Construction and OpenAPI generation do not touch the database.
@@ -566,6 +567,7 @@ class SQLiteBackfillStore:
         self._immutable_database_identity = (
             self._file_identity(database) if immutable_read_only else None
         )
+        self._immutable_lock_identity = immutable_lock_identity
         resolved_mode = DrawReadMode(ranking_read_mode)
         if resolved_mode not in (DrawReadMode.STANDARD, DrawReadMode.EXPERIMENT):
             raise ValueError("ranking cannot use promotion read mode")
@@ -597,6 +599,11 @@ class SQLiteBackfillStore:
         lock_path = database.parent / f"{database.name}.writer.lock"
         lock_metadata = lock_path.lstat()
         if (
+            self._immutable_lock_identity is not None
+            and (lock_metadata.st_dev, lock_metadata.st_ino) != self._immutable_lock_identity
+        ):
+            raise ValueError("immutable snapshot writer lock identity changed since clone creation")
+        if (
             not stat.S_ISREG(lock_metadata.st_mode)
             or lock_metadata.st_nlink != 1
             or lock_metadata.st_uid != os.getuid()
@@ -608,6 +615,11 @@ class SQLiteBackfillStore:
         descriptor = os.open(lock_path, flags)
         with os.fdopen(descriptor, "rb") as lock_file:
             opened = os.fstat(lock_file.fileno())
+            if (
+                self._immutable_lock_identity is not None
+                and (opened.st_dev, opened.st_ino) != self._immutable_lock_identity
+            ):
+                raise ValueError("immutable snapshot writer lock identity changed while opening")
             if self._identity_from_stat(opened) != self._identity_from_stat(lock_metadata):
                 raise ValueError("immutable snapshot writer lock identity changed while opening")
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -1193,8 +1205,7 @@ class SQLiteBackfillStore:
                         f"replay-input://{run_id}/{cell_id}?history_draw_count={history_count}"
                     )
                     inserted_source = connection.execute(
-                        "INSERT OR IGNORE INTO replay_backfill_sources "
-                        "VALUES(?,?,?,?,?,0)",
+                        "INSERT OR IGNORE INTO replay_backfill_sources VALUES(?,?,?,?,?,0)",
                         (
                             run_id,
                             source_identity,
@@ -1409,7 +1420,8 @@ class SQLiteBackfillStore:
                 connection.execute(
                     "SELECT run_id,source_identity,source_kind,source_locator,source_hash,"
                     "artifact_only FROM replay_backfill_sources "
-                    + scope + "ORDER BY run_id,source_identity",
+                    + scope
+                    + "ORDER BY run_id,source_identity",
                     parameters,
                 ).fetchall(),
             )
@@ -1453,11 +1465,7 @@ class SQLiteBackfillStore:
                 single_source = sources[0]
             elif any(source.get("source_kind") == "CAUSAL_HISTORY" for source in sources):
                 single_source = next(
-                    (
-                        source
-                        for source in sources
-                        if source.get("source_kind") != "CAUSAL_HISTORY"
-                    ),
+                    (source for source in sources if source.get("source_kind") != "CAUSAL_HISTORY"),
                     cast(JsonObject, {}),
                 )
             else:

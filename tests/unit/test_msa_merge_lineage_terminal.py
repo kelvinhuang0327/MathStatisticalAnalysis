@@ -134,6 +134,22 @@ def _seed_run(
         )
 
 
+def _seed_trusted_warmup_reason(connection: sqlite3.Connection, run_id: str) -> None:
+    connection.execute(
+        "UPDATE replay_backfill_cells SET payload_json=? WHERE execution_status='NOT_ELIGIBLE' "
+        "AND cell_identity IN (SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
+        (
+            json.dumps(
+                {
+                    "source_history_provenance_status": "VERIFIED",
+                    "error_reason": "InsufficientHistory: required causal history unavailable",
+                }
+            ),
+            run_id,
+        ),
+    )
+
+
 def _seed_prior_and_terminal(
     connection: sqlite3.Connection,
     strategy_id: str = "multi",
@@ -1104,6 +1120,7 @@ def test_leading_warmup_version_requires_opt_in_and_advances_when_enabled(
             statuses=statuses,
             targets=targets,
         )
+        _seed_trusted_warmup_reason(connection, "run-c")
         connection.commit()
 
         default_plan = plan_terminal_evidence_chains(connection, evidence)
@@ -1271,6 +1288,7 @@ def test_undecided_cohort_activates_leading_warmup_terminal_when_enabled(
             statuses=("NOT_ELIGIBLE", "COMPLETE"),
             targets=("99000001", "100000001"),
         )
+        _seed_trusted_warmup_reason(connection, "run-new")
         connection.commit()
 
         default_plan = plan_terminal_evidence_chains(connection, evidence)
@@ -1327,6 +1345,7 @@ def _seed_roster_candidate(
     source_hash: str | None = None,
     omit_source_hash: bool = False,
     duplicate_last_target: bool = False,
+    warmup_payload: str | None = None,
 ) -> None:
     actual_statuses = statuses or ("COMPLETE",) * len(targets)
     _seed_run(
@@ -1370,6 +1389,13 @@ def _seed_roster_candidate(
             "UPDATE replay_backfill_cells SET dataset_identity=? WHERE cell_identity IN "
             "(SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
             (row_dataset, run_id),
+        )
+    if warmup_payload is not None:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE execution_version=? "
+            "AND execution_status='NOT_ELIGIBLE' AND cell_identity IN "
+            "(SELECT cell_identity FROM replay_backfill_run_cells WHERE run_id=?)",
+            (warmup_payload, "exec-new", run_id),
         )
 
 
@@ -1470,5 +1496,344 @@ def test_independent_roster_opt_in_missing_roster_is_unknown(tmp_path: Path) -> 
         )
         assert plan.candidates == ()
         assert [item.reason for item in plan.skipped] == ["INDEPENDENT_ROSTER_UNKNOWN"]
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "statuses", "complete_count", "excluded_count"),
+    [
+        ("all_complete", ("COMPLETE", "COMPLETE", "COMPLETE", "COMPLETE"), 4, 0),
+        ("leading_not_eligible", ("NOT_ELIGIBLE", "COMPLETE", "COMPLETE", "COMPLETE"), 3, 1),
+        ("middle_not_eligible", ("COMPLETE", "NOT_ELIGIBLE", "COMPLETE", "COMPLETE"), 3, 1),
+        ("zero_complete", ("NOT_ELIGIBLE", "NOT_ELIGIBLE", "NOT_ELIGIBLE", "NOT_ELIGIBLE"), 0, 4),
+    ],
+)
+@pytest.mark.parametrize("allow_leading_warmup", [False, True], ids=["warmup-off", "warmup-on"])
+@pytest.mark.parametrize("use_full_roster", [False, True], ids=["roster-omitted", "full-roster"])
+def test_terminal_joint_warmup_independent_roster_p5wx1_matrix(
+    tmp_path: Path,
+    case: str,
+    statuses: tuple[str, ...],
+    complete_count: int,
+    excluded_count: int,
+    allow_leading_warmup: bool,
+    use_full_roster: bool,
+) -> None:
+    """Exercise the joint flags against one unchanged run and an existing B tip."""
+    targets = tuple(str(115000001 + index) for index in range(len(statuses)))
+    contract = _roster_contract(targets, contract_id=f"p5wx1-{case}-roster")
+    connection = _connection()
+    evidence = tmp_path / f"p5wx1-{case}-{allow_leading_warmup}-{use_full_roster}"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        before_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert before_resolution.lineage_status == "RESOLVED"
+        assert before_resolution.effective_execution_version == "exec-b"
+        before_lineage_rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+            "AND strategy_version=? ORDER BY decision_id",
+            COHORT,
+        ).fetchall()
+        _seed_roster_candidate(
+            connection,
+            contract,
+            run_id="run-new",
+            targets=targets,
+            statuses=statuses,
+            warmup_payload=(
+                json.dumps(
+                    {
+                        "source_history_provenance_status": "VERIFIED",
+                        "error_reason": "InsufficientHistory: required causal history unavailable",
+                    }
+                )
+                if case == "leading_not_eligible"
+                else None
+            ),
+        )
+        connection.commit()
+
+        if use_full_roster:
+            plan = plan_terminal_evidence_chains(
+                connection,
+                evidence,
+                allow_leading_warmup=allow_leading_warmup,
+                independent_rosters={COHORT: contract},
+            )
+        else:
+            # Leave independent_rosters genuinely unprovided; None and {} differ.
+            plan = plan_terminal_evidence_chains(
+                connection,
+                evidence,
+                allow_leading_warmup=allow_leading_warmup,
+            )
+
+        assert complete_count == sum(status == "COMPLETE" for status in statuses)
+        assert excluded_count == len(statuses) - complete_count
+        assert len(plan.candidates) <= 1
+        candidate = plan.candidates[0] if plan.candidates else None
+        selected_version = candidate.effective_execution_version if candidate else None
+        replaced_version = candidate.superseded_terminal if candidate else None
+        skip_reasons = tuple(item.reason for item in plan.skipped)
+
+        if case == "all_complete":
+            expected = ("exec-new", "exec-b", ())
+        elif case == "leading_not_eligible" and not use_full_roster:
+            expected = ("exec-new", "exec-b", ()) if allow_leading_warmup else ("exec-b", None, ())
+        elif case == "leading_not_eligible" and use_full_roster and allow_leading_warmup:
+            expected = ("exec-new", "exec-b", ())
+        elif use_full_roster:
+            expected = (None, None, ("INDEPENDENT_ROSTER_UNKNOWN",))
+        else:
+            expected = ("exec-b", None, ())
+
+        assert (selected_version, replaced_version, skip_reasons) == expected[:3]
+        if selected_version == "exec-b":
+            # A null superseded_terminal records no replacement of the old tip.
+            assert replaced_version is None
+
+        connection.execute("BEGIN IMMEDIATE")
+        if use_full_roster:
+            recorded = record_terminal_evidence_chains(
+                connection,
+                evidence,
+                decision_actor="p5wx1-test",
+                allow_leading_warmup=allow_leading_warmup,
+                independent_rosters={COHORT: contract},
+            )
+        else:
+            recorded = record_terminal_evidence_chains(
+                connection,
+                evidence,
+                decision_actor="p5wx1-test",
+                allow_leading_warmup=allow_leading_warmup,
+            )
+        connection.commit()
+        assert recorded == plan
+
+        after_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        if selected_version is None:
+            assert after_resolution.lineage_status == "AMBIGUOUS"
+            assert after_resolution.effective_execution_version is None
+            assert after_resolution.reason == "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
+            after_lineage_rows = connection.execute(
+                "SELECT decision_type,execution_version,replacement_execution_version "
+                "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+                "AND strategy_version=? ORDER BY decision_id",
+                COHORT,
+            ).fetchall()
+            assert after_lineage_rows == before_lineage_rows
+        else:
+            assert after_resolution.lineage_status == "RESOLVED"
+            assert after_resolution.effective_execution_version == selected_version
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{}",
+        json.dumps(
+            {
+                "source_history_provenance_status": "UNKNOWN",
+                "error_reason": "InsufficientHistory: required causal history unavailable",
+            }
+        ),
+        json.dumps(
+            {
+                "source_history_provenance_status": "VERIFIED",
+                "error_reason": "InsufficientHistory:   ",
+            }
+        ),
+        "not-json",
+    ],
+    ids=["missing-reason", "unverified-source", "empty-reason", "invalid-json"],
+)
+def test_terminal_rejects_untrusted_leading_warmup_even_with_full_roster(
+    tmp_path: Path, payload: str
+) -> None:
+    targets = tuple(str(115000001 + index) for index in range(4))
+    contract = _roster_contract(targets, contract_id="p5wx2-untrusted-warmup")
+    connection = _connection()
+    evidence = tmp_path / "p5wx2-untrusted-warmup"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        before = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+            "AND strategy_version=? ORDER BY decision_id",
+            COHORT,
+        ).fetchall()
+        _seed_roster_candidate(
+            connection,
+            contract,
+            run_id="run-new",
+            targets=targets,
+            statuses=("NOT_ELIGIBLE", "COMPLETE", "COMPLETE", "COMPLETE"),
+            warmup_payload=payload,
+        )
+        connection.commit()
+        plan = plan_terminal_evidence_chains(
+            connection,
+            evidence,
+            allow_leading_warmup=True,
+            independent_rosters={COHORT: contract},
+        )
+        assert plan.candidates == ()
+        assert [item.reason for item in plan.skipped] == ["UNTRUSTED_LEADING_WARMUP_REASON"]
+
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_terminal_evidence_chains(
+            connection,
+            evidence,
+            decision_actor="p5wx2-test",
+            allow_leading_warmup=True,
+            independent_rosters={COHORT: contract},
+        )
+        connection.commit()
+        assert recorded == plan
+        after = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+            "AND strategy_version=? ORDER BY decision_id",
+            COHORT,
+        ).fetchall()
+        assert after == before
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reason"),
+    [
+        ("empty_mapping", "INDEPENDENT_ROSTER_UNKNOWN"),
+        ("deleted_first_draw", "INDEPENDENT_ROSTER_MISMATCH"),
+        ("same_count_wrong_draw", "INDEPENDENT_ROSTER_MISMATCH"),
+        ("wrong_summary", "INDEPENDENT_ROSTER_MISMATCH"),
+        ("wrong_dataset", "INDEPENDENT_ROSTER_MISMATCH"),
+        ("leading_warmup_excluded_from_roster", "INDEPENDENT_ROSTER_MISMATCH"),
+    ],
+)
+def test_terminal_joint_warmup_independent_roster_p5wx1_invalid_contracts(
+    tmp_path: Path, case: str, expected_reason: str
+) -> None:
+    targets = tuple(str(115000001 + index) for index in range(4))
+    contract = _roster_contract(targets, contract_id=f"p5wx1-invalid-{case}")
+    if case == "deleted_first_draw":
+        contract = _roster_contract(targets[1:], contract_id="p5wx1-deleted-first")
+    elif case == "same_count_wrong_draw":
+        contract = _roster_contract(
+            (*targets[:-1], "115000099"), contract_id="p5wx1-same-count-wrong-draw"
+        )
+    elif case == "leading_warmup_excluded_from_roster":
+        contract = _roster_contract(targets[1:], contract_id="p5wx1-warmup-excluded")
+    elif case == "wrong_summary":
+        contract["source_summary_sha256"] = "f" * 64
+    elif case == "wrong_dataset":
+        contract["dataset_identity"] = "different-dataset"
+        summary = {
+            name: contract[name]
+            for name in (
+                "contract_id",
+                "lottery_type",
+                "strategy_id",
+                "strategy_version",
+                "dataset_identity",
+                "target_draw_ids",
+                "precommitted_at",
+                "selection_boundary",
+            )
+        }
+        contract["source_summary_sha256"] = _roster_digest(summary)
+
+    connection = _connection()
+    evidence = tmp_path / f"p5wx1-invalid-{case}"
+    try:
+        _seed_existing_ab_chain(connection, evidence)
+        before_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert before_resolution.lineage_status == "RESOLVED"
+        assert before_resolution.effective_execution_version == "exec-b"
+        before_lineage_rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+            "AND strategy_version=? ORDER BY decision_id",
+            COHORT,
+        ).fetchall()
+        valid_run_contract = _roster_contract(targets, contract_id="p5wx1-run-roster")
+        _seed_roster_candidate(
+            connection,
+            (contract if case == "leading_warmup_excluded_from_roster" else valid_run_contract),
+            run_id="run-new",
+            targets=targets,
+            statuses=(
+                ("NOT_ELIGIBLE", "COMPLETE", "COMPLETE", "COMPLETE")
+                if case == "leading_warmup_excluded_from_roster"
+                else None
+            ),
+            warmup_payload=(
+                json.dumps(
+                    {
+                        "source_history_provenance_status": "VERIFIED",
+                        "error_reason": "InsufficientHistory: required causal history unavailable",
+                    }
+                )
+                if case == "leading_warmup_excluded_from_roster"
+                else None
+            ),
+        )
+        connection.commit()
+        if case == "empty_mapping":
+            supplied: dict[tuple[str, str, str], dict[str, object]] = {}
+        else:
+            supplied = {COHORT: contract}
+        plan = plan_terminal_evidence_chains(
+            connection,
+            evidence,
+            allow_leading_warmup=True,
+            independent_rosters=supplied,
+        )
+        assert plan.candidates == ()
+        assert tuple(item.reason for item in plan.skipped) == (expected_reason,)
+
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_terminal_evidence_chains(
+            connection,
+            evidence,
+            decision_actor="p5wx1-test",
+            allow_leading_warmup=True,
+            independent_rosters=supplied,
+        )
+        connection.commit()
+        assert recorded == plan
+        after_resolution = next(
+            item
+            for item in resolve_execution_lineage_groups(connection)
+            if item.cohort_key == COHORT
+        )
+        assert after_resolution.lineage_status == "AMBIGUOUS"
+        assert after_resolution.effective_execution_version is None
+        assert after_resolution.reason == "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
+        after_lineage_rows = connection.execute(
+            "SELECT decision_type,execution_version,replacement_execution_version "
+            "FROM replay_backfill_execution_lineage WHERE lottery_type=? AND strategy_id=? "
+            "AND strategy_version=? ORDER BY decision_id",
+            COHORT,
+        ).fetchall()
+        assert after_lineage_rows == before_lineage_rows
     finally:
         connection.close()

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -13,7 +14,10 @@ import stat
 import subprocess
 import sys
 import unicodedata
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import NoReturn, cast
 from zoneinfo import ZoneInfo
@@ -24,6 +28,20 @@ TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
+PARENT_IDLE_MINUTES = 30
+OUTPUT_SCAN_MAX_FILES = 50_000
+BLOCK_REASONS = {
+    "IDENTIFIER_ACTIVE",
+    "IDENTIFIER_RELEASED",
+    "BRANCH",
+    "PR",
+    "GOAL_EXACT",
+    "SIMILAR",
+    "OUTPUT_ROOT",
+    "CONTINUATION_CONFLICT",
+    "CONTINUE_NOT_FOUND",
+    "PARENT_ACTIVE",
+}
 # The shared launcher feeds the origin/main blob on stdin from the primary
 # checkout's tools directory, even when no guard file exists there.
 REPOSITORY_ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
@@ -39,6 +57,10 @@ class _GuardArguments(argparse.Namespace):
     output_root: str | None
     release: str | None
     reason: str | None
+    finish: str | None
+    result: str | None
+    attempt_summary: bool
+    days: int
     check_only: bool
 
 
@@ -134,8 +156,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--reason",
-        help="reason recorded with --release (defaults to 'stopped before work started')",
+        help="reason recorded with --release or --finish",
     )
+    parser.add_argument("--finish", metavar="CODE", help="mark an active task as completed")
+    parser.add_argument(
+        "--result",
+        help="PR number or an existing path under .task-data/_scratch (with --finish)",
+    )
+    parser.add_argument(
+        "--attempt-summary",
+        action="store_true",
+        help="summarize recent run-guard attempts",
+    )
+    parser.add_argument("--days", type=_positive_integer, default=7, help="summary lookback days")
     parser.add_argument(
         "--check-only",
         action="store_true",
@@ -282,6 +315,103 @@ def _entry_is_released(path: Path, roots: list[Path]) -> bool:
     return any(os.path.lexists(root / code / "RELEASED") for root in roots)
 
 
+def _entry_is_explicitly_done(path: Path, roots: list[Path]) -> bool:
+    if os.path.lexists(path / "DONE"):
+        return True
+    code = _owner_code(path)
+    if code is None:
+        return False
+    return any(os.path.lexists(root / code / "DONE") for root in roots)
+
+
+def _owner_created_epoch(owner: dict[str, object], path: Path) -> float:
+    created_at = owner.get("created_at")
+    if isinstance(created_at, str):
+        parsed = datetime.fromisoformat(created_at)
+        if parsed.tzinfo is None:
+            raise ValueError(f"owner created_at has no timezone: {path / 'owner.json'}")
+        return parsed.timestamp()
+    metadata = path.stat()
+    return float(getattr(metadata, "st_birthtime", metadata.st_ctime))
+
+
+@lru_cache(maxsize=4)
+def _local_remote_refs(repository: str) -> dict[str, str]:
+    result = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/remotes/origin"],
+        cwd=repository,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return {}
+    refs: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        name, separator, commit = line.partition("\0")
+        if separator:
+            refs[name] = commit
+    return refs
+
+
+@lru_cache(maxsize=4)
+def _local_main_merges(repository: str) -> tuple[tuple[str, str, int], ...]:
+    result = subprocess.run(
+        [
+            "git",
+            "log",
+            "--first-parent",
+            "--merges",
+            "--format=%P%x00%ct",
+            "refs/remotes/origin/main",
+        ],
+        cwd=repository,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return ()
+    merges: list[tuple[str, str, int]] = []
+    for line in result.stdout.splitlines():
+        parents_text, separator, timestamp = line.partition("\0")
+        parents = parents_text.split()
+        if not separator or len(parents) != 2:
+            continue
+        try:
+            committed_at = int(timestamp)
+        except ValueError:
+            continue
+        if parents[0] != parents[1]:
+            merges.append((parents[0], parents[1], committed_at))
+    return tuple(merges)
+
+
+def _inferred_done(path: Path, owner: dict[str, object]) -> bool:
+    branch = owner.get("branch")
+    if not isinstance(branch, str) or not branch:
+        return False
+    try:
+        created_epoch = _owner_created_epoch(owner, path)
+    except (OSError, ValueError, OverflowError):
+        return False
+    repository = os.fspath(REPOSITORY_ROOT)
+    refs = _local_remote_refs(repository)
+    tip = refs.get(f"refs/remotes/origin/{branch}")
+    if not tip or "refs/remotes/origin/main" not in refs:
+        return False
+    return any(
+        second_parent == tip and committed_at > created_epoch
+        for _, second_parent, committed_at in _local_main_merges(repository)
+    )
+
+
+def _entry_is_done(path: Path, roots: list[Path]) -> bool:
+    if _entry_is_explicitly_done(path, roots):
+        return True
+    return _inferred_done(path, _read_owner(path))
+
+
 def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
     """Return active claims at a component path, including released-key reuse."""
     if not os.path.lexists(target):
@@ -376,7 +506,8 @@ def _goal_records(roots: list[Path]) -> list[tuple[Path, Path]]:
             if not component_path.name.startswith("goal-"):
                 continue
             for claim_path in _component_claim_paths(component_path, roots):
-                records.append((claim_path, component_path))
+                if not _entry_is_done(claim_path, roots):
+                    records.append((claim_path, component_path))
     return records
 
 
@@ -393,7 +524,12 @@ def _legacy_goalless_records(roots: list[Path]) -> list[tuple[Path, str, set[str
         for path in children:
             if path.name.startswith(("goal-", "branch-", "pr-")):
                 continue
-            if path.is_symlink() or not path.is_dir() or _entry_is_released(path, roots):
+            if (
+                path.is_symlink()
+                or not path.is_dir()
+                or _entry_is_released(path, roots)
+                or _entry_is_done(path, roots)
+            ):
                 continue
             owner = _read_owner(path)
             code = owner.get("code")
@@ -565,6 +701,170 @@ def _continuation_conflict(
     return None
 
 
+def _output_path_for_owner(owner: dict[str, object], current_root: Path) -> Path | None:
+    raw_path = owner.get("output_root_path")
+    if isinstance(raw_path, str) and raw_path:
+        path = Path(raw_path)
+        return path if path.is_absolute() else None
+    normalized = owner.get("output_root_normalized")
+    if isinstance(normalized, str) and normalized:
+        return current_root.parent / normalized
+    return None
+
+
+def _output_activity(path: Path) -> tuple[float | None, bool]:
+    if not os.path.lexists(path):
+        return None, False
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"output root is not a regular directory: {path}")
+    latest: float | None = None
+    count = 0
+
+    def fail_walk(error: OSError) -> None:
+        raise error
+
+    for directory, dirnames, filenames in os.walk(
+        path, topdown=True, followlinks=False, onerror=fail_walk
+    ):
+        dirnames[:] = [name for name in dirnames if name != ".git"]
+        for name in filenames:
+            count += 1
+            if count > OUTPUT_SCAN_MAX_FILES:
+                return None, True
+            metadata = (Path(directory) / name).stat(follow_symlinks=False)
+            modified = metadata.st_mtime
+            latest = modified if latest is None else max(latest, modified)
+    return latest, False
+
+
+def _matching_worktree(branch: str) -> Path | None:
+    result = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise OSError(result.stderr.strip() or "git worktree list failed")
+    expected = f"refs/heads/{branch}"
+    worktree: str | None = None
+    matches: list[Path] = []
+    for line in (*result.stdout.splitlines(), ""):
+        if line.startswith("worktree "):
+            worktree = line.removeprefix("worktree ")
+        elif line.startswith("branch ") and line.removeprefix("branch ") == expected:
+            if worktree is None:
+                raise OSError("git worktree entry has a branch but no path")
+            matches.append(Path(worktree))
+        elif not line:
+            worktree = None
+    if len(matches) > 1:
+        raise OSError(f"multiple worktrees are checked out at {expected}")
+    return matches[0] if matches else None
+
+
+def _worktree_activity(branch: str, now_epoch: float) -> float | None:
+    worktree = _matching_worktree(branch)
+    if worktree is None:
+        return None
+    if not worktree.is_dir():
+        raise OSError(f"worktree path is missing: {worktree}")
+    gitdir_result = subprocess.run(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if gitdir_result.returncode != 0:
+        raise OSError(gitdir_result.stderr.strip() or f"cannot read gitdir for {worktree}")
+    gitdir = Path(gitdir_result.stdout.strip())
+    times = [
+        (gitdir / "HEAD").stat().st_mtime,
+        (gitdir / "index").stat().st_mtime,
+        (gitdir / "logs" / "HEAD").stat().st_mtime,
+    ]
+    status_result = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+        ],
+        cwd=worktree,
+        check=False,
+        capture_output=True,
+    )
+    if status_result.returncode != 0:
+        detail = os.fsdecode(status_result.stderr).strip()
+        raise OSError(detail or f"git status failed in {worktree}")
+    records = status_result.stdout.split(b"\0")
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if not record:
+            continue
+        if len(record) < 4:
+            raise OSError(f"malformed git status output in {worktree}")
+        file_path = worktree / os.fsdecode(record[3:])
+        try:
+            times.append(file_path.stat(follow_symlinks=False).st_mtime)
+        except FileNotFoundError:
+            # A dirty deletion has no remaining file mtime; treat the status
+            # itself as current activity to avoid allowing a live takeover.
+            times.append(now_epoch)
+        if b"R" in record[:2] or b"C" in record[:2]:
+            if index >= len(records):
+                raise OSError(f"incomplete rename status in {worktree}")
+            renamed_path = worktree / os.fsdecode(records[index])
+            index += 1
+            try:
+                times.append(renamed_path.stat(follow_symlinks=False).st_mtime)
+            except FileNotFoundError:
+                times.append(now_epoch)
+    return max(times)
+
+
+def _parent_activity(owner_path: Path, current_root: Path, now_epoch: float) -> tuple[float, bool]:
+    owner = _read_owner(owner_path)
+    if not owner:
+        raise OSError(f"owner metadata is unreadable: {owner_path / 'owner.json'}")
+    latest = _owner_created_epoch(owner, owner_path)
+    output_path = _output_path_for_owner(owner, current_root)
+    overflow = False
+    if output_path is not None:
+        output_time, overflow = _output_activity(output_path)
+        if output_time is not None:
+            latest = max(latest, output_time)
+    branch = owner.get("branch")
+    if isinstance(branch, str) and branch:
+        worktree_time = _worktree_activity(branch, now_epoch)
+        if worktree_time is not None:
+            latest = max(latest, worktree_time)
+    return latest, overflow
+
+
+def _check_parent_idle(parent_path: Path, current_root: Path, now: datetime) -> bool:
+    try:
+        latest, overflow = _parent_activity(parent_path, current_root, now.timestamp())
+    except (OSError, RuntimeError, ValueError, OverflowError) as exc:
+        print(f"PARENT_UNKNOWN={parent_path} detail={exc}")
+        return False
+    elapsed = now.timestamp() - latest
+    idle_minutes = max(0, int(elapsed // 60))
+    if overflow or elapsed < PARENT_IDLE_MINUTES * 60:
+        suffix = " scan_limit_exceeded=50000" if overflow else ""
+        print(f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}")
+        return False
+    return True
+
+
 def _create_claims(
     root: Path,
     components: list[str],
@@ -677,7 +977,68 @@ def _release(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     return 0
 
 
-def _run(args: _GuardArguments) -> int:
+def _finish_result(value: str) -> str:
+    if value.isdecimal() and int(value) > 0:
+        return str(int(value))
+    supplied = Path(value)
+    candidate = supplied if supplied.is_absolute() else REPOSITORY_ROOT / supplied
+    try:
+        resolved = candidate.resolve(strict=True)
+        scratch = (REPOSITORY_ROOT / ".task-data" / "_scratch").resolve(strict=True)
+        resolved.relative_to(scratch)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "--result must be a positive PR number or an existing path under .task-data/_scratch"
+        ) from exc
+    return os.fspath(resolved)
+
+
+def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
+    finish_code = args.finish
+    if finish_code is None or args.result is None:
+        print("ERROR=--finish requires --result", file=sys.stderr)
+        return 2
+    identifier = _single_component(finish_code, "finish code")
+    matches = _identifier_paths(identifier, roots)
+    if not matches:
+        print(f"NOT_FOUND={identifier}")
+        return 2
+    active = [
+        path
+        for path in matches
+        if not path.is_symlink() and path.is_dir() and not _entry_is_released(path, roots)
+    ]
+    if not active:
+        print(f"RELEASED={matches[0]}")
+        return 2
+    path = active[0]
+    if _entry_is_done(path, roots):
+        print(f"ALREADY_DONE={path}")
+        return 0
+    result = _finish_result(args.result)
+    record: dict[str, object] = {
+        "finished_at": now.isoformat(),
+        "code": identifier,
+        "result": result,
+        "reason": args.reason or "completed",
+    }
+    record = json.loads(json.dumps(record, ensure_ascii=False))
+    marker = path / "DONE"
+    try:
+        with marker.open("x", encoding="utf-8") as done_file:
+            json.dump(record, done_file, ensure_ascii=False, sort_keys=True)
+            done_file.write("\n")
+    except FileExistsError:
+        print(f"ALREADY_DONE={path}")
+        return 0
+    except OSError as exc:
+        print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
+        return 1
+    print(f"FINISHED={path}")
+    return 0
+
+
+def _run_inner(args: _GuardArguments) -> int:
     try:
         now = _taipei_now()
         root = _scratch_root(now)
@@ -686,6 +1047,13 @@ def _run(args: _GuardArguments) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1
+
+    if args.finish is not None:
+        try:
+            return _finish(args, roots, now)
+        except ValueError as exc:
+            print(f"ERROR={exc}", file=sys.stderr)
+            return 2
 
     if args.release is not None:
         try:
@@ -701,9 +1069,15 @@ def _run(args: _GuardArguments) -> int:
         identifier = _single_component(args.identifier, "identifier")
         if args.continue_of is not None:
             continue_code = _single_component(args.continue_of, "continue-of code")
-            if not _active_identifier_paths(continue_code, roots):
+            parent_paths = _active_identifier_paths(continue_code, roots)
+            if not parent_paths:
                 print(f"CONTINUE_NOT_FOUND={continue_code}")
                 return 2
+            parent_path = parent_paths[0]
+            if _entry_is_done(parent_path, roots):
+                print(f"WARN=PARENT_DONE path={parent_path}")
+            elif not _check_parent_idle(parent_path, root, now):
+                return 3
         else:
             continue_code = None
         branch_component = (
@@ -738,8 +1112,8 @@ def _run(args: _GuardArguments) -> int:
             except ValueError as exc:
                 print(f"ERROR={exc}", file=sys.stderr)
                 return 2
-        if args.reason is not None:
-            print("ERROR=--reason can only be used with --release", file=sys.stderr)
+        if args.reason is not None and args.release is None and args.finish is None:
+            print("ERROR=--reason can only be used with --release or --finish", file=sys.stderr)
             return 2
 
         existing_ids = _identifier_paths(identifier, roots)
@@ -751,6 +1125,8 @@ def _run(args: _GuardArguments) -> int:
                 original_goal = _owner_goal_raw(registered_owner)
                 print(f"ORIGINAL_GOAL={original_goal}")
             _print_existing(active_ids[0])
+            if _entry_is_done(active_ids[0], roots):
+                print(f"DONE={active_ids[0]}")
             return 3
         if existing_ids:
             # The released code path remains as an audit record; codes are unique.
@@ -808,8 +1184,14 @@ def _run(args: _GuardArguments) -> int:
                                 if registered_goal != goal_normalized:
                                     print(f"ORIGINAL_GOAL={_owner_goal_raw(owner)}")
                                 _print_existing(existing_id)
+                                if _entry_is_done(existing_id, roots):
+                                    print(f"DONE={existing_id}")
                         else:
                             _print_existing(claim_paths[0])
+                            if component.startswith("goal-") and _entry_is_done(
+                                claim_paths[0], roots
+                            ):
+                                print(f"DONE={claim_paths[0]}")
                         return 3
 
             if args.goal is None and args.pr is None:
@@ -877,6 +1259,7 @@ def _run(args: _GuardArguments) -> int:
         if output_root_component is not None:
             owner["output_root_key"] = output_root_component.removeprefix("output-root-")
             owner["output_root_normalized"] = output_root_normalized
+            owner["output_root_path"] = os.path.abspath(args.output_root or "")
         if continue_code is not None:
             descriptor = _continuation_lock(continue_code, root)
             try:
@@ -910,29 +1293,313 @@ def _run(args: _GuardArguments) -> int:
         return 1
 
 
+def _argument_value(args: argparse.Namespace, name: str):
+    return getattr(args, name, None)
+
+
+def _attempt_mode(args: argparse.Namespace) -> str:
+    if _argument_value(args, "attempt_summary"):
+        return "check"
+    if _argument_value(args, "finish") is not None:
+        return "finish"
+    if _argument_value(args, "release") is not None:
+        return "release"
+    return "check" if _argument_value(args, "check_only") else "claim"
+
+
+def _attempt_root(now: datetime) -> Path:
+    return _scratch_root(now)
+
+
+def _attempt_output_normalized(args: argparse.Namespace, root: Path) -> str | None:
+    value = _argument_value(args, "output_root")
+    if not isinstance(value, str):
+        return None
+    try:
+        _, normalized, _ = _output_root_claim(value, root.parent)
+        return normalized
+    except (OSError, ValueError):
+        return unicodedata.normalize("NFKC", os.path.abspath(value)).casefold()
+
+
+def _attempt_base(args: argparse.Namespace, now: datetime) -> dict[str, object]:
+    mode = _attempt_mode(args)
+    code: object = _argument_value(args, "identifier")
+    if mode == "release":
+        code = _argument_value(args, "release")
+    elif mode == "finish":
+        code = _argument_value(args, "finish")
+    goal = _argument_value(args, "goal")
+    try:
+        root = _attempt_root(now)
+    except (OSError, RuntimeError, ValueError):
+        root = REPOSITORY_ROOT / ".task-data" / "_scratch" / "run-guard-unavailable"
+    return {
+        "ts": now.isoformat(),
+        "pid": os.getpid(),
+        "code": code if isinstance(code, str) else None,
+        "goal_normalized": _normalize_goal(goal) if isinstance(goal, str) else None,
+        "branch": _argument_value(args, "branch"),
+        "pr": _argument_value(args, "pr"),
+        "continue_of": _argument_value(args, "continue_of"),
+        "output_root_normalized": _attempt_output_normalized(args, root),
+        "check_only": bool(_argument_value(args, "check_only"))
+        or bool(_argument_value(args, "attempt_summary")),
+        "mode": mode,
+    }
+
+
+def _find_display_path(output: str, prefix: str) -> str | None:
+    for line in output.splitlines():
+        if line.startswith(prefix):
+            return line.removeprefix(prefix).strip()
+    return None
+
+
+def _reason_for_result(
+    args: argparse.Namespace, exit_code: int, output: str, errors: str
+) -> tuple[str, str | None]:
+    mode = _attempt_mode(args)
+    for marker, reason in (
+        ("ALREADY_DONE=", "ALREADY_DONE"),
+        ("FINISHED=", "FINISHED"),
+        ("PARENT_ACTIVE=", "PARENT_ACTIVE"),
+        ("PARENT_UNKNOWN=", "IO_ERROR"),
+        ("CONTINUE_NOT_FOUND=", "CONTINUE_NOT_FOUND"),
+        ("SIMILAR=", "SIMILAR"),
+        ("ALREADY_RELEASED=", "IDENTIFIER_RELEASED"),
+    ):
+        match = _find_display_path(output, marker)
+        if match is not None:
+            return reason, match
+
+    if exit_code == 0:
+        if mode == "claim":
+            return "CLAIMED", _find_display_path(output, "CREATED=")
+        if mode == "check":
+            return "PREVIEW_OK", _find_display_path(output, "CHECK_ONLY=")
+        if mode == "release":
+            return "RELEASED", _find_display_path(output, "RELEASED=")
+        return "FINISHED", _find_display_path(output, "FINISHED=")
+    if exit_code == 1:
+        return "IO_ERROR", None
+    if exit_code == 2:
+        return "ARG_ERROR", None
+
+    matched = _find_display_path(output, "EXISTS=")
+    if "ALREADY_RELEASED=" in output:
+        return "IDENTIFIER_RELEASED", _find_display_path(output, "ALREADY_RELEASED=")
+    if matched is None:
+        return "CONTINUATION_CONFLICT", None
+    matched_path = Path(matched)
+    if (matched_path / "RELEASED").exists():
+        return "IDENTIFIER_RELEASED", matched
+    for parent in (matched_path, *matched_path.parents):
+        name = parent.name
+        if name.startswith("branch-"):
+            return "BRANCH", matched
+        if name.startswith("pr-"):
+            return "PR", matched
+        if name.startswith("goal-"):
+            return "GOAL_EXACT", matched
+        if name.startswith("output-root-"):
+            return "OUTPUT_ROOT", matched
+        if name.startswith("continued-"):
+            return "CONTINUATION_CONFLICT", matched
+    if _argument_value(args, "continue_of") is not None:
+        return "CONTINUATION_CONFLICT", matched
+    if mode == "release":
+        return "IDENTIFIER_RELEASED", matched
+    return "IDENTIFIER_ACTIVE", matched
+
+
+def _append_attempt(args: argparse.Namespace, exit_code: int, output: str, errors: str) -> None:
+    now = _taipei_now()
+    record = _attempt_base(args, now)
+    reason, matched = _reason_for_result(args, exit_code, output, errors)
+    record.update({"exit": exit_code, "reason": reason, "matched_path": matched})
+    try:
+        root = _attempt_root(now)
+        directory = root.parent / "msa-guard-attempts"
+        if not root.parent.is_dir():
+            raise OSError(f"attempt log parent does not exist: {root.parent}")
+        if directory.is_symlink():
+            raise OSError(f"attempt log directory is a symlink: {directory}")
+        directory.mkdir(exist_ok=True)
+        line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        descriptor = os.open(
+            directory / f"{now:%Y%m%d}.jsonl",
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            written = os.write(descriptor, line)
+            if written != len(line):
+                raise OSError(f"short append: wrote {written} of {len(line)} bytes")
+        finally:
+            os.close(descriptor)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"WARN=attempt log write failed: {exc}", file=sys.stderr)
+
+
+def _attempt_summary(args: argparse.Namespace) -> int:
+    now = _taipei_now()
+    try:
+        root = _scratch_root(now)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR={exc}", file=sys.stderr)
+        return 1
+    days = _argument_value(args, "days") or 7
+    reasons: Counter[str] = Counter()
+    modes: Counter[str] = Counter()
+    blocked = 0
+    claimed = 0
+    for days_ago in range(days):
+        day = now.date() - timedelta(days=days_ago)
+        attempt_file = root.parent / "msa-guard-attempts" / f"{day:%Y%m%d}.jsonl"
+        try:
+            lines = attempt_file.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f"ERROR=cannot read attempt log {attempt_file}: {exc}", file=sys.stderr)
+            return 1
+        for line in lines:
+            try:
+                loaded: object = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            record = cast(dict[str, object], loaded)
+            reason = record.get("reason")
+            mode = record.get("mode")
+            if isinstance(reason, str):
+                reasons[reason] += 1
+                claimed += reason == "CLAIMED"
+                blocked += reason in BLOCK_REASONS
+            if isinstance(mode, str):
+                modes[mode] += 1
+    print(f"DAYS={days}")
+    for mode, count in sorted(modes.items()):
+        print(f"MODE {mode}={count}")
+    for reason, count in sorted(reasons.items()):
+        print(f"REASON {reason}={count}")
+    denominator = claimed + blocked
+    rate = blocked / denominator if denominator else 0.0
+    print(f"CLAIMED={claimed}")
+    print(f"BLOCKED={blocked}")
+    print(f"BLOCKED_RATE={blocked}/{denominator}={rate:.1%}")
+    return 0
+
+
+def _run(args: _GuardArguments) -> int:
+    if getattr(args, "attempt_summary", False):
+        output = io.StringIO()
+        errors = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            exit_code = _attempt_summary(args)
+        print(output.getvalue(), end="")
+        print(errors.getvalue(), end="", file=sys.stderr)
+        _append_attempt(args, exit_code, output.getvalue(), errors.getvalue())
+        return exit_code
+    output = io.StringIO()
+    errors = io.StringIO()
+    with redirect_stdout(output), redirect_stderr(errors):
+        exit_code = _run_inner(args)
+    print(output.getvalue(), end="")
+    print(errors.getvalue(), end="", file=sys.stderr)
+    _append_attempt(args, exit_code, output.getvalue(), errors.getvalue())
+    return exit_code
+
+
 def main() -> NoReturn:
     parser = _build_parser()
-    args = parser.parse_args(namespace=_GuardArguments())
-    if args.release is not None:
-        if args.identifier is not None:
-            parser.error("do not provide an identifier together with --release")
-        if (
-            any(
-                value is not None
-                for value in (
-                    args.pr,
-                    args.branch,
-                    args.goal,
-                    args.continue_of,
-                    args.output_root,
-                )
+    args = _GuardArguments(
+        identifier=None,
+        pr=None,
+        branch=None,
+        goal=None,
+        distinct_from=None,
+        continue_of=None,
+        output_root=None,
+        release=None,
+        reason=None,
+        finish=None,
+        result=None,
+        attempt_summary=False,
+        days=7,
+        check_only=False,
+    )
+    try:
+        args = parser.parse_args(namespace=args)
+        reservation_options = any(
+            value is not None
+            for value in (
+                args.pr,
+                args.branch,
+                args.goal,
+                args.continue_of,
+                args.output_root,
             )
-            or args.distinct_from
-            or args.check_only
-        ):
-            parser.error("--release cannot be combined with reservation options")
-    elif args.identifier is None:
-        parser.error("identifier is required unless --release is supplied")
+        ) or bool(args.distinct_from)
+        if args.attempt_summary:
+            if args.identifier is not None or args.release is not None or args.finish is not None:
+                parser.error("--attempt-summary cannot be combined with task options")
+            if (
+                reservation_options
+                or args.check_only
+                or args.reason is not None
+                or args.result is not None
+            ):
+                parser.error("--attempt-summary cannot be combined with task options")
+        elif args.finish is not None:
+            if args.identifier is not None or args.release is not None:
+                parser.error("--finish cannot be combined with an identifier or --release")
+            if args.result is None:
+                parser.error("--finish requires --result")
+            if reservation_options or args.check_only:
+                parser.error("--finish cannot be combined with reservation options")
+        elif args.release is not None:
+            if args.identifier is not None:
+                parser.error("do not provide an identifier together with --release")
+            if reservation_options or args.check_only or args.result is not None:
+                parser.error("--release cannot be combined with reservation options")
+        elif args.identifier is None:
+            parser.error("identifier is required unless --release or --finish is supplied")
+        elif args.result is not None:
+            parser.error("--result can only be used with --finish")
+    except SystemExit as exc:
+        argv = sys.argv[1:]
+        if exc.code == 0:
+            args.attempt_summary = True
+            args.check_only = True
+            _append_attempt(args, 0, "", "")
+        else:
+            # A parse error may happen before argparse has populated its
+            # namespace; recover the primary mode and identifier from argv.
+            if "--finish" in argv:
+                args.finish = (
+                    argv[argv.index("--finish") + 1]
+                    if argv.index("--finish") + 1 < len(argv)
+                    else None
+                )
+            if "--release" in argv:
+                args.release = (
+                    argv[argv.index("--release") + 1]
+                    if argv.index("--release") + 1 < len(argv)
+                    else None
+                )
+            if args.identifier is None and argv and not argv[0].startswith("-"):
+                args.identifier = argv[0]
+            if "--check-only" in argv:
+                args.check_only = True
+            _append_attempt(args, int(exc.code or 2), "", "argument parse failed")
+        raise
     raise SystemExit(_run(args))
 
 

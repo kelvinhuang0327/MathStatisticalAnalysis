@@ -1044,3 +1044,84 @@ def test_cli_reads_explicit_files_and_reports_machine_readable_status(
     output = json.loads(capsys.readouterr().out)
     assert rc == 0
     assert output["status"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"rank":1,"rank":1}',
+        '{"rank":1,"rank":2}',
+        '{"nested":{"rank":1,"rank":2}}',
+        '{"rows":[{"rank":1,"rank":2}]}',
+        '{"rank":1,"\\u0072ank":2}',
+    ],
+)
+def test_read_json_rejects_duplicate_members_at_any_depth(tmp_path: Path, raw: str) -> None:
+    path = tmp_path / "duplicate.json"
+    path.write_text(raw, encoding="utf-8")
+
+    with pytest.raises(parity.InputError, match="duplicate JSON object member name"):
+        parity.read_json(path)
+
+
+def test_read_json_accepts_same_member_name_in_distinct_objects(tmp_path: Path) -> None:
+    path = tmp_path / "distinct-objects.json"
+    path.write_text('{"left":{"rank":1},"right":{"rank":2}}', encoding="utf-8")
+
+    assert parity.read_json(path) == {"left": {"rank": 1}, "right": {"rank": 2}}
+
+
+@pytest.mark.parametrize(
+    ("source_name", "raw"),
+    [
+        (
+            "snapshot.json",
+            '{"rankings":{"DAILY_539/FULL":[],"DAILY_539/FULL":[]}}',
+        ),
+        (
+            "api.json",
+            '{"lottery_type":"DAILY_539","window":"FULL","window":"FULL","items":[]}',
+        ),
+        (
+            "page.json",
+            '{"status":"PASS","items":[],"items":[],"requested_scope":{},"issues":[],"truncation":{}}',
+        ),
+    ],
+)
+def test_cli_reports_duplicate_source_as_indeterminate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source_name: str, raw: str
+) -> None:
+    api = _row("alpha")
+    files: dict[str, object] = {
+        "snapshot.json": {"rankings": {"DAILY_539/FULL": [api]}},
+        "api.json": {"lottery_type": "DAILY_539", "window": "FULL", "items": [api]},
+        "page.json": _page_envelope([_page(api)], "DAILY_539", "FULL"),
+    }
+    paths: dict[str, Path] = {}
+    for name, value in files.items():
+        path = tmp_path / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        paths[name] = path
+    paths[source_name].write_text(raw, encoding="utf-8")
+
+    rc = parity.main(
+        [
+            "--snapshot",
+            str(paths["snapshot.json"]),
+            "--api",
+            str(paths["api.json"]),
+            "--page",
+            str(paths["page.json"]),
+            "--lottery",
+            "DAILY_539",
+            "--window",
+            "FULL",
+            "--mode",
+            "all",
+        ]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert output["status"] == "INDETERMINATE"
+    assert "duplicate JSON object member name" in output["error"]

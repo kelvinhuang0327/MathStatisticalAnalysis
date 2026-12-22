@@ -75,6 +75,8 @@ def _install_fast_probability(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(ranking, "ranking_draws", lambda: object())
     monkeypatch.setattr(ranking, "evaluate_portfolio", evaluate)
+    # These cache tests exercise the established evaluator fallback explicitly.
+    monkeypatch.setattr(ranking, "GEOMETRY_CLASS_COMPOSITION_MAX", 0)
     configure_exact_expectation_cache(None)
     ranking._geometry_probability.cache_clear()
 

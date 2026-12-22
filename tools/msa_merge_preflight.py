@@ -326,10 +326,12 @@ def inspect_held_version_evidence(
         rows = connection.execute(
             """
             SELECT c.cell_identity, c.dataset_identity, c.target_draw_id,
-                   c.execution_status, c.payload_json, rc.run_id, r.manifest_json
+                   c.execution_status, c.payload_json, rc.run_id
             FROM replay_backfill_cells AS c
             LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
-            LEFT JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
+            LEFT JOIN replay_backfill_runs AS r
+              ON r.run_id = rc.run_id
+             AND (r.manifest_json IS NULL OR r.manifest_json IS NOT NULL)
             WHERE c.lottery_type = ?
               AND c.strategy_id = ?
               AND c.strategy_version = ?
@@ -337,13 +339,107 @@ def inspect_held_version_evidence(
             ORDER BY c.cell_identity, rc.run_id
             """,
             hold,
-        ).fetchall()
+        )
     except sqlite3.Error:
         return _unverified_held_version_evidence(
             hold, status_diagnostic.total_cells, "UNSUPPORTED_RUN_LINK_SCHEMA"
         )
 
-    if not rows:
+    cell_count = 0
+    missing_run_link_cells = 0
+    multiple_run_link_cells = 0
+    run_ids_set: set[str] = set()
+    manifests_by_run: dict[str, set[str | None]] = {}
+    dataset_identities: set[str] = set()
+    invalid_dataset_identity = False
+    invalid_target_ids = 0
+    valid_target_ids: set[int] = set()
+    duplicate_numeric_target_ids = 0
+    reason_cells = 0
+    unknown_reason_cells = 0
+    not_eligible_cells = 0
+    failed_cells = 0
+
+    current_identity = ""
+    current_cell: tuple[str, str, str, object] | None = None
+    current_run_links: set[str] = set()
+    current_dataset_identity_valid = False
+    has_current_cell = False
+
+    def finish_current_cell() -> None:
+        nonlocal cell_count
+        nonlocal missing_run_link_cells
+        nonlocal multiple_run_link_cells
+        nonlocal invalid_dataset_identity
+        nonlocal invalid_target_ids
+        nonlocal duplicate_numeric_target_ids
+        nonlocal reason_cells
+        nonlocal unknown_reason_cells
+        nonlocal not_eligible_cells
+        nonlocal failed_cells
+
+        if current_cell is None:
+            return
+        cell_count += 1
+        target_draw_id, status, dataset_identity, payload = current_cell
+        if current_run_links:
+            run_ids_set.update(current_run_links)
+        else:
+            missing_run_link_cells += 1
+        if len(current_run_links) > 1:
+            multiple_run_link_cells += 1
+        numeric_target_id = _parse_positive_ascii_draw_id(target_draw_id)
+        if numeric_target_id is None:
+            invalid_target_ids += 1
+        elif numeric_target_id in valid_target_ids:
+            duplicate_numeric_target_ids += 1
+        else:
+            valid_target_ids.add(numeric_target_id)
+        if current_dataset_identity_valid:
+            dataset_identities.add(dataset_identity)
+        else:
+            invalid_dataset_identity = True
+        if status == "FAILED":
+            failed_cells += 1
+        elif status == "NOT_ELIGIBLE":
+            not_eligible_cells += 1
+            if _trusted_insufficient_history_reason(payload):
+                reason_cells += 1
+            else:
+                unknown_reason_cells += 1
+
+    try:
+        for cell_id, dataset_identity, target_draw_id, status, payload, run_id in rows:
+            identity = str(cell_id)
+            cell = (str(target_draw_id), str(status), str(dataset_identity), payload)
+            if not has_current_cell or identity != current_identity:
+                finish_current_cell()
+                current_identity = identity
+                current_cell = cell
+                current_run_links = set()
+                current_dataset_identity_valid = (
+                    isinstance(dataset_identity, str) and bool(dataset_identity)
+                )
+                has_current_cell = True
+            elif current_cell != cell:
+                return _unverified_held_version_evidence(
+                    hold, status_diagnostic.total_cells, "INCONSISTENT_CELL_ROWS"
+                )
+            else:
+                current_dataset_identity_valid = (
+                    current_dataset_identity_valid
+                    and isinstance(dataset_identity, str)
+                    and bool(dataset_identity)
+                )
+            if isinstance(run_id, str) and run_id:
+                current_run_links.add(run_id)
+        finish_current_cell()
+    except sqlite3.Error:
+        return _unverified_held_version_evidence(
+            hold, status_diagnostic.total_cells, "UNSUPPORTED_RUN_LINK_SCHEMA"
+        )
+
+    if cell_count == 0:
         return HeldVersionEvidenceDiagnostic(
             hold=hold,
             cell_count=0,
@@ -364,65 +460,38 @@ def inspect_held_version_evidence(
             evidence_state="UNVERIFIED_NO_DATA",
         )
 
-    cells: dict[str, tuple[str, str, str, object]] = {}
-    links_by_cell: dict[str, set[str]] = {}
-    manifests_by_run: dict[str, set[str | None]] = {}
-    dataset_identities: set[str] = set()
-    invalid_dataset_identity = False
-    for cell_id, dataset_identity, target_draw_id, status, payload, run_id, manifest_json in rows:
-        identity = str(cell_id)
-        cell = (str(target_draw_id), str(status), str(dataset_identity), payload)
-        existing = cells.get(identity)
-        if existing is not None and existing != cell:
-            return _unverified_held_version_evidence(
-                hold, status_diagnostic.total_cells, "INCONSISTENT_CELL_ROWS"
+    run_ids = tuple(sorted(run_ids_set))
+    try:
+        for offset in range(0, len(run_ids), 500):
+            run_batch = run_ids[offset : offset + 500]
+            placeholders = ",".join("?" for _ in run_batch)
+            manifest_rows = connection.execute(
+                "SELECT run_id, manifest_json FROM replay_backfill_runs "
+                f"WHERE run_id IN ({placeholders})",
+                run_batch,
             )
-        cells[identity] = cell
-        if isinstance(dataset_identity, str) and dataset_identity:
-            dataset_identities.add(dataset_identity)
-        else:
-            invalid_dataset_identity = True
-        links = links_by_cell.setdefault(identity, set())
-        if isinstance(run_id, str) and run_id:
-            links.add(run_id)
-            manifests_by_run.setdefault(run_id, set()).add(
-                manifest_json if isinstance(manifest_json, str) else None
-            )
+            for run_id, manifest_json in manifest_rows:
+                values = manifests_by_run.setdefault(str(run_id), set())
+                values.add(manifest_json if isinstance(manifest_json, str) else None)
+    except sqlite3.Error:
+        return _unverified_held_version_evidence(
+            hold, status_diagnostic.total_cells, "UNSUPPORTED_RUN_LINK_SCHEMA"
+        )
 
-    missing_run_link_cells = sum(1 for links in links_by_cell.values() if not links)
-    multiple_run_link_cells = sum(1 for links in links_by_cell.values() if len(links) > 1)
-    run_ids = tuple(sorted({run_id for links in links_by_cell.values() for run_id in links}))
+    for run_id in run_ids:
+        manifests_by_run.setdefault(run_id, {None})
     missing_run_rows = sum(
         1 for manifest_values in manifests_by_run.values() if manifest_values == {None}
     )
     manifest_conflict = any(len(values) != 1 for values in manifests_by_run.values())
 
-    raw_target_ids = [cell[0] for cell in cells.values()]
-    numeric_target_ids = [_parse_positive_ascii_draw_id(value) for value in raw_target_ids]
-    invalid_target_ids = sum(1 for value in numeric_target_ids if value is None)
-    valid_target_ids = [value for value in numeric_target_ids if value is not None]
-    duplicate_numeric_target_ids = len(valid_target_ids) - len(set(valid_target_ids))
-
-    reason_cells = 0
-    unknown_reason_cells = 0
-    not_eligible_cells = 0
-    failed_cells = 0
-    for _, status, _, payload in cells.values():
-        if status == "FAILED":
-            failed_cells += 1
-        elif status == "NOT_ELIGIBLE":
-            not_eligible_cells += 1
-            if _trusted_insufficient_history_reason(payload):
-                reason_cells += 1
-            else:
-                unknown_reason_cells += 1
     if failed_cells:
         status_reason = "FAILED_STATUS"
     elif not_eligible_cells and reason_cells == not_eligible_cells:
         status_reason = "INSUFFICIENT_HISTORY"
     elif not_eligible_cells:
         status_reason = "UNKNOWN"
-    elif cells:
+    elif cell_count:
         status_reason = "NOT_APPLICABLE"
     else:
         status_reason = "UNKNOWN"
@@ -468,7 +537,7 @@ def inspect_held_version_evidence(
         same_run_coverage = "DUPLICATE_NUMERIC_TARGET_ID"
     elif manifest_targets is None:
         same_run_coverage = "UNVERIFIED_TARGET_ROSTER"
-    elif set(valid_target_ids) != manifest_targets:
+    elif valid_target_ids != manifest_targets:
         same_run_coverage = "TARGET_ROSTER_MISMATCH"
     elif manifest_binding == "VERIFIED":
         same_run_coverage = "SINGLE_RUN_COMPLETE"
@@ -477,7 +546,7 @@ def inspect_held_version_evidence(
 
     return HeldVersionEvidenceDiagnostic(
         hold=hold,
-        cell_count=len(cells),
+        cell_count=cell_count,
         dataset_count=len(dataset_identities) if not invalid_dataset_identity else None,
         dataset_fingerprint=dataset_fingerprint,
         run_ids=run_ids,

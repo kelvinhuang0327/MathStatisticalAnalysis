@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -75,6 +76,18 @@ def test_identical_order_with_new_field_passes() -> None:
     assert code == 0
     assert "BIG_LOTTO/FULL: rank order identical (2 strategies)" in lines
     assert "  field added: p_holm" in lines
+
+
+def test_compare_snapshots_ignores_expectation_cache_status() -> None:
+    base = _snapshot([_item("a", "0.5")])
+    new = _snapshot([_item("a", "0.5")])
+    base["exact_expectation_cache"] = {"state": "REJECTED", "reason": "old schema"}
+    new["exact_expectation_cache"] = {"state": "ACTIVE", "path": "/cache.db", "entries": 2}
+
+    assert acceptance.compare_snapshots(base, new) == (
+        0,
+        ["BIG_LOTTO/FULL: rank order identical (1 strategies)"],
+    )
 
 
 def test_rank_change_and_value_change_are_reported() -> None:
@@ -296,7 +309,114 @@ def test_snapshot_command_opens_copy_read_only(
     monkeypatch.setattr(acceptance, "ranking_items", fake_items)
     args = ["snapshot", "--db", str(copy), "--out", str(out), "--lottery", "BIG_LOTTO"]
     assert acceptance.main(args) == 0
-    assert json.loads(out.read_text()) == _snapshot([_run()])
+    expected = _snapshot([_run()])
+    expected["exact_expectation_cache"] = {"state": "ABSENT"}
+    assert json.loads(out.read_text()) == expected
+
+
+def test_expectation_cache_status_is_absent_when_unregistered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB", raising=False)
+
+    def no_cache_registry(environment: Mapping[str, str]) -> dict[str, str]:
+        path = environment.get("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB")
+        return {"LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": path} if path else {}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", no_cache_registry)
+
+    assert acceptance.exact_expectation_cache_status() == {"state": "ABSENT"}
+
+
+def test_expectation_cache_status_uses_environment_override_and_counts_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    explicit = tmp_path / "explicit.db"
+    registered = tmp_path / "registered-missing.db"
+    connection = sqlite3.connect(explicit)
+    connection.execute(replay_official_ranking.EXACT_EXPECTATION_SCHEMA)
+    connection.executemany(
+        "INSERT INTO exact_any_prize_expectation VALUES (?, ?, ?, ?, ?)",
+        [(2, "[]", "1/10", "1/9", "unused"), (3, "[[1,2]]", "1/8", "1/7", "unused")],
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB", str(explicit))
+
+    def registered_cache(environment: Mapping[str, str]) -> dict[str, str]:
+        path = environment.get("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB") or str(registered)
+        return {"LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": path}
+
+    monkeypatch.setattr(
+        project_database_paths,
+        "project_database_environment",
+        registered_cache,
+    )
+
+    assert acceptance.exact_expectation_cache_status() == {
+        "state": "ACTIVE",
+        "path": str(explicit.resolve()),
+        "entries": 2,
+    }
+
+
+def test_expectation_cache_status_rejects_legacy_exact_expectation_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    legacy = tmp_path / "legacy.db"
+    connection = sqlite3.connect(legacy)
+    connection.execute(
+        "CREATE TABLE exact_expectation (ticket_count INTEGER, geometry_key TEXT, "
+        "current TEXT, checksum TEXT)"
+    )
+    connection.close()
+    monkeypatch.setenv("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB", str(legacy))
+
+    def no_cache_registry(environment: Mapping[str, str]) -> dict[str, str]:
+        path = environment.get("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB")
+        return {"LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": path} if path else {}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", no_cache_registry)
+
+    status = acceptance.exact_expectation_cache_status()
+    assert status["state"] == "REJECTED"
+    assert "exact_any_prize_expectation table is missing or has an incompatible schema" in status[
+        "reason"
+    ]
+
+
+def test_require_expectation_cache_fails_before_database_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        acceptance,
+        "exact_expectation_cache_status",
+        lambda: {"state": "REJECTED", "reason": "legacy schema"},
+    )
+
+    def unexpected_open(*_: Any, **__: Any) -> Any:
+        raise AssertionError("database must not be opened")
+
+    monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", unexpected_open)
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(tmp_path / "does-not-exist.db"),
+            "--out",
+            str(tmp_path / "out.json"),
+            "--lottery",
+            "BIG_LOTTO",
+            "--require-expectation-cache",
+        ]
+    )
+
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert "精確期望快取: REJECTED reason=legacy schema" in stderr
+    assert "FULL 可能超過一小時" in stderr
+    assert "tools/msa_build_exact_expectation_cache.py" in stderr
+    assert "refusing before database read" in stderr
 
 
 def test_refuses_clone_when_registered_source_size_changed(
@@ -381,6 +501,24 @@ def test_compare_full_bytes_identical_file_passes_and_reports_hashes(
     output = capsys.readouterr().out
     assert output.count("SHA-256:") == 2
     assert "rows base=1 new=1; position-different rows=0" in output
+    assert "first byte difference: none" in output
+    assert "classification: byte-identical" in output
+
+
+def test_compare_full_bytes_ignores_only_expectation_cache_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshot = _standard_full_snapshot()
+    base, new = tmp_path / "base.json", tmp_path / "new.json"
+    base.write_text(json.dumps(snapshot, separators=(",", ":")))
+    new_snapshot = dict(
+        snapshot,
+        exact_expectation_cache={"state": "ACTIVE", "path": "/cache.db", "entries": 4},
+    )
+    new.write_text(json.dumps(new_snapshot, separators=(",", ":")))
+
+    assert acceptance.main(["compare-full-bytes", str(base), str(new)]) == 0
+    output = capsys.readouterr().out
     assert "first byte difference: none" in output
     assert "classification: byte-identical" in output
 
@@ -1029,4 +1167,6 @@ def test_snapshot_cli_passes_selection_bounds_path(
     )
     assert code == 0
     assert seen == [bounds_path]
-    assert json.loads(out.read_text(encoding="utf-8")) == _strict_snapshot([_strict_row(0)])
+    expected = _strict_snapshot([_strict_row(0)])
+    expected["exact_expectation_cache"] = {"state": "ABSENT"}
+    assert json.loads(out.read_text(encoding="utf-8")) == expected

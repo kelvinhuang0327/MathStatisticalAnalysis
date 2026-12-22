@@ -192,6 +192,11 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     actual_identity_set = {
         (item.lottery_type, item.strategy_id, item.strategy_version) for item in inventory.items
     }
+    l8d1_history_identities = {
+        (item.lottery_type, item.strategy_id, item.strategy_version)
+        for item in inventory.items
+        if "Registered for history lookup only" in item.reconstruction_reason
+    }
     era_identities = {
         (LotteryType.BIG_LOTTO, strategy_id, "v1-era2014")
         for strategy_id in (
@@ -229,6 +234,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _UNIFIED_SUCCESSOR_IDENTITIES
         | _OTHER_LOTTERY_LAYOUT_IDENTITIES
         | _FIXED_REFERENCE_IDENTITIES
+        | l8d1_history_identities
     )
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
@@ -250,6 +256,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(_FIXED_REFERENCE_IDENTITIES) == 10
     assert len(eh5_identities) == 5
+    assert len(l8d1_history_identities) == 55
     assert len(added_identities) == (
         seed_identity_count
         + len(era_identities)
@@ -258,6 +265,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + len(_UNIFIED_SUCCESSOR_IDENTITIES)
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
         + len(_FIXED_REFERENCE_IDENTITIES)
+        + len(l8d1_history_identities)
     )
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
@@ -274,7 +282,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         _version_fingerprint_snapshot_sha256(
             inventory,
-            _FIXED_REFERENCE_IDENTITIES,
+                _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities,
         )
         == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
@@ -299,8 +307,12 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     ) + len(_FIXED_REFERENCE_IDENTITIES) + (len(ledger_specs()) + len(native_source_specs()))
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
-    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
-    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == 50
+    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
+        50 + len(l8d1_history_identities)
+    )
+    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == (
+        50 + len(l8d1_history_identities)
+    )
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_row_count == 5
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
@@ -320,9 +332,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             + native_identity_count
             + len(eh5_identities)
             + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+            + 8
         ),
         LotteryType.DAILY_539: 62 + 35 + 3,
-        LotteryType.POWER_LOTTO: 34 + 16 + 7,
+        LotteryType.POWER_LOTTO: 34 + 16 + 7 + 47,
     }
     assert executable_by_lottery == {
         LotteryType.BIG_LOTTO: 139
@@ -356,6 +369,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
 
 def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> None:
     inventory = load_replay_strategy_inventory()
+    l8d1_history_count = sum(
+        "Registered for history lookup only" in item.reconstruction_reason
+        for item in inventory.items
+    )
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
         ReplayDataStatus.REBUILDABLE: 224
@@ -386,6 +403,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
                 "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
             }
         )
+        + l8d1_history_count
         - 1,
         ReplayDataStatus.CODE_ONLY: 5,
     }

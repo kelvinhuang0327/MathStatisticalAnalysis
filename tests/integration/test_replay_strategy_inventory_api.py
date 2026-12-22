@@ -184,6 +184,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         for identity in payload["executable_strategy_ids"]
     )
 
+
     k9 = [
         row
         for row in payload["strategies"]
@@ -238,6 +239,57 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     online_rows = [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
     assert len(online_rows) == expected_counts["lifecycle_status_counts"]["ONLINE"]
     assert all(row["historical_data_count"] == 0 for row in online_rows)
+
+
+
+def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
+    response = _client().get("/api/v1/replay-strategy-inventory")
+
+    assert response.status_code == 200
+    payload = response.json()
+    rows = [
+        row
+        for row in payload["strategies"]
+        if row["source_locator"].startswith(
+            "data/databases/replay-backfill.sqlite3#strategy_id="
+        )
+    ]
+    assert len(rows) == 55
+    identities = {
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in rows
+    }
+    assert len(identities) == 55
+    assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO", "POWER_LOTTO"}
+    assert all(row["lifecycle_status"] == "UNREGISTERED_IDENTIFIED" for row in rows)
+    assert all(row["replay_data_status"] == "NO_HISTORY" for row in rows)
+    assert all(row["execution_capability"] == "UNAVAILABLE" for row in rows)
+    assert all(row["adapter_mapping"] is None and not row["backfill_runnable"] for row in rows)
+    assert all("歷史回放" in row["display_name"] for row in rows)
+    assert all("period range " in row["display_name"] for row in rows)
+    assert all(
+        ("研究版" in row["display_name"])
+        == row["strategy_id"].startswith("research_")
+        for row in rows
+    )
+    replaced = {
+        row["strategy_id"]: row["display_name"]
+        for row in rows
+        if "replaced by" in row["display_name"]
+    }
+    assert replaced == {
+        "b649_new_horizon_minimax_disagreement_r1": (
+            "b649_new_horizon_minimax_disagreement_r1 v0.1 "
+            "(舊版歷史回放; period range 96000001-115000011 replaced by v0.2)"
+        ),
+        "legacy_biglotto__evolution_engine__3df019c31ce4": (
+            "legacy_biglotto__evolution_engine__3df019c31ce4 v0.1 "
+            "(舊版歷史回放; period range 102000056-115000011 replaced by v0.5)"
+        ),
+        "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6": (
+            "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6 v0.1 "
+            "(舊版歷史回放; period range 102000056-115000011 replaced by v0.2)"
+        ),
+    }
 
 
 def test_replay_strategy_inventory_api_lists_each_registered_successor_once() -> None:

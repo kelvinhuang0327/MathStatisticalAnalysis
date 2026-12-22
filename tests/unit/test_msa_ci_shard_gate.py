@@ -340,6 +340,57 @@ def test_rest_job_log_lines_are_preserved_for_evidence_parsing() -> None:
     assert normalized == raw_log
 
 
+def test_job_log_reader_retries_a_transient_not_found_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = iter(
+        [
+            gate.subprocess.CompletedProcess([], 1, "", "HTTP 404: Not Found"),
+            gate.subprocess.CompletedProcess([], 0, "available job log", ""),
+        ]
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str]) -> gate.subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return next(responses)
+
+    def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(gate, "_run", fake_run)
+    monkeypatch.setattr(gate.time, "sleep", no_sleep)
+
+    log_text, error = gate.read_job_log("owner/repository", 123)
+
+    assert log_text == "available job log"
+    assert error is None
+    assert len(calls) == 2
+
+
+def test_job_log_reader_exhausts_retries_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_run(_command: list[str]) -> gate.subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return gate.subprocess.CompletedProcess([], 1, "", "HTTP 503: Service Unavailable")
+
+    def no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(gate, "_run", fake_run)
+    monkeypatch.setattr(gate.time, "sleep", no_sleep)
+
+    log_text, error = gate.read_job_log("owner/repository", 123)
+
+    assert log_text is None
+    assert error == "log_read_http_503"
+    assert calls == gate.LOG_READ_ATTEMPTS
+
+
 def test_pytest_count_plugin_emits_collected_node_set_fingerprint(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

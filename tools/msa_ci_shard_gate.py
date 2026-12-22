@@ -6,6 +6,8 @@ import json
 import os
 import re
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 try:
@@ -26,6 +28,7 @@ MANIFEST_PREFIX = "BACKEND_TEST_NODE_MANIFEST_JSON="
 COUNT_PREFIX = "MSA_PYTEST_COUNTS_JSON="
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 LOG_TIMESTAMP_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
+LOG_READ_ATTEMPTS = 8
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -444,6 +447,35 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, capture_output=True, check=False, text=True)
 
 
+def _log_read_error(result: subprocess.CompletedProcess[str]) -> tuple[str, bool]:
+    if result.returncode == 0:
+        return "empty_response", True
+    detail = f"{result.stdout}\n{result.stderr}".lower()
+    status_match = re.search(r"\bhttp\s+(\d{3})\b", detail)
+    if status_match is not None:
+        status = int(status_match.group(1))
+        return f"http_{status}", status in (404, 408, 429) or 500 <= status < 600
+    if any(
+        marker in detail
+        for marker in ("timed out", "timeout", "connection reset", "temporarily unavailable")
+    ):
+        return "transient_network_error", True
+    return f"gh_exit_{result.returncode}", False
+
+
+def read_job_log(repo: str, job_id: int) -> tuple[str | None, str | None]:
+    command = ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"]
+    for attempt in range(LOG_READ_ATTEMPTS):
+        result = _run(command)
+        if result.returncode == 0 and result.stdout:
+            return result.stdout, None
+        error, transient = _log_read_error(result)
+        if not transient or attempt + 1 == LOG_READ_ATTEMPTS:
+            return None, f"log_read_{error}"
+        time.sleep(min(2**attempt, 8))
+    return None, "log_read_retry_exhausted"
+
+
 def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     test_sha = os.environ.get("GITHUB_SHA", "")
@@ -480,6 +512,7 @@ def main() -> int:
 
     logs: dict[str, str] = {}
     read_errors: dict[str, str] = {}
+    log_requests: dict[str, int] = {}
     job_by_name: dict[str, list[dict[str, Any]]] = {}
     for item in cast(list[object], rows):
         row = _object(item)
@@ -496,17 +529,22 @@ def main() -> int:
         if type(job_id) is not int or job_id < 1:
             read_errors[name] = "job_id_missing"
             continue
-        log = _run(
-            [
-                "gh",
-                "api",
-                f"repos/{repo}/actions/jobs/{job_id}/logs",
-            ]
-        )
-        if log.returncode != 0 or not log.stdout:
-            read_errors[name] = f"log_read_exit_{log.returncode}"
-        else:
-            logs[name] = normalize_gh_run_log(log.stdout, name)
+        log_requests[name] = job_id
+
+    with ThreadPoolExecutor(max_workers=len(REQUIRED_JOB_NAMES)) as executor:
+        log_futures = {
+            name: executor.submit(read_job_log, repo, job_id)
+            for name, job_id in log_requests.items()
+        }
+        for name in REQUIRED_JOB_NAMES:
+            future = log_futures.get(name)
+            if future is None:
+                continue
+            log_text, read_error = future.result()
+            if read_error is not None:
+                read_errors[name] = read_error
+            elif log_text is not None:
+                logs[name] = normalize_gh_run_log(log_text, name)
 
     exit_code, lines = evaluate_gate(
         jobs_value,
@@ -517,6 +555,12 @@ def main() -> int:
         test_sha=test_sha.lower(),
         pr_head_sha=pr_head_sha.lower() if pr_head_sha is not None else None,
     )
+    for name in REQUIRED_JOB_NAMES:
+        if name in read_errors:
+            print(
+                f"CI_SHARD_EVIDENCE_GATE job={name} log_read_error={read_errors[name]}",
+                flush=True,
+            )
     for line in lines:
         print(line, flush=True)
     return exit_code

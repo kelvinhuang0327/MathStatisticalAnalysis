@@ -129,13 +129,129 @@ def test_reserved_space_blocks(capsys: pytest.CaptureFixture[str]) -> None:
     assert acquire("two", "4") == 4
     output = capsys.readouterr().out
     assert "available_gib=10.000" in output and "reserved_gib=7.000" in output
+    assert "reason=INSUFFICIENT_SPACE insufficient_gib=1.000" in output
     assert "ACTIVE one need_gib=7.0" in output
 
 
-def test_active_count_blocks() -> None:
-    assert acquire("one") == 0
-    assert acquire("two") == 0
-    assert acquire("three") == 4
+def test_small_leases_do_not_use_heavy_slots_and_heavy_limit_still_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "small-one", 2)
+    write_lease(tmp_path, "small-two", 2)
+    write_lease(tmp_path, "small-three", 2)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 20 * lease.GIB)
+
+    assert acquire("heavy-one", "3") == 0
+    assert acquire("heavy-two", "3") == 0
+    assert acquire("heavy-three", "3") == 4
+
+    output = capsys.readouterr().out
+    assert "reason=MAX_PARALLEL insufficient_gib=0.000" in output
+    assert output.count("ACTIVE small-") == 3
+    assert output.count("ACTIVE heavy-") == 2
+
+
+def test_two_full_heavy_slots_allow_small_request_and_report_block_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "heavy-one", 3)
+    write_lease(tmp_path, "heavy-two", 3)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 20 * lease.GIB)
+
+    assert acquire("small", "2") == 0
+    capsys.readouterr()
+    assert acquire("blocked-heavy", "3") == 4
+    acquire_output = capsys.readouterr().out
+
+    assert "reason=MAX_PARALLEL insufficient_gib=0.000" in acquire_output
+    assert (
+        "ACTIVE heavy-one need_gib=3 used_gib=0.000 "
+        "expires_at=2030-01-01T00:00:00+08:00" in acquire_output
+    )
+    assert (
+        "ACTIVE heavy-two need_gib=3 used_gib=0.000 "
+        "expires_at=2030-01-01T00:00:00+08:00" in acquire_output
+    )
+
+    assert preview("blocked-heavy", "3") == 4
+    preview_output = capsys.readouterr().out
+    acquire_reason = next(part for part in acquire_output.split() if part.startswith("reason="))
+    preview_reason = next(part for part in preview_output.split() if part.startswith("reason="))
+    assert acquire_reason == preview_reason == "reason=MAX_PARALLEL"
+
+
+def test_small_reservations_accumulate_and_can_block_another_small_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "small-one", 2)
+    write_lease(tmp_path, "small-two", 2)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+
+    assert acquire("small-three", "2") == 4
+
+    output = capsys.readouterr().out
+    assert "reserved_gib=4.000" in output
+    assert "reason=INSUFFICIENT_SPACE insufficient_gib=1.000" in output
+    assert (
+        "ACTIVE small-one need_gib=2 used_gib=0.000 "
+        "expires_at=2030-01-01T00:00:00+08:00" in output
+    )
+    assert (
+        "ACTIVE small-two need_gib=2 used_gib=0.000 "
+        "expires_at=2030-01-01T00:00:00+08:00" in output
+    )
+
+
+def test_blocked_acquire_reports_combined_space_and_heavy_limit_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "heavy", 3)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+
+    assert acquire("blocked", "3", "--max-heavy", "1") == 4
+    acquire_output = capsys.readouterr().out
+    assert "reason=INSUFFICIENT_SPACE_AND_MAX_PARALLEL insufficient_gib=1.000" in acquire_output
+
+    assert preview("blocked", "3", "--max-heavy", "1") == 4
+    preview_output = capsys.readouterr().out
+    acquire_reason = next(part for part in acquire_output.split() if part.startswith("reason="))
+    preview_reason = next(part for part in preview_output.split() if part.startswith("reason="))
+    assert acquire_reason == preview_reason == "reason=INSUFFICIENT_SPACE_AND_MAX_PARALLEL"
+
+
+def test_realistic_small_request_with_two_active_heavy_leases_is_acquired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seven_gib_path = allowed_scratch(tmp_path) / "seven-gib"
+    six_gib_path = allowed_scratch(tmp_path) / "six-gib"
+    seven_gib_path.mkdir()
+    six_gib_path.mkdir()
+    seven_lease_path = write_lease(tmp_path, "heavy-seven", 7)
+    six_lease_path = write_lease(tmp_path, "heavy-six", 6)
+    attach_paths(seven_lease_path, [seven_gib_path])
+    attach_paths(six_lease_path, [six_gib_path])
+    used_by_path = {
+        str(seven_gib_path): round(0.734 * lease.GIB),
+        str(six_gib_path): round(0.004 * lease.GIB),
+    }
+
+    def allocated_bytes(paths: list[str]) -> int:
+        return used_by_path[paths[0]] if paths else 0
+
+    monkeypatch.setattr(
+        lease,
+        "_allocated_bytes",
+        allocated_bytes,
+    )
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(17.6 * lease.GIB))
+
+    existing = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    decision = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        existing, int(17.6 * lease.GIB), 2, 2
+    )
+    assert decision.reserved_gib == pytest.approx(12.262, abs=0.000001)
+    assert decision.remaining_gib == pytest.approx(5.338, abs=0.000001)
+    assert acquire("small-realistic", "2") == 0
 
 
 def test_duplicate_even_when_expired(tmp_path: Path) -> None:
@@ -241,18 +357,18 @@ def test_preview_reports_active_reservations_and_parallel_limit(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    write_lease(tmp_path, "active", 1)
-    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 2 * lease.GIB)
+    write_lease(tmp_path, "active", 3)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
     before = file_snapshot(tmp_path)
 
-    assert preview("new", "1") == 0
+    assert preview("new", "3") == 0
     output = capsys.readouterr().out
-    assert f"reserved_bytes={lease.GIB}" in output
-    assert f"remaining_bytes={lease.GIB}" in output
+    assert f"reserved_bytes={3 * lease.GIB}" in output
+    assert f"remaining_bytes={7 * lease.GIB}" in output
     assert "active_count=1 max_heavy=2 reason=AVAILABLE" in output
     assert file_snapshot(tmp_path) == before
 
-    assert preview("new", "1", "--max-heavy", "1") == 4
+    assert preview("new", "3", "--max-heavy", "1") == 4
     assert "reason=MAX_PARALLEL" in capsys.readouterr().out
     assert file_snapshot(tmp_path) == before
 
@@ -405,21 +521,23 @@ def test_preview_root_disappearing_during_read_is_an_error(
 
 
 @pytest.mark.parametrize(
-    ("available_bytes", "seed_active", "need", "max_heavy", "expected_rc"),
+    ("available_bytes", "seed_active", "seed_need", "need", "max_heavy", "expected_rc"),
     [
-        (0, 0, "1", 2, 4),
-        (lease.GIB, 0, "1", 2, 0),
-        (lease.GIB - 1, 0, "1", 2, 4),
-        (2 * lease.GIB, 1, "1", 2, 0),
-        (2 * lease.GIB - 1, 1, "1", 2, 4),
-        (2 * lease.GIB, 1, "1", 1, 4),
+        (0, 0, 1, "1", 2, 4),
+        (lease.GIB, 0, 1, "1", 2, 0),
+        (lease.GIB - 1, 0, 1, "1", 2, 4),
+        (2 * lease.GIB, 1, 1, "1", 2, 0),
+        (2 * lease.GIB - 1, 1, 1, "1", 2, 4),
+        (6 * lease.GIB, 1, 3, "3", 1, 4),
     ],
 )
 def test_preview_and_acquire_share_capacity_decisions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     available_bytes: int,
     seed_active: int,
+    seed_need: float,
     need: str,
     max_heavy: int,
     expected_rc: int,
@@ -430,7 +548,7 @@ def test_preview_and_acquire_share_capacity_decisions(
     acquire_root.mkdir()
     for root in (preview_root, acquire_root):
         for index in range(seed_active):
-            write_lease(root, f"active-{index}", 1)
+            write_lease(root, f"active-{index}", seed_need)
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: available_bytes)
 
     monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(preview_root))
@@ -438,14 +556,20 @@ def test_preview_and_acquire_share_capacity_decisions(
     preview_rc = lease.main(
         ["preview", "--code", "new", "--need-gib", need, "--max-heavy", str(max_heavy)]
     )
+    preview_output = capsys.readouterr().out
     assert file_snapshot(preview_root) == preview_before
 
     monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(acquire_root))
     acquire_rc = lease.main(
         ["acquire", "--code", "new", "--need-gib", need, "--max-heavy", str(max_heavy)]
     )
+    acquire_output = capsys.readouterr().out
 
     assert preview_rc == acquire_rc == expected_rc
+    if expected_rc == 4:
+        preview_reason = next(part for part in preview_output.split() if part.startswith("reason="))
+        acquire_reason = next(part for part in acquire_output.split() if part.startswith("reason="))
+        assert preview_reason == acquire_reason
 
 
 def test_acquire_refuses_when_space_changes_after_preview(

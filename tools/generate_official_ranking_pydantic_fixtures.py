@@ -58,6 +58,7 @@ def row(*, pair: str, excluded: bool) -> OfficialRankingRow:
             predictive_gain=None,
             unknown_reason="SOURCE_UNKNOWN",
             rank=None,
+            comparison_note="NOT_RANKED",
             ranking_exclusion_reason="SOURCE_UNKNOWN",
         )
     return OfficialRankingRow(
@@ -93,6 +94,8 @@ def row(*, pair: str, excluded: bool) -> OfficialRankingRow:
         minimum_detectable_gain=0.15,
         unknown_reason=None,
         rank=1,
+        comparison_group_size=1,
+        comparison_note="SINGLE_ROW_GROUP",
         zero_predictive_gain=False,
     )
 

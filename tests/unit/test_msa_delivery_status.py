@@ -342,6 +342,17 @@ def test_batched_active_complete_counts_match_legacy_queries(
     }
     try:
         actual = delivery_status._active_complete_cell_counts(connection, active_versions)
+        selected_json = json.dumps(
+            [(*key, version) for key, version in sorted(active_versions.items())],
+            separators=(",", ":"),
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN " + delivery_status._ACTIVE_COMPLETE_CELL_COUNTS_SQL,
+            (selected_json,),
+        ).fetchall()
+        assert any(
+            "sqlite_autoindex_replay_backfill_cells_2" in str(row[3]) for row in plan
+        )
         expected = {
             key: int(
                 connection.execute(

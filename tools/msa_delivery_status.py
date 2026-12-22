@@ -79,6 +79,17 @@ _CHAIN_STATUS_STREAM_SQL = (
     "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
     "WHERE rc.run_id=r.run_id ORDER BY r.run_id"
 )
+_ACTIVE_COMPLETE_CELL_COUNTS_SQL = (
+    "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,COUNT(*) "
+    "FROM json_each(?) AS selected JOIN replay_backfill_cells AS c "
+    "INDEXED BY sqlite_autoindex_replay_backfill_cells_2 "
+    "ON c.lottery_type=json_extract(selected.value,'$[0]') "
+    "AND c.strategy_id=json_extract(selected.value,'$[1]') "
+    "AND c.strategy_version=json_extract(selected.value,'$[2]') "
+    "AND c.execution_version=json_extract(selected.value,'$[3]') "
+    "WHERE c.execution_status='COMPLETE' "
+    "GROUP BY c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version"
+)
 
 
 def _json_round_trip(value: object) -> JsonObject:
@@ -155,14 +166,7 @@ def _active_complete_cell_counts(
         separators=(",", ":"),
     )
     for lottery, strategy_id, strategy_version, _execution_version, count in connection.execute(
-        "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,COUNT(*) "
-        "FROM json_each(?) AS selected JOIN replay_backfill_cells AS c "
-        "ON c.lottery_type=json_extract(selected.value,'$[0]') "
-        "AND c.strategy_id=json_extract(selected.value,'$[1]') "
-        "AND c.strategy_version=json_extract(selected.value,'$[2]') "
-        "AND c.execution_version=json_extract(selected.value,'$[3]') "
-        "WHERE c.execution_status='COMPLETE' "
-        "GROUP BY c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version",
+        _ACTIVE_COMPLETE_CELL_COUNTS_SQL,
         (selected_json,),
     ):
         result[(str(lottery), str(strategy_id), str(strategy_version))] = int(count)

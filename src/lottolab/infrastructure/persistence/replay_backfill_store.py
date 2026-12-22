@@ -2089,6 +2089,14 @@ class SQLiteBackfillStore:
                 }
 
             run_id, manifest, created_at = selected
+            # The strategy inventory endpoint is an experiment-mode reader. Its
+            # persisted history summaries must obey the same frozen selection end
+            # as prediction reads, even when an imported run contains later targets.
+            experiment_upper_bound = draw_upper_bound(
+                lottery_type, DrawReadMode.EXPERIMENT
+            )
+            if experiment_upper_bound is None:
+                raise ValueError("experiment selection end is required for strategy history")
             inventory_rows = cast(
                 list[tuple[str, str, str, str, str, str, str, int, int, str, str]],
                 connection.execute(
@@ -2110,11 +2118,36 @@ class SQLiteBackfillStore:
                     "JOIN replay_backfill_run_cells r USING(cell_identity) "
                     "LEFT JOIN replay_backfill_tickets t USING(cell_identity) "
                     "WHERE r.run_id=? AND c.lottery_type=? "
+                    "AND CAST(c.target_draw_id AS INTEGER) <= ? "
                     "GROUP BY c.strategy_id,c.strategy_version,c.execution_status "
                     "ORDER BY c.strategy_id,c.strategy_version,c.execution_status",
-                    (run_id, lottery_type),
+                    (run_id, lottery_type, experiment_upper_bound),
                 ).fetchall(),
             )
+            visible_target_bounds = {
+                (strategy_id, strategy_version): (target_count, earliest, latest)
+                for strategy_id, strategy_version, target_count, earliest, latest in (
+                    connection.execute(
+                        "SELECT c.strategy_id,c.strategy_version,COUNT(DISTINCT c.target_draw_id),"
+                        "MIN(CAST(c.target_draw_id AS INTEGER)),"
+                        "MAX(CAST(c.target_draw_id AS INTEGER)) "
+                        "FROM replay_backfill_cells c "
+                        "JOIN replay_backfill_run_cells r USING(cell_identity) "
+                        "WHERE r.run_id=? AND c.lottery_type=? "
+                        "AND CAST(c.target_draw_id AS INTEGER) <= ? "
+                        "GROUP BY c.strategy_id,c.strategy_version",
+                        (run_id, lottery_type, experiment_upper_bound),
+                    ).fetchall()
+                )
+            }
+            inventory_rows = [
+                (
+                    *row[:8],
+                    visible_target_bounds.get((row[1], row[2]), (0, None, None))[0],
+                    *row[9:],
+                )
+                for row in inventory_rows
+            ]
             dataset_identity_value = manifest.get("dataset_identity")
             dataset_identity = (
                 dataset_identity_value if isinstance(dataset_identity_value, str) else None
@@ -2183,11 +2216,26 @@ class SQLiteBackfillStore:
                     )
         manifest_targets = manifest.get("targets")
         target_ids = manifest.get("target_draw_ids")
-        target_count = (
-            len(cast(list[object], manifest_targets))
-            if isinstance(manifest_targets, list)
-            else (len(cast(list[object], target_ids)) if isinstance(target_ids, list) else 0)
-        )
+        visible_target_values: list[object] = []
+        if isinstance(manifest_targets, list):
+            for value in cast(list[object], manifest_targets):
+                target = _as_json_object(value)
+                if target is None:
+                    continue
+                draw_id = target.get("target_draw_id", target.get("draw_number"))
+                try:
+                    if int(cast(str | int, draw_id)) <= experiment_upper_bound:
+                        visible_target_values.append(target)
+                except (TypeError, ValueError):
+                    continue
+        elif isinstance(target_ids, list):
+            for value in cast(list[object], target_ids):
+                try:
+                    if int(cast(str | int, value)) <= experiment_upper_bound:
+                        visible_target_values.append(value)
+                except (TypeError, ValueError):
+                    continue
+        target_count = len(visible_target_values)
 
         return {
             "lottery_type": lottery_type,
@@ -2210,6 +2258,16 @@ class SQLiteBackfillStore:
                     "source_kind": row[6],
                     "executable": bool(row[7]),
                     "available_target_count": row[8],
+                    "earliest_target_draw_number": (
+                        str(visible_target_bounds[(row[1], row[2])][1])
+                        if (row[1], row[2]) in visible_target_bounds
+                        else None
+                    ),
+                    "latest_target_draw_number": (
+                        str(visible_target_bounds[(row[1], row[2])][2])
+                        if (row[1], row[2]) in visible_target_bounds
+                        else None
+                    ),
                     "training_status": row[9],
                     "source_identity": row[10],
                 }
@@ -2573,6 +2631,11 @@ class SQLiteBackfillStore:
             raise ValueError(f"offset exceeds safe integer range: {offset}")
 
         with self._connect() as connection:
+            experiment_upper_bound = draw_upper_bound(
+                lottery_type_str, DrawReadMode.EXPERIMENT
+            )
+            if experiment_upper_bound is None:
+                raise ValueError("experiment selection end is required for strategy runs")
             all_matches = connection.execute(
                 """
                 WITH candidate_matches AS (
@@ -2586,6 +2649,7 @@ class SQLiteBackfillStore:
                     JOIN replay_backfill_cells c ON c.cell_identity = rc.cell_identity
                     WHERE c.lottery_type = :lottery_type AND c.strategy_id = :strategy_id
                       AND (:strategy_version IS NULL OR c.strategy_version = :strategy_version)
+                      AND CAST(c.target_draw_id AS INTEGER) <= :upper_bound
                 )
                 SELECT cm.run_id, cm.strategy_version, r.created_at
                 FROM candidate_matches cm
@@ -2596,6 +2660,7 @@ class SQLiteBackfillStore:
                     "lottery_type": lottery_type_str,
                     "strategy_id": strategy_id,
                     "strategy_version": strategy_version,
+                    "upper_bound": experiment_upper_bound,
                 },
             ).fetchall()
 
@@ -2627,8 +2692,9 @@ class SQLiteBackfillStore:
                     JOIN replay_backfill_cells c ON c.cell_identity = rc.cell_identity
                     WHERE rc.run_id = ? AND c.lottery_type = ? AND c.strategy_id = ?
                       AND c.strategy_version = ?
+                      AND CAST(c.target_draw_id AS INTEGER) <= ?
                     """,
-                    (run_id, lottery_type_str, strategy_id, item_version),
+                    (run_id, lottery_type_str, strategy_id, item_version, experiment_upper_bound),
                 ).fetchone()
 
                 associated_cell_count = int(cell_stats[0]) if cell_stats else 0
@@ -2645,9 +2711,16 @@ class SQLiteBackfillStore:
                             JOIN replay_backfill_cells c ON c.cell_identity = rc.cell_identity
                             WHERE rc.run_id = ? AND c.lottery_type = ? AND c.strategy_id = ?
                               AND c.strategy_version = ?
+                              AND CAST(c.target_draw_id AS INTEGER) <= ?
                         )
                         """,
-                        (run_id, lottery_type_str, strategy_id, item_version),
+                        (
+                            run_id,
+                            lottery_type_str,
+                            strategy_id,
+                            item_version,
+                            experiment_upper_bound,
+                        ),
                     ).fetchone()
                     execution_identity_count = (
                         int(exec_identity_count[0]) if exec_identity_count else 0
@@ -2660,10 +2733,17 @@ class SQLiteBackfillStore:
                         JOIN replay_backfill_cells c ON c.cell_identity = rc.cell_identity
                         WHERE rc.run_id = ? AND c.lottery_type = ? AND c.strategy_id = ?
                           AND c.strategy_version = ?
+                          AND CAST(c.target_draw_id AS INTEGER) <= ?
                         GROUP BY c.execution_status
                         ORDER BY c.execution_status
                         """,
-                        (run_id, lottery_type_str, strategy_id, item_version),
+                        (
+                            run_id,
+                            lottery_type_str,
+                            strategy_id,
+                            item_version,
+                            experiment_upper_bound,
+                        ),
                     ).fetchall()
                     execution_status_counts = {str(r[0]): int(r[1]) for r in status_rows}
                 else:

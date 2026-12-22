@@ -2,7 +2,7 @@
   "schema": "msa-ranking-coverage-exclusions/1",
   "decided_by": "Owner",
   "decided_on": "2026-12-22",
-  "decision": "以下 16 個策略依設計或資料缺陷進不了 FULL 排行，移出完成率分母。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
+  "decision": "以下 18 個策略移出完成率分母：16 個依設計或資料缺陷進不了 FULL 排行，另 2 個的出票取決於未來資料長度，成績不能代表當時可做的預測。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
   "exclusions": [
     {
       "lottery_type": "BIG_LOTTO",
@@ -99,6 +99,18 @@
       "strategy_id": "research_causal_weighted_subset_odds_k3_layout",
       "strategy_version": "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0+layout_v1",
       "reason": "執行端只接受釘死的 1,317 期，評估到 2026-07-10，超過挑選期終點 115000011（2026-02-06），不得在挑選期回放。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7",
+      "strategy_version": "legacy-source-49a25effa62f-03acff1d1bf7",
+      "reason": "用到未來資料：凍結的原始程式以資料集最後 150／500 期決定每期出 3 注或 6 注，並在視窗起點重設亂數；資料變長，同一期的票就會改變。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_5bet_optimization__987f6c374c09",
+      "strategy_version": "legacy-source-49a25effa62f-987f6c374c09",
+      "reason": "用到未來資料：凍結的原始程式以資料集最後 150／200 期決定每期出 15 注或 25 注，並在視窗起點重設亂數；資料變長，同一期的票就會改變。"
     }
   ]
 }

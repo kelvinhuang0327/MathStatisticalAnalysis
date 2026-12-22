@@ -7,12 +7,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CI_SHARD_GATE = REPO_ROOT / "tools" / "msa_ci_shard_gate.py"
 ACCEPTANCE_TITLE_WORKFLOW = (
     REPO_ROOT / ".github" / "workflows" / "acceptance-title.yml"
 )
 BACKEND_CONDITION = (
-    "if: ${{ always() && (contains(needs.*.result, 'failure') "
-    "|| !contains(needs.*.result, 'cancelled')) }}"
+    "if: ${{ always() }}"
 )
 
 
@@ -38,19 +38,28 @@ def _backend_aggregation_script() -> str:
     return "\n".join(script)
 
 
-def test_backend_condition_only_suppresses_cancellation_without_failure() -> None:
+def test_backend_gate_runs_after_failed_or_cancelled_dependency() -> None:
     backend_job = _backend_job()
     assert BACKEND_CONDITION in backend_job
 
-    result_sets = [
-        (["success", "cancelled"], False),
-        (["failure", "cancelled"], True),
-        (["failure", "success"], True),
-        (["success", "skipped"], True),
-    ]
-    for results, should_run in result_sets:
-        # Mirrors the workflow expression's failure-first cancellation rule.
-        assert ("failure" in results or "cancelled" not in results) is should_run
+    assert "always()" in backend_job
+
+
+def test_backend_shard_gate_reads_only_current_run_logs_and_stays_read_only() -> None:
+    backend_job = _backend_job()
+    gate_source = CI_SHARD_GATE.read_text(encoding="utf-8")
+
+    assert "actions: read" in backend_job
+    assert "contents: read" in backend_job
+    assert "GH_TOKEN: ${{ github.token }}" in backend_job
+    assert "run: python3 -B tools/msa_ci_shard_gate.py" in backend_job
+    assert "EXPECTED_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in backend_job
+    assert "attempts/{run_attempt}/jobs?per_page=100" in gate_source
+    assert '"--attempt"' in gate_source
+    assert "analyze_job_log(log_text, metadata)" in gate_source
+    assert "permissions:\n      actions: write" not in backend_job
+    workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+    assert "  push:\n    branches: [main]\n  pull_request:" in workflow
 
 
 @pytest.mark.parametrize("failed_shard", range(1, 6))

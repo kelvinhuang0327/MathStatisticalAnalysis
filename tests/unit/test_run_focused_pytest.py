@@ -788,28 +788,31 @@ def test_isolated_pytest_process_emits_actual_outcome_counts(tmp_path: Path) -> 
     assert result.returncode == 0, result.stdout + result.stderr
     basetemp = _reported_basetemp(result.stdout)
     record = _counts_record(result.stdout)
-    assert record == {
-        "certificate_group": False,
-        "collected": 4,
-        "collection_errors": 0,
-        "complete": True,
-        "completed": 4,
-        "count_unit": "unique pytest item per outcome; collection errors count once per collector",
-        "errors": 0,
-        "exit_code": 0,
-        "failed": 0,
-        "group_count": 1,
-        "group_index": 0,
-        "incomplete_reasons": [],
-        "passed": 1,
-        "schema_version": 1,
-        "selected": 4,
-        "skipped": 1,
-        "source": "pytest_hooks",
-        "started": 4,
-        "xfailed": 1,
-        "xpassed": 1,
-    }
+    assert record["certificate_group"] is False
+    assert record["collected"] == 4
+    assert record["collected_node_count"] == 4
+    assert re.fullmatch(r"[0-9a-f]{64}", cast(str, record["collected_node_ids_sha256"]))
+    assert record["group_key"] is None
+    assert record["collection_errors"] == 0
+    assert record["complete"] is True
+    assert record["completed"] == 4
+    assert record["count_unit"] == (
+        "unique pytest item per outcome; collection errors count once per collector"
+    )
+    assert record["errors"] == 0
+    assert record["exit_code"] == 0
+    assert record["failed"] == 0
+    assert record["group_count"] == 1
+    assert record["group_index"] == 0
+    assert record["incomplete_reasons"] == []
+    assert record["passed"] == 1
+    assert record["schema_version"] == 1
+    assert record["selected"] == 4
+    assert record["skipped"] == 1
+    assert record["source"] == "pytest_hooks"
+    assert record["started"] == 4
+    assert record["xfailed"] == 1
+    assert record["xpassed"] == 1
     assert not basetemp.exists()
     record_line = next(
         line for line in result.stdout.splitlines() if line.startswith("MSA_PYTEST_COUNTS_JSON=")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import math
@@ -176,6 +177,11 @@ def _test_file_for_node_id(node_id: str) -> str:
     return Path(node_id.split("::", maxsplit=1)[0]).as_posix()
 
 
+def _node_ids_sha256(node_ids: list[str]) -> str:
+    """Fingerprint the complete, sorted collected-node set without logging IDs."""
+    return hashlib.sha256("\0".join(sorted(node_ids)).encode("utf-8")).hexdigest()
+
+
 def check_integrity(
     node_ids: list[str] | None = None,
     timing_payload: dict[str, Any] | None = None,
@@ -207,13 +213,21 @@ def check_integrity(
 
     combined = certificate_ids + [node_id for values in shard_ids.values() for node_id in values]
     actual_counts = Counter(combined)
+    collected_duplicate_count = sum(max(count - 1, 0) for count in expected_counts.values())
     duplicate_count = sum(max(count - 1, 0) for count in actual_counts.values())
     missing_count = sum((expected_counts - actual_counts).values())
     extra_count = sum((actual_counts - expected_counts).values())
-    passed = not (missing_certificates or duplicate_count or missing_count or extra_count)
+    passed = not (
+        missing_certificates
+        or collected_duplicate_count
+        or duplicate_count
+        or missing_count
+        or extra_count
+    )
 
     print(f"SHARD_INTEGRITY={'PASS' if passed else 'FAIL'}")
     print(f"COLLECTED_TEST_NODE_IDS={len(node_ids)}")
+    print(f"DUPLICATE_COLLECTED_TEST_NODE_IDS={collected_duplicate_count}")
     print(f"CERTIFICATE_TEST_NODE_IDS={len(certificate_ids)}")
     print(f"SHARDED_TEST_NODE_IDS={sum(map(len, shard_ids.values()))}")
     print(f"ASSIGNED_TEST_NODE_IDS={len(combined)}")
@@ -234,6 +248,39 @@ def check_integrity(
         print(
             f"{shard_id}: files={len(paths)} node_ids={len(shard_ids[shard_id])} "
             f"estimated_seconds={baseline_seconds:.2f}"
+        )
+
+    if passed:
+        certificate_files: list[dict[str, Any]] = []
+        for path in CERTIFICATE_FILES:
+            file_node_ids = [
+                node_id for node_id in certificate_ids if _test_file_for_node_id(node_id) == path
+            ]
+            certificate_files.append(
+                {
+                    "test_file": path,
+                    "collected_node_count": len(file_node_ids),
+                    "collected_node_ids_sha256": _node_ids_sha256(file_node_ids),
+                }
+            )
+        manifest = {
+            "schema_version": 1,
+            "collected_node_count": len(node_ids),
+            "certificate_node_count": len(certificate_ids),
+            "certificate_files": certificate_files,
+            "shards": [
+                {
+                    "shard": shard_id,
+                    "collected_node_count": len(shard_ids[shard_id]),
+                    "collected_node_ids_sha256": _node_ids_sha256(shard_ids[shard_id]),
+                }
+                for shard_id in SHARD_IDS
+            ],
+        }
+        manifest = json.loads(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+        print(
+            "BACKEND_TEST_NODE_MANIFEST_JSON="
+            + json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
         )
 
     for heading, paths in (("MISSING_CERTIFICATE_PATH", missing_certificates),):
@@ -262,6 +309,7 @@ def run_pytest_files(paths: tuple[str, ...] | list[str], *, shard_id: str | None
             configured_plugins.append("tools.backend_test_durations")
         env["PYTEST_PLUGINS"] = ",".join(configured_plugins)
         env["MSA_BACKEND_TEST_SHARD"] = shard_id
+        env["MSA_PYTEST_GROUP_KEY"] = shard_id
     result = subprocess.run([str(launcher), *paths], cwd=ROOT, check=False, env=env)
     if shard_id is not None:
         wrapper_record = build_wrapper_record(shard_id, result.returncode, env)
@@ -355,10 +403,13 @@ def main() -> int:
             return 2
         for path in CERTIFICATE_FILES:
             print(f"CI_CERTIFICATE_PROCESS_START={path}", flush=True)
+            certificate_environment = os.environ.copy()
+            certificate_environment["MSA_PYTEST_GROUP_KEY"] = f"certificate:{path}"
             result = subprocess.run(
                 [str(ROOT / "tools/run_focused_pytest.sh"), path],
                 cwd=ROOT,
                 check=False,
+                env=certificate_environment,
             )
             if result.returncode != 0:
                 return result.returncode

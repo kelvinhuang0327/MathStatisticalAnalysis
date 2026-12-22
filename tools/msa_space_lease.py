@@ -45,6 +45,7 @@ _APFS_CLONE_PATH_GUIDANCE = (
     "另外用 df 監看。"
 )
 GIB = 1024**3
+HEAVY_MIN_GIB = 3.0
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 _MAX_LEASE_BYTES = sys.maxsize
 
@@ -131,7 +132,8 @@ def _reservation_decision(
     available_gib = available_bytes / GIB
     remaining_gib = available_gib - reserved_gib
     enough_space = not (remaining_gib < need_gib)
-    has_slot = len(active_leases) < max_heavy
+    active_heavy_count = sum(lease["need_gib"] >= HEAVY_MIN_GIB for lease in active_leases)
+    has_slot = need_gib < HEAVY_MIN_GIB or active_heavy_count < max_heavy
 
     if enough_space and has_slot:
         reason = "AVAILABLE"
@@ -819,12 +821,18 @@ def main(argv: list[str] | None = None) -> int:
                 active, _read_available_bytes(), args.need_gib, args.max_heavy
             )
             if not decision.allowed:
+                insufficient_gib = max(0.0, decision.requested_gib - decision.remaining_gib)
                 print(
                     f"BLOCKED available_gib={decision.available_gib:.3f} "
-                    f"reserved_gib={decision.reserved_gib:.3f}"
+                    f"reserved_gib={decision.reserved_gib:.3f} "
+                    f"reason={decision.reason} "
+                    f"insufficient_gib={insufficient_gib:.3f}"
                 )
                 for lease in decision.active_leases:
-                    print(f"ACTIVE {lease['code']} need_gib={lease['need_gib']}")
+                    print(
+                        f"ACTIVE {lease['code']} need_gib={lease['need_gib']} "
+                        f"used_gib={_lease_used_gib(lease):.3f} expires_at={lease['expires_at']}"
+                    )
                 return 4
             lease: Lease = {
                 "code": args.code,

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
@@ -23,6 +26,8 @@ K5_STRATEGIES = {
     "research_cwmc_weighted_pool14_k5_r2": "CWMC_POOL_V2",
     "research_cwmc_uniform_pool14_k5_r2": "CWMC_POOL_V2",
     "research_cwmc_weighted_pool15_k5_r2": "CWMC_POOL_V2",
+    "research_cwmc_weighted10_ranked_supplement_k5_r4": "CWMC_CROSS_V1",
+    "research_cwmc_weighted_pool10_front12_partition_k5_r4": "CWMC_FRONT12_PARTITION_V1",
     "research_cwmc_uniform_pool15_k5_r2": "CWMC_POOL_V2",
     **{
         f"research_cwmc_{arm}_pool{width}_k5_r2_layout": "CWMC_POOL_V2+layout_v1"
@@ -43,7 +48,15 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     research_ids = {
         strategy_id
         for strategy_id in K5_STRATEGIES
-        if "rank30" in strategy_id or "exchange_k5_r3" in strategy_id
+        if (
+            "rank30" in strategy_id
+            or "exchange_k5_r3" in strategy_id
+            or strategy_id
+            in {
+                "research_cwmc_weighted10_ranked_supplement_k5_r4",
+                "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+            }
+        )
     }
     assert not research_ids & {binding.strategy.strategy_id for binding in legacy_bindings}
 
@@ -53,7 +66,7 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     )
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 
-    assert len(K5_STRATEGIES) == 27
+    assert len(K5_STRATEGIES) == 29
     for strategy_id, version in K5_STRATEGIES.items():
         binding = by_id[strategy_id]
         assert binding.strategy.strategy_version == version
@@ -66,24 +79,105 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     rank_and_exchange_ids = tuple(
         strategy_id
         for strategy_id in K5_STRATEGIES
-        if "rank30" in strategy_id or "exchange_k5_r3" in strategy_id
+        if (
+            "rank30" in strategy_id
+            or "exchange_k5_r3" in strategy_id
+            or strategy_id
+            in {
+                "research_cwmc_weighted10_ranked_supplement_k5_r4",
+                "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+            }
+        )
     )
-    assert len(rank_and_exchange_ids) == 6
+    assert len(rank_and_exchange_ids) == 8
     for strategy_id in rank_and_exchange_ids:
         assert structural_strategy_id(strategy_id) not in by_id
         assert accounts[strategy_id]["selection_layout_status"] == (
             "NOT_DERIVED_EXPLICIT_K5_RESEARCH_PORTFOLIO"
         )
 
+    for strategy_id, required_sources in {
+        "research_cwmc_weighted10_ranked_supplement_k5_r4": {
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        },
+        "research_cwmc_weighted_pool10_front12_partition_k5_r4": {
+            "src/lottolab/application/biglotto_front12_k5.py",
+            "src/lottolab/application/biglotto_selection_layout.py",
+            "src/lottolab/application/biglotto_searched_layouts.py",
+            "src/lottolab/application/b649_sealed_geometry_portfolio.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        },
+    }.items():
+        source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
+        assert required_sources <= set(source_hashes)
+        assert all(len(digest) == 64 for digest in source_hashes.values())
+
+
+def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> None:
+    expected = {
+        "research_cwmc_weighted10_ranked_supplement_k5_r4",
+        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+    }
+    first, _ = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+    second, _ = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+
+    assert expected <= {binding.strategy.strategy_id for binding in first}
+    assert expected <= {binding.strategy.strategy_id for binding in second}
+    assert len(first) == 375
+    assert len(second) == 375
+
+
+def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
+    new_ids = {
+        "research_cwmc_weighted10_ranked_supplement_k5_r4",
+        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+    }
+    bindings, _ = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+    rows = sorted(
+        (
+            binding.strategy.strategy_id,
+            binding.strategy.strategy_version,
+            binding.strategy.fingerprint,
+            binding.strategy.native_ticket_count,
+        )
+        for binding in bindings
+        if binding.strategy.strategy_id not in new_ids
+    )
+    serializable_rows = json.loads(json.dumps(rows))
+    digest = hashlib.sha256(
+        json.dumps(serializable_rows, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    assert len(rows) == 373
+    assert digest == "f3c2fb1c417fcd6f4700a3d1e702815732eb0107c6ad02852ae380b86740e3c9"
+
 
 def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -> None:
     inventory = load_replay_strategy_inventory()
+    k5_research_items = tuple(
+        item
+        for item in inventory.items
+        if item.lottery_type is LotteryType.BIG_LOTTO
+        and item.native_ticket_count == 5
+        and item.strategy_id.startswith("research_")
+    )
     by_identity = {
         (item.strategy_id, item.strategy_version): item
         for item in inventory.items
         if item.lottery_type is LotteryType.BIG_LOTTO
     }
 
+    assert len(k5_research_items) == 43
+    assert sum(item.backfill_native_binding is True for item in k5_research_items) == 38
     for strategy_id, version in K5_STRATEGIES.items():
         item = by_identity[(strategy_id, version)]
         assert item.native_ticket_count == 5

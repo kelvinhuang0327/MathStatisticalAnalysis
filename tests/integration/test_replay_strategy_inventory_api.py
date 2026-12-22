@@ -11,6 +11,9 @@ from fastapi.testclient import TestClient
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES, SELECTION_PARENTS
 from tools import msa_regen_snapshots as regen
 
+from lottolab.application.fixed_layout_reference_registration import (
+    FIXED_LAYOUT_REFERENCE_SPECS,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
 from lottolab.interfaces.api.replay_strategy_inventory import (
@@ -259,6 +262,27 @@ def test_replay_strategy_inventory_api_lists_each_registered_successor_once() ->
     )
 
 
+def test_replay_strategy_inventory_api_lists_all_29_fixed_layout_references() -> None:
+    response = _client().get("/api/v1/replay-strategy-inventory")
+    assert response.status_code == 200
+    rows = response.json()["strategies"]
+    expected = {
+        (spec.lottery_type.value, spec.strategy_id, spec.strategy_version)
+        for spec in FIXED_LAYOUT_REFERENCE_SPECS
+    }
+    registered = {
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"]): row
+        for row in rows
+        if (row["lottery_type"], row["strategy_id"], row["strategy_version"]) in expected
+    }
+
+    assert set(registered) == expected
+    assert len(registered) == 29
+    assert all(row["backfill_runnable"] for row in registered.values())
+    assert all("固定排法參考" in row["display_name"] for row in registered.values())
+    assert all("非預測" in row["display_name"] for row in registered.values())
+
+
 def test_power_lotto_fixed_random_controls_are_listed_without_claiming_history() -> None:
     class EmptyHistory:
         def strategy_history_snapshot(self, lottery_type: str, *, run_id: str | None = None):
@@ -305,8 +329,8 @@ def test_replay_strategy_inventory_api_filters_by_lottery_strategy_and_data_stat
         params={"lottery_type": "DAILY_539"},
     )
     assert by_lottery.status_code == 200
-    # 62 catalog and native identities plus 35 structural variants and 3 fixed references.
-    assert by_lottery.json()["strategy_count"] == 100
+    # 62 catalog and native identities plus 35 structural variants and 11 fixed references.
+    assert by_lottery.json()["strategy_count"] == 108
     assert all(row["lottery_type"] == "DAILY_539" for row in by_lottery.json()["strategies"])
 
     by_strategy = client.get(

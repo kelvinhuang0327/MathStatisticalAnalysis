@@ -5,6 +5,9 @@ from pathlib import Path
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.fixed_layout_reference_registration import (
+    fixed_layout_reference_bindings,
+)
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -149,12 +152,19 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     fixed_layout_references = {
         (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
         for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
-        for binding in fixed_best_known_layout_reference_bindings(lottery)
+        for binding in (
+            *fixed_best_known_layout_reference_bindings(lottery),
+            *fixed_layout_reference_bindings(lottery),
+        )
+    }
+    fixed_layout_references |= {
+        (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for binding in fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
-    assert len(fixed_layout_references) == 10
+    assert len(fixed_layout_references) == 39
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
     assert len(expected_new_identities) == 197

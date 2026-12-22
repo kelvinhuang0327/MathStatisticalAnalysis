@@ -488,6 +488,27 @@ export interface paths {
                 }
         }
     }
+  "/api/v1/layout-win-probability/table": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["LayoutDecisionTableResponse"]
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/draw-imports/preview": {
       post: {
           parameters: Record<string, never>
@@ -4380,6 +4401,29 @@ export interface components {
           "new": components['schemas']["ReplayBackfillPredictionItemView"]
         }
     "LayoutCeilingKind": "PROVEN_OPTIMUM" | "UPPER_BOUND"
+    "LayoutDecisionRowView": {
+          "ticket_count": number
+          "random_probability": string
+          "random_value": number
+          "best_known_probability": string
+          "best_known_value": number
+          "best_known_source": string
+          "structural_gain_value": number
+          "ceiling_probability": string | null
+          "ceiling_value": number | null
+          "ceiling_kind": components['schemas']["LayoutCeilingKind"] | null
+          "gap_value": number | null
+          "tickets": Array<components['schemas']["LayoutDecisionTicketView"]>
+        }
+    "LayoutDecisionTableResponse": {
+          "lottery": components['schemas']["LayoutLottery"]
+          "win_definition": string
+          "rows": Array<components['schemas']["LayoutDecisionRowView"]>
+        }
+    "LayoutDecisionTicketView": {
+          "main_numbers": Array<number>
+          "special_number": number | null
+        }
     "LayoutLottery": "BIG_LOTTO" | "DAILY_539" | "POWER_LOTTO"
     "LayoutWinProbabilityResponse": {
           "lottery": components['schemas']["LayoutLottery"]

@@ -305,8 +305,8 @@ def test_replay_strategy_inventory_api_filters_by_lottery_strategy_and_data_stat
         params={"lottery_type": "DAILY_539"},
     )
     assert by_lottery.status_code == 200
-    # 62 catalog and native identities plus 35 structural ("_layout") variants.
-    assert by_lottery.json()["strategy_count"] == 97
+    # 62 catalog and native identities plus 35 structural variants and 3 fixed references.
+    assert by_lottery.json()["strategy_count"] == 100
     assert all(row["lottery_type"] == "DAILY_539" for row in by_lottery.json()["strategies"])
 
     by_strategy = client.get(

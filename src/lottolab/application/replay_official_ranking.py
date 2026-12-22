@@ -28,6 +28,10 @@ from threading import Lock
 from typing import Any, TypeGuard, cast
 
 from lottolab.application.biglotto_best_layout import Tickets, validate_big_lotto_tickets
+from lottolab.application.geometry_class_probability import (
+    geometry_class_composition_count,
+    geometry_class_expectations,
+)
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.domain import era_scorer
@@ -62,6 +66,9 @@ _exact_expectation_cache_lock = Lock()
 _exact_expectation_cache_path: str | None = None
 _exact_expectation_cache_connection: sqlite3.Connection | None = None
 _logger = logging.getLogger(__name__)
+
+# K3 sample medians at this ceiling are 10x+ for 4-10 tickets and within 10% for 11+.
+GEOMETRY_CLASS_COMPOSITION_MAX = 150_000
 
 # Win definition shared by every lottery in the ranking.
 RANKING_WIN_DEFINITION = "OFFICIAL_ANY_PRIZE"
@@ -289,7 +296,12 @@ def ranking_draws() -> DrawMasks:
 def compute_geometry_expectations(
     key: tuple[tuple[int, int], ...], ticket_count: int
 ) -> BigLottoExpectations:
-    """Enumerate both events together, independent of any configured cache."""
+    """Return both exact events, routing small class spaces to grouped counting."""
+    composition_count = geometry_class_composition_count(key, ticket_count)
+    if composition_count <= GEOMETRY_CLASS_COMPOSITION_MAX:
+        rule_o, current = geometry_class_expectations(key, ticket_count)
+        return BigLottoExpectations(rule_o, current)
+
     tickets = representative_tickets_from_geometry_key(key, ticket_count)
     result = evaluate_portfolio(tickets, draws=ranking_draws())
     return BigLottoExpectations(result.m3_plus, result.official_any_prize)

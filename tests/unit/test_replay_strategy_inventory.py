@@ -49,6 +49,18 @@ _COVERAGE_IDENTITIES = {
 } | {
     (LotteryType.BIG_LOTTO, "research_cwmc_fixed_disjoint_k5_r2", "CWMC_POOL_V2")
 }
+_RANK30_EXCHANGE_IDENTITIES = {
+    (LotteryType.BIG_LOTTO, f"research_cwmc_rank30_{allocation}_k5_r3", "CWMC_RANK30_V1")
+    for allocation in ("consecutive", "serpentine")
+} | {
+    (
+        LotteryType.BIG_LOTTO,
+        f"research_cwmc_{arm}_pool{width}_exchange_k5_r3",
+        "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
+    )
+    for arm in ("weighted", "uniform")
+    for width in (14, 15)
+}
 _WEIGHTED_SUBSET_IDENTITIES = {
     (
         LotteryType.BIG_LOTTO,
@@ -136,6 +148,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         _NATIVE_K235_IDENTITIES
         | _WEIGHTED_SUBSET_IDENTITIES
         | _COVERAGE_IDENTITIES
+        | _RANK30_EXCHANGE_IDENTITIES
         | _DISJOINT_REPAIR_IDENTITIES
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
@@ -156,10 +169,13 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(era_identities) == 3
     assert len(_NATIVE_K235_IDENTITIES) == 6
     assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
+    assert len(_RANK30_EXCHANGE_IDENTITIES) == 6
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
     assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
-    assert native_identity_count == 161 + 2 * len(_COVERAGE_IDENTITIES)
+    assert native_identity_count == (
+        161 + 2 * len(_COVERAGE_IDENTITIES) + len(_RANK30_EXCHANGE_IDENTITIES)
+    )
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(eh5_identities) == 5
     assert len(added_identities) == (
@@ -256,6 +272,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             _NATIVE_K235_IDENTITIES
             | _WEIGHTED_SUBSET_IDENTITIES
             | _COVERAGE_IDENTITIES
+            | _RANK30_EXCHANGE_IDENTITIES
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES

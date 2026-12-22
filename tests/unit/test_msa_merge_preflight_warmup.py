@@ -53,6 +53,7 @@ def _insert_cells(
     dataset_identity: str = "dataset:synthetic",
     error_reasons: dict[str, str] | None = None,
     source_provenance_status: str = "VERIFIED",
+    payload_json_overrides: dict[str, str] | None = None,
 ) -> list[str]:
     lottery_type, strategy_id, strategy_version, execution_version = hold
     cell_ids: list[str] = []
@@ -63,7 +64,11 @@ def _insert_cells(
         }
         if error_reasons is not None and target_draw_id in error_reasons:
             payload_value["error_reason"] = error_reasons[target_draw_id]
-        payload = json.dumps(payload_value)
+        payload = (
+            payload_json_overrides[target_draw_id]
+            if payload_json_overrides is not None and target_draw_id in payload_json_overrides
+            else json.dumps(payload_value)
+        )
         connection.execute(
             """
             INSERT INTO replay_backfill_cells(
@@ -429,6 +434,48 @@ def test_evidence_recognizes_explicit_insufficient_history_reason() -> None:
     assert evidence.status_reason == "INSUFFICIENT_HISTORY"
     assert evidence.reason_cells == 1
     assert evidence.same_run_coverage == "SINGLE_RUN_COMPLETE"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"source_history_provenance_status":"UNKNOWN",'
+        '"source_history_provenance_status":"VERIFIED",'
+        '"error_reason":"InsufficientHistory: required causal history unavailable"}',
+        '{"source_history_provenance_status":"VERIFIED",'
+        '"error_reason":"not a warmup",'
+        '"error_reason":"InsufficientHistory: required causal history unavailable"}',
+        '{"source_history_provenance_status":"VERIFIED",'
+        '"error_reason":"InsufficientHistory: required causal history unavailable",'
+        '"unused":{"key":1,"key":2}}',
+    ],
+    ids=["duplicate-provenance", "duplicate-reason", "nested-duplicate"],
+)
+def test_evidence_rejects_ambiguous_or_nonstandard_persisted_payload(payload: str) -> None:
+    connection = _create_stage_db(":memory:")
+    try:
+        cell_ids = _insert_cells(
+            connection,
+            HOLD,
+            [("101", "NOT_ELIGIBLE"), ("102", "COMPLETE")],
+            payload_json_overrides={"101": payload},
+        )
+        _link_run(
+            connection,
+            run_id="run-ambiguous-history",
+            hold=HOLD,
+            cell_ids=cell_ids,
+            target_draw_ids=["101", "102"],
+        )
+        status = inspect_held_version_completeness(connection, HOLD)
+        evidence = inspect_held_version_evidence(connection, HOLD, status)
+    finally:
+        connection.close()
+
+    assert status.classification == "LEADING_WARMUP_ONLY"
+    assert evidence.status_reason == "UNKNOWN"
+    assert evidence.reason_cells == 0
+    assert evidence.unknown_reason_cells == 1
 
 
 def test_evidence_requires_verified_source_provenance_for_reason() -> None:

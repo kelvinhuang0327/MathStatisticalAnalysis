@@ -27,7 +27,9 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import re
+import sqlite3
 import subprocess
 import sys
 from collections import Counter
@@ -190,6 +192,67 @@ def take_snapshot(
         for window in windows:
             rankings[f"{lottery}/{window}"] = ranking_items(store, lottery, window)
     return {"rankings": rankings}
+
+
+def exact_expectation_cache_status() -> dict[str, Any]:
+    """Report whether the read-only persistent exact-expectation cache is usable."""
+    from lottolab.application.replay_official_ranking import (
+        EXACT_EXPECTATION_CACHE_DB_ENV,
+        EXACT_EXPECTATION_CACHE_TABLE,
+        open_exact_expectation_cache_read_only,
+    )
+    from lottolab.infrastructure.persistence.project_database_paths import (
+        project_database_environment,
+    )
+
+    try:
+        path = project_database_environment(os.environ).get(EXACT_EXPECTATION_CACHE_DB_ENV)
+    except (OSError, TypeError, ValueError) as exc:
+        return {"state": "REJECTED", "reason": str(exc)}
+    if not path:
+        return {"state": "ABSENT"}
+
+    try:
+        resolved = Path(path).expanduser().resolve(strict=True)
+        connection = open_exact_expectation_cache_read_only(resolved)
+        try:
+            row = connection.execute(
+                f"SELECT COUNT(*) FROM {EXACT_EXPECTATION_CACHE_TABLE}"
+            ).fetchone()
+            if row is None or type(row[0]) is not int:
+                raise ValueError("could not count exact expectation cache rows")
+            entries = row[0]
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error, TypeError, ValueError, ZeroDivisionError) as exc:
+        return {"state": "REJECTED", "path": str(path), "reason": str(exc)}
+    return {"state": "ACTIVE", "path": str(resolved), "entries": entries}
+
+
+def _print_exact_expectation_cache_status(
+    status: dict[str, Any], *, warn_for_big_lotto: bool
+) -> None:
+    state = status["state"]
+    if state == "ACTIVE":
+        print(
+            f"精確期望快取: ACTIVE path={status['path']} entries={status['entries']}",
+            file=sys.stderr,
+        )
+    elif state == "ABSENT":
+        print("精確期望快取: ABSENT", file=sys.stderr)
+    else:
+        path = status.get("path")
+        path_note = f" path={path}" if isinstance(path, str) else ""
+        print(
+            f"精確期望快取: REJECTED{path_note} reason={status['reason']}",
+            file=sys.stderr,
+        )
+    if state != "ACTIVE" and warn_for_big_lotto:
+        print(
+            "提醒: 大樂透將退回即時計算, FULL 可能超過一小時; "
+            "可用 tools/msa_build_exact_expectation_cache.py 重建快取。",
+            file=sys.stderr,
+        )
 
 
 _POSITIVE_DRAW_ID_RE = re.compile(r"[0-9]+")
@@ -720,7 +783,7 @@ def _decode_standard_full_snapshot(raw: bytes) -> Snapshot:
     if not isinstance(document, dict):
         raise ValueError("expected a standard snapshot object containing only rankings")
     document = cast(dict[str, Any], document)
-    if set(document) != {"rankings"}:
+    if set(document) - {"rankings", "exact_expectation_cache"} or "rankings" not in document:
         raise ValueError("expected a standard snapshot object containing only rankings")
     rankings = document["rankings"]
     if not isinstance(rankings, dict):
@@ -756,6 +819,54 @@ def _decode_standard_full_snapshot(raw: bytes) -> Snapshot:
         return cast(Snapshot, json.loads(json.dumps(document, allow_nan=False)))
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError(f"invalid JSON values: {exc}") from exc
+
+
+def _without_exact_expectation_cache_status(raw: bytes) -> bytes:
+    """Remove only the top-level cache status while preserving other source bytes."""
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder()
+    cursor = 0
+
+    def skip_space(position: int) -> int:
+        while position < len(text) and text[position] in " \t\r\n":
+            position += 1
+        return position
+
+    cursor = skip_space(cursor)
+    if cursor >= len(text) or text[cursor] != "{":
+        return raw
+    cursor = skip_space(cursor + 1)
+    fields: list[tuple[str, int, int]] = []
+    while cursor < len(text) and text[cursor] != "}":
+        field_start = cursor
+        key_value, key_end = decoder.raw_decode(text, cursor)
+        if not isinstance(key_value, str):
+            return raw
+        cursor = skip_space(key_end)
+        if cursor >= len(text) or text[cursor] != ":":
+            return raw
+        value_start = skip_space(cursor + 1)
+        _, value_end = decoder.raw_decode(text, value_start)
+        fields.append((key_value, field_start, value_end))
+        cursor = skip_space(value_end)
+        if cursor < len(text) and text[cursor] == ",":
+            cursor = skip_space(cursor + 1)
+            continue
+        break
+
+    index = next(
+        (i for i, (key, _, _) in enumerate(fields) if key == "exact_expectation_cache"),
+        None,
+    )
+    if index is None or len(fields) < 2:
+        return raw
+    if index == 0:
+        start = fields[index][1]
+        end = fields[index + 1][1]
+    else:
+        start = fields[index - 1][2]
+        end = fields[index][2]
+    return (text[:start] + text[end:]).encode("utf-8")
 
 
 def _first_byte_difference(base: bytes, new: bytes) -> int | None:
@@ -805,6 +916,8 @@ def _compare_full_bytes_files(base_path: Path, new_path: Path) -> int:
     if base_raw is None or new_raw is None:
         print("NOT COMPARABLE: input bytes unavailable; exit=2")
         return 2
+    base_comparison_raw = _without_exact_expectation_cache_status(base_raw)
+    new_comparison_raw = _without_exact_expectation_cache_status(new_raw)
     base_rankings = cast(dict[str, Items], snapshots["BASE"]["rankings"])
     new_rankings = cast(dict[str, Items], snapshots["NEW"]["rankings"])
     all_positions_identical = True
@@ -831,7 +944,7 @@ def _compare_full_bytes_files(base_path: Path, new_path: Path) -> int:
             f"complete-row multiset removed={removed_count} added={added_count}"
         )
 
-    first_difference = _first_byte_difference(base_raw, new_raw)
+    first_difference = _first_byte_difference(base_comparison_raw, new_comparison_raw)
     if first_difference is None:
         print("first byte difference: none")
     else:
@@ -843,7 +956,7 @@ def _compare_full_bytes_files(base_path: Path, new_path: Path) -> int:
             f"new line:byte-column={new_line}:{new_column} (one-based)"
         )
 
-    if base_raw == new_raw:
+    if base_comparison_raw == new_comparison_raw:
         classification = "byte-identical"
     elif all_multisets_identical and all_positions_identical:
         classification = "pure formatting/serialization difference"
@@ -852,7 +965,7 @@ def _compare_full_bytes_files(base_path: Path, new_path: Path) -> int:
     else:
         classification = "complete-row content/membership difference"
     print(f"classification: {classification}")
-    code = 0 if base_raw == new_raw else 1
+    code = 0 if base_comparison_raw == new_comparison_raw else 1
     print(f"byte comparison exit={code}")
     return code
 
@@ -866,6 +979,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     snapshot.add_argument("--lottery", choices=LOTTERIES, action="append")
     snapshot.add_argument("--window", choices=WINDOWS, action="append")
     snapshot.add_argument("--strict", action="store_true", help="record bounded input provenance")
+    snapshot.add_argument(
+        "--require-expectation-cache",
+        action="store_true",
+        help="refuse to read the database unless the exact expectation cache is active",
+    )
     snapshot.add_argument(
         "--selection-bounds",
         type=Path,
@@ -895,6 +1013,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.selection_bounds is not None and not args.strict:
             print("NOT COMPARABLE: --selection-bounds requires --strict", file=sys.stderr)
             return 2
+        lotteries = args.lottery or LOTTERIES
+        cache_status = exact_expectation_cache_status()
+        _print_exact_expectation_cache_status(
+            cache_status, warn_for_big_lotto="BIG_LOTTO" in lotteries
+        )
+        if args.require_expectation_cache and cache_status["state"] != "ACTIVE":
+            print(
+                "--require-expectation-cache: cache is not ACTIVE; refusing before database read",
+                file=sys.stderr,
+            )
+            return 2
         from lottolab.infrastructure.persistence.replay_backfill_store import (
             SQLiteBackfillStore,
         )
@@ -921,7 +1050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 result = take_strict_snapshot(
                     store,
-                    args.lottery or LOTTERIES,
+                    lotteries,
                     args.window,
                     selection_bounds_path=args.selection_bounds,
                 )
@@ -930,7 +1059,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
         else:
             store = SQLiteBackfillStore(database, read_only=True)
-            result = take_snapshot(store, args.lottery or LOTTERIES, args.window or ("FULL",))
+            result = take_snapshot(store, lotteries, args.window or ("FULL",))
+        result["exact_expectation_cache"] = cache_status
         args.out.write_text(json.dumps(result, indent=2, sort_keys=True, default=str) + "\n")
         print(f"wrote {args.out} ({len(result['rankings'])} rankings)")
         return 0

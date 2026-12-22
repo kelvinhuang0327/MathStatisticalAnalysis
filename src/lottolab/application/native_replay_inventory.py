@@ -334,7 +334,8 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those six executable IDs.
+    ``include_explicit_k5_research=True`` to expose those six executable IDs
+    and the selection-only ledger bindings without changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
     bridge which only emits a first-zone ticket is explicitly excluded unless
@@ -700,6 +701,7 @@ def native_strategy_inventory(
             }
     if lottery_type is LotteryType.BIG_LOTTO:
         _add_selection_layouts(bindings, accounts)
+    if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         for binding in selection_ledger_bindings():
             sid = binding.strategy.strategy_id
             if sid in bindings:

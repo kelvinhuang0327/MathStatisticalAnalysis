@@ -45,6 +45,10 @@ from lottolab.application.selection_ledger_replay import (
     SelectionLedgerReplay,
     selection_ledger_bindings,
 )
+from lottolab.application.source_native_replay import (
+    SourceNativeReplay,
+    source_native_bindings,
+)
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
@@ -341,7 +345,8 @@ def native_strategy_inventory(
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
     ``include_explicit_k5_research=True`` to expose those six executable IDs
-    and the selection-only ledger bindings without changing layout parents.
+    the selection-only ledger bindings and the frozen-source producers without
+    changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
     bridge which only emits a first-zone ticket is explicitly excluded unless
@@ -724,6 +729,18 @@ def native_strategy_inventory(
                 "source_sha256": cast(
                     SelectionLedgerReplay, binding.implementation
                 ).spec.resource_sha256,
+            }
+        for binding in source_native_bindings():
+            sid = binding.strategy.strategy_id
+            if sid in bindings:
+                raise ValueError(f"duplicate source-native strategy id: {sid}")
+            bindings[sid] = binding
+            accounts[sid] = {
+                "status": "EXECUTABLE",
+                "source": "frozen source producer",
+                "source_sha256": cast(
+                    SourceNativeReplay, binding.implementation
+                ).spec.source_sha256,
             }
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():

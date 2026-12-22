@@ -1125,3 +1125,18 @@ def test_cli_reports_duplicate_source_as_indeterminate(
     assert rc == 2
     assert output["status"] == "INDETERMINATE"
     assert "duplicate JSON object member name" in output["error"]
+
+
+def test_page_rank_is_the_comparison_rank_when_the_api_reports_one() -> None:
+    ranked = _row("ranked")
+    ranked.update(comparison_rank=2, comparison_group_size=3, comparison_note=None)
+    alone = _row("alone", run_id="run-b")
+    alone.update(comparison_rank=None, comparison_group_size=1, comparison_note="SINGLE_ROW_GROUP")
+
+    result = _compare(
+        [ranked, alone], [_page(ranked, rank="2"), _page(alone, rank="無法比較")]
+    )
+    assert result["status"] == "PASS"
+
+    per_run_rank_on_page = _compare([ranked, alone], [_page(ranked), _page(alone)])
+    assert per_run_rank_on_page["status"] != "PASS"

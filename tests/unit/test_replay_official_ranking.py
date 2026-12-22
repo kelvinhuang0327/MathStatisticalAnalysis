@@ -242,6 +242,12 @@ def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
 
     json_safe_row = json.loads(json.dumps(row))
     assert json_safe_row.pop("warmup_excluded_count") == 0
+    comparison = {key: json_safe_row.pop(key) for key in ranking.COMPARISON_FIELDS}
+    assert comparison == {
+        **dict.fromkeys(ranking.COMPARISON_FIELDS),
+        "comparison_group_size": 1,
+        "comparison_note": "SINGLE_ROW_GROUP",
+    }
     assert json_safe_row == expected_before_change
 
 

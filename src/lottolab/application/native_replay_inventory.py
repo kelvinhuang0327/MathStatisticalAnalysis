@@ -41,6 +41,10 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
+from lottolab.application.selection_ledger_replay import (
+    SelectionLedgerReplay,
+    selection_ledger_bindings,
+)
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
@@ -336,7 +340,8 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those six executable IDs.
+    ``include_explicit_k5_research=True`` to expose those six executable IDs
+    and the selection-only ledger bindings without changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
     bridge which only emits a first-zone ticket is explicitly excluded unless
@@ -707,6 +712,19 @@ def native_strategy_inventory(
             }
     if lottery_type is LotteryType.BIG_LOTTO:
         _add_selection_layouts(bindings, accounts)
+    if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
+        for binding in selection_ledger_bindings():
+            sid = binding.strategy.strategy_id
+            if sid in bindings:
+                raise ValueError(f"duplicate selection ledger strategy id: {sid}")
+            bindings[sid] = binding
+            accounts[sid] = {
+                "status": "EXECUTABLE",
+                "source": "selection ledger",
+                "source_sha256": cast(
+                    SelectionLedgerReplay, binding.implementation
+                ).spec.resource_sha256,
+            }
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)
@@ -719,10 +737,9 @@ def native_strategy_inventory(
             "PRODUCTION_CATALOG" if descriptor is not None else "TARGET_NATIVE_REPLAY"
         )
         parent_id = account.get("parent_strategy_id", strategy_id)
-        if (
-            parent_id == "legacy_biglotto__evolution_engine__3df019c31ce4"
-            and bindings[parent_id].strategy.strategy_version in {"v0.2", "v0.3", "v0.4", "v0.5"}
-        ):
+        if parent_id == "legacy_biglotto__evolution_engine__3df019c31ce4" and bindings[
+            parent_id
+        ].strategy.strategy_version in {"v0.2", "v0.3", "v0.4", "v0.5"}:
             account["training_status"] = "CAUSAL_FIT_PER_TARGET"
             account["training_holdout_size"] = 50
         else:

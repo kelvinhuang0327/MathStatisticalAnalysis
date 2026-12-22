@@ -352,7 +352,7 @@ def test_job_log_reader_retries_a_transient_not_found_response(
     calls: list[list[str]] = []
 
     def fake_run(command: list[str]) -> gate.subprocess.CompletedProcess[str]:
-        calls.append(command)
+        calls.append(command.copy())
         return next(responses)
 
     def no_sleep(_seconds: float) -> None:
@@ -366,6 +366,34 @@ def test_job_log_reader_retries_a_transient_not_found_response(
     assert log_text == "available job log"
     assert error is None
     assert len(calls) == 2
+    assert "--allow-escape-sequences" in calls[0]
+
+
+def test_job_log_reader_falls_back_for_an_older_gh_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    responses = iter(
+        [
+            gate.subprocess.CompletedProcess(
+                [], 1, "", "unknown flag: --allow-escape-sequences"
+            ),
+            gate.subprocess.CompletedProcess([], 0, "available job log", ""),
+        ]
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str]) -> gate.subprocess.CompletedProcess[str]:
+        calls.append(command.copy())
+        return next(responses)
+
+    monkeypatch.setattr(gate, "_run", fake_run)
+
+    log_text, error = gate.read_job_log("owner/repository", 123)
+
+    assert log_text == "available job log"
+    assert error is None
+    assert "--allow-escape-sequences" in calls[0]
+    assert "--allow-escape-sequences" not in calls[1]
 
 
 def test_job_log_reader_exhausts_retries_and_fails_closed(

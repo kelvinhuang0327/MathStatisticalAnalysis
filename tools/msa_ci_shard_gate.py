@@ -480,9 +480,17 @@ def _log_read_error(result: subprocess.CompletedProcess[str]) -> tuple[str, bool
 
 
 def read_job_log(repo: str, job_id: int) -> tuple[str | None, str | None]:
-    command = ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"]
+    command = [
+        "gh",
+        "api",
+        "--allow-escape-sequences",
+        f"repos/{repo}/actions/jobs/{job_id}/logs",
+    ]
     for attempt in range(LOG_READ_ATTEMPTS):
         result = _run(command)
+        if "unknown flag: --allow-escape-sequences" in result.stderr:
+            command.remove("--allow-escape-sequences")
+            result = _run(command)
         if result.returncode == 0 and result.stdout:
             return result.stdout, None
         error, transient = _log_read_error(result)

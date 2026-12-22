@@ -122,10 +122,9 @@ class SelectionLedgerReplay:
         context = (
             source_history[-self.spec.history_tail :] if self.spec.history_tail else source_history
         )
+        normalized_context = json.loads(json.dumps([list(draw.main_numbers) for draw in context]))
         digest = hashlib.sha256(
-            json.dumps(
-                [list(draw.main_numbers) for draw in context], separators=(",", ":")
-            ).encode()
+            json.dumps(normalized_context, separators=(",", ":")).encode()
         ).hexdigest()
         if digest != expected_context:
             raise ValueError("FROZEN_SOURCE_CONTEXT_IDENTITY_MISMATCH")

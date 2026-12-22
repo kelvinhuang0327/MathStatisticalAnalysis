@@ -1402,18 +1402,26 @@ def annotate_comparison_groups(
     for (ticket_count, _), pool in pools.items():
         for evidence, group in pool.items():
             note = "DRAW_EVIDENCE_MISMATCH" if len(pool) > 1 else None
-            if len(group) == 1:
-                group[0]["comparison_group_size"] = 1
-                group[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+            strategy_counts = Counter(row["strategy_id"] for row in group)
+            duplicates = [row for row in group if strategy_counts[row["strategy_id"]] > 1]
+            comparable = [row for row in group if strategy_counts[row["strategy_id"]] == 1]
+            for row in duplicates:
+                row["comparison_group_size"] = 1
+                row["comparison_note"] = "DUPLICATE_STRATEGY"
+            if len(comparable) == 1:
+                comparable[0]["comparison_group_size"] = 1
+                comparable[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+                continue
+            if not comparable:
                 continue
             identity = json.dumps([lottery_type, window, ticket_count, evidence])
             group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
-            for position, row in enumerate(sorted(group, key=_comparison_order), 1):
+            for position, row in enumerate(sorted(comparable, key=_comparison_order), 1):
                 row["comparison_rank"] = position
                 row["comparison_group_id"] = group_id
-                row["comparison_group_size"] = len(group)
+                row["comparison_group_size"] = len(comparable)
                 row["comparison_note"] = note
-            scored = [row for row in group if row["predictive_gain_p_value"] is not None]
+            scored = [row for row in comparable if row["predictive_gain_p_value"] is not None]
             adjusted = holm_adjust([row["predictive_gain_p_value"] for row in scored])
             for row, p_holm in zip(scored, adjusted, strict=True):
                 row["comparison_p_holm"] = p_holm

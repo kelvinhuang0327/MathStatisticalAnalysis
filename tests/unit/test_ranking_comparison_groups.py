@@ -208,6 +208,30 @@ def test_a_row_without_a_p_value_is_ranked_outside_the_holm_family() -> None:
     ]
 
 
+def test_duplicate_strategy_rows_are_not_ranked_or_counted_in_group_holm() -> None:
+    duplicate_a = _row("duplicate", run_id="run-a", predictive_gain_p_value=0.001)
+    duplicate_b = _row("duplicate", run_id="run-b", predictive_gain_p_value=0.002)
+    unique_a = _row("unique-a", predictive_gain_p_value=0.04)
+    unique_b = _row("unique-b", predictive_gain_p_value=0.05)
+    rows = [duplicate_a, duplicate_b, unique_a, unique_b]
+
+    annotate_comparison_groups(
+        rows,
+        {id(row): "evidence" for row in rows},
+        lottery_type="DAILY_539",
+        window="RECENT_50",
+    )
+
+    assert (duplicate_a["comparison_rank"], duplicate_a["comparison_group_size"]) == (None, 1)
+    assert (duplicate_b["comparison_rank"], duplicate_b["comparison_group_size"]) == (None, 1)
+    assert duplicate_a["comparison_note"] == duplicate_b["comparison_note"] == "DUPLICATE_STRATEGY"
+    assert duplicate_a["comparison_p_holm"] is duplicate_b["comparison_p_holm"] is None
+    assert (unique_a["comparison_rank"], unique_a["comparison_group_size"]) == (1, 2)
+    assert (unique_b["comparison_rank"], unique_b["comparison_group_size"]) == (2, 2)
+    assert unique_a["comparison_p_holm"] == 0.08
+    assert unique_b["comparison_p_holm"] == 0.08
+
+
 def test_warmup_ids_do_not_split_a_group_and_missing_evidence_blocks_it() -> None:
     longer_warmup = _row(
         "longer-warmup",

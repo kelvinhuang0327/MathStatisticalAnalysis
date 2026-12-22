@@ -4613,7 +4613,7 @@ export interface components {
           "comparison_group_id"?: string | null
           "comparison_group_size"?: number | null
           "comparison_p_holm"?: number | null
-          "comparison_note"?: "NOT_RANKED" | "SINGLE_ROW_GROUP" | "DRAW_EVIDENCE_MISMATCH" | "DRAW_EVIDENCE_UNVERIFIED" | null
+          "comparison_note"?: "NOT_RANKED" | "SINGLE_ROW_GROUP" | "DUPLICATE_STRATEGY" | "DRAW_EVIDENCE_MISMATCH" | "DRAW_EVIDENCE_UNVERIFIED" | null
           "ranking_exclusion_reason"?: "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | null
         }
     "OfficialRankingRunDiagnostic": {

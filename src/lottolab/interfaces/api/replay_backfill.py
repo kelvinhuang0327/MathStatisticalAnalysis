@@ -243,6 +243,7 @@ class OfficialRankingRow(BaseModel):
         Literal[
             "NOT_RANKED",
             "SINGLE_ROW_GROUP",
+            "DUPLICATE_STRATEGY",
             "DRAW_EVIDENCE_MISMATCH",
             "DRAW_EVIDENCE_UNVERIFIED",
         ]

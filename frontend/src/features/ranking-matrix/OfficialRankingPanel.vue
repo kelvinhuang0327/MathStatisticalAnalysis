@@ -67,6 +67,7 @@ function rankingCellText(row: OfficialRankingRow): string {
 function comparisonNoteText(row: OfficialRankingRow): string {
   switch (row.comparison_note) {
     case 'SINGLE_ROW_GROUP': return '組內只有一列'
+    case 'DUPLICATE_STRATEGY': return '同策略有多列，為避免重複計算未比較'
     case 'DRAW_EVIDENCE_MISMATCH': return '同注數同期別另有開獎依據不同的列，未併組'
     case 'DRAW_EVIDENCE_UNVERIFIED': return '開獎依據無法確認，未併組'
     default: return ''

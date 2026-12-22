@@ -751,6 +751,53 @@ it('ranks a row without a p-value and shows its corrected value as UNKNOWN', asy
     .toEqual(['UNKNOWN / UNKNOWN', '0.0400 / 0.0400'])
 })
 
+it('shows duplicate strategy rows as incomparable and outside the Holm group', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [
+      comparisonRow('same-strategy', { comparison_group_id: null, comparison_rank: null,
+        comparison_group_size: 1, comparison_note: 'DUPLICATE_STRATEGY', run_id: 'duplicate-a' }),
+      comparisonRow('same-strategy', { comparison_group_id: null, comparison_rank: null,
+        comparison_group_size: 1, comparison_note: 'DUPLICATE_STRATEGY', run_id: 'duplicate-b' }),
+    ] }) } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(rankTexts(wrapper)).toEqual(['無法比較', '無法比較'])
+  expect(wrapper.findAll('[data-testid="comparison-note"]').map(cell => cell.text()))
+    .toEqual([
+      '同策略有多列，為避免重複計算未比較',
+      '同策略有多列，為避免重複計算未比較',
+    ])
+  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[20]?.text()))
+    .toEqual(['0.0400 / UNKNOWN', '0.0400 / UNKNOWN'])
+})
+
+it('keeps the same strategy in FULL and RECENT_750 in separate single-row results', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    const selectedWindow = url.includes('window=RECENT_750') ? 'RECENT_750' : 'FULL'
+    return { ok: true, json: async () => ({ items: [comparisonRow('same-strategy', {
+      run_id: `run-${selectedWindow}`, comparison_group_id: null, comparison_rank: null,
+      comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP',
+    })] }) } as Response
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const window = wrapper.get('[data-testid="official-window"]')
+  await window.setValue('FULL')
+  await flushPromises()
+  expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=FULL')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankTexts(wrapper)).toEqual(['無法比較'])
+
+  await window.setValue('RECENT_750')
+  await flushPromises()
+  expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=RECENT_750')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankTexts(wrapper)).toEqual(['無法比較'])
+  expect(wrapper.get('tbody').text()).not.toContain('第 1 名')
+})
+
 it('keeps a significant full-family verdict distinct from a single-row group', async () => {
   const family_verdict = {
     verdict: 'PREDICTION_SIGNIFICANT', alpha: .05, ranked: 20, layout_above_random: 3,

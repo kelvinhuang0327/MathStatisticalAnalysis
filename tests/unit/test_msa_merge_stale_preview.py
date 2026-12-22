@@ -12,8 +12,8 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -40,15 +40,6 @@ def _finished_pid() -> int:
     child = subprocess.Popen([sys.executable, "-B", "-c", ""])
     child.wait()
     return child.pid
-
-
-def _age(monkeypatch: pytest.MonkeyPatch, hours: float) -> None:
-    """Move the tool's clock forward; ctime itself cannot be set."""
-
-    def later() -> float:
-        return time.time_ns() / 1e9 + hours * 3600
-
-    monkeypatch.setattr(merge, "time", SimpleNamespace(time=later))
 
 
 class _Databases:
@@ -109,6 +100,16 @@ class _Databases:
             and not path.is_symlink()
             and merge._PREVIEW_NAME.fullmatch(path.name) is None
         }
+
+
+def _age(monkeypatch: pytest.MonkeyPatch, databases: _Databases, hours: float) -> None:
+    """Stop the tool's clock ``hours`` after the files were made; ctime cannot be set."""
+    later = databases.formal.stat().st_ctime + hours * 3600
+
+    def fixed() -> float:
+        return later
+
+    monkeypatch.setattr(merge, "time", SimpleNamespace(time=fixed))
 
 
 def _verdicts(databases: _Databases) -> dict[str, tuple[bool, str]]:
@@ -261,14 +262,14 @@ def test_new_unopened_clone_with_an_old_mtime_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     databases = _Databases(tmp_path, monkeypatch)
-    month_ago = time.time() - 30 * 86400
-    os.utime(databases.formal, (month_ago, month_ago))
+    old_mtime = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    os.utime(databases.formal, (old_mtime, old_mtime))
     preview = databases.path / _legacy_name()
     if sys.platform == "darwin":
         merge._clonefile(databases.formal, preview)
     else:
         shutil.copy2(databases.formal, preview)
-    assert preview.stat().st_mtime < time.time() - 29 * 86400
+    assert preview.stat().st_mtime == old_mtime
 
     assert _verdicts(databases) == {
         preview.name: (False, "old-style name changed 0.0 h ago (must be over 24 h)")
@@ -299,7 +300,7 @@ def test_old_style_preview_needs_every_condition(
     databases.add(_legacy_name())
     databases.processes = processes
     databases.open_names = None if open_name is None else frozenset({open_name})
-    _age(monkeypatch, hours)
+    _age(monkeypatch, databases, hours)
 
     verdicts = _verdicts(databases)
 
@@ -324,7 +325,7 @@ def test_only_exact_preview_names_are_considered(
         f".{DATABASE}.atomic-preview-{token}.sqlite3-other",
     ):
         (databases.path / name).write_bytes(b"lookalike")
-    _age(monkeypatch, 48)
+    _age(monkeypatch, databases, 48)
 
     assert merge._inspect_previews(databases.path) == []
 
@@ -337,7 +338,7 @@ def test_links_with_a_preview_name_are_never_deleted(
     symlink.symlink_to(databases.formal)
     hardlink = databases.path / _legacy_name("f" * 32)
     os.link(databases.formal, hardlink)
-    _age(monkeypatch, 48)
+    _age(monkeypatch, databases, 48)
     _confirm(monkeypatch, _yes)
 
     for stale, reason in _verdicts(databases).values():
@@ -353,7 +354,7 @@ def test_without_execute_nothing_is_deleted(
 ) -> None:
     databases = _Databases(tmp_path, monkeypatch)
     made = databases.add(_legacy_name())
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
 
     def no_freshness(*_args: object) -> int:
         raise AssertionError("a read-only listing must not be refused as a write")
@@ -378,7 +379,7 @@ def test_execute_deletes_only_stale_previews(
     orphaned = databases.add(_stamped_name(_finished_pid(), 1))
     running = databases.add(_stamped_name(os.getpid(), started, "9" * 32))
     before = databases.others()
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
     _confirm(monkeypatch, _yes)
 
     assert merge.main([CLEAN, "--execute"]) == 0
@@ -395,7 +396,7 @@ def test_execute_refuses_without_a_terminal(
 ) -> None:
     databases = _Databases(tmp_path, monkeypatch)
     made = databases.add(_legacy_name())
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
 
     def never(_prompt: str = "") -> str:
         raise AssertionError("must refuse before asking")
@@ -415,7 +416,7 @@ def test_execute_needs_a_lowercase_y(
 ) -> None:
     databases = _Databases(tmp_path, monkeypatch)
     made = databases.add(_legacy_name())
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
 
     def typed() -> str:
         return answer
@@ -432,7 +433,7 @@ def test_execute_verifies_each_file_again_after_confirmation(
     databases = _Databases(tmp_path, monkeypatch)
     opened = databases.add(_legacy_name("1" * 32))
     replaced = databases.add(_legacy_name("2" * 32))
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
 
     def change_then_confirm() -> str:
         databases.open_names = frozenset({opened[0].name})
@@ -504,7 +505,7 @@ def test_a_run_warns_about_leftovers_and_keeps_its_exit_code(
     assert "WARN" not in capsys.readouterr().err
 
     made = databases.add(_legacy_name())
-    _age(monkeypatch, 25)
+    _age(monkeypatch, databases, 25)
 
     assert merge.main(["--recover-check"], warn_stale_previews=True) == 0
 

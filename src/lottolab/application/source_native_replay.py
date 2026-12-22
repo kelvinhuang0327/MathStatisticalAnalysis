@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import cast
 
 from lottolab.application import legacy_history_native_portfolios_wave5 as history_wave5
 from lottolab.application import legacy_source_native_portfolios_wave8 as wave8
@@ -311,8 +312,10 @@ class SourceNativeReplay:
         tickets = self.spec.producer(
             self.spec.source_path,
             target.draw_number,
+            # Every producer checks that each draw holds six distinct numbers.
             tuple(
-                LegacyHistoryDraw(draw.draw_number, tuple(draw.main_numbers)) for draw in history
+                LegacyHistoryDraw(draw.draw_number, cast(Ticket, draw.main_numbers))
+                for draw in history
             ),
         )
         self._last = (target, history, tickets)

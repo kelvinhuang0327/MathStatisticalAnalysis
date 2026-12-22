@@ -344,7 +344,7 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those six executable IDs
+    ``include_explicit_k5_research=True`` to expose those six executable IDs,
     the selection-only ledger bindings and the frozen-source producers without
     changing layout parents.
 

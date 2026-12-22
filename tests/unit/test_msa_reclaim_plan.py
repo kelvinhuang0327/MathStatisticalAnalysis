@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 import pytest
 from tools import msa_delete, msa_reclaim_plan
 
+FIXED_NOW_2026 = datetime(2026, 12, 22, tzinfo=UTC).timestamp()
+FIXED_NOW_2027 = datetime(2027, 12, 22, tzinfo=UTC).timestamp()
+
 
 def _runtime(root: Path) -> msa_delete.Runtime:
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    (root / "tools/protected_paths.txt").touch(exist_ok=True)
     return msa_delete.Runtime(
         repo=root,
         protected_file=root / "tools/protected_paths.txt",
@@ -129,6 +136,12 @@ def _fake_runner(
         if args[:4] == ["git", "-C", str(root), "worktree"]:
             output = f"worktree {root}\0HEAD {'a' * 40}\0branch refs/heads/main\0\0"
             return subprocess.CompletedProcess(args, 0, output, "")
+        if args[:2] == ["du", "-sk"]:
+            return subprocess.CompletedProcess(args, 0, f"1\t{args[-1]}\n", "")
+        if args and args[0] == "lsof":
+            sentinels = list((root / ".task-data/_scratch").glob("*/.msa-reclaim-lsof-sentinel"))
+            output = "p99\n" + "".join(f"n{path.resolve()}\n" for path in sentinels)
+            return subprocess.CompletedProcess(args, 0, output, "")
         return subprocess.CompletedProcess(args, 2, "", f"unexpected command: {args}")
 
     return run
@@ -151,6 +164,7 @@ def test_source_subprocess_failure_returns_two_and_is_named(
         delete_preview=lambda path: _decision(path, allowed=True, reason="safe", size=10),
         salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
         private_size=lambda _path: None,
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 2
     assert plan["status"] == "PARTIAL"
@@ -244,9 +258,383 @@ def test_build_plan_never_invokes_execute_or_salvage_prepare(tmp_path: Path) -> 
         delete_preview=lambda path: _decision(path, allowed=True, reason="safe", size=10),
         salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
         private_size=lambda _path: None,
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 0
     assert plan["worktree_total"] == 1
     for args in calls:
         assert "--execute" not in args
         assert "prepare" not in args
+
+
+def _scratch_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    root = tmp_path / "project"
+    scratch_root = root / ".task-data/_scratch"
+    output_dir = scratch_root / "report"
+    output_dir.mkdir(parents=True)
+    (root / "tools").mkdir()
+    (root / "tools/protected_paths.txt").write_text("", encoding="utf-8")
+    return root, scratch_root, output_dir
+
+
+def _scratch_runner(
+    root: Path,
+    *,
+    opened: Path | None = None,
+    fail_lsof_coverage: bool = False,
+    merge_branch: str | None = None,
+    merge_tip: str = "b" * 40,
+    merge_epoch: int = 1_800_000_000,
+) -> msa_reclaim_plan.Runner:
+    def run(argv: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+        del cwd, timeout
+        args = list(argv)
+        if args[:2] == ["du", "-sk"]:
+            return subprocess.CompletedProcess(args, 0, f"1\t{args[-1]}\n", "")
+        if args and args[0] == "lsof":
+            if fail_lsof_coverage:
+                return subprocess.CompletedProcess(args, 0, "p99\nn/not-the-sentinel\n", "")
+            sentinel = next(
+                (root / ".task-data/_scratch").glob("*/.msa-reclaim-lsof-sentinel")
+            ).resolve()
+            open_line = f"n{opened.resolve()}\n" if opened is not None else ""
+            return subprocess.CompletedProcess(args, 0, f"p99\nn{sentinel}\n{open_line}", "")
+        if args[:2] == ["git", "for-each-ref"]:
+            output = f"refs/remotes/origin/{merge_branch}\0{merge_tip}\n" if merge_branch else ""
+            return subprocess.CompletedProcess(args, 0, output, "")
+        if args[:3] == ["git", "log", "--first-parent"]:
+            output = f"{'a' * 40} {merge_tip}\0{merge_epoch}\n" if merge_branch else ""
+            return subprocess.CompletedProcess(args, 0, output, "")
+        return subprocess.CompletedProcess(args, 2, "", f"unexpected command: {args}")
+
+    return run
+
+
+def _classify_fixture(
+    root: Path,
+    scratch_root: Path,
+    output_dir: Path,
+    *,
+    runner: msa_reclaim_plan.Runner,
+    now_epoch: float,
+) -> tuple[list[msa_reclaim_plan.JsonObject], list[dict[str, str]]]:
+    return msa_reclaim_plan.classify_scratch(
+        scratch_root,
+        output_dir=output_dir,
+        root=root,
+        runner=runner,
+        holders_report={},
+        now_epoch=now_epoch,
+    )
+
+
+@pytest.mark.parametrize(
+    "now_epoch", [FIXED_NOW_2026, FIXED_NOW_2027], ids=["fixed-2026", "fixed-2027"]
+)
+def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
+    tmp_path: Path, now_epoch: float
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    now = now_epoch
+    cases = {
+        "space-leases": "SCRATCH_INFRA",
+        "legacy-clone": "SCRATCH_CLONE",
+        "database-run": "SCRATCH_HAS_DATABASE",
+        "recent-run": "SCRATCH_ACTIVE",
+        "claimed-run": "SCRATCH_ACTIVE",
+        "protected-run": "SCRATCH_REFERENCED",
+        "open-run": "SCRATCH_OPEN",
+        "old-run": "SCRATCH_DELETE_NOW",
+    }
+    for name in cases:
+        (scratch_root / name).mkdir()
+    (scratch_root / "legacy-clone/.msa-apfs-clone-old").mkdir()
+    (scratch_root / "database-run/results.db").write_bytes(b"sqlite")
+    recent_file = scratch_root / "recent-run/results.txt"
+    recent_file.write_text("recent", encoding="utf-8")
+    protected_file = root / "tools/protected_paths.txt"
+    protected_file.write_text("/protected-run\n", encoding="utf-8")
+    claimed = scratch_root / "claimed-run/old.txt"
+    claimed.write_text("old", encoding="utf-8")
+    owner_dir = scratch_root / "run-guard-20261220/task-claim"
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "task-claim",
+                "branch": "codex/unmerged",
+                "created_at": datetime.fromtimestamp(now - 2 * 86400, UTC).isoformat(),
+                "output_root_normalized": "claimed-run",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale = now - 20 * 86400
+    for name in (
+        "claimed-run",
+        "claimed-run/old.txt",
+        "protected-run",
+        "open-run",
+        "old-run",
+    ):
+        target = scratch_root / name
+        os.utime(target, (stale, stale))
+    os.utime(recent_file, (now - 2 * 86400, now - 2 * 86400))
+    os.utime(scratch_root / "recent-run", (now - 2 * 86400, now - 2 * 86400))
+    open_file = scratch_root / "open-run/open.txt"
+    open_file.write_text("open", encoding="utf-8")
+    os.utime(open_file, (stale, stale))
+    os.utime(scratch_root / "open-run", (stale, stale))
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root, opened=open_file),
+        now_epoch=now,
+    )
+    assert failures == []
+    by_name = {Path(str(item["path"])).name: str(item["category"]) for item in items}
+    assert {name: by_name[name] for name in cases} == cases
+    counts = msa_reclaim_plan.count_categories(items, msa_reclaim_plan.SCRATCH_CATEGORIES)
+    assert sum(counts.values()) == len(cases) + 2  # run-guard records and this report output
+    assert len({item["category"] for item in items}) <= len(msa_reclaim_plan.SCRATCH_CATEGORIES)
+    assert (
+        next(item for item in items if item["path"] == str(scratch_root / "claimed-run"))[
+            "task_code"
+        ]
+        == "task-claim"
+    )
+    plan: msa_reclaim_plan.JsonObject = {
+        "items": items,
+        "counts": {
+            "BACKUP_DELETE_NOW": 0,
+            "CLONE_DELETE_NOW": 0,
+            "DELETE_NOW": 0,
+            "SALVAGE_NOW": 0,
+        },
+        "project_root": str(root),
+        "main_checkout": {"matches_remote_main": True},
+        "sources": {"retention": {"status": "ok"}, "holders": {"status": "ok"}},
+        "failures": [],
+        "scratch_only": True,
+        "scratch_delete_count": counts["SCRATCH_DELETE_NOW"],
+    }
+    msa_reclaim_plan.write_outputs(output_dir, plan)
+    delete_list = (output_dir / "scratch-delete.txt").read_text(encoding="utf-8")
+    assert str(scratch_root / "database-run") not in delete_list
+    assert str(scratch_root / "old-run") in delete_list
+
+
+def test_recent_next_round_prompt_and_protected_paths_references_are_retained(
+    tmp_path: Path,
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    now = FIXED_NOW_2026
+    protected = scratch_root / "protected-name"
+    prompted = scratch_root / "prompt-name"
+    protected.mkdir()
+    prompted.mkdir()
+    (root / "tools/protected_paths.txt").write_text("/protected-name\n", encoding="utf-8")
+    next_round = scratch_root / "next-round-20261221"
+    next_round.mkdir()
+    prompt = next_round / "README.md"
+    prompt.write_text("prompt-name remains referenced", encoding="utf-8")
+    os.utime(prompt, (now, now))
+    stale = now - 30 * 86400
+    for path in (protected, prompted):
+        os.utime(path, (stale, stale))
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=now,
+    )
+    assert failures == []
+    by_path = {item["path"]: item for item in items}
+    assert by_path[str(protected)]["category"] == "SCRATCH_REFERENCED"
+    assert by_path[str(prompted)]["category"] == "SCRATCH_REFERENCED"
+    assert "README.md" in str(by_path[str(prompted)]["reason"])
+
+
+def test_recent_unfinished_claim_becomes_delete_candidate_after_exact_second_parent_merge(
+    tmp_path: Path,
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    now = FIXED_NOW_2026
+    old = scratch_root / "merged-old-output"
+    old.mkdir()
+    old_file = old / "result.txt"
+    old_file.write_text("old", encoding="utf-8")
+    stale = now - 30 * 86400
+    os.utime(old_file, (stale, stale))
+    os.utime(old, (stale, stale))
+    owner_dir = scratch_root / "run-guard-20261220/task-merged"
+    owner_dir.mkdir(parents=True)
+    created = now - 2 * 86400
+    (owner_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "task-merged",
+                "branch": "codex/merged",
+                "created_at": datetime.fromtimestamp(created, UTC).isoformat(),
+                "output_root_normalized": "merged-old-output",
+            }
+        ),
+        encoding="utf-8",
+    )
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(
+            root,
+            merge_branch="codex/merged",
+            merge_epoch=int(now - 86400),
+        ),
+        now_epoch=now,
+    )
+    assert failures == []
+    item = next(value for value in items if value["path"] == str(old))
+    assert item["category"] == "SCRATCH_DELETE_NOW"
+
+
+def test_lsof_coverage_failure_moves_every_scratch_directory_to_unknown(tmp_path: Path) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    (scratch_root / "old-a").mkdir()
+    (scratch_root / "old-b").mkdir()
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root, fail_lsof_coverage=True),
+        now_epoch=FIXED_NOW_2026,
+    )
+    assert len(items) == 3  # two candidates and this task's output directory
+    assert {item["category"] for item in items} == {"SCRATCH_UNKNOWN"}
+    assert failures and failures[0]["source"] == "scratch_lsof"
+
+
+def test_du_timeout_sets_null_size_and_unknown_category(tmp_path: Path) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    slow = scratch_root / "slow-folder"
+    slow.mkdir()
+    base = _scratch_runner(root)
+
+    def slow_du(argv: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["du", "-sk"] and argv[-1] == str(slow):
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return base(argv, cwd=cwd, timeout=timeout)
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=slow_du,
+        now_epoch=FIXED_NOW_2026,
+    )
+    item = next(value for value in items if value["path"] == str(slow))
+    assert item["category"] == "SCRATCH_UNKNOWN"
+    assert item["logical_bytes"] is None
+    assert "du failed" in str(item["reason"])
+    assert failures == []
+
+
+def test_scratch_only_skips_worktree_evaluation_and_backups(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    scratch_root = root / ".task-data/_scratch"
+    output_dir = scratch_root / "run-output"
+    output_dir.mkdir(parents=True)
+    _runtime(root)
+    calls: list[list[str]] = []
+    plan, code = msa_reclaim_plan.build_plan(
+        output_dir,
+        runtime=_runtime(root),
+        scratch_only=True,
+        runner=_fake_runner(root, calls),
+        now_epoch=FIXED_NOW_2026,
+    )
+    assert code == 0
+    assert plan["observed_at"] == datetime.fromtimestamp(FIXED_NOW_2026, UTC).isoformat(
+        timespec="seconds"
+    )
+    assert plan["worktree_total"] is None
+    assert not any("worktree" in " ".join(args) for args in calls)
+    assert not any("msa_backup_retention.py" in " ".join(args) for args in calls)
+
+
+def test_majority_protection_source_failure_is_unknown_and_pauses_delete_commands(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    output_dir = root / ".task-data/_scratch/run-output"
+    output_dir.mkdir(parents=True)
+    calls: list[list[str]] = []
+    base_runner = _fake_runner(root, calls)
+
+    def many_worktrees(
+        argv: list[str], *, cwd: Path, timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[:4] == ["git", "-C", str(root), "worktree"]:
+            records = [f"worktree {root}\0HEAD {'a' * 40}\0branch refs/heads/main\0"]
+            records.extend(
+                f"worktree {root / f'wt-{index}'}\0HEAD {'b' * 40}\0"
+                f"branch refs/heads/test-{index}\0"
+                for index in range(1, 6)
+            )
+            return subprocess.CompletedProcess(argv, 0, "".join(records) + "\0", "")
+        return base_runner(argv, cwd=cwd, timeout=timeout)
+
+    plan, code = msa_reclaim_plan.build_plan(
+        output_dir,
+        runtime=_runtime(root),
+        runner=many_worktrees,
+        protection_snapshot=msa_delete.ProtectionSnapshot(errors=["product path scan timeout"]),
+        salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
+        now_epoch=FIXED_NOW_2026,
+    )
+    assert code == 2
+    plan_failures = cast(list[msa_reclaim_plan.JsonObject], cast(list[object], plan["failures"]))
+    assert any(failure.get("source") == "worktree_protection" for failure in plan_failures)
+    assert cast(dict[str, object], plan["counts"])["DELETE_NOW"] is None
+    commands = (
+        (output_dir / "owner_commands.md").read_text(encoding="utf-8")
+        if (output_dir / "owner_commands.md").exists()
+        else msa_reclaim_plan.owner_commands(
+            root=root,
+            output_dir=output_dir,
+            main={"matches_remote_main": True},
+            source_statuses={},
+            source_failures=plan_failures,
+            backup_count=0,
+            clone_count=0,
+            delete_count=0,
+            salvage_count=0,
+            scratch_count=0,
+        )
+    )
+    assert "保護來源逾時，請稍後重跑" in commands
+    assert "--execute" not in commands
+    assert "scratch-delete.txt" not in commands
+
+
+def test_scratch_owner_step_uses_absolute_list_path_and_has_no_force(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    output_dir = project / ".task-data/_scratch/report"
+    commands = msa_reclaim_plan.owner_commands(
+        root=project,
+        output_dir=output_dir,
+        main={"matches_remote_main": True},
+        source_statuses={"retention": {"status": "ok"}, "holders": {"status": "ok"}},
+        source_failures=[],
+        backup_count=0,
+        clone_count=0,
+        delete_count=0,
+        salvage_count=0,
+        scratch_count=5,
+    )
+    assert str(output_dir / "scratch-delete.txt") in commands
+    assert str(project / "tools/msa_delete.py") in commands
+    assert "--execute" in commands
+    assert "--force" not in commands

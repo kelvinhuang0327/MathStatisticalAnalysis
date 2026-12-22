@@ -38,7 +38,6 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SQLiteBackfillStore,
     validate_database_path,
 )
-from tools.msa_merge_lineage_chain import _RUN_CELL_STREAM_SQL
 from tools.msa_merge_lineage_decisions import (
     ActivationCandidate,
     ActivationPlan,
@@ -67,6 +66,19 @@ type JsonObject = dict[str, Any]
 type StrategyKey = tuple[str, str, str]
 type SelectedCell = tuple[StrategyKey, str, str]
 type ChainEvidence = tuple[bool, str, str, str]
+
+_CHAIN_STATUS_STREAM_SQL = (
+    "SELECT r.run_id,r.created_at,c.lottery_type,c.strategy_id,c.strategy_version,"
+    "c.execution_version,c.execution_status, "
+    "CASE WHEN typeof(c.target_draw_id)='text' AND length(c.target_draw_id) IN (8,9) "
+    "AND instr(c.target_draw_id,char(0))=0 AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+    "AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND json_extract(?, '$.' || c.lottery_type) "
+    "THEN 1 ELSE 0 END "
+    "FROM replay_backfill_runs AS r "
+    "CROSS JOIN replay_backfill_run_cells AS rc "
+    "JOIN replay_backfill_cells AS c ON c.cell_identity=rc.cell_identity "
+    "WHERE rc.run_id=r.run_id ORDER BY r.run_id"
+)
 
 
 def _json_round_trip(value: object) -> JsonObject:
@@ -386,35 +398,56 @@ def _fast_chain_status(
     pending_manifest_rows: list[
         tuple[str, str, str, dict[tuple[StrategyKey, str], bool]]
     ] = []
-    run_rows = connection.execute(
-        "SELECT run_id,created_at FROM replay_backfill_runs ORDER BY run_id"
-    )
-    cell_rows = iter(connection.execute(_RUN_CELL_STREAM_SQL, (bounds_json,)))
-    cell_row = next(cell_rows, None)
-    for run_id_value, created_at_value in run_rows:
-        run_id = str(run_id_value)
-        in_window = True
-        complete_by_version: dict[tuple[StrategyKey, str], bool] = {}
-        while cell_row is not None and cell_row[0] == run_id_value:
-            key = cast(StrategyKey, tuple(str(value) for value in cell_row[1:4]))
-            in_window = in_window and bool(cell_row[6])
-            if key in eligible_cohorts:
-                execution_version = str(cell_row[4])
-                version_key = (key, execution_version)
-                complete_by_version[version_key] = (
-                    complete_by_version.get(version_key, True) and cell_row[5] == "COMPLETE"
-                )
-            cell_row = next(cell_rows, None)
-
-        if not in_window or not complete_by_version or not isinstance(run_id_value, str):
-            continue
+    def queue_run(
+        run_id: str,
+        created_at: str,
+        in_window: bool,
+        complete_by_version: dict[tuple[StrategyKey, str], bool],
+    ) -> None:
+        if not in_window or not complete_by_version:
+            return
         lottery = next(iter(complete_by_version))[0][0]
         pending_manifest_rows.append(
-            (run_id, lottery, str(created_at_value), complete_by_version)
+            (run_id, lottery, created_at, complete_by_version)
         )
         if len(pending_manifest_rows) >= 512:
             process_manifest_batch(pending_manifest_rows)
             pending_manifest_rows.clear()
+
+    current_run_id: str | None = None
+    current_created_at = ""
+    current_in_window = True
+    current_complete_by_version: dict[tuple[StrategyKey, str], bool] = {}
+    for cell_row in connection.execute(_CHAIN_STATUS_STREAM_SQL, (bounds_json,)):
+        run_id = str(cell_row[0])
+        if current_run_id != run_id:
+            if current_run_id is not None:
+                queue_run(
+                    current_run_id,
+                    current_created_at,
+                    current_in_window,
+                    current_complete_by_version,
+                )
+            current_run_id = run_id
+            current_created_at = str(cell_row[1])
+            current_in_window = True
+            current_complete_by_version = {}
+        key = cast(StrategyKey, tuple(str(value) for value in cell_row[2:5]))
+        current_in_window = current_in_window and bool(cell_row[7])
+        if key in eligible_cohorts:
+            execution_version = str(cell_row[5])
+            version_key = (key, execution_version)
+            current_complete_by_version[version_key] = (
+                current_complete_by_version.get(version_key, True)
+                and cell_row[6] == "COMPLETE"
+            )
+    if current_run_id is not None:
+        queue_run(
+            current_run_id,
+            current_created_at,
+            current_in_window,
+            current_complete_by_version,
+        )
     if pending_manifest_rows:
         process_manifest_batch(pending_manifest_rows)
 

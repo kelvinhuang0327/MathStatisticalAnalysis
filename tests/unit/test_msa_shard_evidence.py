@@ -90,7 +90,13 @@ def _duration(
     shard: str = "shard-2",
     complete: bool = True,
     missing: int = 0,
+    missing_phase_reason_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    reasons = missing_phase_reason_counts or {
+        "setup_skipped_call_missing": 0,
+        "setup_failed_call_missing": 0,
+        "unexplained": missing,
+    }
     return {
         "schema_version": 1,
         "shard": shard,
@@ -104,6 +110,7 @@ def _duration(
         "other_observed_total_seconds": None,
         "observed_total_seconds": 1.25,
         "missing_phase_count": missing,
+        "missing_phase_reason_counts": reasons,
         "invalid_report_count": 0,
         "unknown_file_report_count": 0,
     }
@@ -410,3 +417,96 @@ def test_cli_reads_single_job_envelope_without_echoing_log(
     assert exit_code == 0
     assert payload["status"] == "PASS"
     assert "MSA_PYTEST_COUNTS_JSON=" not in json.dumps(payload)
+
+
+def test_timestamped_github_records_are_accepted_with_unrelated_lines() -> None:
+    timestamped_lines = [
+        "2026-12-21T15:00:00Z unrelated GitHub log line",
+        "2026-12-21T15:00:01.1234567Z unrelated GitHub log line",
+    ]
+    for line in _log().splitlines():
+        timestamped_lines.append("2026-12-21T15:00:02.123Z " + line)
+
+    result = evidence.analyze_job_log("\n".join(timestamped_lines), _metadata())
+
+    assert result["status"] == "PASS"
+    assert result["identity_status"] == "MATCH"
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_issue"),
+    [
+        ("unexplained", "duration_incomplete"),
+        ("setup_failed_call_missing", "duration_incomplete"),
+    ],
+)
+def test_unexplained_or_setup_failed_missing_phase_is_unknown(
+    reason: str, expected_issue: str
+) -> None:
+    reasons = {
+        "setup_skipped_call_missing": 0,
+        "setup_failed_call_missing": 0,
+        "unexplained": 0,
+    }
+    reasons[reason] = 1
+    result = evidence.analyze_job_log(
+        _log(durations=[_duration(complete=False, missing=1, missing_phase_reason_counts=reasons)]),
+        _metadata(),
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert result["duration_status"] == "UNKNOWN"
+    assert expected_issue in result["issues"]
+
+
+def test_explicit_skipped_setup_missing_call_is_complete_even_with_legacy_false_flag() -> None:
+    reasons = {
+        "setup_skipped_call_missing": 1,
+        "setup_failed_call_missing": 0,
+        "unexplained": 0,
+    }
+    result = evidence.analyze_job_log(
+        _log(durations=[_duration(complete=False, missing=1, missing_phase_reason_counts=reasons)]),
+        _metadata(),
+    )
+
+    assert result["status"] == "PASS"
+    assert result["duration_status"] == "PASS"
+    assert result["groups"][0]["duration_complete"] is True
+
+
+def test_timestamped_duplicate_wrapper_is_unknown() -> None:
+    lines = _log().splitlines()
+    wrapper_line = lines[-1]
+    timestamped_duplicate = "2026-12-21T15:00:03Z " + wrapper_line
+
+    result = evidence.analyze_job_log(
+        "\n".join([*lines, timestamped_duplicate]), _metadata()
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert result["issues"] == ["wrapper_record_missing_or_duplicate"]
+
+
+def test_timestamped_record_with_mismatched_test_sha_is_unknown() -> None:
+    wrong_metadata = _metadata(test_sha="c" * 40)
+    timestamped_log = "\n".join(
+        "2026-12-21T15:00:04Z " + line for line in _log().splitlines()
+    )
+
+    result = evidence.analyze_job_log(timestamped_log, wrong_metadata)
+
+    assert result["status"] == "UNKNOWN"
+    assert result["identity_status"] == "MISMATCH"
+    assert "identity_mismatch:test_sha" in result["issues"]
+
+
+def test_malformed_timestamp_prefix_is_not_stripped() -> None:
+    malformed_log = "\n".join(
+        "2026-12-21X15:00:05Z " + line for line in _log().splitlines()
+    )
+
+    result = evidence.analyze_job_log(malformed_log, _metadata())
+
+    assert result["status"] == "UNKNOWN"
+    assert result["issues"] == ["wrapper_record_missing_or_duplicate"]

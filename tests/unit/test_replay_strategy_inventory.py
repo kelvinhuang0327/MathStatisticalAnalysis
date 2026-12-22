@@ -25,6 +25,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.application.selection_ledger_replay import ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (
@@ -44,16 +45,18 @@ _NATIVE_K235_IDENTITIES = {
     )
     for ticket_count in (2, 3, 5)
 }
-_COVERAGE_IDENTITIES = {
-    (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_k5", "CWMC_V1")
-    for arm in ("weighted", "uniform", "low_overlap", "fixed")
-} | {
-    (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_pool{width}_k5_r2", "CWMC_POOL_V2")
-    for arm in ("weighted", "uniform")
-    for width in (10, 12, 14, 15)
-} | {
-    (LotteryType.BIG_LOTTO, "research_cwmc_fixed_disjoint_k5_r2", "CWMC_POOL_V2")
-}
+_COVERAGE_IDENTITIES = (
+    {
+        (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_k5", "CWMC_V1")
+        for arm in ("weighted", "uniform", "low_overlap", "fixed")
+    }
+    | {
+        (LotteryType.BIG_LOTTO, f"research_cwmc_{arm}_pool{width}_k5_r2", "CWMC_POOL_V2")
+        for arm in ("weighted", "uniform")
+        for width in (10, 12, 14, 15)
+    }
+    | {(LotteryType.BIG_LOTTO, "research_cwmc_fixed_disjoint_k5_r2", "CWMC_POOL_V2")}
+)
 _RANK30_EXCHANGE_IDENTITIES = {
     (LotteryType.BIG_LOTTO, f"research_cwmc_rank30_{allocation}_k5_r3", "CWMC_RANK30_V1")
     for allocation in ("consecutive", "serpentine")
@@ -241,7 +244,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     )
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
-    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6
+    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6 + len(
+        ledger_specs()
+    )
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
     assert actual_identity_set == preserved_main_identities | added_identities
@@ -249,15 +254,19 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert _identity_set_sha256(preserved_main_identities) == (
         "d57aff547491e137fa31bdd509177ad64abdaa18311a07914cf9c46780653809"
     )
-    assert _version_fingerprint_snapshot_sha256(
-        inventory,
-        _FIXED_REFERENCE_IDENTITIES,
-    ) == "ebae31556bebb9525cb342b4b0cb6993679b1f0a44af785fe5b73e2ef00d6566"
+    assert (
+        _version_fingerprint_snapshot_sha256(
+            inventory,
+            _FIXED_REFERENCE_IDENTITIES,
+        )
+        == "ebae31556bebb9525cb342b4b0cb6993679b1f0a44af785fe5b73e2ef00d6566"
+    )
     assert len(inventory.executable_items) == (
         224
         + native_identity_count
         + 4
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
+        + len(ledger_specs())
         + len(_FIXED_REFERENCE_IDENTITIES)
     )
     assert inventory.unresolved_source_count == 10
@@ -266,13 +275,11 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
     assert source_counts["P638_REPLAY_ADAPTER"].source_identity_count == 23
-    assert (
-        source_counts["NATIVE_BACKFILL_ENGINE"].source_identity_count
-        == 10
-        + native_identity_count
-        + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
-        + len(_FIXED_REFERENCE_IDENTITIES)
-    )
+    assert source_counts[
+        "NATIVE_BACKFILL_ENGINE"
+    ].source_identity_count == 10 + native_identity_count + len(
+        _OTHER_LOTTERY_LAYOUT_IDENTITIES
+    ) + len(_FIXED_REFERENCE_IDENTITIES) + len(ledger_specs())
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
@@ -301,7 +308,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         LotteryType.POWER_LOTTO: 34 + 16 + 7,
     }
     assert executable_by_lottery == {
-        LotteryType.BIG_LOTTO: 139 + native_identity_count + 4,
+        LotteryType.BIG_LOTTO: 139 + native_identity_count + 4 + len(ledger_specs()),
         LotteryType.DAILY_539: 62 + 35 + 3,
         LotteryType.POWER_LOTTO: 23 + 16 + 7,
     }
@@ -343,8 +350,9 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _OTHER_LOTTERY_LAYOUT_IDENTITIES
             | _FIXED_REFERENCE_IDENTITIES
         )
-        + 4,
-        ReplayDataStatus.ARTIFACT_ONLY: 135,
+        + 4
+        + len(ledger_specs()),
+        ReplayDataStatus.ARTIFACT_ONLY: 135 - len(ledger_specs()),
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75
         + len(_seed_identity_tuples())
@@ -356,8 +364,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
                 "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
                 "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
             }
-            )
-            - 1,
+        )
+        - 1,
         ReplayDataStatus.CODE_ONLY: 5,
     }
 
@@ -376,7 +384,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         for item in inventory.items
         if item.replay_data_status is ReplayDataStatus.ARTIFACT_ONLY
     ]
-    assert len(artifact_only) == 135
+    assert len(artifact_only) == 135 - len(ledger_specs())
     assert all(item.historical_data_count == 0 for item in artifact_only)
     assert all(
         item.execution_capability is not ReplayExecutionCapability.EXECUTABLE
@@ -479,9 +487,7 @@ def test_zone_and_unified_successors_each_have_one_executable_inventory_identity
     assert Counter(item.strategy_id for item in rows) == Counter(
         {strategy_id: 1 for strategy_id in _REGISTERED_SUCCESSOR_IDS}
     )
-    assert {
-        (item.lottery_type, item.strategy_id, item.strategy_version) for item in rows
-    } == {
+    assert {(item.lottery_type, item.strategy_id, item.strategy_version) for item in rows} == {
         (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
         *_UNIFIED_SUCCESSOR_IDENTITIES,
     }

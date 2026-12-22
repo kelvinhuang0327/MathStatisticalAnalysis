@@ -21495,6 +21495,28 @@
             "minimum": 0.0,
             "title": "Available Target Count"
           },
+          "earliest_target_draw_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Earliest Target Draw Number"
+          },
+          "latest_target_draw_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Target Draw Number"
+          },
           "native_ticket_count": {
             "anyOf": [
               {

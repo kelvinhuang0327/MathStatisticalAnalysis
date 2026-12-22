@@ -368,6 +368,8 @@ class ReplayBackfillStrategyItemView(BaseModel):
     source_kind: str
     executable: bool
     available_target_count: int = Field(ge=0)
+    earliest_target_draw_number: str | None = None
+    latest_target_draw_number: str | None = None
     native_ticket_count: int | None = None
     training_status: str
     inventory_lifecycle_status: str | None = None
@@ -1283,6 +1285,18 @@ def create_replay_backfill_router(
                         and type(snapshot_target_count) is int
                         else 0
                     ),
+                    "earliest_target_draw_number": (
+                        str(snapshot_inventory_row["earliest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("earliest_target_draw_number") is not None
+                        else None
+                    ),
+                    "latest_target_draw_number": (
+                        str(snapshot_inventory_row["latest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("latest_target_draw_number") is not None
+                        else None
+                    ),
                     "native_ticket_count": item.native_ticket_count,
                     "training_status": (
                         source_row["training_status"] if source_row else _training_status(item)
@@ -1429,6 +1443,18 @@ def create_replay_backfill_router(
                         if selected_snapshot.get("run_id") is not None
                         and type(snapshot_target_count) is int
                         else 0
+                    ),
+                    "earliest_target_draw_number": (
+                        str(snapshot_inventory_row["earliest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("earliest_target_draw_number") is not None
+                        else None
+                    ),
+                    "latest_target_draw_number": (
+                        str(snapshot_inventory_row["latest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("latest_target_draw_number") is not None
+                        else None
                     ),
                     "strategy_source_identity": source_row.get("source_identity"),
                     "executable": False,

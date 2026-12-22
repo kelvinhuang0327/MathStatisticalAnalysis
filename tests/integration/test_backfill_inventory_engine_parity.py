@@ -10,6 +10,7 @@ from lottolab.application.fixed_layout_reference_replay import (
 )
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
@@ -164,6 +165,10 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
     }
+    ledger_identities |= {
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
+        for spec in native_source_specs()
+    }
     assert ledger_identities <= exposed
     assert len(exposed) == (
         211
@@ -232,6 +237,13 @@ def test_execution_identity_covers_native_binding_source(
         "application/historical_replay_adapters.py",
         "application/native_replay_inventory.py",
         "application/selection_ledger_replay.py",
+        "application/native_source_replay.py",
+        "application/legacy_frozen_unified_core.py",
+        "application/legacy_history_native_portfolios.py",
+        "application/legacy_source_native_portfolios_wave24.py",
+        "application/strategy_preserving_20_ticket.py",
+        "strategies/data/l8a1_native_source_manifest_v1.json",
+        *(f"application/{spec.module}.py" for spec in native_source_specs()),
         "application/use_cases/historical_replay_controller.py",
         "application/use_cases/replay_backfill.py",
         "infrastructure/persistence/replay_backfill_store.py",

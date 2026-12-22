@@ -36,6 +36,7 @@ from lottolab.application.historical_replay_adapters import (
     binding_from_p638_spec,
     t539_replay_bindings,
 )
+from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
@@ -724,6 +725,18 @@ def native_strategy_inventory(
                 "source_sha256": cast(
                     SelectionLedgerReplay, binding.implementation
                 ).spec.resource_sha256,
+            }
+        for binding in native_source_bindings():
+            sid = binding.strategy.strategy_id
+            if sid in bindings:
+                raise ValueError(f"duplicate native source strategy id: {sid}")
+            bindings[sid] = binding
+            accounts[sid] = {
+                "status": "EXECUTABLE",
+                "source": "native source producer",
+                "source_sha256": cast(
+                    NativeSourceReplay, binding.implementation
+                ).spec.source_sha256,
             }
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():

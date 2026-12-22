@@ -290,3 +290,21 @@ it('keeps values from duplicate rank columns visible without selecting the first
   expect(captured.items[0].rank).toBe('1 | 2')
   expect(captured.issues).toContainEqual({ code: 'HEADER_CONFLICT', field: 'rank' })
 })
+
+it('omits cohort annotations from duplicate rank columns', async () => {
+  const wrapper = await mountPanel([baseRow()])
+  setRankColumn(wrapper, '排名', '<span>1</span><br><small data-testid="ranking-cohort-size">第 1 名／同組共 2 個策略</small>')
+  const headerRow = wrapper.find('thead tr').element
+  const duplicateHeader = document.createElement('th')
+  duplicateHeader.textContent = '同組排名'
+  headerRow.appendChild(duplicateHeader)
+  wrapper.get('tbody tr').element.insertAdjacentHTML(
+    'beforeend',
+    '<td data-testid="ranking-cell"><span>2</span><br><small data-testid="ranking-cohort-size">第 2 名／同組共 2 個策略</small></td>',
+  )
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items[0].rank).toBe('1 | 2')
+  expect(captured.issues).toContainEqual({ code: 'HEADER_CONFLICT', field: 'rank' })
+})

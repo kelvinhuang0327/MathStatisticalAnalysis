@@ -1,6 +1,6 @@
 # L8A1 selection ledger coverage
 
-The source hashes of the 41 ledger entries were checked against their module constants. Counts below cover targets at or before 115000011 only. Source-program entries are explicitly deferred; their counts and replayability are not established by this audit.
+The source hashes of the 41 ledger entries were checked against their module constants. Counts below cover targets at or before 115000011 only. The L8A4 entries below record the original ledger-only audit; their subsequent decisions and period counts are in [the native source follow-up](l8a1_native_source_followup.md).
 
 For varying ticket counts, the table shows each observed count and its number of available periods.
 
@@ -72,4 +72,4 @@ For varying ticket counts, the table shows each observed count and its number of
 | L8A4 | `tools/backtest_biglotto_5bet_ts3markov.py` | `—` | Not bound: no source module identified | unknown | unknown |
 | L8A4 | `tools/predict_biglotto_triple_strike.py` | `—` | Not bound: no source module identified | unknown | unknown |
 
-The six selection-empty entries are not proof that a source is permanently unreproducible. L8A4 is deferred to a separate PR; the two missing-module cases need source identification.
+The six selection-empty entries are not proof that a source is permanently unreproducible. For the subsequent L8A4 audit and current decisions, see [the native source follow-up](l8a1_native_source_followup.md).

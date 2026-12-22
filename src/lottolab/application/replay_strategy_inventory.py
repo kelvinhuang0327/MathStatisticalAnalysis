@@ -23,6 +23,7 @@ from lottolab.application.historical_replay_adapters import (
     t539_replay_bindings,
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.native_source_replay import NativeSourceReplay
 from lottolab.application.selection_ledger_replay import SelectionLedgerReplay
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
@@ -12993,7 +12994,9 @@ def _native_engine_evidence(
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)
-            if key not in items or isinstance(binding.implementation, SelectionLedgerReplay):
+            if key not in items or isinstance(
+                binding.implementation, (SelectionLedgerReplay, NativeSourceReplay)
+            ):
                 implementation = binding.implementation
                 _add_replay_binding_item(
                     items,
@@ -13012,6 +13015,11 @@ def _native_engine_evidence(
                     ].reconstruction_reason = (
                         "Selection-period frozen ledger with verified causal history."
                     )
+                elif isinstance(binding.implementation, NativeSourceReplay):
+                    items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
+                    items[key].reconstruction_reason = (
+                        "Native source producer runs on strictly prior history."
+                    )
             evidence.append(
                 ReplayStrategyBindingEvidence(
                     lottery_type=lottery_type,
@@ -13023,7 +13031,9 @@ def _native_engine_evidence(
                         f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version}"
                         + (
                             f";fingerprint={strategy.fingerprint}"
-                            if not isinstance(binding.implementation, SelectionLedgerReplay)
+                            if not isinstance(
+                                binding.implementation, (SelectionLedgerReplay, NativeSourceReplay)
+                            )
                             else ""
                         )
                     ),

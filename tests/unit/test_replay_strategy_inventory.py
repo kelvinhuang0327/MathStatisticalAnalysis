@@ -20,6 +20,7 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
@@ -254,7 +255,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     # add eight source rows for three new identities (Zone Momentum was known).
     assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6 + len(
         ledger_specs()
-    )
+    ) + len(native_source_specs())
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
     assert actual_identity_set == preserved_main_identities | added_identities
@@ -274,7 +275,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + native_identity_count
         + 4
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
-        + len(ledger_specs())
+        + (len(ledger_specs()) + len(native_source_specs()))
         + len(_FIXED_REFERENCE_IDENTITIES)
     )
     assert inventory.unresolved_source_count == 10
@@ -287,7 +288,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         "NATIVE_BACKFILL_ENGINE"
     ].source_identity_count == 10 + native_identity_count + len(
         _OTHER_LOTTERY_LAYOUT_IDENTITIES
-    ) + len(_FIXED_REFERENCE_IDENTITIES) + len(ledger_specs())
+    ) + len(_FIXED_REFERENCE_IDENTITIES) + (len(ledger_specs()) + len(native_source_specs()))
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
@@ -321,7 +322,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         LotteryType.POWER_LOTTO: 34 + 16 + 7 + 47,
     }
     assert executable_by_lottery == {
-        LotteryType.BIG_LOTTO: 139 + native_identity_count + 4 + len(ledger_specs()),
+        LotteryType.BIG_LOTTO: 139
+        + native_identity_count
+        + 4
+        + (len(ledger_specs()) + len(native_source_specs())),
         LotteryType.DAILY_539: 62 + 35 + 3,
         LotteryType.POWER_LOTTO: 23 + 16 + 7,
     }
@@ -368,8 +372,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _FIXED_REFERENCE_IDENTITIES
         )
         + 4
-        + len(ledger_specs()),
-        ReplayDataStatus.ARTIFACT_ONLY: 135 - len(ledger_specs()),
+        + (len(ledger_specs()) + len(native_source_specs())),
+        ReplayDataStatus.ARTIFACT_ONLY: 135 - (len(ledger_specs()) + len(native_source_specs())),
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75
         + len(_seed_identity_tuples())
@@ -402,7 +406,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         for item in inventory.items
         if item.replay_data_status is ReplayDataStatus.ARTIFACT_ONLY
     ]
-    assert len(artifact_only) == 135 - len(ledger_specs())
+    assert len(artifact_only) == 135 - (len(ledger_specs()) + len(native_source_specs()))
     assert all(item.historical_data_count == 0 for item in artifact_only)
     assert all(
         item.execution_capability is not ReplayExecutionCapability.EXECUTABLE

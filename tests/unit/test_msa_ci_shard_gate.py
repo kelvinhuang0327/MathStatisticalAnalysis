@@ -391,6 +391,25 @@ def test_job_log_reader_exhausts_retries_and_fails_closed(
     assert calls == gate.LOG_READ_ATTEMPTS
 
 
+def test_job_log_reader_sanitizes_non_transient_error_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(_command: list[str]) -> gate.subprocess.CompletedProcess[str]:
+        return gate.subprocess.CompletedProcess(
+            [], 1, "", "gh: access denied (https://example.test/logs?token=secret)"
+        )
+
+    monkeypatch.setattr(gate, "_run", fake_run)
+
+    log_text, error = gate.read_job_log("owner/repository", 123)
+
+    assert log_text is None
+    assert error is not None
+    assert "access denied" in error
+    assert "<url>" in error
+    assert "secret" not in error
+
+
 def test_pytest_count_plugin_emits_collected_node_set_fingerprint(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

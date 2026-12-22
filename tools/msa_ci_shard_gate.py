@@ -457,10 +457,26 @@ def _log_read_error(result: subprocess.CompletedProcess[str]) -> tuple[str, bool
         return f"http_{status}", status in (404, 408, 429) or 500 <= status < 600
     if any(
         marker in detail
-        for marker in ("timed out", "timeout", "connection reset", "temporarily unavailable")
+        for marker in (
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "failed to connect",
+            "temporarily unavailable",
+            "temporary failure",
+            "network is unreachable",
+            "could not resolve host",
+            "unable to resolve host",
+        )
     ):
         return "transient_network_error", True
-    return f"gh_exit_{result.returncode}", False
+    raw_detail = result.stderr.strip() or result.stdout.strip()
+    raw_detail = re.sub(r"https?://[^\s)]+", "<url>", raw_detail)
+    safe_detail = re.sub(r"\s+", " ", raw_detail).strip()
+    safe_detail = re.sub(r"[^A-Za-z0-9_.:/ <>-]", "?", safe_detail)[:120]
+    suffix = f"_{safe_detail}" if safe_detail else "_no_error_text"
+    return f"gh_exit_{result.returncode}{suffix}", False
 
 
 def read_job_log(repo: str, job_id: int) -> tuple[str | None, str | None]:

@@ -14,6 +14,14 @@ _TOP_FILES = 10
 _PREFIX = "MSA_BACKEND_TEST_DURATION_JSON="
 
 
+def _missing_phases_are_complete(missing_phase_count: int, reasons: dict[str, int]) -> bool:
+    return (
+        missing_phase_count == sum(reasons.values())
+        and reasons["setup_failed_call_missing"] == 0
+        and reasons["unexplained"] == 0
+    )
+
+
 @dataclass(frozen=True)
 class TimingEvent:
     """One report timing; node IDs are held only in memory and never emitted."""
@@ -175,7 +183,10 @@ def build_summary(
                 "missing_phase_count": raw_row["missing_phase_count"],
                 "missing_phase_counts_by_phase": raw_row["missing_phase_counts_by_phase"],
                 "missing_phase_reason_counts": raw_row["missing_phase_reason_counts"],
-                "complete": raw_row["missing_phase_count"] == 0,
+                "complete": _missing_phases_are_complete(
+                    int(raw_row["missing_phase_count"]),
+                    cast(dict[str, int], raw_row["missing_phase_reason_counts"]),
+                ),
             }
         )
     rows.sort(
@@ -201,7 +212,7 @@ def build_summary(
     complete = (
         bool(events)
         and exit_code == 0
-        and missing_phase_count == 0
+        and _missing_phases_are_complete(missing_phase_count, missing_phase_reason_counts)
         and invalid_report_count == 0
         and unknown_file_report_count == 0
     )

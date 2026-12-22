@@ -380,10 +380,12 @@ it('shows read-only reliability columns without changing the server rank order',
   const items = [
     { ...base, strategy_id: 'first', successes: 6, rate: 0.06, delta: 0.03, predictive_gain: 0.03, rank: 1,
       predictive_gain_ci_low: -0.0077, predictive_gain_ci_high: 0.096, predictive_gain_p_value: 0.08,
-      predictive_gain_p_holm: 0.16, predictive_gain_shrunk: 0, minimum_detectable_gain: 0.0425 },
+      predictive_gain_p_holm: 0.08, comparison_p_holm: 0.16, predictive_gain_shrunk: 0,
+      minimum_detectable_gain: 0.0425, comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 1 },
     { ...base, strategy_id: 'second', successes: 3, rate: 0.03, delta: 0, predictive_gain: 0, rank: 2,
       predictive_gain_ci_low: null, predictive_gain_ci_high: null, predictive_gain_p_value: null,
-      predictive_gain_p_holm: null, predictive_gain_shrunk: null, minimum_detectable_gain: null },
+      predictive_gain_p_holm: null, predictive_gain_shrunk: null, minimum_detectable_gain: null,
+      comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 2 },
   ]
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
 
@@ -391,10 +393,11 @@ it('shows read-only reliability columns without changing the server rank order',
   await flushPromises()
 
   expect(wrapper.get('thead').text()).toContain('預測增益 95% 區間')
-  expect(wrapper.get('thead').text()).toContain('p 值 / Holm 校正')
+  expect(wrapper.get('thead').text()).toContain('p 值 / 組內 Holm 校正')
   expect(wrapper.get('thead').text()).toContain('收縮後預測增益')
   const rows = wrapper.findAll('tbody tr')
-  expect(rows.map(row => row.get('[data-testid="ranking-cell"] span').text())).toEqual(['1', '2'])
+  expect(rows.map(row => row.get('[data-testid="comparison-rank"]').text()))
+    .toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
   expect(rows[0]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['-0.77 pp ~ 9.60 pp', '0.0800 / 0.1600', '0.00 pp'])
   expect(rows[1]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN / UNKNOWN', 'UNKNOWN'])
   expect(wrapper.get('thead').text()).toContain('最小可偵測增益')
@@ -649,103 +652,164 @@ it('hides the original toggle when no row has a structural version', async () =>
   expect(wrapper.findAll('tbody tr')).toHaveLength(1)
 })
 
-it('labels 275 singleton rank-one rows without presenting them as global winners', async () => {
-  const targetIds = Array.from({ length: 750 }, (_, index) => `draw-${index}`)
-  const items = Array.from({ length: 275 }, (_, index) => ({
-    strategy_id: `strategy-${index}`,
-    strategy_name: `Strategy ${index}`,
-    registered: true,
-    strategy_version: 'v1',
-    execution_version: 'exec-v1',
-    dataset_identity: 'dataset-v1',
-    run_id: `run-${index}`,
-    scope_status: 'MANIFEST',
-    missing_target_evidence: 0,
-    conflicting_target_evidence: 0,
-    ticket_count: 5,
-    target_ids: targetIds,
-    start_date: '2025-01-01',
-    end_date: '2026-01-01',
-    successes: 50,
-    evaluated: 750,
-    missing: 0,
-    unknown: 0,
-    rate: 50 / 750,
-    baseline: .1,
-    delta: 50 / 750 - .1,
-    rank: 1,
-  }))
-  const family_verdict = {
-    verdict: 'LAYOUT_ONLY', alpha: .05, ranked: 275, layout_above_random: 0,
-    tested: 275, holm_significant: 0, bh_significant: 0, best: null,
+function comparisonRow(strategy_id: string, overrides: Record<string, unknown> = {}) {
+  return {
+    strategy_id, strategy_name: strategy_id, registered: true, strategy_version: 'v1',
+    execution_version: 'exec-v1', dataset_identity: `dataset-${strategy_id}`, run_id: `run-${strategy_id}`,
+    scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 5,
+    target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 10, evaluated: 100,
+    missing: 0, unknown: 0, failed_count: 0, not_eligible_count: 0, rate: 0.1, baseline: 0.08,
+    delta: 0.02, exact_expectation: 0.09, structural_gain: 0.01, predictive_gain: 0.01,
+    predictive_gain_p_value: 0.04, predictive_gain_p_holm: 0.04, unknown_reason: null, rank: 1,
+    comparison_rank: null, comparison_group_id: null, comparison_group_size: null,
+    comparison_p_holm: null, comparison_note: null, ...overrides,
   }
-  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items, family_verdict }) } as Response)))
+}
 
+async function mountRows(items: unknown[], extra: Record<string, unknown> = {}) {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items, ...extra }) } as Response)))
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
+  return wrapper
+}
+
+const rankTexts = (wrapper: ReturnType<typeof mount>) =>
+  wrapper.findAll('[data-testid="comparison-rank"]').map(cell => cell.text())
+
+it('shows a multi-row group in comparison order with both gains and the group Holm value', async () => {
+  const group = { comparison_group_id: 'g', comparison_group_size: 3 }
+  const wrapper = await mountRows([
+    comparisonRow('third', { ...group, comparison_rank: 3, comparison_p_holm: 0.3 }),
+    comparisonRow('first', { ...group, comparison_rank: 1, comparison_p_holm: 0.12,
+      structural_gain: 0.02, predictive_gain: -0.005 }),
+    comparisonRow('second', { ...group, comparison_rank: 2, comparison_p_holm: 0.2 }),
+  ])
 
   expect(wrapper.get('thead th').text()).toBe('同組排名')
-  expect(wrapper.get('[data-testid="ranking-rank-scope-note"]').text()).toContain('第一名只表示該組唯一一列')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(275)
-  expect(wrapper.findAll('[data-testid="ranking-cohort-size"]').every(cell => cell.text() === '單一策略，無同組比較')).toBe(true)
-  const rankingCellStyle = (wrapper.get('[data-testid="ranking-cell"]').element as HTMLElement).style
-  const rankingHeaderStyle = (wrapper.get('thead th').element as HTMLElement).style
-  expect(rankingCellStyle.whiteSpace).toBe('nowrap')
-  expect(rankingCellStyle.overflowWrap).toBe('normal')
-  expect(rankingHeaderStyle.whiteSpace).toBe('nowrap')
-  expect(wrapper.findAll('tbody tr').every(row => row.get('[data-testid="ranking-cell"] span').text() === '1')).toBe(true)
-  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 275 組；可檢定 275 組')
-  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('沒有預測增益通過全頁 Holm')
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 3 個', '第 2 名／共 3 個', '第 3 名／共 3 個'])
+  const first = wrapper.findAll('tbody tr')[0]
+  expect(first.findAll('td')[1].text()).toContain('(first)')
+  expect(first.get('[data-testid="comparison-gains"]').text()).toBe('結構 2.00 pp／預測 -0.50 pp')
+  expect(first.findAll('td')[20].text()).toBe('0.0400 / 0.1200')
+  const note = wrapper.get('[data-testid="ranking-rank-scope-note"]').text()
+  expect(note).toContain('不分 Run')
+  expect(note).toContain('不代表策略有效')
 })
 
-it('counts only matching ranked cohorts and keeps unknown, no-ticket, and zero-rate rows distinct', async () => {
-  const targetIds = Array.from({ length: 750 }, (_, index) => `draw-${index}`)
-  const base = {
-    strategy_name: 'Strategy', registered: true, strategy_version: 'v1', execution_version: 'exec-v1',
-    dataset_identity: 'dataset-v1', run_id: 'same-run', scope_status: 'MANIFEST',
-    missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 5, target_ids: targetIds,
-    start_date: '2025-01-01', end_date: '2026-01-01', evaluated: 750, missing: 0, unknown: 0,
-    baseline: .1, delta: 0, unknown_reason: null,
-  }
-  const items = [
-    { ...base, strategy_id: 'first', successes: 10, rate: .2, rank: 1 },
-    { ...base, strategy_id: 'second', successes: 5, rate: .1, rank: 2, target_ids: ['warmup-only', ...targetIds], warmup_excluded_count: 1 },
-    { ...base, strategy_id: 'zero-rate', successes: 0, rate: 0, rank: 3 },
-    { ...base, strategy_id: 'different-run', run_id: 'other-run', successes: 20, rate: .3, rank: 1 },
-    { ...base, strategy_id: 'unknown-targets', target_ids: [], unknown: 1, rate: null, rank: 1, unknown_reason: '期別來源 UNKNOWN' },
-    { ...base, strategy_id: 'no-ticket', ticket_count: null, successes: 0, evaluated: 0, missing: 1, rate: null, rank: null },
-    { ...base, strategy_id: 'source-unknown', scope_status: 'OUTSIDE_MANIFEST', ticket_count: null, successes: 0, evaluated: 0, rate: null, rank: null, unknown_reason: 'SOURCE_UNKNOWN' },
-  ]
-  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
+it('never shows rank one for single-row groups, even for 275 of them', async () => {
+  const items = Array.from({ length: 275 }, (_, index) => comparisonRow(`strategy-${index}`, {
+    comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP',
+  }))
+  const wrapper = await mountRows(items)
+
+  expect(wrapper.findAll('tbody tr')).toHaveLength(275)
+  expect(rankTexts(wrapper).every(text => text === '無法比較')).toBe(true)
+  expect(wrapper.get('tbody').text()).not.toContain('第 1 名')
+  expect(wrapper.get('[data-testid="comparison-note"]').text()).toBe('組內只有一列')
+  const rankingCellStyle = (wrapper.get('[data-testid="ranking-cell"]').element as HTMLElement).style
+  expect(rankingCellStyle.whiteSpace).toBe('nowrap')
+  expect(rankingCellStyle.overflowWrap).toBe('normal')
+})
+
+it('leaves an excluded row unranked after the compared rows and explains a draw mismatch', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('excluded', { rank: null, rate: null, comparison_note: 'NOT_RANKED',
+      unknown_reason: '期別來源 UNKNOWN' }),
+    comparisonRow('apart', { comparison_group_size: 1, comparison_note: 'DRAW_EVIDENCE_MISMATCH' }),
+    comparisonRow('b', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 2 }),
+    comparisonRow('a', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 1 }),
+  ])
+
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個', '無法比較', '未排名'])
+  expect(wrapper.findAll('[data-testid="comparison-note"]').map(cell => cell.text()))
+    .toEqual(['同注數同期別另有開獎依據不同的列，未併組'])
+  expect(wrapper.findAll('tbody tr')[3].text()).toContain('期別來源 UNKNOWN')
+})
+
+it('keeps the server tie-break order for equal rates and structural gains', async () => {
+  const group = { comparison_group_id: 'g', comparison_group_size: 2 }
+  const wrapper = await mountRows([
+    comparisonRow('z-tied', { ...group, comparison_rank: 2 }),
+    comparisonRow('a-tied', { ...group, comparison_rank: 1 }),
+  ])
+
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
+  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[1].text().split(' ')[0]))
+    .toEqual(['a-tied', 'z-tied'])
+})
+
+it('ranks a row without a p-value and shows its corrected value as UNKNOWN', async () => {
+  const group = { comparison_group_id: 'g', comparison_group_size: 2 }
+  const wrapper = await mountRows([
+    comparisonRow('no-p', { ...group, comparison_rank: 1, predictive_gain_p_value: null,
+      predictive_gain_p_holm: null }),
+    comparisonRow('with-p', { ...group, comparison_rank: 2, comparison_p_holm: 0.04 }),
+  ])
+
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
+  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[20].text()))
+    .toEqual(['UNKNOWN / UNKNOWN', '0.0400 / 0.0400'])
+})
+
+it('shows duplicate strategy rows as incomparable and outside the Holm group', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [
+      comparisonRow('same-strategy', { comparison_group_id: null, comparison_rank: null,
+        comparison_group_size: 1, comparison_note: 'DUPLICATE_STRATEGY', run_id: 'duplicate-a' }),
+      comparisonRow('same-strategy', { comparison_group_id: null, comparison_rank: null,
+        comparison_group_size: 1, comparison_note: 'DUPLICATE_STRATEGY', run_id: 'duplicate-b' }),
+    ] }) } as Response)))
 
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-
-  const rowFor = (id: string) => wrapper.findAll('tbody tr').find(row => row.text().includes(`(${id})`))!
-  expect(rowFor('first').get('[data-testid="ranking-cohort-size"]').text()).toBe('第 1 名／同組共 3 個策略')
-  expect(rowFor('second').get('[data-testid="ranking-cohort-size"]').text()).toBe('第 2 名／同組共 3 個策略')
-  expect(rowFor('zero-rate').get('[data-testid="ranking-cohort-size"]').text()).toBe('第 3 名／同組共 3 個策略')
-  expect(rowFor('zero-rate').findAll('td')[13]?.text()).toBe('0.00%')
-  expect(rowFor('different-run').get('[data-testid="ranking-cohort-size"]').text()).toBe('單一策略，無同組比較')
-  expect(rowFor('unknown-targets').get('[data-testid="ranking-cohort-size"]').text()).toBe('第 1 名；比較組未知')
-  expect(rowFor('unknown-targets').text()).toContain('期別來源 UNKNOWN')
-  expect(rowFor('no-ticket').get('[data-testid="ranking-cohort-size"]').text()).toBe('未排名')
-  expect(rowFor('no-ticket').text()).toContain('UNKNOWN')
-  expect(rowFor('source-unknown').get('[data-testid="ranking-cohort-size"]').text()).toBe('未排名')
-  expect(rowFor('source-unknown').text()).toContain('SOURCE_UNKNOWN')
+  expect(rankTexts(wrapper)).toEqual(['無法比較', '無法比較'])
+  expect(wrapper.findAll('[data-testid="comparison-note"]').map(cell => cell.text()))
+    .toEqual([
+      '同策略有多列，為避免重複計算未比較',
+      '同策略有多列，為避免重複計算未比較',
+    ])
+  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[20]?.text()))
+    .toEqual(['0.0400 / UNKNOWN', '0.0400 / UNKNOWN'])
 })
 
-it('keeps a significant full-family verdict distinct from a singleton rank', async () => {
-  const item = { strategy_id: 's', strategy_name: 'Strategy', registered: true, strategy_version: 'v1', execution_version: 'e', dataset_identity: 'd', run_id: 'r', scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 5, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 1, missing: 0, unknown: 0, rate: 1, baseline: .1, delta: .9, rank: 1, unknown_reason: null }
+it('keeps the same strategy in FULL and RECENT_750 in separate single-row results', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    const selectedWindow = url.includes('window=RECENT_750') ? 'RECENT_750' : 'FULL'
+    return { ok: true, json: async () => ({ items: [comparisonRow('same-strategy', {
+      run_id: `run-${selectedWindow}`, comparison_group_id: null, comparison_rank: null,
+      comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP',
+    })] }) } as Response
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  const window = wrapper.get('[data-testid="official-window"]')
+  await window.setValue('FULL')
+  await flushPromises()
+  expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=FULL')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankTexts(wrapper)).toEqual(['無法比較'])
+
+  await window.setValue('RECENT_750')
+  await flushPromises()
+  expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=RECENT_750')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankTexts(wrapper)).toEqual(['無法比較'])
+  expect(wrapper.get('tbody').text()).not.toContain('第 1 名')
+})
+
+it('keeps a significant full-family verdict distinct from a single-row group', async () => {
   const family_verdict = {
     verdict: 'PREDICTION_SIGNIFICANT', alpha: .05, ranked: 20, layout_above_random: 3,
     tested: 18, holm_significant: 1, bh_significant: 2,
     best: { strategy_id: 's', strategy_name: 'Strategy', ticket_count: 5, predictive_gain: .2, p_value: .001, p_holm: .02 },
   }
-  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items: [item], family_verdict }) } as Response)))
-  const wrapper = mount(OfficialRankingPanel)
-  await flushPromises()
-  expect(wrapper.get('[data-testid="ranking-cohort-size"]').text()).toBe('單一策略，無同組比較')
+  const wrapper = await mountRows(
+    [comparisonRow('s', { comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP' })],
+    { family_verdict },
+  )
+
+  expect(rankTexts(wrapper)).toEqual(['無法比較'])
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 20 組；可檢定 18 組')
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('1 組觀測成功率高於各自的精確結構期望，並通過全頁 Holm')
 })

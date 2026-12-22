@@ -279,6 +279,31 @@ describe('explicit read-only ranking preview', () => {
     }
   })
 
+  it('accepts comparison fields and rejects ranks that no group can hold', async () => {
+    const respond = (overrides: Record<string, unknown>) => (async () => ({
+      ok: true,
+      json: async () => payload({ items: [row(overrides)] }),
+    })) as unknown as typeof fetch
+
+    for (const accepted of [
+      { comparison_rank: 2, comparison_group_size: 3, comparison_group_id: 'g', comparison_p_holm: 0.2 },
+      { comparison_rank: null, comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP' },
+    ]) {
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, respond(accepted))).resolves.toBeTruthy()
+    }
+    for (const rejected of [
+      { comparison_rank: 1, comparison_group_size: 1 },
+      { comparison_rank: 4, comparison_group_size: 3 },
+      { comparison_rank: 1 },
+      { comparison_group_size: 0 },
+      { comparison_p_holm: 1.5 },
+      { comparison_note: 'ANYTHING' },
+    ]) {
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, respond(rejected)))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+    }
+  })
+
   it('surfaces HTTP and network errors without falling back to a write-capable route', async () => {
     const http = vi.fn<typeof fetch>().mockResolvedValue(response({}, 503))
     await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, http))

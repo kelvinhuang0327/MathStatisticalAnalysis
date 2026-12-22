@@ -8,7 +8,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES, SELECTION_PARENTS
+from tests.fixtures.biglotto_layout import (
+    LAYOUT_IDENTITIES,
+    LEDGER_LAYOUT_PARENTS,
+    SELECTION_PARENTS,
+)
 from tools import msa_regen_snapshots as regen
 
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
@@ -123,7 +127,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         and row["backfill_runnable"] and row["strategy_version"].endswith("+layout_v1")
     } == {
         (f"{sid}_layout", f"{parent.strategy_version}+layout_v1"): parent.native_ticket_count
-        for sid, parent in SELECTION_PARENTS.items()
+        for sid, parent in (SELECTION_PARENTS | LEDGER_LAYOUT_PARENTS).items()
     }
     assert len(eh5_ids) == 5
     # Totals live in a snapshot so a catalog change needs one command, not hand edits.

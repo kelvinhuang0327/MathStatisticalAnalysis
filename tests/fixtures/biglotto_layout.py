@@ -1,5 +1,6 @@
 """Frozen parent IDs, ticket counts and minimum histories for layout replay v1."""
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.domain.draws import LotteryType
 
@@ -17,6 +18,13 @@ SELECTION_PARENTS = {
     for binding in native_strategy_inventory(LotteryType.BIG_LOTTO)[0]
     if not binding.strategy.strategy_id.endswith("_layout")
     and 1 <= binding.strategy.native_ticket_count <= 10
+}
+LEDGER_LAYOUT_PARENTS = {
+    binding.strategy.strategy_id: binding.strategy
+    for binding in native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )[0]
+    if binding.strategy.strategy_id in LEDGER_LAYOUT_PARENT_IDS
 }
 LAYOUT_IDENTITIES = {
     (f"{sid}_layout", "v1") for sid, (k, _) in LAYOUT_PARENTS.items() if k > 10

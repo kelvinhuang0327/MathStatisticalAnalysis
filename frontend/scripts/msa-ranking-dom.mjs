@@ -331,7 +331,7 @@ export function captureOfficialRankingDom(request) {
     for (const field of metrics) {
       if (field === 'rank' && duplicateHeaderIndexes.rank) {
         item[field] = duplicateHeaderIndexes.rank
-          .map(index => cellText(cells[index]) || '(empty)')
+          .map(index => rankCellText(cells[index], rowIndex) || '(empty)')
           .join(' | ')
       } else if (field === 'rank' && columns.rank !== undefined) {
         item[field] = rankCellText(cellFor(field), rowIndex)

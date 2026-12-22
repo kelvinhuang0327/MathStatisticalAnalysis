@@ -332,6 +332,14 @@ def test_gh_job_log_columns_are_removed_before_evidence_parsing() -> None:
     )
 
 
+def test_rest_job_log_lines_are_preserved_for_evidence_parsing() -> None:
+    raw_log = "2026-12-22T03:21:23.000Z MSA_SHARD_WRAPPER_JSON={}"
+
+    normalized = gate.normalize_gh_run_log(raw_log, "backend-shard-1")
+
+    assert normalized == raw_log
+
+
 def test_pytest_count_plugin_emits_collected_node_set_fingerprint(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

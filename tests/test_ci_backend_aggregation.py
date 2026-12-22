@@ -55,7 +55,7 @@ def test_backend_shard_gate_reads_only_current_run_logs_and_stays_read_only() ->
     assert "run: python3 -B tools/msa_ci_shard_gate.py" in backend_job
     assert "EXPECTED_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in backend_job
     assert "attempts/{run_attempt}/jobs?per_page=100" in gate_source
-    assert '"--attempt"' in gate_source
+    assert 'actions/jobs/{job_id}/logs' in gate_source
     assert "analyze_job_log(log_text, metadata)" in gate_source
     assert "permissions:\n      actions: write" not in backend_job
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")

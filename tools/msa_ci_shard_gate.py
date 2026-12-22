@@ -499,16 +499,8 @@ def main() -> int:
         log = _run(
             [
                 "gh",
-                "run",
-                "view",
-                str(run_id),
-                "--attempt",
-                str(run_attempt),
-                "--job",
-                str(job_id),
-                "--log",
-                "--repo",
-                repo,
+                "api",
+                f"repos/{repo}/actions/jobs/{job_id}/logs",
             ]
         )
         if log.returncode != 0 or not log.stdout:

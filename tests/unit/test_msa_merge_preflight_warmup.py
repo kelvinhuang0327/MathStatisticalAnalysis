@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+import tracemalloc
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tools import msa_merge_preflight as merge_preflight
 from tools.msa_merge_preflight import (
     ACCEPT_ACTIVATED_HOLDS_FLAG,
     ActivatedHold,
@@ -32,6 +35,10 @@ pytestmark = pytest.mark.synthetic
 
 HOLD: ActivatedHold = ("BIG_LOTTO", "strat_a", "v1", "exec-2")
 OTHER_HOLD: ActivatedHold = ("BIG_LOTTO", "strat_b", "v1", "exec-3")
+
+
+def _private_merge_helper(name: str) -> Any:
+    return getattr(merge_preflight, name)
 
 
 def _create_stage_db(path: Path | str) -> sqlite3.Connection:
@@ -136,6 +143,370 @@ def _link_run(
         [(run_id, cell_identity) for cell_identity in cell_ids],
     )
     connection.commit()
+
+
+def _legacy_inspect_held_version_evidence(
+    connection: sqlite3.Connection,
+    hold: ActivatedHold,
+    status_diagnostic: HeldVersionDiagnostic,
+) -> HeldVersionEvidenceDiagnostic:
+    """Reference implementation retained to lock down evidence semantics."""
+    try:
+        rows = connection.execute(
+            """
+            SELECT c.cell_identity, c.dataset_identity, c.target_draw_id,
+                   c.execution_status, c.payload_json, rc.run_id, r.manifest_json
+            FROM replay_backfill_cells AS c
+            LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+            LEFT JOIN replay_backfill_runs AS r ON r.run_id = rc.run_id
+            WHERE c.lottery_type = ?
+              AND c.strategy_id = ?
+              AND c.strategy_version = ?
+              AND c.execution_version = ?
+            ORDER BY c.cell_identity, rc.run_id
+            """,
+            hold,
+        ).fetchall()
+    except sqlite3.Error:
+        return _private_merge_helper("_unverified_held_version_evidence")(
+            hold, status_diagnostic.total_cells, "UNSUPPORTED_RUN_LINK_SCHEMA"
+        )
+
+    if not rows:
+        return HeldVersionEvidenceDiagnostic(
+            hold=hold,
+            cell_count=0,
+            dataset_count=0,
+            dataset_fingerprint=None,
+            run_ids=(),
+            missing_run_link_cells=0,
+            multiple_run_link_cells=0,
+            missing_run_rows=0,
+            invalid_target_ids=0,
+            duplicate_numeric_target_ids=0,
+            manifest_binding="UNVERIFIED",
+            roster_target_count=0,
+            same_run_coverage="NO_DATA",
+            status_reason="UNKNOWN",
+            reason_cells=0,
+            unknown_reason_cells=0,
+            evidence_state="UNVERIFIED_NO_DATA",
+        )
+
+    cells: dict[str, tuple[str, str, str, object]] = {}
+    links_by_cell: dict[str, set[str]] = {}
+    manifests_by_run: dict[str, set[str | None]] = {}
+    dataset_identities: set[str] = set()
+    invalid_dataset_identity = False
+    for cell_id, dataset_identity, target_draw_id, status, payload, run_id, manifest_json in rows:
+        identity = str(cell_id)
+        cell = (str(target_draw_id), str(status), str(dataset_identity), payload)
+        existing = cells.get(identity)
+        if existing is not None and existing != cell:
+            return _private_merge_helper("_unverified_held_version_evidence")(
+                hold, status_diagnostic.total_cells, "INCONSISTENT_CELL_ROWS"
+            )
+        cells[identity] = cell
+        if isinstance(dataset_identity, str) and dataset_identity:
+            dataset_identities.add(dataset_identity)
+        else:
+            invalid_dataset_identity = True
+        links = links_by_cell.setdefault(identity, set())
+        if isinstance(run_id, str) and run_id:
+            links.add(run_id)
+            manifests_by_run.setdefault(run_id, set()).add(
+                manifest_json if isinstance(manifest_json, str) else None
+            )
+
+    missing_run_link_cells = sum(1 for links in links_by_cell.values() if not links)
+    multiple_run_link_cells = sum(1 for links in links_by_cell.values() if len(links) > 1)
+    run_ids = tuple(sorted({run_id for links in links_by_cell.values() for run_id in links}))
+    missing_run_rows = sum(
+        1 for manifest_values in manifests_by_run.values() if manifest_values == {None}
+    )
+
+    manifest_conflict = any(len(values) != 1 for values in manifests_by_run.values())
+
+    raw_target_ids = [cell[0] for cell in cells.values()]
+    parse_draw_id = _private_merge_helper("_parse_positive_ascii_draw_id")
+    numeric_target_ids = [parse_draw_id(value) for value in raw_target_ids]
+    invalid_target_ids = sum(1 for value in numeric_target_ids if value is None)
+    valid_target_ids = [value for value in numeric_target_ids if value is not None]
+    duplicate_numeric_target_ids = len(valid_target_ids) - len(set(valid_target_ids))
+
+    reason_cells = 0
+    unknown_reason_cells = 0
+    not_eligible_cells = 0
+    failed_cells = 0
+    for _, status, _, payload in cells.values():
+        if status == "FAILED":
+            failed_cells += 1
+        elif status == "NOT_ELIGIBLE":
+            not_eligible_cells += 1
+            if _private_merge_helper("_trusted_insufficient_history_reason")(payload):
+                reason_cells += 1
+            else:
+                unknown_reason_cells += 1
+    if failed_cells:
+        status_reason = "FAILED_STATUS"
+    elif not_eligible_cells and reason_cells == not_eligible_cells:
+        status_reason = "INSUFFICIENT_HISTORY"
+    elif not_eligible_cells:
+        status_reason = "UNKNOWN"
+    elif cells:
+        status_reason = "NOT_APPLICABLE"
+    else:
+        status_reason = "UNKNOWN"
+
+    manifest_binding = "VERIFIED" if run_ids else "UNVERIFIED"
+    roster_target_count: int | None = None
+    manifest_targets: set[int] | None = None
+    for run_id in run_ids:
+        manifest_values = manifests_by_run.get(run_id, {None})
+        if len(manifest_values) != 1 or missing_run_rows:
+            manifest_binding = "UNVERIFIED"
+            continue
+        manifest_status, targets, roster_count = _private_merge_helper("_manifest_evidence")(
+            next(iter(manifest_values)), run_id, hold, dataset_identities
+        )
+        if manifest_status != "VERIFIED":
+            manifest_binding = manifest_status
+        if len(run_ids) == 1:
+            manifest_targets = targets
+            roster_target_count = roster_count
+
+    dataset_values = sorted(dataset_identities)
+    dataset_fingerprint = (
+        hashlib.sha256("\0".join(dataset_values).encode("utf-8")).hexdigest()[:16]
+        if dataset_values and not invalid_dataset_identity
+        else None
+    )
+    if not run_ids or missing_run_link_cells:
+        same_run_coverage = "MISSING_RUN_LINK"
+    elif multiple_run_link_cells:
+        same_run_coverage = "MULTIPLE_RUN_LINKS"
+    elif len(run_ids) != 1:
+        same_run_coverage = "CROSS_RUN"
+    elif missing_run_rows or manifest_binding == "UNVERIFIED":
+        same_run_coverage = "UNVERIFIED_RUN_MANIFEST"
+    elif manifest_binding == "MISMATCH":
+        same_run_coverage = "RUN_MANIFEST_MISMATCH"
+    elif invalid_dataset_identity or len(dataset_identities) != 1:
+        same_run_coverage = "DATASET_IDENTITY_UNVERIFIED"
+    elif invalid_target_ids:
+        same_run_coverage = "INVALID_TARGET_ID"
+    elif duplicate_numeric_target_ids:
+        same_run_coverage = "DUPLICATE_NUMERIC_TARGET_ID"
+    elif manifest_targets is None:
+        same_run_coverage = "UNVERIFIED_TARGET_ROSTER"
+    elif set(valid_target_ids) != manifest_targets:
+        same_run_coverage = "TARGET_ROSTER_MISMATCH"
+    elif manifest_binding == "VERIFIED":
+        same_run_coverage = "SINGLE_RUN_COMPLETE"
+    else:
+        same_run_coverage = "UNVERIFIED"
+
+    return HeldVersionEvidenceDiagnostic(
+        hold=hold,
+        cell_count=len(cells),
+        dataset_count=len(dataset_identities) if not invalid_dataset_identity else None,
+        dataset_fingerprint=dataset_fingerprint,
+        run_ids=run_ids,
+        missing_run_link_cells=missing_run_link_cells,
+        multiple_run_link_cells=multiple_run_link_cells,
+        missing_run_rows=missing_run_rows,
+        invalid_target_ids=invalid_target_ids,
+        duplicate_numeric_target_ids=duplicate_numeric_target_ids,
+        manifest_binding="UNVERIFIED" if manifest_conflict else manifest_binding,
+        roster_target_count=roster_target_count,
+        same_run_coverage=("UNVERIFIED_RUN_MANIFEST" if manifest_conflict else same_run_coverage),
+        status_reason=status_reason,
+        reason_cells=reason_cells,
+        unknown_reason_cells=unknown_reason_cells,
+        evidence_state=(
+            "RUN_COVERAGE_VERIFIED" if same_run_coverage == "SINGLE_RUN_COMPLETE" else "UNVERIFIED"
+        ),
+    )
+
+def _create_nullable_manifest_stage_db() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        """
+        CREATE TABLE replay_backfill_cells (
+            cell_identity TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT,
+            execution_version TEXT, dataset_identity TEXT, target_draw_id TEXT,
+            target_draw_date TEXT, execution_status TEXT, result_identity TEXT, payload_json TEXT
+        );
+        CREATE TABLE replay_backfill_run_cells (run_id TEXT, cell_identity TEXT);
+        CREATE TABLE replay_backfill_runs (run_id TEXT, manifest_json TEXT, expected_cells INTEGER);
+        """
+    )
+    return connection
+
+
+def _create_stage_db_missing_manifest_column() -> sqlite3.Connection:
+    connection = _create_nullable_manifest_stage_db()
+    connection.execute("DROP TABLE replay_backfill_runs")
+    connection.execute(
+        "CREATE TABLE replay_backfill_runs (run_id TEXT, expected_cells INTEGER)"
+    )
+    return connection
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal_warmup_cell",
+        "missing_run_link",
+        "multiple_run_links",
+        "missing_run_row",
+        "null_manifest",
+        "missing_manifest_column",
+        "same_version_multiple_runs",
+        "no_data",
+    ],
+)
+def test_streaming_evidence_matches_legacy_diagnostic_and_text(case: str) -> None:
+    connection = (
+        _create_stage_db_missing_manifest_column()
+        if case == "missing_manifest_column"
+        else _create_nullable_manifest_stage_db()
+        if case == "null_manifest"
+        else _create_stage_db(":memory:")
+    )
+    try:
+        if case == "normal_warmup_cell":
+            cell_ids = _insert_cells(connection, HOLD, [("101", "NOT_ELIGIBLE")])
+            _link_run(
+                connection,
+                run_id="run-normal",
+                hold=HOLD,
+                cell_ids=cell_ids,
+                target_draw_ids=["101"],
+            )
+        elif case == "missing_run_link":
+            cell_ids = _insert_cells(
+                connection, HOLD, [("101", "NOT_ELIGIBLE"), ("102", "COMPLETE")]
+            )
+            _link_run(
+                connection,
+                run_id="run-partial",
+                hold=HOLD,
+                cell_ids=cell_ids[:1],
+                target_draw_ids=["101", "102"],
+            )
+        elif case == "multiple_run_links":
+            cell_ids = _insert_cells(connection, HOLD, [("101", "COMPLETE")])
+            for run_id in ("run-a", "run-b"):
+                _link_run(
+                    connection,
+                    run_id=run_id,
+                    hold=HOLD,
+                    cell_ids=cell_ids,
+                    target_draw_ids=["101"],
+                )
+        elif case == "missing_run_row":
+            cell_ids = _insert_cells(connection, HOLD, [("101", "COMPLETE")])
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                ("missing-run", cell_ids[0]),
+            )
+            connection.commit()
+        elif case == "null_manifest":
+            cell_ids = _insert_cells(connection, HOLD, [("101", "COMPLETE")])
+            connection.execute(
+                "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) "
+                "VALUES(?,?,?)",
+                ("run-null", None, 1),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                ("run-null", cell_ids[0]),
+            )
+            connection.commit()
+        elif case == "same_version_multiple_runs":
+            cell_ids = _insert_cells(connection, HOLD, [("101", "COMPLETE"), ("102", "FAILED")])
+            for index, cell_id in enumerate(cell_ids):
+                target_draw_id = str(index + 101)
+                _link_run(
+                    connection,
+                    run_id=f"run-{index}",
+                    hold=HOLD,
+                    cell_ids=[cell_id],
+                    target_draw_ids=[target_draw_id],
+                )
+
+        status = inspect_held_version_completeness(connection, HOLD)
+        reference = _legacy_inspect_held_version_evidence(connection, HOLD, status)
+        copied = sqlite3.connect(":memory:")
+        try:
+            connection.backup(copied)
+            actual = inspect_held_version_evidence(copied, HOLD, status)
+        finally:
+            copied.close()
+    finally:
+        connection.close()
+
+    assert actual == reference
+    assert format_held_version_evidence_diagnostics(
+        [actual]
+    ) == format_held_version_evidence_diagnostics([reference])
+    detail_line = (
+        f"HOLD_DETAIL {'|'.join(status.hold)} classification={status.classification} "
+        f"total={status.total_cells} complete={status.complete_cells} "
+        f"leading_warmup={status.leading_not_eligible} "
+        f"nonleading_not_eligible={status.nonleading_not_eligible} "
+        f"failed={status.failed_cells} other={status.other_status_cells}"
+    )
+    assert format_held_version_diagnostics([status]) == [detail_line]
+
+
+def test_evidence_manifest_is_parsed_once_and_memory_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _create_stage_db(":memory:")
+    try:
+        target_ids = [str(index) for index in range(1, 3001)]
+        cell_ids = _insert_cells(
+            connection, HOLD, [(target_id, "COMPLETE") for target_id in target_ids]
+        )
+        _link_run(
+            connection,
+            run_id="run-large-manifest",
+            hold=HOLD,
+            cell_ids=cell_ids,
+            target_draw_ids=target_ids,
+        )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json = manifest_json || ? WHERE run_id = ?",
+            (" " * (2 * 1024 * 1024), "run-large-manifest"),
+        )
+        connection.commit()
+        status = inspect_held_version_completeness(connection, HOLD)
+
+        parse_count = 0
+        original_manifest_evidence = _private_merge_helper("_manifest_evidence")
+
+        def counted_manifest_evidence(*args: Any, **kwargs: Any) -> Any:
+            nonlocal parse_count
+            parse_count += 1
+            return original_manifest_evidence(*args, **kwargs)
+
+        monkeypatch.setattr(
+            merge_preflight, "_manifest_evidence", counted_manifest_evidence
+        )
+        tracemalloc.start()
+        try:
+            evidence = inspect_held_version_evidence(connection, HOLD, status)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    finally:
+        connection.close()
+
+    assert evidence.cell_count == 3000
+    assert parse_count == 1
+    assert peak_bytes < 64 * 1024 * 1024
 
 
 def test_leading_warmup_only_one_cell() -> None:

@@ -202,6 +202,19 @@ export function captureOfficialRankingDom(request) {
       return raw || null
     }
 
+    // The comparison cell states its own rank; gains and notes around it are not the rank.
+    const comparisonNodes = Array.from(cell.querySelectorAll('[data-testid="comparison-rank"]'))
+    if (comparisonNodes.length > 0) {
+      const text = normalize(comparisonNodes[0].textContent)
+      if (comparisonNodes.length !== 1 || !visible(comparisonNodes[0])) return ambiguous()
+      if (text === '無法比較' || text === '無比較資料') return text
+      if (text === '未排名') return '—'
+      const ranked = /^第\s*(\d+)\s*名\s*[／/]\s*共\s*(\d+)\s*個$/.exec(text)
+      return ranked && Number(ranked[2]) >= 2 && Number(ranked[1]) <= Number(ranked[2])
+        ? ranked[1]
+        : ambiguous()
+    }
+
     if (cohortNotes.length === 0) {
       if (contentNodes.length === 1 && contentNodes[0].nodeName === 'SPAN' && rankSpans.length === 1) {
         const value = normalize(rankSpans[0].textContent)

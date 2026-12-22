@@ -4,8 +4,10 @@ import datetime as dt
 import json
 import os
 import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 import pytest
 import tools.msa_space_lease as lease
@@ -87,6 +89,30 @@ def file_snapshot(root: Path) -> dict[str, bytes]:
         for path in sorted(root.rglob("*"))
         if path.is_file()
     }
+
+
+def audit_record(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, object]]:
+    result = lease.main(["audit", "--json", *args])
+    payload = json.loads(capsys.readouterr().out)
+    return result, payload
+
+
+def audit_records(payload: dict[str, object]) -> list[dict[str, object]]:
+    return cast(list[dict[str, object]], payload["records"])
+
+
+def attach_paths(path: Path, paths: list[Path]) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["paths"] = [str(item) for item in paths]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def install_lsof(monkeypatch: pytest.MonkeyPatch, names: list[str]) -> None:
+    def run(sentinel_path: Path) -> subprocess.CompletedProcess[str]:
+        output = "p123\n" + "".join(f"n{name}\n" for name in [*names, str(sentinel_path)])
+        return subprocess.CompletedProcess(["lsof"], 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(lease, "_run_lsof", run)
 
 
 def test_enough_space_creates_lease(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -963,3 +989,214 @@ def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
     assert capsys.readouterr().out == (
         "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
     )
+
+
+def test_audit_active_lease_is_held_and_reports_live_pid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_lease(tmp_path, "active", pid=4321)
+
+    def alive(pid: int, signal: int) -> None:
+        assert (pid, signal) == (4321, 0)
+
+    monkeypatch.setattr(lease.os, "kill", alive)
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 0
+    assert record["state"] == "ACTIVE"
+    assert record["pid_status"] == "PID_ALIVE"
+    assert record["verdict"] == "ACTIVE_HOLD"
+
+
+@pytest.mark.parametrize(
+    ("pid", "pid_status"),
+    [
+        (1111, "PID_ALIVE"),
+        (4321, "PID_EPERM"),
+        (8765, "PID_GONE"),
+        (None, "PID_NONE"),
+        (0, "PID_INVALID"),
+    ],
+)
+def test_audit_classifies_expired_pid_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pid: int | None,
+    pid_status: str,
+) -> None:
+    write_lease(tmp_path, "expired", pid=pid, expires_at="2025-12-31T23:59:59+08:00")
+
+    def kill(process_id: int, signal: int) -> None:
+        if pid_status == "PID_ALIVE":
+            return
+        if pid_status == "PID_EPERM":
+            raise PermissionError(process_id)
+        if pid_status == "PID_GONE":
+            raise ProcessLookupError(process_id)
+        raise AssertionError("unexpected PID probe")
+
+    monkeypatch.setattr(lease.os, "kill", kill)
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert record["pid_status"] == pid_status
+    expected = "EXPIRED_STILL_IN_USE" if pid_status in {"PID_ALIVE", "PID_EPERM"} else "UNKNOWN"
+    if pid_status in {"PID_NONE", "PID_GONE"}:
+        expected = "EXPIRED_NO_TRACKED_PATHS_MANUAL_CHECK"
+    assert record["verdict"] == expected
+    assert result == (1 if expected == "UNKNOWN" else 0)
+
+
+def test_audit_expired_path_with_lsof_match_is_still_in_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "tracked"
+    tracked.mkdir()
+    opened_file = tracked / "open.db"
+    opened_file.write_text("open", encoding="utf-8")
+    lease_path = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    attach_paths(lease_path, [tracked])
+    install_lsof(monkeypatch, [str(opened_file)])
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 0
+    assert record["lsof_coverage"] == "VERIFIED"
+    assert record["open_paths"] == [str(opened_file)]
+    assert record["verdict"] == "EXPIRED_STILL_IN_USE"
+    assert isinstance(record["private_bytes"], int)
+    assert isinstance(record["fallback_files"], int)
+    assert record["fallback_files"] >= 0
+
+
+def test_audit_expired_path_with_verified_empty_lsof_is_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "tracked"
+    tracked.mkdir()
+    lease_path = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    attach_paths(lease_path, [tracked])
+    install_lsof(monkeypatch, [])
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 0
+    assert record["lsof_coverage"] == "VERIFIED"
+    assert record["open_paths"] == []
+    assert record["verdict"] == "EXPIRED_RELEASE_CANDIDATE"
+
+
+def test_audit_lsof_without_sentinel_is_unverified_and_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "tracked"
+    tracked.mkdir()
+    lease_path = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    attach_paths(lease_path, [tracked])
+
+    def missing_sentinel(_: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            ["lsof"], 0, stdout="p123\nn/somewhere-else\n", stderr=""
+        )
+
+    monkeypatch.setattr(lease, "_run_lsof", missing_sentinel)
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 1
+    assert record["lsof_coverage"] == "UNVERIFIED"
+    assert record["verdict"] == "UNKNOWN"
+    assert "lsof output did not include the open sentinel" in cast(list[str], record["errors"])[0]
+
+
+def test_audit_path_read_error_is_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "tracked"
+    tracked.mkdir()
+    lease_path = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    attach_paths(lease_path, [tracked])
+    install_lsof(monkeypatch, [])
+
+    def unreadable(_: list[str]) -> int:
+        raise PermissionError("inaccessible tracked path")
+
+    monkeypatch.setattr(lease, "_allocated_bytes", unreadable)
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 1
+    assert record["verdict"] == "UNKNOWN"
+    assert "path inspection failed" in cast(list[str], record["errors"])[0]
+
+
+def test_audit_expired_apfs_clone_holder_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "tracked"
+    tracked.mkdir()
+    clone = tracked / "database.clone"
+    clone.write_text("clone", encoding="utf-8")
+    Path(f"{clone}.holder.json").write_text("{}", encoding="utf-8")
+    lease_path = write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    attach_paths(lease_path, [tracked])
+    install_lsof(monkeypatch, [])
+
+    result, payload = audit_record(capsys)
+
+    record = audit_records(payload)[0]
+    assert result == 0
+    assert record["apfs_clone_paths"] == [str(clone)]
+    assert record["verdict"] == "EXPIRED_CLONE_PRESENT"
+
+
+def test_audit_duplicate_key_file_is_reported_without_hiding_other_leases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "broken.json").write_text(
+        '{"code":"broken","code":"broken","need_gib":1,"pid":null,'
+        '"created_at":"2025-01-01T00:00:00+08:00",'
+        '"expires_at":"2025-12-31T23:59:59+08:00"}',
+        encoding="utf-8",
+    )
+    write_lease(tmp_path, "good", expires_at="2025-12-31T23:59:59+08:00")
+
+    result, payload = audit_record(capsys)
+
+    records = audit_records(payload)
+    assert result == 1
+    assert [record["verdict"] for record in records] == [
+        "UNKNOWN",
+        "EXPIRED_NO_TRACKED_PATHS_MANUAL_CHECK",
+    ]
+    assert "duplicate JSON key" in cast(str, records[0]["error"])
+
+
+def test_audit_expired_only_json_roundtrip_is_read_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "active")
+    write_lease(tmp_path, "expired", expires_at="2025-12-31T23:59:59+08:00")
+    before = file_snapshot(tmp_path)
+
+    result, payload = audit_record(capsys, "--expired-only")
+    roundtrip = json.loads(json.dumps(payload))
+
+    records = audit_records(roundtrip)
+    assert result == 0
+    assert [record["code"] for record in records] == ["expired"]
+    assert records[0]["paths_status"] == "PATHS_UNSPECIFIED"
+    assert records[0]["verdict"] == "EXPIRED_NO_TRACKED_PATHS_MANUAL_CHECK"
+    assert file_snapshot(tmp_path) == before

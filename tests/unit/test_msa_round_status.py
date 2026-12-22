@@ -266,6 +266,101 @@ def test_data_claim_requires_complete_consistent_owner_and_unique_record(tmp_pat
     assert multiple["claim_status"] == "AMBIGUOUS"
 
 
+@pytest.mark.parametrize(
+    "owner_bytes",
+    [
+        b'{"code":"owner-json","code":"SECRET_OWNER","goal":"fixture goal"}',
+        b'{"code":"SECRET_OWNER","code":"owner-json","goal":"fixture goal"}',
+        b'{"code":"owner-json","co\\u0064e":"SECRET_OWNER","goal":"fixture goal"}',
+        b'{"code":"owner-json","code":"owner-json","goal":"fixture goal"}',
+        b'{"code":"owner-json","meta":{"key":"one","key":"SECRET_OWNER"}}',
+        b"{not-json",
+        b"\xff",
+        b"[]",
+    ],
+)
+def test_invalid_or_ambiguous_owner_json_is_unknown_and_redacted(
+    tmp_path: Path, owner_bytes: bytes
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    owner_path = add_owner(scratch, "20261216", "owner-json")
+    owner_path.write_bytes(owner_bytes)
+    prompt = write_prompt(
+        round_dir,
+        "owner-json.txt",
+        "msa_start owner-json --goal fixture-goal --branch codex/fixture",
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["claim_status"] == "UNKNOWN"
+    owner_record = result["invocations"][0]["owners"][0]
+    assert owner_record["owner"] is None
+    assert owner_record["error"] in {
+        "owner.json is unreadable or invalid",
+        "owner.json is not an object",
+    }
+    assert "SECRET_OWNER" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "result_bytes",
+    [
+        b'{"status":"PASS","status":"SECRET_RESULT"}',
+        b'{"status":"SECRET_RESULT","status":"PASS"}',
+        b'{"sta\\u0074us":"PASS","status":"SECRET_RESULT"}',
+        b'{"status":"PASS","status":"PASS"}',
+        b'{"status":"PASS","details":{"key":"one","key":"SECRET_RESULT"}}',
+        b"{not-json",
+        b"\xff",
+        b"[]",
+    ],
+)
+def test_invalid_or_ambiguous_result_json_does_not_supply_status(
+    tmp_path: Path, result_bytes: bytes
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = scratch / "ambiguous-result-20261216"
+    output.mkdir()
+    (output / "result.json").write_bytes(result_bytes)
+    prompt = write_prompt(
+        round_dir, "ambiguous-result.txt", "msa_start ambiguous-result --goal fixture-goal"
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    folder = result["invocations"][0]["output_folders"][0]
+    assert result["status"] == "OUTPUT_PRESENT"
+    assert folder["status"] is None
+    assert folder["status_source"] is None
+    assert folder["error"] in {
+        "result.json is unreadable or invalid",
+        "result.json has no top-level status field",
+    }
+    assert "SECRET_RESULT" not in json.dumps(result)
+
+
+def test_summary_status_remains_authoritative_when_result_json_is_ambiguous(
+    tmp_path: Path,
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    output = add_output(scratch, "summary-priority", "20261216", "SUMMARY_PASS")
+    (output / "result.json").write_text(
+        '{"status":"PASS","status":"SECRET_RESULT"}', encoding="utf-8"
+    )
+    prompt = write_prompt(
+        round_dir, "summary-priority.txt", "msa_start summary-priority --goal fixture-goal"
+    )
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    folder = result["invocations"][0]["output_folders"][0]
+    assert folder["status"] == "SUMMARY_PASS"
+    assert folder["status_source"] == "summary.md"
+    assert folder.get("error") is None
+    assert "SECRET_RESULT" not in json.dumps(result)
+
+
 def test_branchless_claim_cannot_be_forged_with_a_branch_or_prefix_code(tmp_path: Path) -> None:
     scratch, round_dir = scratch_tree(tmp_path)
     target = scratch / "data-task-20261216"

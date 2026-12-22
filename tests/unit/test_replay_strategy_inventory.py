@@ -121,9 +121,19 @@ _UNIFIED_SUCCESSOR_IDENTITIES = {
         "v1.0",
     ),
 }
+# The DCB rank successor catalog parent. Its derived selection layout is already
+# counted through ``_LAYOUT_IDENTITIES``.
+_DCB_SUCCESSOR_ID = "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
+_DCB_SUCCESSOR_IDENTITIES = {(LotteryType.BIG_LOTTO, _DCB_SUCCESSOR_ID, "v1.0")}
+_DCB_LAYOUT_IDENTITY = (
+    LotteryType.BIG_LOTTO,
+    f"{_DCB_SUCCESSOR_ID}_layout",
+    "v1.0+layout_v1",
+)
 _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
+    _DCB_SUCCESSOR_ID,
 }
 _QUICK_ML_V2_IDENTITIES = {
     (LotteryType.BIG_LOTTO, "research_biglotto__quick_ml_corrected_successor_v2", "v2")
@@ -232,6 +242,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | native_identities
         | eh5_identities
         | _UNIFIED_SUCCESSOR_IDENTITIES
+        | _DCB_SUCCESSOR_IDENTITIES
         | _OTHER_LOTTERY_LAYOUT_IDENTITIES
         | _FIXED_REFERENCE_IDENTITIES
         | l8d1_history_identities
@@ -246,9 +257,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_RANK30_EXCHANGE_IDENTITIES) == 6
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
+    assert len(_LAYOUT_IDENTITIES) == 145 + len(_COVERAGE_IDENTITIES)
     assert native_identity_count == (
-        161
+        162
         + 2 * len(_COVERAGE_IDENTITIES)
         + len(_RANK30_EXCHANGE_IDENTITIES)
         + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
@@ -263,13 +274,15 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + native_identity_count
         + len(eh5_identities)
         + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+        + len(_DCB_SUCCESSOR_IDENTITIES)
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
         + len(_FIXED_REFERENCE_IDENTITIES)
         + len(l8d1_history_identities)
     )
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
-    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6 + len(
+    # The DCB successor parent has two source rows: catalog and adapter code.
+    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6 + 1 + len(
         ledger_specs()
     ) + len(native_source_specs())
     assert inventory.total_unique_strategies == expected_unique_count
@@ -282,7 +295,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         _version_fingerprint_snapshot_sha256(
             inventory,
-                _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities,
+                _FIXED_REFERENCE_IDENTITIES
+                | l8d1_history_identities
+                | _DCB_SUCCESSOR_IDENTITIES
+                | {_DCB_LAYOUT_IDENTITY},
         )
         == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
@@ -290,12 +306,13 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         224
         + native_identity_count
         + 4
+        + len(_DCB_SUCCESSOR_IDENTITIES)
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
         + (len(ledger_specs()) + len(native_source_specs()))
         + len(_FIXED_REFERENCE_IDENTITIES)
     )
     assert inventory.unresolved_source_count == 10
-    assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
+    assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 143
     assert source_counts["B649_RESEARCH_CATALOG"].source_identity_count == 221
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
@@ -305,8 +322,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     ].source_identity_count == 10 + native_identity_count + len(
         _OTHER_LOTTERY_LAYOUT_IDENTITIES
     ) + len(_FIXED_REFERENCE_IDENTITIES) + (len(ledger_specs()) + len(native_source_specs()))
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 112
+    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 113
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
         50 + len(l8d1_history_identities)
     )
@@ -332,6 +349,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             + native_identity_count
             + len(eh5_identities)
             + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+            + len(_DCB_SUCCESSOR_IDENTITIES)
             + 8
         ),
         LotteryType.DAILY_539: 62 + 35 + 3,
@@ -341,6 +359,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         LotteryType.BIG_LOTTO: 139
         + native_identity_count
         + 4
+        + len(_DCB_SUCCESSOR_IDENTITIES)
         + (len(ledger_specs()) + len(native_source_specs())),
         LotteryType.DAILY_539: 62 + 35 + 3,
         LotteryType.POWER_LOTTO: 23 + 16 + 7,
@@ -529,6 +548,7 @@ def test_zone_and_unified_successors_each_have_one_executable_inventory_identity
     assert {(item.lottery_type, item.strategy_id, item.strategy_version) for item in rows} == {
         (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
         *_UNIFIED_SUCCESSOR_IDENTITIES,
+        (LotteryType.BIG_LOTTO, _DCB_SUCCESSOR_ID, "v1.0"),
     }
     assert all(item.execution_capability is ReplayExecutionCapability.EXECUTABLE for item in rows)
 

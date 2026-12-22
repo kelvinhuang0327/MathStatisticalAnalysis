@@ -571,14 +571,19 @@ def _rankable_windows_for_identities(
             return
         run_ids_json = json.dumps(list(batch), ensure_ascii=False, separators=(",", ":"))
         targets_by_run: dict[str, set[tuple[str, str]]] = defaultdict(set)
-        for run_id, lottery, target_draw_id in connection.execute(
-            "SELECT r.run_id,t.lottery_type,t.target_draw_id "
-            "FROM json_each(?) AS requested "
-            "JOIN replay_backfill_runs r ON r.run_id=requested.value "
-            "JOIN replay_backfill_targets t ON t.run_id=r.run_id",
-            (run_ids_json,),
-        ):
-            targets_by_run[str(run_id)].add((str(lottery), str(target_draw_id)))
+        for lottery in sorted(bounds):
+            bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+            if bound is None:
+                continue
+            for run_id, target_draw_id in connection.execute(
+                "SELECT r.run_id,t.target_draw_id "
+                "FROM json_each(?) AS requested "
+                "JOIN replay_backfill_runs r ON r.run_id=requested.value "
+                "JOIN replay_backfill_targets t ON t.run_id=r.run_id "
+                "WHERE t.lottery_type=? AND CAST(t.target_draw_id AS INTEGER) <= ?",
+                (run_ids_json, lottery, bound),
+            ):
+                targets_by_run[str(run_id)].add((lottery, str(target_draw_id)))
         for run_id, cell_identities in batch.items():
             target_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
             complete_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)

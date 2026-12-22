@@ -419,6 +419,7 @@ def _lottery_report(
     exclusions = tuple(item for item in all_exclusions if item.lottery_type == lottery)
 
     bound_identities: set[Identity] = set()
+    bound_versions: dict[str, set[str]] = defaultdict(set)
     seen_binding_ids: set[Identity] = set()
     duplicate_binding_count = 0
     for binding in bindings:
@@ -427,6 +428,7 @@ def _lottery_report(
         if identity in seen_binding_ids:
             duplicate_binding_count += 1
         seen_binding_ids.add(identity)
+        bound_versions[strategy.strategy_id].add(strategy.strategy_version)
         account = accounts.get(strategy.strategy_id)
         if account is not None and account.get("status") == "EXECUTABLE":
             bound_identities.add(identity)
@@ -436,7 +438,13 @@ def _lottery_report(
     already_not_executable_count = 0
     for exclusion in exclusions:
         account = accounts.get(exclusion.strategy_id)
-        if account is None or account.get("strategy_version") != exclusion.strategy_version:
+        # Ledger and native-source accounts carry no version; their binding does.
+        versions = (
+            {account["strategy_version"]}
+            if account is not None and "strategy_version" in account
+            else bound_versions.get(exclusion.strategy_id, set())
+        )
+        if account is None or exclusion.strategy_version not in versions:
             raise ValueError(
                 f"policy exclusion does not match {lottery} native inventory id/version: "
                 f"{exclusion.strategy_id} {exclusion.strategy_version}"

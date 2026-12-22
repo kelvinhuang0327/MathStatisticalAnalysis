@@ -12,7 +12,6 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
-from pathlib import Path
 from typing import Any, cast
 
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
@@ -136,9 +135,12 @@ class SelectionLedgerReplay:
 
 def selection_ledger_bindings() -> tuple[ReplayStrategyBinding, ...]:
     bindings: list[ReplayStrategyBinding] = []
-    code_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     for spec in ledger_specs():
         implementation = SelectionLedgerReplay(spec)
+        # These existing catalog identities had no strategy fingerprint. Keep
+        # that identity stable; the worker execution identity pins this module,
+        # the manifest and every selection resource, and account provenance pins
+        # the resource digest for each strategy.
         strategy = ReplayStrategy(
             strategy_id=spec.strategy_id,
             strategy_name=spec.source_path,
@@ -146,10 +148,6 @@ def selection_ledger_bindings() -> tuple[ReplayStrategyBinding, ...]:
             behavior=ReplayBehavior.DETERMINISTIC,
             native_ticket_count=spec.ticket_count,
             min_history=0,
-            fingerprint=hashlib.sha256(
-                f"{code_digest}|{spec.resource_sha256}|{spec.source_path}|"
-                f"{spec.history_tail}".encode()
-            ).hexdigest(),
         )
         bindings.append(ReplayStrategyBinding(strategy, implementation))
     return tuple(bindings)

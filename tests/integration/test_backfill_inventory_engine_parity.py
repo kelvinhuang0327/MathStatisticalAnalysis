@@ -5,6 +5,9 @@ from pathlib import Path
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.fixed_layout_reference_replay import (
+    fixed_best_known_layout_reference_bindings,
+)
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.other_lottery_layout_replay import (
@@ -142,24 +145,43 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         )
         for b in bindings
     }
+    fixed_layout_references = {
+        (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
+        for binding in fixed_best_known_layout_reference_bindings(lottery)
+    }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
+    assert len(fixed_layout_references) == 10
     assert other_lottery_layouts <= exposed
+    assert fixed_layout_references <= exposed
     assert len(expected_new_identities) == 197
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
     assert len(expected_new_identities & exposed) == 197
     assert len(expected_new_identities & set(engine)) == 197
     ledger_identities = {
-        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
-        for spec in ledger_specs()
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
     }
     assert ledger_identities <= exposed
     assert len(exposed) == (
-        211 + len(expected_new_identities) + len(other_lottery_layouts) + len(ledger_identities)
+        211
+        + len(expected_new_identities)
+        + len(other_lottery_layouts)
+        + len(fixed_layout_references)
+        + len(ledger_identities)
     )
-    assert len(exposed - expected_new_identities - other_lottery_layouts - ledger_identities) == 211
+    assert (
+        len(
+            exposed
+            - expected_new_identities
+            - other_lottery_layouts
+            - fixed_layout_references
+            - ledger_identities
+        )
+        == 211
+    )
     for identity, binding in engine.items():
         row = rows[identity]
         assert row.backfill_native_binding is True
@@ -169,7 +191,12 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         assert any(
             source.identity == identity
             and source.source_kind == "NATIVE_BACKFILL_ENGINE"
-            and f"fingerprint={binding.strategy.fingerprint}" in source.source_locator
+            and (
+                f"fingerprint={binding.strategy.fingerprint}" in source.source_locator
+                if identity not in ledger_identities
+                else binding.strategy.fingerprint is None
+                and "fingerprint=" not in source.source_locator
+            )
             for source in row.backfill_native_binding_sources
         )
 
@@ -204,6 +231,7 @@ def test_execution_identity_covers_native_binding_source(
         "interfaces/cli/replay_backfill.py",
         "application/historical_replay_adapters.py",
         "application/native_replay_inventory.py",
+        "application/selection_ledger_replay.py",
         "application/use_cases/historical_replay_controller.py",
         "application/use_cases/replay_backfill.py",
         "infrastructure/persistence/replay_backfill_store.py",

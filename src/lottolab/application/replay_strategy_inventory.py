@@ -951,9 +951,7 @@ def _add_replay_binding_item(
         ),
         adapter_mapping=adapter_mapping,
         native_ticket_count=(
-            strategy.native_ticket_count
-            if lottery_type is LotteryType.BIG_LOTTO
-            else None
+            strategy.native_ticket_count if lottery_type is LotteryType.BIG_LOTTO else None
         ),
         source_statuses=("UNREGISTERED_REPLAY_ADAPTER",),
     )
@@ -12876,7 +12874,9 @@ def _native_engine_evidence(
                 )
                 if isinstance(binding.implementation, SelectionLedgerReplay):
                     items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
-                    items[key].reconstruction_reason = (
+                    items[
+                        key
+                    ].reconstruction_reason = (
                         "Selection-period frozen ledger with verified causal history."
                     )
             evidence.append(
@@ -12887,8 +12887,12 @@ def _native_engine_evidence(
                     source_kind="NATIVE_BACKFILL_ENGINE",
                     source_locator=(
                         "src/lottolab/application/native_replay_inventory.py"
-                        f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version};"
-                        f"fingerprint={strategy.fingerprint}"
+                        f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version}"
+                        + (
+                            f";fingerprint={strategy.fingerprint}"
+                            if not isinstance(binding.implementation, SelectionLedgerReplay)
+                            else ""
+                        )
                     ),
                 )
             )

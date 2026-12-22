@@ -10,6 +10,7 @@ from lottolab.application import selection_ledger_replay as replay
 from lottolab.application.use_cases.historical_replay_controller import ReplayTypedClosure
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.interfaces.cli.replay_backfill import execution_source_files
 
 
 def _draw(number: str, day: int, numbers: tuple[int, ...]) -> ReplayDraw:
@@ -18,6 +19,16 @@ def _draw(number: str, day: int, numbers: tuple[int, ...]) -> ReplayDraw:
 
 def _selection_bound(_: str) -> int:
     return 115000011
+
+
+def test_execution_identity_covers_selection_code_and_resources() -> None:
+    names = {path.name for path in execution_source_files()}
+    assert "selection_ledger_replay.py" in names
+    assert "l8a1_selection_manifest_v1.json" in names
+    assert all(spec.resource in names for spec in replay.ledger_specs())
+    assert all(
+        binding.strategy.fingerprint is None for binding in replay.selection_ledger_bindings()
+    )
 
 
 def test_selection_ledger_checks_history_and_preserves_ticket_positions(

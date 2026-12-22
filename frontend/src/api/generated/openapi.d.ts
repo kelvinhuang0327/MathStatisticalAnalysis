@@ -4609,6 +4609,11 @@ export interface components {
           "zero_predictive_gain"?: boolean
           "unknown_reason": string | null
           "rank": number | null
+          "comparison_rank"?: number | null
+          "comparison_group_id"?: string | null
+          "comparison_group_size"?: number | null
+          "comparison_p_holm"?: number | null
+          "comparison_note"?: "NOT_RANKED" | "SINGLE_ROW_GROUP" | "DUPLICATE_STRATEGY" | "DRAW_EVIDENCE_MISMATCH" | "DRAW_EVIDENCE_UNVERIFIED" | null
           "ranking_exclusion_reason"?: "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | null
         }
     "OfficialRankingRunDiagnostic": {
@@ -4950,6 +4955,8 @@ export interface components {
           "source_kind": string
           "executable": boolean
           "available_target_count": number
+          "earliest_target_draw_number"?: string | null
+          "latest_target_draw_number"?: string | null
           "native_ticket_count"?: number | null
           "training_status": string
           "inventory_lifecycle_status"?: string | null

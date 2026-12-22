@@ -1760,6 +1760,120 @@ def test_finish_records_outcome_and_releases_parent_immediately(
     assert "WARN=PARENT_DONE" in taken.stdout
 
 
+@pytest.mark.parametrize("form", ["number", "url"])
+def test_finish_pr_result_without_outcome_defaults_to_completed(
+    tmp_path: Path,
+    form: str,
+) -> None:
+    repo = _launcher_repository(tmp_path / "primary")
+    value = "946" if form == "number" else "https://github.com/example/project/pull/946"
+    claimed = _run_guard_from_stdin(repo, "pr-default", "--goal", "pr default target")
+    finished = _run_guard_from_stdin(
+        repo, "--finish", "pr-default", "--result", value
+    )
+    marker_paths = list((repo / ".task-data" / "_scratch").glob("run-guard-*/pr-default/DONE"))
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert finished.returncode == 0, finished.stderr
+    assert len(marker_paths) == 1
+    assert json.loads(marker_paths[0].read_text(encoding="utf-8"))["outcome"] == "COMPLETED"
+
+
+def test_finish_scratch_result_requires_outcome_and_can_be_retried(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "partial-result"
+    artifact.mkdir()
+    claimed = _run_guard("scratch-retry", "--goal", "scratch retry target")
+    missing_outcome = _run_guard(
+        "--finish", "scratch-retry", "--result", str(artifact)
+    )
+    done_path = isolate_guard_root / "scratch-retry" / "DONE"
+
+    assert claimed.returncode == 0
+    assert missing_outcome.returncode == 2
+    assert not done_path.exists()
+    assert "--outcome is required" in missing_outcome.stderr
+    for outcome in ("COMPLETED", "PARTIAL", "BLOCKED", "FAILED"):
+        assert f"--outcome {outcome}" in missing_outcome.stderr
+    retried = _run_guard(
+        "--finish", "scratch-retry", "--result", str(artifact), "--outcome", "PARTIAL"
+    )
+    assert retried.returncode == 0, retried.stderr
+    assert json.loads(done_path.read_text(encoding="utf-8"))["outcome"] == "PARTIAL"
+
+
+@pytest.mark.parametrize(
+    ("result_target", "outcome"),
+    [
+        ("root", None),
+        ("root", "COMPLETED"),
+        ("content", None),
+        ("content", "FAILED"),
+    ],
+)
+def test_finish_rejects_run_guard_result_without_writing_done(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    result_target: str,
+    outcome: str | None,
+) -> None:
+    code = f"guard-result-{result_target}-{outcome or 'default'}"
+    claimed = _run_guard(code, "--goal", "reject run guard result")
+    result = (
+        isolate_guard_root
+        if result_target == "root"
+        else isolate_guard_root / code / "owner.json"
+    )
+    arguments = ["--finish", code, "--result", str(result)]
+    if outcome is not None:
+        arguments.extend(["--outcome", outcome])
+    rejected = _run_guard(*arguments)
+
+    assert claimed.returncode == 0
+    assert rejected.returncode == 2
+    assert "occupied folder is not a task result" in rejected.stderr
+    assert not (isolate_guard_root / code / "DONE").exists()
+    valid_result = tmp_path / "correct-result"
+    valid_result.mkdir()
+    retry_arguments = ["--finish", code, "--result", str(valid_result), "--outcome"]
+    retry_arguments.append(outcome or "PARTIAL")
+    retried = _run_guard(*retry_arguments)
+
+    assert retried.returncode == 0, retried.stderr
+    assert (isolate_guard_root / code / "DONE").is_file()
+
+
+def test_finish_warns_when_branched_task_is_completed_without_pr(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "branch-result"
+    artifact.mkdir()
+    claimed = _run_guard(
+        "branch-no-pr",
+        "--branch",
+        "codex/branch-no-pr",
+        "--goal",
+        "branch without pull request",
+    )
+    finished = _run_guard(
+        "--finish",
+        "branch-no-pr",
+        "--result",
+        str(artifact),
+        "--outcome",
+        "COMPLETED",
+    )
+    marker_path = isolate_guard_root / "branch-no-pr" / "DONE"
+
+    assert claimed.returncode == 0
+    assert finished.returncode == 0, finished.stderr
+    assert "WARN=COMPLETED_WITHOUT_PR" in finished.stdout
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["outcome"] == "COMPLETED"
+
+
 def test_outcome_is_validated_and_only_accepted_with_finish(isolate_guard_root: Path) -> None:
     unknown = _run_guard("--finish", "some-task", "--result", "1", "--outcome", "DONE")
     misplaced = _run_guard("task-a", "--goal", "some target", "--outcome", "BLOCKED")
@@ -2081,7 +2195,10 @@ def test_finish_accepts_each_result_form_when_launched_from_tools(
         "relative_path": ".task-data/_scratch/task-output",
     }[form]
     claimed = _run_guard_from_stdin(repo, "stdin-task", "--goal", "stdin target")
-    finished = _run_guard_from_stdin(repo, "--finish", "stdin-task", "--result", value)
+    arguments = ["--finish", "stdin-task", "--result", value]
+    if form.endswith("path"):
+        arguments.extend(["--outcome", "COMPLETED"])
+    finished = _run_guard_from_stdin(repo, *arguments)
 
     assert claimed.returncode == 0, claimed.stderr
     assert finished.returncode == 0, finished.stderr

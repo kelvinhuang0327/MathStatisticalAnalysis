@@ -129,10 +129,46 @@ def _build_synthetic_database(path: Path) -> None:
         _insert_run(connection, "run-v1-inventory-only", "2026-01-03T00:00:00+00:00")
         _insert_run(connection, "run-v2", "2026-01-04T00:00:00+00:00")
         _insert_run(connection, "run-latest-without-strategy", "2026-01-05T00:00:00+00:00")
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id, manifest_json, expected_cells, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                "run-p638-selection-window",
+                json.dumps(
+                    {
+                        "run_id": "run-p638-selection-window",
+                        "lottery_type": LotteryType.POWER_LOTTO.value,
+                        "target_draw_ids": ["114000065", "114000066"],
+                    }
+                ),
+                2,
+                "2026-01-06T00:00:00+00:00",
+            ),
+        )
 
         for run_id in ("run-v1-old", "run-v1-shared", "run-v1-inventory-only"):
             _insert_inventory(connection, run_id, "v1")
         _insert_inventory(connection, "run-v2", "v2")
+        connection.execute(
+            "INSERT INTO replay_backfill_strategy_inventory("
+            "run_id, lottery_type, strategy_id, strategy_version, display_name, "
+            "lifecycle_status, data_status, source_kind, executable, available_target_count, "
+            "training_status, source_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "run-p638-selection-window",
+                LotteryType.POWER_LOTTO.value,
+                "power_biglotto_asm_3bet",
+                "v0.1-p638-wave5",
+                "Power ASM historical replay",
+                "UNREGISTERED_IDENTIFIED",
+                "HAS_HISTORY",
+                "REPLAY_BACKFILL_IMPORTED_RESULT",
+                0,
+                2,
+                "NOT_TRAINABLE",
+                "synthetic-p638-history",
+            ),
+        )
 
         cells = (
             {
@@ -180,6 +216,30 @@ def _build_synthetic_database(path: Path) -> None:
         _link_cell(connection, "run-v1-old", "cell-second-target-v1")
         _link_cell(connection, "run-v1-shared", "cell-shared-v1")
         _link_cell(connection, "run-v2", "cell-v2")
+        for cell_identity, target_draw_id in (
+            ("cell-p638-selection-end", "114000065"),
+            ("cell-p638-after-selection-end", "114000066"),
+        ):
+            connection.execute(
+                "INSERT INTO replay_backfill_cells("
+                "cell_identity, lottery_type, strategy_id, strategy_version, execution_version, "
+                "dataset_identity, target_draw_id, target_draw_date, execution_status, "
+                "result_identity, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    cell_identity,
+                    LotteryType.POWER_LOTTO.value,
+                    "power_biglotto_asm_3bet",
+                    "v0.1-p638-wave5",
+                    "exec-p638-v1",
+                    "synthetic-p638-history",
+                    target_draw_id,
+                    "2026-01-06" if target_draw_id == "114000065" else "2026-01-13",
+                    "COMPLETE",
+                    f"result-{cell_identity}",
+                    json.dumps({"cell_identity": cell_identity}),
+                ),
+            )
+            _link_cell(connection, "run-p638-selection-window", cell_identity)
 
 
 @pytest.fixture(scope="session")
@@ -277,6 +337,64 @@ def test_strategy_version_filter_empty_result_and_pagination(client: _JsonTestCl
     v2_response = client.get(API_PATH, params=_params(strategy_version="v2"))
     assert v2_response.status_code == 200
     assert [item["run_id"] for item in v2_response.json()["items"]] == ["run-v2"]
+
+    missing_version_response = client.get(API_PATH, params=_params(strategy_version="v999"))
+    assert missing_version_response.status_code == 200
+    assert missing_version_response.json()["total_run_version_matches"] == 0
+
+
+def test_strategy_inventory_api_hides_targets_after_experiment_selection_end(
+    client: _JsonTestClient,
+) -> None:
+    response = client.get(
+        "/api/v1/replay-backfill/strategies",
+        params={
+            "lottery_type": LotteryType.POWER_LOTTO.value,
+            "q": "power_biglotto_asm_3bet",
+            "run_id": "run-p638-selection-window",
+        },
+    )
+
+    assert response.status_code == 200
+    rows = response.json()["items"]
+    matching = [
+        row
+        for row in rows
+        if row["strategy_id"] == "power_biglotto_asm_3bet"
+        and row["strategy_version"] == "v0.1-p638-wave5"
+    ]
+    assert len(matching) == 1
+    assert matching[0]["available_target_count"] == 1, matching[0]
+    assert matching[0]["earliest_target_draw_number"] == "114000065"
+    assert matching[0]["latest_target_draw_number"] == "114000065"
+    assert matching[0]["history_counts"]["persisted_cell_count"] == 1
+
+    runs_response = client.get(
+        API_PATH,
+        params={
+            "lottery_type": LotteryType.POWER_LOTTO.value,
+            "strategy_id": "power_biglotto_asm_3bet",
+            "strategy_version": "v0.1-p638-wave5",
+        },
+    )
+    assert runs_response.status_code == 200
+    run_items = runs_response.json()["items"]
+    assert len(run_items) == 1
+    assert run_items[0]["associated_cell_count"] == 1
+    assert run_items[0]["unique_target_draw_count"] == 1
+    assert run_items[0]["earliest_target_draw_date"] == "2026-01-06"
+    assert run_items[0]["latest_target_draw_date"] == "2026-01-06"
+
+    missing_identity_response = client.get(
+        "/api/v1/replay-backfill/strategies",
+        params={
+            "lottery_type": LotteryType.POWER_LOTTO.value,
+            "q": "missing-power-identity",
+            "run_id": "run-p638-selection-window",
+        },
+    )
+    assert missing_identity_response.status_code == 200
+    assert missing_identity_response.json()["total_count"] == 0
 
     page_one = client.get(API_PATH, params=_params(limit=1))
     assert page_one.status_code == 200
@@ -460,5 +578,10 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "unknown_reason",
         "ranking_exclusion_reason",
         "rank",
+        "comparison_rank",
+        "comparison_group_id",
+        "comparison_group_size",
+        "comparison_p_holm",
+        "comparison_note",
     }
     assert readonly_store.read_only is True

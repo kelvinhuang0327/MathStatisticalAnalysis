@@ -218,6 +218,40 @@ class OfficialRankingRow(BaseModel):
     )
     unknown_reason: str | None
     rank: int | None
+    comparison_rank: int | None = Field(
+        default=None,
+        description=(
+            "Rank among rows with the same ticket count and the same evaluated draws, across "
+            "runs: success rate, then structural gain, then strategy id. Null without a "
+            "comparison."
+        ),
+    )
+    comparison_group_id: str | None = Field(
+        default=None, description="Rows sharing this value were ranked together."
+    )
+    comparison_group_size: int | None = Field(
+        default=None, description="Rows in the comparison group; 1 means nothing to compare with."
+    )
+    comparison_p_holm: float | None = Field(
+        default=None,
+        description=(
+            "Holm-adjusted p-value across the comparison group. A small value does not show "
+            "that a strategy works."
+        ),
+    )
+    comparison_note: (
+        Literal[
+            "NOT_RANKED",
+            "SINGLE_ROW_GROUP",
+            "DUPLICATE_STRATEGY",
+            "DRAW_EVIDENCE_MISMATCH",
+            "DRAW_EVIDENCE_UNVERIFIED",
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Why a row was not compared, or was kept apart from a same-draw row.",
+    )
     ranking_exclusion_reason: Literal["NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"] | None = (
         None
     )
@@ -334,6 +368,8 @@ class ReplayBackfillStrategyItemView(BaseModel):
     source_kind: str
     executable: bool
     available_target_count: int = Field(ge=0)
+    earliest_target_draw_number: str | None = None
+    latest_target_draw_number: str | None = None
     native_ticket_count: int | None = None
     training_status: str
     inventory_lifecycle_status: str | None = None
@@ -1249,6 +1285,18 @@ def create_replay_backfill_router(
                         and type(snapshot_target_count) is int
                         else 0
                     ),
+                    "earliest_target_draw_number": (
+                        str(snapshot_inventory_row["earliest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("earliest_target_draw_number") is not None
+                        else None
+                    ),
+                    "latest_target_draw_number": (
+                        str(snapshot_inventory_row["latest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("latest_target_draw_number") is not None
+                        else None
+                    ),
                     "native_ticket_count": item.native_ticket_count,
                     "training_status": (
                         source_row["training_status"] if source_row else _training_status(item)
@@ -1395,6 +1443,18 @@ def create_replay_backfill_router(
                         if selected_snapshot.get("run_id") is not None
                         and type(snapshot_target_count) is int
                         else 0
+                    ),
+                    "earliest_target_draw_number": (
+                        str(snapshot_inventory_row["earliest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("earliest_target_draw_number") is not None
+                        else None
+                    ),
+                    "latest_target_draw_number": (
+                        str(snapshot_inventory_row["latest_target_draw_number"])
+                        if snapshot_inventory_row is not None
+                        and snapshot_inventory_row.get("latest_target_draw_number") is not None
+                        else None
                     ),
                     "strategy_source_identity": source_row.get("source_identity"),
                     "executable": False,

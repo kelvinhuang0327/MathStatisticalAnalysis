@@ -41,6 +41,7 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
         *ranking.RELIABILITY_FIELDS,
         *disposition_keys,
         *ranking.STRUCTURAL_PAIRING_FIELDS,
+        *ranking.COMPARISON_FIELDS,
     ):
         row.pop(key)
     assert row.pop("ranking_exclusion_reason") is None

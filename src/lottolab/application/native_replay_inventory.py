@@ -38,6 +38,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
+from lottolab.application.selection_ledger_replay import selection_ledger_bindings
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
@@ -699,6 +700,12 @@ def native_strategy_inventory(
             }
     if lottery_type is LotteryType.BIG_LOTTO:
         _add_selection_layouts(bindings, accounts)
+        for binding in selection_ledger_bindings():
+            sid = binding.strategy.strategy_id
+            if sid in bindings:
+                raise ValueError(f"duplicate selection ledger strategy id: {sid}")
+            bindings[sid] = binding
+            accounts[sid] = {"status": "EXECUTABLE", "source": "selection ledger"}
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)

@@ -12,6 +12,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.application.selection_ledger_replay import ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
@@ -150,8 +151,15 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert expected_new_identities <= set(engine)
     assert len(expected_new_identities & exposed) == 197
     assert len(expected_new_identities & set(engine)) == 197
-    assert len(exposed) == 211 + len(expected_new_identities) + len(other_lottery_layouts)
-    assert len(exposed - expected_new_identities - other_lottery_layouts) == 211
+    ledger_identities = {
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
+        for spec in ledger_specs()
+    }
+    assert ledger_identities <= exposed
+    assert len(exposed) == (
+        211 + len(expected_new_identities) + len(other_lottery_layouts) + len(ledger_identities)
+    )
+    assert len(exposed - expected_new_identities - other_lottery_layouts - ledger_identities) == 211
     for identity, binding in engine.items():
         row = rows[identity]
         assert row.backfill_native_binding is True

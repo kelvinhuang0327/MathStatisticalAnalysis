@@ -198,6 +198,9 @@ jobs:
 
   backend:
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     needs:
       - backend-integrity
       - backend-lint
@@ -207,11 +210,19 @@ jobs:
       - backend-shard-3
       - backend-shard-4
       - backend-shard-5
-    if: ${{ always() && (contains(needs.*.result, 'failure') || !contains(needs.*.result, 'cancelled')) }}
+    # Keep the required summary job scheduled so it can fail with the cancelled dependency name.
+    if: ${{ always() }}
     env:
       UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
       MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify shard evidence and exact node collection coverage
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B tools/msa_ci_shard_gate.py
       # Workflow contract anchors for tests/unit/test_run_focused_pytest.py.
       # Setup and launcher contract run in backend-integrity before the test shards.
       # - run: uv sync --frozen --extra research --python 3.13.8

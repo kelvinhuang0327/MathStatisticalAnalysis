@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -173,7 +174,9 @@ def _build_parser() -> _GuardParser:
         "--reason",
         help="reason recorded with --release or --finish",
     )
-    parser.add_argument("--finish", metavar="CODE", help="mark an active task as completed")
+    parser.add_argument(
+        "--finish", metavar="CODE", help="record the outcome of an active task"
+    )
     parser.add_argument(
         "--result",
         help=(
@@ -184,7 +187,7 @@ def _build_parser() -> _GuardParser:
     parser.add_argument(
         "--outcome",
         choices=FINISH_OUTCOMES,
-        help="how the task ended (with --finish; default COMPLETED)",
+        help="how the task ended (required for a scratch path; PR results default to COMPLETED)",
     )
     parser.add_argument(
         "--attempt-summary",
@@ -1152,6 +1155,30 @@ def _finish_result(value: str, scratch_root: Path) -> str:
     )
 
 
+def _result_points_to_run_guard(value: str, scratch_root: Path) -> bool:
+    """Return whether a path result names a run-guard directory or its contents."""
+    number = value.removeprefix("#")
+    if number.isdecimal() and int(number) > 0:
+        return False
+    if re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*/?", value):
+        return False
+    supplied = Path(value)
+    candidate = supplied if supplied.is_absolute() else scratch_root.parents[1] / supplied
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    return any(path.name.startswith("run-guard-") for path in (resolved, *resolved.parents))
+
+
+def _print_outcome_retry_commands(code: str, result: str) -> None:
+    command = f"msa_start --finish {shlex.quote(code)} --result {shlex.quote(result)}"
+    print("ERROR=--outcome is required when --result is a scratch path", file=sys.stderr)
+    print("Choose one complete command:", file=sys.stderr)
+    for outcome in FINISH_OUTCOMES:
+        print(f"  {command} --outcome {outcome}", file=sys.stderr)
+
+
 def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     finish_code = args.finish
     if finish_code is None or args.result is None:
@@ -1171,10 +1198,27 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"RELEASED={matches[0]}")
         return 2
     path = active[0]
+    scratch_root = roots[0].parent
+    if _result_points_to_run_guard(args.result, scratch_root):
+        print(
+            "ERROR=--result cannot point to a run-guard-* directory or its contents; "
+            "the occupied folder is not a task result",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        result = _finish_result(args.result, scratch_root)
+    except ValueError:
+        if _entry_is_done(path, roots):
+            print(f"ALREADY_DONE={path}")
+            return 0
+        raise
+    if not result.isdecimal() and args.outcome is None:
+        _print_outcome_retry_commands(identifier, result)
+        return 2
     if _entry_is_done(path, roots):
         print(f"ALREADY_DONE={path}")
         return 0
-    result = _finish_result(args.result, roots[0].parent)
     outcome = args.outcome or "COMPLETED"
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1196,6 +1240,14 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
         return 1
     print(f"FINISHED={path}")
+    owner_branch = _read_owner(path).get("branch")
+    if (
+        isinstance(owner_branch, str)
+        and owner_branch
+        and outcome == "COMPLETED"
+        and not result.isdecimal()
+    ):
+        print("WARN=COMPLETED_WITHOUT_PR")
     return 0
 
 

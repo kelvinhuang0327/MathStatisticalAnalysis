@@ -10,13 +10,13 @@ from lottolab.application.fixed_layout_reference_replay import (
 )
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
-from lottolab.application.source_native_replay import source_native_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
@@ -73,6 +73,16 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             )
             for arm in ("weighted", "uniform")
             for width in (14, 15)
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted10_ranked_supplement_k5_r4",
+            "CWMC_CROSS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+            "CWMC_FRONT12_PARTITION_V1",
         ),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
         (
@@ -157,19 +167,19 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert len(fixed_layout_references) == 10
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 197
+    assert len(expected_new_identities) == 199
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 197
-    assert len(expected_new_identities & set(engine)) == 197
-    # Fingerprint-less catalog identities: frozen ledgers and frozen producers.
+    assert len(expected_new_identities & exposed) == 199
+    assert len(expected_new_identities & set(engine)) == 199
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
         for spec in ledger_specs()
         if spec.strategy_id not in CAUSALITY_REJECTED
-    } | {
+    }
+    ledger_identities |= {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
-        for spec in source_native_specs()
+        for spec in native_source_specs()
     }
     assert ledger_identities <= exposed
     assert len(exposed) == (
@@ -239,23 +249,13 @@ def test_execution_identity_covers_native_binding_source(
         "application/historical_replay_adapters.py",
         "application/native_replay_inventory.py",
         "application/selection_ledger_replay.py",
+        "application/native_source_replay.py",
         "application/legacy_frozen_unified_core.py",
         "application/legacy_history_native_portfolios.py",
-        "application/legacy_history_native_portfolios_wave5.py",
-        "application/legacy_source_native_portfolios_wave8.py",
-        "application/legacy_source_native_portfolios_wave9.py",
-        "application/legacy_source_native_portfolios_wave11.py",
-        "application/legacy_source_native_portfolios_wave12.py",
         "application/legacy_source_native_portfolios_wave24.py",
-        "application/legacy_source_native_portfolios_wave27.py",
-        "application/legacy_source_native_portfolios_wave28.py",
-        "application/legacy_source_native_portfolios_wave29.py",
-        "application/legacy_source_native_portfolios_wave31.py",
-        "application/legacy_source_native_portfolios_wave33.py",
-        "application/legacy_source_native_portfolios_wave40.py",
-        "application/legacy_source_native_portfolios_wave41.py",
-        "application/source_native_replay.py",
         "application/strategy_preserving_20_ticket.py",
+        "strategies/data/l8a1_native_source_manifest_v1.json",
+        *(f"application/{spec.module}.py" for spec in native_source_specs()),
         "application/use_cases/historical_replay_controller.py",
         "application/use_cases/replay_backfill.py",
         "infrastructure/persistence/replay_backfill_store.py",

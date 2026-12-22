@@ -1,4 +1,6 @@
-"""Frozen-source producers bound for replay, and the two ledgers left unbound."""
+"""Native producers ignore later draws; the two non-causal ledgers stay unbound."""
+
+# pyright: reportPrivateUsage=false
 
 import ast
 import random
@@ -8,10 +10,9 @@ from pathlib import Path
 import pytest
 
 import lottolab
-from lottolab.application import legacy_source_native_portfolios_wave27 as wave27
-from lottolab.application import source_native_replay as replay
+from lottolab.application import legacy_source_native_portfolios_wave8 as wave8
+from lottolab.application import native_source_replay as replay
 from lottolab.application.historical_replay_adapters import BigLottoReplayAdapter
-from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
@@ -32,7 +33,7 @@ from lottolab.domain.historical_replay import (
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli.replay_backfill import execution_source_files
 
-_SPECS = replay.source_native_specs()
+_SPECS = replay.native_source_specs()
 
 
 def _draws(count: int, *, seed: int, start: int = 0) -> tuple[ReplayDraw, ...]:
@@ -52,14 +53,20 @@ def _draws(count: int, *, seed: int, start: int = 0) -> tuple[ReplayDraw, ...]:
     return tuple(draws)
 
 
-def _records(
-    spec: replay.SourceNativeSpec,
+def _spec(name: str) -> replay.NativeSourceSpec:
+    return next(spec for spec in _SPECS if spec.source_path == f"tools/{name}.py")
+
+
+def _record(
+    spec: replay.NativeSourceSpec,
     history: tuple[ReplayDraw, ...],
     official: tuple[ReplayDraw, ...],
-) -> tuple[ReplayTargetRecord, ...]:
+) -> ReplayTargetRecord:
+    replay._produce_checked.cache_clear()
     binding = next(
-        item for item in replay.source_native_bindings() if item.strategy.strategy_id
-        == spec.strategy_id
+        item
+        for item in replay.native_source_bindings()
+        if item.strategy.strategy_id == spec.strategy_id
     )
     result = HistoricalReplayController(BigLottoReplayAdapter((binding,))).execute(
         HistoricalReplayRequest(
@@ -69,12 +76,46 @@ def _records(
             (binding.strategy,),
         )
     )
-    return result.records
+    return result.records[0]
 
 
-def test_the_seventeen_producers_keep_their_catalog_identity() -> None:
+@pytest.mark.parametrize("spec", _SPECS, ids=lambda spec: spec.source_path)
+def test_later_draws_do_not_change_a_producer_portfolio(spec: replay.NativeSourceSpec) -> None:
+    # The research_cluster source emits an illegal ticket on most histories; seed 4
+    # is one where it completes.
+    seed = 4 if "research_cluster" in spec.source_path else 7
+    history = _draws(spec.minimum_history + 40, seed=seed)
+    target = _draws(1, seed=8, start=len(history))
+    first = _record(spec, history, target + _draws(3, seed=9, start=len(history) + 1))
+    second = _record(spec, history, target + _draws(5, seed=10, start=len(history) + 1))
+
+    assert first.status is ReplayCellStatus.COMPLETE, first.reason
+    assert second.status is ReplayCellStatus.COMPLETE, second.reason
+    assert first.tickets == second.tickets
+    assert 0 < len(first.tickets) <= spec.max_ticket_count
+
+
+def test_cluster_enhancements_is_independent_of_the_fixed_purchased_tickets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # wave8 also ports optimize_3rd_bet, which builds on two hand-written purchased
+    # tickets of unproven date.  That one stays unbound; this one must not read them.
+    spec = _spec("research_cluster_enhancements")
+    history = _draws(spec.minimum_history + 40, seed=4)
+    target = _draws(1, seed=8, start=len(history))
+    before = _record(spec, history, target)
+    monkeypatch.setattr(wave8, "_FROZEN_PURCHASED_BET_1", (2, 3, 4, 5, 6, 7))
+    monkeypatch.setattr(wave8, "_FROZEN_PURCHASED_BET_2", (8, 9, 10, 11, 12, 13))
+    after = _record(spec, history, target)
+
+    assert before.status is ReplayCellStatus.COMPLETE, before.reason
+    assert after.tickets == before.tickets
+    assert "tools/optimize_3rd_bet.py" not in {item.source_path for item in _SPECS}
+
+
+def test_every_producer_keeps_its_catalog_identity_and_is_executable() -> None:
     catalog = {record.strategy_id: record for record in load_full_strategy_catalog().records}
-    assert len(_SPECS) == len({spec.strategy_id for spec in _SPECS}) == 17
+    executable = {item.strategy_id for item in load_replay_strategy_inventory().executable_items}
     for spec in _SPECS:
         record = catalog[spec.strategy_id]
         assert (spec.strategy_version, spec.source_path, spec.source_sha256) == (
@@ -82,62 +123,7 @@ def test_the_seventeen_producers_keep_their_catalog_identity() -> None:
             record.source_path,
             record.source_sha256,
         )
-    assert all(item.strategy.fingerprint is None for item in replay.source_native_bindings())
-    bound = {
-        item.strategy.strategy_id
-        for item in native_strategy_inventory(
-            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
-        )[0]
-    }
-    assert {spec.strategy_id for spec in _SPECS} <= bound
-    executable = {item.strategy_id for item in load_replay_strategy_inventory().executable_items}
-    assert {spec.strategy_id for spec in _SPECS} <= executable
-
-
-@pytest.mark.parametrize("spec", _SPECS, ids=lambda spec: spec.source_path)
-def test_later_draws_do_not_change_a_producer_portfolio(spec: replay.SourceNativeSpec) -> None:
-    # The research_cluster source emits an illegal ticket on most histories; seed 4
-    # is one where it completes.
-    seed = 4 if "research_cluster" in spec.source_path else 7
-    history = _draws(spec.min_history + 40, seed=seed)
-    target = _draws(1, seed=8, start=len(history))
-    first = _records(spec, history, target + _draws(3, seed=9, start=len(history) + 1))
-    second = _records(spec, history, target + _draws(5, seed=10, start=len(history) + 1))
-
-    assert first[0].status is ReplayCellStatus.COMPLETE, first[0].reason
-    assert second[0].status is ReplayCellStatus.COMPLETE, second[0].reason
-    assert first[0].tickets == second[0].tickets
-    assert 0 < len(first[0].tickets) <= spec.ticket_count
-
-
-def test_a_producer_refuses_history_at_or_after_the_target() -> None:
-    spec = _SPECS[0]
-    draws = _draws(10, seed=1)
-    with pytest.raises(ValueError, match="CAUSAL_CUTOFF_VIOLATION"):
-        replay.SourceNativeReplay(spec).get_replay_tickets(draws, draws[-1])
-
-
-@pytest.mark.parametrize(
-    ("reason", "status"),
-    [
-        ("FROZEN_SOURCE_CANDIDATE_POOL_BELOW_REQUIRED_SLICE", ReplayCellStatus.TYPED_CLOSURE),
-        ("FROZEN_SOURCE_EMITTED_INVALID_NATIVE_TICKET", ReplayCellStatus.FAILED),
-    ],
-)
-def test_source_errors_stay_visible(
-    reason: str, status: ReplayCellStatus, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def fail(*args: object, **kwargs: object) -> object:
-        raise wave27.LegacySourceNativeWave27SourceError(reason)
-
-    monkeypatch.setattr(wave27, "generate_legacy_source_native_wave27_portfolio", fail)
-    spec = next(item for item in _SPECS if "verify_gemini_3bet_claim" in item.strategy_id)
-    history = _draws(spec.min_history, seed=2)
-    record = _records(spec, history, _draws(1, seed=3, start=len(history)))[0]
-
-    assert record.status is status
-    assert record.tickets == ()
-    assert record.reason is not None and reason in record.reason
+        assert spec.strategy_id in executable
 
 
 def test_non_causal_ledgers_are_not_executable() -> None:
@@ -159,9 +145,9 @@ def test_non_causal_ledgers_are_not_executable() -> None:
         assert item.execution_block_reason == CAUSALITY_REJECTED[strategy_id]
 
 
-def test_execution_identity_covers_every_producer_module() -> None:
+def test_execution_identity_covers_every_module_a_producer_imports() -> None:
     package = Path(lottolab.__file__).resolve().parent
-    pending = [package / "application/source_native_replay.py"]
+    pending = [package / "application" / f"{spec.module}.py" for spec in _SPECS]
     seen: set[Path] = set()
     while pending:
         path = pending.pop()

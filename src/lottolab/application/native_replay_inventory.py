@@ -13,7 +13,12 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES, BigLottoLayoutAdapter
+from lottolab.application.biglotto_cross_k5 import WeightedRankedSupplementK5
+from lottolab.application.biglotto_front12_k5 import FrontTwoPartitionK5
+from lottolab.application.biglotto_layout_replay import (
+    LAYOUT_ADAPTER_TYPES,
+    BigLottoLayoutAdapter,
+)
 from lottolab.application.biglotto_rank30_k5 import Rank30K5, Rank30SerpentineK5
 from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
@@ -36,18 +41,17 @@ from lottolab.application.historical_replay_adapters import (
     binding_from_p638_spec,
     t539_replay_bindings,
 )
+from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.selection_ledger_replay import (
+    CAUSALITY_REJECTED,
     SelectionLedgerReplay,
+    ledger_specs,
     selection_ledger_bindings,
-)
-from lottolab.application.source_native_replay import (
-    SourceNativeReplay,
-    source_native_bindings,
 )
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.generate_bet import (
@@ -103,6 +107,8 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
     for implementation_type in (
         Rank30K5,
         Rank30SerpentineK5,
+        WeightedRankedSupplementK5,
+        FrontTwoPartitionK5,
         ExchangeWeightedPool14K5,
         ExchangeUniformPool14K5,
         ExchangeWeightedPool15K5,
@@ -163,6 +169,32 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/application/biglotto_rank30_k5.py",
         "src/lottolab/strategies/adapters/base.py",
         "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+    ),
+    "k5_cross": (
+        "src/lottolab/application/biglotto_cross_k5.py",
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
+    ),
+    "k5_front12": (
+        "src/lottolab/application/biglotto_front12_k5.py",
+        "src/lottolab/application/biglotto_selection_layout.py",
+        "src/lottolab/application/historical_replay_adapters.py",
+        "src/lottolab/application/biglotto_layout_catalog.py",
+        "src/lottolab/application/biglotto_structural_variants.py",
+        "src/lottolab/application/biglotto_searched_layouts.py",
+        "src/lottolab/application/b649_sealed_geometry_portfolio.py",
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/domain/historical_replay.py",
+        "src/lottolab/research/b649_official_any_prize_exact.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
     ),
     "single_exchange": (
         "src/lottolab/application/biglotto_swap_k5.py",
@@ -285,6 +317,8 @@ def _native_implementation_fingerprint(
         "marginal_coverage_wide",
         "rank30",
         "single_exchange",
+        "k5_cross",
+        "k5_front12",
         "layout",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -344,9 +378,8 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those six executable IDs,
-    the selection-only ledger bindings and the frozen-source producers without
-    changing layout parents.
+    ``include_explicit_k5_research=True`` to expose those eight executable IDs
+    and the selection-only ledger bindings without changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
     bridge which only emits a first-zone ticket is explicitly excluded unless
@@ -480,10 +513,15 @@ def native_strategy_inventory(
             fingerprint_dependencies_by_strategy[repair_id] = runtime_dependencies
         if include_explicit_k5_research:
             research_implementations: tuple[
-                tuple[type[Any], Literal["rank30", "single_exchange"]], ...
+                tuple[
+                    type[Any],
+                    Literal["rank30", "single_exchange", "k5_cross", "k5_front12"],
+                ], ...
             ] = (
                 (Rank30K5, "rank30"),
                 (Rank30SerpentineK5, "rank30"),
+                (WeightedRankedSupplementK5, "k5_cross"),
+                (FrontTwoPartitionK5, "k5_front12"),
                 (ExchangeWeightedPool14K5, "single_exchange"),
                 (ExchangeUniformPool14K5, "single_exchange"),
                 (ExchangeWeightedPool15K5, "single_exchange"),
@@ -730,16 +768,24 @@ def native_strategy_inventory(
                     SelectionLedgerReplay, binding.implementation
                 ).spec.resource_sha256,
             }
-        for binding in source_native_bindings():
+        for spec in ledger_specs():
+            if spec.strategy_id in CAUSALITY_REJECTED:
+                # Keep the identity accounted for: it is known, but never bound.
+                accounts[spec.strategy_id] = {
+                    "status": "BLOCKED",
+                    "strategy_version": spec.strategy_version,
+                    "reason": CAUSALITY_REJECTED[spec.strategy_id],
+                }
+        for binding in native_source_bindings():
             sid = binding.strategy.strategy_id
             if sid in bindings:
-                raise ValueError(f"duplicate source-native strategy id: {sid}")
+                raise ValueError(f"duplicate native source strategy id: {sid}")
             bindings[sid] = binding
             accounts[sid] = {
                 "status": "EXECUTABLE",
-                "source": "frozen source producer",
+                "source": "native source producer",
                 "source_sha256": cast(
-                    SourceNativeReplay, binding.implementation
+                    NativeSourceReplay, binding.implementation
                 ).spec.source_sha256,
             }
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}

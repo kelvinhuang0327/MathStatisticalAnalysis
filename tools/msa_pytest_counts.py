@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from typing import Any
@@ -16,9 +17,13 @@ class MsaPytestCounts:
         self.group_index = _integer_environment("MSA_PYTEST_GROUP_INDEX")
         self.group_count = _integer_environment("MSA_PYTEST_GROUP_COUNT")
         self.certificate = _boolean_environment("MSA_PYTEST_GROUP_CERTIFICATE")
+        group_key = os.environ.get("MSA_PYTEST_GROUP_KEY")
+        self.group_key = group_key if group_key else None
         self.collected: int | None = None
         self.selected: int | None = None
         self.deselected = 0
+        self.deselected_node_ids: list[str] = []
+        self.collected_node_ids_sha256: str | None = None
         self.collection_finished = False
         self.started: set[str] = set()
         self.completed: set[str] = set()
@@ -34,9 +39,14 @@ class MsaPytestCounts:
         self.collection_finished = True
         self.selected = len(session.items)
         self.collected = self.selected + self.deselected
+        collected_node_ids = [item.nodeid for item in session.items] + self.deselected_node_ids
+        self.collected_node_ids_sha256 = hashlib.sha256(
+            "\0".join(sorted(collected_node_ids)).encode("utf-8")
+        ).hexdigest()
 
     def pytest_deselected(self, items: list[pytest.Item]) -> None:
         self.deselected += len(items)
+        self.deselected_node_ids.extend(item.nodeid for item in items)
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.failed:
@@ -89,9 +99,12 @@ class MsaPytestCounts:
             ),
             "group_index": self.group_index,
             "group_count": self.group_count,
+            "group_key": self.group_key,
             "certificate_group": self.certificate,
             "exit_code": exit_code,
             "collected": self.collected,
+            "collected_node_count": self.collected,
+            "collected_node_ids_sha256": self.collected_node_ids_sha256,
             "selected": self.selected,
             "started": len(self.started),
             "completed": len(self.completed),

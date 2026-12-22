@@ -23,11 +23,11 @@ from lottolab.application.historical_replay_adapters import (
     t539_replay_bindings,
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.native_source_replay import NativeSourceReplay
 from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
     SelectionLedgerReplay,
 )
-from lottolab.application.source_native_replay import SourceNativeReplay
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -1451,6 +1451,53 @@ _IMPORTED_HISTORY_ONLY_REASON = (
     "No current native executable binding is registered."
 )
 
+_L8D1_REPLACED_VERSIONS = {
+    (LotteryType.BIG_LOTTO, "b649_new_horizon_minimax_disagreement_r1", "v0.1"): "v0.2",
+    (LotteryType.BIG_LOTTO, "legacy_biglotto__evolution_engine__3df019c31ce4", "v0.1"): "v0.5",
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6",
+        "v0.1",
+    ): "v0.2",
+}
+
+_L8D1_BIG_LOTTO_VISIBLE_RANGES = {
+    "b649_new_horizon_minimax_disagreement_r1": ("96000001", "115000011"),
+    "legacy_biglotto__evolution_engine__3df019c31ce4": ("102000056", "115000011"),
+    "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6": (
+        "102000056",
+        "115000011",
+    ),
+    "research_biglotto__k30_geom_random_lag100_residual_v1": ("109000045", "115000011"),
+    "research_biglotto__k30_geometry_qchamp_historical_v1": ("109000045", "115000011"),
+    "research_biglotto__radical_gap_complete_v1": ("96000051", "114000108"),
+    "tasklocal_evolution_h1_duplicate_completion_20261105": ("109000045", "115000011"),
+    "tasklocal_evolution_h2_uniform_cover_20261105": ("109000045", "115000011"),
+}
+_L8D1_POWER_LOTTO_VISIBLE_RANGES = {
+    1903: ("97000031", "114000065"),
+    1883: ("97000051", "114000065"),
+    1833: ("98000003", "114000065"),
+    1733: ("98000103", "114000065"),
+    1182: ("97000032", "114000065"),
+}
+
+
+def _l8d1_display_name(lottery: str, strategy_id: str, version: str, periods: int) -> str:
+    """Make legacy/research identity and limited historical scope obvious in the UI."""
+    lottery_type = LotteryType(lottery)
+    label = "研究版歷史回放" if strategy_id.startswith("research_") else "舊版歷史回放"
+    replacement = _L8D1_REPLACED_VERSIONS.get((lottery_type, strategy_id, version))
+    replacement_label = " replaced by " + replacement if replacement is not None else ""
+    if lottery_type is LotteryType.BIG_LOTTO:
+        visible_range = _L8D1_BIG_LOTTO_VISIBLE_RANGES[strategy_id]
+    else:
+        visible_range = _L8D1_POWER_LOTTO_VISIBLE_RANGES[periods]
+    return (
+        f"{strategy_id} {version} ({label}; period range "
+        f"{visible_range[0]}-{visible_range[1]}{replacement_label})"
+    )
+
 
 _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
     _ImportedReplayIdentitySpec(
@@ -1787,6 +1834,92 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
         native_ticket_count=5,
+    ),
+
+
+    *(
+        _ImportedReplayIdentitySpec(
+            lottery_type=(
+                LotteryType.BIG_LOTTO if lottery == "BIG_LOTTO" else LotteryType.POWER_LOTTO
+            ),
+            strategy_id=strategy_id,
+            display_name=_l8d1_display_name(lottery, strategy_id, version, periods),
+            strategy_version=version,
+            source_locator=(
+                "data/databases/replay-backfill.sqlite3#"
+                f"strategy_id={strategy_id};version={version}"
+            ),
+            reconstruction_reason=(
+                "Exact historical Replay Backfill identity from saved formal history. "
+                "Registered for history lookup only; no current native executable binding "
+                "is asserted, and this identity cannot generate predictions."
+            ),
+            source_status=(
+                "RESEARCH_STRATEGY" if strategy_id.startswith("research_") else "LEGACY_STRATEGY"
+            ),
+        )
+        for lottery, strategy_id, version, periods in (
+            ('BIG_LOTTO', 'b649_new_horizon_minimax_disagreement_r1', 'v0.1', 2166),
+            ('BIG_LOTTO', 'legacy_biglotto__evolution_engine__3df019c31ce4', 'v0.1', 1500),
+            (
+                'BIG_LOTTO',
+                'legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6',
+                'v0.1',
+                1500,
+            ),
+            ('BIG_LOTTO', 'research_biglotto__k30_geom_random_lag100_residual_v1', 'v1', 730),
+            ('BIG_LOTTO', 'research_biglotto__k30_geometry_qchamp_historical_v1', 'v1', 730),
+            ('BIG_LOTTO', 'research_biglotto__radical_gap_complete_v1', 'v1', 112),
+            ('BIG_LOTTO', 'tasklocal_evolution_h1_duplicate_completion_20261105', 'h1-r1', 730),
+            ('BIG_LOTTO', 'tasklocal_evolution_h2_uniform_cover_20261105', 'h2-r1', 730),
+            ('POWER_LOTTO', 'power_biglotto_asm_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_attention_replay_1bet', 'v0.1-p638-wave3', 1903),
+            ('POWER_LOTTO', 'power_biglotto_auto_optimizer_alpha_25bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_backtest_10bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_cag_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_cold_hunter_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_core_satellite_12bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_deviation_2bet', 'v0.1-p638-wave3', 1833),
+            ('POWER_LOTTO', 'power_biglotto_diversified_ensemble_v6_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_dm_dms_2bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_dms_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_dms_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_dynamic_frequency_1bet', 'v0.1-p638-wave3', 1733),
+            ('POWER_LOTTO', 'power_biglotto_echo_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_elite_7bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_enhanced_dual_2bet', 'v0.1-p638-wave5', 1833),
+            ('POWER_LOTTO', 'power_biglotto_exhaustive_audit_3bet', 'v0.1-p638-wave5', 1883),
+            ('POWER_LOTTO', 'power_biglotto_five_me_5bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_gap_pressure_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_gemini_phase2_7bet', 'v0.1-p638-wave3', 1833),
+            ('POWER_LOTTO', 'power_biglotto_gemini_v1_2bet', 'v0.1-p638-wave4', 1883),
+            ('POWER_LOTTO', 'power_biglotto_graph_predictor_1bet', 'v0.1-p638-wave3', 1903),
+            ('POWER_LOTTO', 'power_biglotto_high_prize_trend_7bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_hot_cooccurrence_1bet', 'v0.1-p638-wave3', 1903),
+            ('POWER_LOTTO', 'power_biglotto_hpsb_1bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_moderate_rank_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_must_hit_top6_1bet', 'v0.1-p638-wave3', 1883),
+            ('POWER_LOTTO', 'power_biglotto_mwsc_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_optimized_ensemble_1bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_p0_echo_2bet', 'v0.1-p638-wave3', 1903),
+            ('POWER_LOTTO', 'power_biglotto_pure_cold_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_random_core_satellite_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_random_zone_split_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_rebound_aware_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_short_window_deviation_1bet', 'v0.1-p638-wave6', 1903),
+            ('POWER_LOTTO', 'power_biglotto_smart_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_tme_3bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_tme_optimizer_4bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_two_bet_elite_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_two_bet_final_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_two_bet_optimizer_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_two_bet_optimizer_v2_2bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_variant_history_11bet', 'v0.1-p638-wave4', 1903),
+            ('POWER_LOTTO', 'power_biglotto_zdp_3bet', 'v0.1-p638-wave5', 1903),
+            ('POWER_LOTTO', 'power_biglotto_zone_balance_5bet', 'v0.1-p638-wave3', 1903),
+            ('POWER_LOTTO', 'power_biglotto_zone_momentum_1bet', 'v0.1-p638-wave6', 1182),
+            ('POWER_LOTTO', 'power_biglotto_zone_split_3bet', 'v0.1-p638-wave4', 1903),
+        )
     ),
 )
 
@@ -12871,12 +13004,10 @@ def _native_engine_evidence(
         )
         for binding in bindings:
             strategy = binding.strategy
-            # These two binding kinds keep the fingerprint-less catalog identity.
-            cataloged = isinstance(
-                binding.implementation, SelectionLedgerReplay | SourceNativeReplay
-            )
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)
-            if key not in items or cataloged:
+            if key not in items or isinstance(
+                binding.implementation, (SelectionLedgerReplay, NativeSourceReplay)
+            ):
                 implementation = binding.implementation
                 _add_replay_binding_item(
                     items,
@@ -12888,12 +13019,17 @@ def _native_engine_evidence(
                         f"{type(implementation).__module__}.{type(implementation).__qualname__}"
                     ),
                 )
-                if cataloged:
+                if isinstance(binding.implementation, SelectionLedgerReplay):
+                    items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
+                    items[
+                        key
+                    ].reconstruction_reason = (
+                        "Selection-period frozen ledger with verified causal history."
+                    )
+                elif isinstance(binding.implementation, NativeSourceReplay):
                     items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
                     items[key].reconstruction_reason = (
-                        "Selection-period frozen ledger with verified causal history."
-                        if isinstance(binding.implementation, SelectionLedgerReplay)
-                        else "Frozen source producer rebuilds each target from prior draws."
+                        "Native source producer runs on strictly prior history."
                     )
             evidence.append(
                 ReplayStrategyBindingEvidence(
@@ -12906,7 +13042,9 @@ def _native_engine_evidence(
                         f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version}"
                         + (
                             f";fingerprint={strategy.fingerprint}"
-                            if not cataloged
+                            if not isinstance(
+                                binding.implementation, (SelectionLedgerReplay, NativeSourceReplay)
+                            )
                             else ""
                         )
                     ),

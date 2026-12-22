@@ -11,6 +11,7 @@ import pytest
 from tools import msa_inventory_ranking_coverage as coverage
 
 from lottolab.application.native_replay_inventory import SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED
 from lottolab.domain.draws import LotteryType
 
 
@@ -26,6 +27,11 @@ def _row(
     version: str = "v1",
     successes: int = 1,
     evaluated: int = 10,
+    warmup_excluded: int = 0,
+    inapplicable: int = 0,
+    missing: int = 0,
+    failed: int = 0,
+    unknown: int = 0,
     rate: object | None = None,
     rank: int | None = 1,
     registered: bool = True,
@@ -41,6 +47,11 @@ def _row(
         "rank": rank,
         "rate": successes / evaluated if rate is None and evaluated > 0 else rate,
         "evaluated": evaluated,
+        "warmup_excluded_count": warmup_excluded,
+        "not_eligible_count": inapplicable,
+        "missing": missing,
+        "failed_count": failed,
+        "unknown": unknown,
         "successes": successes,
         "ranking_exclusion_reason": exclusion,
         "execution_version": execution,
@@ -92,6 +103,7 @@ def _report(
     exclusions: tuple[coverage.Exclusion, ...] = (),
     *,
     statuses: dict[str, str] | None = None,
+    visible_draws: int | None = None,
     include_identities: bool = False,
     include_blockers: bool = False,
     include_conflict_fields: bool = False,
@@ -104,6 +116,7 @@ def _report(
         snapshot_sha256="a" * 64,
         tool_revision="b" * 40,
         all_exclusions=exclusions,
+        visible_draws=visible_draws,
         include_identities=include_identities,
         include_blockers=include_blockers,
         include_conflict_fields=include_conflict_fields,
@@ -361,6 +374,171 @@ def test_executable_binding_without_snapshot_row_is_not_covered(
     assert cast(dict[str, int], result["denominator_dispositions"])["NO_SNAPSHOT_ROW"] == 1
 
 
+def test_separate_750_period_rows_are_not_added_to_make_full_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        _row("split", evaluated=750, run_id="first"),
+        _row("split", evaluated=750, run_id="second"),
+    ]
+    result = _report(
+        monkeypatch,
+        [("split", "v1")],
+        rows,
+        visible_draws=1500,
+        include_identities=True,
+    )
+
+    depth = cast(dict[str, object], result["history_depth"])
+    assert depth["full_coverage_count"] == 0
+    assert depth["short_history_count"] == 1
+    assert depth["unfilled_period_distribution"] == [
+        {"periods": 750, "category": "SHORT_HISTORY", "strategy_count": 1}
+    ]
+    identity = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+    identity_depth = cast(dict[str, object], identity["history_depth"])
+    assert identity_depth["longest_row_periods"] == 750
+    assert identity_depth["longest_row_category"] == "SHORT_HISTORY"
+
+
+def test_short_history_without_warmup_record_is_not_inferred_as_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = _row("research_cwmc_example", evaluated=1342)
+    row.pop("warmup_excluded_count")
+    result = _report(
+        monkeypatch,
+        [("research_cwmc_example", "v1")],
+        [row],
+        visible_draws=2093,
+        include_identities=True,
+    )
+
+    depth = cast(dict[str, object], result["history_depth"])
+    assert depth["full_coverage_count"] == 0
+    assert depth["short_history_count"] == 1
+    identity = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+    identity_depth = cast(dict[str, object], identity["history_depth"])
+    assert identity_depth["longest_row_periods"] == 1342
+    assert identity_depth["longest_row_warmup_excluded_periods"] == 0
+    assert identity_depth["longest_row_category"] == "SHORT_HISTORY"
+
+
+@pytest.mark.parametrize("gap_field", ["missing", "failed", "unknown"])
+def test_missing_failed_or_unknown_periods_prevent_full_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+    gap_field: str,
+) -> None:
+    row = _row("gap", evaluated=750)
+    field_name = {"missing": "missing", "failed": "failed_count", "unknown": "unknown"}[
+        gap_field
+    ]
+    row[field_name] = 1
+    result = _report(
+        monkeypatch,
+        [("gap", "v1")],
+        [row],
+        visible_draws=750,
+    )
+
+    depth = cast(dict[str, object], result["history_depth"])
+    assert depth["full_coverage_count"] == 0
+    assert depth["has_gaps_count"] == 1
+    assert depth["short_history_count"] == 0
+    assert depth["unfilled_period_distribution"] == [
+        {"periods": 750, "category": "HAS_GAPS", "strategy_count": 1}
+    ]
+
+
+def test_any_single_full_row_covers_a_strategy_even_with_another_gapped_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _report(
+        monkeypatch,
+        [("one-full-row", "v1")],
+        [
+            _row("one-full-row", evaluated=750, run_id="complete"),
+            _row("one-full-row", evaluated=750, missing=1, run_id="gapped"),
+        ],
+        visible_draws=750,
+        include_identities=True,
+    )
+
+    depth = cast(dict[str, object], result["history_depth"])
+    assert depth["full_coverage_count"] == 1
+    assert depth["has_gaps_count"] == 0
+    identity = cast(list[dict[str, object]], result["identity_dispositions"])[0]
+    identity_depth = cast(dict[str, object], identity["history_depth"])
+    assert identity_depth["category"] == "FULLY_COVERED"
+    assert identity_depth["fully_covered_by_any_row"] is True
+
+
+def test_warmup_and_inapplicable_periods_count_toward_visible_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _report(
+        monkeypatch,
+        [("warmup", "v1")],
+        [_row("warmup", evaluated=740, warmup_excluded=5, inapplicable=5)],
+        visible_draws=750,
+    )
+
+    depth = cast(dict[str, object], result["history_depth"])
+    assert depth["full_coverage_count"] == 1
+    assert depth["full_coverage_rate"] == 1.0
+
+
+def test_visible_draw_count_less_than_evaluated_periods_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="fewer than evaluated periods"):
+        _report(
+            monkeypatch,
+            [("too-long", "v1")],
+            [_row("too-long", evaluated=751)],
+            visible_draws=750,
+        )
+
+
+def test_partial_visible_draw_counts_leave_other_lotteries_and_total_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_inventory(monkeypatch, [])
+    snapshot: dict[str, object] = {
+        "rankings": {f"{lottery}/FULL": [] for lottery in coverage.LOTTERIES}
+    }
+    result = coverage.build_report(snapshot, b"{}", visible_draws={"BIG_LOTTO": 2093})
+    lotteries = cast(dict[str, dict[str, object]], result["lotteries"])
+    total_depth = cast(
+        dict[str, object], cast(dict[str, object], result["totals"])["history_depth"]
+    )
+
+    assert cast(dict[str, object], lotteries["BIG_LOTTO"]["history_depth"])["status"] == "KNOWN"
+    assert cast(dict[str, object], lotteries["DAILY_539"]["history_depth"])["status"] == "UNKNOWN"
+    assert total_depth["status"] == "UNKNOWN"
+    assert total_depth["unknown_lotteries"] == ["DAILY_539", "POWER_LOTTO"]
+    assert total_depth["full_coverage_count"] is None
+
+
+@pytest.mark.parametrize(
+    ("values", "expected", "message"),
+    [
+        (["BIG_LOTTO=2093", "DAILY_539=5846"], {"BIG_LOTTO": 2093, "DAILY_539": 5846}, ""),
+        (["UNKNOWN=10"], None, "invalid visible draw count"),
+        (["BIG_LOTTO=0"], None, "must be positive"),
+        (["BIG_LOTTO=10", "BIG_LOTTO=20"], None, "duplicate visible draw count"),
+    ],
+)
+def test_visible_draw_count_cli_values_are_validated(
+    values: list[str], expected: dict[str, int] | None, message: str
+) -> None:
+    if expected is None:
+        with pytest.raises(ValueError, match=message):
+            coverage.parse_visible_draws(values)
+    else:
+        assert coverage.parse_visible_draws(values) == expected
+
+
 def test_account_already_excluded_is_not_subtracted_again(monkeypatch: pytest.MonkeyPatch) -> None:
     exclusion = coverage.Exclusion("BIG_LOTTO", "catalog-only", "v1", "already excluded")
     result = _report(
@@ -403,6 +581,40 @@ def test_policy_exclusion_must_match_exact_account_id_and_version(
         )
 
 
+def test_exclusion_uses_the_binding_version_when_the_account_has_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_native_inventory(
+        _lottery: LotteryType, *, include_explicit_k5_research: bool = False
+    ) -> tuple[tuple[Any, ...], dict[str, dict[str, str]]]:
+        assert include_explicit_k5_research
+        return (
+            (_binding("ledger", "source-1"), _binding("covered", "v1")),
+            {
+                "ledger": {"status": "EXECUTABLE", "source": "selection ledger"},
+                "covered": {"status": "EXECUTABLE", "strategy_version": "v1"},
+            },
+        )
+
+    monkeypatch.setattr(coverage, "native_strategy_inventory", fake_native_inventory)
+
+    def report(version: str) -> dict[str, object]:
+        return coverage._lottery_report(
+            "BIG_LOTTO",
+            [_row("covered")],
+            False,
+            snapshot_sha256="a" * 64,
+            tool_revision="b" * 40,
+            all_exclusions=(coverage.Exclusion("BIG_LOTTO", "ledger", version, "Owner policy"),),
+        )
+
+    result = report("source-1")
+    assert result["policy_excluded_count"] == 1
+    assert result["policy_denominator"] == result["valid_covered_identities"] == 1
+    with pytest.raises(ValueError, match="does not match"):
+        report("source-2")
+
+
 def test_explicit_policy_exclusion_reduces_only_the_denominator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -437,6 +649,16 @@ def test_build_report_is_aggregate_only(monkeypatch: pytest.MonkeyPatch) -> None
             "policy_excluded_count": 0,
             "policy_denominator": 0,
             "valid_covered_identities": 0,
+            "history_depth": {
+                "status": "UNKNOWN",
+                "visible_draws": None,
+                "full_coverage_count": None,
+                "full_coverage_rate": None,
+                "short_history_count": None,
+                "has_gaps_count": None,
+                "unknown_depth_count": None,
+                "unfilled_period_distribution": None,
+            },
         }
         if include_identities:
             result["identity_dispositions"] = []
@@ -491,10 +713,15 @@ def _cli_report(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
 def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
     exclusions = coverage.parse_exclusions(rows)
-    parents = {item.strategy_id for item in exclusions if not item.strategy_id.endswith("_layout")}
+    excluded_ids = {item.strategy_id for item in exclusions}
+    parents = {strategy_id for strategy_id in excluded_ids if not strategy_id.endswith("_layout")}
 
-    assert len(exclusions) == 16
-    assert {item.strategy_id for item in exclusions} == parents | {f"{p}_layout" for p in parents}
+    assert len(exclusions) == 18
+    # Their ticket count depends on how much future data the source was given.
+    assert parents >= {
+        "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7",
+        "legacy_biglotto__test_5bet_optimization__987f6c374c09",
+    }
 
     report = coverage._lottery_report(
         "BIG_LOTTO",
@@ -510,11 +737,18 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
         for row in cast(list[dict[str, object]], report["identity_dispositions"])
     }
 
+    # A parent and its layout variant leave together; some parents have no variant.
+    registered_layouts = {f"{p}_layout" for p in parents} & dispositions.keys()
+    assert excluded_ids == parents | registered_layouts
+
+    # The two non-causal ledgers are no longer bound, so they are already outside the
+    # denominator; the policy still names them and must keep matching them.
+    assert report["already_non_executable_account_count"] == 2
     assert report["policy_excluded_count"] == 16
     assert report["policy_denominator"] == len(dispositions) - 16
-    assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == {
-        item.strategy_id for item in exclusions
-    }
+    assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == (
+        excluded_ids - CAUSALITY_REJECTED.keys()
+    )
     # The opt-in K5 research strategies are runnable, so they stay in the denominator.
     assert dispositions.keys() >= SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
 
@@ -595,17 +829,20 @@ def test_cli_identity_flag_is_opt_in(
     snapshot_path = tmp_path / "snapshot.json"
     snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
     include_values: list[tuple[bool, bool, bool]] = []
+    visible_values: list[dict[str, int]] = []
 
     def fake_build_report(
         _snapshot: dict[str, object],
         _raw_bytes: bytes,
         _exclusions: object,
         *,
+        visible_draws: dict[str, int] | None = None,
         include_identities: bool = False,
         include_blockers: bool = False,
         include_conflict_fields: bool = False,
     ) -> dict[str, object]:
         include_values.append((include_identities, include_blockers, include_conflict_fields))
+        visible_values.append(dict(visible_draws or {}))
         return {
             "include_identities": include_identities,
             "include_blockers": include_blockers,
@@ -636,7 +873,24 @@ def test_cli_identity_flag_is_opt_in(
         "include_blockers": False,
         "include_conflict_fields": True,
     }
-    assert include_values == [(False, False, False), (True, False, False), (True, False, True)]
+    assert (
+        coverage.main(
+            ["--snapshot", str(snapshot_path), "--visible-draws", "BIG_LOTTO=2093"]
+        )
+        == 0
+    )
+    assert _cli_report(capsys) == {
+        "include_identities": False,
+        "include_blockers": False,
+        "include_conflict_fields": False,
+    }
+    assert include_values == [
+        (False, False, False),
+        (True, False, False),
+        (True, False, True),
+        (False, False, False),
+    ]
+    assert visible_values == [{}, {}, {}, {"BIG_LOTTO": 2093}]
 
 
 def test_conflict_fields_require_identity_output(

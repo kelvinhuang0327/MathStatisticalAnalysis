@@ -51,6 +51,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -107,6 +112,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -174,6 +184,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -230,6 +245,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -297,6 +317,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -353,6 +378,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -411,6 +441,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -467,6 +502,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -534,6 +574,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -590,6 +635,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -657,6 +707,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -713,6 +768,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],
@@ -780,6 +840,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": null,
         "rank": 1,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": 1,
+        "comparison_p_holm": null,
+        "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
       }
     ],
@@ -836,6 +901,11 @@
         "zero_predictive_gain": false,
         "unknown_reason": "SOURCE_UNKNOWN",
         "rank": null,
+        "comparison_rank": null,
+        "comparison_group_id": null,
+        "comparison_group_size": null,
+        "comparison_p_holm": null,
+        "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
       }
     ],

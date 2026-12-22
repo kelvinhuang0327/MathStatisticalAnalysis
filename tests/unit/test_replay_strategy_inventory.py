@@ -20,13 +20,13 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
-from lottolab.application.source_native_replay import source_native_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (
@@ -69,6 +69,18 @@ _RANK30_EXCHANGE_IDENTITIES = {
     )
     for arm in ("weighted", "uniform")
     for width in (14, 15)
+}
+_K5_EXPLICIT_RESEARCH_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        "research_cwmc_weighted10_ranked_supplement_k5_r4",
+        "CWMC_CROSS_V1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+        "CWMC_FRONT12_PARTITION_V1",
+    ),
 }
 _WEIGHTED_SUBSET_IDENTITIES = {
     (
@@ -132,10 +144,10 @@ _FIXED_REFERENCE_IDENTITIES = {
 }
 
 
-
 def _catalog_bound_count() -> int:
-    """Catalog identities bound from ledgers or rebuilt by their frozen producer."""
-    return len(ledger_specs()) - len(CAUSALITY_REJECTED) + len(source_native_specs())
+    # Frozen ledgers and native producers, minus the ledgers that are not causal.
+    return len(ledger_specs()) - len(CAUSALITY_REJECTED) + len(native_source_specs())
+
 
 def _version_fingerprint_snapshot_sha256(
     inventory: ReplayStrategyInventory,
@@ -185,6 +197,11 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     actual_identity_set = {
         (item.lottery_type, item.strategy_id, item.strategy_version) for item in inventory.items
     }
+    l8d1_history_identities = {
+        (item.lottery_type, item.strategy_id, item.strategy_version)
+        for item in inventory.items
+        if "Registered for history lookup only" in item.reconstruction_reason
+    }
     era_identities = {
         (LotteryType.BIG_LOTTO, strategy_id, "v1-era2014")
         for strategy_id in (
@@ -208,6 +225,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _WEIGHTED_SUBSET_IDENTITIES
         | _COVERAGE_IDENTITIES
         | _RANK30_EXCHANGE_IDENTITIES
+        | _K5_EXPLICIT_RESEARCH_IDENTITIES
         | _DISJOINT_REPAIR_IDENTITIES
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
@@ -221,6 +239,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _UNIFIED_SUCCESSOR_IDENTITIES
         | _OTHER_LOTTERY_LAYOUT_IDENTITIES
         | _FIXED_REFERENCE_IDENTITIES
+        | l8d1_history_identities
     )
     preserved_main_identities = actual_identity_set - added_identities
     expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
@@ -234,11 +253,15 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
     assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
     assert native_identity_count == (
-        161 + 2 * len(_COVERAGE_IDENTITIES) + len(_RANK30_EXCHANGE_IDENTITIES)
+        161
+        + 2 * len(_COVERAGE_IDENTITIES)
+        + len(_RANK30_EXCHANGE_IDENTITIES)
+        + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
     )
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(_FIXED_REFERENCE_IDENTITIES) == 10
     assert len(eh5_identities) == 5
+    assert len(l8d1_history_identities) == 55
     assert len(added_identities) == (
         seed_identity_count
         + len(era_identities)
@@ -247,6 +270,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + len(_UNIFIED_SUCCESSOR_IDENTITIES)
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
         + len(_FIXED_REFERENCE_IDENTITIES)
+        + len(l8d1_history_identities)
     )
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
@@ -263,9 +287,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         _version_fingerprint_snapshot_sha256(
             inventory,
-            _FIXED_REFERENCE_IDENTITIES,
+                _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities,
         )
-        == "ebae31556bebb9525cb342b4b0cb6993679b1f0a44af785fe5b73e2ef00d6566"
+        == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
     assert len(inventory.executable_items) == (
         224
@@ -288,8 +312,12 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     ) + len(_FIXED_REFERENCE_IDENTITIES) + _catalog_bound_count()
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
-    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == 50
-    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == 50
+    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
+        50 + len(l8d1_history_identities)
+    )
+    assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_row_count == (
+        50 + len(l8d1_history_identities)
+    )
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_row_count == 5
     assert source_counts["HISTORICAL_RESEARCH_ARTIFACT"].source_identity_count == 5
@@ -309,12 +337,16 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             + native_identity_count
             + len(eh5_identities)
             + len(_UNIFIED_SUCCESSOR_IDENTITIES)
+            + 8
         ),
         LotteryType.DAILY_539: 62 + 35 + 3,
-        LotteryType.POWER_LOTTO: 34 + 16 + 7,
+        LotteryType.POWER_LOTTO: 34 + 16 + 7 + 47,
     }
     assert executable_by_lottery == {
-        LotteryType.BIG_LOTTO: 139 + native_identity_count + 4 + _catalog_bound_count(),
+        LotteryType.BIG_LOTTO: 139
+        + native_identity_count
+        + 4
+        + _catalog_bound_count(),
         LotteryType.DAILY_539: 62 + 35 + 3,
         LotteryType.POWER_LOTTO: 23 + 16 + 7,
     }
@@ -342,6 +374,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
 
 def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> None:
     inventory = load_replay_strategy_inventory()
+    l8d1_history_count = sum(
+        "Registered for history lookup only" in item.reconstruction_reason
+        for item in inventory.items
+    )
     by_data_status = Counter(item.replay_data_status for item in inventory.items)
     assert by_data_status == {
         ReplayDataStatus.REBUILDABLE: 224
@@ -350,6 +386,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _WEIGHTED_SUBSET_IDENTITIES
             | _COVERAGE_IDENTITIES
             | _RANK30_EXCHANGE_IDENTITIES
+                | _K5_EXPLICIT_RESEARCH_IDENTITIES
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES
@@ -371,6 +408,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
                 "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
             }
         )
+        + l8d1_history_count
         - 1,
         ReplayDataStatus.CODE_ONLY: 5,
     }

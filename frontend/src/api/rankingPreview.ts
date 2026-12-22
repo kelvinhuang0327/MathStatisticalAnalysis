@@ -22,6 +22,7 @@ export interface RankingPreviewResponse {
 const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
 const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
+const DERIVED_GAIN_TOLERANCE = 1e-9
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -42,6 +43,11 @@ function isNullableInteger(value: unknown): value is number | null {
 function isOptionalNullableFiniteNumber(row: Record<string, unknown>, key: string): boolean {
   const value = row[key]
   return value === undefined || isNullableFiniteNumber(value)
+}
+
+function matchesDifference(derived: number | null, minuend: number | null, subtrahend: number | null): boolean {
+  if (minuend === null || subtrahend === null) return true
+  return derived !== null && Math.abs(derived - (minuend - subtrahend)) <= DERIVED_GAIN_TOLERANCE
 }
 
 function isOfficialRankingRow(value: unknown): value is RankingRow {
@@ -66,10 +72,18 @@ function isOfficialRankingRow(value: unknown): value is RankingRow {
   if (successes > evaluated || evaluated > row.target_ids.length) return false
   const rate = row.rate as number | null
   if (rate !== null) {
-    if (evaluated === 0 || Math.abs(rate - successes / evaluated) > 1e-9) return false
+    if (evaluated === 0 || Math.abs(rate - successes / evaluated) > DERIVED_GAIN_TOLERANCE) return false
   }
   if (!['rate', 'baseline', 'delta', 'exact_expectation', 'structural_gain', 'predictive_gain']
     .every(key => isNullableFiniteNumber(row[key]))) return false
+  const baseline = row.baseline as number | null
+  const exactExpectation = row.exact_expectation as number | null
+  const delta = row.delta as number | null
+  const structuralGain = row.structural_gain as number | null
+  const predictiveGain = row.predictive_gain as number | null
+  if (!matchesDifference(delta, rate, baseline)
+      || !matchesDifference(structuralGain, exactExpectation, baseline)
+      || !matchesDifference(predictiveGain, rate, exactExpectation)) return false
   if (!['original_rate', 'predictive_gain_ci_low', 'predictive_gain_ci_high', 'predictive_gain_p_value',
     'predictive_gain_p_holm', 'predictive_gain_shrunk', 'minimum_detectable_gain']
     .every(key => isOptionalNullableFiniteNumber(row, key))) return false

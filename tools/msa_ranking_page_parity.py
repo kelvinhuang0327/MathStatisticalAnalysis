@@ -701,10 +701,25 @@ def _format_delta(value: object) -> str:
     return "INVALID"
 
 
+def _expected_page_rank(row: JsonObject) -> str:
+    """Mirror the page's rank text; API evidence without comparison fields keeps ``rank``."""
+    rank = row.get("rank")
+    if "comparison_group_size" in row:
+        comparison = row.get("comparison_rank")
+        size = row["comparison_group_size"]
+        if comparison is not None and size is not None:
+            return _format_count(comparison)
+        if size == 1 or row.get("comparison_note") == "DRAW_EVIDENCE_UNVERIFIED":
+            return "無法比較"
+        if rank is not None:
+            return "無比較資料"
+    return "—" if rank is None else _format_count(rank)
+
+
 def _expected_page_metric(row: JsonObject, field: str) -> str:
     value = row.get(field)
     if field == "rank":
-        return "—" if value is None else _format_count(value)
+        return _expected_page_rank(row)
     if field == "successes":
         if row.get("evaluated") == 0 or value is None:
             return "UNKNOWN"

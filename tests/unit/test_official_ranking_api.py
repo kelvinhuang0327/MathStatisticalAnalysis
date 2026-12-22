@@ -42,7 +42,14 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 
 
 def _normalized_rows(rows: list[dict[str, Any]]) -> list[str]:
-    return sorted(json.dumps(v, sort_keys=True) for v in json.loads(json.dumps(rows)))
+    """Per-run fields only: the cross-run comparison is added after the reducer."""
+    return sorted(
+        json.dumps(
+            {k: v for k, v in row.items() if k not in ranking_module.COMPARISON_FIELDS},
+            sort_keys=True,
+        )
+        for row in json.loads(json.dumps(rows))
+    )
 
 
 def _insert_run_inventory(

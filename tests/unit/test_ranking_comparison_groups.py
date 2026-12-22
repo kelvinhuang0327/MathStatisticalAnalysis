@@ -1,0 +1,231 @@
+"""Strategies are compared across runs only when tickets, draws and results all match."""
+
+import json
+from typing import Any
+
+from lottolab.application.replay_official_ranking import (
+    COMPARISON_FIELDS,
+    JsonObject,
+    aggregate_ranking,
+    annotate_comparison_groups,
+)
+from lottolab.application.win_rate_multiple_comparison import holm_adjust
+
+_DRAWS = ("115000001", "115000002", "115000003", "115000004")
+_WINNING = (1, 2, 3, 4, 5)
+_HIT = (1, 2, 10, 11, 12)
+_MISS = (20, 21, 22, 23, 24)
+
+
+def _run(
+    run_id: str,
+    strategy: str,
+    tickets: list[tuple[int, ...]],
+    *,
+    draws: tuple[str, ...] = _DRAWS,
+    winning: tuple[int, ...] = _WINNING,
+    provenance: str = "VERIFIED",
+    copies: int = 1,
+) -> tuple[list[JsonObject], list[JsonObject]]:
+    """One strategy replayed in its own run: one ticket per draw unless ``copies``."""
+    targets: list[JsonObject] = []
+    cells: list[JsonObject] = []
+    for index, (draw, ticket) in enumerate(zip(draws, tickets, strict=True), 1):
+        date = f"2026-01-{index:02}"
+        targets.append(
+            {
+                "run_id": run_id,
+                "target_draw_id": draw,
+                "target_draw_date": date,
+                "main": json.dumps(list(winning)),
+                "special": "[]",
+            }
+        )
+        cells.append(
+            {
+                "run_id": run_id,
+                "target_draw_id": draw,
+                "target_draw_date": date,
+                "strategy_id": strategy,
+                "strategy_version": "v",
+                "execution_version": "e",
+                "dataset_identity": f"dataset-{run_id}",
+                "execution_status": "COMPLETE",
+                "ticket_count": copies,
+                "ticket_evidence_valid": True,
+                "source_history_provenance_status": provenance,
+                "tickets": [
+                    (position, json.dumps(ticket), "[]") for position in range(1, copies + 1)
+                ],
+            }
+        )
+    return targets, cells
+
+
+def _rank(*runs: tuple[list[JsonObject], list[JsonObject]]) -> dict[str, JsonObject]:
+    targets = [target for run_targets, _ in runs for target in run_targets]
+    cells = [cell for _, run_cells in runs for cell in run_cells]
+    rows = aggregate_ranking("DAILY_539", "FULL", targets, cells, {})
+    json.loads(json.dumps(rows))
+    return {row["strategy_id"]: row for row in rows}
+
+
+def _comparison(row: JsonObject) -> tuple[Any, Any, Any]:
+    return row["comparison_rank"], row["comparison_group_size"], row["comparison_note"]
+
+
+def test_rows_from_separate_runs_are_ranked_together_with_one_holm_family() -> None:
+    rows = _rank(
+        _run("r1", "weak", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "strong", [_HIT, _HIT, _HIT, _MISS]),
+        _run("r3", "middle", [_HIT, _HIT, _MISS, _MISS]),
+    )
+
+    assert {name: _comparison(row) for name, row in rows.items()} == {
+        "strong": (1, 3, None),
+        "middle": (2, 3, None),
+        "weak": (3, 3, None),
+    }
+    assert len({row["comparison_group_id"] for row in rows.values()}) == 1
+    names = ["weak", "strong", "middle"]
+    expected = holm_adjust([rows[name]["predictive_gain_p_value"] for name in names])
+    assert [rows[name]["comparison_p_holm"] for name in names] == list(expected)
+    assert rows["strong"]["comparison_p_holm"] > rows["strong"]["predictive_gain_p_value"]
+    # The per-run fields keep their old meaning for old-versus-new checks.
+    for row in rows.values():
+        assert row["rank"] == 1
+        assert row["predictive_gain_p_holm"] == row["predictive_gain_p_value"]
+
+
+def test_a_single_row_group_has_no_rank() -> None:
+    rows = _rank(
+        _run("r1", "one-ticket", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "two-tickets", [_HIT, _MISS, _MISS, _MISS], copies=2),
+        _run("r3", "fewer-draws", [_HIT, _MISS, _MISS], draws=_DRAWS[:3]),
+    )
+
+    for row in rows.values():
+        assert row["rank"] == 1
+        assert _comparison(row) == (None, 1, "SINGLE_ROW_GROUP")
+        assert row["comparison_group_id"] is None
+        assert row["comparison_p_holm"] is None
+
+
+def test_an_excluded_row_is_not_compared_and_does_not_count() -> None:
+    rows = _rank(
+        _run("r1", "a", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "b", [_MISS, _MISS, _MISS, _MISS]),
+        _run("r3", "unverified", [_HIT, _HIT, _HIT, _HIT], provenance="UNKNOWN"),
+    )
+
+    assert _comparison(rows["unverified"]) == (None, None, "NOT_RANKED")
+    assert rows["unverified"]["comparison_p_holm"] is None
+    assert _comparison(rows["a"]) == (1, 2, None)
+    assert _comparison(rows["b"]) == (2, 2, None)
+
+
+def test_different_results_for_the_same_draw_keep_rows_apart() -> None:
+    rows = _rank(
+        _run("r1", "a", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "b", [_MISS, _MISS, _MISS, _MISS]),
+        _run("r3", "other-results", [_HIT, _HIT, _HIT, _HIT], winning=(1, 2, 3, 4, 6)),
+    )
+
+    assert _comparison(rows["a"]) == (1, 2, "DRAW_EVIDENCE_MISMATCH")
+    assert _comparison(rows["b"]) == (2, 2, "DRAW_EVIDENCE_MISMATCH")
+    assert _comparison(rows["other-results"]) == (None, 1, "DRAW_EVIDENCE_MISMATCH")
+
+
+def test_winning_number_order_is_not_a_different_result() -> None:
+    rows = _rank(
+        _run("r1", "a", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "b", [_MISS, _MISS, _MISS, _MISS], winning=(5, 4, 3, 2, 1)),
+    )
+
+    assert _comparison(rows["a"]) == (1, 2, None)
+    assert _comparison(rows["b"]) == (2, 2, None)
+
+
+def _row(name: str, **overrides: Any) -> JsonObject:
+    return {
+        "strategy_id": name,
+        "strategy_version": "v",
+        "execution_version": "e",
+        "dataset_identity": "d",
+        "run_id": f"run-{name}",
+        "rank": 1,
+        "ticket_count": 2,
+        "target_ids": ["warmup", "1", "2", "3", "4"],
+        "warmup_excluded_count": 1,
+        "successes": 2,
+        "evaluated": 4,
+        "structural_gain": 0.01,
+        "predictive_gain_p_value": 0.02,
+        **overrides,
+    }
+
+
+def _annotate(*rows: JsonObject) -> dict[str, JsonObject]:
+    annotate_comparison_groups(
+        list(rows),
+        {id(row): "evidence" for row in rows},
+        lottery_type="BIG_LOTTO",
+        window="FULL",
+    )
+    return {row["strategy_id"]: row for row in rows}
+
+
+def test_ties_go_to_structural_gain_and_then_to_strategy_id() -> None:
+    rows = _annotate(
+        _row("z-same"),
+        _row("unknown-structure", structural_gain=None),
+        _row("more-structure", structural_gain=0.03),
+        _row("a-same"),
+        _row("higher-rate", successes=3, structural_gain=-0.05),
+    )
+
+    assert sorted(rows, key=lambda name: rows[name]["comparison_rank"]) == [
+        "higher-rate",
+        "more-structure",
+        "a-same",
+        "z-same",
+        "unknown-structure",
+    ]
+
+
+def test_a_row_without_a_p_value_is_ranked_outside_the_holm_family() -> None:
+    rows = _annotate(
+        _row("no-p", successes=4, predictive_gain_p_value=None),
+        _row("first-p", successes=3, predictive_gain_p_value=0.02),
+        _row("second-p", predictive_gain_p_value=0.04),
+    )
+
+    assert _comparison(rows["no-p"]) == (1, 3, None)
+    assert rows["no-p"]["comparison_p_holm"] is None
+    assert [rows["first-p"]["comparison_p_holm"], rows["second-p"]["comparison_p_holm"]] == [
+        0.04,
+        0.04,
+    ]
+
+
+def test_warmup_ids_do_not_split_a_group_and_missing_evidence_blocks_it() -> None:
+    longer_warmup = _row(
+        "longer-warmup",
+        target_ids=["older", "warmup", "1", "2", "3", "4"],
+        warmup_excluded_count=2,
+    )
+    plain = _row("plain")
+    unverified = _row("unverified")
+    rows = [longer_warmup, plain, unverified]
+
+    annotate_comparison_groups(
+        rows,
+        {id(longer_warmup): "evidence", id(plain): "evidence", id(unverified): None},
+        lottery_type="BIG_LOTTO",
+        window="FULL",
+    )
+
+    assert _comparison(longer_warmup)[1:] == (2, None)
+    assert _comparison(plain)[1:] == (2, None)
+    assert _comparison(unverified) == (None, None, "DRAW_EVIDENCE_UNVERIFIED")
+    assert all(set(COMPARISON_FIELDS) <= row.keys() for row in rows)

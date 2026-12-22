@@ -795,6 +795,7 @@ def _aggregate_ranking_materialized(
     cells: Iterable[JsonObject],
     names: dict[tuple[str, str], str],
     run_diagnostics: list[JsonObject] | None = None,
+    draw_evidence_by_row: dict[int, str | None] | None = None,
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
     from lottolab.application.strategy_dispositions import (
@@ -1271,6 +1272,10 @@ def _aggregate_ranking_materialized(
         )
         if reliability is not None:
             reliability_by_row[id(rows[-1])] = reliability
+        if draw_evidence_by_row is not None and rate is not None:
+            draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
+                summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
+            )
     cohorts: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:
         if (
@@ -1311,6 +1316,107 @@ def _aggregate_ranking_materialized(
     for row in rows:
         row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
+
+
+@lru_cache(maxsize=16384)
+def _canonical_numbers(encoded: str) -> str:
+    return json.dumps(sorted(json.loads(encoded)), separators=(",", ":"))
+
+
+def _draw_evidence_digest(draw_ids: list[str], targets: dict[str, JsonObject]) -> str | None:
+    """Fingerprint the date and winning numbers behind every evaluated draw.
+
+    ``None`` means a draw has no verified evidence, so nothing can confirm that
+    another row was scored against the same result.
+    """
+    digest = hashlib.sha256()
+    try:
+        for draw_id in sorted(draw_ids):
+            target = targets[draw_id]
+            if target.get("target_unverified"):
+                return None
+            evidence = (
+                draw_id,
+                str(target["target_draw_date"]),
+                _canonical_numbers(target["main"]),
+                _canonical_numbers(target["special"]),
+            )
+            digest.update(("|".join(evidence) + "\n").encode())
+    except (KeyError, TypeError, ValueError):
+        return None
+    return digest.hexdigest()
+
+
+COMPARISON_FIELDS = (
+    "comparison_rank",
+    "comparison_group_id",
+    "comparison_group_size",
+    "comparison_p_holm",
+    "comparison_note",
+)
+
+
+def _comparison_order(row: JsonObject) -> tuple[Any, ...]:
+    """Success rate, then structural gain (unknown last), then strategy identity."""
+    structural = row["structural_gain"]
+    return (
+        -Fraction(row["successes"], row["evaluated"]),
+        structural is None,
+        0.0 if structural is None else -structural,
+        row["strategy_id"],
+        row["strategy_version"],
+        row["execution_version"],
+        row["dataset_identity"],
+        row["run_id"],
+    )
+
+
+def annotate_comparison_groups(
+    rows: list[JsonObject],
+    draw_evidence_by_row: dict[int, str | None],
+    *,
+    lottery_type: str,
+    window: str,
+) -> None:
+    """Compare every ranked row that played the same tickets-per-draw on the same draws.
+
+    One call covers one lottery and window. A group shares the ticket count, the
+    evaluated draw set (warm-up removed) and the evidence behind each draw, across
+    runs. ``rank`` and ``predictive_gain_p_holm`` keep their per-run meaning.
+    """
+    from lottolab.application.win_rate_multiple_comparison import holm_adjust
+
+    pools: dict[tuple[int, frozenset[str]], dict[str, list[JsonObject]]] = {}
+    for row in rows:
+        row.update(dict.fromkeys(COMPARISON_FIELDS))
+        if row["rank"] is None:
+            row["comparison_note"] = "NOT_RANKED"
+            continue
+        evidence = draw_evidence_by_row.get(id(row))
+        if evidence is None:
+            row["comparison_note"] = "DRAW_EVIDENCE_UNVERIFIED"
+            continue
+        draws = frozenset(row["target_ids"][row["warmup_excluded_count"] :])
+        pool = pools.setdefault((row["ticket_count"], draws), {})
+        pool.setdefault(evidence, []).append(row)
+    for (ticket_count, _), pool in pools.items():
+        for evidence, group in pool.items():
+            note = "DRAW_EVIDENCE_MISMATCH" if len(pool) > 1 else None
+            if len(group) == 1:
+                group[0]["comparison_group_size"] = 1
+                group[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+                continue
+            identity = json.dumps([lottery_type, window, ticket_count, evidence])
+            group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+            for position, row in enumerate(sorted(group, key=_comparison_order), 1):
+                row["comparison_rank"] = position
+                row["comparison_group_id"] = group_id
+                row["comparison_group_size"] = len(group)
+                row["comparison_note"] = note
+            scored = [row for row in group if row["predictive_gain_p_value"] is not None]
+            adjusted = holm_adjust([row["predictive_gain_p_value"] for row in scored])
+            for row, p_holm in zip(scored, adjusted, strict=True):
+                row["comparison_p_holm"] = p_holm
 
 
 RELIABILITY_FIELDS = (
@@ -1486,6 +1592,7 @@ def aggregate_ranking(
     for target in targets:
         target_groups.setdefault(target["run_id"], []).append(target)
     rows: list[JsonObject] = []
+    draw_evidence_by_row: dict[int, str | None] = {}
     completed: set[str] = set()
     aggregation_cells = cells if lineage_resolutions is None else lineage_filtered_cells()
     for run_id, group in groupby(aggregation_cells, key=lambda cell: cell["run_id"]):
@@ -1500,8 +1607,12 @@ def aggregate_ranking(
                 group,
                 names,
                 run_diagnostics,
+                draw_evidence_by_row,
             )
         )
+    annotate_comparison_groups(
+        rows, draw_evidence_by_row, lottery_type=lottery_type, window=window
+    )
     link_structural_variants(rows, lottery_type=lottery_type, window=window)
     return rows
 

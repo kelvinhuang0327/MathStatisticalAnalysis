@@ -32,6 +32,10 @@ const baseRow = (overrides = {}) => ({
   structural_gain: 0.1,
   predictive_gain: 0.6,
   rank: 1,
+  comparison_rank: 1,
+  comparison_group_id: 'g',
+  comparison_group_size: 2,
+  comparison_note: null,
   ...overrides,
 })
 
@@ -84,6 +88,10 @@ it('captures complete identity and separate Run/scope lines while retaining anno
       evaluated: 0,
       successes: 0,
       rank: null,
+      comparison_rank: null,
+      comparison_group_id: null,
+      comparison_group_size: null,
+      comparison_note: 'NOT_RANKED',
       rate: null,
       baseline: 0,
       delta: null,
@@ -275,6 +283,21 @@ it('preserves a rank whose annotated position conflicts instead of correcting it
 
   expect(captured.items[0].rank).toBe('2 第 3 名；比較組未知')
   expect(captured.issues).toContainEqual({ code: 'RANK_ANNOTATION_AMBIGUOUS', row: 0 })
+})
+
+it('reads the comparison rank and keeps single-row groups out of the numbers', async () => {
+  const wrapper = await mountPanel([
+    baseRow({ run_id: 'second', rank: 1, comparison_rank: 2 }),
+    baseRow({ run_id: 'alone', comparison_rank: null, comparison_group_id: null,
+      comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP' }),
+  ])
+
+  const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
+
+  expect(captured.items.map(item => [item.run_id, item.rank]))
+    .toEqual([['second', '2'], ['alone', '無法比較']])
+  expect(captured.issues).toEqual([])
+  expect(wrapper.text()).toContain('第 2 名／共 2 個')
 })
 
 it('keeps values from duplicate rank columns visible without selecting the first', async () => {

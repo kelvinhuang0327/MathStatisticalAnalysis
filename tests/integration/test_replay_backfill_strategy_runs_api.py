@@ -460,5 +460,10 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "unknown_reason",
         "ranking_exclusion_reason",
         "rank",
+        "comparison_rank",
+        "comparison_group_id",
+        "comparison_group_size",
+        "comparison_p_holm",
+        "comparison_note",
     }
     assert readonly_store.read_only is True

@@ -22,6 +22,9 @@ export interface RankingPreviewResponse {
 const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
 const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
+const COMPARISON_NOTES = new Set([
+  'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DRAW_EVIDENCE_MISMATCH', 'DRAW_EVIDENCE_UNVERIFIED',
+])
 const DERIVED_GAIN_TOLERANCE = 1e-9
 
 function isCount(value: unknown): value is number {
@@ -48,6 +51,19 @@ function isOptionalNullableFiniteNumber(row: Record<string, unknown>, key: strin
 function matchesDifference(derived: number | null, minuend: number | null, subtrahend: number | null): boolean {
   if (minuend === null || subtrahend === null) return true
   return derived !== null && Math.abs(derived - (minuend - subtrahend)) <= DERIVED_GAIN_TOLERANCE
+}
+
+/** A comparison rank needs a group of at least two that contains it. */
+function hasValidComparison(row: Record<string, unknown>): boolean {
+  const { comparison_rank: rank, comparison_group_size: size, comparison_group_id: group,
+    comparison_p_holm: pHolm, comparison_note: note } = row
+  if (rank !== undefined && !isNullableInteger(rank)) return false
+  if (size !== undefined && !isNullableInteger(size)) return false
+  if (size === 0) return false
+  if (typeof rank === 'number' && (rank < 1 || typeof size !== 'number' || size < 2 || rank > size)) return false
+  if (group !== undefined && group !== null && typeof group !== 'string') return false
+  if (pHolm !== undefined && !isProbability(pHolm)) return false
+  return note === undefined || note === null || (typeof note === 'string' && COMPARISON_NOTES.has(note))
 }
 
 function isOfficialRankingRow(value: unknown): value is RankingRow {
@@ -103,6 +119,7 @@ function isOfficialRankingRow(value: unknown): value is RankingRow {
       && (!isNullableFiniteNumber(shrunkGain) || shrunkGain < -1 || shrunkGain > 1)) return false
   if (!((row.unknown_reason === null) || typeof row.unknown_reason === 'string')) return false
   if (row.rank !== null && !isCount(row.rank)) return false
+  if (!hasValidComparison(row)) return false
   if (row.structural_parent_id !== undefined && !(row.structural_parent_id === null || typeof row.structural_parent_id === 'string')) return false
   if (row.structural_variant_id !== undefined && !(row.structural_variant_id === null || typeof row.structural_variant_id === 'string')) return false
   if (row.merged_into !== undefined && !(row.merged_into === null || typeof row.merged_into === 'string')) return false

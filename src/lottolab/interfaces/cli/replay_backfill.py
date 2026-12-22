@@ -789,7 +789,10 @@ def write_stage_merge_manifest(
 
         code_inventory: set[tuple[str, str]] = set()
         for lottery_type in sorted(lottery_types, key=lambda item: item.value):
-            bindings, _accounts = native_strategy_inventory(lottery_type)
+            bindings, _accounts = native_strategy_inventory(
+                lottery_type,
+                include_explicit_k5_research=True,
+            )
             code_inventory.update(
                 (binding.strategy.strategy_id, binding.strategy.strategy_version)
                 for binding in bindings
@@ -1143,7 +1146,10 @@ def main(
             result = import_known_research_artifacts(target, source)
             print(canonical_json(result))
             return 0
-        bindings, accounts = native_strategy_inventory(lottery_type)
+        bindings, accounts = native_strategy_inventory(
+            lottery_type,
+            include_explicit_k5_research=True,
+        )
         if args.inventory:
             print(
                 canonical_json(

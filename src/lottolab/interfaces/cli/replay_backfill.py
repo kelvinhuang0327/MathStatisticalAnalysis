@@ -32,6 +32,7 @@ from lottolab.application.holdout.promotion import (
     visible_history,
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.use_cases.historical_replay_controller import HistoricalReplayAdapter
 from lottolab.application.use_cases.replay_backfill import (
     BackfillSelection,
@@ -146,6 +147,13 @@ def execution_source_files() -> tuple[Path, ...]:
         package / "application/historical_replay_adapters.py",
         package / "application/native_replay_inventory.py",
         package / "application/selection_ledger_replay.py",
+        package / "application/native_source_replay.py",
+        package / "strategies/data/l8a1_native_source_manifest_v1.json",
+        *(package / "application" / f"{spec.module}.py" for spec in native_source_specs()),
+        package / "application/legacy_frozen_unified_core.py",
+        package / "application/legacy_history_native_portfolios.py",
+        package / "application/legacy_source_native_portfolios_wave24.py",
+        package / "application/strategy_preserving_20_ticket.py",
         *(package / "strategies/data").glob("l8a1_selection_*.json"),
         *(package / "strategies/data").glob("l8a1_selection_*.json.gz"),
         package / "application/use_cases/historical_replay_controller.py",

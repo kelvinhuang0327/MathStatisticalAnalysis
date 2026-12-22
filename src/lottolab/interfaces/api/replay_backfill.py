@@ -218,6 +218,40 @@ class OfficialRankingRow(BaseModel):
     )
     unknown_reason: str | None
     rank: int | None
+    comparison_rank: int | None = Field(
+        default=None,
+        description=(
+            "Rank among rows with the same ticket count and the same evaluated draws, across "
+            "runs: success rate, then structural gain, then strategy id. Null without a "
+            "comparison."
+        ),
+    )
+    comparison_group_id: str | None = Field(
+        default=None, description="Rows sharing this value were ranked together."
+    )
+    comparison_group_size: int | None = Field(
+        default=None, description="Rows in the comparison group; 1 means nothing to compare with."
+    )
+    comparison_p_holm: float | None = Field(
+        default=None,
+        description=(
+            "Holm-adjusted p-value across the comparison group. A small value does not show "
+            "that a strategy works."
+        ),
+    )
+    comparison_note: (
+        Literal[
+            "NOT_RANKED",
+            "SINGLE_ROW_GROUP",
+            "DUPLICATE_STRATEGY",
+            "DRAW_EVIDENCE_MISMATCH",
+            "DRAW_EVIDENCE_UNVERIFIED",
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Why a row was not compared, or was kept apart from a same-draw row.",
+    )
     ranking_exclusion_reason: Literal["NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"] | None = (
         None
     )

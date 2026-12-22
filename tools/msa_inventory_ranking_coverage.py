@@ -34,7 +34,7 @@ from lottolab.application.native_replay_inventory import native_strategy_invento
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.catalog import production_catalog
 
-SCHEMA = "msa-inventory-ranking-coverage/1"
+SCHEMA = "msa-inventory-ranking-coverage/2"
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 EXCLUSION_POLICY_PATH = "config/ranking_coverage_exclusions.json"
 LOTTERIES: tuple[str, ...] = (
@@ -103,6 +103,90 @@ class ParsedRow:
     issue: str | None
     blocker_codes: tuple[str, ...]
     unclassified_blocker: bool
+    history_depth: HistoryDepth
+
+
+@dataclass(frozen=True)
+class HistoryDepth:
+    evaluated: int | None
+    warmup_excluded: int | None
+    inapplicable: int | None
+    missing: int | None
+    failed: int | None
+    unknown: int | None
+
+    @property
+    def periods(self) -> int | None:
+        counts = (self.evaluated, self.warmup_excluded, self.inapplicable)
+        if any(value is None for value in counts):
+            return None
+        return sum(cast(int, value) for value in counts)
+
+    @property
+    def has_gap_counts(self) -> bool | None:
+        counts = (self.missing, self.failed, self.unknown)
+        if any(value is None for value in counts):
+            return None
+        return any(cast(int, value) > 0 for value in counts)
+
+    def category(self, visible_draws: int | None) -> str:
+        if visible_draws is None:
+            return "UNKNOWN"
+        periods = self.periods
+        has_gaps = self.has_gap_counts
+        if periods is None or has_gaps is None:
+            return "UNKNOWN"
+        if periods > visible_draws:
+            raise ValueError(
+                f"visible draws ({visible_draws}) are fewer than row history periods ({periods})"
+            )
+        if has_gaps:
+            return "HAS_GAPS"
+        return "FULLY_COVERED" if periods == visible_draws else "SHORT_HISTORY"
+
+
+def _count_value(row: Mapping[str, object], field: str) -> int | None:
+    value = row.get(field)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _history_depth(row: Mapping[str, object]) -> HistoryDepth:
+    # A missing exclusion-period record contributes zero; it can never be used
+    # to fill the visible window. Invalid explicit values remain UNKNOWN.
+    return HistoryDepth(
+        evaluated=_count_value(row, "evaluated"),
+        warmup_excluded=(
+            0
+            if "warmup_excluded_count" not in row
+            else _count_value(row, "warmup_excluded_count")
+        ),
+        inapplicable=(
+            0 if "not_eligible_count" not in row else _count_value(row, "not_eligible_count")
+        ),
+        missing=_count_value(row, "missing"),
+        failed=_count_value(row, "failed_count"),
+        unknown=_count_value(row, "unknown"),
+    )
+
+
+def parse_visible_draws(values: Sequence[str]) -> dict[str, int]:
+    """Parse repeated LOTTERY=COUNT values without inferring omitted lotteries."""
+    result: dict[str, int] = {}
+    for value in values:
+        lottery, separator, raw_count = value.partition("=")
+        lottery = lottery.strip()
+        raw_count = raw_count.strip()
+        if not separator or lottery not in LOTTERIES or not raw_count.isdecimal():
+            raise ValueError(
+                f"invalid visible draw count: {value!r}; expected LOTTERY=POSITIVE_INT"
+            )
+        count = int(raw_count)
+        if count <= 0:
+            raise ValueError(f"visible draw count for {lottery} must be positive")
+        if lottery in result:
+            raise ValueError(f"duplicate visible draw count for {lottery}")
+        result[lottery] = count
+    return result
 
 
 def _nonempty_string(value: object) -> bool:
@@ -365,6 +449,7 @@ def _parse_row(lottery: str, window: str, raw: object) -> ParsedRow | str:
         _row_issue(row),
         blocker_codes,
         unclassified_blocker,
+        _history_depth(row),
     )
 
 
@@ -394,6 +479,97 @@ def _read_full_rows(snapshot: object) -> tuple[dict[str, list[object]], list[obj
     return rows_by_lottery, missing_scopes
 
 
+def _identity_history_depth(
+    rows: Sequence[ParsedRow], visible_draws: int | None
+) -> dict[str, object]:
+    """Classify one identity without combining periods from separate rows."""
+    candidates: list[tuple[HistoryDepth, str]] = []
+    for row in rows:
+        category = row.history_depth.category(visible_draws)
+        if row.history_depth.periods is not None:
+            candidates.append((row.history_depth, category))
+
+    priority = {"FULLY_COVERED": 0, "HAS_GAPS": 1, "SHORT_HISTORY": 2, "UNKNOWN": 3}
+    longest: tuple[HistoryDepth, str] | None = None
+    if candidates:
+        longest = max(
+            candidates,
+            key=lambda item: (
+                item[0].periods,
+                -priority[item[1]],
+                cast(int, item[0].evaluated),
+                cast(int, item[0].warmup_excluded),
+                cast(int, item[0].inapplicable),
+            ),
+        )
+    fully_covered = any(category == "FULLY_COVERED" for _, category in candidates)
+    longest_category = longest[1] if longest is not None else "UNKNOWN"
+    strategy_category = "FULLY_COVERED" if fully_covered else longest_category
+    return {
+        "category": strategy_category,
+        "fully_covered_by_any_row": fully_covered,
+        "longest_row_category": longest_category,
+        "longest_row_periods": longest[0].periods if longest is not None else None,
+        "longest_row_evaluated_periods": longest[0].evaluated if longest is not None else None,
+        "longest_row_warmup_excluded_periods": (
+            longest[0].warmup_excluded if longest is not None else None
+        ),
+        "longest_row_inapplicable_periods": (
+            longest[0].inapplicable if longest is not None else None
+        ),
+        "longest_row_missing_periods": longest[0].missing if longest is not None else None,
+        "longest_row_failed_periods": longest[0].failed if longest is not None else None,
+        "longest_row_unknown_periods": longest[0].unknown if longest is not None else None,
+    }
+
+
+def _history_depth_summary(
+    identities: set[Identity],
+    grouped: Mapping[Identity, Mapping[GroupKey, Sequence[ParsedRow]]],
+    policy_excluded: set[Identity],
+    visible_draws: int | None,
+    policy_denominator: int,
+) -> dict[str, object]:
+    if visible_draws is None:
+        return {
+            "status": "UNKNOWN",
+            "visible_draws": None,
+            "full_coverage_count": None,
+            "full_coverage_rate": None,
+            "short_history_count": None,
+            "has_gaps_count": None,
+            "unknown_depth_count": None,
+            "unfilled_period_distribution": None,
+        }
+
+    category_counts: Counter[str] = Counter()
+    distribution: Counter[tuple[int, str]] = Counter()
+    for identity in identities - policy_excluded:
+        rows = [row for group_rows in grouped.get(identity, {}).values() for row in group_rows]
+        detail = _identity_history_depth(rows, visible_draws)
+        category = cast(str, detail["category"])
+        category_counts[category] += 1
+        if category != "FULLY_COVERED" and type(detail["longest_row_periods"]) is int:
+            distribution[(detail["longest_row_periods"], category)] += 1
+
+    full_coverage_count = category_counts["FULLY_COVERED"]
+    return {
+        "status": "KNOWN",
+        "visible_draws": visible_draws,
+        "full_coverage_count": full_coverage_count,
+        "full_coverage_rate": (
+            full_coverage_count / policy_denominator if policy_denominator else None
+        ),
+        "short_history_count": category_counts["SHORT_HISTORY"],
+        "has_gaps_count": category_counts["HAS_GAPS"],
+        "unknown_depth_count": category_counts["UNKNOWN"],
+        "unfilled_period_distribution": [
+            {"periods": periods, "category": category, "strategy_count": count}
+            for (periods, category), count in sorted(distribution.items())
+        ],
+    }
+
+
 def _lottery_report(
     lottery: str,
     rows: list[object],
@@ -402,6 +578,7 @@ def _lottery_report(
     snapshot_sha256: str,
     tool_revision: str,
     all_exclusions: tuple[Exclusion, ...],
+    visible_draws: int | None = None,
     include_identities: bool = False,
     include_blockers: bool = False,
     include_conflict_fields: bool = False,
@@ -419,6 +596,7 @@ def _lottery_report(
     exclusions = tuple(item for item in all_exclusions if item.lottery_type == lottery)
 
     bound_identities: set[Identity] = set()
+    bound_versions: dict[str, set[str]] = defaultdict(set)
     seen_binding_ids: set[Identity] = set()
     duplicate_binding_count = 0
     for binding in bindings:
@@ -427,6 +605,7 @@ def _lottery_report(
         if identity in seen_binding_ids:
             duplicate_binding_count += 1
         seen_binding_ids.add(identity)
+        bound_versions[strategy.strategy_id].add(strategy.strategy_version)
         account = accounts.get(strategy.strategy_id)
         if account is not None and account.get("status") == "EXECUTABLE":
             bound_identities.add(identity)
@@ -436,7 +615,13 @@ def _lottery_report(
     already_not_executable_count = 0
     for exclusion in exclusions:
         account = accounts.get(exclusion.strategy_id)
-        if account is None or account.get("strategy_version") != exclusion.strategy_version:
+        # Ledger and native-source accounts carry no version; their binding does.
+        versions = (
+            {account["strategy_version"]}
+            if account is not None and "strategy_version" in account
+            else bound_versions.get(exclusion.strategy_id, set())
+        )
+        if account is None or exclusion.strategy_version not in versions:
             raise ValueError(
                 f"policy exclusion does not match {lottery} native inventory id/version: "
                 f"{exclusion.strategy_id} {exclusion.strategy_version}"
@@ -455,7 +640,19 @@ def _lottery_report(
     observed_versions: dict[str, set[str]] = defaultdict(set)
     malformed_rows: Counter[str] = Counter()
     for raw in rows:
-        parsed = _parse_row(lottery, "FULL", raw)
+        if visible_draws is not None and isinstance(raw, dict):
+            row_depth = _history_depth(cast(dict[str, object], raw))
+            if row_depth.evaluated is not None and row_depth.evaluated > visible_draws:
+                raise ValueError(
+                    f"visible draws for {lottery} ({visible_draws}) are fewer than "
+                    f"evaluated periods ({row_depth.evaluated})"
+                )
+            if row_depth.periods is not None and row_depth.periods > visible_draws:
+                raise ValueError(
+                    f"visible draws for {lottery} ({visible_draws}) are fewer than "
+                    f"row history periods ({row_depth.periods})"
+                )
+        parsed = _parse_row(lottery, "FULL", cast(object, raw))
         if isinstance(parsed, str):
             malformed_rows[parsed] += 1
             continue
@@ -497,6 +694,8 @@ def _lottery_report(
     identity_rows: list[dict[str, object]] = []
     for identity in sorted(bound_identities):
         identity_groups = grouped.get(identity, {})
+        history_rows = [row for group_rows in identity_groups.values() for row in group_rows]
+        history_detail = _identity_history_depth(history_rows, visible_draws)
         failure_reasons = sorted(
             issue
             for (group_identity, issue), count in issue_group_count.items()
@@ -538,6 +737,7 @@ def _lottery_report(
                 "valid_result_group_count": valid_group_count[identity],
                 "result_group_count": len(identity_groups),
                 "failure_reasons": sorted(set(failure_reasons)),
+                "history_depth": history_detail,
             }
             if include_blockers:
                 identity_row["blockers"] = _blocker_diagnostics(
@@ -624,6 +824,13 @@ def _lottery_report(
             )
         },
         "malformed_snapshot_rows": dict(sorted(malformed_rows.items())),
+        "history_depth": _history_depth_summary(
+            bound_identities,
+            grouped,
+            policy_excluded,
+            visible_draws,
+            policy_denominator,
+        ),
     }
     if include_identities:
         report["identity_dispositions"] = identity_rows
@@ -635,6 +842,7 @@ def build_report(
     snapshot_bytes: bytes,
     exclusions: object = None,
     *,
+    visible_draws: Mapping[str, int] | None = None,
     include_identities: bool = False,
     include_blockers: bool = False,
     include_conflict_fields: bool = False,
@@ -644,6 +852,12 @@ def build_report(
     if include_conflict_fields and not include_identities:
         raise ValueError("--include-conflict-fields requires --include-identities")
     rows_by_lottery, missing = _read_full_rows(dict(snapshot))
+    visible_counts = dict(visible_draws or {})
+    if any(
+        lottery not in LOTTERIES or type(count) is not int or count <= 0
+        for lottery, count in visible_counts.items()
+    ):
+        raise ValueError("visible draw counts need supported lotteries and positive integers")
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=Path(__file__).resolve().parents[1],
@@ -661,6 +875,7 @@ def build_report(
             snapshot_sha256=digest,
             tool_revision=revision,
             all_exclusions=parsed_exclusions,
+            visible_draws=visible_counts.get(lottery),
             include_identities=include_identities,
             include_blockers=include_blockers,
             include_conflict_fields=include_conflict_fields,
@@ -676,6 +891,55 @@ def build_report(
         ):
             totals[field] += cast(int, row[field])
     policy_denominator = totals["policy_denominator"]
+    all_visible_counts_present = all(lottery in visible_counts for lottery in LOTTERIES)
+    lottery_depths = [
+        cast(dict[str, object], cast(dict[str, object], row)["history_depth"])
+        for row in results.values()
+    ]
+    total_depth: dict[str, object] = {
+        "status": "UNKNOWN",
+        "visible_draws_by_lottery": {
+            lottery: visible_counts[lottery]
+            for lottery in LOTTERIES
+            if lottery in visible_counts
+        },
+        "unknown_lotteries": [lottery for lottery in LOTTERIES if lottery not in visible_counts],
+        "full_coverage_count": None,
+        "full_coverage_rate": None,
+        "short_history_count": None,
+        "has_gaps_count": None,
+        "unknown_depth_count": None,
+        "unfilled_period_distribution": None,
+    }
+    if all_visible_counts_present:
+        full_count = sum(cast(int, item["full_coverage_count"]) for item in lottery_depths)
+        full_denominator = totals["policy_denominator"]
+        combined_distribution: Counter[tuple[int, str]] = Counter()
+        for item in lottery_depths:
+            for raw_entry in cast(list[dict[str, object]], item["unfilled_period_distribution"]):
+                combined_distribution[
+                    (cast(int, raw_entry["periods"]), cast(str, raw_entry["category"]))
+                ] += cast(int, raw_entry["strategy_count"])
+        total_depth.update(
+            {
+                "status": "KNOWN",
+                "full_coverage_count": full_count,
+                "full_coverage_rate": full_count / full_denominator if full_denominator else None,
+                "short_history_count": sum(
+                    cast(int, item["short_history_count"]) for item in lottery_depths
+                ),
+                "has_gaps_count": sum(
+                    cast(int, item["has_gaps_count"]) for item in lottery_depths
+                ),
+                "unknown_depth_count": sum(
+                    cast(int, item["unknown_depth_count"]) for item in lottery_depths
+                ),
+                "unfilled_period_distribution": [
+                    {"periods": periods, "category": category, "strategy_count": count}
+                    for (periods, category), count in sorted(combined_distribution.items())
+                ],
+            }
+        )
     return {
         "schema": SCHEMA,
         "snapshot_sha256": digest,
@@ -687,6 +951,7 @@ def build_report(
             "coverage_rate": totals["valid_covered_identities"] / policy_denominator
             if policy_denominator
             else None,
+            "history_depth": total_depth,
         },
         "lotteries": results,
     }
@@ -696,6 +961,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument(
         "--snapshot", type=Path, required=True, help="existing ranking snapshot JSON"
+    )
+    parser.add_argument(
+        "--visible-draws",
+        action="append",
+        default=[],
+        metavar="LOTTERY=COUNT",
+        help="visible draw count for one lottery; repeat for each known lottery",
     )
     parser.add_argument(
         "--exclude-json",
@@ -736,10 +1008,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_rows: object = json.loads(args.exclude_json) if args.exclude_json is not None else []
         if not isinstance(extra_rows, list):
             raise ValueError("exclude JSON must be a list of exact exclusion objects")
+        visible_draws = parse_visible_draws(args.visible_draws)
         report = build_report(
             cast(dict[str, object], raw_snapshot),
             raw_bytes,
             [*policy_rows, *cast(list[object], extra_rows)],
+            visible_draws=visible_draws,
             include_identities=args.include_identities,
             include_blockers=args.include_blockers,
             include_conflict_fields=args.include_conflict_fields,

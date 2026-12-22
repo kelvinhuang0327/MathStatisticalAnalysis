@@ -26,6 +26,9 @@ from lottolab.application.biglotto_swap_k5 import (
     ExchangeWeightedPool14K5,
     ExchangeWeightedPool15K5,
 )
+from lottolab.application.fixed_layout_reference_replay import (
+    fixed_best_known_layout_reference_bindings,
+)
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
@@ -529,6 +532,11 @@ def native_strategy_inventory(
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
+    for binding in fixed_best_known_layout_reference_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
     for descriptor in strategy_descriptors():
         if descriptor.lottery_type is not lottery_type:
             continue

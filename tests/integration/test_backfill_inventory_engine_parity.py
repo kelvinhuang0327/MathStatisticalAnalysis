@@ -15,6 +15,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.application.selection_ledger_replay import ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
@@ -160,14 +161,25 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert expected_new_identities <= set(engine)
     assert len(expected_new_identities & exposed) == 197
     assert len(expected_new_identities & set(engine)) == 197
+    ledger_identities = {
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
+    }
+    assert ledger_identities <= exposed
     assert len(exposed) == (
         211
         + len(expected_new_identities)
         + len(other_lottery_layouts)
         + len(fixed_layout_references)
+        + len(ledger_identities)
     )
     assert (
-        len(exposed - expected_new_identities - other_lottery_layouts - fixed_layout_references)
+        len(
+            exposed
+            - expected_new_identities
+            - other_lottery_layouts
+            - fixed_layout_references
+            - ledger_identities
+        )
         == 211
     )
     for identity, binding in engine.items():
@@ -179,7 +191,12 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         assert any(
             source.identity == identity
             and source.source_kind == "NATIVE_BACKFILL_ENGINE"
-            and f"fingerprint={binding.strategy.fingerprint}" in source.source_locator
+            and (
+                f"fingerprint={binding.strategy.fingerprint}" in source.source_locator
+                if identity not in ledger_identities
+                else binding.strategy.fingerprint is None
+                and "fingerprint=" not in source.source_locator
+            )
             for source in row.backfill_native_binding_sources
         )
 
@@ -214,6 +231,7 @@ def test_execution_identity_covers_native_binding_source(
         "interfaces/cli/replay_backfill.py",
         "application/historical_replay_adapters.py",
         "application/native_replay_inventory.py",
+        "application/selection_ledger_replay.py",
         "application/use_cases/historical_replay_controller.py",
         "application/use_cases/replay_backfill.py",
         "infrastructure/persistence/replay_backfill_store.py",

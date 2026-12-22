@@ -23,6 +23,7 @@ from lottolab.application.historical_replay_adapters import (
     t539_replay_bindings,
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.selection_ledger_replay import SelectionLedgerReplay
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -950,9 +951,7 @@ def _add_replay_binding_item(
         ),
         adapter_mapping=adapter_mapping,
         native_ticket_count=(
-            strategy.native_ticket_count
-            if lottery_type is LotteryType.BIG_LOTTO
-            else None
+            strategy.native_ticket_count if lottery_type is LotteryType.BIG_LOTTO else None
         ),
         source_statuses=("UNREGISTERED_REPLAY_ADAPTER",),
     )
@@ -12861,7 +12860,7 @@ def _native_engine_evidence(
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)
-            if key not in items:
+            if key not in items or isinstance(binding.implementation, SelectionLedgerReplay):
                 implementation = binding.implementation
                 _add_replay_binding_item(
                     items,
@@ -12873,6 +12872,13 @@ def _native_engine_evidence(
                         f"{type(implementation).__module__}.{type(implementation).__qualname__}"
                     ),
                 )
+                if isinstance(binding.implementation, SelectionLedgerReplay):
+                    items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
+                    items[
+                        key
+                    ].reconstruction_reason = (
+                        "Selection-period frozen ledger with verified causal history."
+                    )
             evidence.append(
                 ReplayStrategyBindingEvidence(
                     lottery_type=lottery_type,
@@ -12881,8 +12887,12 @@ def _native_engine_evidence(
                     source_kind="NATIVE_BACKFILL_ENGINE",
                     source_locator=(
                         "src/lottolab/application/native_replay_inventory.py"
-                        f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version};"
-                        f"fingerprint={strategy.fingerprint}"
+                        f"#strategy_id={strategy.strategy_id};version={strategy.strategy_version}"
+                        + (
+                            f";fingerprint={strategy.fingerprint}"
+                            if not isinstance(binding.implementation, SelectionLedgerReplay)
+                            else ""
+                        )
                     ),
                 )
             )

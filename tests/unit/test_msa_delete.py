@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import io
 import json
+import mmap
 import os
 import plistlib
 import subprocess
@@ -785,6 +786,162 @@ def test_current_worktree_product_reference_is_blocked_including_untracked_file(
 
     assert not decision.allowed
     assert "目前工作樹" in decision.reason
+
+
+def test_protection_scan_keeps_long_timeout_through_run_wrapper_without_timeout_kw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    observed_timeouts: list[int] = []
+    original_external_run = context.external.run
+
+    def observe_timeout(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        observed_timeouts.append(timeout)
+        return original_external_run(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(context.external, "run", observe_timeout)
+    original_run = msa_delete.DeleteManager._run  # pyright: ignore[reportPrivateUsage]
+
+    def wrapped_run(
+        manager: msa_delete.DeleteManager,
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return original_run(manager, argv, cwd=cwd)
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_run", wrapped_run)
+    manager = context.manager()
+
+    assert manager._worktree_list().returncode == 0  # pyright: ignore[reportPrivateUsage]
+    assert observed_timeouts == [msa_delete.PROTECTION_SCAN_TIMEOUT_SECONDS]
+
+
+@pytest.mark.parametrize("scan_kind", ["product", "worktree_list"])
+def test_protection_scan_retries_once_after_io_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scan_kind: str,
+) -> None:
+    context = _context(tmp_path)
+    original_run = context.external.run
+    scan_timeouts: list[int] = []
+
+    def timeout_then_succeed(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        is_product_scan = "grep" in argv and "--no-index" not in argv
+        is_worktree_list = "worktree" in argv and "list" in argv
+        is_target_scan = is_product_scan if scan_kind == "product" else is_worktree_list
+        if is_target_scan:
+            scan_timeouts.append(timeout)
+            if len(scan_timeouts) == 1:
+                return subprocess.CompletedProcess(
+                    argv,
+                    msa_delete.COMMAND_TIMEOUT_RETURN_CODE,
+                    "",
+                    "synthetic timeout",
+                )
+        return original_run(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(context.external, "run", timeout_then_succeed)
+    manager = context.manager()
+    if scan_kind == "product":
+        manager._product_references("origin/main")  # pyright: ignore[reportPrivateUsage]
+    else:
+        assert manager._worktree_list().returncode == 0  # pyright: ignore[reportPrivateUsage]
+
+    assert scan_timeouts == [msa_delete.PROTECTION_SCAN_TIMEOUT_SECONDS] * 2
+
+
+@pytest.mark.parametrize("scan_kind", ["product", "worktree_list"])
+def test_two_protection_scan_timeouts_keep_target_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scan_kind: str,
+) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "timeout-protected-scan-target"
+    target.write_text("keep", encoding="utf-8")
+    original_run = context.external.run
+    scan_timeouts: list[int] = []
+
+    def always_timeout(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        is_product_scan = "grep" in argv and "--no-index" not in argv
+        is_worktree_list = "worktree" in argv and "list" in argv
+        is_target_scan = is_product_scan if scan_kind == "product" else is_worktree_list
+        if is_target_scan:
+            scan_timeouts.append(timeout)
+            return subprocess.CompletedProcess(
+                argv, msa_delete.COMMAND_TIMEOUT_RETURN_CODE, "", "synthetic timeout"
+            )
+        return original_run(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(context.external, "run", always_timeout)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "I/O 逾時，可稍後重跑" in decision.reason
+    assert scan_timeouts == [msa_delete.PROTECTION_SCAN_TIMEOUT_SECONDS] * 2
+
+
+def test_origin_commit_cache_rescans_on_new_commit_but_not_same_commit(
+    tmp_path: Path,
+) -> None:
+    first_reference = tmp_path / "origin-first"
+    second_reference = tmp_path / "origin-second"
+    context = _context(tmp_path, product_source=f'PRODUCT_PATH = "{first_reference}"\n')
+    manager = context.manager()
+
+    first = manager._product_references("origin/main")  # pyright: ignore[reportPrivateUsage]
+    same_commit = manager._product_references("origin/main")  # pyright: ignore[reportPrivateUsage]
+    assert same_commit == first
+    assert sum("grep" in call for call in context.external.calls) == 1
+
+    source = context.repo / "src/lottolab/product.py"
+    source.write_text(f'PRODUCT_PATH = "{second_reference}"\n', encoding="utf-8")
+    _git(context.repo, "add", "src/lottolab/product.py")
+    _git(context.repo, "commit", "-m", "change origin product reference")
+    _git(context.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    changed_commit = manager._product_references("origin/main")  # pyright: ignore[reportPrivateUsage]
+
+    assert first[0].path == first_reference
+    assert changed_commit[0].path == second_reference
+    assert sum("grep" in call for call in context.external.calls) == 2
+
+
+def test_worktree_mmap_content_change_is_scanned_without_metadata_key_reuse(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path, product_source="p='/alpha'\n")
+    manager = context.manager()
+    source = context.repo / "src/lottolab/product.py"
+
+    with source.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+        mapping[4:5] = b"b"
+        first = manager._product_references(None)  # pyright: ignore[reportPrivateUsage]
+        stat_before = source.stat()
+        mapping[4:5] = b"c"
+        stat_after = source.stat()
+        second = manager._product_references(None)  # pyright: ignore[reportPrivateUsage]
+
+    assert (stat_before.st_size, stat_before.st_mtime_ns, stat_before.st_ctime_ns) == (
+        stat_after.st_size,
+        stat_after.st_mtime_ns,
+        stat_after.st_ctime_ns,
+    )
+    assert Path("/blpha") in {item.path for item in first}
+    assert Path("/clpha") in {item.path for item in second}
+    worktree_greps = [
+        call for call in context.external.calls if "grep" in call and "--no-index" in call
+    ]
+    assert len(worktree_greps) == 2
 
 
 def test_quoted_product_reference_preserves_paths_with_spaces(tmp_path: Path) -> None:
@@ -2694,6 +2851,9 @@ def test_batch_rebuilds_protections_after_confirmation(
     class ChangeOnConfirm(FakeInput):
         def readline(self, size: int = -1) -> str:
             context.external.crontab_text = f"* * * * * {target}\n"
+            (context.repo / "src/lottolab/product.py").write_text(
+                f'PRODUCT_PATH = "{target}"\n', encoding="utf-8"
+            )
             return "y\n"
 
     def fake_execute(
@@ -2715,6 +2875,9 @@ def test_batch_rebuilds_protections_after_confirmation(
         "PREVIEW_ONLY",
         "BLOCKED_ON_RECHECK",
     ]
+    assert sum(
+        "grep" in call and "--no-index" in call for call in context.external.calls
+    ) == 2
 
 
 def test_batch_stops_after_unexpected_error_and_lists_uncompleted_items(

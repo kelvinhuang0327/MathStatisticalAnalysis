@@ -76,6 +76,7 @@ WORKTREE_REMOVE_SECONDS_PER_FILE = 1
 WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
 COMMAND_TIMEOUT_RETURN_CODE = 124
 PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
+PROTECTION_SCAN_TIMEOUT_SECONDS = 120
 _PARSE_CACHE_MAX_ENTRIES = 256
 _PARSE_CACHE_MAX_TOTAL_BYTES = 2 * 1024 * 1024
 _PARSE_CACHE_MAX_INPUT_BYTES = 64 * 1024
@@ -125,6 +126,14 @@ class _ProductReferenceCacheEntry:
     ref: str | None
     stdout_sha256: bytes
     stdout_size: int
+    home: str
+    main_checkout_aliases: tuple[str, ...]
+    paths: tuple[ProtectedPath, ...]
+    estimated_size: int
+
+
+@dataclass(frozen=True)
+class _OriginProductReferenceCacheEntry:
     home: str
     main_checkout_aliases: tuple[str, ...]
     paths: tuple[ProtectedPath, ...]
@@ -393,6 +402,29 @@ def _runtime_git_revision(runtime: Runtime, revision: str) -> str | None:
     runner = runtime.command_runner or _default_command_runner
     result = runner(
         ["git", "-c", "core.fsmonitor=false", "rev-parse", "--verify", revision],
+        cwd=checkout,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def _runtime_git_commit_id(runtime: Runtime, revision: str) -> str | None:
+    """Resolve a revision to its complete commit object ID."""
+    checkout = runtime.main_checkout or runtime.repo
+    runner = runtime.command_runner or _default_command_runner
+    result = runner(
+        [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{revision}^{{commit}}",
+        ],
         cwd=checkout,
         timeout=30,
     )
@@ -683,6 +715,7 @@ class DeleteManager:
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
+        self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
         # Cache only successful pure path-text parses. All source reads and
@@ -699,6 +732,40 @@ class DeleteManager:
         self._product_reference_cache_hits = 0
         self._product_reference_cache_misses = 0
         self._product_reference_cache_enabled = True
+        self._origin_product_reference_cache: OrderedDict[
+            str, _OriginProductReferenceCacheEntry
+        ] = OrderedDict()
+        self._origin_product_reference_cache_bytes = 0
+        self._origin_product_reference_cache_hits = 0
+        self._origin_product_reference_cache_misses = 0
+
+    def _run_retryable_scan(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        success_codes: tuple[int, ...] = (0,),
+    ) -> subprocess.CompletedProcess[str]:
+        def run_scan() -> subprocess.CompletedProcess[str]:
+            previous_override = self._scan_timeout_override
+            self._scan_timeout_override = PROTECTION_SCAN_TIMEOUT_SECONDS
+            try:
+                return self._run(argv, cwd=cwd)
+            finally:
+                self._scan_timeout_override = previous_override
+
+        result = run_scan()
+        if result.returncode != COMMAND_TIMEOUT_RETURN_CODE:
+            return result
+
+        retry = run_scan()
+        if retry.returncode in success_codes:
+            return retry
+        note = "I/O 逾時，可稍後重跑。"
+        stderr = retry.stderr.rstrip()
+        if note not in stderr:
+            stderr = f"{stderr}；{note}" if stderr else note
+        return subprocess.CompletedProcess(retry.args, retry.returncode, retry.stdout, stderr)
 
     def _cached_path_references(self, source_kind: str, raw: bytes) -> tuple[Path, ...]:
         """Reuse parsing only when the exact successfully read bytes match."""
@@ -761,8 +828,7 @@ class DeleteManager:
         self.recent_conversation_error = None
         self.private_sizes.clear()
         return [
-            "產品路徑掃描與保護快取（_batch_protections，含 origin/main 和工作樹 "
-            "git grep 結果）：清空，逐項重掃",
+            "批次保護快取清空；工作樹 git grep 逐項重掃，origin 解析快取依完整 commit id 重用",
             "預覽索引與 worktree 清單（_batch_path_index、_batch_worktree_list、"
             "_batch_worktree_entries）：清空，逐項重建",
             "files-only 掃描根目錄、連結與 worktree 根目錄：清空，重新掃描",
@@ -773,7 +839,7 @@ class DeleteManager:
     def _worktree_list(self) -> subprocess.CompletedProcess[str]:
         if self._batch_cache_enabled and self._batch_worktree_list is not None:
             return self._batch_worktree_list
-        result = self._run(
+        result = self._run_retryable_scan(
             ["git", "-C", str(self.runtime.repo), "worktree", "list", "--porcelain"],
             cwd=self.runtime.repo,
         )
@@ -1095,13 +1161,20 @@ class DeleteManager:
         argv: list[str],
         *,
         cwd: Path | None = None,
-        timeout: int = 30,
+        timeout: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         command = list(argv)
         if command and command[0] == "git" and "-c" not in command:
             # Prevent global fsmonitor settings from launching one daemon per worktree.
             command[1:1] = ["-c", "core.fsmonitor=false"]
-        return self.command_runner(command, cwd=cwd or self.runtime.repo, timeout=timeout)
+        resolved_timeout = timeout
+        if resolved_timeout is None:
+            resolved_timeout = self._scan_timeout_override or 30
+        return self.command_runner(
+            command,
+            cwd=cwd or self.runtime.repo,
+            timeout=resolved_timeout,
+        )
 
     def run(
         self,
@@ -1773,37 +1846,62 @@ class DeleteManager:
         if ref is None:
             argv.append("--no-index")
         argv.extend(["-I", "-F", "-n", "-e", "/"])
+        commit_id = (
+            _runtime_git_commit_id(self.runtime, ref) if ref is not None else None
+        )
         if ref is not None:
-            argv.append(ref)
+            argv.append(commit_id or ref)
         argv.extend(["--", "src/lottolab", "tools"])
-        result = self._run(argv, cwd=self.runtime.repo)
-        if result.returncode not in (0, 1):
-            raise RuntimeError(_command_error(result))
 
         source_kind = "worktree" if ref is None else "origin"
         source_name = f"src/lottolab or tools ({ref or '目前工作樹'})"
         main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
         main_checkout_alias_key = tuple(sorted(str(alias) for alias in main_checkout_aliases))
         home_key = str(self.runtime.home)
+
+        if commit_id is not None and self._product_reference_cache_enabled:
+            cached_commit = self._origin_product_reference_cache.get(commit_id)
+            if (
+                cached_commit is not None
+                and cached_commit.home == home_key
+                and cached_commit.main_checkout_aliases == main_checkout_alias_key
+            ):
+                self._origin_product_reference_cache.move_to_end(commit_id)
+                self._origin_product_reference_cache_hits += 1
+                return [
+                    ProtectedPath(item.path, source_name, container=item.container)
+                    for item in cached_commit.paths
+                ]
+            self._origin_product_reference_cache_misses += 1
+
+        result = self._run_retryable_scan(
+            argv,
+            cwd=self.runtime.repo,
+            success_codes=(0, 1),
+        )
+        if result.returncode not in (0, 1):
+            raise RuntimeError(_command_error(result))
+
         stdout_bytes = result.stdout.encode("utf-8")
         stdout_sha256 = hashlib.sha256(stdout_bytes).digest()
-        cached = self._product_reference_cache.get(source_kind)
-        if (
-            self._product_reference_cache_enabled
-            and cached is not None
-            and cached.ref == ref
-            and cached.stdout_sha256 == stdout_sha256
-            and cached.stdout_size == len(stdout_bytes)
-            and cached.home == home_key
-            and cached.main_checkout_aliases == main_checkout_alias_key
-        ):
-            self._product_reference_cache_hits += 1
-            return list(cached.paths)
+        if commit_id is None:
+            cached = self._product_reference_cache.get(source_kind)
+            if (
+                self._product_reference_cache_enabled
+                and cached is not None
+                and cached.ref == ref
+                and cached.stdout_sha256 == stdout_sha256
+                and cached.stdout_size == len(stdout_bytes)
+                and cached.home == home_key
+                and cached.main_checkout_aliases == main_checkout_alias_key
+            ):
+                self._product_reference_cache_hits += 1
+                return list(cached.paths)
 
-        self._product_reference_cache_misses += 1
-        if cached is not None:
-            self._product_reference_cache_bytes -= cached.estimated_size
-            del self._product_reference_cache[source_kind]
+            self._product_reference_cache_misses += 1
+            if cached is not None:
+                self._product_reference_cache_bytes -= cached.estimated_size
+                del self._product_reference_cache[source_kind]
 
         paths: list[ProtectedPath] = []
         for output_line in result.stdout.splitlines():
@@ -1813,7 +1911,37 @@ class DeleteManager:
                 is_container = _is_container_reference(value, main_checkout_aliases)
                 paths.append(ProtectedPath(value, source_name, container=is_container))
 
-        if self._product_reference_cache_enabled:
+        if commit_id is not None and self._product_reference_cache_enabled:
+            paths_tuple = tuple(paths)
+            estimated_size = 128 + sum(
+                _PRODUCT_REFERENCE_CACHE_BYTES_PER_PATH
+                + len(str(item.path).encode("utf-8"))
+                + len(item.source.encode("utf-8"))
+                for item in paths_tuple
+            )
+            old_entry = self._origin_product_reference_cache.pop(commit_id, None)
+            if old_entry is not None:
+                self._origin_product_reference_cache_bytes -= old_entry.estimated_size
+            if (
+                estimated_size + self._origin_product_reference_cache_bytes
+                <= _PRODUCT_REFERENCE_CACHE_MAX_TOTAL_BYTES
+            ):
+                self._origin_product_reference_cache[commit_id] = _OriginProductReferenceCacheEntry(
+                    home=home_key,
+                    main_checkout_aliases=main_checkout_alias_key,
+                    paths=paths_tuple,
+                    estimated_size=estimated_size,
+                )
+                self._origin_product_reference_cache_bytes += estimated_size
+                while (
+                    self._origin_product_reference_cache_bytes
+                    > _PRODUCT_REFERENCE_CACHE_MAX_TOTAL_BYTES
+                ):
+                    _old_commit, old_value = self._origin_product_reference_cache.popitem(
+                        last=False
+                    )
+                    self._origin_product_reference_cache_bytes -= old_value.estimated_size
+        elif commit_id is None and self._product_reference_cache_enabled:
             paths_tuple = tuple(paths)
             estimated_size = 128 + sum(
                 _PRODUCT_REFERENCE_CACHE_BYTES_PER_PATH
@@ -2047,7 +2175,7 @@ class DeleteManager:
                 timeout=timeout,
             )
             if result.returncode == COMMAND_TIMEOUT_RETURN_CODE:
-                list_result = self._run(
+                list_result = self._run_retryable_scan(
                     [
                         "git",
                         "-C",

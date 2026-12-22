@@ -1,13 +1,16 @@
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from tools import msa_inventory_ranking_coverage as coverage
 
+from lottolab.application.native_replay_inventory import SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
 from lottolab.domain.draws import LotteryType
 
 
@@ -67,7 +70,10 @@ def _install_inventory(
 
     def fake_native_inventory(
         _lottery: LotteryType,
+        *,
+        include_explicit_k5_research: bool = False,
     ) -> tuple[tuple[Any, ...], dict[str, dict[str, str]]]:
+        assert include_explicit_k5_research
         return bindings, accounts
 
     def fake_catalog_list(**_kwargs: Any) -> list[int]:
@@ -470,6 +476,117 @@ def test_build_report_is_aggregate_only(monkeypatch: pytest.MonkeyPatch) -> None
     )
 
 
+POLICY_FILE = Path(coverage.__file__).resolve().parents[1] / coverage.EXCLUSION_POLICY_PATH
+
+
+def _cli_report(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    report = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert report.pop("exclusion_policy") == {
+        "path": "config/ranking_coverage_exclusions.json",
+        "sha256": hashlib.sha256(POLICY_FILE.read_bytes()).hexdigest(),
+    }
+    return report
+
+
+def test_repository_policy_matches_the_real_inventory_exactly() -> None:
+    rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
+    exclusions = coverage.parse_exclusions(rows)
+    parents = {item.strategy_id for item in exclusions if not item.strategy_id.endswith("_layout")}
+
+    assert len(exclusions) == 16
+    assert {item.strategy_id for item in exclusions} == parents | {f"{p}_layout" for p in parents}
+
+    report = coverage._lottery_report(
+        "BIG_LOTTO",
+        [],
+        False,
+        snapshot_sha256="a" * 64,
+        tool_revision="b" * 40,
+        all_exclusions=exclusions,
+        include_identities=True,
+    )
+    dispositions = {
+        cast(str, row["strategy_id"]): row["disposition"]
+        for row in cast(list[dict[str, object]], report["identity_dispositions"])
+    }
+
+    assert report["policy_excluded_count"] == 16
+    assert report["policy_denominator"] == len(dispositions) - 16
+    assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == {
+        item.strategy_id for item in exclusions
+    }
+    # The opt-in K5 research strategies are runnable, so they stay in the denominator.
+    assert dispositions.keys() >= SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+
+
+def test_excluded_strategy_that_gains_a_valid_rank_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exclusion = coverage.Exclusion("BIG_LOTTO", "excluded", "v1", "Owner policy")
+    identities = [("covered", "v1"), ("excluded", "v1")]
+
+    ranked = _report(monkeypatch, identities, [_row("covered"), _row("excluded")], (exclusion,))
+    unranked = _report(monkeypatch, identities, [_row("covered")], (exclusion,))
+
+    assert ranked["policy_excluded_with_valid_rank"] == 1
+    assert unranked["policy_excluded_with_valid_rank"] == 0
+    assert ranked["valid_covered_identities"] == unranked["valid_covered_identities"] == 1
+    assert ranked["policy_denominator"] == unranked["policy_denominator"] == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("[]", "root must be an object"),
+        ('{"schema":"other","exclusions":[]}', "schema must be"),
+        ('{"schema":"msa-ranking-coverage-exclusions/1"}', "needs an exclusions list"),
+    ],
+)
+def test_malformed_policy_file_is_rejected(tmp_path: Path, content: str, message: str) -> None:
+    path = tmp_path / "policy.json"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        coverage.load_exclusion_policy(path)
+
+
+def test_cli_adds_extra_exclusions_to_the_policy_and_rejects_repeats(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot_path = tmp_path / "snapshot.json"
+    snapshot_path.write_text('{"rankings":{}}', encoding="utf-8")
+    rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
+    extra = {
+        "lottery_type": "BIG_LOTTO",
+        "strategy_id": "extra",
+        "strategy_version": "v1",
+        "reason": "one run only",
+    }
+    received: list[object] = []
+
+    def fake_build_report(
+        _snapshot: dict[str, object], _raw_bytes: bytes, exclusions: object, **_kwargs: Any
+    ) -> dict[str, object]:
+        coverage.parse_exclusions(exclusions)
+        received.append(exclusions)
+        return {}
+
+    monkeypatch.setattr(coverage, "build_report", fake_build_report)
+    command = ["--snapshot", str(snapshot_path)]
+
+    assert coverage.main(command) == 0
+    assert coverage.main([*command, "--exclude-json", json.dumps([extra])]) == 0
+    assert received == [rows, [*rows, extra]]
+    capsys.readouterr()
+
+    assert coverage.main([*command, "--exclude-json", json.dumps([rows[0]])]) == 2
+    assert "duplicate exclusion identity" in capsys.readouterr().err
+    assert coverage.main([*command, "--exclude-json", "{}"]) == 2
+    assert "must be a list" in capsys.readouterr().err
+
+
 def test_cli_identity_flag_is_opt_in(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
@@ -497,13 +614,13 @@ def test_cli_identity_flag_is_opt_in(
 
     monkeypatch.setattr(coverage, "build_report", fake_build_report)
     assert coverage.main(["--snapshot", str(snapshot_path)]) == 0
-    assert json.loads(capsys.readouterr().out) == {
+    assert _cli_report(capsys) == {
         "include_identities": False,
         "include_blockers": False,
         "include_conflict_fields": False,
     }
     assert coverage.main(["--snapshot", str(snapshot_path), "--include-identities"]) == 0
-    assert json.loads(capsys.readouterr().out) == {
+    assert _cli_report(capsys) == {
         "include_identities": True,
         "include_blockers": False,
         "include_conflict_fields": False,
@@ -514,7 +631,7 @@ def test_cli_identity_flag_is_opt_in(
         )
         == 0
     )
-    assert json.loads(capsys.readouterr().out) == {
+    assert _cli_report(capsys) == {
         "include_identities": True,
         "include_blockers": False,
         "include_conflict_fields": True,

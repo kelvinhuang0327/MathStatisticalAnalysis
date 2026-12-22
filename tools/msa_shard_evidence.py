@@ -21,7 +21,11 @@ DURATION_PREFIX = "MSA_BACKEND_TEST_DURATION_JSON="
 WRAPPER_SOURCE = "msa_backend_test_shard_wrapper"
 ENVELOPE_SOURCE = "msa_focused_pytest_dispatch"
 SHA_PATTERN = re.compile(r"[0-9a-fA-F]{40}\Z")
+LOG_TIMESTAMP_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 SHARDS = frozenset({f"shard-{index}" for index in range(1, 6)})
+MISSING_PHASE_REASON_KEYS = frozenset(
+    {"setup_skipped_call_missing", "setup_failed_call_missing", "unexplained"}
+)
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -240,13 +244,44 @@ def _summarize(
                 duration_issues.append("duration_exit_invalid")
             elif duration.get("pytest_exit_code") != count.get("exit_code"):
                 duration_issues.append("duration_count_exit_mismatch")
-            if duration.get("complete") is not True:
-                duration_issues.append("duration_incomplete")
-            for metric in (
-                "missing_phase_count",
-                "invalid_report_count",
-                "unknown_file_report_count",
+            missing_phase_count = duration.get("missing_phase_count")
+            missing_phase_reasons = duration.get("missing_phase_reason_counts")
+            reasons = cast(dict[str, Any], missing_phase_reasons) if isinstance(
+                missing_phase_reasons, dict
+            ) else {}
+            valid_reason_counts = (
+                isinstance(missing_phase_reasons, dict)
+                and set(reasons) == set(MISSING_PHASE_REASON_KEYS)
+                and all(
+                    type(reasons[key]) is int and cast(int, reasons[key]) >= 0
+                    for key in MISSING_PHASE_REASON_KEYS
+                )
+            )
+            valid_missing_phase_count = (
+                type(missing_phase_count) is int
+                and missing_phase_count >= 0
+                and valid_reason_counts
+                and missing_phase_count
+                == sum(cast(list[int], list(reasons.values())))
+            )
+            duration_complete = valid_missing_phase_count
+            if duration_complete:
+                duration_complete = (
+                    reasons["unexplained"] == 0 and reasons["setup_failed_call_missing"] == 0
+                )
+            if not valid_missing_phase_count:
+                duration_issues.append("duration_missing_phase_count_invalid")
+            if type(duration.get("complete")) is not bool:
+                duration_issues.append("duration_complete_flag_invalid")
+            elif duration.get("complete") is False and not (
+                duration_complete
+                and valid_reason_counts
+                and reasons["setup_skipped_call_missing"] > 0
             ):
+                duration_issues.append("duration_incomplete")
+            if not duration_complete:
+                duration_issues.append("duration_incomplete")
+            for metric in ("invalid_report_count", "unknown_file_report_count"):
                 if type(duration.get(metric)) is not int or duration[metric] != 0:
                     duration_issues.append(f"duration_{metric}_invalid")
             duration_groups.append(
@@ -254,7 +289,7 @@ def _summarize(
                     "group_index": index,
                     "pytest_exit_code": count.get("exit_code"),
                     "count_complete": count.get("complete"),
-                    "duration_complete": duration.get("complete"),
+                    "duration_complete": duration_complete,
                 }
             )
     else:
@@ -311,6 +346,9 @@ def analyze_job_log(log_text: str, job_metadata: object) -> dict[str, Any]:
     }
     parse_issues: list[str] = []
     for line in log_text.splitlines():
+        timestamp_match = LOG_TIMESTAMP_PREFIX.match(line)
+        if timestamp_match is not None:
+            line = line[timestamp_match.end() :]
         for prefix in records:
             if line.startswith(prefix):
                 item = _safe_record(line[len(prefix) :])

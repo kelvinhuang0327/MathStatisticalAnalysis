@@ -6,22 +6,29 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
+import tempfile
+import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, cast
+from stat import S_ISREG
+from typing import Any, Literal, NamedTuple, cast
 
 from fastapi.routing import APIRoute
 
@@ -2338,6 +2345,310 @@ def _chain_multi_version_cohorts(
     return 0
 
 
+# A preview is a full APFS clone of the target plus its SQLite journal. SIGKILL, a
+# crash or a power loss can leave it behind. Finding leftovers opens no file in the
+# database directory: every verdict comes from names, stat results, ps and lsof.
+_PREVIEW_NAME = re.compile(
+    r"\.(?P<database>[^/]+)\.atomic-preview-"
+    r"(?:pid(?P<pid>[1-9][0-9]{0,8})-start(?P<start>[0-9]{1,20})-)?"
+    r"[0-9a-f]{32}\.sqlite3(?P<sidecar>-journal|-wal|-shm)?"
+)
+_LEGACY_PREVIEW_MIN_AGE_SECONDS = 24 * 60 * 60
+# "msa_merge.py" or "tools.msa_merge", but not msa_merge_safety or test_msa_merge_*.py.
+_MERGE_COMMAND = re.compile(r"(?<![A-Za-z0-9_])msa_merge(?![A-Za-z0-9_])")
+
+
+def _process_start(pid: int) -> int | None:
+    """Kernel start time of a process, or None when it cannot be read."""
+    try:
+        if sys.platform == "darwin":
+            proc_pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+            proc_pidinfo.argtypes = (
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            )
+            proc_pidinfo.restype = ctypes.c_int
+            info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+            if proc_pidinfo(pid, 3, 0, info, len(info)) != len(info):  # PROC_PIDTBSDINFO
+                return None
+            seconds, microseconds = struct.unpack_from("=QQ", info.raw, 120)
+            return seconds * 1_000_000 + microseconds
+        fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2]
+        return int(fields.split()[19])  # starttime in clock ticks since boot
+    except (OSError, AttributeError, ValueError, IndexError):
+        return None
+
+
+def _atomic_preview_name(database: str) -> str:
+    """Name a preview after its creator so a later run can tell whether it is gone."""
+    pid = os.getpid()
+    started = _process_start(pid)
+    # Without a start time the name stays old-style, which has the stricter rule.
+    creator = "" if started is None else f"pid{pid}-start{started}-"
+    return f".{database}.atomic-preview-{creator}{uuid.uuid4().hex}.sqlite3"
+
+
+def _creator_blocker(pid: int, start: int) -> str | None:
+    """Why the recorded creator may still be running, or None when it is gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass  # alive and owned by another user
+    except OSError as exc:
+        return f"cannot check creator pid {pid}: {exc}"
+    current = _process_start(pid)
+    if current is None:
+        return f"cannot read the start time of live pid {pid}"
+    return f"creator pid {pid} is still running" if current == start else None
+
+
+def _open_file_names() -> frozenset[str] | None:
+    """Names of all files this user holds open; None unless lsof also saw our sentinel."""
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        with tempfile.NamedTemporaryFile(prefix="msa-merge-sentinel-") as sentinel:
+            result = subprocess.run(
+                [lsof, "-nP", "-w", "-F", "pn", "-u", str(os.getuid())],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            sentinel_name = Path(sentinel.name).name
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or result.stderr:
+        return None
+    # Base names, so a differently spelled directory can only keep a file, not lose it.
+    names = frozenset(
+        line[1:].rpartition("/")[2] for line in result.stdout.splitlines() if line.startswith("n")
+    )
+    return names if sentinel_name in names else None
+
+
+def _other_merge_processes() -> list[int] | None:
+    """PIDs of other running msa_merge processes; None when they cannot be listed."""
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-A", "-ww", "-o", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    table: dict[int, tuple[int, str]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = (int(fields[1]), fields[2])
+    if result.returncode != 0 or os.getpid() not in table:
+        return None
+    # This process and the shells that started it also name msa_merge.
+    lineage: set[int] = set()
+    current = os.getpid()
+    while current in table and current not in lineage:
+        lineage.add(current)
+        current = table[current][0]
+    return sorted(
+        pid
+        for pid, (_parent, command) in table.items()
+        if pid not in lineage and "python" in command.lower() and _MERGE_COMMAND.search(command)
+    )
+
+
+def _writer_lock_may_be_held(
+    directory: Path, database: str, open_names: frozenset[str] | None
+) -> bool:
+    """A flock needs an open descriptor, so a lock file that nobody has open is free."""
+    formal = canonical_project_root() / "data" / "databases"
+    lock_directory = formal / "locks" if directory.is_relative_to(formal) else directory
+    lock = lock_directory / f"{database}.writer.lock"
+    return os.path.lexists(lock) and (open_names is None or lock.name in open_names)
+
+
+class _PreviewFile(NamedTuple):
+    path: Path
+    database: str
+    identity: tuple[int, int]
+    size: int
+    stale: bool
+    reason: str
+
+
+def _inspect_previews(directory: Path, *, locked_database: str | None = None) -> list[_PreviewFile]:
+    """Every preview file in ``directory`` and why it is or is not a leftover.
+
+    A creator-stamped name is stale when that process is gone and nothing has the
+    files open. An old-style name must also be unchanged (ctime, because a clone
+    keeps the source mtime) for over 24 hours, with no msa_merge running and the
+    writer lock free. Anything that cannot be checked keeps the file.
+    """
+    groups: dict[str, list[tuple[Path, re.Match[str], os.stat_result]]] = {}
+    try:
+        entries = sorted(directory.iterdir())
+    except FileNotFoundError:
+        return []
+    for entry in entries:
+        match = _PREVIEW_NAME.fullmatch(entry.name)
+        if match is None:
+            continue
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            continue
+        base = entry.name.removesuffix(match["sidecar"] or "")
+        groups.setdefault(base, []).append((entry, match, info))
+    if not groups:
+        return []
+
+    open_names = _open_file_names()
+    old_style = any(members[0][1]["pid"] is None for members in groups.values())
+    processes = _other_merge_processes() if old_style else []
+    found: list[_PreviewFile] = []
+    for members in groups.values():
+        match = members[0][1]
+        database = match["database"]
+        blockers: list[str] = []
+        if open_names is None:
+            blockers.append("lsof could not prove which files are open")
+        elif any(path.name in open_names for path, _, _ in members):
+            blockers.append("a process has it open")
+        if match["pid"] is not None:
+            evidence = f"creator pid {match['pid']} is gone; not open"
+            creator = _creator_blocker(int(match["pid"]), int(match["start"]))
+            if creator is not None:
+                blockers.append(creator)
+        else:
+            evidence = (
+                "old-style name unchanged for over 24 h; no msa_merge process; "
+                "writer lock free; not open"
+            )
+            age = time.time() - max(info.st_ctime for _, _, info in members)
+            if age <= _LEGACY_PREVIEW_MIN_AGE_SECONDS:
+                blockers.append(
+                    f"old-style name changed {age / 3600:.1f} h ago (must be over 24 h)"
+                )
+            if processes is None:
+                blockers.append("cannot list processes")
+            elif processes:
+                blockers.append(f"msa_merge is running (pid {', '.join(map(str, processes))})")
+            if database != locked_database and _writer_lock_may_be_held(
+                directory, database, open_names
+            ):
+                blockers.append("writer lock may be held")
+        for path, _, info in members:
+            own = list(blockers)
+            if not S_ISREG(info.st_mode) or info.st_nlink != 1:
+                own.append("not a single-link regular file")
+            found.append(
+                _PreviewFile(
+                    path=path,
+                    database=database,
+                    identity=(info.st_dev, info.st_ino),
+                    size=info.st_size,
+                    stale=not own,
+                    reason="; ".join(own) if own else evidence,
+                )
+            )
+    return found
+
+
+def _warn_stale_previews(clone_target: Path | None) -> None:
+    """Advisory only: a failure here must not change what the command does."""
+    try:
+        root = canonical_project_root()
+        directory = root / "data" / "databases" if clone_target is None else clone_target.parent
+        stale = [found for found in _inspect_previews(directory) if found.stale]
+        if not stale:
+            return
+        command = [str(root / ".venv/bin/python"), "tools/msa_merge.py", "--clean-stale-previews"]
+        if clone_target is not None:
+            command += ["--clone-target", str(clone_target)]
+        print(
+            f"msa_merge: WARN {len(stale)} leftover preview files "
+            f"({sum(found.size for found in stale)} bytes) in {directory}\n"
+            f"  預覽: cd {shlex.quote(str(root))} && {shlex.join(command)}\n"
+            f"  清除: 在上面的指令後面加 --execute, 並在終端機輸入 y",
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        print(f"msa_merge: WARN leftover preview check failed: {exc}", file=sys.stderr)
+
+
+def _delete_confirmed_preview(directory: Path, confirmed: _PreviewFile) -> bool:
+    """Re-verify one confirmed file under the writer lock, then unlink it."""
+    now = next(
+        (
+            found
+            for found in _inspect_previews(directory, locked_database=confirmed.database)
+            if found.path == confirmed.path
+        ),
+        None,
+    )
+    if now is None:
+        print(f"SKIPPED {confirmed.path}: no longer present")
+    elif not now.stale:
+        print(f"SKIPPED {confirmed.path}: {now.reason}")
+    elif now.identity != confirmed.identity:
+        print(f"SKIPPED {confirmed.path}: replaced after confirmation")
+    else:
+        try:
+            confirmed.path.unlink()
+        except OSError as exc:
+            print(f"FAILED {confirmed.path}: {exc}")
+        else:
+            print(f"DELETED {confirmed.path}")
+            return True
+    return False
+
+
+def _clean_stale_previews(*, execute: bool, clone_target: Path | None) -> int:
+    """List leftover previews; with ``execute``, delete them after a typed ``y``."""
+    root = canonical_project_root()
+    directory = (
+        root / "data" / "databases"
+        if clone_target is None
+        else _validated_clone_target(clone_target, root).parent
+    )
+    previews = _inspect_previews(directory)
+    print(f"Directory: {directory}")
+    for found in previews:
+        verdict = "STALE" if found.stale else "KEEP"
+        print(f"{verdict} {found.path} ({found.size} bytes): {found.reason}")
+    stale = [found for found in previews if found.stale]
+    print(f"Stale preview files: {len(stale)}, {sum(found.size for found in stale)} bytes")
+    if not execute:
+        print("Preview only; nothing was deleted.")
+        return 0
+    if not stale:
+        return 0
+    if input(f"Delete these {len(stale)} files? [y/N] ") != "y":
+        print("Cancelled")
+        return 1
+    failed = 0
+    with _interrupt_to_exception():
+        for database in sorted({found.database for found in stale}):
+            selected = [found for found in stale if found.database == database]
+            try:
+                with _acquire_writer_lock(directory / database):
+                    for found in selected:
+                        failed += not _delete_confirmed_preview(directory, found)
+            except PermissionError as exc:
+                for found in selected:
+                    print(f"SKIPPED {found.path}: {exc}")
+                failed += len(selected)
+    return 1 if failed else 0
+
+
 def _preview_atomic_import(
     source: Path,
     target: Path,
@@ -2347,7 +2658,7 @@ def _preview_atomic_import(
     stage_run_ids: set[str],
 ) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
     """Simulate the staged import on a temporary APFS clone and plan stage activations."""
-    preview_path = target.parent / f".{target.name}.atomic-preview-{uuid.uuid4().hex}.sqlite3"
+    preview_path = target.parent / _atomic_preview_name(target.name)
     try:
         _clonefile(target, preview_path)
         os.chmod(preview_path, 0o600)
@@ -2398,10 +2709,15 @@ def _preview_atomic_import(
                 preview.rollback()
         return result, plan, pending_outside_stage
     finally:
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            artifact = Path(f"{preview_path}{suffix}")
-            if artifact.is_file() or artifact.is_symlink():
-                artifact.unlink()
+        # A first SIGHUP/SIGTERM arriving here is delivered only after the files are gone.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
+        try:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                artifact = Path(f"{preview_path}{suffix}")
+                if artifact.is_file() or artifact.is_symlink():
+                    artifact.unlink()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def _verify_target_integrity(target: Path) -> None:
@@ -2469,13 +2785,14 @@ def _merge_and_activate_single_version_cohorts(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
-    predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
-        source,
-        target,
-        evidence_directory,
-        selection_bounds=bounds,
-        stage_run_ids=stage_run_ids,
-    )
+    with _interrupt_to_exception():
+        predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
+            source,
+            target,
+            evidence_directory,
+            selection_bounds=bounds,
+            stage_run_ids=stage_run_ids,
+        )
     prepared_target_hash = _sha256(target)
 
     print(f"Target: {target}")
@@ -2685,7 +3002,7 @@ def _merge_and_activate_single_version_cohorts(
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
@@ -2719,6 +3036,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     mode.add_argument("--activate-run", help="Explicitly activate the executions in one run")
+    mode.add_argument(
+        "--clean-stale-previews",
+        action="store_true",
+        help=(
+            "List preview clones left behind by an interrupted merge; with --execute, "
+            "delete the stale ones after confirmation"
+        ),
+    )
     parser.add_argument(
         "--terminal-evidence-only",
         action="store_true",
@@ -2737,7 +3062,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Request the interactive confirmation before writing cohort decisions",
+        help=(
+            "Request the interactive confirmation before writing cohort decisions "
+            "or deleting stale previews"
+        ),
     )
     parser.add_argument(
         "--clone-target",
@@ -2794,6 +3122,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.install_lineage_schema
         or cohort_mode
         or bool(args.activate_run)
+        or args.clean_stale_previews
     )
     if args.clone_target is not None and not clone_target_mode:
         parser.error("--clone-target requires a database operation")
@@ -2803,12 +3132,30 @@ def main(argv: list[str] | None = None) -> int:
         or args.extend_existing_chains
         or args.activate_run
         or args.and_activate_single_version_cohorts
+        or args.clean_stale_previews
     ):
-        parser.error("--execute requires an activation mode")
+        parser.error("--execute requires an activation mode or --clean-stale-previews")
     if bool(args.activate_run) != bool(args.lottery_type):
         parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    if args.clean_stale_previews:
+        if args.check:
+            parser.error("--clean-stale-previews cannot be combined with --check")
+        if args.execute:
+            if not sys.stdin.isatty():
+                print("interactive terminal confirmation is required", file=sys.stderr)
+                return 1
+            freshness_status = check_main_freshness("msa_merge", argv)
+            if freshness_status:
+                return freshness_status
+        try:
+            return _clean_stale_previews(execute=args.execute, clone_target=args.clone_target)
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
+    if warn_stale_previews:
+        _warn_stale_previews(args.clone_target)
     if args.recover_check:
         if args.check or args.execute:
             parser.error("--recover-check cannot be combined with --check or --execute")
@@ -3105,4 +3452,4 @@ _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(warn_stale_previews=True))

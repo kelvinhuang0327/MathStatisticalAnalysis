@@ -66,7 +66,7 @@ def test_rejects_unknown_counts_and_lotteries() -> None:
     with pytest.raises(ValueError, match="unknown lottery"):
         tool.next_tickets("LOTTO_X", 2, random.Random(0))
     with pytest.raises(ValueError, match="no known layout"):
-        tool.next_tickets("POWER_LOTTO", 13, random.Random(0))
+        tool.next_tickets("POWER_LOTTO", 21, random.Random(0))
 
 
 def test_cli_json_and_list(capsys: pytest.CaptureFixture[str]) -> None:
@@ -80,7 +80,7 @@ def test_cli_json_and_list(capsys: pytest.CaptureFixture[str]) -> None:
     counts = json.loads(capsys.readouterr().out)["ticket_counts"]
     assert counts[:3] == [1, 2, 3]
 
-    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "13"]) == 2
+    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "21"]) == 2
     assert "no known layout" in capsys.readouterr().err
 
 

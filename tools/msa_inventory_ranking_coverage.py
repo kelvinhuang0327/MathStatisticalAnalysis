@@ -4,6 +4,9 @@
 This read-only report consumes an existing ``msa_ranking_acceptance`` snapshot.
 It never opens a database, calls the API, or computes rankings.
 
+Strategies listed in ``config/ranking_coverage_exclusions.json`` (Owner decision)
+always leave the denominator; ``--exclude-json`` adds more for a single run.
+
     .venv/bin/python tools/msa_inventory_ranking_coverage.py --snapshot after.json
     .venv/bin/python tools/msa_inventory_ranking_coverage.py --snapshot after.json \\
         --exclude-json '[{"lottery_type":"BIG_LOTTO","strategy_id":"...",'
@@ -32,6 +35,8 @@ from lottolab.domain.draws import LotteryType
 from lottolab.strategies.catalog import production_catalog
 
 SCHEMA = "msa-inventory-ranking-coverage/1"
+EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
+EXCLUSION_POLICY_PATH = "config/ranking_coverage_exclusions.json"
 LOTTERIES: tuple[str, ...] = (
     LotteryType.DAILY_539.value,
     LotteryType.BIG_LOTTO.value,
@@ -135,6 +140,21 @@ def parse_exclusions(raw: object) -> tuple[Exclusion, ...]:
         seen.add(exclusion.identity)
         result.append(exclusion)
     return tuple(result)
+
+
+def load_exclusion_policy(path: Path) -> tuple[list[object], str]:
+    """Return the Owner's exclusion rows and the SHA-256 of the file holding them."""
+    raw_bytes = path.read_bytes()
+    raw = json.loads(raw_bytes)
+    if not isinstance(raw, dict):
+        raise ValueError("exclusion policy root must be an object")
+    policy = cast(dict[str, object], raw)
+    if policy.get("schema") != EXCLUSION_POLICY_SCHEMA:
+        raise ValueError(f"exclusion policy schema must be {EXCLUSION_POLICY_SCHEMA}")
+    rows = policy.get("exclusions")
+    if not isinstance(rows, list):
+        raise ValueError("exclusion policy needs an exclusions list")
+    return cast(list[object], rows), hashlib.sha256(raw_bytes).hexdigest()
 
 
 def _row_issue(row: Mapping[str, object]) -> str | None:
@@ -387,7 +407,10 @@ def _lottery_report(
     include_conflict_fields: bool = False,
 ) -> dict[str, object]:
     lottery_type = LotteryType(lottery)
-    bindings, account_values = native_strategy_inventory(lottery_type)
+    # Match the replay registry, which also runs the opt-in K5 research strategies.
+    bindings, account_values = native_strategy_inventory(
+        lottery_type, include_explicit_k5_research=True
+    )
     accounts = {
         key: cast(Mapping[str, object], value)
         for key, value in account_values.items()
@@ -415,7 +438,8 @@ def _lottery_report(
         account = accounts.get(exclusion.strategy_id)
         if account is None or account.get("strategy_version") != exclusion.strategy_version:
             raise ValueError(
-                f"policy exclusion does not match {lottery} native inventory id/version"
+                f"policy exclusion does not match {lottery} native inventory id/version: "
+                f"{exclusion.strategy_id} {exclusion.strategy_version}"
             )
         if exclusion.identity in bound_identities:
             policy_excluded.add(exclusion.identity)
@@ -560,6 +584,9 @@ def _lottery_report(
         "account_status_counts": dict(sorted(account_status_counts.items())),
         "executable_binding_denominator": denominator,
         "policy_excluded_count": len(policy_excluded),
+        "policy_excluded_with_valid_rank": sum(
+            1 for identity in policy_excluded if valid_group_count[identity] > 0
+        ),
         "already_excluded_account_count": already_excluded_count,
         "already_non_executable_account_count": already_not_executable_count,
         "policy_denominator": policy_denominator,
@@ -674,7 +701,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--exclude-json",
         help=(
             "optional JSON array of exact "
-            "{lottery_type,strategy_id,strategy_version,reason} exclusions"
+            "{lottery_type,strategy_id,strategy_version,reason} exclusions, "
+            "added to the Owner policy file"
         ),
     )
     parser.add_argument(
@@ -702,15 +730,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw_snapshot = json.loads(raw_bytes)
         if not isinstance(raw_snapshot, dict):
             raise ValueError("snapshot root must be an object")
-        exclusions = json.loads(args.exclude_json) if args.exclude_json is not None else None
+        policy_rows, policy_sha256 = load_exclusion_policy(
+            Path(__file__).resolve().parents[1] / EXCLUSION_POLICY_PATH
+        )
+        extra_rows: object = json.loads(args.exclude_json) if args.exclude_json is not None else []
+        if not isinstance(extra_rows, list):
+            raise ValueError("exclude JSON must be a list of exact exclusion objects")
         report = build_report(
             cast(dict[str, object], raw_snapshot),
             raw_bytes,
-            exclusions,
+            [*policy_rows, *cast(list[object], extra_rows)],
             include_identities=args.include_identities,
             include_blockers=args.include_blockers,
             include_conflict_fields=args.include_conflict_fields,
         )
+        report["exclusion_policy"] = {"path": EXCLUSION_POLICY_PATH, "sha256": policy_sha256}
     except (
         OSError,
         UnicodeDecodeError,

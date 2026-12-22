@@ -102,3 +102,37 @@ def test_openapi_documents_one_get_operation() -> None:
     paths = cast(dict[str, dict[str, Any]], create_app().openapi()["paths"])
     assert set(paths[PATH]) == {"get"}
     assert paths[PATH]["get"]["operationId"] == "queryLayoutWinProbability"
+
+
+TABLE_PATH = PATH + "/table"
+
+
+@pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
+def test_table_has_twenty_complete_rows(lottery: str) -> None:
+    response = client().get(TABLE_PATH, params={"lottery": lottery})
+    assert response.status_code == 200
+    body = cast(dict[str, Any], response.json())
+    assert body["lottery"] == lottery
+    assert body["win_definition"] == "ANY_PRIZE"
+    assert [row["ticket_count"] for row in body["rows"]] == list(range(1, 21))
+    for row in body["rows"]:
+        best = Fraction(row["best_known_probability"])
+        random = Fraction(row["random_probability"])
+        assert row["best_known_value"] == float(best)
+        assert row["structural_gain_value"] == float(best - random)
+        assert len(row["tickets"]) == row["ticket_count"]
+        assert all(
+            (ticket["special_number"] is None) == (lottery != "POWER_LOTTO")
+            for ticket in row["tickets"]
+        )
+
+
+def test_table_rejects_unknown_lottery_and_extra_fields() -> None:
+    api = client()
+    assert api.get(TABLE_PATH, params={"lottery": "KENO"}).status_code == 422
+    assert api.get(TABLE_PATH).status_code == 422
+    extra = api.get(TABLE_PATH, params={"lottery": "BIG_LOTTO", "ticket_count": 3})
+    assert extra.status_code == 422
+    assert extra.json()["fields"] == [
+        {"location": "query.ticket_count", "type": "extra_forbidden"}
+    ]

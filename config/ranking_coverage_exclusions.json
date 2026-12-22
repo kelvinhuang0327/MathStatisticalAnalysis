@@ -1,0 +1,104 @@
+{
+  "schema": "msa-ranking-coverage-exclusions/1",
+  "decided_by": "Owner",
+  "decided_on": "2026-12-22",
+  "decision": "以下 16 個策略依設計或資料缺陷進不了 FULL 排行，移出完成率分母。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
+  "exclusions": [
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+      "strategy_version": "v0.1",
+      "reason": "凍結的原始規則在 750 期中有 27 期輸出無效票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6_layout",
+      "strategy_version": "v0.1+layout_v1",
+      "reason": "凍結的原始規則在 750 期中有 27 期輸出無效票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__evolution_engine__3df019c31ce4",
+      "strategy_version": "v0.5",
+      "reason": "ADR-0006 已裁定不回放；目前登記的版本是 v0.5，同樣排除。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__evolution_engine__3df019c31ce4_layout",
+      "strategy_version": "v0.5+layout_v1",
+      "reason": "ADR-0006 已裁定不回放；目前登記的版本是 v0.5，同樣排除。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+      "strategy_version": "v0.1",
+      "reason": "凍結的原始規則在 750 期全部因切片索引錯誤而失敗；規則不得修改。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d_layout",
+      "strategy_version": "v0.1+layout_v1",
+      "reason": "凍結的原始規則在 750 期全部因切片索引錯誤而失敗；規則不得修改。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+      "strategy_version": "v0.1",
+      "reason": "凍結的原始規則在 750 期中有 45 期明確不出票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55_layout",
+      "strategy_version": "v0.1+layout_v1",
+      "reason": "凍結的原始規則在 750 期中有 45 期明確不出票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__zone_momentum_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "reason": "凍結的原始規則在 750 期中有 327 期輸出無效票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__zone_momentum_predict__9e89f2b41add_layout",
+      "strategy_version": "v0.1+layout_v1",
+      "reason": "凍結的原始規則在 750 期中有 327 期輸出無效票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__radical_recorded_causal_successor_v1",
+      "strategy_version": "v1",
+      "reason": "只接受 2026-02-24 之後的期別；挑選期終點 115000011 是 2026-02-06，可評估 0 期。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__radical_recorded_causal_successor_v1_layout",
+      "strategy_version": "v1+layout_v1",
+      "reason": "只接受 2026-02-24 之後的期別；挑選期終點 115000011 是 2026-02-06，可評估 0 期。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_weighted_subset_odds_k2",
+      "strategy_version": "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
+      "reason": "執行端只接受釘死的 1,317 期，評估到 2026-07-10，超過挑選期終點 115000011（2026-02-06），不得在挑選期回放。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_weighted_subset_odds_k2_layout",
+      "strategy_version": "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0+layout_v1",
+      "reason": "執行端只接受釘死的 1,317 期，評估到 2026-07-10，超過挑選期終點 115000011（2026-02-06），不得在挑選期回放。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_weighted_subset_odds_k3",
+      "strategy_version": "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0",
+      "reason": "執行端只接受釘死的 1,317 期，評估到 2026-07-10，超過挑選期終點 115000011（2026-02-06），不得在挑選期回放。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_weighted_subset_odds_k3_layout",
+      "strategy_version": "CAUSAL_WEIGHTED_SUBSET_ODDS_V1_1.0.0+layout_v1",
+      "reason": "執行端只接受釘死的 1,317 期，評估到 2026-07-10，超過挑選期終點 115000011（2026-02-06），不得在挑選期回放。"
+    }
+  ]
+}

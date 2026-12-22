@@ -1555,6 +1555,53 @@
         }
       }
     },
+    "/api/v1/layout-win-probability/table": {
+      "get": {
+        "tags": [
+          "layout-win-probability"
+        ],
+        "summary": "Query Layout Decision Table",
+        "operationId": "queryLayoutDecisionTable",
+        "parameters": [
+          {
+            "name": "lottery",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "BIG_LOTTO",
+                "DAILY_539",
+                "POWER_LOTTO"
+              ],
+              "type": "string",
+              "title": "Lottery"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LayoutDecisionTableResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      }
+    },
     "/api/v1/draw-imports/preview": {
       "post": {
         "tags": [
@@ -17580,6 +17627,157 @@
           "PROVEN_OPTIMUM",
           "UPPER_BOUND"
         ]
+      },
+      "LayoutDecisionRowView": {
+        "properties": {
+          "ticket_count": {
+            "type": "integer",
+            "title": "Ticket Count"
+          },
+          "random_probability": {
+            "type": "string",
+            "title": "Random Probability"
+          },
+          "random_value": {
+            "type": "number",
+            "title": "Random Value"
+          },
+          "best_known_probability": {
+            "type": "string",
+            "title": "Best Known Probability"
+          },
+          "best_known_value": {
+            "type": "number",
+            "title": "Best Known Value"
+          },
+          "best_known_source": {
+            "type": "string",
+            "title": "Best Known Source"
+          },
+          "structural_gain_value": {
+            "type": "number",
+            "title": "Structural Gain Value"
+          },
+          "ceiling_probability": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Probability"
+          },
+          "ceiling_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ceiling Value"
+          },
+          "ceiling_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LayoutCeilingKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gap_value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gap Value"
+          },
+          "tickets": {
+            "items": {
+              "$ref": "#/components/schemas/LayoutDecisionTicketView"
+            },
+            "type": "array",
+            "title": "Tickets"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ticket_count",
+          "random_probability",
+          "random_value",
+          "best_known_probability",
+          "best_known_value",
+          "best_known_source",
+          "structural_gain_value",
+          "ceiling_probability",
+          "ceiling_value",
+          "ceiling_kind",
+          "gap_value",
+          "tickets"
+        ],
+        "title": "LayoutDecisionRowView"
+      },
+      "LayoutDecisionTableResponse": {
+        "properties": {
+          "lottery": {
+            "$ref": "#/components/schemas/LayoutLottery"
+          },
+          "win_definition": {
+            "type": "string",
+            "title": "Win Definition"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/LayoutDecisionRowView"
+            },
+            "type": "array",
+            "title": "Rows"
+          }
+        },
+        "type": "object",
+        "required": [
+          "lottery",
+          "win_definition",
+          "rows"
+        ],
+        "title": "LayoutDecisionTableResponse"
+      },
+      "LayoutDecisionTicketView": {
+        "properties": {
+          "main_numbers": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Main Numbers"
+          },
+          "special_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Special Number"
+          }
+        },
+        "type": "object",
+        "required": [
+          "main_numbers",
+          "special_number"
+        ],
+        "title": "LayoutDecisionTicketView"
       },
       "LayoutLottery": {
         "type": "string",

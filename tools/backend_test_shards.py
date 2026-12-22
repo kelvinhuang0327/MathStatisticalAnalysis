@@ -18,6 +18,13 @@ from typing import Any, cast
 
 import pytest
 
+try:
+    from tools.msa_shard_evidence import build_wrapper_record
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from msa_shard_evidence import build_wrapper_record
+
 ROOT = Path(__file__).resolve().parents[1]
 TIMINGS_PATH = Path(__file__).with_name("backend_test_timings.json")
 SHARD_IDS = ("shard-1", "shard-2", "shard-3", "shard-4", "shard-5")
@@ -256,6 +263,13 @@ def run_pytest_files(paths: tuple[str, ...] | list[str], *, shard_id: str | None
         env["PYTEST_PLUGINS"] = ",".join(configured_plugins)
         env["MSA_BACKEND_TEST_SHARD"] = shard_id
     result = subprocess.run([str(launcher), *paths], cwd=ROOT, check=False, env=env)
+    if shard_id is not None:
+        wrapper_record = build_wrapper_record(shard_id, result.returncode, env)
+        print(
+            "MSA_SHARD_WRAPPER_JSON="
+            + json.dumps(wrapper_record, sort_keys=True, separators=(",", ":"), allow_nan=False),
+            flush=True,
+        )
     return result.returncode
 
 

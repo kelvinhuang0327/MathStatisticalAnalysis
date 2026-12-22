@@ -10,6 +10,7 @@ official ranking read for one lottery/window and confirms non-null rates.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -38,7 +39,14 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     validate_database_path,
 )
 from tools.msa_merge_lineage_chain import plan_latest_complete_chains
-from tools.msa_merge_lineage_decisions import plan_single_version_activations
+from tools.msa_merge_lineage_decisions import (
+    ActivationCandidate,
+    ActivationPlan,
+    MultiVersionCohort,
+    SkippedCohort,
+    _manifest_covers_cohort,
+    _selection_manifest_filter,
+)
 from tools.msa_ranking_acceptance import ranking_items
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -118,6 +126,168 @@ def _formal_cell_summary(connection: sqlite3.Connection) -> dict[StrategyKey, di
             "complete_cell_count": int(complete_count or 0),
         }
     return result
+
+
+def _fast_single_version_activation_plan(
+    connection: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    selection_bounds: dict[str, int] | None,
+) -> ActivationPlan:
+    """Plan the same activations without issuing one run-cell join per cohort."""
+    verify_execution_lineage_schema(connection)
+    versions_by_cohort: dict[StrategyKey, set[str]] = {}
+    for lottery_type, strategy_id, strategy_version, execution_version in connection.execute(
+        "SELECT lottery_type,strategy_id,strategy_version,execution_version "
+        "FROM replay_backfill_cells "
+        "GROUP BY lottery_type,strategy_id,strategy_version,execution_version "
+        "ORDER BY lottery_type,strategy_id,strategy_version,execution_version"
+    ):
+        key = (str(lottery_type), str(strategy_id), str(strategy_version))
+        versions_by_cohort.setdefault(key, set()).add(str(execution_version))
+
+    existing = {
+        (str(lottery_type), str(strategy_id), str(strategy_version))
+        for lottery_type, strategy_id, strategy_version in connection.execute(
+            "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
+            "FROM replay_backfill_execution_lineage"
+        )
+    }
+    candidates: list[ActivationCandidate] = []
+    multi_version: list[MultiVersionCohort] = []
+    skipped: list[SkippedCohort] = []
+    eligible_versions: dict[StrategyKey, str] = {}
+    for key, raw_versions in sorted(versions_by_cohort.items()):
+        versions = tuple(sorted(raw_versions))
+        if len(versions) > 1:
+            multi_version.append(MultiVersionCohort(key, versions))
+            continue
+        if key in existing:
+            skipped.append(SkippedCohort(key, "EXISTING_LINEAGE_DECISION"))
+            continue
+        if len(versions) != 1:
+            skipped.append(SkippedCohort(key, "NO_EXECUTION_VERSION"))
+            continue
+        if selection_bounds is not None and selection_bounds.get(key[0]) is None:
+            skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
+            continue
+        eligible_versions[key] = versions[0]
+
+    if not eligible_versions:
+        return ActivationPlan(tuple(candidates), tuple(multi_version), tuple(skipped))
+
+    selected_json = json.dumps(
+        [(*key, execution_version) for key, execution_version in eligible_versions.items()],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    cell_key_by_identity: dict[str, StrategyKey] = {
+        str(cell_identity): (str(lottery), str(strategy_id), str(strategy_version))
+        for cell_identity, lottery, strategy_id, strategy_version in connection.execute(
+            "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version "
+            "FROM json_each(?) AS selected JOIN replay_backfill_cells c "
+            "ON c.lottery_type=json_extract(selected.value,'$[0]') "
+            "AND c.strategy_id=json_extract(selected.value,'$[1]') "
+            "AND c.strategy_version=json_extract(selected.value,'$[2]') "
+            "AND c.execution_version=json_extract(selected.value,'$[3]')",
+            (selected_json,),
+        )
+    }
+    run_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
+    for run_id_value, cell_identity_value in connection.execute(
+        "SELECT run_id,cell_identity FROM replay_backfill_run_cells ORDER BY run_id"
+    ):
+        run_id = str(run_id_value)
+        key = cell_key_by_identity.get(str(cell_identity_value))
+        if key is None:
+            continue
+        run_ids_by_key[key].add(run_id)
+
+    run_ids_by_key_sorted = {
+        key: sorted(run_ids_by_key.get(key, set())) for key in eligible_versions
+    }
+    next_run_index = {key: 0 for key in eligible_versions}
+    pending = set(eligible_versions)
+    manifest_cache: dict[str, str | None] = {}
+    candidate_by_key: dict[StrategyKey, ActivationCandidate] = {}
+    safe_manifest_filter: str | None = None
+    safe_manifest_params: tuple[object, ...] = ()
+    if selection_bounds is not None:
+        manifest_filter = _selection_manifest_filter().removeprefix(" AND ")
+        branches: list[str] = []
+        params: list[object] = []
+        for lottery, bound in selection_bounds.items():
+            branches.append(
+                "WHEN CASE WHEN json_valid(r.manifest_json) THEN "
+                "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END "
+                f"THEN ({manifest_filter})"
+            )
+            params.extend((lottery, bound, bound, bound))
+        safe_manifest_filter = "CASE " + " ".join(branches) + " ELSE 0 END"
+        safe_manifest_params = tuple(params)
+    while pending:
+        run_ids_by_round: dict[str, list[StrategyKey]] = defaultdict(list)
+        exhausted: list[StrategyKey] = []
+        for key in sorted(pending):
+            index = next_run_index[key]
+            run_ids = run_ids_by_key_sorted[key]
+            if index >= len(run_ids):
+                exhausted.append(key)
+                continue
+            run_ids_by_round[run_ids[index]].append(key)
+            next_run_index[key] = index + 1
+        for key in exhausted:
+            pending.remove(key)
+            skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
+        uncached_run_ids = [
+            run_id for run_id in run_ids_by_round if run_id not in manifest_cache
+        ]
+        for start in range(0, len(uncached_run_ids), 4096):
+            run_id_batch = uncached_run_ids[start : start + 4096]
+            run_ids_json = json.dumps(run_id_batch, separators=(",", ":"))
+            found: set[str] = set()
+            filter_sql = (
+                " WHERE " + safe_manifest_filter
+                if safe_manifest_filter is not None
+                else ""
+            )
+            for run_id_value, manifest_value in connection.execute(
+                "SELECT r.run_id,r.manifest_json FROM json_each(?) AS selected "
+                "JOIN replay_backfill_runs r ON r.run_id=selected.value" + filter_sql,
+                (run_ids_json, *safe_manifest_params),
+            ):
+                if isinstance(run_id_value, str) and isinstance(manifest_value, str):
+                    manifest_cache[run_id_value] = manifest_value
+                    found.add(run_id_value)
+            for run_id in run_id_batch:
+                if run_id not in found:
+                    manifest_cache[run_id] = None
+        for run_id, keys in run_ids_by_round.items():
+            manifest_text = manifest_cache.get(run_id)
+            if manifest_text is None:
+                continue
+            for key in keys:
+                execution_version = eligible_versions[key]
+                if not _manifest_covers_cohort(
+                    manifest_text, run_id, key, execution_version
+                ):
+                    continue
+                pending.remove(key)
+                manifest_bytes = manifest_text.encode("utf-8")
+                candidate_by_key[key] = ActivationCandidate(
+                    cohort_key=key,
+                    execution_version=execution_version,
+                    run_id=run_id,
+                    manifest_bytes=manifest_bytes,
+                    source_path=evidence_directory
+                    / f"run-manifest-{hashlib.sha256(run_id.encode('utf-8')).hexdigest()}.json",
+                    source_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                )
+
+    for key in sorted(candidate_by_key):
+        candidates.append(candidate_by_key[key])
+    skipped.sort(key=lambda item: item.cohort_key)
+    return ActivationPlan(tuple(candidates), tuple(multi_version), tuple(skipped))
 
 
 def _rankable_windows(
@@ -529,7 +699,7 @@ def build_report(
     evidence_directory = db_path.parent / "lineage-evidence"
     with closing(_read_only_connection(db_path)) as connection:
         verify_execution_lineage_schema(connection)
-        activation_plan = plan_single_version_activations(
+        activation_plan = _fast_single_version_activation_plan(
             connection, evidence_directory, selection_bounds=selection_bounds
         )
         chain_plan = plan_latest_complete_chains(connection, evidence_directory)

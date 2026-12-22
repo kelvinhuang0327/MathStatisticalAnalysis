@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from tools import msa_delivery_status as delivery_status
+from tools.msa_merge_lineage_decisions import plan_single_version_activations
 
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.draws import LotteryType
@@ -278,6 +279,30 @@ def test_fixture_assigns_every_bucket_and_reports_skips(
     assert report["skipped_cohorts"]["by_reason"]["NO_EXPERIMENT_BOUNDARY"] == 1
     assert report["skipped_cohorts"]["by_reason"]["EXISTING_LINEAGE_DECISION"] == 4
     assert report["skipped_cohorts"]["count"] == 6
+
+
+def test_batched_single_version_activation_plan_matches_official_planner(
+    delivery_fixture: tuple[Path, list[ReplayStrategyInventoryItem]],
+    tmp_path: Path,
+) -> None:
+    database, _inventory = delivery_fixture
+    connection = delivery_status._read_only_connection(database)
+    evidence_directory = tmp_path / "lineage-evidence"
+    selection_bounds = {"DAILY_539": 115000100}
+    try:
+        expected = plan_single_version_activations(
+            connection,
+            evidence_directory,
+            selection_bounds=selection_bounds,
+        )
+        actual = delivery_status._fast_single_version_activation_plan(
+            connection,
+            evidence_directory,
+            selection_bounds=selection_bounds,
+        )
+        assert actual == expected
+    finally:
+        connection.close()
 
 
 def test_with_ranking_confirms_done_rates_and_downgrades_missing_rate(

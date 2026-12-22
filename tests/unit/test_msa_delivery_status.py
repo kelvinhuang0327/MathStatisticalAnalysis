@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from tools import msa_delivery_status as delivery_status
+from tools.msa_merge_lineage_chain import plan_latest_complete_chains
 from tools.msa_merge_lineage_decisions import plan_single_version_activations
 
 from lottolab.application.holdout.promotion import DrawReadMode
@@ -301,6 +302,29 @@ def test_batched_single_version_activation_plan_matches_official_planner(
             selection_bounds=selection_bounds,
         )
         assert actual == expected
+    finally:
+        connection.close()
+
+
+def test_batched_chain_status_matches_official_planner(
+    delivery_fixture: tuple[Path, list[ReplayStrategyInventoryItem]],
+    tmp_path: Path,
+) -> None:
+    database, _inventory = delivery_fixture
+    connection = delivery_status._read_only_connection(database)
+    evidence_directory = tmp_path / "lineage-evidence"
+    try:
+        activation_plan = delivery_status._fast_single_version_activation_plan(
+            connection,
+            evidence_directory,
+            selection_bounds={"DAILY_539": 115000100},
+        )
+        expected = plan_latest_complete_chains(connection, evidence_directory)
+        actual = delivery_status._fast_chain_status(connection, activation_plan)
+        assert actual == (
+            {candidate.cohort_key for candidate in expected.candidates},
+            {skipped.cohort_key: skipped.reason for skipped in expected.skipped},
+        )
     finally:
         connection.close()
 

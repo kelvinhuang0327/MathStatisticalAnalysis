@@ -38,7 +38,7 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SQLiteBackfillStore,
     validate_database_path,
 )
-from tools.msa_merge_lineage_chain import plan_latest_complete_chains
+from tools.msa_merge_lineage_chain import _RUN_CELL_STREAM_SQL
 from tools.msa_merge_lineage_decisions import (
     ActivationCandidate,
     ActivationPlan,
@@ -66,6 +66,7 @@ BUCKETS = (
 type JsonObject = dict[str, Any]
 type StrategyKey = tuple[str, str, str]
 type SelectedCell = tuple[StrategyKey, str, str]
+type ChainEvidence = tuple[bool, str, str, str]
 
 
 def _json_round_trip(value: object) -> JsonObject:
@@ -301,6 +302,149 @@ def _rankable_windows(
     intentionally reserved for ``--with-ranking``.
     """
     return _rankable_windows_for_identities(connection, {key: execution_version})[key]
+
+
+def _fast_chain_status(
+    connection: sqlite3.Connection,
+    activation_plan: ActivationPlan,
+) -> tuple[set[StrategyKey], dict[StrategyKey, str]]:
+    """Return report-visible chain status with batched safe-manifest reads."""
+    versions_by_cohort = {
+        cohort.cohort_key: cohort.execution_versions
+        for cohort in activation_plan.multi_version_cohorts
+    }
+    if not versions_by_cohort:
+        return set(), {}
+
+    existing = {
+        (str(lottery), str(strategy_id), str(strategy_version))
+        for lottery, strategy_id, strategy_version in connection.execute(
+            "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
+            "FROM replay_backfill_execution_lineage"
+        )
+        if (str(lottery), str(strategy_id), str(strategy_version)) in versions_by_cohort
+    }
+    skipped: dict[StrategyKey, str] = {
+        key: "EXISTING_LINEAGE_DECISION" for key in existing
+    }
+    eligible_cohorts = set(versions_by_cohort) - existing
+    if not eligible_cohorts:
+        return set(), skipped
+
+    bounds = {
+        lottery: draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+        for lottery in {key[0] for key in eligible_cohorts}
+    }
+    bounds_json = json.dumps(bounds, separators=(",", ":"))
+    latest_by_version: dict[tuple[StrategyKey, str], ChainEvidence] = {}
+
+    def process_manifest_batch(
+        run_batch: list[tuple[str, str, str, dict[tuple[StrategyKey, str], bool]]],
+    ) -> None:
+        batches_by_lottery: dict[
+            str, list[tuple[str, str, dict[tuple[StrategyKey, str], bool]]]
+        ] = defaultdict(list)
+        for run_id, lottery, created_at, complete_by_version in run_batch:
+            batches_by_lottery[lottery].append(
+                (run_id, created_at, complete_by_version)
+            )
+        manifest_filter = _selection_manifest_filter()
+        for lottery, rows in batches_by_lottery.items():
+            run_ids_json = json.dumps([row[0] for row in rows], separators=(",", ":"))
+            row_by_id = {row[0]: row for row in rows}
+            bound = bounds[lottery]
+            for run_id_value, manifest_value in connection.execute(
+                "SELECT r.run_id,r.manifest_json FROM json_each(?) AS selected "
+                "JOIN replay_backfill_runs AS r ON r.run_id=selected.value "
+                "WHERE CASE WHEN json_valid(r.manifest_json) THEN "
+                "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+                + manifest_filter,
+                (run_ids_json, lottery, bound, bound, bound),
+            ):
+                if not isinstance(run_id_value, str) or not isinstance(manifest_value, str):
+                    continue
+                metadata = row_by_id.get(run_id_value)
+                if metadata is None:
+                    continue
+                _run_id, created_at, complete_by_version = metadata
+                for (key, execution_version), complete in complete_by_version.items():
+                    if not _manifest_covers_cohort(
+                        manifest_value, run_id_value, key, execution_version
+                    ):
+                        continue
+                    evidence = (
+                        complete,
+                        created_at,
+                        run_id_value,
+                        manifest_value,
+                    )
+                    version_key = (key, execution_version)
+                    previous = latest_by_version.get(version_key)
+                    if previous is None or evidence[:3] > previous[:3]:
+                        latest_by_version[version_key] = evidence
+
+    pending_manifest_rows: list[
+        tuple[str, str, str, dict[tuple[StrategyKey, str], bool]]
+    ] = []
+    run_rows = connection.execute(
+        "SELECT run_id,created_at FROM replay_backfill_runs ORDER BY run_id"
+    )
+    cell_rows = iter(connection.execute(_RUN_CELL_STREAM_SQL, (bounds_json,)))
+    cell_row = next(cell_rows, None)
+    for run_id_value, created_at_value in run_rows:
+        run_id = str(run_id_value)
+        in_window = True
+        complete_by_version: dict[tuple[StrategyKey, str], bool] = {}
+        while cell_row is not None and cell_row[0] == run_id_value:
+            key = cast(StrategyKey, tuple(str(value) for value in cell_row[1:4]))
+            in_window = in_window and bool(cell_row[6])
+            if key in eligible_cohorts:
+                execution_version = str(cell_row[4])
+                version_key = (key, execution_version)
+                complete_by_version[version_key] = (
+                    complete_by_version.get(version_key, True) and cell_row[5] == "COMPLETE"
+                )
+            cell_row = next(cell_rows, None)
+
+        if not in_window or not complete_by_version or not isinstance(run_id_value, str):
+            continue
+        lottery = next(iter(complete_by_version))[0][0]
+        pending_manifest_rows.append(
+            (run_id, lottery, str(created_at_value), complete_by_version)
+        )
+        if len(pending_manifest_rows) >= 512:
+            process_manifest_batch(pending_manifest_rows)
+            pending_manifest_rows.clear()
+    if pending_manifest_rows:
+        process_manifest_batch(pending_manifest_rows)
+
+    candidate_keys: set[StrategyKey] = set()
+    for key, versions in sorted(versions_by_cohort.items()):
+        if key in existing:
+            continue
+        chosen = [
+            (version, latest_by_version.get((key, version))) for version in versions
+        ]
+        if any(evidence is None for _version, evidence in chosen):
+            skipped[key] = "NO_MATCHING_RUN_MANIFEST"
+            continue
+        complete_choices = [
+            (version, cast(ChainEvidence, evidence)) for version, evidence in chosen
+        ]
+        ordered = sorted(
+            complete_choices,
+            key=lambda item: (item[1][0], item[1][1], item[1][2], item[0]),
+        )
+        last = ordered[-1][1]
+        before = ordered[-2][1]
+        if not last[0]:
+            skipped[key] = "NO_COMPLETE_EXECUTION"
+            continue
+        if before[0] and (before[1], before[2]) == (last[1], last[2]):
+            skipped[key] = "LATEST_COMPLETE_RUN_TIED"
+            continue
+        candidate_keys.add(key)
+    return candidate_keys, skipped
 
 
 def _rankable_windows_for_identities(
@@ -702,7 +846,9 @@ def build_report(
         activation_plan = _fast_single_version_activation_plan(
             connection, evidence_directory, selection_bounds=selection_bounds
         )
-        chain_plan = plan_latest_complete_chains(connection, evidence_directory)
+        chain_candidate_keys, chain_skip_by_key = _fast_chain_status(
+            connection, activation_plan
+        )
         resolutions = {
             resolution.cohort_key: resolution
             for resolution in resolve_execution_lineage_groups(connection)
@@ -719,15 +865,6 @@ def build_report(
         skip_by_key = {
             skipped.cohort_key: skipped.reason
             for skipped in activation_plan.skipped
-        }
-        # ``plan_latest_complete_chains`` is also evaluated for its skip reasons
-        # and for parity with the official lineage decision path.
-        chain_skip_by_key = {
-            skipped.cohort_key: skipped.reason
-            for skipped in chain_plan.skipped
-        }
-        chain_candidate_keys = {
-            candidate.cohort_key for candidate in chain_plan.candidates
         }
         alias_ids: set[tuple[str, str]] = set()
         for lottery in LOTTERIES:
@@ -833,10 +970,10 @@ def build_report(
             "single_version_activation_candidates": len(activation_plan.candidates),
             "single_version_skipped_count": len(activation_plan.skipped),
             "multi_version_count": len(activation_plan.multi_version_cohorts),
-            "multi_version_chain_candidates": len(chain_plan.candidates),
-            "multi_version_chain_skipped_count": len(chain_plan.skipped),
+            "multi_version_chain_candidates": len(chain_candidate_keys),
+            "multi_version_chain_skipped_count": len(chain_skip_by_key),
             "multi_version_chain_skipped_by_reason": dict(
-                sorted(Counter(item.reason for item in chain_plan.skipped).items())
+                sorted(Counter(chain_skip_by_key.values()).items())
             ),
         },
         "skipped_cohorts": {

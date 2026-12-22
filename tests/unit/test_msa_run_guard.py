@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from types import ModuleType
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1681,3 +1682,491 @@ def test_attempt_summary_counts_modes_reasons_and_block_rate(
     assert "CLAIMED=2" in summary.stdout
     assert "BLOCKED=1" in summary.stdout
     assert "BLOCKED_RATE=1/3=33.3%" in summary.stdout
+
+
+def _fixture_epoch() -> float:
+    return datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).timestamp()
+
+
+def _set_mtime(path: Path, epoch: float) -> None:
+    os.utime(path, (epoch, epoch))
+
+
+def _write_record(directory: Path, name: str, payload: object, epoch: float) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    record = directory / name
+    record.write_text(json.dumps(payload), encoding="utf-8")
+    _set_mtime(record, epoch)
+    return record
+
+
+def _claim_with_output(tmp_path: Path, code: str) -> Path:
+    output = tmp_path / f"{code}-output"
+    claimed = _run_guard(code, "--goal", f"{code} target", "--output-root", str(output))
+    assert claimed.returncode == 0, claimed.stderr
+    output.mkdir()
+    return output
+
+
+def _backdate_claim(guard_root: Path, code: str) -> None:
+    owner_path = guard_root / code / "owner.json"
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    created = datetime.fromisoformat(owner["created_at"]) - timedelta(hours=1)
+    owner["created_at"] = created.isoformat()
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+
+
+def _take_over(parent: str, *extra: str) -> subprocess.CompletedProcess[str]:
+    return _run_guard(
+        "successor",
+        "--continue-of",
+        parent,
+        "--goal",
+        "successor target",
+        *extra,
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+
+
+def _attempt_records(scratch: Path) -> list[dict[str, object]]:
+    return [
+        json.loads(line)
+        for log in sorted((scratch / "msa-guard-attempts").glob("*.jsonl"))
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+@pytest.mark.parametrize("outcome", [None, "COMPLETED", "PARTIAL", "BLOCKED", "FAILED"])
+def test_finish_records_outcome_and_releases_parent_immediately(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    outcome: str | None,
+) -> None:
+    output = _claim_with_output(tmp_path, "finished-parent")
+    (output / "working.txt").write_text("fresh", encoding="utf-8")
+    blocked = _take_over("finished-parent", "--check-only")
+    arguments = ["--finish", "finished-parent", "--result", "945"]
+    if outcome is not None:
+        arguments.extend(["--outcome", outcome])
+    finished = _run_guard(*arguments)
+    taken = _take_over("finished-parent")
+
+    expected = outcome or "COMPLETED"
+    marker = json.loads((isolate_guard_root / "finished-parent" / "DONE").read_text())
+    assert blocked.returncode == 3
+    assert finished.returncode == 0
+    assert (marker["outcome"], marker["reason"]) == (expected, expected.lower())
+    assert taken.returncode == 0
+    assert "WARN=PARENT_DONE" in taken.stdout
+
+
+def test_outcome_is_validated_and_only_accepted_with_finish(isolate_guard_root: Path) -> None:
+    unknown = _run_guard("--finish", "some-task", "--result", "1", "--outcome", "DONE")
+    misplaced = _run_guard("task-a", "--goal", "some target", "--outcome", "BLOCKED")
+
+    assert unknown.returncode == misplaced.returncode == 2
+    assert "invalid choice" in unknown.stderr
+    assert "--outcome can only be used with --finish" in misplaced.stderr
+    assert not isolate_guard_root.exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "status"),
+    [
+        ("verification.json", "task_code", "BLOCKED"),
+        ("verification.json", "code", "PARTIAL"),
+        ("verification.json", "task_code", "COMPLETED"),
+        ("result.json", "task_code", "FAILED"),
+        ("result.json", "code", "ABORTED"),
+    ],
+)
+def test_terminal_record_releases_a_recently_active_parent(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    name: str,
+    key: str,
+    status: str,
+) -> None:
+    output = _claim_with_output(tmp_path, "stopped-parent")
+    (output / "partial.txt").write_text("partial", encoding="utf-8")
+    record = _write_record(
+        output, name, {key: "STOPPED-Parent", "status": status}, _fixture_epoch() + 600
+    )
+    preview = _take_over("stopped-parent", "--check-only")
+    taken = _take_over("stopped-parent")
+    second = _run_guard(
+        "second-successor",
+        "--continue-of",
+        "stopped-parent",
+        "--goal",
+        "successor target",
+        extra_env={"TEST_PRESERVE_PARENT_ACTIVITY": "1"},
+    )
+
+    basis = f"PARENT_STOPPED={isolate_guard_root / 'stopped-parent'} status={status} "
+    assert preview.returncode == taken.returncode == 0
+    assert basis + f"evidence={record} written=" in preview.stdout
+    assert basis + f"evidence={record} written=" in taken.stdout
+    assert "PARENT_ACTIVE=" not in preview.stdout + taken.stdout
+    assert second.returncode == 3
+    assert "EXISTS=" in second.stdout
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_record",
+        "broken_json",
+        "not_an_object",
+        "other_code",
+        "running_status",
+        "missing_status",
+        "nested_only",
+        "symlink",
+        "predates_claim",
+    ],
+)
+def test_unusable_terminal_record_keeps_the_parent_active(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    output = _claim_with_output(tmp_path, "stopped-parent")
+    epoch = _fixture_epoch() + 600
+    good = {"task_code": "stopped-parent", "status": "BLOCKED"}
+    if case != "predates_claim":
+        (output / "partial.txt").write_text("partial", encoding="utf-8")
+    if case == "broken_json":
+        broken = output / "verification.json"
+        broken.write_text("{not-json", encoding="utf-8")
+        _set_mtime(broken, epoch)
+    elif case == "not_an_object":
+        _write_record(output, "verification.json", [good], epoch)
+    elif case == "other_code":
+        _write_record(output, "verification.json", {**good, "task_code": "another-task"}, epoch)
+    elif case == "running_status":
+        _write_record(output, "verification.json", {**good, "status": "RUNNING"}, epoch)
+    elif case == "missing_status":
+        _write_record(output, "verification.json", {"task_code": "stopped-parent"}, epoch)
+    elif case == "nested_only":
+        _write_record(output / "nested", "verification.json", good, epoch)
+    elif case == "symlink":
+        real = _write_record(tmp_path / "elsewhere", "verification.json", good, epoch)
+        (output / "verification.json").symlink_to(real)
+    elif case == "predates_claim":
+        _write_record(output, "verification.json", good, _fixture_epoch() - 600)
+
+    blocked = _take_over("stopped-parent")
+
+    assert blocked.returncode == 3
+    assert "PARENT_ACTIVE=" in blocked.stdout
+    assert "PARENT_STOPPED=" not in blocked.stdout
+    assert not (isolate_guard_root / "successor").exists()
+
+
+@pytest.mark.parametrize("later", ["new_file", "newer_running_record", "copy_keeping_old_mtime"])
+def test_output_written_after_terminal_record_blocks_takeover(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    later: str,
+) -> None:
+    output = _claim_with_output(tmp_path, "stopped-parent")
+    _backdate_claim(isolate_guard_root, "stopped-parent")
+    written = _fixture_epoch() - 60
+    _write_record(
+        output, "verification.json", {"code": "stopped-parent", "status": "BLOCKED"}, written
+    )
+    before = _take_over("stopped-parent", "--check-only")
+    if later == "new_file":
+        added = output / "log.txt"
+        added.write_text("still working", encoding="utf-8")
+        _set_mtime(added, written + 5)
+    elif later == "newer_running_record":
+        running = {"code": "stopped-parent", "status": "RUNNING"}
+        _write_record(output, "result.json", running, written + 5)
+    else:
+        # A copy or clone carries the source mtime; only ctime shows it is new.
+        copied = output / "clone.db"
+        copied.write_text("copied", encoding="utf-8")
+        _set_mtime(copied, written - 600)
+    after = _take_over("stopped-parent")
+
+    assert before.returncode == 0 and "PARENT_STOPPED=" in before.stdout
+    assert after.returncode == 3 and "PARENT_ACTIVE=" in after.stdout
+    assert not (isolate_guard_root / "successor").exists()
+
+
+def test_idle_parent_output_is_unchanged_by_a_terminal_record(tmp_path: Path) -> None:
+    output = _claim_with_output(tmp_path, "idle-stopped-parent")
+    record = {"code": "idle-stopped-parent", "status": "BLOCKED"}
+    _write_record(output, "verification.json", record, _fixture_epoch())
+
+    preview = _run_guard(
+        "successor",
+        "--continue-of",
+        "idle-stopped-parent",
+        "--goal",
+        "successor target",
+        "--check-only",
+    )
+
+    assert preview.returncode == 0
+    assert all(
+        line.startswith(("CONTINUING=", "CHECK_ONLY=")) for line in preview.stdout.splitlines()
+    )
+
+
+def _worktree_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    module = _load_guard_module()
+    repo = _git_repo(tmp_path / "repo")
+    (repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git_commit(repo, "base", "2026-12-01T00:00:00+00:00")
+    worktree = tmp_path / "checkout"
+    _git(repo, "worktree", "add", "-b", "codex/stopped-parent", str(worktree))
+    output = tmp_path / "parent-output"
+    output.mkdir()
+    owner_path = tmp_path / "stopped-parent"
+    owner_path.mkdir()
+    created = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]) - timedelta(hours=2)
+    owner = {
+        "code": "stopped-parent",
+        "branch": "codex/stopped-parent",
+        "created_at": created.isoformat(),
+        "output_root_path": str(output),
+    }
+    (owner_path / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    monkeypatch.setattr(module, "REPOSITORY_ROOT", repo)
+    return module, worktree, output, owner_path
+
+
+def _stop_basis(module: ModuleType, owner_path: Path, guard_root: Path) -> str | None:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    return module._parent_stopped_basis(owner_path, "stopped-parent", guard_root, now)
+
+
+@pytest.mark.parametrize(
+    "change", ["clean", "untracked", "modified", "staged", "deleted", "renamed"]
+)
+def test_worktree_changes_made_before_the_terminal_record_do_not_block(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    module, worktree, output, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    if change == "untracked":
+        (worktree / "new.txt").write_text("new", encoding="utf-8")
+    elif change in {"modified", "staged"}:
+        (worktree / "base.txt").write_text("changed", encoding="utf-8")
+        if change == "staged":
+            _git(worktree, "add", "base.txt")
+    elif change == "deleted":
+        (worktree / "base.txt").unlink()
+    elif change == "renamed":
+        _git(worktree, "mv", "base.txt", "renamed.txt")
+    record = {"task_code": "stopped-parent", "status": "PARTIAL"}
+    _write_record(output, "verification.json", record, _fixture_epoch() + 600)
+
+    basis = _stop_basis(module, owner_path, isolate_guard_root)
+
+    assert basis is not None and basis.startswith("status=PARTIAL evidence=")
+
+
+@pytest.mark.parametrize("change", ["untracked", "staged", "deleted", "reflog", "commit"])
+def test_worktree_activity_after_the_terminal_record_blocks(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    module, worktree, output, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    written = _fixture_epoch() + 600
+    record = {"task_code": "stopped-parent", "status": "BLOCKED"}
+    _write_record(output, "verification.json", record, written)
+    gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+    before = _stop_basis(module, owner_path, isolate_guard_root)
+
+    if change == "untracked":
+        added = worktree / "new.txt"
+        added.write_text("new", encoding="utf-8")
+        _set_mtime(added, written + 5)
+    elif change == "staged":
+        (worktree / "base.txt").write_text("changed", encoding="utf-8")
+        _git(worktree, "add", "base.txt")
+        _set_mtime(gitdir / "index", written + 5)
+    elif change == "deleted":
+        (worktree / "base.txt").unlink()
+        _set_mtime(worktree, written + 5)
+    elif change == "reflog":
+        _set_mtime(gitdir / "logs" / "HEAD", written + 5)
+    else:
+        # File times stay older than the record; only the commit date is newer.
+        (worktree / "base.txt").write_text("changed", encoding="utf-8")
+        _git(worktree, "add", "base.txt")
+        _git_commit(worktree, "later", "2030-01-01T00:00:00+00:00")
+
+    assert before is not None
+    assert _stop_basis(module, owner_path, isolate_guard_root) is None
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_index_mtime_counts_only_while_changes_are_staged(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    staged: bool,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    now = _fixture_epoch()
+    old, recent = now - 3600, now - 60
+    if staged:
+        (worktree / "base.txt").write_text("changed", encoding="utf-8")
+        _set_mtime(worktree / "base.txt", old)
+        _git(worktree, "add", "base.txt")
+    gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+    _set_mtime(gitdir / "HEAD", old)
+    _set_mtime(gitdir / "logs" / "HEAD", old)
+    _set_mtime(gitdir / "index", recent)
+
+    latest, overflow = module._parent_activity(owner_path, isolate_guard_root, now)
+
+    assert not overflow
+    assert latest == pytest.approx(recent if staged else old, abs=1)
+
+
+def _launcher_repository(path: Path) -> Path:
+    repo = _git_repo(path)
+    _git(repo, "remote", "add", "origin", "https://github.com/Example/Project.git")
+    (repo / "tools").mkdir()
+    (repo / ".task-data" / "_scratch" / "task-output").mkdir(parents=True)
+    return repo
+
+
+def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    """Run like msa_start: script on stdin, cwd in tools/, no test overrides."""
+    environment = os.environ.copy()
+    environment.pop("MSA_RUN_GUARD_ROOT", None)
+    environment.pop("MSA_RUN_GUARD_NOW", None)
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-", *arguments],
+        input=SCRIPT.read_text(encoding="utf-8"),
+        cwd=repo / "tools",
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "form", ["number", "hash", "url", "url_slash", "absolute_path", "relative_path"]
+)
+def test_finish_accepts_each_result_form_when_launched_from_tools(
+    tmp_path: Path,
+    form: str,
+) -> None:
+    repo = _launcher_repository(tmp_path / "primary")
+    output = repo / ".task-data" / "_scratch" / "task-output"
+    value = {
+        "number": "945",
+        "hash": "#945",
+        "url": "https://github.com/example/project/pull/945",
+        "url_slash": "https://github.com/Example/Project/pull/945/",
+        "absolute_path": str(output),
+        "relative_path": ".task-data/_scratch/task-output",
+    }[form]
+    claimed = _run_guard_from_stdin(repo, "stdin-task", "--goal", "stdin target")
+    finished = _run_guard_from_stdin(repo, "--finish", "stdin-task", "--result", value)
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert finished.returncode == 0, finished.stderr
+    [marker] = (repo / ".task-data" / "_scratch").glob("run-guard-*/stdin-task/DONE")
+    expected = str(output.resolve()) if form.endswith("path") else "945"
+    assert json.loads(marker.read_text(encoding="utf-8"))["result"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-a-result",
+        "0",
+        "#0",
+        "##12",
+        "https://github.com/other/project/pull/945",
+        "https://github.com/example/project/issues/945",
+        "/",
+    ],
+)
+def test_rejected_result_lists_accepted_forms_and_is_logged(tmp_path: Path, value: str) -> None:
+    repo = _launcher_repository(tmp_path / "primary")
+    claimed = _run_guard_from_stdin(repo, "stdin-task", "--goal", "stdin target")
+    rejected = _run_guard_from_stdin(repo, "--finish", "stdin-task", "--result", value)
+
+    scratch = repo / ".task-data" / "_scratch"
+    last = _attempt_records(scratch)[-1]
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 2
+    for accepted in ("123 or '#123'", "/pull/123", "existing path under .task-data/_scratch"):
+        assert accepted in rejected.stderr
+    assert not list(scratch.glob("run-guard-*/stdin-task/DONE"))
+    assert last["reason"] == "ARG_ERROR"
+    detail = last["detail"]
+    assert isinstance(detail, str)
+    assert detail.startswith("ERROR=--result must be") and len(detail) <= 300
+
+
+def test_attempt_detail_keeps_the_original_failure_text(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    claimed = _run_guard("detail-task", "--goal", "detail target")
+    missing_result = _run_guard("--finish", "detail-task")
+    unknown = _run_guard("--finish", "nobody", "--result", "1")
+    duplicate = _run_guard("detail-task", "--goal", "detail target")
+    oversized = _run_guard("detail-task", "--" + "x" * 500)
+
+    details = [record["detail"] for record in _attempt_records(tmp_path)]
+    assert claimed.returncode == 0
+    assert missing_result.returncode == unknown.returncode == oversized.returncode == 2
+    assert duplicate.returncode == 3
+    assert "--finish requires --result" in missing_result.stderr
+    assert details[0] is None
+    assert details[1] == "--finish requires --result"
+    assert details[2] == "NOT_FOUND=nobody"
+    assert details[3] == f"EXISTS={isolate_guard_root / 'detail-task'}"
+    assert isinstance(details[4], str) and len(details[4]) == 300
+    assert details[4].startswith("unrecognized arguments: --xxx")
+
+
+def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    claimed = _run_guard("legacy-parent", "--goal", "legacy target")
+    legacy_done = {
+        "code": "legacy-parent",
+        "finished_at": os.environ["MSA_RUN_GUARD_NOW"],
+        "result": "915",
+        "reason": "completed",
+    }
+    (isolate_guard_root / "legacy-parent" / "DONE").write_text(
+        json.dumps(legacy_done), encoding="utf-8"
+    )
+    day = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    log = tmp_path / "msa-guard-attempts" / f"{day:%Y%m%d}.jsonl"
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"mode": "claim", "reason": "CLAIMED"}) + "\n")
+    again = _run_guard("--finish", "legacy-parent", "--result", "916")
+    taken = _take_over("legacy-parent")
+    summary = _run_guard("--attempt-summary", "--days", "1")
+
+    assert claimed.returncode == 0
+    assert again.returncode == 0 and "ALREADY_DONE=" in again.stdout
+    assert taken.returncode == 0 and "WARN=PARENT_DONE" in taken.stdout
+    assert summary.returncode == 0
+    assert "REASON CLAIMED=3" in summary.stdout

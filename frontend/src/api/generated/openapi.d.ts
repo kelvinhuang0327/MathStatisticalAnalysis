@@ -4950,6 +4950,8 @@ export interface components {
           "source_kind": string
           "executable": boolean
           "available_target_count": number
+          "earliest_target_draw_number"?: string | null
+          "latest_target_draw_number"?: string | null
           "native_ticket_count"?: number | null
           "training_status": string
           "inventory_lifecycle_status"?: string | null

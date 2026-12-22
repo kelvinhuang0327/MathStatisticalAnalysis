@@ -2,11 +2,20 @@ import type { components, paths } from './generated/openapi'
 
 export type LayoutWinProbabilityResponse =
   paths['/api/v1/layout-win-probability']['get']['responses'][200]['content']['application/json']
+export type LayoutDecisionTableResponse =
+  paths['/api/v1/layout-win-probability/table']['get']['responses'][200]['content']['application/json']
+export type LayoutDecisionRow = LayoutDecisionTableResponse['rows'][number]
 export type LayoutLottery = components['schemas']['LayoutLottery']
 export type LayoutCeilingKind = components['schemas']['LayoutCeilingKind']
 
 const LOTTERIES = ['BIG_LOTTO', 'DAILY_539', 'POWER_LOTTO'] as const satisfies readonly LayoutLottery[]
 const CEILING_KINDS = ['PROVEN_OPTIMUM', 'UPPER_BOUND'] as const satisfies readonly LayoutCeilingKind[]
+const DECISION_TICKET_COUNT = 20
+const TICKET_SHAPES: Record<LayoutLottery, { size: number; max: number; specialMax: number | null }> = {
+  BIG_LOTTO: { size: 6, max: 49, specialMax: null },
+  DAILY_539: { size: 5, max: 39, specialMax: null },
+  POWER_LOTTO: { size: 6, max: 38, specialMax: 8 },
+}
 const FRACTION_PATTERN = /^(0|[1-9][0-9]*)\/([1-9][0-9]*)$/
 const FLOAT_TOLERANCE_DENOMINATOR = 1_000_000_000_000n
 
@@ -31,7 +40,69 @@ export async function queryLayoutWinProbability(
   signal?: AbortSignal,
 ): Promise<LayoutWinProbabilityResponse> {
   const parameters = new URLSearchParams({ lottery, ticket_count: String(ticketCount) })
-  const response = await fetch('/api/v1/layout-win-probability?' + parameters.toString(), {
+  const payload = await getJson('/api/v1/layout-win-probability?' + parameters.toString(), signal)
+  if (!isLayoutWinProbabilityResponse(payload, lottery, ticketCount)) {
+    throw new LayoutWinProbabilityRequestError(
+      'Layout win probability returned an invalid response contract',
+      502,
+    )
+  }
+  return payload
+}
+
+export async function queryLayoutDecisionTable(
+  lottery: LayoutLottery,
+  signal?: AbortSignal,
+): Promise<LayoutDecisionTableResponse> {
+  const parameters = new URLSearchParams({ lottery })
+  const payload = await getJson('/api/v1/layout-win-probability/table?' + parameters.toString(), signal)
+  if (!isLayoutDecisionTableResponse(payload, lottery)) {
+    throw new LayoutWinProbabilityRequestError('Layout decision table returned an invalid response contract', 502)
+  }
+  return payload
+}
+
+export function isLayoutDecisionTableResponse(
+  value: unknown,
+  lottery: LayoutLottery,
+): value is LayoutDecisionTableResponse {
+  if (!isRecord(value) || value.lottery !== lottery || value.win_definition !== 'ANY_PRIZE') return false
+  if (!Array.isArray(value.rows) || value.rows.length !== DECISION_TICKET_COUNT) return false
+  return value.rows.every((row: unknown, index) => isDecisionRow(row, lottery, index + 1))
+}
+
+function isDecisionRow(row: unknown, lottery: LayoutLottery, ticketCount: number): boolean {
+  if (!isRecord(row)) return false
+  const single = { ...row, lottery, win_definition: 'ANY_PRIZE' }
+  if (!isLayoutWinProbabilityResponse(single, lottery, ticketCount)) return false
+  const random = parseFractionPair(row.random_probability, row.random_value)
+  const best = parseFractionPair(row.best_known_probability, row.best_known_value)
+  if (random === null || random === false || best === null || best === false) return false
+  if (typeof row.structural_gain_value !== 'number') return false
+  if (compareFractions(best, random) < 0) return false
+  if (!fractionMatchesNumber(subtractFractions(best, random), row.structural_gain_value)) return false
+  return (
+    Array.isArray(row.tickets) &&
+    row.tickets.length === ticketCount &&
+    row.tickets.every((ticket: unknown) => isDecisionTicket(ticket, lottery))
+  )
+}
+
+function isDecisionTicket(ticket: unknown, lottery: LayoutLottery): boolean {
+  const { size, max, specialMax } = TICKET_SHAPES[lottery]
+  if (!isRecord(ticket) || !Array.isArray(ticket.main_numbers)) return false
+  const numbers: unknown[] = ticket.main_numbers
+  if (numbers.length !== size || new Set(numbers).size !== size) return false
+  if (!numbers.every((number) => isIntegerInRange(number, max))) return false
+  return specialMax === null ? ticket.special_number === null : isIntegerInRange(ticket.special_number, specialMax)
+}
+
+function isIntegerInRange(value: unknown, max: number): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
+}
+
+async function getJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  const response = await fetch(url, {
     method: 'GET',
     headers: { Accept: 'application/json' },
     signal,
@@ -43,12 +114,6 @@ export async function queryLayoutWinProbability(
         ? payload.message
         : 'Layout win probability request failed with HTTP ' + response.status,
       response.status,
-    )
-  }
-  if (!isLayoutWinProbabilityResponse(payload, lottery, ticketCount)) {
-    throw new LayoutWinProbabilityRequestError(
-      'Layout win probability returned an invalid response contract',
-      502,
     )
   }
   return payload

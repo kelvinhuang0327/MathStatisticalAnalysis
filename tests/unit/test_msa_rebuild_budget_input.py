@@ -6,6 +6,7 @@ import json
 import sys
 from typing import Any, cast
 
+import pytest
 from tools.msa_rebuild_budget_input import main, prepare
 from tools.msa_rebuild_space_probe import Reading, Sample, summarize
 
@@ -173,6 +174,26 @@ def _input(**overrides: object) -> dict[str, Any]:
 def _set_report(value: dict[str, Any], report_json: str) -> None:
     value["report"]["json"] = report_json
     value["report"]["sha256"] = hashlib.sha256(report_json.encode("utf-8")).hexdigest()
+
+
+def _set_phase_peaks(
+    value: dict[str, Any], extra_values: list[int | None], journal_values: list[int | None]
+) -> dict[str, Any]:
+    report_data = json.loads(value["report"]["json"])
+    phases = report_data["phases"]
+    assert len(phases) == len(extra_values) == len(journal_values)
+    for phase, extra, journal in zip(phases, extra_values, journal_values, strict=True):
+        phase["observed"]["extra_private_bytes"] = extra
+        phase["journal_private_bytes"] = journal
+    report_data["extra_peak_lower_bound_bytes"] = max(
+        (value for value in extra_values if value is not None and value > 0), default=None
+    )
+    report_data["journal_peak_lower_bound_bytes"] = max(
+        (value for value in journal_values if value is not None and value > 0), default=None
+    )
+    report_json = json.dumps(report_data, separators=(",", ":"), allow_nan=False)
+    _set_report(value, report_json)
+    return report_data
 
 
 def test_complete_window_produces_only_a_redacted_r8t_input() -> None:
@@ -441,6 +462,144 @@ def test_journal_upper_bound_must_cover_same_window_observed_lower_bound() -> No
     assert "J.upper_bound_covers_observed_lower_bound" in cast(
         list[object], result["missing_evidence"]
     )
+
+
+def test_middle_phase_extra_and_journal_peaks_are_both_preserved() -> None:
+    value = _input()
+    report_data = _set_phase_peaks(value, [31, 4], [43, 5])
+    value["J"]["upper_bound_bytes"] = 43
+
+    result = prepare(value)
+
+    assert result["status"] == "READY_FOR_R8T_EVALUATE"
+    assert report_data["extra_peak_lower_bound_bytes"] == 31
+    assert report_data["journal_peak_lower_bound_bytes"] == 43
+    assert result["execution_allowed"] is False
+    r8t = cast(dict[str, Any], result["r8t_input"])
+    journal = cast(dict[str, Any], r8t["measurements"]["J"])
+    assert journal["upper_bound_bytes"] == 43
+
+
+@pytest.mark.parametrize(
+    ("summary_field", "wrong_value"),
+    [
+        ("extra_peak_lower_bound_bytes", 30),
+        ("extra_peak_lower_bound_bytes", 32),
+        ("journal_peak_lower_bound_bytes", 42),
+        ("journal_peak_lower_bound_bytes", 44),
+        ("extra_peak_lower_bound_bytes", True),
+        ("journal_peak_lower_bound_bytes", -1),
+    ],
+)
+def test_phase_peak_summary_mismatch_and_invalid_types_are_unknown(
+    summary_field: str, wrong_value: object
+) -> None:
+    value = _input()
+    report_data = _set_phase_peaks(value, [31, 4], [43, 5])
+    report_data[summary_field] = wrong_value
+    report_json = json.dumps(report_data, separators=(",", ":"), allow_nan=False)
+    _set_report(value, report_json)
+
+    result = prepare(value)
+
+    assert result["status"] == "UNKNOWN"
+    assert result["execution_allowed"] is False
+    assert "r8t_input" not in result
+    reasons = cast(list[object], result["missing_evidence"])
+    assert any(summary_field in str(reason) for reason in reasons)
+
+
+def test_null_phase_peaks_follow_probe_positive_peak_contract() -> None:
+    value = _input()
+    report_data = _set_phase_peaks(value, [None, 0], [0, None])
+
+    result = prepare(value)
+
+    assert report_data["extra_peak_lower_bound_bytes"] is None
+    assert report_data["journal_peak_lower_bound_bytes"] is None
+    assert result["status"] == "READY_FOR_R8T_EVALUATE"
+    assert result["execution_allowed"] is False
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("extra_private_bytes", True),
+        ("extra_private_bytes", -1),
+        ("journal_private_bytes", True),
+        ("journal_private_bytes", -1),
+    ],
+)
+def test_invalid_phase_peak_values_are_unknown(field: str, value: object) -> None:
+    source = _input()
+    report_data = _set_phase_peaks(source, [31, 4], [43, 5])
+    phase = report_data["phases"][0]
+    if field == "extra_private_bytes":
+        phase["observed"][field] = value
+    else:
+        phase[field] = value
+    report_json = json.dumps(report_data, separators=(",", ":"), allow_nan=False)
+    _set_report(source, report_json)
+
+    result = prepare(source)
+
+    assert result["status"] == "UNKNOWN"
+    assert result["execution_allowed"] is False
+    assert "r8t_input" not in result
+
+
+def test_missing_phase_peak_summary_is_unknown() -> None:
+    value = _input()
+    report_data = _set_phase_peaks(value, [31, 4], [43, 5])
+    del report_data["journal_peak_lower_bound_bytes"]
+    report_json = json.dumps(report_data, separators=(",", ":"), allow_nan=False)
+    _set_report(value, report_json)
+
+    result = prepare(value)
+
+    assert result["status"] == "UNKNOWN"
+    assert result["execution_allowed"] is False
+    assert "r8t_input" not in result
+    assert "report.journal_peak_lower_bound_bytes" in cast(list[object], result["missing_evidence"])
+
+
+def test_missing_phase_peak_measurement_is_unknown() -> None:
+    value = _input()
+    report_data = _set_phase_peaks(value, [31, 4], [43, 5])
+    del report_data["phases"][0]["observed"]["extra_private_bytes"]
+    report_json = json.dumps(report_data, separators=(",", ":"), allow_nan=False)
+    _set_report(value, report_json)
+
+    result = prepare(value)
+
+    assert result["status"] == "UNKNOWN"
+    assert result["execution_allowed"] is False
+    assert "r8t_input" not in result
+    assert "report.phases[0].observed.extra_private_bytes" in cast(
+        list[object], result["missing_evidence"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("journal_bound", "expected_status"),
+    [(43, "READY_FOR_R8T_EVALUATE"), (42, "UNKNOWN")],
+)
+def test_journal_bound_must_cover_middle_phase_peak(
+    journal_bound: int, expected_status: str
+) -> None:
+    value = _input()
+    _set_phase_peaks(value, [31, 4], [43, 5])
+    value["J"]["upper_bound_bytes"] = journal_bound
+
+    result = prepare(value)
+
+    assert result["status"] == expected_status
+    assert result["execution_allowed"] is False
+    if expected_status == "UNKNOWN":
+        assert "r8t_input" not in result
+        assert "J.upper_bound_covers_observed_lower_bound" in cast(
+            list[object], result["missing_evidence"]
+        )
 
 
 def test_duplicate_reservation_and_mixed_volume_are_unknown() -> None:

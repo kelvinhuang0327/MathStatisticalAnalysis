@@ -285,18 +285,59 @@ def prepare(payload: object) -> dict[str, object]:
                 if not role_valid:
                     missing.append(f"report.phases.primary_continuity.{role}.sequence")
 
-        raw_extra = report_data.get("extra_peak_lower_bound_bytes")
-        if raw_extra is not None:
-            if _byte_count(raw_extra):
-                extra_lower_bound = cast(int, raw_extra)
-            else:
-                missing.append("report.extra_peak_lower_bound_bytes")
-        raw_journal = report_data.get("journal_peak_lower_bound_bytes")
-        if raw_journal is not None:
-            if _byte_count(raw_journal):
-                journal_lower_bound = cast(int, raw_journal)
-            else:
-                missing.append("report.journal_peak_lower_bound_bytes")
+        def phase_peak_lower_bound(*, observed_field: str, observed_parent: str) -> int | None:
+            positive: list[int] = []
+            for index, phase in enumerate(phases):
+                if observed_parent == "observed":
+                    observed = _mapping(phase.get("observed"))
+                    if observed is None:
+                        missing.append(f"report.phases[{index}].observed")
+                        continue
+                    if observed_field not in observed:
+                        missing.append(f"report.phases[{index}].observed.{observed_field}")
+                        continue
+                    value = observed.get(observed_field)
+                    prefix = f"report.phases[{index}].observed.{observed_field}"
+                else:
+                    if observed_field not in phase:
+                        missing.append(f"report.phases[{index}].{observed_field}")
+                        continue
+                    value = phase[observed_field]
+                    prefix = f"report.phases[{index}].{observed_field}"
+                if value is None:
+                    continue
+                if not _byte_count(value):
+                    missing.append(f"{prefix}.nonnegative_integer")
+                    continue
+                if value > 0:
+                    positive.append(cast(int, value))
+            return max(positive, default=None)
+
+        def validate_peak_summary(field: str, expected: int | None) -> int | None:
+            if field not in report_data:
+                missing.append(f"report.{field}")
+                return None
+            value = report_data[field]
+            if value is not None and not _byte_count(value):
+                missing.append(f"report.{field}.nonnegative_integer_or_null")
+                return None
+            if value != expected:
+                missing.append(f"report.{field}.matches_phase_peak")
+                return None
+            return expected
+
+        extra_expected = phase_peak_lower_bound(
+            observed_field="extra_private_bytes",
+            observed_parent="observed",
+        )
+        journal_expected = phase_peak_lower_bound(
+            observed_field="journal_private_bytes",
+            observed_parent="phase",
+        )
+        extra_lower_bound = validate_peak_summary("extra_peak_lower_bound_bytes", extra_expected)
+        journal_lower_bound = validate_peak_summary(
+            "journal_peak_lower_bound_bytes", journal_expected
+        )
 
     measurement_sources = _mapping(root.get("measurement_sources"))
     if measurement_sources is None:

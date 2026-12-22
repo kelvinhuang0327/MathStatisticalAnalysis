@@ -958,6 +958,7 @@ def build_plan(
     output_dir: Path,
     *,
     runtime: msa_delete.Runtime,
+    now_epoch: float | None = None,
     scratch_only: bool = False,
     runner: Runner = _run,
     delete_preview: DecisionFor | None = None,
@@ -968,6 +969,7 @@ def build_plan(
     """Collect sources and assemble JSON-safe output; caller owns output writes."""
     root = (runtime.main_checkout or runtime.repo).resolve()
     scratch_root = root / ".task-data" / "_scratch"
+    effective_now = time.time() if now_epoch is None else now_epoch
     failures: list[dict[str, str]] = []
     timings: dict[str, float] = {}
     items: list[JsonObject] = []
@@ -1065,7 +1067,7 @@ def build_plan(
                 root=root,
                 runner=runner,
                 holders_report=holders_report,
-                now_epoch=time.time(),
+                now_epoch=effective_now,
             ),
         )
         items.extend(scratch_items)
@@ -1214,7 +1216,7 @@ def build_plan(
         "status": "PARTIAL" if failures else "COMPLETE",
         "exit_code": code,
         "project_root": str(root),
-        "observed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "observed_at": datetime.fromtimestamp(effective_now, UTC).isoformat(timespec="seconds"),
         "origin_main": main_data.get("remote_main"),
         "main_checkout": main_data,
         "sources": sources,

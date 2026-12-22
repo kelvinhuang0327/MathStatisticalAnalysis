@@ -12,6 +12,9 @@ from typing import cast
 import pytest
 from tools import msa_delete, msa_reclaim_plan
 
+FIXED_NOW_2026 = datetime(2026, 12, 22, tzinfo=UTC).timestamp()
+FIXED_NOW_2027 = datetime(2027, 12, 22, tzinfo=UTC).timestamp()
+
 
 def _runtime(root: Path) -> msa_delete.Runtime:
     (root / "tools").mkdir(parents=True, exist_ok=True)
@@ -161,6 +164,7 @@ def test_source_subprocess_failure_returns_two_and_is_named(
         delete_preview=lambda path: _decision(path, allowed=True, reason="safe", size=10),
         salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
         private_size=lambda _path: None,
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 2
     assert plan["status"] == "PARTIAL"
@@ -254,6 +258,7 @@ def test_build_plan_never_invokes_execute_or_salvage_prepare(tmp_path: Path) -> 
         delete_preview=lambda path: _decision(path, allowed=True, reason="safe", size=10),
         salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
         private_size=lambda _path: None,
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 0
     assert plan["worktree_total"] == 1
@@ -323,11 +328,14 @@ def _classify_fixture(
     )
 
 
+@pytest.mark.parametrize(
+    "now_epoch", [FIXED_NOW_2026, FIXED_NOW_2027], ids=["fixed-2026", "fixed-2027"]
+)
 def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
-    tmp_path: Path,
+    tmp_path: Path, now_epoch: float
 ) -> None:
     root, scratch_root, output_dir = _scratch_fixture(tmp_path)
-    now = datetime.now(UTC).timestamp()
+    now = now_epoch
     cases = {
         "space-leases": "SCRATCH_INFRA",
         "legacy-clone": "SCRATCH_CLONE",
@@ -422,7 +430,7 @@ def test_recent_next_round_prompt_and_protected_paths_references_are_retained(
     tmp_path: Path,
 ) -> None:
     root, scratch_root, output_dir = _scratch_fixture(tmp_path)
-    now = datetime.now(UTC).timestamp()
+    now = FIXED_NOW_2026
     protected = scratch_root / "protected-name"
     prompted = scratch_root / "prompt-name"
     protected.mkdir()
@@ -454,7 +462,7 @@ def test_recent_unfinished_claim_becomes_delete_candidate_after_exact_second_par
     tmp_path: Path,
 ) -> None:
     root, scratch_root, output_dir = _scratch_fixture(tmp_path)
-    now = datetime.now(UTC).timestamp()
+    now = FIXED_NOW_2026
     old = scratch_root / "merged-old-output"
     old.mkdir()
     old_file = old / "result.txt"
@@ -501,7 +509,7 @@ def test_lsof_coverage_failure_moves_every_scratch_directory_to_unknown(tmp_path
         scratch_root,
         output_dir,
         runner=_scratch_runner(root, fail_lsof_coverage=True),
-        now_epoch=datetime.now(UTC).timestamp(),
+        now_epoch=FIXED_NOW_2026,
     )
     assert len(items) == 3  # two candidates and this task's output directory
     assert {item["category"] for item in items} == {"SCRATCH_UNKNOWN"}
@@ -524,7 +532,7 @@ def test_du_timeout_sets_null_size_and_unknown_category(tmp_path: Path) -> None:
         scratch_root,
         output_dir,
         runner=slow_du,
-        now_epoch=datetime.now(UTC).timestamp(),
+        now_epoch=FIXED_NOW_2026,
     )
     item = next(value for value in items if value["path"] == str(slow))
     assert item["category"] == "SCRATCH_UNKNOWN"
@@ -545,8 +553,12 @@ def test_scratch_only_skips_worktree_evaluation_and_backups(tmp_path: Path) -> N
         runtime=_runtime(root),
         scratch_only=True,
         runner=_fake_runner(root, calls),
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 0
+    assert plan["observed_at"] == datetime.fromtimestamp(FIXED_NOW_2026, UTC).isoformat(
+        timespec="seconds"
+    )
     assert plan["worktree_total"] is None
     assert not any("worktree" in " ".join(args) for args in calls)
     assert not any("msa_backup_retention.py" in " ".join(args) for args in calls)
@@ -580,6 +592,7 @@ def test_majority_protection_source_failure_is_unknown_and_pauses_delete_command
         runner=many_worktrees,
         protection_snapshot=msa_delete.ProtectionSnapshot(errors=["product path scan timeout"]),
         salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
+        now_epoch=FIXED_NOW_2026,
     )
     assert code == 2
     plan_failures = cast(list[msa_reclaim_plan.JsonObject], cast(list[object], plan["failures"]))

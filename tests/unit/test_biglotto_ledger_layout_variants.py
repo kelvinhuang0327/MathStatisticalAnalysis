@@ -7,15 +7,15 @@ from typing import ClassVar
 
 import pytest
 
+from lottolab.application.biglotto_layout_catalog import (
+    OFFICIAL_ANY_PRIZE,
+    remap_to_best_known_layout,
+)
 from lottolab.application.biglotto_ledger_layout_variants import (
     LEDGER_LAYOUT_PARENT_IDS,
     MAX_LEDGER_LAYOUT_TICKETS,
     BigLottoLedgerLayout,
     add_ledger_layout_variants,
-)
-from lottolab.application.biglotto_layout_catalog import (
-    OFFICIAL_ANY_PRIZE,
-    remap_to_best_known_layout,
 )
 from lottolab.application.biglotto_selection_layout import MAX_LAYOUT_TICKETS
 from lottolab.application.historical_replay_adapters import (

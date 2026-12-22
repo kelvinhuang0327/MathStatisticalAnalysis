@@ -15,12 +15,12 @@ from typing import Any, Literal, cast
 
 from lottolab.application.biglotto_cross_k5 import WeightedRankedSupplementK5
 from lottolab.application.biglotto_front12_k5 import FrontTwoPartitionK5
-from lottolab.application.biglotto_ledger_layout_variants import (
-    add_ledger_layout_variants,
-)
 from lottolab.application.biglotto_layout_replay import (
     LAYOUT_ADAPTER_TYPES,
     BigLottoLayoutAdapter,
+)
+from lottolab.application.biglotto_ledger_layout_variants import (
+    add_ledger_layout_variants,
 )
 from lottolab.application.biglotto_rank30_k5 import Rank30K5, Rank30SerpentineK5
 from lottolab.application.biglotto_selection_layout import (

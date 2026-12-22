@@ -159,6 +159,45 @@ def test_setup_outcome_classifies_only_the_missing_call_phase(
     assert sum(_reason_counts(summary).values()) == summary["missing_phase_count"]
 
 
+def test_skipped_setup_call_is_complete_when_all_missing_phases_are_explained() -> None:
+    summary = durations.build_summary(
+        [_event("setup", outcome="skipped"), _event("teardown", outcome="passed")],
+        shard="shard-1",
+        exit_code=0,
+    )
+
+    assert summary["missing_phase_count"] == 1
+    assert _reason_counts(summary) == {
+        "setup_skipped_call_missing": 1,
+        "setup_failed_call_missing": 0,
+        "unexplained": 0,
+    }
+    assert summary["complete"] is True
+    assert summary["files"][0]["complete"] is True
+
+
+@pytest.mark.parametrize(
+    ("setup_outcome", "expected_reason"),
+    [
+        ("failed", "setup_failed_call_missing"),
+        ("passed", "unexplained"),
+    ],
+)
+def test_failed_or_unexplained_missing_call_remains_incomplete(
+    setup_outcome: str, expected_reason: str
+) -> None:
+    summary = durations.build_summary(
+        [_event("setup", outcome=setup_outcome), _event("teardown", outcome="passed")],
+        shard="shard-1",
+        exit_code=0,
+    )
+
+    assert summary["missing_phase_count"] == 1
+    assert _reason_counts(summary)[expected_reason] == 1
+    assert summary["complete"] is False
+    assert summary["files"][0]["complete"] is False
+
+
 def test_missing_call_after_successful_setup_is_unexplained() -> None:
     summary = durations.build_summary(
         [_event("setup", outcome="passed")], shard="shard-1", exit_code=0

@@ -74,6 +74,8 @@ _READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
     """Load only an explicitly configured, isolated scratch database for preview reads."""
+    from lottolab.application.holdout.promotion import DrawReadMode
+
     configured = os.environ.get(READ_ONLY_PREVIEW_DATABASE_ENV)
     if not configured:
         return None
@@ -119,6 +121,7 @@ def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
         read_only=True,
         immutable_read_only=True,
         immutable_lock_identity=lock_identity,
+        ranking_read_mode=DrawReadMode.EXPERIMENT,
     )
 
 

@@ -32,13 +32,11 @@ from lottolab.application.layout_win_probability import (
     LayoutLottery,
     layout_ceiling,
 )
-from lottolab.application.other_lottery_layout_search import (
-    best_known_power,
-    best_known_t539,
-)
+from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_probability,
 )
+from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
 DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
@@ -132,7 +130,7 @@ def _best(
             daily.source,
             tuple(DecisionTicket(tuple(ticket)) for ticket in daily.tickets),
         )
-    power = best_known_power(ticket_count)
+    power = current_best_power(ticket_count)
     if power is None:
         raise LookupError(f"no Power Lotto layout for {ticket_count} tickets")
     return (

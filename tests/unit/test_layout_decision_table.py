@@ -20,9 +20,12 @@ from lottolab.application.layout_win_probability import (
     LOTTERIES,
     layout_win_probability,
 )
-from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS
+from lottolab.application.other_lottery_layout_search import best_known_power
 from lottolab.application.power_lotto_exact import exact_power_success
-from lottolab.application.power_lotto_searched_layouts_r2 import POWER_LAYOUTS_R2
+from lottolab.application.power_lotto_searched_layouts_r2 import (
+    POWER_LAYOUTS_R2,
+    current_best_power,
+)
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 from lottolab.research.p638_k10_k20_layout_search_r2 import quota_bound
@@ -86,7 +89,6 @@ def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
 def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:
     results = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
     assert set(POWER_LAYOUTS_R2) == set(range(11, 21))
-    assert set(SEARCHED_POWER_LAYOUTS) == {8, 9, *range(11, 21)}
     for ticket_count, (tickets, probability) in POWER_LAYOUTS_R2.items():
         row = results[ticket_count]
         assert row["status"] == "IMPROVED"
@@ -94,6 +96,17 @@ def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:
         assert tickets == recorded
         assert probability == Fraction(row["p_layout"]) == exact_power_success(tickets)
         assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
+
+
+def test_registered_reference_layouts_do_not_change() -> None:
+    # The registered fixed K6-K12 reference strategies replay best_known_power's tickets.
+    k11, k12 = best_known_power(11), best_known_power(12)
+    assert k11 is not None and k11.probability == Fraction(459875, 525844)
+    assert k12 is not None and k12.probability == Fraction(1804955, 2007768)
+    assert best_known_power(13) is None
+    for ticket_count in range(1, 11):
+        assert current_best_power(ticket_count) == best_known_power(ticket_count)
+    assert current_best_power(21) is None
 
 
 def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:

@@ -4,6 +4,10 @@ Copied from ``docs/research/p638-k10-k20-layout-search-r2.json`` (PR #666), whic
 found them by exact combinatorial search without reading any draw. K=10 is left
 out because R2 did not beat the stored layout. Tests compare every entry with
 that file and recompute its probability. Best known, not proven optimal.
+
+``best_known_power`` keeps returning the earlier layouts because the registered
+fixed reference strategies replay its tickets. Display and ticket tools use
+``current_best_power``.
 """
 
 from __future__ import annotations
@@ -12,6 +16,11 @@ from collections.abc import Mapping
 from fractions import Fraction
 from types import MappingProxyType
 
+from lottolab.application.other_lottery_layout_search import (
+    BestKnown,
+    PowerTicket,
+    best_known_power,
+)
 from lottolab.application.other_lottery_searched_layouts_r1 import PowerLayout
 
 POWER_LAYOUTS_R2: Mapping[int, tuple[PowerLayout, Fraction]] = MappingProxyType(
@@ -223,3 +232,12 @@ POWER_LAYOUTS_R2: Mapping[int, tuple[PowerLayout, Fraction]] = MappingProxyType(
         ),
     }
 )
+
+
+def current_best_power(ticket_count: int) -> BestKnown[PowerTicket] | None:
+    """Highest exact probability among the registered catalog and the R2 search."""
+    known = best_known_power(ticket_count)
+    searched = POWER_LAYOUTS_R2.get(ticket_count)
+    if searched is None or (known is not None and known.probability >= searched[1]):
+        return known
+    return BestKnown(searched[0], searched[1], "search")

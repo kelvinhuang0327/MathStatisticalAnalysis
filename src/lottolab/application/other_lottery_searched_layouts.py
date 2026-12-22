@@ -3,8 +3,7 @@
 The R1 catalog remains byte-for-byte frozen for historical reports. For 539,
 R2 fills K=10-12 and improves K=13-20, and stays frozen as
 ``SEARCHED_T539_LAYOUTS_R2`` for its pinned reports. R3 improves K=13, 14 and
-16-20. Power Lotto K=11-20 come from its own K10-K20 R2 search. These layouts
-are not proven optimal.
+16-20. These layouts are not proven optimal.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from lottolab.application.other_lottery_searched_layouts_r1 import (
 from lottolab.application.other_lottery_searched_layouts_r1 import (
     T539Layout as T539Layout,
 )
-from lottolab.application.power_lotto_searched_layouts_r2 import POWER_LAYOUTS_R2
 
 SEARCHED_T539_LAYOUTS_R2: Mapping[int, tuple[T539Layout, Fraction]] = MappingProxyType(
     {
@@ -430,7 +428,6 @@ SEARCHED_T539_LAYOUTS: Mapping[int, tuple[T539Layout, Fraction]] = MappingProxyT
 SEARCHED_POWER_LAYOUTS: Mapping[int, tuple[PowerLayout, Fraction]] = MappingProxyType(
     {
         **r1.SEARCHED_POWER_LAYOUTS,
-        **POWER_LAYOUTS_R2,
         # The two tickets with zone 2 value 1 are disjoint. Each shares two
         # first-zone numbers with each of the tickets carrying 3, 4 and 5.
         9: (

@@ -23,10 +23,8 @@ from math import comb
 from typing import Final, Literal
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
-from lottolab.application.other_lottery_layout_search import (
-    best_known_power,
-    best_known_t539,
-)
+from lottolab.application.other_lottery_layout_search import best_known_t539
+from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.research.b649_chained_upper_bounds_r1 import (
     chained_bounds as big_lotto_chained_bounds,
 )
@@ -164,7 +162,7 @@ def _best_known(lottery: LayoutLottery, ticket_count: int) -> tuple[Fraction | N
     if lottery == "BIG_LOTTO":
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
         return (None, None) if choice is None else (choice.probability, choice.source)
-    finder = best_known_t539 if lottery == "DAILY_539" else best_known_power
+    finder = best_known_t539 if lottery == "DAILY_539" else current_best_power
     found = finder(ticket_count)
     return (None, None) if found is None else (found.probability, found.source)
 

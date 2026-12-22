@@ -98,6 +98,12 @@ from tools.msa_merge_lineage_extend import (
     plan_existing_chain_extensions,
     record_existing_chain_extensions,
 )
+from tools.msa_merge_lineage_takeover import (
+    TakeoverBatchPlan,
+    plan_stage_takeover,
+    record_run_takeover,
+    verify_stage_selection_bounds,
+)
 from tools.msa_merge_lineage_terminal import (
     TerminalEvidencePlan,
     plan_terminal_evidence_chains,
@@ -128,6 +134,7 @@ else:
 if __package__:
     from .msa_merge_preflight import (
         ACCEPT_ACTIVATED_HOLDS_FLAG,
+        TAKE_OVER_LINEAGE_FLAG,
         ActivatedHold,
         SourcePreflightHooks,
         format_activated_holds,
@@ -146,6 +153,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_merge_preflight import (
         ACCEPT_ACTIVATED_HOLDS_FLAG,
+        TAKE_OVER_LINEAGE_FLAG,
         ActivatedHold,
         SourcePreflightHooks,
         format_activated_holds,
@@ -520,8 +528,111 @@ def _activated_holds(target: Path, source: Path) -> tuple[ActivatedHold, ...]:
     return _outside_explicit_chain(decided, observed)
 
 
+def _takeover_evidence_directory(root: Path, target: Path, clone_target: Path | None) -> Path:
+    if clone_target is None:
+        return root / ".task-data" / "_scratch" / "replay-lineage-takeover-evidence"
+    return target.parent / "lineage-takeover-evidence"
+
+
+def _verify_takeover_selection_bounds(source: Path) -> None:
+    with closing(_readonly(source)) as run_database:
+        run_database.execute("BEGIN")
+        verify_stage_selection_bounds(run_database)
+
+
+def _plan_takeover(target: Path, source: Path, evidence_directory: Path) -> TakeoverBatchPlan:
+    """Plan every stage run and require an exact match with the holds being removed."""
+    holds = tuple(sorted(_activated_holds(target, source)))
+    with closing(_readonly(source)) as run_database, closing(_readonly(target)) as chains:
+        run_database.execute("BEGIN")
+        chains.execute("BEGIN")
+        plan = plan_stage_takeover(run_database, chains, evidence_directory)
+    if tuple(sorted(plan.held_versions)) != holds:
+        raise ValueError(
+            "lineage takeover refused: it does not match the versions the stage would hold"
+        )
+    return plan
+
+
+def _format_takeover(plan: TakeoverBatchPlan) -> list[str]:
+    lines = [
+        f"TAKEOVER {'|'.join(item.cohort_key)} {item.chain_tip} -> {run.execution_version} "
+        f"evaluated={item.evaluated} warmup_excluded={item.warmup} "
+        f"previous_evaluated={item.tip_evaluated}"
+        for run in plan.runs
+        for item in run.cohorts
+    ]
+    if len(plan.runs) == 1:
+        run = plan.runs[0]
+        lines.append(
+            f"TAKEOVER total: {len(run.cohorts)} cohorts; targets "
+            f"{run.first_target}-{run.last_target} ({run.target_count}); run {run.run_id}"
+        )
+    else:
+        lines.append(
+            f"TAKEOVER total: {plan.cohort_count} cohorts across {len(plan.runs)} runs"
+        )
+        lines.extend(
+            f"TAKEOVER run {run.run_id}: {len(run.cohorts)} cohorts; targets "
+            f"{run.first_target}-{run.last_target} ({run.target_count}); "
+            f"execution {run.execution_version}"
+            for run in plan.runs
+        )
+    return lines
+
+
+def _takeover_preview(target: Path, source: Path) -> list[str]:
+    directory = _takeover_evidence_directory(canonical_project_root(), target, None)
+    return _format_takeover(_plan_takeover(target, source, directory))
+
+
+def _import_and_take_over(
+    store: SQLiteBackfillStore,
+    source: Path,
+    target: Path,
+    manifest_path: Path,
+    takeover: TakeoverBatchPlan,
+) -> dict[str, Any]:
+    """Import a stage and record every run's take-over in one transaction."""
+    evidence_existed = {
+        run.source_path for run in takeover.runs if run.source_path.exists()
+    }
+    try:
+        with store._open_connection(target, write=True) as connection:
+
+            @contextmanager
+            def reuse_transaction() -> Generator[sqlite3.Connection]:
+                yield connection
+
+            result = import_stage_database(
+                source,
+                target,
+                manifest_path=manifest_path,
+                _locked_transaction=reuse_transaction,
+            )
+            for plan in takeover.runs:
+                recorded = record_run_takeover(
+                    connection,
+                    plan.source_path.parent,
+                    run_id=plan.run_id,
+                )
+                if recorded != plan:
+                    raise ValueError(
+                        f"lineage takeover differs from the approved plan for run {plan.run_id}"
+                    )
+    except BaseException:
+        for run in takeover.runs:
+            if run.source_path not in evidence_existed:
+                run.source_path.unlink(missing_ok=True)
+        raise
+    return result
+
+
 def _source_preflight_hooks(
-    *, allow_identical_overlap: bool = False, accept_activated_holds: bool = False
+    *,
+    allow_identical_overlap: bool = False,
+    accept_activated_holds: bool = False,
+    take_over_lineage: bool = False,
 ) -> SourcePreflightHooks:
     return SourcePreflightHooks(
         canonical_root=canonical_project_root,
@@ -542,17 +653,26 @@ def _source_preflight_hooks(
         manifest_version=STAGE_MANIFEST_VERSION,
         activated_holds=_activated_holds,
         accept_activated_holds=accept_activated_holds,
+        takeover=_takeover_preview if take_over_lineage else None,
+        selection_boundary=(
+            _verify_takeover_selection_bounds if take_over_lineage else None
+        ),
     )
 
 
 def _run_source_preflight(
-    source: Path, *, allow_identical_overlap: bool = False, accept_activated_holds: bool = False
+    source: Path,
+    *,
+    allow_identical_overlap: bool = False,
+    accept_activated_holds: bool = False,
+    take_over_lineage: bool = False,
 ) -> int:
     return run_source_preflight(
         source,
         _source_preflight_hooks(
             allow_identical_overlap=allow_identical_overlap,
             accept_activated_holds=accept_activated_holds,
+            take_over_lineage=take_over_lineage,
         ),
     )
 
@@ -3093,6 +3213,14 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         ),
     )
     parser.add_argument(
+        TAKE_OVER_LINEAGE_FLAG,
+        action="store_true",
+        help=(
+            "With --source: atomically move every held lineage chain to the stage's runs. "
+            "Only leading warm-up cells may be incomplete; any other gap refuses the merge."
+        ),
+    )
+    parser.add_argument(
         "--and-activate-single-version-cohorts",
         action="store_true",
         help=(
@@ -3107,6 +3235,19 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--allow-identical-overlap applies only to --source merges")
     if args.accept_activated_holds and args.source is None:
         parser.error(f"{ACCEPT_ACTIVATED_HOLDS_FLAG} applies only to --source merges")
+    if args.take_over_lineage:
+        if args.source is None:
+            parser.error(f"{TAKE_OVER_LINEAGE_FLAG} applies only to --source merges")
+        if (
+            args.accept_activated_holds
+            or args.allow_identical_overlap
+            or args.and_activate_single_version_cohorts
+        ):
+            parser.error(
+                f"{TAKE_OVER_LINEAGE_FLAG} cannot be combined with "
+                f"{ACCEPT_ACTIVATED_HOLDS_FLAG}, --allow-identical-overlap or "
+                "--and-activate-single-version-cohorts"
+            )
     if args.and_activate_single_version_cohorts and args.source is None:
         parser.error("--and-activate-single-version-cohorts requires --source")
     if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
@@ -3200,11 +3341,14 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             if _is_repair_delta_source(args.source):
                 if args.clone_target is not None:
                     raise ValueError("repair deltas only support the registered formal target")
+                if args.take_over_lineage:
+                    raise ValueError("repair deltas cannot take over lineage")
                 return _repair_preflight(args.source)
             return _run_source_preflight(
                 args.source,
                 allow_identical_overlap=args.allow_identical_overlap,
                 accept_activated_holds=args.accept_activated_holds,
+                take_over_lineage=args.take_over_lineage,
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -3292,7 +3436,11 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         if _is_repair_delta_source(source):
             if args.clone_target is not None:
                 raise ValueError("repair deltas only support the registered formal target")
+            if args.take_over_lineage:
+                raise ValueError("repair deltas cannot take over lineage")
             return _merge_repair_delta(source)
+        if args.take_over_lineage:
+            _verify_takeover_selection_bounds(source)
         manifest_path = source.parent / "MERGE_PENDING.json"
         manifest, stage_hash, manifest_hash = _stage_info(source, manifest_path)
         _verify_store_commit(manifest["store_commit"])
@@ -3322,7 +3470,16 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"full copy {fallback_required} bytes"
             )
         activated_holds = _activated_holds(target, source)
-        if activated_holds:
+        takeover: TakeoverBatchPlan | None = None
+        if args.take_over_lineage:
+            takeover = _plan_takeover(
+                target,
+                source,
+                _takeover_evidence_directory(root, target, args.clone_target),
+            )
+            for line in (*format_activated_holds(activated_holds), *_format_takeover(takeover)):
+                print(line)
+        elif activated_holds:
             for line in format_activated_holds(activated_holds):
                 print(line)
             held_cohorts = held_cohort_count(activated_holds)
@@ -3363,6 +3520,16 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             )
             if _activated_holds(target, source) != activated_holds:
                 raise ValueError("activated cohort holds changed after confirmation")
+            if (
+                takeover is not None
+                and _plan_takeover(
+                    target,
+                    source,
+                    takeover.runs[0].source_path.parent,
+                )
+                != takeover
+            ):
+                raise ValueError("lineage takeover changed after confirmation")
             locked_available = shutil.disk_usage(target.parent).free
             locked_required = clone_space_requirement(source.stat().st_size)
             locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
@@ -3381,12 +3548,15 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             original_hash = backup_artifact.original_sha256
             store = SQLiteBackfillStore(target)
             try:
-                result = import_stage_database(
-                    source,
-                    target,
-                    manifest_path=manifest_path,
-                    _locked_transaction=lambda: store._open_connection(target, write=True),
-                )
+                if takeover is None:
+                    result = import_stage_database(
+                        source,
+                        target,
+                        manifest_path=manifest_path,
+                        _locked_transaction=lambda: store._open_connection(target, write=True),
+                    )
+                else:
+                    result = _import_and_take_over(store, source, target, manifest_path, takeover)
                 _readback(
                     source,
                     target,
@@ -3420,7 +3590,23 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                     "overlap_summary": overlap_summary,
                     "authorization": "interactive terminal confirmation",
                 }
-                if activated_holds:
+                if takeover is not None:
+                    record["lineage_takeover"] = {
+                        "runs": [
+                            {
+                                "run_id": run.run_id,
+                                "execution_version": run.execution_version,
+                                "superseded": [
+                                    "|".join((*item.cohort_key, item.chain_tip))
+                                    for item in run.cohorts
+                                ],
+                                "evidence": str(run.source_path),
+                                "evidence_sha256": run.source_sha256,
+                            }
+                            for run in takeover.runs
+                        ]
+                    }
+                elif activated_holds:
                     record["accepted_activated_holds"] = [
                         "|".join(hold) for hold in activated_holds
                     ]
@@ -3441,6 +3627,11 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"; skipped identical: {json.dumps(result['skipped_rows'])}"
                 f"; overlap: {overlap_summary}"
             )
+            if takeover is not None:
+                print(
+                    f"Lineage takeover recorded: {takeover.cohort_count} cohorts across "
+                    f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
+                )
         _post_merge_reclaim_hint(root)
         return 0
     except Exception as exc:

@@ -20,6 +20,7 @@ from tools.msa_merge_safety import (
 
 ActivatedHold = tuple[str, str, str, str]
 ACCEPT_ACTIVATED_HOLDS_FLAG = "--accept-activated-holds"
+TAKE_OVER_LINEAGE_FLAG = "--take-over-lineage"
 
 
 class RegistryResult(Protocol):
@@ -652,6 +653,11 @@ class SourcePreflightHooks:
     # outside their explicit chain; the merge refuses them unless accepted.
     activated_holds: Callable[[Path, Path], tuple[ActivatedHold, ...]] | None = None
     accept_activated_holds: bool = False
+    # Set only when the merge was asked to take over the held chains: returns the
+    # lines that describe the take-over, or raises when it must be refused.
+    takeover: Callable[[Path, Path], list[str]] | None = None
+    # Must pass before full run-manifest validation can read any manifest fields.
+    selection_boundary: Callable[[Path], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -732,10 +738,34 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         except Exception as exc:
             checks.append(_Check("schema", False, str(exc)))
 
+    selection_boundary_ok = hooks.selection_boundary is None
+    if hooks.selection_boundary is not None:
+        if source is None or not schema_ok:
+            checks.append(
+                _Check("selection draw boundary", False, "blocked by source schema validation")
+            )
+        else:
+            try:
+                hooks.selection_boundary(source)
+                selection_boundary_ok = True
+                checks.append(
+                    _Check(
+                        "selection draw boundary",
+                        True,
+                        "every run manifest is within its experiment selection end",
+                    )
+                )
+            except Exception as exc:
+                checks.append(_Check("selection draw boundary", False, str(exc)))
+
     if manifest is None or source is None or stage_sha256 is None:
         checks.append(_Check("manifest contents", False, "blocked by manifest validation"))
     elif not schema_ok:
         checks.append(_Check("manifest contents", False, "blocked by schema validation"))
+    elif not selection_boundary_ok:
+        checks.append(
+            _Check("manifest contents", False, "blocked by selection draw boundary validation")
+        )
     else:
         try:
             with closing(hooks.readonly(source)) as connection:
@@ -759,6 +789,10 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     if source is None:
         checks.append(_Check("cell provenance", False, "source could not be resolved"))
+    elif not selection_boundary_ok:
+        checks.append(
+            _Check("cell provenance", False, "blocked by selection draw boundary validation")
+        )
     else:
         try:
             count = 0
@@ -778,6 +812,14 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     if target is None or source is None:
         checks.append(_Check("six-column key overlap", False, "target or source unavailable"))
+    elif not selection_boundary_ok:
+        checks.append(
+            _Check(
+                "six-column key overlap",
+                False,
+                "blocked by selection draw boundary validation",
+            )
+        )
     else:
         try:
             overlap_summary = hooks.check_target(target, source)
@@ -785,9 +827,33 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         except Exception as exc:
             checks.append(_Check("six-column key overlap", False, str(exc)))
 
+    takeover_lines: list[str] = []
+    takeover_ready = False
+    if hooks.takeover is not None and target is not None and source is not None:
+        try:
+            takeover_lines = hooks.takeover(target, source)
+            takeover_ready = True
+            checks.append(
+                _Check(
+                    "lineage takeover",
+                    True,
+                    "every held cohort moves to the stage's execution",
+                )
+            )
+        except Exception as exc:
+            checks.append(_Check("lineage takeover", False, str(exc)))
+
     # Silent when nothing would be held, so ordinary stages print exactly as before.
     hold_lines: list[str] = []
-    if hooks.activated_holds is not None and target is not None and source is not None:
+    if hooks.selection_boundary is not None and not selection_boundary_ok:
+        checks.append(
+            _Check(
+                "activated cohort holds",
+                False,
+                "blocked by selection draw boundary validation",
+            )
+        )
+    elif hooks.activated_holds is not None and target is not None and source is not None:
         try:
             holds = hooks.activated_holds(target, source)
             if holds:
@@ -850,18 +916,19 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                     hold_lines.extend(
                         format_held_version_evidence_diagnostics(unsupported_schema_evidence)
                     )
+                if takeover_ready:
+                    outcome = f"moved instead with {TAKE_OVER_LINEAGE_FLAG}"
+                elif hooks.accept_activated_holds:
+                    outcome = f"accepted with {ACCEPT_ACTIVATED_HOLDS_FLAG}"
+                else:
+                    outcome = f"the merge refuses without {ACCEPT_ACTIVATED_HOLDS_FLAG}"
                 checks.append(
                     _Check(
                         "activated cohort holds",
-                        hooks.accept_activated_holds,
+                        takeover_ready or hooks.accept_activated_holds,
                         f"{held_cohort_count(holds)} cohorts with lineage decisions "
                         "would be held from the "
-                        "official ranking; "
-                        + (
-                            f"accepted with {ACCEPT_ACTIVATED_HOLDS_FLAG}"
-                            if hooks.accept_activated_holds
-                            else f"the merge refuses without {ACCEPT_ACTIVATED_HOLDS_FLAG}"
-                        ),
+                        "official ranking; " + outcome,
                     )
                 )
         except Exception as exc:
@@ -906,6 +973,9 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     for check in checks:
         print(f"{'PASS' if check.passed else 'FAIL'} {check.name}: {check.detail}")
+        if check.name == "lineage takeover":
+            for line in takeover_lines:
+                print(line)
         if check.name == "activated cohort holds":
             for line in hold_lines:
                 print(line)
@@ -934,7 +1004,9 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
     ]
     if overlap_detail.endswith("identical overlapping cell keys allowed"):
         owner_argv.append("--allow-identical-overlap")
-    if hold_lines:
+    if hooks.takeover is not None:
+        owner_argv.append(TAKE_OVER_LINEAGE_FLAG)
+    elif hold_lines:
         owner_argv.append(ACCEPT_ACTIVATED_HOLDS_FLAG)
 
     print(f"Verified stage path: {source}")

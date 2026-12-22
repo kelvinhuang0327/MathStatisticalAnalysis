@@ -403,6 +403,40 @@ def test_policy_exclusion_must_match_exact_account_id_and_version(
         )
 
 
+def test_exclusion_uses_the_binding_version_when_the_account_has_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_native_inventory(
+        _lottery: LotteryType, *, include_explicit_k5_research: bool = False
+    ) -> tuple[tuple[Any, ...], dict[str, dict[str, str]]]:
+        assert include_explicit_k5_research
+        return (
+            (_binding("ledger", "source-1"), _binding("covered", "v1")),
+            {
+                "ledger": {"status": "EXECUTABLE", "source": "selection ledger"},
+                "covered": {"status": "EXECUTABLE", "strategy_version": "v1"},
+            },
+        )
+
+    monkeypatch.setattr(coverage, "native_strategy_inventory", fake_native_inventory)
+
+    def report(version: str) -> dict[str, object]:
+        return coverage._lottery_report(
+            "BIG_LOTTO",
+            [_row("covered")],
+            False,
+            snapshot_sha256="a" * 64,
+            tool_revision="b" * 40,
+            all_exclusions=(coverage.Exclusion("BIG_LOTTO", "ledger", version, "Owner policy"),),
+        )
+
+    result = report("source-1")
+    assert result["policy_excluded_count"] == 1
+    assert result["policy_denominator"] == result["valid_covered_identities"] == 1
+    with pytest.raises(ValueError, match="does not match"):
+        report("source-2")
+
+
 def test_explicit_policy_exclusion_reduces_only_the_denominator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -491,10 +525,15 @@ def _cli_report(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
 def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
     exclusions = coverage.parse_exclusions(rows)
-    parents = {item.strategy_id for item in exclusions if not item.strategy_id.endswith("_layout")}
+    excluded_ids = {item.strategy_id for item in exclusions}
+    parents = {strategy_id for strategy_id in excluded_ids if not strategy_id.endswith("_layout")}
 
-    assert len(exclusions) == 16
-    assert {item.strategy_id for item in exclusions} == parents | {f"{p}_layout" for p in parents}
+    assert len(exclusions) == 18
+    # Their ticket count depends on how much future data the source was given.
+    assert parents >= {
+        "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7",
+        "legacy_biglotto__test_5bet_optimization__987f6c374c09",
+    }
 
     report = coverage._lottery_report(
         "BIG_LOTTO",
@@ -510,11 +549,15 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
         for row in cast(list[dict[str, object]], report["identity_dispositions"])
     }
 
-    assert report["policy_excluded_count"] == 16
-    assert report["policy_denominator"] == len(dispositions) - 16
-    assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == {
-        item.strategy_id for item in exclusions
-    }
+    # A parent and its layout variant leave together; some parents have no variant.
+    registered_layouts = {f"{p}_layout" for p in parents} & dispositions.keys()
+    assert excluded_ids == parents | registered_layouts
+
+    assert report["policy_excluded_count"] == 18
+    assert report["policy_denominator"] == len(dispositions) - 18
+    assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == (
+        excluded_ids
+    )
     # The opt-in K5 research strategies are runnable, so they stay in the denominator.
     assert dispositions.keys() >= SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
 

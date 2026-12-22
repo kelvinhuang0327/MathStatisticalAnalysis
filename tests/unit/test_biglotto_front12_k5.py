@@ -102,6 +102,39 @@ def test_class_uses_existing_weighted_pool10_layout_parent() -> None:
     assert strategy.min_history == 751
 
 
+def test_class_uses_only_the_latest_751_draws_when_more_history_is_passed() -> None:
+    base_history = _history(start_issue=11)
+    earlier_history = tuple(
+        ReplayDraw(
+            lottery_type=LotteryType.BIG_LOTTO,
+            draw_number=str(issue),
+            draw_date=date(1999, 12, 21) + timedelta(days=issue),
+            main_numbers=(31, 32, 33, 34, 35, 36),
+            special_number=37,
+        )
+        for issue in range(1, 11)
+    )
+    extended_history = (*earlier_history, *base_history)
+    target = _target(base_history)
+    strategy = FrontTwoPartitionK5()
+
+    assert strategy.get_replay_tickets(base_history, target) == strategy.get_replay_tickets(
+        extended_history, target
+    )
+
+
+def test_class_rejects_target_or_future_draw_in_supplied_history() -> None:
+    history = _history()
+    target = _target(history)
+
+    try:
+        FrontTwoPartitionK5().get_replay_tickets((*history, target), target)
+    except ValueError as exc:
+        assert "strictly earlier" in str(exc)
+    else:
+        raise AssertionError("a target draw in history should be rejected")
+
+
 def test_rejects_missing_special_or_non_prior_history() -> None:
     history = _history()
     missing_special = list(history)

@@ -36,8 +36,9 @@ from lottolab.application.biglotto_layout_catalog import (
     random_win_probability,
     supported_ticket_counts,
 )
-from lottolab.application.other_lottery_layout_search import best_known_power, best_known_t539
+from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_exact import exact_power_success
+from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -74,7 +75,7 @@ def _layout(lottery: str, ticket_count: int) -> tuple[str, tuple[Ticket, ...], F
             return None
         return known539.source, tuple((t, None) for t in known539.tickets), known539.probability
     if lottery == "POWER_LOTTO":
-        known_power = best_known_power(ticket_count)
+        known_power = current_best_power(ticket_count)
         if known_power is None:
             return None
         tickets = tuple((main, zone) for main, zone in known_power.tickets)

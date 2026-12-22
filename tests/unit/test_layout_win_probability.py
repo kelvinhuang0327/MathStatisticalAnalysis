@@ -53,7 +53,7 @@ def test_upper_bounds_come_from_the_chained_certificates(
 
 def test_best_known_never_exceeds_the_upper_bound() -> None:
     # Outside these ranges there is no certified ceiling to compare.
-    counts = {"BIG_LOTTO": 34, "DAILY_539": 10, "POWER_LOTTO": 9}
+    counts = {"BIG_LOTTO": 34, "DAILY_539": 17, "POWER_LOTTO": 15}
     for lottery in LOTTERIES:
         for ticket_count in range(1, counts[lottery] + 1):
             result = layout_win_probability(lottery, ticket_count)
@@ -125,7 +125,7 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
     assert layout_win_probability("BIG_LOTTO", 55).best_known is None
     assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
-    no_bound = layout_win_probability("DAILY_539", 11)
+    no_bound = layout_win_probability("DAILY_539", 18)
     assert no_bound.best_known is not None
     assert no_bound.ceiling is None
     assert no_bound.ceiling_kind is None

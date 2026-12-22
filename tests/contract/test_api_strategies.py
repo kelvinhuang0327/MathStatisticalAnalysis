@@ -305,6 +305,7 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
             ("get", "/api/v1/strategy-evidence"),
             ("get", "/api/v1/strategy-matrix/structural"),
             ("get", "/api/v1/layout-win-probability"),
+            ("get", "/api/v1/layout-win-probability/table"),
         ("get", "/api/v1/b649-research-backtests/record-sources"),
         ("get", "/api/v1/b649-research-backtests/records"),
         ("get", "/api/v1/b649-research-backtests/summary"),
@@ -467,7 +468,7 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
         ("get", "/api/v1/research/backtests/identity-crosswalk"),
         ("get", "/api/v1/replay-strategy-inventory"),
     }
-    assert len(operations) == 101
+    assert len(operations) == 102
 
 
 def test_replay_ranking_openapi_requires_exact_persisted_scoring_sha() -> None:

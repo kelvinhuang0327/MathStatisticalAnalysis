@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import json
@@ -434,3 +436,162 @@ def test_rankable_windows_excludes_targets_after_selection_bound(
         row for row in report["strategies"] if row["strategy_id"] == "mixed-cutoff"
     )
     assert row["rankable_windows"] == ["FULL"]
+
+
+def test_batched_rankable_windows_matches_legacy_status_and_cutoff_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fixed_draw_upper_bound(_lottery: str, _mode: DrawReadMode) -> int:
+        return 115000100
+
+    monkeypatch.setattr(delivery_status, "draw_upper_bound", fixed_draw_upper_bound)
+    connection = _open_fixture(tmp_path / "batched-rankable.sqlite3")
+    short_ids = [str(11500001 + offset) for offset in range(30)]
+    long_ids = [str(115000071 + offset) for offset in range(30)]
+    future_ids = [str(115000101 + offset) for offset in range(20)]
+    eligible_ids = [*short_ids, *long_ids, *future_ids]
+
+    def seed_run(
+        strategy_id: str,
+        execution_version: str,
+        target_ids: list[str],
+        *,
+        incomplete_status: str | None = None,
+    ) -> None:
+        run_id = f"run-{strategy_id}-{execution_version}"
+        manifest = {
+            "run_id": run_id,
+            "lottery_type": "DAILY_539",
+            "execution_version": execution_version,
+            "target_draw_ids": target_ids,
+            "expected_cells": len(target_ids),
+            "strategies": [
+                {
+                    "strategy_id": strategy_id,
+                    "strategy_version": "v1",
+                    "execution_version": execution_version,
+                }
+            ],
+        }
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+            "VALUES(?,?,?,?)",
+            (
+                run_id,
+                json.dumps(manifest, separators=(",", ":")),
+                len(target_ids),
+                "2026-01-01T00:00:00Z",
+            ),
+        )
+        for index, draw_id in enumerate(target_ids):
+            connection.execute(
+                "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "DAILY_539",
+                    draw_id,
+                    "2026-01-01",
+                    "[1,2,3,4,5]",
+                    "[]",
+                    f"source:{run_id}:{draw_id}",
+                ),
+            )
+            status = (
+                incomplete_status
+                if incomplete_status is not None and index < 10
+                else "COMPLETE"
+            )
+            cell_identity = f"cell-{run_id}-{draw_id}"
+            connection.execute(
+                "INSERT INTO replay_backfill_cells("
+                "cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+                "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+                "payload_json,attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                (
+                    cell_identity,
+                    "DAILY_539",
+                    strategy_id,
+                    "v1",
+                    execution_version,
+                    f"dataset:{run_id}",
+                    draw_id,
+                    "2026-01-01",
+                    status,
+                    f"result:{run_id}:{draw_id}",
+                    "{}",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+                (run_id, cell_identity),
+            )
+
+    try:
+        seed_run("eligible", "exec-1", eligible_ids)
+        seed_run("failed", "exec-1", eligible_ids, incomplete_status="FAILED")
+        seed_run("warmup", "exec-1", eligible_ids, incomplete_status="NOT_ELIGIBLE")
+        seed_run("not-applicable", "exec-1", eligible_ids, incomplete_status="TYPED_CLOSURE")
+        seed_run("multi", "exec-old", eligible_ids, incomplete_status="FAILED")
+        seed_run("multi", "exec-new", eligible_ids)
+        connection.commit()
+    finally:
+        connection.close()
+
+    database = tmp_path / "batched-rankable.sqlite3"
+    read_connection = delivery_status._read_only_connection(database)
+
+    def legacy_result(key: delivery_status.StrategyKey, version: str) -> list[str]:
+        rows = read_connection.execute(
+            "SELECT rc.run_id,COUNT(DISTINCT t.target_draw_id),"
+            "COUNT(DISTINCT CASE WHEN c.execution_status='COMPLETE' "
+            "THEN c.target_draw_id END),COUNT(DISTINCT c.target_draw_id) "
+            "FROM replay_backfill_run_cells rc "
+            "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+            "JOIN replay_backfill_runs r ON r.run_id=rc.run_id "
+            "JOIN replay_backfill_targets t ON t.run_id=r.run_id "
+            "AND t.lottery_type=c.lottery_type AND t.target_draw_id=c.target_draw_id "
+            "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+            "AND c.execution_version=? AND CAST(t.target_draw_id AS INTEGER)<=? "
+            "GROUP BY rc.run_id",
+            (*key, version, 115000100),
+        )
+        windows: set[str] = set()
+        for _run_id, target_count, complete_count, cell_count in rows:
+            total = int(target_count)
+            if total > 0 and int(complete_count) == total and int(cell_count) == total:
+                windows.add("FULL")
+                if total >= 50:
+                    windows.add("RECENT_50")
+        return [window for window in delivery_status.WINDOWS if window in windows]
+
+    try:
+        selected = {
+            ("DAILY_539", strategy_id, "v1"): version
+            for strategy_id, version in (
+                ("eligible", "exec-1"),
+                ("failed", "exec-1"),
+                ("warmup", "exec-1"),
+                ("not-applicable", "exec-1"),
+                ("multi", "exec-new"),
+            )
+        }
+        batched = delivery_status._rankable_windows_for_identities(
+            read_connection, selected
+        )
+        for key, version in selected.items():
+            assert batched[key] == legacy_result(key, version)
+
+        eligible_key = ("DAILY_539", "eligible", "v1")
+        assert batched[eligible_key] == ["FULL", "RECENT_50"]
+        assert delivery_status._rankable_windows(
+            read_connection, eligible_key, "exec-1"
+        ) == batched[eligible_key]
+        assert batched[("DAILY_539", "failed", "v1")] == []
+        assert batched[("DAILY_539", "warmup", "v1")] == []
+        assert batched[("DAILY_539", "not-applicable", "v1")] == []
+        multi_key = ("DAILY_539", "multi", "v1")
+        assert delivery_status._rankable_windows_for_identities(
+            read_connection, {multi_key: "exec-old"}
+        )[multi_key] == []
+    finally:
+        read_connection.close()

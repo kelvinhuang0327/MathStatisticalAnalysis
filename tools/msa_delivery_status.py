@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# pyright: reportPrivateUsage=false
+# pyright: reportPrivateUsage=false, reportUnusedFunction=false
 """Read-only report of Replay strategy delivery status.
 
 The default pass classifies registry identities from formal cells and the
@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +57,7 @@ BUCKETS = (
 
 type JsonObject = dict[str, Any]
 type StrategyKey = tuple[str, str, str]
+type SelectedCell = tuple[StrategyKey, str, str]
 
 
 def _json_round_trip(value: object) -> JsonObject:
@@ -129,35 +130,129 @@ def _rankable_windows(
     This is a cheap data-coverage check. The official ranking calculation is
     intentionally reserved for ``--with-ranking``.
     """
-    if execution_version is None:
-        return []
-    selection_bound = draw_upper_bound(key[0], DrawReadMode.EXPERIMENT)
-    if selection_bound is None:
-        return []
-    run_rows = connection.execute(
-        "SELECT rc.run_id,COUNT(DISTINCT t.target_draw_id),"
-        "COUNT(DISTINCT CASE WHEN c.execution_status='COMPLETE' "
-        "THEN c.target_draw_id END),"
-        "COUNT(DISTINCT c.target_draw_id) "
-        "FROM replay_backfill_run_cells rc "
-        "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-        "JOIN replay_backfill_runs r ON r.run_id=rc.run_id "
-        "JOIN replay_backfill_targets t ON t.run_id=r.run_id "
-        "AND t.lottery_type=c.lottery_type AND t.target_draw_id=c.target_draw_id "
-        "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
-        "AND c.execution_version=? "
-        "AND CAST(t.target_draw_id AS INTEGER) <= ? GROUP BY rc.run_id",
-        (key[0], key[1], key[2], execution_version, selection_bound),
+    return _rankable_windows_for_identities(connection, {key: execution_version})[key]
+
+
+def _rankable_windows_for_identities(
+    connection: sqlite3.Connection,
+    effective_versions: Mapping[StrategyKey, str | None],
+) -> dict[StrategyKey, list[str]]:
+    """Read active-version run coverage in one pass over run-cell links.
+
+    ``replay_backfill_run_cells`` has no index beginning with ``cell_identity``.
+    A per-strategy join therefore makes SQLite scan the full run-cell index for
+    every registered identity. The row-value membership query below keeps that
+    existing scan to one pass while retaining the same run, target, status, and
+    numeric selection-bound predicates as the original query.
+    """
+    results: dict[StrategyKey, list[str]] = {key: [] for key in effective_versions}
+    selected: list[tuple[str, str, str, str, int]] = []
+    bounds: dict[str, int] = {}
+    for key, execution_version in sorted(effective_versions.items()):
+        if execution_version is None:
+            continue
+        if key[0] not in bounds:
+            selection_bound = draw_upper_bound(key[0], DrawReadMode.EXPERIMENT)
+            if selection_bound is None:
+                continue
+            bounds[key[0]] = selection_bound
+        selected.append((*key, execution_version, bounds[key[0]]))
+    if not selected:
+        return results
+
+    selected_json = json.dumps(selected, ensure_ascii=False, separators=(",", ":"))
+    windows_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
+    cell_rows = connection.execute(
+        "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
+        "c.target_draw_id,c.execution_status "
+        "FROM json_each(?) AS selected JOIN replay_backfill_cells c "
+        "ON c.lottery_type=json_extract(selected.value,'$[0]') "
+        "AND c.strategy_id=json_extract(selected.value,'$[1]') "
+        "AND c.strategy_version=json_extract(selected.value,'$[2]') "
+        "AND c.execution_version=json_extract(selected.value,'$[3]') "
+        "WHERE CAST(c.target_draw_id AS INTEGER) <= json_extract(selected.value,'$[4]')",
+        (selected_json,),
     )
-    windows: set[str] = set()
-    for _run_id, target_count, complete_count, cell_count in run_rows:
-        total = int(target_count)
-        complete = int(complete_count)
-        if total > 0 and complete == total and int(cell_count) == total:
-            windows.add("FULL")
-            if total >= 50:
-                windows.add("RECENT_50")
-    return [window for window in WINDOWS if window in windows]
+    selected_cells: dict[str, SelectedCell] = {}
+    for (
+        cell_identity,
+        lottery,
+        strategy_id,
+        strategy_version,
+        target_draw_id,
+        execution_status,
+    ) in cell_rows:
+        key = (str(lottery), str(strategy_id), str(strategy_version))
+        selected_cells[str(cell_identity)] = (
+            key,
+            str(target_draw_id),
+            str(execution_status),
+        )
+
+    batch: dict[str, list[str]] = {}
+
+    def process_run_batch() -> None:
+        if not batch:
+            return
+        run_ids_json = json.dumps(list(batch), ensure_ascii=False, separators=(",", ":"))
+        targets_by_run: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        for run_id, lottery, target_draw_id in connection.execute(
+            "SELECT r.run_id,t.lottery_type,t.target_draw_id "
+            "FROM json_each(?) AS requested "
+            "JOIN replay_backfill_runs r ON r.run_id=requested.value "
+            "JOIN replay_backfill_targets t ON t.run_id=r.run_id",
+            (run_ids_json,),
+        ):
+            targets_by_run[str(run_id)].add((str(lottery), str(target_draw_id)))
+        for run_id, cell_identities in batch.items():
+            target_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
+            complete_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
+            cell_ids_by_key: dict[StrategyKey, set[str]] = defaultdict(set)
+            target_rows = targets_by_run.get(run_id, set())
+            for cell_identity in cell_identities:
+                selected_cell = selected_cells[cell_identity]
+                key, target_draw_id, execution_status = selected_cell
+                if (key[0], target_draw_id) not in target_rows:
+                    continue
+                target_ids_by_key[key].add(target_draw_id)
+                cell_ids_by_key[key].add(target_draw_id)
+                if execution_status == "COMPLETE":
+                    complete_ids_by_key[key].add(target_draw_id)
+            for key, target_ids in target_ids_by_key.items():
+                total = len(target_ids)
+                if (
+                    total > 0
+                    and len(complete_ids_by_key[key]) == total
+                    and len(cell_ids_by_key[key]) == total
+                ):
+                    windows_by_key[key].add("FULL")
+                    if total >= 50:
+                        windows_by_key[key].add("RECENT_50")
+        batch.clear()
+
+    current_run_id: str | None = None
+    current_cell_ids: list[str] = []
+    for run_id_value, cell_identity_value in connection.execute(
+        "SELECT run_id,cell_identity FROM replay_backfill_run_cells ORDER BY run_id"
+    ):
+        run_id = str(run_id_value)
+        if current_run_id is not None and run_id != current_run_id:
+            if current_cell_ids:
+                batch[current_run_id] = current_cell_ids
+            if len(batch) >= 256:
+                process_run_batch()
+            current_cell_ids = []
+        current_run_id = run_id
+        cell_identity = str(cell_identity_value)
+        if cell_identity in selected_cells:
+            current_cell_ids.append(cell_identity)
+    if current_run_id is not None and current_cell_ids:
+        batch[current_run_id] = current_cell_ids
+    process_run_batch()
+    return {
+        key: [window for window in WINDOWS if window in windows_by_key.get(key, set())]
+        for key in results
+    }
 
 
 def _bucket_for(
@@ -443,6 +538,13 @@ def build_report(
             for resolution in resolve_execution_lineage_groups(connection)
         }
         cell_summaries = _formal_cell_summary(connection)
+        rankable_windows_by_key = _rankable_windows_for_identities(
+            connection,
+            {
+                key: getattr(resolutions.get(key), "effective_execution_version", None)
+                for key in {_identity(item) for item in inventory_items}
+            },
+        )
         multi_keys = {cohort.cohort_key for cohort in activation_plan.multi_version_cohorts}
         skip_by_key = {
             skipped.cohort_key: skipped.reason
@@ -467,7 +569,7 @@ def build_report(
             cell_summary = cell_summaries.get(key)
             resolution = resolutions.get(key)
             effective_version = getattr(resolution, "effective_execution_version", None)
-            rankable_windows = _rankable_windows(connection, key, effective_version)
+            rankable_windows = rankable_windows_by_key[key]
             skip_reason = skip_by_key.get(key) or chain_skip_by_key.get(key)
             bucket, reason = _bucket_for(
                 item,

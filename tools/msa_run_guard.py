@@ -30,6 +30,10 @@ SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
 PARENT_IDLE_MINUTES = 30
 OUTPUT_SCAN_MAX_FILES = 50_000
+FINISH_OUTCOMES = ("COMPLETED", "PARTIAL", "BLOCKED", "FAILED")
+TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
+TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
+ATTEMPT_DETAIL_MAX_CHARS = 300
 BLOCK_REASONS = {
     "IDENTIFIER_ACTIVE",
     "IDENTIFIER_RELEASED",
@@ -59,9 +63,20 @@ class _GuardArguments(argparse.Namespace):
     reason: str | None
     finish: str | None
     result: str | None
+    outcome: str | None
     attempt_summary: bool
     days: int
     check_only: bool
+
+
+class _GuardParser(argparse.ArgumentParser):
+    """Remember argparse's message so the attempts log can keep it."""
+
+    error_message = "argument parse failed"
+
+    def error(self, message: str) -> NoReturn:
+        self.error_message = message
+        super().error(message)
 
 
 def _positive_integer(value: str) -> int:
@@ -110,8 +125,8 @@ def _positive_goal_argument(value: str) -> str:
     return value
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def _build_parser() -> _GuardParser:
+    parser = _GuardParser(
         prog="msa_run_guard.py",
         description=(
             f"Claim a task code and shared target for the current day. Duplicate "
@@ -161,7 +176,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--finish", metavar="CODE", help="mark an active task as completed")
     parser.add_argument(
         "--result",
-        help="PR number or an existing path under .task-data/_scratch (with --finish)",
+        help=(
+            "PR number (123 or '#123'), this repository's PR URL, or an existing path "
+            "under .task-data/_scratch (with --finish)"
+        ),
+    )
+    parser.add_argument(
+        "--outcome",
+        choices=FINISH_OUTCOMES,
+        help="how the task ended (with --finish; default COMPLETED)",
     )
     parser.add_argument(
         "--attempt-summary",
@@ -712,7 +735,14 @@ def _output_path_for_owner(owner: dict[str, object], current_root: Path) -> Path
     return None
 
 
-def _output_activity(path: Path) -> tuple[float | None, bool]:
+def _changed_at(metadata: os.stat_result, for_record: bool) -> float:
+    # A copy or clone keeps its old mtime, so beating a stop record also needs ctime.
+    return max(metadata.st_mtime, metadata.st_ctime) if for_record else metadata.st_mtime
+
+
+def _output_activity(
+    path: Path, *, for_record: bool = False, skip: Path | None = None
+) -> tuple[float | None, bool]:
     if not os.path.lexists(path):
         return None, False
     if path.is_symlink() or not path.is_dir():
@@ -728,11 +758,13 @@ def _output_activity(path: Path) -> tuple[float | None, bool]:
     ):
         dirnames[:] = [name for name in dirnames if name != ".git"]
         for name in filenames:
+            file_path = Path(directory) / name
+            if file_path == skip:
+                continue
             count += 1
             if count > OUTPUT_SCAN_MAX_FILES:
                 return None, True
-            metadata = (Path(directory) / name).stat(follow_symlinks=False)
-            modified = metadata.st_mtime
+            modified = _changed_at(file_path.stat(follow_symlinks=False), for_record)
             latest = modified if latest is None else max(latest, modified)
     return latest, False
 
@@ -764,7 +796,24 @@ def _matching_worktree(branch: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def _worktree_activity(branch: str, now_epoch: float) -> float | None:
+def _dirty_path_activity(
+    file_path: Path, worktree: Path, now_epoch: float, for_record: bool
+) -> float:
+    try:
+        return _changed_at(file_path.stat(follow_symlinks=False), for_record)
+    except FileNotFoundError:
+        # A dirty deletion has no remaining file mtime. For the idle rule, treat
+        # it as current activity to avoid allowing a live takeover. Against a
+        # stop record, the nearest surviving directory shows when it happened.
+        if not for_record:
+            return now_epoch
+        directory = file_path.parent
+        while directory != worktree and not directory.is_dir():
+            directory = directory.parent
+        return _changed_at(directory.stat(), for_record)
+
+
+def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
     worktree = _matching_worktree(branch)
     if worktree is None:
         return None
@@ -781,9 +830,8 @@ def _worktree_activity(branch: str, now_epoch: float) -> float | None:
         raise OSError(gitdir_result.stderr.strip() or f"cannot read gitdir for {worktree}")
     gitdir = Path(gitdir_result.stdout.strip())
     times = [
-        (gitdir / "HEAD").stat().st_mtime,
-        (gitdir / "index").stat().st_mtime,
-        (gitdir / "logs" / "HEAD").stat().st_mtime,
+        _changed_at((gitdir / "HEAD").stat(), for_record),
+        _changed_at((gitdir / "logs" / "HEAD").stat(), for_record),
     ]
     status_result = subprocess.run(
         [
@@ -804,6 +852,7 @@ def _worktree_activity(branch: str, now_epoch: float) -> float | None:
         detail = os.fsdecode(status_result.stderr).strip()
         raise OSError(detail or f"git status failed in {worktree}")
     records = status_result.stdout.split(b"\0")
+    staged = False
     index = 0
     while index < len(records):
         record = records[index]
@@ -812,22 +861,19 @@ def _worktree_activity(branch: str, now_epoch: float) -> float | None:
             continue
         if len(record) < 4:
             raise OSError(f"malformed git status output in {worktree}")
+        staged = staged or record[:1] not in (b" ", b"?", b"!")
         file_path = worktree / os.fsdecode(record[3:])
-        try:
-            times.append(file_path.stat(follow_symlinks=False).st_mtime)
-        except FileNotFoundError:
-            # A dirty deletion has no remaining file mtime; treat the status
-            # itself as current activity to avoid allowing a live takeover.
-            times.append(now_epoch)
+        times.append(_dirty_path_activity(file_path, worktree, now_epoch, for_record))
         if b"R" in record[:2] or b"C" in record[:2]:
             if index >= len(records):
                 raise OSError(f"incomplete rename status in {worktree}")
             renamed_path = worktree / os.fsdecode(records[index])
             index += 1
-            try:
-                times.append(renamed_path.stat(follow_symlinks=False).st_mtime)
-            except FileNotFoundError:
-                times.append(now_epoch)
+            times.append(_dirty_path_activity(renamed_path, worktree, now_epoch, for_record))
+    # A plain git status elsewhere can rewrite the index of a clean tree, so its
+    # mtime only says something while the index holds staged changes.
+    if staged:
+        times.append(_changed_at((gitdir / "index").stat(), for_record))
     return max(times)
 
 
@@ -850,19 +896,101 @@ def _parent_activity(owner_path: Path, current_root: Path, now_epoch: float) -> 
     return latest, overflow
 
 
-def _check_parent_idle(parent_path: Path, current_root: Path, now: datetime) -> bool:
+def _parent_idle_block(parent_path: Path, current_root: Path, now: datetime) -> str | None:
+    """Return the line explaining why the parent is not idle yet, or None."""
     try:
         latest, overflow = _parent_activity(parent_path, current_root, now.timestamp())
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
-        print(f"PARENT_UNKNOWN={parent_path} detail={exc}")
-        return False
+        return f"PARENT_UNKNOWN={parent_path} detail={exc}"
     elapsed = now.timestamp() - latest
     idle_minutes = max(0, int(elapsed // 60))
     if overflow or elapsed < PARENT_IDLE_MINUTES * 60:
         suffix = " scan_limit_exceeded=50000" if overflow else ""
-        print(f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}")
-        return False
-    return True
+        return f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}"
+    return None
+
+
+def _terminal_record(output_path: Path, parent_code: str) -> tuple[Path, str, float] | None:
+    """Return the newest top-level record saying this parent ended, with its mtime."""
+    found: tuple[Path, str, float] | None = None
+    for name in TERMINAL_RECORD_NAMES:
+        record_path = output_path / name
+        try:
+            metadata = record_path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(metadata.st_mode):
+                continue
+            loaded: object = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        record = cast(dict[str, object], loaded)
+        status = record.get("status")
+        if not isinstance(status, str) or status not in TERMINAL_STATUSES:
+            continue
+        if not any(
+            isinstance(code, str) and code.casefold() == parent_code.casefold()
+            for code in (record.get("code"), record.get("task_code"))
+        ):
+            continue
+        if found is None or metadata.st_mtime > found[2]:
+            found = (record_path, status, metadata.st_mtime)
+    return found
+
+
+def _branch_commit_time(branch: str) -> int | None:
+    result = subprocess.run(
+        [
+            "git",
+            "for-each-ref",
+            "--format=%(committerdate:unix)",
+            f"refs/heads/{branch}",
+            f"refs/remotes/origin/{branch}",
+        ],
+        cwd=REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise OSError(result.stderr.strip() or "git for-each-ref failed")
+    return max((int(value) for value in result.stdout.split()), default=None)
+
+
+def _parent_stopped_basis(
+    parent_path: Path, parent_code: str, current_root: Path, now: datetime
+) -> str | None:
+    """Describe the record proving the parent stopped, or None on any doubt.
+
+    The record must belong to this parent, and no output file, commit, or
+    uncommitted change may be newer than it.
+    """
+    try:
+        owner = _read_owner(parent_path)
+        output_path = _output_path_for_owner(owner, current_root)
+        if output_path is None or output_path.is_symlink() or not output_path.is_dir():
+            return None
+        record = _terminal_record(output_path, parent_code)
+        if record is None:
+            return None
+        record_path, status, written = record
+        if written < _owner_created_epoch(owner, parent_path):
+            return None
+        output_time, overflow = _output_activity(output_path, for_record=True, skip=record_path)
+        if overflow or (output_time is not None and output_time > written):
+            return None
+        branch = owner.get("branch")
+        if isinstance(branch, str) and branch:
+            worktree_time = _worktree_activity(branch, now.timestamp(), for_record=True)
+            if worktree_time is not None and worktree_time > written:
+                return None
+            commit_time = _branch_commit_time(branch)
+            if commit_time is not None and commit_time > written:
+                return None
+        written_at = datetime.fromtimestamp(written, TAIPEI).isoformat(timespec="seconds")
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return None
+    return f"status={status} evidence={record_path} written={written_at}"
 
 
 def _create_claims(
@@ -977,20 +1105,51 @@ def _release(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     return 0
 
 
-def _finish_result(value: str) -> str:
-    if value.isdecimal() and int(value) > 0:
-        return str(int(value))
-    supplied = Path(value)
-    candidate = supplied if supplied.is_absolute() else REPOSITORY_ROOT / supplied
-    try:
-        resolved = candidate.resolve(strict=True)
-        scratch = (REPOSITORY_ROOT / ".task-data" / "_scratch").resolve(strict=True)
-        resolved.relative_to(scratch)
-    except (OSError, ValueError) as exc:
-        raise ValueError(
-            "--result must be a positive PR number or an existing path under .task-data/_scratch"
-        ) from exc
-    return os.fspath(resolved)
+def _origin_repository() -> str | None:
+    """Return origin's GitHub ``owner/name``, or None when it cannot be determined."""
+    result = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    match = re.fullmatch(
+        r"(?:https://(?:[^/@]+@)?|ssh://git@|git@)github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?",
+        result.stdout.strip(),
+    )
+    return match.group(1) if match else None
+
+
+def _finish_result(value: str, scratch_root: Path) -> str:
+    """Normalize --result to a PR number or a resolved path under the shared scratch."""
+    number = value.removeprefix("#")
+    if number.isdecimal() and int(number) > 0:
+        return str(int(number))
+    url = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/([1-9][0-9]*)/?", value)
+    if url is not None:
+        repository = _origin_repository()
+        if repository is not None and url.group(1).casefold() == repository.casefold():
+            return url.group(2)
+    else:
+        # The shared launcher runs from tools/, so the script location and cwd
+        # cannot locate scratch; only the guard root's parent can.
+        supplied = Path(value)
+        candidate = supplied if supplied.is_absolute() else scratch_root.parents[1] / supplied
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(scratch_root.resolve(strict=True))
+        except (OSError, ValueError):
+            pass
+        else:
+            return os.fspath(resolved)
+    raise ValueError(
+        "--result must be a PR number (123 or '#123'), this repository's PR URL "
+        "(https://github.com/<owner>/<repo>/pull/123), or an existing path under "
+        f".task-data/_scratch; got {value[:80]!r}"
+    )
 
 
 def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
@@ -1015,12 +1174,14 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     if _entry_is_done(path, roots):
         print(f"ALREADY_DONE={path}")
         return 0
-    result = _finish_result(args.result)
+    result = _finish_result(args.result, roots[0].parent)
+    outcome = args.outcome or "COMPLETED"
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
         "code": identifier,
         "result": result,
-        "reason": args.reason or "completed",
+        "outcome": outcome,
+        "reason": args.reason or outcome.lower(),
     }
     record = json.loads(json.dumps(record, ensure_ascii=False))
     marker = path / "DONE"
@@ -1076,8 +1237,14 @@ def _run_inner(args: _GuardArguments) -> int:
             parent_path = parent_paths[0]
             if _entry_is_done(parent_path, roots):
                 print(f"WARN=PARENT_DONE path={parent_path}")
-            elif not _check_parent_idle(parent_path, root, now):
-                return 3
+            elif (blocked := _parent_idle_block(parent_path, root, now)) is not None:
+                # Only consulted when the idle rule would block, so idle parents
+                # keep the exact output msa_next_round_check.py accepts.
+                basis = _parent_stopped_basis(parent_path, continue_code, root, now)
+                if basis is None:
+                    print(blocked)
+                    return 3
+                print(f"PARENT_STOPPED={parent_path} {basis}")
         else:
             continue_code = None
         branch_component = (
@@ -1413,11 +1580,25 @@ def _reason_for_result(
     return "IDENTIFIER_ACTIVE", matched
 
 
+def _attempt_detail(exit_code: int, output: str, errors: str) -> str | None:
+    if exit_code == 0:
+        return None
+    text = "\n".join(part for part in (errors.strip(), output.strip()) if part)
+    return text[:ATTEMPT_DETAIL_MAX_CHARS] or None
+
+
 def _append_attempt(args: argparse.Namespace, exit_code: int, output: str, errors: str) -> None:
     now = _taipei_now()
     record = _attempt_base(args, now)
     reason, matched = _reason_for_result(args, exit_code, output, errors)
-    record.update({"exit": exit_code, "reason": reason, "matched_path": matched})
+    record.update(
+        {
+            "exit": exit_code,
+            "reason": reason,
+            "matched_path": matched,
+            "detail": _attempt_detail(exit_code, output, errors),
+        }
+    )
     try:
         root = _attempt_root(now)
         directory = root.parent / "msa-guard-attempts"
@@ -1531,6 +1712,7 @@ def main() -> NoReturn:
         reason=None,
         finish=None,
         result=None,
+        outcome=None,
         attempt_summary=False,
         days=7,
         check_only=False,
@@ -1547,6 +1729,8 @@ def main() -> NoReturn:
                 args.output_root,
             )
         ) or bool(args.distinct_from)
+        if args.outcome is not None and args.finish is None:
+            parser.error("--outcome can only be used with --finish")
         if args.attempt_summary:
             if args.identifier is not None or args.release is not None or args.finish is not None:
                 parser.error("--attempt-summary cannot be combined with task options")
@@ -1598,7 +1782,7 @@ def main() -> NoReturn:
                 args.identifier = argv[0]
             if "--check-only" in argv:
                 args.check_only = True
-            _append_attempt(args, int(exc.code or 2), "", "argument parse failed")
+            _append_attempt(args, int(exc.code or 2), "", parser.error_message)
         raise
     raise SystemExit(_run(args))
 

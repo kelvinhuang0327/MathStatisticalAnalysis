@@ -210,10 +210,46 @@ describe('explicit read-only ranking preview', () => {
     }
   })
 
+  it('rejects derived gains that disagree with their source rates', async () => {
+    const malformed = [
+      payload({ items: [row({ delta: 0.249 })] }),
+      payload({ items: [row({ structural_gain: 0.001 })] }),
+      payload({ items: [row({ predictive_gain: 0.249 })] }),
+      payload({ items: [row({ delta: null })] }),
+      payload({ items: [], excluded_items: [row({ predictive_gain: 0.249 })] }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(request.mock.calls[0]?.[1]?.method).toBe('GET')
+    }
+  })
+
+  it('accepts derived gains within numeric tolerance and preserves legal boundaries and nulls', async () => {
+    const validRows = [
+      row({ delta: 0.25 + 5e-10, structural_gain: 5e-10, predictive_gain: 0.25 - 5e-10 }),
+      row({ successes: 0, evaluated: 2, rate: 0, baseline: 0, exact_expectation: 0,
+        delta: 0, structural_gain: 0, predictive_gain: 0 }),
+      row({ successes: 2, evaluated: 2, rate: 1, baseline: 1, exact_expectation: 1,
+        delta: 0, structural_gain: 0, predictive_gain: 0 }),
+      row({ successes: 0, evaluated: 0, target_ids: [], rate: null, baseline: null, exact_expectation: null,
+        delta: -0.25, structural_gain: -0.5, predictive_gain: -0.25 }),
+    ]
+    for (const item of validRows) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload({ items: [item] })))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request)).resolves.toBeDefined()
+      expect(request).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('preserves legal zero, one, null, and negative gain values', async () => {
     const legalRows = [
-      row({ successes: 0, evaluated: 2, rate: 0, baseline: 0, exact_expectation: 0 }),
-      row({ successes: 2, evaluated: 2, rate: 1, baseline: 1, exact_expectation: 1 }),
+      row({ successes: 0, evaluated: 2, rate: 0, baseline: 0, exact_expectation: 0,
+        delta: 0, structural_gain: 0, predictive_gain: 0 }),
+      row({ successes: 2, evaluated: 2, rate: 1, baseline: 1, exact_expectation: 1,
+        delta: 0, structural_gain: 0, predictive_gain: 0 }),
       row({ successes: 0, evaluated: 0, target_ids: [], rate: null, baseline: null, exact_expectation: null,
         delta: -0.25, structural_gain: -0.5, predictive_gain: -0.25 }),
     ]

@@ -12,7 +12,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
-from lottolab.application.biglotto_selection_layout import BigLottoSelectionLayout
 from lottolab.application.historical_replay_adapters import (
     BigLottoReplayAdapter,
     Daily539ReplayAdapter,
@@ -952,7 +951,7 @@ def _add_replay_binding_item(
         adapter_mapping=adapter_mapping,
         native_ticket_count=(
             strategy.native_ticket_count
-            if isinstance(binding.implementation, BigLottoSelectionLayout)
+            if lottery_type is LotteryType.BIG_LOTTO
             else None
         ),
         source_statuses=("UNREGISTERED_REPLAY_ADAPTER",),
@@ -12855,7 +12854,10 @@ def _native_engine_evidence(
     """Use the same exact bindings the Backfill worker actually accepts."""
     evidence: list[ReplayStrategyBindingEvidence] = []
     for lottery_type in LotteryType:
-        bindings, _accounts = native_strategy_inventory(lottery_type)
+        bindings, _accounts = native_strategy_inventory(
+            lottery_type,
+            include_explicit_k5_research=True,
+        )
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)

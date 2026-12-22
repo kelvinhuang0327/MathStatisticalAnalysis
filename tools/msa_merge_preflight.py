@@ -181,13 +181,25 @@ def _manifest_draw_number(value: object) -> int | None:
     return _parse_positive_ascii_draw_id(value)
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in payload:
+            raise ValueError("duplicate JSON object key")
+        payload[key] = value
+    return payload
+
+
 def _trusted_insufficient_history_reason(payload_json: object) -> bool:
     """Recognize only the controller's persisted insufficient-history reason forms."""
     if not isinstance(payload_json, str):
         return False
     try:
-        payload: object = json.loads(payload_json)
-    except (json.JSONDecodeError, TypeError):
+        payload: object = json.loads(
+            payload_json,
+            object_pairs_hook=_unique_json_object,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError):
         return False
     if not isinstance(payload, dict):
         return False

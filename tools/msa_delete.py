@@ -715,6 +715,7 @@ class DeleteManager:
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
+        self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
         # Cache only successful pure path-text parses. All source reads and
@@ -745,11 +746,19 @@ class DeleteManager:
         cwd: Path,
         success_codes: tuple[int, ...] = (0,),
     ) -> subprocess.CompletedProcess[str]:
-        result = self._run(argv, cwd=cwd, timeout=PROTECTION_SCAN_TIMEOUT_SECONDS)
+        def run_scan() -> subprocess.CompletedProcess[str]:
+            previous_override = self._scan_timeout_override
+            self._scan_timeout_override = PROTECTION_SCAN_TIMEOUT_SECONDS
+            try:
+                return self._run(argv, cwd=cwd)
+            finally:
+                self._scan_timeout_override = previous_override
+
+        result = run_scan()
         if result.returncode != COMMAND_TIMEOUT_RETURN_CODE:
             return result
 
-        retry = self._run(argv, cwd=cwd, timeout=PROTECTION_SCAN_TIMEOUT_SECONDS)
+        retry = run_scan()
         if retry.returncode in success_codes:
             return retry
         note = "I/O 逾時，可稍後重跑。"
@@ -1152,13 +1161,20 @@ class DeleteManager:
         argv: list[str],
         *,
         cwd: Path | None = None,
-        timeout: int = 30,
+        timeout: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         command = list(argv)
         if command and command[0] == "git" and "-c" not in command:
             # Prevent global fsmonitor settings from launching one daemon per worktree.
             command[1:1] = ["-c", "core.fsmonitor=false"]
-        return self.command_runner(command, cwd=cwd or self.runtime.repo, timeout=timeout)
+        resolved_timeout = timeout
+        if resolved_timeout is None:
+            resolved_timeout = self._scan_timeout_override or 30
+        return self.command_runner(
+            command,
+            cwd=cwd or self.runtime.repo,
+            timeout=resolved_timeout,
+        )
 
     def run(
         self,

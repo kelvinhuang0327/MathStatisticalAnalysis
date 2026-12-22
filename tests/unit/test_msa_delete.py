@@ -788,6 +788,37 @@ def test_current_worktree_product_reference_is_blocked_including_untracked_file(
     assert "目前工作樹" in decision.reason
 
 
+def test_protection_scan_keeps_long_timeout_through_run_wrapper_without_timeout_kw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    observed_timeouts: list[int] = []
+    original_external_run = context.external.run
+
+    def observe_timeout(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        observed_timeouts.append(timeout)
+        return original_external_run(argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(context.external, "run", observe_timeout)
+    original_run = msa_delete.DeleteManager._run  # pyright: ignore[reportPrivateUsage]
+
+    def wrapped_run(
+        manager: msa_delete.DeleteManager,
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return original_run(manager, argv, cwd=cwd)
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_run", wrapped_run)
+    manager = context.manager()
+
+    assert manager._worktree_list().returncode == 0  # pyright: ignore[reportPrivateUsage]
+    assert observed_timeouts == [msa_delete.PROTECTION_SCAN_TIMEOUT_SECONDS]
+
+
 @pytest.mark.parametrize("scan_kind", ["product", "worktree_list"])
 def test_protection_scan_retries_once_after_io_timeout(
     tmp_path: Path,

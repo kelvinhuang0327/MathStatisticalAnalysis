@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
-TASK_WORKTREE_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees")
 DELETE_TOOL = CANONICAL_REPO / "tools/msa_delete.py"
 PYTHON = CANONICAL_REPO / ".venv/bin/python"
 
@@ -457,6 +456,15 @@ def _main_checkout(repo: Path) -> Path:
     return main_checkout
 
 
+def _task_worktree_root(main_checkout: Path) -> Path:
+    """Return the folder that holds every task worktree.
+
+    Keep it derived. msa_delete protects each absolute path written in tools/, so
+    a literal here would make every worktree in the folder undeletable.
+    """
+    return main_checkout.parent / ".task-worktrees"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Create one task worktree with APFS clonefile when source blobs match."
@@ -477,10 +485,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     repo = Path(__file__).resolve().parents[1]
     try:
+        main_checkout = _main_checkout(repo)
         result = create_worktree(
             repo=repo,
-            main_checkout=_main_checkout(repo),
-            worktree_root=TASK_WORKTREE_ROOT,
+            main_checkout=main_checkout,
+            worktree_root=_task_worktree_root(main_checkout),
             name=args.name,
             base=args.base,
             branch=args.branch,

@@ -74,6 +74,16 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             for arm in ("weighted", "uniform")
             for width in (14, 15)
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted10_ranked_supplement_k5_r4",
+            "CWMC_CROSS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+            "CWMC_FRONT12_PARTITION_V1",
+        ),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
@@ -157,11 +167,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert len(fixed_layout_references) == 10
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 197
+    assert len(expected_new_identities) == 199
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 197
-    assert len(expected_new_identities & set(engine)) == 197
+    assert len(expected_new_identities & exposed) == 199
+    assert len(expected_new_identities & set(engine)) == 199
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
     }

@@ -7,6 +7,7 @@ import sqlite3
 # pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,7 +18,19 @@ from fastapi.testclient import TestClient
 
 import lottolab.infrastructure.persistence.replay_backfill_store as store_module
 import lottolab.interfaces.api.replay_backfill as api_module
-from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionLineageDecision,
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    record_execution_lineage_decision,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    SCHEMA_CHECKSUM,
+    SCHEMA_SQL,
+    SCHEMA_VERSION,
+    SQLiteBackfillStore,
+)
 
 
 class PreviewStore:
@@ -60,6 +73,144 @@ def _write_preview_holder(database: Path) -> Path:
         encoding="utf-8",
     )
     return lock_path
+
+
+def _write_selection_boundary_fixture(database: Path) -> None:
+    runs = (("selection-end", "115000011"), ("post-selection", "115000112"))
+    strategies = ("eligible", "source-unknown")
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        for run_id, draw_id in runs:
+            draw_date = (
+                date(2026, 1, 1) + timedelta(days=int(draw_id[-6:]) - 1)
+            ).isoformat()
+            targets = [
+                {
+                    "draw_number": draw_id,
+                    "draw_date": draw_date,
+                    "main_numbers": [1, 2, 3, 4, 5, 6],
+                    "special_numbers": [7],
+                    "source_identity": "synthetic",
+                }
+            ]
+            manifest = {
+                "lottery_type": "BIG_LOTTO",
+                "execution_version": "execution-v1",
+                "dataset_identity": "synthetic-selection-boundary",
+                "rule": "RULE_N",
+                "rule_boundary_exclusive": "115000012",
+                "scorer_sha256": "a" * 64,
+                "prize_rule_version": "synthetic-prize-v1",
+                "strategies": [
+                    {
+                        "strategy_id": strategy_id,
+                        "strategy_version": "v1",
+                        "strategy_name": strategy_id,
+                    }
+                    for strategy_id in strategies
+                ],
+                "target_draw_ids": [draw_id],
+                "targets": targets,
+                "expected_cells": len(strategies),
+            }
+            connection.execute(
+                "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) "
+                "VALUES (?,?,?)",
+                (run_id, json.dumps(manifest), manifest["expected_cells"]),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_targets VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "BIG_LOTTO",
+                    draw_id,
+                    draw_date,
+                    json.dumps(targets[0]["main_numbers"]),
+                    json.dumps(targets[0]["special_numbers"]),
+                    "synthetic",
+                ),
+            )
+            for strategy_id in strategies:
+                connection.execute(
+                    "INSERT INTO replay_backfill_strategy_inventory "
+                    "(run_id,lottery_type,strategy_id,strategy_version,display_name,lifecycle_status,"
+                    "data_status,source_kind,executable,available_target_count,training_status,"
+                    "source_identity) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        "BIG_LOTTO",
+                        strategy_id,
+                        "v1",
+                        strategy_id,
+                        "ONLINE",
+                        "REBUILDABLE",
+                        "NATIVE_REPLAY",
+                        1,
+                        1,
+                        "UNKNOWN",
+                        "synthetic",
+                    ),
+                )
+                cell_identity = f"{run_id}:{strategy_id}:v1:{draw_id}"
+                provenance = "UNKNOWN" if strategy_id == "source-unknown" else "VERIFIED"
+                payload = {
+                    "source_history_provenance_status": provenance,
+                    "expected_native_ticket_count": 1,
+                    "predicted_tickets": [
+                        {"ticket_position": 1, "main_numbers": [1, 2, 8, 9, 10, 11]}
+                    ],
+                    "winning_numbers": {"main_numbers": [1, 2, 3, 4, 5, 6], "special_number": 7},
+                }
+                connection.execute(
+                    "INSERT INTO replay_backfill_cells(cell_identity,lottery_type,strategy_id,"
+                    "strategy_version,execution_version,dataset_identity,target_draw_id,target_draw_date,"
+                    "execution_status,result_identity,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        cell_identity,
+                        "BIG_LOTTO",
+                        strategy_id,
+                        "v1",
+                        "execution-v1",
+                        "synthetic-selection-boundary",
+                        draw_id,
+                        draw_date,
+                        "COMPLETE",
+                        f"result:{cell_identity}",
+                        json.dumps(payload),
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO replay_backfill_run_cells VALUES (?,?)", (run_id, cell_identity)
+                )
+                connection.execute(
+                    "INSERT INTO replay_backfill_tickets(cell_identity,ticket_position,"
+                    "main_numbers_json,special_numbers_json) VALUES (?,?,?,?)",
+                    (cell_identity, 1, json.dumps([1, 2, 8, 9, 10, 11]), "[]"),
+                )
+        install_cell_lineage_schema(connection)
+        install_execution_lineage_schema(connection)
+        for index, strategy_id in enumerate(strategies):
+            record_execution_lineage_decision(
+                connection,
+                ExecutionLineageDecision(
+                    decision_id=f"activate-{strategy_id}",
+                    decision_type="ACTIVATE",
+                    lottery_type="BIG_LOTTO",
+                    strategy_id=strategy_id,
+                    strategy_version="v1",
+                    execution_version="execution-v1",
+                    replacement_execution_version=None,
+                    decision_actor="synthetic-test-fixture",
+                    decision_basis="selection boundary regression fixture",
+                    source_locator=f"synthetic://selection-boundary/{strategy_id}",
+                    source_sha256=f"{index + 1:x}" * 64,
+                ),
+            )
 
 
 def _client(
@@ -183,6 +334,7 @@ def test_preview_store_requires_explicit_scratch_database(
     assert store.database == database
     assert store.read_only is True
     assert store.immutable_read_only is True
+    assert store.ranking_read_mode is DrawReadMode.EXPERIMENT
     with store._acquire_immutable_reader_lock(store.database):
         assert lock_path.stat().st_size == 0
     with store._open_connection(store.database, write=False, verify_schema=False) as connection:
@@ -310,6 +462,54 @@ def test_preview_store_rejects_holder_without_lock_identity(
 
     with pytest.raises(ValueError, match="lacks writer lock identity"):
         api_module.read_only_preview_store_from_environment()
+
+
+def test_preview_ranking_hides_post_selection_draw_and_official_mode_stays_standard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database = tmp_path / "selection-boundary.sqlite3"
+    _write_selection_boundary_fixture(database)
+    _write_preview_holder(database)
+    monkeypatch.setenv(api_module.READ_ONLY_PREVIEW_DATABASE_ENV, str(database))
+    monkeypatch.setattr(api_module, "canonical_project_root", lambda: Path("/project"))
+    monkeypatch.setattr(api_module, "is_project_scratch_database_boundary", lambda path, root: True)
+    monkeypatch.setattr(store_module, "validate_database_path", lambda path: path)
+
+    preview_store = api_module.read_only_preview_store_from_environment()
+    assert preview_store is not None
+    preview_client = _client(None, preview_store, monkeypatch)
+    preview_response = preview_client.get(
+        "/api/v1/replay-backfill/official-ranking/readonly-preview",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": "true"},
+    )
+
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
+    preview_rows = [*preview["items"], *(preview.get("excluded_items") or [])]
+    assert preview["items"]
+    assert preview["excluded_items"]
+    assert all(row["target_ids"] == ["115000011"] for row in preview_rows)
+    assert "115000112" not in json.dumps(preview)
+    assert preview_store.ranking_read_mode is DrawReadMode.EXPERIMENT
+
+    official_store = SQLiteBackfillStore(database, read_only=True)
+    assert official_store.ranking_read_mode is DrawReadMode.STANDARD
+    monkeypatch.setattr(
+        api_module,
+        "project_database_environment",
+        lambda _: {"LOTTOLAB_REPLAY_BACKFILL_DB": str(database)},
+    )
+    monkeypatch.setattr(api_module, "require_project_database_write_ready", lambda path: None)
+    official_client = _client(official_store, None, monkeypatch)
+    official_response = official_client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": "true"},
+    )
+
+    assert official_response.status_code == 200, official_response.text
+    official = official_response.json()
+    official_rows = [*official["items"], *(official.get("excluded_items") or [])]
+    assert any("115000112" in row["target_ids"] for row in official_rows)
 
 
 def test_preview_store_rejects_database_replacement_after_configuration(

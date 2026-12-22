@@ -145,6 +145,9 @@ def execution_source_files() -> tuple[Path, ...]:
         *(package / "strategies").rglob("*.py"),
         package / "application/historical_replay_adapters.py",
         package / "application/native_replay_inventory.py",
+        package / "application/selection_ledger_replay.py",
+        *(package / "strategies/data").glob("l8a1_selection_*.json"),
+        *(package / "strategies/data").glob("l8a1_selection_*.json.gz"),
         package / "application/use_cases/historical_replay_controller.py",
         package / "application/use_cases/replay_backfill.py",
         package / "infrastructure/persistence/replay_backfill_store.py",
@@ -252,8 +255,10 @@ def source_history_provenance(
             rows = connection.execute(
                 "SELECT draw_number,draw_date,main_numbers_json,special_numbers_json,"
                 "normalized_record_hash,source_name,source_reference FROM draws "
-                "WHERE lottery_type=?" + cutoff_clause + exclusion_clause +
-                " ORDER BY draw_date,CAST(draw_number AS INTEGER)",
+                "WHERE lottery_type=?"
+                + cutoff_clause
+                + exclusion_clause
+                + " ORDER BY draw_date,CAST(draw_number AS INTEGER)",
                 (lottery_type.value, *read_parameters),
             ).fetchall()
             visible_history(

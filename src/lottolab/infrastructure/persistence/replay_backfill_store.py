@@ -2631,11 +2631,17 @@ class SQLiteBackfillStore:
             raise ValueError(f"offset exceeds safe integer range: {offset}")
 
         with self._connect() as connection:
-            experiment_upper_bound = draw_upper_bound(
-                lottery_type_str, DrawReadMode.EXPERIMENT
-            )
-            if experiment_upper_bound is None:
-                raise ValueError("experiment selection end is required for strategy runs")
+            try:
+                experiment_upper_bound = draw_upper_bound(
+                    lottery_type_str, DrawReadMode.EXPERIMENT
+                )
+            except ValueError:
+                # This store method also accepts arbitrary strings for legacy
+                # discovery callers. Only configured lotteries have a draw
+                # domain to cap; unknown names can still return inventory rows.
+                if lottery_type_str in {item.value for item in LotteryType}:
+                    raise
+                experiment_upper_bound = None
             all_matches = connection.execute(
                 """
                 WITH candidate_matches AS (
@@ -2649,7 +2655,7 @@ class SQLiteBackfillStore:
                     JOIN replay_backfill_cells c ON c.cell_identity = rc.cell_identity
                     WHERE c.lottery_type = :lottery_type AND c.strategy_id = :strategy_id
                       AND (:strategy_version IS NULL OR c.strategy_version = :strategy_version)
-                      AND CAST(c.target_draw_id AS INTEGER) <= :upper_bound
+                      AND (:upper_bound IS NULL OR CAST(c.target_draw_id AS INTEGER) <= :upper_bound)
                 )
                 SELECT cm.run_id, cm.strategy_version, r.created_at
                 FROM candidate_matches cm

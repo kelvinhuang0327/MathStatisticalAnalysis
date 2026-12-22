@@ -322,7 +322,7 @@ def _create_synthetic_store(tmp_path: Path) -> SQLiteBackfillStore:
 
         # Each run has 1,317 saved cells across three strategy identities.
         # Rebuild each cell and its native tickets in SQLite for truth-based checks.
-        eh02_targets = [str(201000000 + i) for i in range(438)]
+        eh02_targets = [str(114000000 + i) for i in range(438)]
         eh02_target_dates = {
             target_id: (date(2026, 1, 1) + timedelta(days=index)).isoformat()
             for index, target_id in enumerate(eh02_targets)
@@ -451,7 +451,7 @@ def _create_synthetic_store(tmp_path: Path) -> SQLiteBackfillStore:
                         (cell_id, pos, "[1,2,3,4,5,6]", "[7]", 6, 1, "JACKPOT"),
                     )
 
-        eh03_targets = [str(202000000 + i) for i in range(439)]
+        eh03_targets = [str(113000000 + i) for i in range(439)]
         eh03_target_dates = {
             target_id: (date(2027, 1, 1) + timedelta(days=index)).isoformat()
             for index, target_id in enumerate(eh03_targets)

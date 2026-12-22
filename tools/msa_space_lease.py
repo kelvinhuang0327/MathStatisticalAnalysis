@@ -13,6 +13,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -328,64 +329,285 @@ def _locked(root: Path) -> Generator[None]:
         os.close(fd)
 
 
+def _read_lease(entry: Path, *, allow_invalid_pid: bool = False) -> Lease:
+    raw: object = json.loads(
+        entry.read_text(encoding="utf-8"),
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_json_constant,
+    )
+    if not isinstance(raw, dict):
+        raise ValueError(f"invalid lease: {entry}")
+    data = cast(dict[str, object], raw)
+    code, need, pid = data.get("code"), data.get("need_gib"), data.get("pid")
+    created, expires = data.get("created_at"), data.get("expires_at")
+    paths_value = data.get("paths", [])
+    invalid_pid = pid is not None and (type(pid) is not int or pid <= 0)
+    if (
+        not isinstance(code, str)
+        or code != entry.stem
+        or not isinstance(need, (int, float))
+        or isinstance(need, bool)
+        or (invalid_pid and not allow_invalid_pid)
+        or not isinstance(created, str)
+        or not isinstance(expires, str)
+        or not isinstance(paths_value, list)
+    ):
+        raise ValueError(f"invalid lease: {entry}")
+    try:
+        need_gib = float(need)
+        need_bytes = need_gib * GIB
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"invalid lease reservation: {entry}") from exc
+    if (
+        not math.isfinite(need_gib)
+        or need_gib <= 0
+        or not math.isfinite(need_bytes)
+        or need_bytes > _MAX_LEASE_BYTES
+    ):
+        raise ValueError(f"invalid lease reservation: {entry}")
+    paths: list[str] = []
+    for path_value in cast(list[object], paths_value):
+        if not isinstance(path_value, str):
+            raise ValueError(f"invalid lease: {entry}")
+        paths.append(path_value)
+    try:
+        for path in paths:
+            _validated_path(path)
+    except ValueError as exc:
+        raise ValueError(f"invalid lease path: {entry}") from exc
+    try:
+        created_at = dt.datetime.fromisoformat(created)
+        expires_at = dt.datetime.fromisoformat(expires)
+        if created_at.utcoffset() is None or expires_at.utcoffset() is None:
+            raise ValueError("timestamps must include an offset")
+        if expires_at <= created_at:
+            raise ValueError("lease expiry must follow creation")
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"invalid timestamp interval: {entry}") from exc
+    return cast(Lease, data)
+
+
 def _read_leases(root: Path) -> list[Lease]:
-    leases: list[Lease] = []
-    for entry in sorted(root.glob("*.json")):
-        raw: object = json.loads(
-            entry.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_json_object,
-            parse_constant=_reject_json_constant,
+    return [_read_lease(entry) for entry in sorted(root.glob("*.json"))]
+
+
+def _audit_pid(pid: object) -> str:
+    if pid is None:
+        return "PID_NONE"
+    if type(pid) is not int or pid <= 0:
+        return "PID_INVALID"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "PID_GONE"
+    except PermissionError:
+        return "PID_EPERM"
+    except OSError:
+        return "PID_UNVERIFIED"
+    except OverflowError:
+        return "PID_INVALID"
+    return "PID_ALIVE"
+
+
+def _run_lsof(sentinel_path: Path) -> subprocess.CompletedProcess[str]:
+    del sentinel_path  # The open sentinel is checked against lsof output by the caller.
+    return subprocess.run(
+        ["lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+
+def _lsof_snapshot() -> tuple[str, list[str], str | None]:
+    try:
+        with tempfile.NamedTemporaryFile(prefix="msa-space-lease-audit-") as sentinel:
+            sentinel_path = Path(sentinel.name).resolve(strict=True)
+            result = _run_lsof(sentinel_path)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        return "UNVERIFIED", [], f"lsof failed: {exc}"
+    if result.returncode != 0:
+        return "UNVERIFIED", [], f"lsof exited with status {result.returncode}"
+    names = [line[1:] for line in result.stdout.splitlines() if line.startswith("n")]
+    if str(sentinel_path) not in names:
+        return "UNVERIFIED", [], "lsof output did not include the open sentinel"
+    return "VERIFIED", names, None
+
+
+def _lsof_matches(path: str, names: list[str]) -> list[str]:
+    target = Path(path).resolve(strict=False)
+    matches: list[str] = []
+    for name in names:
+        candidate_name = name.removesuffix(" (deleted)")
+        try:
+            candidate = Path(candidate_name).resolve(strict=False)
+            candidate.relative_to(target)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        matches.append(name)
+    return matches
+
+
+def _audit_record(
+    entry: Path,
+    lease: Lease,
+    now: dt.datetime,
+    lsof_coverage: str,
+    lsof_names: list[str],
+    lsof_error: str | None,
+) -> tuple[dict[str, object], bool]:
+    record: dict[str, object] = {"file": entry.name, "verdict": "UNKNOWN"}
+    expires_at = dt.datetime.fromisoformat(lease["expires_at"])
+    state = "EXPIRED" if expires_at <= now else "ACTIVE"
+    pid_status = _audit_pid(cast(object, lease["pid"]))
+    paths = lease.get("paths", [])
+    paths_unspecified = not paths
+    existing_paths: list[str] = []
+    missing_paths: list[str] = []
+    errors: list[str] = []
+    private_bytes: int | None = None
+    fallback_files: int | None = None
+    clone_paths: list[str] = []
+    open_paths: list[str] = []
+    try:
+        for raw_path in paths:
+            path = _validated_path(raw_path)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                missing_paths.append(str(path))
+            else:
+                existing_paths.append(str(path))
+        if paths:
+            measured = _allocated_bytes(paths)
+            private_bytes = int(measured)
+            fallback_files = getattr(measured, "fallback_files", 0)
+            clone_paths = _find_apfs_clone_paths(paths)
+    except (OSError, ValueError, RuntimeError) as exc:
+        errors.append(f"path inspection failed: {exc}")
+
+    if existing_paths:
+        if lsof_coverage == "VERIFIED":
+            for path in existing_paths:
+                open_paths.extend(_lsof_matches(path, lsof_names))
+            open_paths = sorted(set(open_paths))
+        elif lsof_error:
+            errors.append(lsof_error)
+
+    record.update(
+        {
+            "code": lease["code"],
+            "state": state,
+            "pid": lease["pid"],
+            "pid_status": pid_status,
+            "paths_status": "PATHS_UNSPECIFIED" if paths_unspecified else "TRACKED",
+            "paths": list(paths),
+            "existing_paths": existing_paths,
+            "missing_paths": missing_paths,
+            "private_bytes": private_bytes,
+            "fallback_files": fallback_files,
+            "apfs_clone_paths": clone_paths,
+            "lsof_coverage": lsof_coverage if existing_paths else "NOT_REQUIRED",
+            "open_paths": open_paths,
+            "errors": errors,
+        }
+    )
+    if state == "ACTIVE":
+        verdict = "ACTIVE_HOLD"
+    elif pid_status in {"PID_ALIVE", "PID_EPERM"} or open_paths:
+        verdict = "EXPIRED_STILL_IN_USE"
+    elif clone_paths:
+        verdict = "EXPIRED_CLONE_PRESENT"
+    elif errors or pid_status not in {"PID_GONE", "PID_NONE"}:
+        verdict = "UNKNOWN"
+    elif paths_unspecified:
+        verdict = "EXPIRED_NO_TRACKED_PATHS_MANUAL_CHECK"
+    else:
+        verdict = "EXPIRED_RELEASE_CANDIDATE"
+    record["verdict"] = verdict
+    return record, bool(errors)
+
+
+def _audit(root: Path, *, expired_only: bool, as_json: bool) -> int:
+    try:
+        root_info = root.stat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise NotADirectoryError(root)
+        entries = sorted(root.glob("*.json"))
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        records: list[dict[str, object]] = [
+            {"file": str(root), "verdict": "UNKNOWN", "error": str(exc)}
+        ]
+        if as_json:
+            print(
+                json.dumps(
+                    {"command": "audit", "expired_only": expired_only, "records": records}, indent=2
+                )
+            )
+        else:
+            print(f"AUDIT_ERROR root={root} error={exc}")
+        return 1
+
+    now = _now_taipei()
+    selected: list[tuple[Path, Lease | None, str | None]] = []
+    errors_found = False
+    for entry in entries:
+        try:
+            lease = _read_lease(entry, allow_invalid_pid=True)
+        except (OSError, ValueError, OverflowError) as exc:
+            selected.append((entry, None, str(exc)))
+            errors_found = True
+            continue
+        is_expired = dt.datetime.fromisoformat(lease["expires_at"]) <= now
+        if not expired_only or is_expired:
+            selected.append((entry, lease, None))
+
+    has_existing_paths = False
+    for _, lease, _ in selected:
+        if lease is None:
+            continue
+        try:
+            for raw_path in lease.get("paths", []):
+                if _validated_path(raw_path).exists():
+                    has_existing_paths = True
+                    break
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if has_existing_paths:
+            break
+
+    if has_existing_paths:
+        lsof_coverage, lsof_names, lsof_error = _lsof_snapshot()
+    else:
+        lsof_coverage, lsof_names, lsof_error = "NOT_REQUIRED", [], None
+
+    records: list[dict[str, object]] = []
+    for entry, lease, error in selected:
+        if lease is None:
+            records.append({"file": entry.name, "verdict": "UNKNOWN", "error": error})
+            continue
+        record, has_error = _audit_record(entry, lease, now, lsof_coverage, lsof_names, lsof_error)
+        records.append(record)
+        errors_found = errors_found or has_error
+
+    if any(record.get("verdict") == "UNKNOWN" for record in records):
+        errors_found = True
+    if as_json:
+        print(
+            json.dumps(
+                {"command": "audit", "expired_only": expired_only, "records": records},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
         )
-        if not isinstance(raw, dict):
-            raise ValueError(f"invalid lease: {entry}")
-        data = cast(dict[str, object], raw)
-        code, need, pid = data.get("code"), data.get("need_gib"), data.get("pid")
-        created, expires = data.get("created_at"), data.get("expires_at")
-        paths_value = data.get("paths", [])
-        if (
-            not isinstance(code, str)
-            or code != entry.stem
-            or not isinstance(need, (int, float))
-            or isinstance(need, bool)
-            or (pid is not None and (type(pid) is not int or pid <= 0))
-            or not isinstance(created, str)
-            or not isinstance(expires, str)
-            or not isinstance(paths_value, list)
-        ):
-            raise ValueError(f"invalid lease: {entry}")
-        try:
-            need_gib = float(need)
-            need_bytes = need_gib * GIB
-        except (OverflowError, ValueError) as exc:
-            raise ValueError(f"invalid lease reservation: {entry}") from exc
-        if (
-            not math.isfinite(need_gib)
-            or need_gib <= 0
-            or not math.isfinite(need_bytes)
-            or need_bytes > _MAX_LEASE_BYTES
-        ):
-            raise ValueError(f"invalid lease reservation: {entry}")
-        paths: list[str] = []
-        for path_value in cast(list[object], paths_value):
-            if not isinstance(path_value, str):
-                raise ValueError(f"invalid lease: {entry}")
-            paths.append(path_value)
-        try:
-            for path in paths:
-                _validated_path(path)
-        except ValueError as exc:
-            raise ValueError(f"invalid lease path: {entry}") from exc
-        try:
-            created_at = dt.datetime.fromisoformat(created)
-            expires_at = dt.datetime.fromisoformat(expires)
-            if created_at.utcoffset() is None or expires_at.utcoffset() is None:
-                raise ValueError("timestamps must include an offset")
-            if expires_at <= created_at:
-                raise ValueError("lease expiry must follow creation")
-        except (OverflowError, ValueError) as exc:
-            raise ValueError(f"invalid timestamp interval: {entry}") from exc
-        leases.append(cast(Lease, data))
-    return leases
+    else:
+        for record in records:
+            print("AUDIT " + json.dumps(record, ensure_ascii=False, sort_keys=True))
+    return 1 if errors_found else 0
 
 
 def _read_preview_snapshot(root: Path) -> list[Lease]:
@@ -479,6 +701,9 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--code", required=True, type=_code)
     check.add_argument("--floor-gib", type=_positive_float, default=1.5)
     commands.add_parser("status")
+    audit = commands.add_parser("audit")
+    audit.add_argument("--expired-only", action="store_true")
+    audit.add_argument("--json", action="store_true")
     return parser
 
 
@@ -486,6 +711,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(DEFAULT_ROOT)))
     try:
+        if args.command == "audit":
+            return _audit(root, expired_only=args.expired_only, as_json=args.json)
+
         if args.command == "preview":
             leases = _read_preview_snapshot(root)
             now = _now_taipei()

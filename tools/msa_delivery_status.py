@@ -141,6 +141,34 @@ def _formal_cell_summary(connection: sqlite3.Connection) -> dict[StrategyKey, di
     return result
 
 
+def _active_complete_cell_counts(
+    connection: sqlite3.Connection,
+    active_versions: Mapping[StrategyKey, str],
+) -> dict[StrategyKey, int]:
+    """Count complete cells for all active versions using one indexed query."""
+    result = {key: 0 for key in active_versions}
+    if not active_versions:
+        return result
+    selected_json = json.dumps(
+        [(*key, version) for key, version in sorted(active_versions.items())],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    for lottery, strategy_id, strategy_version, _execution_version, count in connection.execute(
+        "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,COUNT(*) "
+        "FROM json_each(?) AS selected JOIN replay_backfill_cells AS c "
+        "ON c.lottery_type=json_extract(selected.value,'$[0]') "
+        "AND c.strategy_id=json_extract(selected.value,'$[1]') "
+        "AND c.strategy_version=json_extract(selected.value,'$[2]') "
+        "AND c.execution_version=json_extract(selected.value,'$[3]') "
+        "WHERE c.execution_status='COMPLETE' "
+        "GROUP BY c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version",
+        (selected_json,),
+    ):
+        result[(str(lottery), str(strategy_id), str(strategy_version))] = int(count)
+    return result
+
+
 def _fast_single_version_activation_plan(
     connection: sqlite3.Connection,
     evidence_directory: Path,
@@ -887,6 +915,16 @@ def build_report(
             for resolution in resolve_execution_lineage_groups(connection)
         }
         cell_summaries = _formal_cell_summary(connection)
+        active_versions: dict[StrategyKey, str] = {}
+        for key in {_identity(item) for item in inventory_items}:
+            if cell_summaries.get(key) is None:
+                continue
+            execution_version = getattr(
+                resolutions.get(key), "effective_execution_version", None
+            )
+            if isinstance(execution_version, str):
+                active_versions[key] = execution_version
+        active_complete_counts = _active_complete_cell_counts(connection, active_versions)
         rankable_windows_by_key = _rankable_windows_for_identities(
             connection,
             {
@@ -934,18 +972,7 @@ def build_report(
                         0 if cell_summary is None else cell_summary["execution_version_count"]
                     ),
                     "active_execution_version": effective_version,
-                    "active_complete_cell_count": (
-                        0
-                        if cell_summary is None or effective_version is None
-                        else int(
-                            connection.execute(
-                                "SELECT COUNT(*) FROM replay_backfill_cells "
-                                "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? "
-                                "AND execution_version=? AND execution_status='COMPLETE'",
-                                (*key, effective_version),
-                            ).fetchone()[0]
-                        )
-                    ),
+                    "active_complete_cell_count": active_complete_counts.get(key, 0),
                     "rankable_windows": rankable_windows,
                     "lineage_status": getattr(resolution, "lineage_status", None),
                     "lineage_reason": getattr(resolution, "reason", None),

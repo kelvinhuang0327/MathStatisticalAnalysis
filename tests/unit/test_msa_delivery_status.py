@@ -329,6 +329,35 @@ def test_batched_chain_status_matches_official_planner(
         connection.close()
 
 
+def test_batched_active_complete_counts_match_legacy_queries(
+    delivery_fixture: tuple[Path, list[ReplayStrategyInventoryItem]],
+) -> None:
+    database, _inventory = delivery_fixture
+    connection = delivery_status._read_only_connection(database)
+    active_versions = {
+        ("DAILY_539", "done", "v1"): "exec-1",
+        ("DAILY_539", "not-executable", "v1"): "exec-1",
+        ("DAILY_539", "multi", "v1"): "exec-a",
+        ("DAILY_539", "no-cells", "v1"): "exec-1",
+    }
+    try:
+        actual = delivery_status._active_complete_cell_counts(connection, active_versions)
+        expected = {
+            key: int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM replay_backfill_cells "
+                    "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? "
+                    "AND execution_version=? AND execution_status='COMPLETE'",
+                    (*key, execution_version),
+                ).fetchone()[0]
+            )
+            for key, execution_version in active_versions.items()
+        }
+        assert actual == expected
+    finally:
+        connection.close()
+
+
 def test_with_ranking_confirms_done_rates_and_downgrades_missing_rate(
     delivery_fixture: tuple[Path, list[ReplayStrategyInventoryItem]],
     monkeypatch: pytest.MonkeyPatch,

@@ -70,6 +70,18 @@ _RANK30_EXCHANGE_IDENTITIES = {
     for arm in ("weighted", "uniform")
     for width in (14, 15)
 }
+_K5_EXPLICIT_RESEARCH_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        "research_cwmc_weighted10_ranked_supplement_k5_r4",
+        "CWMC_CROSS_V1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+        "CWMC_FRONT12_PARTITION_V1",
+    ),
+}
 _WEIGHTED_SUBSET_IDENTITIES = {
     (
         LotteryType.BIG_LOTTO,
@@ -203,6 +215,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _WEIGHTED_SUBSET_IDENTITIES
         | _COVERAGE_IDENTITIES
         | _RANK30_EXCHANGE_IDENTITIES
+        | _K5_EXPLICIT_RESEARCH_IDENTITIES
         | _DISJOINT_REPAIR_IDENTITIES
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
@@ -229,7 +242,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
     assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
     assert native_identity_count == (
-        161 + 2 * len(_COVERAGE_IDENTITIES) + len(_RANK30_EXCHANGE_IDENTITIES)
+        161
+        + 2 * len(_COVERAGE_IDENTITIES)
+        + len(_RANK30_EXCHANGE_IDENTITIES)
+        + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
     )
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(_FIXED_REFERENCE_IDENTITIES) == 10
@@ -260,7 +276,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             inventory,
             _FIXED_REFERENCE_IDENTITIES,
         )
-        == "ebae31556bebb9525cb342b4b0cb6993679b1f0a44af785fe5b73e2ef00d6566"
+        == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
     assert len(inventory.executable_items) == (
         224
@@ -348,6 +364,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _WEIGHTED_SUBSET_IDENTITIES
             | _COVERAGE_IDENTITIES
             | _RANK30_EXCHANGE_IDENTITIES
+                | _K5_EXPLICIT_RESEARCH_IDENTITIES
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES

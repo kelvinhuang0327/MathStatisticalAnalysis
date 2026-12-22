@@ -130,8 +130,8 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
 
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
-    assert len(first) == 360
-    assert len(second) == 360
+    assert len(first) == 375
+    assert len(second) == 375
 
 
 def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
@@ -157,17 +157,27 @@ def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchan
         json.dumps(serializable_rows, ensure_ascii=False, separators=(",", ":")).encode()
     ).hexdigest()
 
-    assert digest == "52e2434871de6ac12b7b77ada356a5cbc714f4bda922a39de47b3f0d5fa0d328"
+    assert len(rows) == 373
+    assert digest == "f3c2fb1c417fcd6f4700a3d1e702815732eb0107c6ad02852ae380b86740e3c9"
 
 
 def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -> None:
     inventory = load_replay_strategy_inventory()
+    k5_research_items = tuple(
+        item
+        for item in inventory.items
+        if item.lottery_type is LotteryType.BIG_LOTTO
+        and item.native_ticket_count == 5
+        and item.strategy_id.startswith("research_")
+    )
     by_identity = {
         (item.strategy_id, item.strategy_version): item
         for item in inventory.items
         if item.lottery_type is LotteryType.BIG_LOTTO
     }
 
+    assert len(k5_research_items) == 43
+    assert sum(item.backfill_native_binding is True for item in k5_research_items) == 38
     for strategy_id, version in K5_STRATEGIES.items():
         item = by_identity[(strategy_id, version)]
         assert item.native_ticket_count == 5

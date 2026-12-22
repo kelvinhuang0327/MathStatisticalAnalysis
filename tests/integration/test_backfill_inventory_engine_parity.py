@@ -6,6 +6,7 @@ import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.fixed_layout_reference_registration import (
+    FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
 )
 from lottolab.application.fixed_layout_reference_replay import (
@@ -25,6 +26,15 @@ from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
 
 pytestmark = pytest.mark.synthetic
+
+_LAYOUT_IDENTITIES = set(LAYOUT_IDENTITIES) - {
+    (
+        f"{spec.strategy_id}_layout",
+        f"{spec.strategy_version}+layout_v1",
+    )
+    for spec in FIXED_LAYOUT_REFERENCE_SPECS
+    if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
+}
 
 
 def test_inventory_capabilities_match_real_worker_bindings() -> None:
@@ -77,7 +87,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             for arm in ("weighted", "uniform")
             for width in (14, 15)
         ),
-        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
+        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in _LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
             "research_causal_renewal_hazard_k2",

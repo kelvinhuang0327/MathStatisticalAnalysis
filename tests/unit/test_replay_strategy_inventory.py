@@ -13,6 +13,10 @@ from urllib.parse import parse_qsl
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.fixed_layout_reference_registration import (
+    FIXED_LAYOUT_REFERENCE_SPECS,
+    fixed_layout_reference_bindings,
+)
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -91,7 +95,21 @@ _DISJOINT_REPAIR_IDENTITIES = {
         "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
     )
 }
-_LAYOUT_IDENTITIES = {(LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES}
+_STR4_FIXED_SMALL_LAYOUT_SPECS = tuple(
+    spec
+    for spec in FIXED_LAYOUT_REFERENCE_SPECS
+    if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
+)
+_LAYOUT_IDENTITIES = {
+    (LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES
+} - {
+    (
+        LotteryType.BIG_LOTTO,
+        f"{spec.strategy_id}_layout",
+        f"{spec.strategy_version}+layout_v1",
+    )
+    for spec in _STR4_FIXED_SMALL_LAYOUT_SPECS
+}
 _UNIFIED_SUCCESSOR_IDENTITIES = {
     (
         LotteryType.BIG_LOTTO,
@@ -125,11 +143,16 @@ _OTHER_LOTTERY_LAYOUT_IDENTITIES = {
     )
     for binding in bindings
 }
+_STR4_FIXED_REFERENCE_IDENTITIES = {
+    (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
+    for lottery in LotteryType
+    for binding in fixed_layout_reference_bindings(lottery)
+}
 _FIXED_REFERENCE_IDENTITIES = {
     (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
     for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
     for binding in fixed_best_known_layout_reference_bindings(lottery)
-}
+} | _STR4_FIXED_REFERENCE_IDENTITIES
 
 
 def _version_fingerprint_snapshot_sha256(
@@ -238,7 +261,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         161 + 2 * len(_COVERAGE_IDENTITIES) + len(_RANK30_EXCHANGE_IDENTITIES)
     )
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
-    assert len(_FIXED_REFERENCE_IDENTITIES) == 10
+    assert len(_FIXED_REFERENCE_IDENTITIES) == 39
     assert len(eh5_identities) == 5
     assert len(l8d1_history_identities) == 55
     assert len(added_identities) == (
@@ -309,6 +332,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
 
     lottery_counts = Counter(item.lottery_type for item in inventory.items)
     executable_by_lottery = Counter(item.lottery_type for item in inventory.executable_items)
+    fixed_reference_counts = Counter(
+        lottery for lottery, _strategy_id, _version in _STR4_FIXED_REFERENCE_IDENTITIES
+    )
     assert lottery_counts == {
         LotteryType.BIG_LOTTO: (
             417
@@ -317,17 +343,23 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             + len(eh5_identities)
             + len(_UNIFIED_SUCCESSOR_IDENTITIES)
             + 8
+            + fixed_reference_counts[LotteryType.BIG_LOTTO]
         ),
-        LotteryType.DAILY_539: 62 + 35 + 3,
-        LotteryType.POWER_LOTTO: 34 + 16 + 7 + 47,
+        LotteryType.DAILY_539: 62 + 35 + 3 + fixed_reference_counts[LotteryType.DAILY_539],
+        LotteryType.POWER_LOTTO: (
+            34 + 16 + 7 + 47 + fixed_reference_counts[LotteryType.POWER_LOTTO]
+        ),
     }
     assert executable_by_lottery == {
         LotteryType.BIG_LOTTO: 139
         + native_identity_count
         + 4
-        + (len(ledger_specs()) + len(native_source_specs())),
-        LotteryType.DAILY_539: 62 + 35 + 3,
-        LotteryType.POWER_LOTTO: 23 + 16 + 7,
+        + (len(ledger_specs()) + len(native_source_specs()))
+        + fixed_reference_counts[LotteryType.BIG_LOTTO],
+        LotteryType.DAILY_539: 62 + 35 + 3 + fixed_reference_counts[LotteryType.DAILY_539],
+        LotteryType.POWER_LOTTO: (
+            23 + 16 + 7 + fixed_reference_counts[LotteryType.POWER_LOTTO]
+        ),
     }
 
     research_sources = [

@@ -22,6 +22,15 @@ from lottolab.interfaces.api.replay_strategy_inventory import (
 
 pytestmark = pytest.mark.synthetic
 
+_BIGLOTTO_LAYOUT_IDENTITIES = set(LAYOUT_IDENTITIES) - {
+    (
+        f"{spec.strategy_id}_layout",
+        f"{spec.strategy_version}+layout_v1",
+    )
+    for spec in FIXED_LAYOUT_REFERENCE_SPECS
+    if spec.lottery_type.value == "BIG_LOTTO" and spec.ticket_count <= 10
+}
+
 
 class JsonTestClient(Protocol):
     def get(self, url: str, **kwargs: object) -> httpx.Response: ...
@@ -91,7 +100,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         )
     )
     native_identities.add(("research_biglotto__quick_ml_corrected_successor_v2", "v2"))
-    native_identities.update(LAYOUT_IDENTITIES)
+    native_identities.update(_BIGLOTTO_LAYOUT_IDENTITIES)
     native_identities.update(
         (f"research_cwmc_{arm}_k5", "CWMC_V1")
         for arm in ("weighted", "uniform", "low_overlap", "fixed")
@@ -119,6 +128,11 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
     assert len(native_identities) == 193
+    fixed_small_layout_reference_ids = {
+        spec.strategy_id
+        for spec in FIXED_LAYOUT_REFERENCE_SPECS
+        if spec.lottery_type.value == "BIG_LOTTO" and spec.ticket_count <= 10
+    }
     assert {
         (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
         for row in payload["strategies"]
@@ -127,6 +141,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     } == {
         (f"{sid}_layout", f"{parent.strategy_version}+layout_v1"): parent.native_ticket_count
         for sid, parent in SELECTION_PARENTS.items()
+        if sid not in fixed_small_layout_reference_ids
     }
     assert len(eh5_ids) == 5
     # Totals live in a snapshot so a catalog change needs one command, not hand edits.

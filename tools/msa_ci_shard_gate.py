@@ -203,6 +203,7 @@ def evaluate_gate(
     """Validate job identity, shard evidence, certificate groups and node totals."""
     output: list[str] = []
     failed = False
+    expected_job_head_sha = pr_head_sha if pr_head_sha is not None else test_sha
 
     def error(message: str) -> None:
         nonlocal failed
@@ -239,8 +240,8 @@ def evaluate_gate(
         unique_jobs[name] = job
         if job.get("run_id") != run_id:
             error(f"CI_SHARD_EVIDENCE_GATE job={name} run_id_mismatch")
-        if job.get("head_sha") != test_sha:
-            error(f"CI_SHARD_EVIDENCE_GATE job={name} test_sha_mismatch")
+        if job.get("head_sha") != expected_job_head_sha:
+            error(f"CI_SHARD_EVIDENCE_GATE job={name} run_head_sha_mismatch")
 
     manifest: dict[str, Any] | None = None
     manifest_error: str | None = None
@@ -250,8 +251,8 @@ def evaluate_gate(
         manifest_error = "backend_integrity_job_missing"
     elif integrity_job.get("run_id") != run_id:
         manifest_error = "backend_integrity_run_id_mismatch"
-    elif integrity_job.get("head_sha") != test_sha:
-        manifest_error = "backend_integrity_test_sha_mismatch"
+    elif integrity_job.get("head_sha") != expected_job_head_sha:
+        manifest_error = "backend_integrity_run_head_sha_mismatch"
     elif integrity_job.get("conclusion") != "success":
         manifest_error = f"backend_integrity_result_{integrity_job.get('conclusion', 'missing')}"
     elif "backend-integrity" in read_errors:
@@ -285,8 +286,8 @@ def evaluate_gate(
             reason = "job_missing_or_duplicate"
         elif job.get("run_id") != run_id:
             reason = "job_run_id_mismatch"
-        elif job.get("head_sha") != test_sha:
-            reason = "job_test_sha_mismatch"
+        elif job.get("head_sha") != expected_job_head_sha:
+            reason = "job_run_head_sha_mismatch"
         elif job.get("conclusion") != "success":
             reason = f"job_result_{job.get('conclusion', 'missing')}"
         elif job_name in read_errors:
@@ -351,8 +352,8 @@ def evaluate_gate(
         certificate_reason = "certificate_job_missing_or_duplicate"
     elif certificate_job.get("run_id") != run_id:
         certificate_reason = "certificate_job_run_id_mismatch"
-    elif certificate_job.get("head_sha") != test_sha:
-        certificate_reason = "certificate_job_test_sha_mismatch"
+    elif certificate_job.get("head_sha") != expected_job_head_sha:
+        certificate_reason = "certificate_job_run_head_sha_mismatch"
     elif certificate_job.get("conclusion") != "success":
         conclusion = certificate_job.get("conclusion", "missing")
         certificate_reason = f"certificate_job_result_{conclusion}"

@@ -783,7 +783,11 @@ def test_isolated_pytest_process_emits_actual_outcome_counts(tmp_path: Path) -> 
         encoding="utf-8",
     )
 
-    result = _run_helper(str(probe), tmpdir=scratch)
+    result = _run_helper(
+        str(probe),
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTEST_GROUP_KEY": "focused-test-group"},
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
     basetemp = _reported_basetemp(result.stdout)
@@ -792,7 +796,7 @@ def test_isolated_pytest_process_emits_actual_outcome_counts(tmp_path: Path) -> 
     assert record["collected"] == 4
     assert record["collected_node_count"] == 4
     assert re.fullmatch(r"[0-9a-f]{64}", cast(str, record["collected_node_ids_sha256"]))
-    assert record["group_key"] is None
+    assert record["group_key"] == "focused-test-group"
     assert record["collection_errors"] == 0
     assert record["complete"] is True
     assert record["completed"] == 4

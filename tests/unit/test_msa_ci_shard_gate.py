@@ -86,7 +86,13 @@ def _count_record(
     }
 
 
-def _shard_log(shard: str, *, run_attempt: int = RUN_ATTEMPT, include_wrapper: bool = True) -> str:
+def _shard_log(
+    shard: str,
+    *,
+    run_attempt: int = RUN_ATTEMPT,
+    include_wrapper: bool = True,
+    pr_head_sha: str | None = None,
+) -> str:
     count = SHARD_COUNTS[shard]
     node_ids = [f"tests/unit/{shard}.py::test_{index}" for index in range(count)]
     job_key = f"backend-{shard}"
@@ -102,8 +108,8 @@ def _shard_log(shard: str, *, run_attempt: int = RUN_ATTEMPT, include_wrapper: b
         "shard": shard,
         "return_code": 0,
         "test_sha": TEST_SHA,
-        "pr_head_sha": None,
-        "pr_head_status": "NOT_PULL_REQUEST",
+        "pr_head_sha": pr_head_sha,
+        "pr_head_status": "PRESENT" if pr_head_sha is not None else "NOT_PULL_REQUEST",
         "missing_fields": [],
     }
     count_record = _count_record(
@@ -138,7 +144,7 @@ def _shard_log(shard: str, *, run_attempt: int = RUN_ATTEMPT, include_wrapper: b
     return "\n".join(lines)
 
 
-def _jobs() -> dict[str, Any]:
+def _jobs(*, job_head_sha: str = TEST_SHA) -> dict[str, Any]:
     names = ["backend-integrity", "backend-certificates", *gate.SHARD_JOBS]
     return {
         "total_count": len(names),
@@ -146,7 +152,7 @@ def _jobs() -> dict[str, Any]:
             {
                 "id": RUN_ID + index,
                 "run_id": RUN_ID,
-                "head_sha": TEST_SHA,
+                "head_sha": job_head_sha,
                 "name": name,
                 "status": "completed",
                 "conclusion": "success",
@@ -156,7 +162,7 @@ def _jobs() -> dict[str, Any]:
     }
 
 
-def _logs() -> dict[str, str]:
+def _logs(*, pr_head_sha: str | None = None) -> dict[str, str]:
     manifest = _manifest()
     integrity = "\n".join(
         [
@@ -179,21 +185,28 @@ def _logs() -> dict[str, str]:
     return {
         "backend-integrity": integrity,
         "backend-certificates": "\n".join(certificates),
-        **{f"backend-{shard}": _shard_log(shard) for shard in SHARD_COUNTS},
+        **{
+            f"backend-{shard}": _shard_log(shard, pr_head_sha=pr_head_sha)
+            for shard in SHARD_COUNTS
+        },
     }
 
 
 def _evaluate(
     logs: dict[str, str] | None = None,
     read_errors: dict[str, str] | None = None,
+    *,
+    job_head_sha: str = TEST_SHA,
+    pr_head_sha: str | None = None,
 ) -> tuple[int, list[str]]:
     return gate.evaluate_gate(
-        _jobs(),
-        logs if logs is not None else _logs(),
+        _jobs(job_head_sha=job_head_sha),
+        logs if logs is not None else _logs(pr_head_sha=pr_head_sha),
         read_errors if read_errors is not None else {},
         run_id=RUN_ID,
         run_attempt=RUN_ATTEMPT,
         test_sha=TEST_SHA,
+        pr_head_sha=pr_head_sha,
     )
 
 
@@ -208,6 +221,15 @@ def test_five_shards_pass_and_reconcile_certificates_to_check_total() -> None:
     assert any(
         line.startswith("BACKEND_NODE_RECONCILIATION=PASS SHARDS=") for line in output
     )
+    assert output[-1] == "CI_SHARD_EVIDENCE_GATE=PASS"
+
+
+def test_pull_request_jobs_bind_pr_head_separately_from_merge_test_sha() -> None:
+    pr_head_sha = "b" * 40
+
+    exit_code, output = _evaluate(job_head_sha=pr_head_sha, pr_head_sha=pr_head_sha)
+
+    assert exit_code == 0, output
     assert output[-1] == "CI_SHARD_EVIDENCE_GATE=PASS"
 
 

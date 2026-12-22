@@ -25,7 +25,7 @@ from lottolab.domain.historical_replay import (
 )
 
 _MANIFEST = "l8a1_native_source_manifest_v1.json"
-_MANIFEST_SHA256 = "4c8037b2dfe5834e05c8d8ac3d8d9b2c2a072952b13953f16c25b250ebc1897a"
+_MANIFEST_SHA256 = "cf7485756300ae5b5831cba1889f973e0aea4d0fb8da2d7dfee8de7d173ade1f"
 
 
 @dataclass(frozen=True, slots=True)

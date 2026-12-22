@@ -118,3 +118,27 @@ def test_count_contract_violation_is_not_hidden_as_unavailable(
     monkeypatch.setattr(replay, "_runtime", runtime)
     with pytest.raises(source_error, match="FROZEN_SOURCE_NATIVE_TICKET_COUNT_CHANGED"):
         replay.NativeSourceReplay(spec).get_replay_tickets(_history(), _target())
+
+
+def test_orthogonal_producer_accepts_twenty_one_tickets(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = next(
+        s
+        for s in replay.native_source_specs()
+        if s.source_path == "tools/research_true_orthogonal.py"
+    )
+    request, _, source_error = replay._runtime(spec.module)
+
+    class Portfolio:
+        tickets = ((1, 2, 3, 4, 5, 6),) * 21
+
+    def produce(_: object) -> Portfolio:
+        return Portfolio()
+
+    def runtime(_: str) -> tuple[Callable[..., Any], Callable[..., Any], type[Exception]]:
+        return request, produce, source_error
+
+    replay._produce_checked.cache_clear()
+    monkeypatch.setattr(replay, "_runtime", runtime)
+    tickets = replay.NativeSourceReplay(spec).get_replay_tickets(_history(), _target())
+    assert len(tickets) == 21
+    assert [ticket.ticket_position for ticket in tickets] == list(range(1, 22))

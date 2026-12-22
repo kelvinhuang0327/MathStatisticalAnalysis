@@ -9,9 +9,9 @@ For each lottery and ticket count this reports two exact numbers:
 
 The gap between them is the most a better layout could still add. Big Lotto
 optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
-proven for 1-10; Power Lotto optima are proven for 1-8 and bounded for 9.
-Outside those ranges there is no ceiling. Nothing here reads
-draw history or predicts numbers.
+proven for 1-10 and bounded for 11-17; Power Lotto optima are proven for 1-8
+and bounded for 9-15. Outside those ranges no bound below 100% is known, so
+there is no ceiling. Nothing here reads draw history or predicts numbers.
 """
 
 from __future__ import annotations
@@ -71,6 +71,21 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 9): (POWER_K9_UPPER_BOUND, "UPPER_BOUND"),
+    # t539-k11-k20-certificate.json; K18-K20 only have the trivial bound of 1.
+    ("DAILY_539", 11): (Fraction(514799, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 12): (Fraction(186572, 191919), "UPPER_BOUND"),
+    ("DAILY_539", 13): (Fraction(572710, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 14): (Fraction(14738, 14763), "UPPER_BOUND"),
+    ("DAILY_539", 15): (Fraction(44272, 44289), "UPPER_BOUND"),
+    ("DAILY_539", 16): (Fraction(575711, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 17): (Fraction(575756, 575757), "UPPER_BOUND"),
+    # p638-k10-k20-layout-search-r2.json; K16-K20 only have the trivial bound of 1.
+    ("POWER_LOTTO", 10): (Fraction(4919975, 5521362), "UPPER_BOUND"),
+    ("POWER_LOTTO", 11): (Fraction(2550761, 2760681), "UPPER_BOUND"),
+    ("POWER_LOTTO", 12): (Fraction(2621261, 2760681), "UPPER_BOUND"),
+    ("POWER_LOTTO", 13): (Fraction(892501, 920227), "UPPER_BOUND"),
+    ("POWER_LOTTO", 14): (Fraction(2719487, 2760681), "UPPER_BOUND"),
+    ("POWER_LOTTO", 15): (Fraction(10607, 10659), "UPPER_BOUND"),
 }
 
 
@@ -125,9 +140,10 @@ def _other_upper_bounds(game: Game) -> dict[int, Fraction]:
     }
 
 
-def _ceiling(
+def layout_ceiling(
     lottery: LayoutLottery, ticket_count: int
 ) -> tuple[Fraction | None, LayoutCeilingKind | None]:
+    """Proven optimum or certified upper bound; ``(None, None)`` when unknown."""
     if lottery == "BIG_LOTTO":
         if ticket_count <= BIG_LOTTO_PROVEN_MAX:
             return big_lotto_proven_optimum(ticket_count), "PROVEN_OPTIMUM"
@@ -161,5 +177,5 @@ def layout_win_probability(lottery: LayoutLottery, ticket_count: int) -> LayoutW
     if type(ticket_count) is not int or not 1 <= ticket_count <= MAX_TICKET_COUNT:
         raise ValueError(f"ticket_count must be an integer in 1..{MAX_TICKET_COUNT}")
     best_known, source = _best_known(lottery, ticket_count)
-    ceiling, kind = _ceiling(lottery, ticket_count)
+    ceiling, kind = layout_ceiling(lottery, ticket_count)
     return LayoutWinProbability(lottery, ticket_count, best_known, source, ceiling, kind)

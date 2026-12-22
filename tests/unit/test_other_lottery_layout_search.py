@@ -122,11 +122,10 @@ def test_best_known_tables_rise_with_ticket_count_and_beat_random() -> None:
         assert best.probability >= _random(T539_SINGLE, ticket_count)
         previous = best.probability
     previous = Fraction(0)
-    for ticket_count in range(1, 13):
+    for ticket_count in range(1, max(SEARCHED_POWER_LAYOUTS) + 1):
         best = best_known_power(ticket_count)
-        if best is None:
-            continue
-        assert best.probability >= previous
+        assert best is not None
+        assert best.probability > previous
         assert best.probability >= _random(POWER_SINGLE, ticket_count)
         previous = best.probability
 

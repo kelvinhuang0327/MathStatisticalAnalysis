@@ -1,0 +1,116 @@
+"""The 1-20 ticket decision table, its pinned Big Lotto values and new ceilings."""
+
+from __future__ import annotations
+
+import json
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.layout_decision_table import (
+    BIG_LOTTO_BEST_OUTCOMES,
+    DECISION_TICKET_COUNTS,
+    layout_decision_table,
+)
+from lottolab.application.layout_win_probability import (
+    CERTIFIED_OTHER_CEILINGS,
+    LOTTERIES,
+    layout_win_probability,
+)
+from lottolab.application.other_lottery_searched_layouts import SEARCHED_POWER_LAYOUTS
+from lottolab.application.power_lotto_exact import exact_power_success
+from lottolab.application.power_lotto_searched_layouts_r2 import POWER_LAYOUTS_R2
+from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
+from lottolab.research.p638_k10_k20_layout_search_r2 import quota_bound
+from lottolab.research.t539_k11_k20_certificate import upper_bound
+
+DOCS = Path(__file__).resolve().parents[2] / "docs/research"
+SHAPES = {"BIG_LOTTO": (6, 49, None), "DAILY_539": (5, 39, None), "POWER_LOTTO": (6, 38, 8)}
+
+
+def _report(name: str) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads((DOCS / name).read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize("lottery", LOTTERIES)
+def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
+    rows = layout_decision_table(lottery)  # type: ignore[arg-type]
+    assert [row.ticket_count for row in rows] == list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    size, highest, special_max = SHAPES[lottery]
+    previous = Fraction(0)
+    for row in rows:
+        assert len(row.tickets) == len(set(row.tickets)) == row.ticket_count
+        for ticket in row.tickets:
+            assert len(ticket.main_numbers) == len(set(ticket.main_numbers)) == size
+            assert all(1 <= number <= highest for number in ticket.main_numbers)
+            if special_max is None:
+                assert ticket.special_number is None
+            else:
+                assert ticket.special_number is not None
+                assert 1 <= ticket.special_number <= special_max
+        assert row.best_known > previous
+        assert row.structural_gain == row.best_known - row.random
+        assert row.structural_gain == 0 if row.ticket_count == 1 else row.structural_gain > 0
+        if row.ceiling is None:
+            assert row.ceiling_kind is None and row.gap is None
+        else:
+            assert row.gap is not None and row.gap >= 0
+            assert (row.gap == 0) == (row.ceiling_kind == "PROVEN_OPTIMUM")
+        previous = row.best_known
+
+
+def test_539_and_power_rows_score_their_own_tickets() -> None:
+    for row in layout_decision_table("DAILY_539"):
+        tickets = tuple(ticket.main_numbers for ticket in row.tickets)
+        assert exact_t539_success_probability(tickets) == row.best_known
+    for row in layout_decision_table("POWER_LOTTO"):
+        pairs = [(ticket.main_numbers, ticket.special_number or 0) for ticket in row.tickets]
+        assert exact_power_success(pairs) == row.best_known
+
+
+@pytest.mark.parametrize("ticket_count", DECISION_TICKET_COUNTS)
+def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
+    choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+    assert choice is not None
+    source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
+    assert choice.source == source
+    assert choice.probability == Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+    row = layout_decision_table("BIG_LOTTO")[ticket_count - 1]
+    assert tuple(ticket.main_numbers for ticket in row.tickets) == choice.tickets
+
+
+def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:
+    results = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
+    assert set(POWER_LAYOUTS_R2) == set(range(11, 21))
+    assert set(SEARCHED_POWER_LAYOUTS) == {8, 9, *range(11, 21)}
+    for ticket_count, (tickets, probability) in POWER_LAYOUTS_R2.items():
+        row = results[ticket_count]
+        assert row["status"] == "IMPROVED"
+        recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
+        assert tickets == recorded
+        assert probability == Fraction(row["p_layout"]) == exact_power_success(tickets)
+        assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
+
+
+def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
+    daily = {row["k"]: row for row in _report("t539-k11-k20-certificate.json")["results"]}
+    power = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
+    for ticket_count in range(11, 21):
+        bound = Fraction(daily[ticket_count]["upper_bound_exact"])
+        assert bound == Fraction(upper_bound(ticket_count)[0], 575_757)
+        expected = None if bound == 1 else (bound, "UPPER_BOUND")
+        assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", ticket_count)) == expected
+    for ticket_count in range(10, 21):
+        bound = Fraction(power[ticket_count]["proven_upper_bound"])
+        assert bound == quota_bound(ticket_count)
+        expected = None if bound == 1 else (bound, "UPPER_BOUND")
+        assert CERTIFIED_OTHER_CEILINGS.get(("POWER_LOTTO", ticket_count)) == expected
+
+
+def test_unknown_lottery_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unsupported lottery"):
+        layout_decision_table("KENO")  # type: ignore[arg-type]

@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -42,6 +43,13 @@ FileSnapshot = tuple[int, int, int, int, int, int]
 _HOLDER_SUFFIX = ".holder.json"
 _TAIPEI = ZoneInfo("Asia/Taipei")
 _ORPHAN_MIN_AGE = timedelta(hours=24)
+_SOURCE_VERIFY_WAIT_SECONDS = 30 * 60
+_SOURCE_VERIFY_POLL_SECONDS = 0.1
+
+try:
+    from msa_space_snapshot import read_file_physical_extents
+except ImportError:  # imported as tools.msa_scratch_clone_guard by pytest
+    from tools.msa_space_snapshot import read_file_physical_extents
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +405,133 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _source_verification_paths(source: Path) -> tuple[Path, Path]:
+    directory = _canonical_project_root() / ".task-data" / "_scratch" / "clone-source-verified"
+    directory.mkdir(parents=True, exist_ok=True)
+    if any(part.is_symlink() for part in (directory, *directory.parents)):
+        raise ValueError("source verification directory must not contain symlinks")
+    key = hashlib.sha256(os.fsencode(str(source.resolve(strict=True)))).hexdigest()
+    return directory / f"{key}.json", directory / f"{key}.lock"
+
+
+def _source_verification_identity(source: Path) -> dict[str, int | str]:
+    metadata = source.lstat()
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("SQLite source must be a regular, non-symlink file")
+    change_counter, page_count, size_bytes = _sqlite_header_version(source)
+    return {
+        "source_path": str(source.resolve(strict=True)),
+        "device": metadata.st_dev,
+        "inode": metadata.st_ino,
+        "size_bytes": size_bytes,
+        "mtime_ns": metadata.st_mtime_ns,
+        "ctime_ns": metadata.st_ctime_ns,
+        "change_counter": change_counter,
+        "page_count": page_count,
+    }
+
+
+def _extent_table(descriptor: int, file_size: int) -> list[tuple[int, int, int]]:
+    """Return logical offset, physical offset and length for every allocated extent."""
+    physical_extents = read_file_physical_extents(descriptor, file_size)
+    table: list[tuple[int, int, int]] = []
+    logical_offset = 0
+    for physical_offset, length in physical_extents:
+        table.append((logical_offset, physical_offset, length))
+        logical_offset += length
+    if logical_offset != file_size:
+        raise OSError("physical extent map contains holes or does not cover the whole file")
+    return table
+
+
+def _same_physical_blocks(source: Path, clone: Path, size_bytes: int) -> bool:
+    source_before = _sqlite_file_snapshot(source)
+    clone_before = _sqlite_file_snapshot(clone)
+    if source_before is None or clone_before is None or source_before[2] != size_bytes:
+        return False
+    if clone_before[2] != size_bytes:
+        return False
+    try:
+        source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        clone_fd = os.open(clone, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            source_table = _extent_table(source_fd, size_bytes)
+            clone_table = _extent_table(clone_fd, size_bytes)
+        finally:
+            os.close(source_fd)
+            os.close(clone_fd)
+    except OSError:
+        return False
+    return (
+        source_table == clone_table
+        and _sqlite_file_snapshot(source) == source_before
+        and _sqlite_file_snapshot(clone) == clone_before
+    )
+
+
+def _read_clone_structure(clone: Path) -> bool:
+    try:
+        with closing(sqlite3.connect(_sqlite_readonly_uri(clone), uri=True)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name"
+            ).fetchall()
+    except sqlite3.DatabaseError:
+        return False
+    return True
+
+
+def _read_source_verification(record_path: Path) -> dict[str, Any] | None:
+    try:
+        metadata = record_path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return None
+        value: Any = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return cast(dict[str, Any], value) if isinstance(value, dict) else None
+
+
+def _source_verification_digest(value: dict[str, Any]) -> str:
+    unsigned = {key: item for key, item in value.items() if key != "record_sha256"}
+    normalized: Any = json.loads(json.dumps(unsigned, ensure_ascii=False))
+    encoded = json.dumps(
+        normalized,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None:
+    try:
+        metadata = record_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("source verification record must be a regular, non-symlink file")
+    _atomic_write_json(record_path, value, replace=True)
+
+
+def _verify_clone_by_reuse(
+    source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
+) -> bool:
+    if any(record.get(key) != value for key, value in identity.items()):
+        return False
+    if (
+        not isinstance(record.get("sha256"), str)
+        or not isinstance(record.get("verified_at"), str)
+        or record.get("quick_check") != "ok"
+        or record.get("record_sha256") != _source_verification_digest(record)
+    ):
+        return False
+    if not _same_physical_blocks(source, clone, int(identity["size_bytes"])):
+        return False
+    return _read_clone_structure(clone)
+
+
 def _clonefile(source: Path, destination: Path) -> None:
     if sys.platform != "darwin":
         raise ApfsCloneUnavailableError(
@@ -711,6 +846,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         holder: str | None = None,
         purpose: str | None = None,
         owner_pid: int | None = None,
+        full_verify: bool = False,
     ) -> None:
         self.source_db = Path(source_db)
         self.scratch_dir = Path(scratch_dir)
@@ -719,6 +855,9 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.holder = _holder_name(holder)
         self.purpose = purpose
         self.owner_pid = owner_pid
+        self.full_verify = full_verify
+        self.verification_mode: Literal["FULL", "REUSED"] | None = None
+        self.verification_record_time: str | None = None
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
         self._source_snapshot: tuple[int, int, int, int, int, int] | None = None
@@ -809,17 +948,79 @@ class TemporaryApfsReadonlyScratchDbClone:
 
     def _write_holder_record(self) -> None:
         self._holder_path = _holder_sidecar(self.path)
+        record = _holder_record(
+            self.source_db,
+            self.holder,
+            self.purpose,
+            owner_pid=self.owner_pid,
+        )
+        record["verification_mode"] = self.verification_mode
+        record["verification_record_time"] = self.verification_record_time
         self._holder_identity = _atomic_write_json(
-            self._holder_path,
-            _holder_record(
-                self.source_db,
-                self.holder,
-                self.purpose,
-                owner_pid=self.owner_pid,
-            ),
+            self._holder_path, record
         )
 
     def _verify_clone(self) -> None:
+        record_path, lock_path = _source_verification_paths(self.source_db)
+        lock_fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        lock_started = time.monotonic()
+        locked = False
+        try:
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() - lock_started >= _SOURCE_VERIFY_WAIT_SECONDS:
+                        break
+                    time.sleep(_SOURCE_VERIFY_POLL_SECONDS)
+            try:
+                identity = _source_verification_identity(self.source_db)
+            except ValueError:
+                self._full_verify_clone()
+                self.verification_mode = "FULL"
+                self.verification_record_time = datetime.now(UTC).isoformat(
+                    timespec="seconds"
+                ).replace("+00:00", "Z")
+                return
+            record = _read_source_verification(record_path)
+            if (
+                not self.full_verify
+                and record is not None
+                and _verify_clone_by_reuse(self.source_db, self.path, record, identity)
+            ):
+                self.verification_mode = "REUSED"
+                self.verification_record_time = str(record["verified_at"])
+                return
+
+            source_digest = self._full_verify_clone()
+            self.verification_mode = "FULL"
+            self.verification_record_time = datetime.now(UTC).isoformat(
+                timespec="seconds"
+            ).replace("+00:00", "Z")
+            current_identity = _source_verification_identity(self.source_db)
+            if current_identity != identity:
+                raise ValueError("SQLite source changed before verification record publication")
+            verification = {
+                **identity,
+                "sha256": source_digest,
+                "quick_check": "ok",
+                "verified_at": self.verification_record_time,
+            }
+            verification["record_sha256"] = _source_verification_digest(verification)
+            if locked:
+                _write_source_verification(record_path, verification)
+        finally:
+            if locked:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def _full_verify_clone(self) -> str:
         source_before = _sqlite_file_snapshot(self.source_db)
         clone_before = _sqlite_file_snapshot(self.path)
         if source_before is None or source_before != self._source_snapshot:
@@ -850,6 +1051,7 @@ class TemporaryApfsReadonlyScratchDbClone:
             raise ValueError("SQLite source changed during APFS clone verification")
         if _sqlite_file_snapshot(self.path) != clone_before:
             raise ValueError("APFS clone changed during verification")
+        return source_digest
 
     def _cleanup_owned_files(self) -> None:
         _remove_owned_sidecar(self._holder_path, self._holder_identity)
@@ -899,6 +1101,7 @@ def _persistent_apfs_clone(
     purpose: str | None,
     owner_pid: int | None = None,
     clone_file: CloneFile | None = None,
+    full_verify: bool = False,
 ) -> dict[str, object]:
     if not destination.is_absolute() or ".." in destination.parts:
         raise ValueError("dest must be an absolute path without parent traversal")
@@ -917,6 +1120,7 @@ def _persistent_apfs_clone(
         holder=holder,
         purpose=purpose,
         owner_pid=owner_pid,
+        full_verify=full_verify,
     )
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
@@ -977,6 +1181,8 @@ def _persistent_apfs_clone(
         "path": str(destination),
         "holder_path": str(sidecar),
         "writer_lock_path": str(writer_lock),
+        "verification_mode": context.verification_mode,
+        "verification_record_time": context.verification_record_time,
         "holder": record,
     }
 
@@ -2033,15 +2239,26 @@ def _clone_cli(
     holder: str,
     purpose: str | None,
     owner_pid: int | None = None,
+    full_verify: bool = False,
 ) -> int:
     try:
-        result = _persistent_apfs_clone(
-            source,
-            destination,
-            holder=holder,
-            purpose=purpose,
-            owner_pid=owner_pid,
-        )
+        if full_verify:
+            result = _persistent_apfs_clone(
+                source,
+                destination,
+                holder=holder,
+                purpose=purpose,
+                owner_pid=owner_pid,
+                full_verify=True,
+            )
+        else:
+            result = _persistent_apfs_clone(
+                source,
+                destination,
+                holder=holder,
+                purpose=purpose,
+                owner_pid=owner_pid,
+            )
     except (OSError, RuntimeError, ValueError) as exc:
         print(json.dumps({"created": False, "error": str(exc)}, ensure_ascii=False))
         return 2
@@ -2303,6 +2520,7 @@ def main(argv: list[str] | None = None) -> int:
     clone_parser.add_argument("--holder", required=True)
     clone_parser.add_argument("--purpose")
     clone_parser.add_argument("--owner-pid", type=_positive_pid)
+    clone_parser.add_argument("--full-verify", action="store_true")
     holders_parser = subparsers.add_parser(
         "holders", help="inventory holder records and old clones"
     )
@@ -2327,7 +2545,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return _check_cli(args.source, args.dest)
     if args.command == "clone":
-        return _clone_cli(args.source, args.dest, args.holder, args.purpose, args.owner_pid)
+        return _clone_cli(
+            args.source,
+            args.dest,
+            args.holder,
+            args.purpose,
+            args.owner_pid,
+            args.full_verify,
+        )
     if args.command == "holders":
         if args.report_only and args.delete_list is not None:
             print(

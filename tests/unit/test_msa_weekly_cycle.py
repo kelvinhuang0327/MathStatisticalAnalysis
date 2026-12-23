@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from tools import msa_sync_draws, msa_weekly_cycle
 
+from lottolab.application import biglotto_layout_catalog, other_lottery_win_probability_audit
+
 
 def test_network_failure_stops_cycle_before_clone_or_settlement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -260,3 +262,94 @@ def test_summary_omits_report_cells_without_evaluated_or_missing_draws() -> None
 
     assert "BIG_LOTTO" not in summary
     assert "DAILY_539" in summary
+
+
+def test_summary_uses_exact_random_ticket_baseline_not_sample_table_p0() -> None:
+    summary = msa_weekly_cycle.render_summary(
+        owner_command="/project/tools/msa_sync_draws.py --official --execute",
+        sync_preview="preview",
+        settled_records=[
+            {
+                "key": {
+                    "lottery_type": "DAILY_539",
+                    "target_draw_number": "115000307",
+                },
+                "target_draw_date": "2026-12-21",
+                "ticket_count": 2,
+                "any_prize": True,
+                "exact_portfolio_probability": {
+                    "numerator": "2034",
+                    "denominator": "9139",
+                },
+            }
+        ],
+        planned_records=[
+            {
+                "key": {
+                    "lottery_type": "DAILY_539",
+                    "target_draw_number": "115000313",
+                },
+                "target_draw_date": "2026-12-28",
+                "ticket_count": 19,
+                "any_prize": None,
+                "exact_portfolio_probability": {
+                    "numerator": "43366",
+                    "denominator": "44289",
+                },
+            }
+        ],
+        weekly_report={
+            "summary": [
+                {
+                    "lottery_type": "DAILY_539",
+                    "ticket_count": 2,
+                    "wins": 1,
+                    "evaluated_draws": 1,
+                    "missing_draws": 0,
+                    "observed_rate": 1.0,
+                    "theoretical_rate": 2034 / 9139,
+                    "table_p0": 2034 / 9139,
+                },
+                {
+                    "lottery_type": "DAILY_539",
+                    "ticket_count": 19,
+                    "wins": 0,
+                    "evaluated_draws": 1,
+                    "missing_draws": 0,
+                    "observed_rate": 0.0,
+                    "theoretical_rate": 43366 / 44289,
+                    "table_p0": None,
+                },
+            ]
+        },
+        plan_week=date(2026, 12, 28),
+        draw_source="private clone",
+        write_result="preview",
+    )
+
+    assert (
+        "| DAILY_539 | 2026-12-21／115000307 | 2 | 是 | 22.2563% (2034/9139) | "
+        "21.4957% |"
+    ) in summary
+    assert (
+        "| DAILY_539 | 2026-12-28／115000313 | 19 | 待開獎 | "
+        "97.9160% (43366/44289) | 89.9661% |"
+    ) in summary
+    assert (
+        "| DAILY_539 | 2 | 1／1 | 0 | 100.0000% | 22.2563% | 21.4957% |"
+    ) in summary
+    assert (
+        "| DAILY_539 | 19 | 0／1 | 0 | 0.0000% | 97.9160% | 89.9661% |"
+    ) in summary
+
+
+def test_random_baseline_uses_existing_helpers_for_other_lotteries() -> None:
+    assert msa_weekly_cycle.random_baseline_probability(
+        "BIG_LOTTO", 2
+    ) == biglotto_layout_catalog.random_win_probability(
+        biglotto_layout_catalog.OFFICIAL_ANY_PRIZE, 2
+    )
+    assert msa_weekly_cycle.random_baseline_probability(
+        "POWER_LOTTO", 2
+    ) == other_lottery_win_probability_audit.random_win_probability("POWER_LOTTO", 2)
+    assert msa_weekly_cycle.random_baseline_probability("UNKNOWN", 2) is None

@@ -25,7 +25,7 @@ from lottolab.application.native_source_replay import NativeSourceReplay, Native
 from lottolab.application.strategy_preserving_20_ticket import Ticket
 from lottolab.application.use_cases.historical_replay_controller import ReplayTypedClosure
 from lottolab.domain.historical_replay import ReplayDraw, ReplayStrategy, ReplayTicket
-from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.adapters.base import CausalDrawRow, InvalidOutput
 from lottolab.strategies.adapters.biglotto_wave3 import (
     _MAX_NUM,
     _MIN_NUM,
@@ -371,13 +371,35 @@ def source_order_v1_adapter_type(
         predict_method = getattr(parent_type, method_name, None)
     if not isinstance(predict_method, FunctionType):
         raise TypeError(f"{parent_type.__name__} has no concrete prediction method")
+    cloned_method = _clone_method_with_source_globals(predict_method)
+
+    def predict_with_source_invalid_closure(
+        self: object, *args: Any, **kwargs: Any
+    ) -> Any:
+        try:
+            return cloned_method(self, *args, **kwargs)
+        except ValueError as exc:
+            if str(exc) != "FROZEN_UNIFIED_INVALID_TICKET":
+                raise
+            raise ReplayTypedClosure(
+                "ORIGINAL_SOURCE_INVALID_OUTPUT: FROZEN_UNIFIED_INVALID_TICKET"
+            ) from exc
+        except InvalidOutput as exc:
+            if not str(exc).endswith(
+                "frozen donor emitted fewer than six legal candidates"
+            ):
+                raise
+            raise ReplayTypedClosure(
+                f"ORIGINAL_SOURCE_INVALID_OUTPUT: {exc}"
+            ) from exc
+
     attributes: dict[str, object] = {
         "__module__": __name__,
         "__doc__": f"Source-order v1 sibling of {parent_type.__name__}.",
         "strategy_id": strategy_id,
         "strategy_name": strategy_name,
         "strategy_version": strategy_version,
-        method_name: _clone_method_with_source_globals(predict_method),
+        method_name: predict_with_source_invalid_closure,
     }
     parent_strategy_id = getattr(parent_type, "parent_strategy_id", None)
     if isinstance(parent_strategy_id, str):

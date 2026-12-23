@@ -135,7 +135,7 @@ def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
     for ticket_count in range(11, 21):
         bound = Fraction(daily[ticket_count]["upper_bound_exact"])
         assert bound <= Fraction(upper_bound(ticket_count)[0], 575_757)
-        expected = None if bound == 1 else (bound, "UPPER_BOUND")
+        expected = (bound, "UPPER_BOUND")
         assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", ticket_count)) == expected
     zones = {
         row["ticket_count"]: Fraction(row["upper_bound_probability"])

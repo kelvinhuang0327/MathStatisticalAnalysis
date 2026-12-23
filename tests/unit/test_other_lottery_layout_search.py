@@ -78,7 +78,11 @@ def test_searched_539_layout_probability_is_exact_and_beats_baselines(ticket_cou
         assert len(ticket) == len(set(ticket)) == 5
         assert all(1 <= number <= 39 for number in ticket)
     assert exact_t539_success_probability(tickets) == recorded
-    assert layout_win_probability("DAILY_539", ticket_count).best_known == recorded
+    frozen = best_known_t539(ticket_count)
+    current = current_best_t539(ticket_count)
+    assert frozen is not None and frozen.probability == recorded
+    assert current is not None and current.probability >= recorded
+    assert layout_win_probability("DAILY_539", ticket_count).best_known == current.probability
     assert recorded > _random(T539_SINGLE, ticket_count)
     assert recorded >= exact_t539_success_probability(disjoint_t539(7))
 

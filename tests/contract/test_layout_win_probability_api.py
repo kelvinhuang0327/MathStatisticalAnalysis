@@ -144,7 +144,7 @@ def test_daily_539_table_reports_r4_probability_and_ceiling() -> None:
         row = rows[ticket_count]
         assert row["best_known_probability"] == str(current.probability)
         assert row["best_known_source"] == current.source
-        assert row["ceiling_probability"] == str(ceiling)
+        assert row["ceiling_probability"] == f"{ceiling.numerator}/{ceiling.denominator}"
         assert row["ceiling_kind"] == kind
         assert row["gap_value"] == float(ceiling - current.probability)
 

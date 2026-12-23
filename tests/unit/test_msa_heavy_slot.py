@@ -1,0 +1,521 @@
+"""Crash-safe heavy-slot and command-passthrough tests."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+from collections.abc import Callable
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOL = ROOT / "tools" / "msa_heavy_slot.py"
+
+
+def _load_module() -> Any:
+    spec = importlib.util.spec_from_file_location("msa_heavy_slot_tested", TOOL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _environment(lock_directory: Path, *, capacity: int = 2) -> dict[str, str]:
+    environment = os.environ.copy()
+    environment.pop("MSA_HEAVY_SLOT_HELD", None)
+    environment.pop("MSA_HEAVY_SLOT_ATTEMPTED", None)
+    environment.pop("MSA_HEAVY_SLOT_WAIT_SECONDS", None)
+    environment.pop("MSA_HEAVY_SLOT_REPORT_SECONDS", None)
+    environment.update(
+        {
+            "MSA_HEAVY_SLOT_DIR": str(lock_directory),
+            "MSA_HEAVY_SLOT_COUNT": str(capacity),
+            "MSA_HEAVY_SLOT_POLL_SECONDS": "0.01",
+            "MSA_HEAVY_SLOT_REPORT_SECONDS": "0.01",
+            "MSA_HEAVY_SLOT_WAIT_SECONDS": "2",
+        }
+    )
+    return environment
+
+
+def _run_cli(
+    lock_directory: Path,
+    label: str,
+    command: list[str],
+    *,
+    capacity: int = 2,
+    timeout: float = 10,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(TOOL), "run", "--label", label, "--", *command],
+        env=_environment(lock_directory, capacity=capacity),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _worker_code(state_path: Path) -> str:
+    return (
+        "import fcntl, json, os, sys\n"
+        f"state_path = {str(state_path)!r}\n"
+        "lock = open(state_path + '.lock', 'a+', encoding='utf-8')\n"
+        "fcntl.lockf(lock.fileno(), fcntl.LOCK_EX)\n"
+        "try:\n"
+        "    if os.path.exists(state_path):\n"
+        "        state = json.loads(open(state_path, encoding='utf-8').read())\n"
+        "    else:\n"
+        "        state = {'active': 0, 'max_active': 0, 'started': [], 'completed': 0}\n"
+        "    state['active'] += 1\n"
+        "    state['max_active'] = max(state['max_active'], state['active'])\n"
+        "    state['started'].append(sys.argv[1])\n"
+        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "finally:\n"
+        "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
+        "print('READY ' + sys.argv[1], flush=True)\n"
+        "sys.stdin.readline()\n"
+        "fcntl.lockf(lock.fileno(), fcntl.LOCK_EX)\n"
+        "try:\n"
+        "    state = json.loads(open(state_path, encoding='utf-8').read())\n"
+        "    state['active'] -= 1\n"
+        "    state['completed'] += 1\n"
+        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "finally:\n"
+        "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
+    )
+
+
+def _spawn_worker(
+    lock_directory: Path,
+    state_path: Path,
+    label: str,
+    *,
+    capacity: int = 2,
+) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            label,
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            _worker_code(state_path),
+            label,
+        ],
+        env=_environment(lock_directory, capacity=capacity),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _read_line(process: subprocess.Popen[str]) -> str:
+    assert process.stdout is not None
+    line = process.stdout.readline()
+    assert line, process.stderr.read() if process.stderr is not None else "process exited early"
+    return line.rstrip("\n")
+
+
+def _read_until(process: subprocess.Popen[str], prefix: str) -> str:
+    while True:
+        line = _read_line(process)
+        if line.startswith(prefix):
+            return line
+
+
+def _write_line(process: subprocess.Popen[str]) -> None:
+    assert process.stdin is not None
+    process.stdin.write("go\n")
+    process.stdin.flush()
+
+
+def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    state_path = tmp_path / "state.json"
+    processes: list[subprocess.Popen[str]] = []
+    try:
+        first = [_spawn_worker(lock_directory, state_path, f"active-{index}") for index in range(2)]
+        processes.extend(first)
+        assert [_read_until(process, "READY ") for process in first] == [
+            "READY active-0",
+            "READY active-1",
+        ]
+
+        queued: list[subprocess.Popen[str]] = []
+        for index in range(4):
+            process = _spawn_worker(lock_directory, state_path, f"queued-{index}")
+            processes.append(process)
+            queued.append(process)
+            assert _read_line(process).startswith("WAITING elapsed=")
+
+        for process in queued:
+            _write_line(process)
+        for process in first:
+            _write_line(process)
+        assert [process.wait(timeout=5) for process in processes] == [0] * 6
+
+        state = cast(dict[str, Any], json.loads(state_path.read_text(encoding="utf-8")))
+        assert state["max_active"] == 2
+        assert state["completed"] == 6
+        assert state["started"][2:] == [f"queued-{index}" for index in range(4)]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def test_sigkill_releases_slot_while_detached_child_keeps_running(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    child_code = "import time; time.sleep(30)"
+    holder_code = (
+        "import subprocess, sys\n"
+        f"child = subprocess.Popen([sys.executable, '-B', '-c', {child_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "start_new_session=True)\n"
+        "print(f'CHILD_PID={child.pid}', flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            "sigkill-holder",
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            holder_code,
+        ],
+        env=_environment(lock_directory, capacity=1),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    child_pid = -1
+    try:
+        line = _read_line(holder)
+        child_pid = int(line.removeprefix("CHILD_PID="))
+        holder.kill()
+        assert holder.wait(timeout=5) == -signal.SIGKILL
+
+        next_result = _run_cli(
+            lock_directory,
+            "next-after-sigkill",
+            [sys.executable, "-B", "-c", "print('NEXT_STARTED')"],
+            capacity=1,
+            timeout=5,
+        )
+        assert next_result.returncode == 0, next_result.stderr
+        assert next_result.stdout == "NEXT_STARTED\n"
+        os.kill(child_pid, 0)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+        if child_pid > 0:
+            with suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 5])
+def test_exit_code_and_stdout_stderr_are_forwarded_exactly(
+    tmp_path: Path, exit_code: int
+) -> None:
+    result = _run_cli(
+        tmp_path / "locks",
+        f"exit-{exit_code}",
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys; print('stdout-only'); "
+                f"print('stderr-only', file=sys.stderr); sys.exit({exit_code})"
+            ),
+        ],
+    )
+
+    assert result.returncode == exit_code
+    assert result.stdout == "stdout-only\n"
+    assert result.stderr == "stderr-only\n"
+
+
+def test_sigint_is_preserved_as_the_same_signal(tmp_path: Path) -> None:
+    result = _run_cli(
+        tmp_path / "locks",
+        "sigint",
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import os, signal, sys; print('before-int'); sys.stdout.flush(); "
+                "signal.signal(signal.SIGINT, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGINT)"
+            ),
+        ],
+    )
+
+    assert result.returncode == -signal.SIGINT
+    assert result.stdout == "before-int\n"
+    assert result.stderr == ""
+
+
+def test_nested_run_inherits_slot_without_queueing_again(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    nested = [
+        sys.executable,
+        "-B",
+        str(TOOL),
+        "run",
+        "--label",
+        "nested",
+        "--",
+        sys.executable,
+        "-B",
+        "-c",
+        "print('NESTED_STARTED')",
+    ]
+    outer_code = (
+        "import subprocess, sys\n"
+        f"result = subprocess.run({nested!r}, capture_output=True, text=True, check=False)\n"
+        "print(result.stdout, end='')\n"
+        "print(result.stderr, end='', file=sys.stderr)\n"
+        "raise SystemExit(result.returncode)\n"
+    )
+
+    result = _run_cli(
+        lock_directory,
+        "outer",
+        [sys.executable, "-B", "-c", outer_code],
+        capacity=1,
+        timeout=5,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "NESTED_STARTED\n"
+    assert "WAITING" not in result.stdout
+
+
+def test_status_reports_active_owner_and_fifo_waiter(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    environment = _environment(lock_directory, capacity=1)
+    owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            "status-owner",
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; print('OWNER_READY', flush=True); sys.stdin.readline()",
+        ],
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    waiter: subprocess.Popen[str] | None = None
+    try:
+        assert _read_line(owner) == "OWNER_READY"
+        waiter = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(TOOL),
+                "run",
+                "--label",
+                "status-waiter",
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                "print('WAITER_COMMAND_RAN')",
+            ],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert _read_line(waiter).startswith("WAITING elapsed=")
+
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert status.returncode == 0
+        assert "ACTIVE slot=1 label=status-owner" in status.stdout
+        assert "WAITING ticket=" in status.stdout and "label=status-waiter" in status.stdout
+
+        _write_line(owner)
+        assert owner.wait(timeout=5) == 0
+        waiter_stdout, waiter_stderr = waiter.communicate(timeout=5)
+        assert waiter.returncode == 0, waiter_stderr
+        assert "WAITER_COMMAND_RAN" in waiter_stdout
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait()
+        if waiter is not None and waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
+
+
+def test_read_only_lock_directory_falls_back_to_command_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    wait_for_slot = cast(Callable[..., Any], module.wait_for_slot)
+
+    def deny_open(_path: Path) -> int:
+        raise PermissionError("synthetic read-only lock directory")
+
+    monkeypatch.setattr(module, "_open_lock_file", deny_open)
+    output: list[str] = []
+    lease = wait_for_slot(
+        "read-only-fallback",
+        directory=tmp_path / "readonly-locks",
+        emit=output.append,
+    )
+
+    assert lease is None
+    assert len(output) == 1
+    assert "synthetic read-only lock directory" in output[0]
+    assert "running without a slot" in output[0]
+
+    invalid_lock_path = tmp_path / "not-a-directory"
+    invalid_lock_path.write_text("synthetic blocker", encoding="utf-8")
+    command = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            "fallback-command",
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            "print('FALLBACK_RAN')",
+        ],
+        env=_environment(invalid_lock_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert command.returncode == 0
+    assert "running without a slot" in command.stdout
+    assert command.stdout.endswith("FALLBACK_RAN\n")
+
+
+def test_injected_clock_times_out_with_wait_reports_and_runs_unqueued(
+    tmp_path: Path,
+) -> None:
+    lock_directory = tmp_path / "locks"
+    owner = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            "current-owner",
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; print('OWNER_READY', flush=True); sys.stdin.readline()",
+        ],
+        env=_environment(lock_directory, capacity=1),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        assert _read_line(owner) == "OWNER_READY"
+        module = _load_module()
+        wait_for_slot = cast(Callable[..., Any], module.wait_for_slot)
+        now = [0.0]
+        output: list[str] = []
+
+        def injected_sleep(seconds: float) -> None:
+            now[0] += seconds
+
+        lease = wait_for_slot(
+            "timed-out-waiter",
+            directory=lock_directory,
+            capacity=1,
+            wait_seconds=60,
+            report_seconds=30,
+            poll_seconds=30,
+            clock=lambda: now[0],
+            sleeper=injected_sleep,
+            emit=output.append,
+        )
+        assert lease is None
+        assert any("elapsed=30s" in line for line in output)
+        assert any("label=current-owner" in line for line in output)
+        assert output[-1].startswith("WARNING: heavy-slot wait exceeded 60s")
+
+        timeout_environment = _environment(lock_directory, capacity=1)
+        timeout_environment["MSA_HEAVY_SLOT_WAIT_SECONDS"] = "0.02"
+        timeout_result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(TOOL),
+                "run",
+                "--label",
+                "cli-timeout",
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                "print('TIMEOUT_COMMAND_RAN')",
+            ],
+            env=timeout_environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert timeout_result.returncode == 0
+        assert "wait exceeded 0.02s" in timeout_result.stdout
+        assert timeout_result.stdout.endswith("TIMEOUT_COMMAND_RAN\n")
+    finally:
+        if owner.poll() is None:
+            _write_line(owner)
+            owner.wait(timeout=5)

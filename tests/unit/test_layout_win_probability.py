@@ -12,6 +12,7 @@ from lottolab.application.layout_win_probability import (
     big_lotto_proven_optimum,
     layout_win_probability,
 )
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.other_lottery_bounds_r1 import POWER, T539
 
 
@@ -59,6 +60,17 @@ def test_best_known_never_exceeds_the_upper_bound() -> None:
             result = layout_win_probability(lottery, ticket_count)
             if result.best_known is not None and result.ceiling is not None:
                 assert result.best_known <= result.ceiling
+
+
+def test_539_probability_and_gap_use_current_r4_layouts() -> None:
+    for ticket_count in range(11, 19):
+        current = current_best_t539(ticket_count)
+        result = layout_win_probability("DAILY_539", ticket_count)
+        assert current is not None
+        assert result.best_known == current.probability
+        assert result.best_known_source == current.source
+        assert result.ceiling is not None and result.ceiling >= current.probability
+        assert result.gap == result.ceiling - current.probability
 
 
 @pytest.mark.parametrize(
@@ -125,14 +137,22 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
     assert layout_win_probability("BIG_LOTTO", 55).best_known is None
     assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
-    no_bound = layout_win_probability("DAILY_539", 18)
-    assert no_bound.best_known is not None
+    no_bound = layout_win_probability("DAILY_539", 21)
+    assert no_bound.best_known is None
     assert no_bound.ceiling is None
     assert no_bound.ceiling_kind is None
     assert no_bound.gap is None
 
     neither = layout_win_probability("POWER_LOTTO", 100)
     assert (neither.best_known, neither.ceiling, neither.gap) == (None, None, None)
+
+
+def test_539_k19_k20_keep_only_the_trivial_one_hundred_percent_bound() -> None:
+    for ticket_count in (19, 20):
+        result = layout_win_probability("DAILY_539", ticket_count)
+        assert result.ceiling == Fraction(1)
+        assert result.ceiling_kind == "UPPER_BOUND"
+        assert result.best_known is not None and result.best_known < result.ceiling
 
 
 def test_invalid_queries_are_rejected() -> None:

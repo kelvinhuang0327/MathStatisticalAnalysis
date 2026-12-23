@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Final
 
-from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.replay_official_ranking import iid_period_probability
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
 POOL: Final = 39
 TICKET_SIZE: Final = 5
@@ -104,7 +104,7 @@ def t539_structural_variant(
 ) -> T539StructuralVariant:
     """Return the ``_layout`` variant; never worse than the original."""
     original = _validate(tickets)
-    choice = best_known_t539(len(original))
+    choice = current_best_t539(len(original))
     if choice is None:
         raise ValueError(f"no known 539 layout for {len(original)} tickets")
     original_probability = exact_t539_success_probability(original)

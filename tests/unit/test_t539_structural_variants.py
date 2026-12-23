@@ -9,8 +9,8 @@ import pytest
 from tools import msa_t539_layout_paired_sweep as sweep
 
 from lottolab.application.holdout import promotion
-from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.application.t539_structural_variants import (
     random_t539_probability,
     remap_onto_t539_layout,
@@ -40,7 +40,7 @@ def test_variant_reaches_the_best_known_layout_and_never_loses(ticket_count: int
     rng = random.Random(ticket_count)
     tickets = [sorted(rng.sample(range(1, 40), 5)) for _ in range(ticket_count)]
     variant = t539_structural_variant("s", tickets)
-    best = best_known_t539(ticket_count)
+    best = current_best_t539(ticket_count)
     assert best is not None
     assert variant.structural_probability == best.probability
     assert variant.structural_probability >= variant.original_probability
@@ -54,6 +54,17 @@ def test_remap_keeps_the_most_used_numbers() -> None:
     remapped = remap_onto_t539_layout(tickets, ((1, 2, 3, 4, 5), (6, 7, 8, 9, 10)))
     used = {n for t in remapped for n in t}
     assert {1, 2, 3, 4} <= used and len(used) == 10
+
+
+@pytest.mark.parametrize("ticket_count", [17, 20])
+def test_wide_structural_variant_uses_the_current_r4_layout(ticket_count: int) -> None:
+    rng = random.Random(ticket_count + 100)
+    tickets = tuple(tuple(sorted(rng.sample(range(1, 40), 5))) for _ in range(ticket_count))
+    current = current_best_t539(ticket_count)
+    assert current is not None
+    variant = t539_structural_variant("wide", tickets)
+    assert variant.structural_probability == current.probability
+    assert exact_t539_success_probability(variant.tickets) == current.probability
 
 
 def test_a_layout_already_best_is_kept() -> None:
@@ -118,7 +129,7 @@ def test_sweep_scores_both_versions_and_skips_wide_portfolios(tmp_path: Path) ->
     for row in rows:
         assert row.periods == 60
         assert row.structural_ok
-        assert row.structural_expected == best_known_t539(row.ticket_count).probability  # type: ignore[union-attr]
+        assert row.structural_expected == current_best_t539(row.ticket_count).probability  # type: ignore[union-attr]
     assert "今彩539結構版成對驗收" in sweep.format_table(rows, skipped)
 
 

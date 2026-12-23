@@ -851,6 +851,44 @@ def test_missing_saved_artifact_is_skipped_as_lost_product(
     assert assessment.skipped == [{"path": str(tree), "reason": "成品遺失", "estimated_bytes": 10}]
 
 
+def test_changed_saved_artifact_is_skipped_as_tampered_product(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, tree = repos
+    (tree / "tracked.txt").write_bytes(b"prepared change")
+    item, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    saved_patch = Path(str(record["directory"])) / "tracked.patch"
+    saved_patch.write_bytes(saved_patch.read_bytes() + b"tampered\n")
+
+    def candidate_preview(
+        _runtime: msa_delete.Runtime, *, only_paths: Collection[str | Path] | None = None
+    ) -> dict[str, Any]:
+        return {"candidates": [item]}
+
+    monkeypatch.setattr(salvage, "preview", candidate_preview)
+    runtime = msa_delete.Runtime(
+        repo=tree,
+        protected_file=tree / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=tree,
+    )
+
+    assessment = salvage.assess_batch(runtime, manifest)
+
+    assert assessment.executable == []
+    assert assessment.skipped == [
+        {
+            "path": str(tree),
+            "reason": "狀態已改變: 成品雜湊不符",
+            "estimated_bytes": 10,
+        }
+    ]
+    assert tree.is_dir()
+
+
 def test_execute_returns_nonzero_without_removing_when_every_row_is_invalid(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,11 +1,19 @@
+import hashlib
 import json
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import date, timedelta
 from fractions import Fraction
 from itertools import permutations
 from math import comb
+from pathlib import Path
+from typing import cast
 
 import pytest
 
 from lottolab.application import replay_official_ranking as ranking
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.replay_official_ranking import (
     JsonObject,
     RankingPeriod,
@@ -17,6 +25,16 @@ from lottolab.application.replay_official_ranking import (
     summarize_periods,
 )
 from lottolab.domain.prize_evaluation import POWER_LOTTO_PRIZE_RULE_CONTRACT
+from lottolab.infrastructure.persistence import (
+    replay_backfill_lineage,
+)
+from lottolab.infrastructure.persistence import (
+    replay_official_ranking_reads as ranking_reads,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    SCHEMA_SQL,
+    SQLiteBackfillStore,
+)
 
 
 def test_big_lotto_seventh_prize_and_no_prize():
@@ -957,3 +975,284 @@ def test_aggregate_does_not_repair_draw_evidence(changes: JsonObject) -> None:
     cell = _ranking_cell("s", (8, 1, 2, 3, 9, 10))
     row = ranking.aggregate_ranking("BIG_LOTTO", "FULL", [target], [cell], {})[0]
     assert (row["unknown"], row["evaluated"], row["rate"]) == (1, 0, None)
+
+
+
+_BOUND = 100_001_600
+_LARGE_RUN_DRAWS = 1_450  # more than two 700-target chunks
+
+
+def _draw(index: int) -> tuple[str, str]:
+    return str(100_000_000 + index), (date(2000, 1, 1) + timedelta(days=index)).isoformat()
+
+
+class _RankingDatabase:
+    """A small replay store whose cell_identity order differs from insert order."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def cell(
+        self,
+        strategy: str,
+        draw_id: str,
+        draw_date: str,
+        *,
+        runs: tuple[str, ...] = (),
+        execution: str = "e1",
+        lottery: str = "BIG_LOTTO",
+        saved: int = 1,
+        expected: int = 1,
+        payload: str | None = None,
+        label: str = "",
+    ) -> str:
+        identity = hashlib.sha256(
+            f"{lottery}|{strategy}|{execution}|{draw_id}|{label}".encode()
+        ).hexdigest()
+        numbers = [
+            1 + (len(draw_id) + int(identity[:2], 16) + offset * 7) % 49 for offset in range(6)
+        ]
+        numbers = sorted(set(numbers))
+        tickets = [
+            {"ticket_position": position, "main_numbers": numbers, "special_number": None}
+            for position in range(1, expected + 1)
+        ]
+        body = json.dumps(
+            {
+                "predicted_tickets": tickets,
+                "expected_native_ticket_count": expected,
+                "winning_numbers": {"main": numbers, "special": [49]},
+                "source_history_provenance_status": "VERIFIED",
+            }
+        )
+        self.connection.execute(
+            "INSERT INTO replay_backfill_cells VALUES(?,?,?,'v1',?,'d1',?,?,'COMPLETE',?,?,1)",
+            (
+                identity,
+                lottery,
+                strategy,
+                execution,
+                draw_id,
+                draw_date,
+                identity,
+                body if payload is None else payload,
+            ),
+        )
+        for position in range(1, saved + 1):
+            self.connection.execute(
+                "INSERT INTO replay_backfill_tickets VALUES(?,?,?,'[]',0,0,NULL)",
+                (identity, position, json.dumps(numbers)),
+            )
+        for run_id in runs:
+            self.link(run_id, identity)
+        return identity
+
+    def link(self, run_id: str, identity: str) -> None:
+        self.connection.execute(
+            "INSERT INTO replay_backfill_run_cells VALUES(?,?)", (run_id, identity)
+        )
+
+    def run(
+        self,
+        run_id: str,
+        draws: list[tuple[str, str]],
+        strategies: tuple[str, ...],
+        *,
+        execution: str = "e1",
+        listed_ids: list[str] | None = None,
+    ) -> None:
+        ids = [draw_id for draw_id, _ in draws] if listed_ids is None else listed_ids
+        expected = len(set(ids)) * len(strategies)
+        manifest = {
+            "lottery_type": "BIG_LOTTO",
+            "target_draw_ids": ids,
+            "targets": [{"draw_number": i, "draw_date": d} for i, d in draws],
+            "strategies": [{"strategy_id": s, "strategy_version": "v1"} for s in strategies],
+            "execution_version": execution,
+            "dataset_identity": "d1",
+            "expected_cells": expected,
+        }
+        self.connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,?)",
+            (run_id, json.dumps(manifest), max(expected, 1)),
+        )
+        for strategy in strategies:
+            self.connection.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES"
+                "(?,'BIG_LOTTO',?,'v1',?,'ONLINE','OK','TEST',1,?,'NONE','source')",
+                (run_id, strategy, strategy, len(draws)),
+            )
+        for draw_id, draw_date in draws:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO replay_backfill_targets VALUES"
+                "(?,'BIG_LOTTO',?,?,'[1,2,3,4,5,6]','[7]','source')",
+                (run_id, draw_id, draw_date),
+            )
+
+
+def _build_ranking_database(path: Path) -> None:
+    connection = sqlite3.connect(path)
+    connection.executescript(SCHEMA_SQL)
+    database = _RankingDatabase(connection)
+    draws = [_draw(index) for index in range(1, _LARGE_RUN_DRAWS + 1)]
+    database.run("large", draws, ("s1", "s2"))
+    database.run("shared", draws[:40], ("s1",))  # links the same cells as "large"
+    database.run("rerun", draws[:30], ("s1",), execution="e2")  # repeats the same draws
+    database.run("repeated", draws[50:53], ("s1",), listed_ids=[draws[50][0]] * 2)
+    database.run("undetermined", [], ("s1",), listed_ids=[])
+    database.run("over-bound", [_draw(1_700)], ("s1",))
+    for index, (draw_id, draw_date) in enumerate(draws):
+        first = database.cell(
+            "s1",
+            draw_id,
+            draw_date,
+            runs=("large", "shared") if index < 40 else ("large",),
+            saved=0 if index % 97 == 0 else 1,  # missing every ticket
+            expected=2 if index % 89 == 0 else 1,  # missing one of two tickets
+            payload="[]" if index == 3 else None,
+        )
+        database.cell("s2", draw_id, draw_date, runs=("large",))
+        if index in (50, 51, 52):
+            database.link("repeated", first)
+        if index < 30:
+            database.cell("s1", draw_id, draw_date, runs=("rerun",), execution="e2")
+        if index % 400 == 0:
+            database.cell("s1", draw_id, draw_date, execution="e3", label=f"unlinked-{index}")
+    # Outside the manifest: unknown strategy, unknown draw, other lottery, over the bound.
+    database.cell("s9", *draws[5], runs=("large",))
+    database.cell("s1", *_draw(1_500), runs=("large",))
+    database.cell("s1", *draws[6], runs=("large",), lottery="DAILY_539")
+    database.cell("s1", *_draw(1_700), runs=("large", "over-bound"))
+    database.cell("s1", "not-a-number", "2001-01-01", runs=("large",))
+    database.cell("s1", *draws[7], runs=("undetermined",), execution="e4")
+    database.cell("s1", *_draw(1_800), label="unlinked-over-bound")
+    database.cell("s1", *draws[8], lottery="DAILY_539", label="unlinked-other-lottery")
+    database.link("large", "no-such-cell")
+    connection.commit()
+    connection.close()
+
+
+class _RankingStore:
+    def __init__(self, path: Path, mode: DrawReadMode) -> None:
+        self.path = path
+        self.ranking_read_mode = mode
+
+    @contextmanager
+    def read_connection(self) -> Generator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+
+def _read_ranking_stream(
+    path: Path, mode: DrawReadMode, *, lineage: bool
+) -> tuple[list[JsonObject], list[JsonObject]]:
+    store = cast(SQLiteBackfillStore, _RankingStore(path, mode))
+    if lineage:
+        with ranking_reads.official_ranking_snapshot(store, "BIG_LOTTO") as (targets, cells, _):
+            return targets, list(cells)
+    with ranking_reads.official_ranking_data(store, "BIG_LOTTO") as (targets, cells):
+        return targets, list(cells)
+
+
+def _stream_digest(stream: tuple[list[JsonObject], list[JsonObject]]) -> str:
+    round_trip = json.loads(json.dumps({"targets": stream[0], "cells": stream[1]}))
+    return hashlib.sha256(json.dumps(round_trip, sort_keys=True).encode()).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def ranking_database(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("ranking-reads") / "replay.sqlite3"
+    _build_ranking_database(path)
+    return path
+
+
+@pytest.fixture
+def bounded_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    def bound(_lottery: str, _mode: DrawReadMode) -> int:
+        return _BOUND
+
+    def no_lineage(_connection: sqlite3.Connection) -> tuple[()]:
+        return ()
+
+    monkeypatch.setattr(ranking_reads, "draw_upper_bound", bound)
+    monkeypatch.setattr(replay_backfill_lineage, "resolve_execution_lineage_groups", no_lineage)
+
+
+# SHA-256 of targets+cells, in order, produced by the reader as of 1ec698d3 (one
+# cell_identity-ordered SQL statement per run and 700 targets) on this database.
+_PREVIOUS_READER_DIGESTS = {
+    (
+        DrawReadMode.EXPERIMENT,
+        True,
+    ): "32f60bd6f5013e848e6b79a929aa820df84480946885cc55c8633c2e51b01a01",
+    (
+        DrawReadMode.EXPERIMENT,
+        False,
+    ): "5dbca8dcc60a8604fa5c364690e3ab038f62324664863950b4388c93c9632fea",
+    (
+        DrawReadMode.STANDARD,
+        True,
+    ): "76ab93c5818fceddd43c7ffac40a5a506e96fbea8fb8a1c0a56d83f54d34503e",
+    (
+        DrawReadMode.STANDARD,
+        False,
+    ): "63429144e9ff488d6bc2a1dfa92a32af87a8f6c160048785d751c903cdd7eb0d",
+}
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["default-batches", "tiny-batches"])
+@pytest.mark.parametrize(("mode", "lineage"), list(_PREVIOUS_READER_DIGESTS))
+def test_ranking_stream_is_identical_to_the_previous_reader(
+    ranking_database: Path,
+    bounded_reads: None,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: DrawReadMode,
+    lineage: bool,
+    batched: bool,
+) -> None:
+    if batched:
+        monkeypatch.setattr(ranking_reads, "_ROWIDS_PER_STATEMENT", 3)
+        monkeypatch.setattr(ranking_reads, "_CELLS_PER_BATCH", 7)
+
+    stream = _read_ranking_stream(ranking_database, mode, lineage=lineage)
+
+    assert _stream_digest(stream) == _PREVIOUS_READER_DIGESTS[(mode, lineage)]
+
+
+def test_ranking_stream_order_and_evidence(ranking_database: Path, bounded_reads: None) -> None:
+    targets, cells = _read_ranking_stream(ranking_database, DrawReadMode.EXPERIMENT, lineage=True)
+    with sqlite3.connect(ranking_database) as connection:
+        unlinked_in_insert_order = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT cell_identity FROM replay_backfill_cells WHERE lottery_type='BIG_LOTTO' "
+                "AND CAST(target_draw_id AS INTEGER)<=? AND cell_identity NOT IN "
+                "(SELECT cell_identity FROM replay_backfill_run_cells) ORDER BY rowid",
+                (_BOUND,),
+            )
+        ]
+    unlinked = [c["cell_identity"] for c in cells if c.get("scope_status") == "UNLINKED"]
+    assert unlinked == unlinked_in_insert_order and len(unlinked) == 4
+
+    large = [c for c in cells if c.get("run_id") == "large"]
+    evaluated = [c for c in large if "ticket_evidence_valid" in c]
+    position = {
+        t["target_draw_id"]: index
+        for index, t in enumerate(t for t in targets if t["run_id"] == "large")
+    }
+    keys = [(position[c["target_draw_id"]] // 700, c["cell_identity"]) for c in evaluated]
+    assert keys == sorted(keys) and {chunk for chunk, _ in keys} == {0, 1, 2}
+    assert len(evaluated) == 2 * _LARGE_RUN_DRAWS
+    assert sum(not c["ticket_evidence_valid"] for c in evaluated) > 20  # missing tickets
+    outside = [c for c in large if c.get("scope_status") == "OUTSIDE_MANIFEST"]
+    assert [c["cell_identity"] for c in outside] == sorted(c["cell_identity"] for c in outside)
+    assert {(c["strategy_id"], c["target_draw_id"]) for c in outside} == {
+        ("s9", _draw(6)[0]),
+        ("s1", _draw(1_500)[0]),
+    }
+    assert all(int(c["target_draw_id"]) <= _BOUND for c in cells if c.get("target_draw_id"))
+    assert "over-bound" not in {c.get("run_id") for c in cells}
+    assert any(c.get("scope_status") == "WINDOW_UNDETERMINED" for c in cells)

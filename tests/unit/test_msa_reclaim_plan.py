@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -103,6 +105,138 @@ def test_worktree_categories_are_mutually_exclusive_and_cover_every_record(tmp_p
     assert by_path[str(protected_path)]["category"] == "PROTECTED"
     assert by_path[str(tmp_path / "delete")]["category"] == "DELETE_NOW"
     assert by_path[str(tmp_path / "salvage")]["category"] == "SALVAGE_NOW"
+
+
+def test_worktree_delete_precheck_only_requests_salvage_for_blocked_candidate_roots(
+    tmp_path: Path,
+) -> None:
+    runtime = _runtime(tmp_path / "project")
+    main = runtime.main_checkout
+    assert main is not None
+    candidate = runtime.repo / ".task-worktrees/blocked"
+    allowed = runtime.repo / ".task-worktrees/allowed"
+    outside = tmp_path / "outside"
+    protected_path = runtime.repo / ".task-worktrees/protected"
+    records = [
+        (main, None),
+        (runtime.repo / ".task-worktrees/locked", "owner lock"),
+        (protected_path, None),
+        (allowed, None),
+        (candidate, None),
+        (outside, None),
+    ]
+    protected = msa_delete.ProtectionSnapshot(
+        paths=[msa_delete.ProtectedPath(protected_path, "fixture protection")]
+    )
+    calls: list[Path] = []
+
+    def preview(path: Path) -> msa_delete.Decision:
+        calls.append(path)
+        return _decision(
+            path,
+            allowed=path == allowed,
+            reason="safe" if path == allowed else "kept",
+        )
+
+    results, salvage_targets = msa_reclaim_plan._worktree_delete_results(  # pyright: ignore[reportPrivateUsage]
+        records,
+        runtime=runtime,
+        protected=protected,
+        delete_preview=preview,
+    )
+
+    assert calls == [allowed, candidate, outside]
+    assert set(results) == {
+        os.path.normpath(str(allowed)),
+        os.path.normpath(str(candidate)),
+        os.path.normpath(str(outside)),
+    }
+    assert salvage_targets == [candidate]
+
+
+def test_salvage_target_timeout_is_error_not_deletable(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path / "project")
+    main = runtime.main_checkout
+    assert main is not None
+    second = tmp_path / "timed-out"
+    preview: msa_reclaim_plan.JsonObject = {"candidates": [], "kept": {}}
+    errors = {
+        os.path.normpath(str(second)): "salvage target check timed out after 1 seconds"
+    }
+    items = msa_reclaim_plan.classify_worktrees(
+        [(main, None), (second, None)],
+        main_checkout=main,
+        protected=msa_delete.ProtectionSnapshot(),
+        delete_preview=lambda path: _decision(path, allowed=False, reason="safe check blocked"),
+        salvage_preview=preview,
+        salvage_errors=errors,
+    )
+
+    assert os.path.normpath(str(second)) in errors
+    assert items[1]["category"] == "ERROR"
+    assert "timed out" in str(items[1]["reason"])
+
+
+def test_worktree_status_timeout_is_unknown_and_never_deletable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "worktree"
+    path.mkdir()
+
+    def timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["git", "status"], 1.0)
+
+    monkeypatch.setattr(msa_reclaim_plan.subprocess, "run", timeout)
+    state = msa_reclaim_plan._read_worktree_state(  # pyright: ignore[reportPrivateUsage]
+        _runtime(tmp_path / "project"), path, "a" * 40, "codex/test"
+    )
+    assert state.state_error is not None
+    assert "timed out" in state.state_error
+    assert state.dirty and state.unpushed
+
+
+def test_parallel_and_sequential_worktree_prechecks_match(tmp_path: Path) -> None:
+    runtime = _runtime(tmp_path / "project")
+    main = runtime.main_checkout
+    assert main is not None
+    safe = runtime.repo / ".task-worktrees/safe"
+    dirty = runtime.repo / ".task-worktrees/dirty"
+    records = [(main, None), (safe, None), (dirty, None)]
+
+    def preview(path: Path) -> msa_delete.Decision:
+        allowed = path == safe
+        return _decision(
+            path,
+            allowed=allowed,
+            reason="safe" if allowed else "worktree 有未提交改動",
+        )
+
+    sequential = msa_reclaim_plan._worktree_delete_results(  # pyright: ignore[reportPrivateUsage]
+        records,
+        runtime=runtime,
+        protected=msa_delete.ProtectionSnapshot(),
+        delete_preview=preview,
+        worker_count=1,
+    )
+    parallel = msa_reclaim_plan._worktree_delete_results(  # pyright: ignore[reportPrivateUsage]
+        records,
+        runtime=runtime,
+        protected=msa_delete.ProtectionSnapshot(),
+        delete_preview=preview,
+        worker_count=4,
+    )
+    assert set(sequential[0]) == set(parallel[0])
+    assert sequential[1] == parallel[1] == [dirty]
+
+    def decision(
+        results: dict[str, msa_delete.Decision | Exception], path: Path
+    ) -> msa_delete.Decision:
+        value = results[os.path.normpath(str(path))]
+        assert isinstance(value, msa_delete.Decision)
+        return value
+
+    for path, _lock in records[1:]:
+        assert decision(sequential[0], path).allowed == decision(parallel[0], path).allowed
 
 
 def _fake_runner(
@@ -424,6 +558,43 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
     delete_list = (output_dir / "scratch-delete.txt").read_text(encoding="utf-8")
     assert str(scratch_root / "database-run") not in delete_list
     assert str(scratch_root / "old-run") in delete_list
+
+
+def test_scratch_inspections_use_bounded_parallel_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    for index in range(24):
+        (scratch_root / f"folder-{index:02d}").mkdir()
+
+    active = 0
+    maximum = 0
+    lock = threading.Lock()
+
+    def inspect(_path: Path) -> tuple[float, bool]:
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+        try:
+            time.sleep(0.01)
+            return FIXED_NOW_2026 - 20 * 86400, False
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(msa_reclaim_plan, "_scratch_metadata", inspect)
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    assert failures == []
+    assert len(items) == 25
+    assert 1 < maximum <= msa_reclaim_plan.SCRATCH_INSPECTION_WORKERS
 
 
 def test_recent_next_round_prompt_and_protected_paths_references_are_retained(

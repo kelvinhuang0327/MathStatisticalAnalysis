@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import random
 import sqlite3
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -33,6 +35,7 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 
 PROJECT_ROOT = canonical_project_root()
 EXACT_EXPECTATION_SCHEMA = ranking.EXACT_EXPECTATION_SCHEMA
+_MAX_WORKERS = 4
 
 GeometryKey = tuple[tuple[int, int], ...]
 CacheKey = tuple[int, str]
@@ -124,6 +127,21 @@ def _parse_positive_int(raw: str) -> int:
     return value
 
 
+def _validate_workers(workers: int) -> int:
+    if type(workers) is not int or not 1 <= workers <= _MAX_WORKERS:
+        raise ValueError(f"workers must be an integer between 1 and {_MAX_WORKERS}")
+    return workers
+
+
+def _parse_workers(raw: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise argparse.ArgumentTypeError(f"must be an integer between 1 and {_MAX_WORKERS}")
+    value = int(raw)
+    if not 1 <= value <= _MAX_WORKERS:
+        raise argparse.ArgumentTypeError(f"must be an integer between 1 and {_MAX_WORKERS}")
+    return value
+
+
 def _paths_match(candidate_resolved: Path, registered: Path) -> bool:
     registered_expanded = registered.expanduser()
     if candidate_resolved == registered_expanded.resolve(strict=False):
@@ -206,17 +224,23 @@ def _collect_source_geometries(
                     raise ValueError(
                         f"complete Big Lotto cell has invalid target_draw_id: {target_draw_id!r}"
                     )
-                if int(target_draw_id) > checked_max_draw_id:
-                    raise ValueError(
-                        f"target_draw_id {target_draw_id} exceeds max_draw_id {checked_max_draw_id}"
-                    )
-        cursor = connection.execute(
-            "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
-            "FROM replay_backfill_cells AS c "
-            "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
-            "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
-            "ORDER BY c.cell_identity,t.ticket_position"
-        )
+            cursor = connection.execute(
+                "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
+                "FROM replay_backfill_cells AS c "
+                "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+                "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
+                "AND CAST(c.target_draw_id AS INTEGER) <= ? "
+                "ORDER BY c.cell_identity,t.ticket_position",
+                (checked_max_draw_id,),
+            )
+        else:
+            cursor = connection.execute(
+                "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
+                "FROM replay_backfill_cells AS c "
+                "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+                "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
+                "ORDER BY c.cell_identity,t.ticket_position"
+            )
         for cell_identity, ticket_position, main_numbers_json in cursor:
             if not isinstance(cell_identity, str) or type(ticket_position) is not int:
                 raise ValueError("replay database contains an invalid saved ticket row")
@@ -378,31 +402,80 @@ def _open_output_database(database: Path) -> sqlite3.Connection:
     return connection
 
 
-def execute_plan(plan: CachePlan) -> int:
+def _compute_worker_item(
+    item: tuple[int, str, GeometryKey],
+) -> tuple[int, str, CacheValue]:
+    ticket_count, geometry_text, geometry_key = item
+    return (
+        ticket_count,
+        geometry_text,
+        compute_geometry_expectations(geometry_key, ticket_count),
+    )
+
+
+def _insert_cache_row(
+    connection: sqlite3.Connection,
+    ticket_count: int,
+    geometry_text: str,
+    pair: CacheValue,
+) -> None:
+    connection.execute(
+        "INSERT INTO exact_any_prize_expectation "
+        "(ticket_count,geometry_key,rule_o,current,checksum) VALUES (?,?,?,?,?)",
+        (ticket_count, geometry_text, *pair.cache_values(ticket_count, geometry_text)),
+    )
+
+
+def execute_plan(plan: CachePlan, *, workers: int = 1) -> int:
+    worker_count = _validate_workers(workers)
     connection = _open_output_database(plan.output_database)
     pending = 0
     written = 0
     try:
         output_keys = set(plan.output_rows)
+        remaining: list[tuple[int, str, GeometryKey]] = []
         for ticket_count, geometry_text in sorted(plan.geometries.keys()):
             cache_key = (ticket_count, geometry_text)
             if cache_key in output_keys:
                 continue
             pair = plan.seed_rows.get(cache_key) or plan.measured_rows.get(cache_key)
             if pair is None:
-                pair = compute_geometry_expectations(plan.geometries[cache_key], ticket_count)
-            connection.execute(
-                "INSERT INTO exact_any_prize_expectation "
-                "(ticket_count,geometry_key,rule_o,current,checksum) VALUES (?,?,?,?,?)",
-                (ticket_count, geometry_text, *pair.cache_values(ticket_count, geometry_text)),
-            )
+                if worker_count == 1:
+                    pair = compute_geometry_expectations(plan.geometries[cache_key], ticket_count)
+                else:
+                    remaining.append((ticket_count, geometry_text, plan.geometries[cache_key]))
+                    continue
+            _insert_cache_row(connection, ticket_count, geometry_text, pair)
             output_keys.add(cache_key)
             pending += 1
             written += 1
             if pending >= 100:
                 connection.commit()
                 pending = 0
-        connection.commit()
+            if written % 500 == 0:
+                print(f"已寫入鍵數: {written}", flush=True)
+        if pending > 0:
+            connection.commit()
+            pending = 0
+        if remaining:
+            mp_context = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=worker_count, mp_context=mp_context
+            ) as executor:
+                for ticket_count, geometry_text, pair in executor.map(
+                    _compute_worker_item, remaining
+                ):
+                    _insert_cache_row(connection, ticket_count, geometry_text, pair)
+                    output_keys.add((ticket_count, geometry_text))
+                    pending += 1
+                    written += 1
+                    if pending >= 100:
+                        connection.commit()
+                        pending = 0
+                    if written % 500 == 0:
+                        print(f"已寫入鍵數: {written}", flush=True)
+        if pending > 0:
+            connection.commit()
     finally:
         connection.close()
     return written
@@ -436,6 +509,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--output", type=Path, required=True, help="cache output under .task-data/_scratch"
     )
+    parser.add_argument(
+        "--workers",
+        type=_parse_workers,
+        default=1,
+        help=f"worker processes for exact computation (1-{_MAX_WORKERS}, default: 1)",
+    )
     parser.add_argument("--execute", action="store_true", help="write or resume the output cache")
     args = parser.parse_args(argv)
 
@@ -458,7 +537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.execute:
             print("模式: 預覽 (未建立或修改輸出檔)")
             return 0
-        written = execute_plan(plan)
+        written = execute_plan(plan, workers=args.workers)
         print(f"本次新增鍵數: {written}")
         return 0
     except (OSError, sqlite3.Error, TypeError, ValueError, ZeroDivisionError) as exc:

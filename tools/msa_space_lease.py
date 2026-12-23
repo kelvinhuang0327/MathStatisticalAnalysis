@@ -14,11 +14,11 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import NotRequired, TextIO, TypedDict, cast
 
 if __package__:
     from . import msa_run_guard  # pyright: ignore[reportPrivateUsage]
@@ -654,7 +654,7 @@ def _read_preview_snapshot(root: Path) -> list[Lease]:
 def _print_preview(
     code: str,
     decision: ReservationDecision,
-    states: list[tuple[Lease, LeaseParticipation]],
+    states: Sequence[tuple[Lease, LeaseParticipation | str]],
     duplicate: bool,
     usage_by_lease: dict[int, tuple[int, int]] | None = None,
 ) -> None:
@@ -679,9 +679,9 @@ def _print_preview(
                 f"LEASE_USAGE {lease['code']} need_gib={lease['need_gib']}"
                 f"{_lease_usage_suffix(lease, usage_by_lease)}"
             )
-        if state.basis in {"EXPIRED", "PID_GONE"}:
-            print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state.basis}")
-    _print_ignored(states)
+        basis = state.basis if isinstance(state, LeaseParticipation) else state
+        if basis in {"EXPIRED", "PID_GONE"}:
+            print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={basis}")
 
 
 def _state(lease: Lease, now: dt.datetime) -> str:
@@ -902,14 +902,17 @@ def _lease_states(
     return [(lease, _lease_participation(lease, now, root, snapshot)) for lease in leases]
 
 
-def _print_ignored(states: list[tuple[Lease, LeaseParticipation]]) -> None:
+def _print_ignored(
+    states: list[tuple[Lease, LeaseParticipation]], *, stream: TextIO | None = None
+) -> None:
     for lease, participation in states:
         if participation.counted:
             continue
         evidence = f" evidence={participation.evidence}" if participation.evidence else ""
         print(
             f"IGNORED {lease['code']} need_gib={lease['need_gib']} "
-            f"basis={participation.basis}{evidence}"
+            f"basis={participation.basis}{evidence}",
+            file=stream,
         )
 
 
@@ -965,6 +968,8 @@ def main(argv: list[str] | None = None) -> int:
                     usage_by_lease,
                 )
                 _print_preview(args.code, decision, states, True, usage_by_lease)
+                if sys.stderr.isatty():
+                    _print_ignored(states, stream=sys.stderr)
                 return 3
 
             clone_paths = _find_apfs_clone_paths(args.path)
@@ -982,6 +987,8 @@ def main(argv: list[str] | None = None) -> int:
                 usage_by_lease,
             )
             _print_preview(args.code, decision, states, False, usage_by_lease)
+            if sys.stderr.isatty():
+                _print_ignored(states, stream=sys.stderr)
             return 0 if decision.allowed else 4
 
         with _locked(root):

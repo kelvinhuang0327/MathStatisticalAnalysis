@@ -21,9 +21,10 @@ def isolated_root(
     request: pytest.FixtureRequest,
 ) -> None:
     monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
-    guard_scratch = tmp_path / "guard-scratch"
+    guard_scratch = tmp_path.parent / f"{tmp_path.name}-guard-scratch"
     guard_scratch.mkdir()
     monkeypatch.setattr(lease, "DEFAULT_ROOT", guard_scratch / "space-leases")
+    request.addfinalizer(lambda: shutil.rmtree(guard_scratch, ignore_errors=True))
     allowed_root = tmp_path.parent / f"{tmp_path.name}-allowed-paths"
     scratch_root = allowed_root / "scratch"
     worktree_root = allowed_root / "worktrees"

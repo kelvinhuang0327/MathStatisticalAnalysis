@@ -119,7 +119,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 193
+    assert len(native_identities) == 194
     actual_layout_counts = {
         (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
         for row in payload["strategies"]

@@ -1670,11 +1670,16 @@ def test_prepare_resaves_when_saved_main_is_not_ancestor_of_current_main(
         main_checkout=repo,
     )
     root = tmp_path / "batches"
+    shared_base = git(repo, "rev-parse", "HEAD")
+    treeish = git(repo, "rev-parse", "HEAD^{tree}")
+    saved_main = git(repo, "commit-tree", treeish, "-p", shared_base, "-m", "saved main")
+    git(repo, "update-ref", "refs/remotes/origin/main", saved_main)
     first = salvage.prepare(runtime, root)
 
-    treeish = git(repo, "rev-parse", "HEAD^{tree}")
-    unrelated_main = git(repo, "commit-tree", treeish, "-m", "unrelated main")
-    git(repo, "update-ref", "refs/remotes/origin/main", unrelated_main)
+    divergent_main = git(
+        repo, "commit-tree", treeish, "-p", shared_base, "-m", "divergent main"
+    )
+    git(repo, "update-ref", "refs/remotes/origin/main", divergent_main)
     second = salvage.prepare(runtime, root)
 
     assert first["candidates"][0]["directory"] != second["candidates"][0]["directory"]

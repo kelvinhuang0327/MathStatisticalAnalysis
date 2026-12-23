@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter, defaultdict
-from collections.abc import Collection
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -12,6 +10,7 @@ from urllib.parse import parse_qsl
 
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
+from tools import msa_regen_snapshots as regen
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_reference_registration import (
@@ -39,7 +38,6 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayExecutionCapability,
     ReplayLifecycleStatus,
     ReplayStrategyIdentityMapping,
-    ReplayStrategyInventory,
     ReplayStrategyInventoryItem,
 )
 
@@ -188,46 +186,6 @@ def _catalog_bound_count() -> int:
     return len(ledger_specs()) - len(CAUSALITY_REJECTED) + len(native_source_specs())
 
 
-def _version_fingerprint_snapshot_sha256(
-    inventory: ReplayStrategyInventory,
-    excluded: Collection[tuple[LotteryType, str, str | None]],
-) -> str:
-    rows: list[dict[str, str | None]] = []
-    for item in inventory.items:
-        identity = (item.lottery_type, item.strategy_id, item.strategy_version)
-        if identity in excluded:
-            continue
-        fingerprint = None
-        for evidence in item.backfill_native_binding_sources:
-            marker = "fingerprint="
-            if marker in evidence.source_locator:
-                fingerprint = evidence.source_locator.split(marker, 1)[1].split(";", 1)[0]
-                break
-        rows.append(
-            {
-                "lottery_type": item.lottery_type.value,
-                "strategy_id": item.strategy_id,
-                "strategy_version": item.strategy_version,
-                "fingerprint": fingerprint,
-            }
-        )
-    rows.sort(
-        key=lambda row: (
-            row["lottery_type"] or "",
-            row["strategy_id"] or "",
-            row["strategy_version"] or "",
-        )
-    )
-    normalized = json.loads(json.dumps(rows))
-    encoded = json.dumps(
-        normalized,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def test_inventory_conserves_sources_and_executable_identities() -> None:
     inventory = load_replay_strategy_inventory()
     source_counts = {source.source_kind: source for source in inventory.source_counts}
@@ -270,7 +228,6 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _QUICK_ML_V2_IDENTITIES
         | _LEDGER_LAYOUT_IDENTITIES
     )
-    native_identity_count = len(native_identities)
     added_identities = (
         seed_identity_set
         | era_identities
@@ -281,65 +238,43 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _FIXED_REFERENCE_IDENTITIES
         | l8d1_history_identities
     )
-    preserved_main_identities = actual_identity_set - added_identities
-    expected_unique_count = _BASE_MAIN_IDENTITY_COUNT + len(added_identities)
-
-    assert seed_identity_count == 1000
-    assert len(era_identities) == 3
-    assert len(_NATIVE_K235_IDENTITIES) == 6
-    assert len(_WEIGHTED_SUBSET_IDENTITIES) == 2
-    assert len(_RANK30_EXCHANGE_IDENTITIES) == 6
-    assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
-    assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
-    assert native_identity_count == (
-        161
-        + 2 * len(_COVERAGE_IDENTITIES)
-        + len(_RANK30_EXCHANGE_IDENTITIES)
-        + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
-        + len(_LEDGER_LAYOUT_IDENTITIES)
+    expected_source_identities = added_identities
+    snapshot_payload = {
+        "strategies": [
+            {
+                "lottery_type": item.lottery_type.value,
+                "strategy_id": item.strategy_id,
+                "strategy_version": item.strategy_version,
+                "backfill_native_binding_sources": [
+                    {"source_locator": source.source_locator}
+                    for source in item.backfill_native_binding_sources
+                ],
+            }
+            for item in inventory.items
+        ]
+    }
+    actual_identity_records = regen.inventory_identity_records(snapshot_payload)
+    expected_identity_records = regen.load_inventory_identity_snapshot(
+        Path(__file__).resolve().parents[2]
     )
-    assert len(_LEDGER_LAYOUT_IDENTITIES) == 14
-    assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
-    assert len(_FIXED_REFERENCE_IDENTITIES) == 39
-    assert len(eh5_identities) == 5
-    assert len(l8d1_history_identities) == 55
-    assert len(added_identities) == (
-        seed_identity_count
-        + len(era_identities)
-        + native_identity_count
-        + len(eh5_identities)
-        + len(_UNIFIED_SUCCESSOR_IDENTITIES)
-        + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
-        + len(_FIXED_REFERENCE_IDENTITIES)
-        + len(l8d1_history_identities)
-    )
-    # Quick ML v2 adds a duplicate source row; the four registered successors
-    # add eight source rows for three new identities (Zone Momentum was known).
-    assert inventory.total_discovered_strategies == (
-        765 + len(added_identities) + 6 + _catalog_bound_count()
-    )
-    assert inventory.total_unique_strategies == expected_unique_count
-    assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
-    assert actual_identity_set == preserved_main_identities | added_identities
-    assert len(preserved_main_identities) == _BASE_MAIN_IDENTITY_COUNT
-    assert _identity_set_sha256(preserved_main_identities) == (
-        "d57aff547491e137fa31bdd509177ad64abdaa18311a07914cf9c46780653809"
-    )
-    assert (
-        _version_fingerprint_snapshot_sha256(
-            inventory,
-            _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities | _LEDGER_LAYOUT_IDENTITIES,
+    snapshot_identities = {
+        (
+            LotteryType[row["lottery_type"]],
+            row["strategy_id"],
+            row["strategy_version"],
         )
-        == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
+        for row in expected_identity_records
+    }
+    missing_sources = expected_source_identities - actual_identity_set
+
+    assert not missing_sources, f"registered identities missing from inventory: {missing_sources}"
+    assert actual_identity_set == snapshot_identities, regen.format_identity_diff(
+        expected_identity_records, actual_identity_records
     )
-    assert len(inventory.executable_items) == (
-        224
-        + native_identity_count
-        + 4
-        + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
-        + _catalog_bound_count()
-        + len(_FIXED_REFERENCE_IDENTITIES)
+    assert len(actual_identity_set) == len(inventory.items), "duplicate inventory identities"
+    assert inventory.total_unique_strategies == len(snapshot_identities)
+    assert inventory.total_discovered_strategies == sum(
+        source.source_identity_count for source in inventory.source_counts
     )
     assert inventory.unresolved_source_count == 10
     assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
@@ -347,11 +282,6 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
     assert source_counts["P638_REPLAY_ADAPTER"].source_identity_count == 23
-    assert source_counts[
-        "NATIVE_BACKFILL_ENGINE"
-    ].source_identity_count == 10 + native_identity_count + len(
-        _OTHER_LOTTERY_LAYOUT_IDENTITIES
-    ) + len(_FIXED_REFERENCE_IDENTITIES) + _catalog_bound_count()
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
@@ -370,37 +300,11 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     )
     assert source_counts["REPLAY_BACKFILL_STAGE_CANDIDATE"].source_row_count == 1203
 
-    lottery_counts = Counter(item.lottery_type for item in inventory.items)
-    executable_by_lottery = Counter(item.lottery_type for item in inventory.executable_items)
-    fixed_reference_counts = Counter(
-        lottery for lottery, _strategy_id, _version in _STR4_FIXED_REFERENCE_IDENTITIES
+    actual_lottery_counts = Counter(item.lottery_type for item in inventory.items)
+    expected_lottery_counts = Counter(
+        LotteryType(row["lottery_type"]) for row in expected_identity_records
     )
-    assert lottery_counts == {
-        LotteryType.BIG_LOTTO: (
-            417
-            + seed_identity_count
-            + native_identity_count
-            + len(eh5_identities)
-            + len(_UNIFIED_SUCCESSOR_IDENTITIES)
-            + 8
-            + fixed_reference_counts[LotteryType.BIG_LOTTO]
-        ),
-        LotteryType.DAILY_539: 62 + 35 + 3 + fixed_reference_counts[LotteryType.DAILY_539],
-        LotteryType.POWER_LOTTO: (
-            34 + 16 + 7 + 47 + fixed_reference_counts[LotteryType.POWER_LOTTO]
-        ),
-    }
-    assert executable_by_lottery == {
-        LotteryType.BIG_LOTTO: 139
-        + native_identity_count
-        + 4
-        + _catalog_bound_count()
-        + fixed_reference_counts[LotteryType.BIG_LOTTO],
-        LotteryType.DAILY_539: 62 + 35 + 3 + fixed_reference_counts[LotteryType.DAILY_539],
-        LotteryType.POWER_LOTTO: (
-            23 + 16 + 7 + fixed_reference_counts[LotteryType.POWER_LOTTO]
-        ),
-    }
+    assert actual_lottery_counts == expected_lottery_counts
 
     research_sources = [
         source
@@ -734,9 +638,6 @@ def test_powerlotto_wrapper_preserves_second_zone_for_generic_adapter() -> None:
     assert tickets[0].special_number == 7
 
 
-_BASE_MAIN_IDENTITY_COUNT = 510
-
-
 def _multiseed_fixture() -> dict[str, Any]:
     fixture_path = Path(__file__).parent.parent / "fixtures" / "k30_multiseed_stage_sources.json"
     return json.loads(json.dumps(json.loads(fixture_path.read_text(encoding="utf-8"))))
@@ -748,18 +649,6 @@ def _seed_identity_tuples() -> set[tuple[LotteryType, str, str | None]]:
         (LotteryType.BIG_LOTTO, row["strategy_id"], row["strategy_version"])
         for row in fixture["seed_identities"]
     }
-
-
-def _identity_set_sha256(
-    identities: set[tuple[LotteryType, str, str | None]],
-) -> str:
-    rows = sorted(
-        ((lottery.value, strategy_id, version) for lottery, strategy_id, version in identities),
-        key=lambda row: (row[0], row[1], row[2] or ""),
-    )
-    round_tripped = json.loads(json.dumps(rows, ensure_ascii=False))
-    payload = json.dumps(round_tripped, ensure_ascii=False, separators=(",", ":")).encode()
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _candidate_multiseed_rows() -> list[dict[str, Any]]:

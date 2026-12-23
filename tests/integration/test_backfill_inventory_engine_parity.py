@@ -184,15 +184,10 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
-    assert len(other_lottery_layouts) == 51
-    assert len(fixed_layout_references) == 39
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 199
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 199
-    assert len(expected_new_identities & set(engine)) == 199
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
         for spec in ledger_specs()
@@ -210,27 +205,20 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         and strategy_id.removesuffix("_layout") in LEDGER_LAYOUT_PARENT_IDS
         and strategy_id.endswith("_layout")
     }
-    assert len(ledger_layout_identities) == 14
-    assert ledger_layout_identities <= exposed
-    assert len(exposed) == (
-        211
-        + len(expected_new_identities)
-        + len(other_lottery_layouts)
-        + len(fixed_layout_references)
-        + len(ledger_identities)
-        + len(ledger_layout_identities)
-    )
-    assert (
-        len(
-            exposed
-            - expected_new_identities
-            - other_lottery_layouts
-            - fixed_layout_references
-            - ledger_identities
-            - ledger_layout_identities
+    ledger_layout_parent_versions = {
+        **{spec.strategy_id: spec.strategy_version for spec in ledger_specs()},
+        **{strategy_id: "v0.1" for strategy_id in LEDGER_LAYOUT_PARENT_IDS[-3:]},
+    }
+    expected_ledger_layout_identities = {
+        (
+            LotteryType.BIG_LOTTO,
+            f"{strategy_id}_layout",
+            f"{ledger_layout_parent_versions[strategy_id]}+layout_v1",
         )
-        == 211
-    )
+        for strategy_id in LEDGER_LAYOUT_PARENT_IDS
+    }
+    assert ledger_layout_identities == expected_ledger_layout_identities
+    assert ledger_layout_identities <= exposed
     for identity, binding in engine.items():
         row = rows[identity]
         assert row.backfill_native_binding is True

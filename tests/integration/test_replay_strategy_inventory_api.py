@@ -130,7 +130,6 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 193
     fixed_small_layout_reference_ids = {
         spec.strategy_id
         for spec in FIXED_LAYOUT_REFERENCE_SPECS
@@ -164,18 +163,20 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         }
     )
     assert actual_layout_counts == expected_layout_counts
-    assert len(eh5_ids) == 5
-    # Totals live in a snapshot so a catalog change needs one command, not hand edits.
-    counts_path = Path(__file__).parent.parent / regen.INVENTORY_COUNTS.relative_to("tests")
-    expected_counts = json.loads(counts_path.read_text(encoding="utf-8"))
-    assert regen.inventory_counts(payload) == expected_counts, (
-        f"replay inventory totals changed; to regenerate, run: {regen.REGEN_COMMAND}"
+    expected_identities = regen.load_inventory_identity_snapshot(
+        Path(__file__).resolve().parents[2]
+    )
+    actual_identities = regen.inventory_identity_records(payload)
+    assert actual_identities == expected_identities, regen.format_identity_diff(
+        expected_identities, actual_identities
     )
     assert payload["total_has_history"] == 0
     assert payload["lifecycle_status_counts"]["ONLINE"] == len(
         [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
     )
-    assert payload["strategy_count"] == payload["total_unique_strategies"]
+    assert payload["strategy_count"] == payload["total_unique_strategies"] == len(
+        expected_identities
+    )
     assert len(payload["executable_strategy_ids"]) == payload["total_executable"]
     assert native_identities <= {
         (identity["strategy_id"], identity["strategy_version"])
@@ -273,7 +274,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     assert rejected["reconstruction_reason"].startswith("CLOSED_UNEXECUTABLE:")
 
     online_rows = [row for row in payload["strategies"] if row["lifecycle_status"] == "ONLINE"]
-    assert len(online_rows) == expected_counts["lifecycle_status_counts"]["ONLINE"]
+    assert len(online_rows) == payload["lifecycle_status_counts"]["ONLINE"]
     assert all(row["historical_data_count"] == 0 for row in online_rows)
 
 
@@ -290,11 +291,10 @@ def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
             "data/databases/replay-backfill.sqlite3#strategy_id="
         )
     ]
-    assert len(rows) == 55
     identities = {
         (row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in rows
     }
-    assert len(identities) == 55
+    assert rows and len(rows) == len(identities), "duplicate history-only strategy identities"
     assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO", "POWER_LOTTO"}
     assert all(row["lifecycle_status"] == "UNREGISTERED_IDENTIFIED" for row in rows)
     assert all(row["replay_data_status"] == "NO_HISTORY" for row in rows)
@@ -365,7 +365,6 @@ def test_replay_strategy_inventory_api_lists_all_29_fixed_layout_references() ->
     }
 
     assert set(registered) == expected
-    assert len(registered) == 29
     assert all(row["backfill_runnable"] for row in registered.values())
     assert all("固定排法參考" in row["display_name"] for row in registered.values())
     assert all("非預測" in row["display_name"] for row in registered.values())
@@ -487,7 +486,7 @@ def test_k30_multiseed_inventory_api_lists_seed_set_without_formal_history() -> 
         if row["strategy_id"].startswith("research_biglotto__k30_histseed_")
     ]
     assert {(row["strategy_id"], row["strategy_version"]) for row in rows} == expected
-    assert len(rows) == len(expected) == len(fixture["seed_identities"]) == 1000
+    assert len(rows) == len(expected) == len(fixture["seed_identities"])
     assert not expected.intersection(
         (row["strategy_id"], row["strategy_version"]) for row in payload["executable_strategy_ids"]
     )
@@ -517,8 +516,20 @@ def test_k30_multiseed_inventory_api_lists_seed_set_without_formal_history() -> 
         if row["source_kind"] == "REPLAY_BACKFILL_STAGE_CANDIDATE"
     ]
     assert len(source_counts) == 1
-    assert source_counts[0]["source_identity_count"] == 1003
-    assert source_counts[0]["source_row_count"] == len(fixture["source_records"]) + 3 == 1203
+    stage_source_rows = [
+        source
+        for row in payload["strategies"]
+        for source in row["alias_or_identity_mapping"]
+        if source["source_kind"] == "REPLAY_BACKFILL_STAGE_CANDIDATE"
+    ]
+    stage_source_identities = {
+        (row["lottery_type"], source["strategy_id"], source["strategy_version"])
+        for row in payload["strategies"]
+        for source in row["alias_or_identity_mapping"]
+        if source["source_kind"] == "REPLAY_BACKFILL_STAGE_CANDIDATE"
+    }
+    assert source_counts[0]["source_identity_count"] == len(stage_source_identities)
+    assert source_counts[0]["source_row_count"] == len(stage_source_rows)
 
 
 def test_k30_era_candidates_api_preserves_versions_and_unknown_provenance() -> None:

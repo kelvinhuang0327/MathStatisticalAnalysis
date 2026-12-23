@@ -135,6 +135,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
         (
             LotteryType.BIG_LOTTO,
+            "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+            "v1.0",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
             "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
             "v1.0",
         ),
@@ -168,11 +173,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert len(fixed_layout_references) == 10
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 199
+    assert len(expected_new_identities) == 201
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 199
-    assert len(expected_new_identities & set(engine)) == 199
+    assert len(expected_new_identities & exposed) == 201
+    assert len(expected_new_identities & set(engine)) == 201
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
         for spec in ledger_specs()

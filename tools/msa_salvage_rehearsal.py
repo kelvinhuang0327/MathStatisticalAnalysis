@@ -915,6 +915,7 @@ def rehearse(
     saved_root: Path,
     source_objects: Path,
     output_root: Path,
+    expected_input_sha256: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     started_at = time.time()
     available_at_start = shutil.disk_usage(output_root).free
@@ -979,7 +980,7 @@ def rehearse(
         "schema_version": 1,
         "status": "COMPLETED" if held == 0 else "PARTIAL_HOLD",
         "basis_script_sha256": BASIS_SCRIPT_SHA256,
-        "input_sha256": EXPECTED_INPUT_SHA256,
+        "input_sha256": expected_input_sha256 or EXPECTED_INPUT_SHA256,
         "source_rows": 110,
         "selected_rows": len(selected),
         "pass_count": passed,
@@ -1061,7 +1062,33 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-objects", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--expected-base-csv-sha256")
+    parser.add_argument("--expected-restore-csv-sha256")
+    parser.add_argument("--expected-manifest-sha256")
     args = parser.parse_args(arguments)
+    expected_arguments = {
+        "base_csv": args.expected_base_csv_sha256,
+        "restore_csv": args.expected_restore_csv_sha256,
+        "manifest": args.expected_manifest_sha256,
+    }
+    provided = [value is not None for value in expected_arguments.values()]
+    if any(provided) and not all(provided):
+        print("ERROR=EXPECTED_HASHES_INCOMPLETE")
+        return 2
+    if all(provided):
+        if any(
+            len(value) != 64
+            or any(character not in "0123456789abcdefABCDEF" for character in value)
+            for value in expected_arguments.values()
+            if value is not None
+        ):
+            print("ERROR=EXPECTED_HASH_FORMAT_INVALID")
+            return 2
+        expected_hashes = {
+            name: cast(str, value).lower() for name, value in expected_arguments.items()
+        }
+    else:
+        expected_hashes = EXPECTED_INPUT_SHA256
     if _contains_symlink(Path(os.path.abspath(args.output_root))) or not args.output_root.is_dir():
         print("ERROR=OUTPUT_ROOT_INVALID")
         return 2
@@ -1080,7 +1107,7 @@ def _main(argv: list[str] | None = None) -> int:
         except OSError:
             print(f"ERROR={name.upper()}_UNREADABLE")
             return 2
-        if actual != EXPECTED_INPUT_SHA256[name]:
+        if actual != expected_hashes[name]:
             print(f"ERROR={name.upper()}_HASH_MISMATCH")
             return 2
     result = rehearse(
@@ -1090,6 +1117,7 @@ def _main(argv: list[str] | None = None) -> int:
         args.saved_root,
         args.source_objects,
         args.output_root,
+        expected_hashes,
     )
     if args.output.exists() or args.output.is_symlink():
         print("ERROR=OUTPUT_ALREADY_EXISTS")
@@ -1107,8 +1135,14 @@ def _main(argv: list[str] | None = None) -> int:
         f"STATUS={result['status']} PASS={result['pass_count']} HOLD={result['hold_count']} "
         f"OUTPUT_SHA256={sha256(serialized)}"
     )
+    print(f"INPUT_SHA256={json.dumps(expected_hashes, sort_keys=True, separators=(',', ':'))}")
     return 0
 
 
+def main(argv: list[str] | None = None) -> int:
+    """Run the selected rehearsal command."""
+    return _main(argv)
+
+
 if __name__ == "__main__":
-    raise SystemExit(_main())
+    raise SystemExit(main())

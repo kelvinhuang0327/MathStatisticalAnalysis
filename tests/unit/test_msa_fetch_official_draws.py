@@ -504,3 +504,129 @@ def test_last_thirty_are_selected_by_date_not_period_text(tmp_path: Path) -> Non
     assert len(actual) == 30
     assert all(draw.draw_number != "99000105" for draw in actual)
     assert actual[-1].draw_number == "115000112"
+
+
+def test_current_gap_accepts_identical_database_rows_and_checks_the_next_period() -> None:
+    anchor = _make_draw(
+        LotteryType.DAILY_539,
+        "115000300",
+        date(2026, 12, 15),
+    )
+    next_draw = _make_draw(
+        LotteryType.DAILY_539,
+        "115000301",
+        date(2026, 12, 16),
+    )
+    checks, anomalies = fetcher.validate_gap_records(
+        LotteryType.DAILY_539,
+        (anchor, next_draw),
+        anchor=anchor,
+        date_from=anchor.draw_date,
+        date_to=next_draw.draw_date,
+        existing_database_numbers=frozenset({anchor.draw_number}),
+        existing_database_draws={anchor.draw_number: anchor},
+    )
+
+    assert anomalies == []
+    assert checks["matching_database_records"] == 1
+    assert checks["database_overlaps"] == 0
+    assert checks["periods_continuous"] is True
+
+
+def test_current_gap_stops_on_same_period_content_conflict() -> None:
+    anchor = _make_draw(
+        LotteryType.DAILY_539,
+        "115000300",
+        date(2026, 12, 15),
+    )
+    official_conflict = replace(anchor, main_numbers=(1, 2, 3, 4, 6))
+    next_draw = _make_draw(
+        LotteryType.DAILY_539,
+        "115000301",
+        date(2026, 12, 16),
+    )
+    _checks, anomalies = fetcher.validate_gap_records(
+        LotteryType.DAILY_539,
+        (official_conflict, next_draw),
+        anchor=anchor,
+        date_from=anchor.draw_date,
+        date_to=next_draw.draw_date,
+        existing_database_numbers=frozenset({anchor.draw_number}),
+        existing_database_draws={anchor.draw_number: anchor},
+    )
+
+    assert any(
+        anomaly["kind"] == "database_draw_conflict"
+        and anomaly["draw_number"] == anchor.draw_number
+        for anomaly in anomalies
+    )
+
+
+def test_current_gap_allows_verified_later_big_lotto_draws_after_pr511_window() -> None:
+    pr511 = tuple(
+        _make_draw(
+            LotteryType.BIG_LOTTO,
+            draw_number,
+            draw_date,
+            main=main,
+            special=special,
+        )
+        for draw_number, (draw_date, main, special) in PR511_BIG_LOTTO.items()
+    )
+    draw_113 = _make_draw(
+        LotteryType.BIG_LOTTO,
+        "115000113",
+        date(2026, 12, 11),
+    )
+    draw_114 = _make_draw(
+        LotteryType.BIG_LOTTO,
+        "115000114",
+        date(2026, 12, 15),
+    )
+    draw_115 = _make_draw(
+        LotteryType.BIG_LOTTO,
+        "115000115",
+        date(2026, 12, 18),
+    )
+    records = (*pr511, draw_113, draw_114, draw_115)
+    checks, anomalies = fetcher.validate_gap_records(
+        LotteryType.BIG_LOTTO,
+        records,
+        anchor=draw_114,
+        date_from=date(2026, 11, 3),
+        date_to=date(2026, 12, 18),
+        existing_database_numbers=frozenset({draw_113.draw_number, draw_114.draw_number}),
+        existing_database_draws={
+            draw_113.draw_number: draw_113,
+            draw_114.draw_number: draw_114,
+        },
+    )
+
+    assert anomalies == []
+    assert checks["pr511_matched_draws"] == len(PR511_BIG_LOTTO)
+    assert checks["matching_database_records"] == 2
+    assert checks["periods_continuous"] is True
+
+
+def test_current_gap_rejects_noncontinuous_periods_even_with_existing_rows() -> None:
+    anchor = _make_draw(
+        LotteryType.DAILY_539,
+        "115000300",
+        date(2026, 12, 15),
+    )
+    wrong_next = _make_draw(
+        LotteryType.DAILY_539,
+        "115000302",
+        date(2026, 12, 16),
+    )
+    _checks, anomalies = fetcher.validate_gap_records(
+        LotteryType.DAILY_539,
+        (anchor, wrong_next),
+        anchor=anchor,
+        date_from=anchor.draw_date,
+        date_to=wrong_next.draw_date,
+        existing_database_numbers=frozenset({anchor.draw_number}),
+        existing_database_draws={anchor.draw_number: anchor},
+    )
+
+    assert any(anomaly["kind"] == "non_continuous_period" for anomaly in anomalies)

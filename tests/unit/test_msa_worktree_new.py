@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
@@ -80,6 +81,7 @@ def _create(
     branch: str | None = "codex/test-worktree",
     detach: bool = False,
     clone_file: msa_worktree_new.CloneFile | None = None,
+    timings: bool = False,
 ) -> msa_worktree_new.CreationResult:
     return msa_worktree_new.create_worktree(
         repo=repo,
@@ -90,6 +92,7 @@ def _create(
         branch=branch,
         detach=detach,
         clone_file=clone_file,
+        timings=timings,
     )
 
 
@@ -150,6 +153,31 @@ def test_clone_failure_falls_back_to_git_checkout(
     assert result.checked_out_files == 5
     assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
     assert "WARN: clonefile failed" in capsys.readouterr().err
+
+
+def test_git_commands_have_no_fixed_timeout_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[float | None] = []
+
+    def record_run(
+        command: Sequence[str | bytes], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        timeout = kwargs.get("timeout")
+        assert timeout is None or isinstance(timeout, float)
+        calls.append(timeout)
+        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(msa_worktree_new.subprocess, "run", record_run)
+
+    run_git = cast(
+        Callable[..., subprocess.CompletedProcess[bytes]],
+        vars(msa_worktree_new)["_run_git"],
+    )
+    result = run_git(tmp_path, ["status"])
+
+    assert result.returncode == 0
+    assert calls == [None]
 
 
 def test_repairs_cloned_target_content_mismatch(tmp_path: Path) -> None:
@@ -318,17 +346,59 @@ def test_detects_content_change_even_when_source_mtime_is_restored(tmp_path: Pat
     assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
 
 
-def test_hashes_regular_paths_in_one_git_process_with_newline_quoting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("mutation", ["mode", "missing"])
+def test_repairs_main_checkout_mode_or_missing_file(
+    tmp_path: Path, mutation: str
 ) -> None:
     repo, base = _make_repo(tmp_path)
+    source = repo / "script.sh"
+    if mutation == "mode":
+        source.chmod(0o644)
+    else:
+        source.unlink()
+
+    result = _create(repo, tmp_path, base=base)
+    repaired = result.path / "script.sh"
+
+    assert repaired.read_text(encoding="utf-8") == "#!/bin/sh\nprintf 'ok\\n'\n"
+    assert repaired.stat().st_mode & 0o111
+    assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+
+
+def test_refreshes_index_during_single_content_read_and_first_status_reuses_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("APFS clonefile read-count behavior requires macOS")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(tmp_path, "init", "-b", "main", str(repo))
+    _git(repo, "config", "user.name", "Test Owner")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    clean_filter = tmp_path / "clean-filter.sh"
+    clean_filter.write_text(
+        "#!/bin/sh\nprintf x >> \"$MSA_FILTER_LOG\"\nexec cat\n",
+        encoding="utf-8",
+    )
+    _git(repo, "config", "filter.count.clean", f"sh {clean_filter}")
+    info_attributes = repo / ".git/info/attributes"
+    info_attributes.parent.mkdir(parents=True, exist_ok=True)
+    info_attributes.write_text("*.data filter=count\n", encoding="utf-8")
+    (repo / "one.data").write_bytes(b"first content\n")
+    (repo / "two.data").write_bytes(b"second content\n")
+    _git(repo, "add", "--", "one.data", "two.data")
+    _git(repo, "commit", "-m", "filtered content")
+    base = _git(repo, "rev-parse", "HEAD")
+    filter_log = tmp_path / "filter.log"
+    filter_log.write_bytes(b"")
+    monkeypatch.setenv("MSA_FILTER_LOG", str(filter_log))
+    refresh_calls: list[Sequence[str | bytes]] = []
     original_run_git = cast(
         Callable[..., subprocess.CompletedProcess[bytes]],
         vars(msa_worktree_new)["_run_git"],
     )
-    hash_inputs: list[bytes | None] = []
 
-    def record_run_git(
+    def record_refresh(
         cwd: Path,
         args: Sequence[str | bytes],
         *,
@@ -336,8 +406,8 @@ def test_hashes_regular_paths_in_one_git_process_with_newline_quoting(
         check: bool = True,
         timeout: float = 180,
     ) -> subprocess.CompletedProcess[bytes]:
-        if list(args) == ["hash-object", "--stdin-paths"]:
-            hash_inputs.append(input_bytes)
+        if list(args) == ["-c", "core.quotePath=true", "update-index", "--refresh"]:
+            refresh_calls.append(args)
         return original_run_git(
             cwd,
             args,
@@ -346,12 +416,51 @@ def test_hashes_regular_paths_in_one_git_process_with_newline_quoting(
             timeout=timeout,
         )
 
-    monkeypatch.setattr(msa_worktree_new, "_run_git", record_run_git)
-    _create(repo, tmp_path, base=base)
+    def copy_file(source: Path, destination: Path) -> None:
+        shutil.copy2(source, destination)
 
-    assert len(hash_inputs) == 1
-    assert hash_inputs[0] is not None
-    assert hash_inputs[0].count(b'"space and\\nnewline.txt"\n') == 1
+    monkeypatch.setattr(msa_worktree_new, "_run_git", record_refresh)
+    result = _create(
+        repo,
+        tmp_path,
+        name="filtered-worktree",
+        base=base,
+        clone_file=copy_file,
+    )
+
+    assert result.full_file_reads == 2
+    assert len(refresh_calls) == 1
+    assert filter_log.read_bytes() == b"xx"
+    assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert filter_log.read_bytes() == b"xx"
+
+
+def test_reports_optional_phase_timings(tmp_path: Path) -> None:
+    repo, base = _make_repo(tmp_path)
+
+    def copy_file(source: Path, destination: Path) -> None:
+        shutil.copy2(source, destination)
+
+    result = _create(repo, tmp_path, base=base, clone_file=copy_file, timings=True)
+
+    assert [name for name, _ in result.phase_timings] == [
+        "branch_query",
+        "index",
+        "clone",
+        "supplement",
+        "verification",
+        "final_status",
+    ]
+    assert result.full_file_reads == 4
+    assert all(seconds >= 0 for _, seconds in result.phase_timings)
+
+
+def test_parses_quoted_index_refresh_mismatch_paths() -> None:
+    paths = msa_worktree_new.parse_refresh_mismatches(
+        b'"space and\\nnewline.txt": needs update\ncolon: needs update: needs update\n'
+    )
+
+    assert paths == [b"space and\nnewline.txt", b"colon: needs update"]
 
 
 def test_cli_parser_accepts_branch_or_detach() -> None:
@@ -363,11 +472,15 @@ def test_cli_parser_accepts_branch_or_detach() -> None:
     detach_args: argparse.Namespace = parser.parse_args(
         ["new-name", "--detach", "--base", "abc123"]
     )
+    timed_args: argparse.Namespace = parser.parse_args(
+        ["timed-name", "--branch", "codex/timed-name", "--timings"]
+    )
 
     assert branch_args.name == "new-name"
     assert branch_args.branch == "codex/new-name"
     assert detach_args.detach is True
     assert detach_args.base == "abc123"
+    assert timed_args.timings is True
 
 
 @pytest.mark.parametrize("run_from_linked_worktree", [False, True])

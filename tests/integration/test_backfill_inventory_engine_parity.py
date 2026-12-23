@@ -6,6 +6,10 @@ import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
+from lottolab.application.fixed_layout_reference_registration import (
+    FIXED_LAYOUT_REFERENCE_SPECS,
+    fixed_layout_reference_bindings,
+)
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -17,12 +21,21 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
 
 pytestmark = pytest.mark.synthetic
+
+_LAYOUT_IDENTITIES = set(LAYOUT_IDENTITIES) - {
+    (
+        f"{spec.strategy_id}_layout",
+        f"{spec.strategy_version}+layout_v1",
+    )
+    for spec in FIXED_LAYOUT_REFERENCE_SPECS
+    if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
+}
 
 
 def test_inventory_capabilities_match_real_worker_bindings() -> None:
@@ -85,7 +98,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "research_cwmc_weighted_pool10_front12_partition_k5_r4",
             "CWMC_FRONT12_PARTITION_V1",
         ),
-        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in LAYOUT_IDENTITIES),
+        *((LotteryType.BIG_LOTTO, sid, version) for sid, version in _LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,
             "research_causal_renewal_hazard_k2",
@@ -135,6 +148,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
         (
             LotteryType.BIG_LOTTO,
+            "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+            "v1.0",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
             "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
             "v1.0",
         ),
@@ -160,21 +178,30 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     fixed_layout_references = {
         (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
         for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
-        for binding in fixed_best_known_layout_reference_bindings(lottery)
+        for binding in (
+            *fixed_best_known_layout_reference_bindings(lottery),
+            *fixed_layout_reference_bindings(lottery),
+        )
+    }
+    fixed_layout_references |= {
+        (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for binding in fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)
     assert len(other_lottery_layouts) == 51
-    assert len(fixed_layout_references) == 10
+    assert len(fixed_layout_references) == 39
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 199
+    assert len(expected_new_identities) == 201
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 199
-    assert len(expected_new_identities & set(engine)) == 199
+    assert len(expected_new_identities & exposed) == 201
+    assert len(expected_new_identities & set(engine)) == 201
     ledger_identities = {
-        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
+        for spec in ledger_specs()
+        if spec.strategy_id not in CAUSALITY_REJECTED
     }
     ledger_identities |= {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)

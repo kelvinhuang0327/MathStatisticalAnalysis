@@ -20,7 +20,6 @@ from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.weekly_budget import BIG, DAILY, GAMES, POWER, Game, layout, optimize
 from lottolab.application.weekly_purchase_plan import (
-    POWER_K9_UPPER_BOUND,
     STRATEGY_ID,
     DrawPurchase,
     build_week_plan,
@@ -74,7 +73,7 @@ def test_acceptance_budgets_list_the_whole_week_and_match_the_optimizer(
         if draw.status == "PROVEN_OPTIMUM":
             assert draw.probability == optimum
         else:
-            # 539 K11-K20 and Power Lotto K9 are best known, not proven.
+            # 539 K11-K20 are best known, not proven.
             assert draw.status == "BEST_KNOWN" and optimum is None
 
 
@@ -96,17 +95,13 @@ def test_every_ticket_is_a_catalog_ticket_for_every_budget() -> None:
             assert draw.probability == catalog.probability
             proven = draw.status == "PROVEN_OPTIMUM"
             assert proven == (proven_optimum(draw.game, k) is not None)
-            assert proven == ((draw.game, k) != (POWER, 9) and not (draw.game == DAILY and k > 10))
+            assert proven == (not (draw.game == DAILY and k > 10))
 
 
 @pytest.mark.parametrize("game", GAMES)
 def test_catalog_layouts_reach_the_certified_optimum(game: Game) -> None:
     for k in range(1, game.max_k + 1):
         optimum = proven_optimum(game, k)
-        if (game, k) == (POWER, 9):
-            assert optimum is None and layout_status(game, k) == "BEST_KNOWN"
-            assert layout(game, k).probability < POWER_K9_UPPER_BOUND
-            continue
         if game == DAILY and k > 10:
             assert optimum is None and layout_status(game, k) == "BEST_KNOWN"
             continue
@@ -124,8 +119,11 @@ def test_pinned_optima_match_the_research_certificates() -> None:
     for k in (7, 8):
         assert power[f"k{k}"]["catalog_is_optimal"] is True
         assert proven_optimum(POWER, k) == Fraction(power[f"k{k}"]["optimum_probability"])
+    nine = json.loads((RESULTS / "p638-k9-degree-two-enumeration-r1.json").read_text())
+    assert nine["optimum"]["catalog_is_optimal"] is True
+    assert proven_optimum(POWER, 9) == Fraction(nine["optimum"]["probability"])
     bound = json.loads((RESULTS / "p638-k9-tree-bound-r1.json").read_text())
-    assert Fraction(bound["bound"]["probability"]) == POWER_K9_UPPER_BOUND
+    assert Fraction(nine["optimum"]["probability"]) <= Fraction(bound["bound"]["probability"])
     assert Fraction(bound["catalog"]["probability"]) == layout(POWER, 9).probability
     assert proven_optimum(BIG, 10) == layout(BIG, 10).probability
 

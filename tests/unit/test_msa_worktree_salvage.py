@@ -1299,7 +1299,7 @@ def test_scoped_assessment_skips_manifest_worktree_removed_from_registration(
 
     assert assessment.executable == []
     assert assessment.skipped == [
-        {"path": str(tree), "reason": "不再是候選", "estimated_bytes": 10}
+        {"path": str(tree), "reason": "先前已移除", "estimated_bytes": 10}
     ]
     assert checked == []
 
@@ -1397,7 +1397,10 @@ def test_execute_skips_locked_worktree_and_continues_with_other_candidate(
         for record in records
     )
     assert not any(record.get("event") == "EXECUTE_FAILED" for record in records)
-    assert f"跳過 Git 鎖定工作樹: {locked_tree}; {reason}" in capsys.readouterr().out
+    assert (
+        f"重新核對 1/2 結果: 保留 Git 鎖定工作樹 {locked_tree}; {reason}"
+        in capsys.readouterr().out
+    )
 
 
 def test_execute_logs_failure_after_partial_removal(

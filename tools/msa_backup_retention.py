@@ -40,7 +40,7 @@ if __package__:
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
     from .msa_scratch_clone_guard import (
         _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
     )
@@ -55,7 +55,7 @@ else:
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
     from tools.msa_scratch_clone_guard import (
         _sqlite_header_version,  # pyright: ignore[reportPrivateUsage]
     )
@@ -1176,6 +1176,11 @@ def main(
     action_args = list(sys.argv[1:] if argv is None else argv)
     output = stdout or sys.stdout
     input_stream = stdin or sys.stdin
+    version_status = check_official_tool_version(
+        TOOL_NAME, action_args, tool_path=Path(__file__), stdout=output, stderr=output
+    )
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description="預覽或刪除舊的 msa_merge 寫入前 APFS clone 備份")
     parser.add_argument("--keep", type=int, default=1, help="保留最新幾份（預設 1，最少 1）")
     mode = parser.add_mutually_exclusive_group()

@@ -63,11 +63,12 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": "v1.0",
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor": "v1.0",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor": "v1.0",
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor": "v1.0",
     }
     successor_rows = [
         row for row in payload["strategies"] if row["strategy_id"] in successor_versions
     ]
-    assert len(successor_rows) == len(successor_versions) == 4
+    assert len(successor_rows) == len(successor_versions) == 5
     assert {row["strategy_id"]: row["strategy_version"] for row in successor_rows} == (
         successor_versions
     )
@@ -130,7 +131,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
-    assert len(native_identities) == 193
+    assert len(native_identities) == 194
     fixed_small_layout_reference_ids = {
         spec.strategy_id
         for spec in FIXED_LAYOUT_REFERENCE_SPECS
@@ -334,13 +335,14 @@ def test_replay_strategy_inventory_api_lists_each_registered_successor_once() ->
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": "v1.0",
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor": "v1.0",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor": "v1.0",
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor": "v1.0",
     }
     response = _client().get("/api/v1/replay-strategy-inventory")
 
     assert response.status_code == 200
     payload = response.json()
     rows = [row for row in payload["strategies"] if row["strategy_id"] in expected_versions]
-    assert len(rows) == len(expected_versions) == 4
+    assert len(rows) == len(expected_versions) == 5
     assert {row["strategy_id"]: row["strategy_version"] for row in rows} == expected_versions
     assert all(
         row["lottery_type"] == "BIG_LOTTO"

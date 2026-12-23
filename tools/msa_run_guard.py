@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from zoneinfo import ZoneInfo
 TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
 TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
+TEST_FREE_BYTES_OVERRIDE_ENV = "MSA_RUN_GUARD_FREE_BYTES"
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
@@ -35,6 +37,8 @@ FINISH_OUTCOMES = ("COMPLETED", "PARTIAL", "BLOCKED", "FAILED")
 TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
 TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
 ATTEMPT_DETAIL_MAX_CHARS = 300
+GIB_BYTES = 1024**3
+LOW_SPACE_BYTES = 3 * GIB_BYTES
 BLOCK_REASONS = {
     "IDENTIFIER_ACTIVE",
     "IDENTIFIER_RELEASED",
@@ -52,6 +56,47 @@ BLOCK_REASONS = {
 REPOSITORY_ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
 
 
+def _read_free_bytes() -> int | None:
+    """Read available bytes for the guard's filesystem without scanning files."""
+    if ROOT_OVERRIDE_ENV in os.environ:
+        injected = os.environ.get(TEST_FREE_BYTES_OVERRIDE_ENV)
+        if injected is not None:
+            if injected == "UNKNOWN":
+                return None
+            try:
+                return max(0, int(injected))
+            except ValueError:
+                return None
+    try:
+        return shutil.disk_usage(REPOSITORY_ROOT).free
+    except OSError:
+        return None
+
+
+def _print_free_space(free_bytes: int | None) -> None:
+    if free_bytes is None:
+        print("FREE_GIB=UNKNOWN")
+        return
+    print(f"FREE_GIB={free_bytes / GIB_BYTES:.2f}")
+    if free_bytes < LOW_SPACE_BYTES:
+        print("WARN=LOW_SPACE 測試與正式庫複本需要 3 GiB\uFF0C請先請 Owner 清空間")
+
+
+def _print_free_space_delta(start_bytes: object, finish_bytes: int | None) -> None:
+    if not isinstance(start_bytes, int) or finish_bytes is None:
+        print(
+            "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN "
+            "(全機差值\uFF0C不等於本任務用量)"
+        )
+        return
+    delta_bytes = finish_bytes - start_bytes
+    print(
+        f"FREE_GIB_DELTA={delta_bytes / GIB_BYTES:+.2f} "
+        f"FREE_BYTES_DELTA={delta_bytes:+d} "
+        "(全機差值\uFF0C不等於本任務用量)"
+    )
+
+
 class _GuardArguments(argparse.Namespace):
     identifier: str | None
     pr: int | None
@@ -65,6 +110,8 @@ class _GuardArguments(argparse.Namespace):
     finish: str | None
     result: str | None
     outcome: str | None
+    next: str | None
+    next_by: str | None
     attempt_summary: bool
     days: int
     check_only: bool
@@ -124,6 +171,17 @@ def _positive_goal_argument(value: str) -> str:
     if not normalized:
         raise argparse.ArgumentTypeError("target normalizes to an empty value")
     return value
+
+
+def _next_step_argument(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise argparse.ArgumentTypeError("next step must not be empty")
+    if "\n" in value or "\r" in value:
+        raise argparse.ArgumentTypeError("next step must be a single line")
+    if len(normalized) > 200:
+        raise argparse.ArgumentTypeError("next step must be at most 200 characters")
+    return normalized
 
 
 def _build_parser() -> _GuardParser:
@@ -188,6 +246,16 @@ def _build_parser() -> _GuardParser:
         "--outcome",
         choices=FINISH_OUTCOMES,
         help="how the task ended (required for a scratch path; PR results default to COMPLETED)",
+    )
+    parser.add_argument(
+        "--next",
+        type=_next_step_argument,
+        help="one-line next step (up to 200 characters; use with --finish)",
+    )
+    parser.add_argument(
+        "--next-by",
+        choices=("owner", "agent"),
+        help="who should take the next step (default: agent; requires --next)",
     )
     parser.add_argument(
         "--attempt-summary",
@@ -1220,12 +1288,17 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"ALREADY_DONE={path}")
         return 0
     outcome = args.outcome or "COMPLETED"
+    next_by = args.next_by or "agent"
+    free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
         "code": identifier,
         "result": result,
         "outcome": outcome,
         "reason": args.reason or outcome.lower(),
+        "next_step": args.next,
+        "next_by": next_by,
+        "free_bytes_at_finish": free_bytes_at_finish,
     }
     record = json.loads(json.dumps(record, ensure_ascii=False))
     marker = path / "DONE"
@@ -1248,6 +1321,15 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         and not result.isdecimal()
     ):
         print("WARN=COMPLETED_WITHOUT_PR")
+    if outcome != "COMPLETED" and args.next is None:
+        print("WARN=NEXT_STEP_MISSING")
+        print(
+            "EXAMPLE=msa_start --finish "
+            f"{shlex.quote(identifier)} --result {shlex.quote(result)} "
+            f"--outcome {outcome} --next '補上明確的下一步' --next-by agent"
+        )
+    _print_free_space(free_bytes_at_finish)
+    _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
 
 
@@ -1462,8 +1544,10 @@ def _run_inner(args: _GuardArguments) -> int:
         # below so two prompts that both passed preview cannot both proceed.
         if args.check_only:
             print(f"CHECK_ONLY={root} (not claimed)")
+            _print_free_space(_read_free_bytes())
             return 0
 
+        free_bytes_at_start = _read_free_bytes()
         owner: dict[str, object] = {
             "created_at": now.isoformat(),
             "code": identifier,
@@ -1474,6 +1558,7 @@ def _run_inner(args: _GuardArguments) -> int:
             "goal_raw": args.goal,
             "continued_from": continue_code,
             "pid": os.getpid(),
+            "free_bytes_at_start": free_bytes_at_start,
         }
         if output_root_component is not None:
             owner["output_root_key"] = output_root_component.removeprefix("output-root-")
@@ -1502,11 +1587,17 @@ def _run_inner(args: _GuardArguments) -> int:
                         if claim_paths:
                             _print_existing(claim_paths[0])
                             return 3
-                return _create_claims(root, components, identifier, owner)
+                claim_result = _create_claims(root, components, identifier, owner)
+                if claim_result == 0:
+                    _print_free_space(free_bytes_at_start)
+                return claim_result
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
-        return _create_claims(root, components, identifier, owner)
+        claim_result = _create_claims(root, components, identifier, owner)
+        if claim_result == 0:
+            _print_free_space(free_bytes_at_start)
+        return claim_result
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1
@@ -1765,6 +1856,8 @@ def main() -> NoReturn:
         finish=None,
         result=None,
         outcome=None,
+        next=None,
+        next_by=None,
         attempt_summary=False,
         days=7,
         check_only=False,
@@ -1781,6 +1874,12 @@ def main() -> NoReturn:
                 args.output_root,
             )
         ) or bool(args.distinct_from)
+        if args.next is not None and args.finish is None:
+            parser.error("--next can only be used with --finish")
+        if args.next_by is not None and args.finish is None:
+            parser.error("--next-by can only be used with --finish")
+        if args.next_by is not None and args.next is None:
+            parser.error("--next-by requires --next")
         if args.outcome is not None and args.finish is None:
             parser.error("--outcome can only be used with --finish")
         if args.attempt_summary:
@@ -1834,7 +1933,14 @@ def main() -> NoReturn:
                 args.identifier = argv[0]
             if "--check-only" in argv:
                 args.check_only = True
-            _append_attempt(args, int(exc.code or 2), "", parser.error_message)
+            uses_next_option = any(
+                argument in {"--next", "--next-by"}
+                or argument.startswith("--next=")
+                or argument.startswith("--next-by=")
+                for argument in argv
+            )
+            if not (args.finish is None and uses_next_option):
+                _append_attempt(args, int(exc.code or 2), "", parser.error_message)
         raise
     raise SystemExit(_run(args))
 

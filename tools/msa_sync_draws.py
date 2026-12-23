@@ -181,6 +181,11 @@ def _load_official(source_path: Path) -> dict[tuple[str, str], Draw]:
     return complete
 
 
+def load_official_source(source_path: Path) -> dict[tuple[str, str], Draw]:
+    """Public wrapper for loading a staged official source database."""
+    return _load_official(source_path)
+
+
 def _validate_source(source_path: Path, target: Path) -> None:
     if not source_path.is_file():
         raise ValueError(f"source database is not an existing regular file: {source_path}")
@@ -232,6 +237,11 @@ def _validate_official_source(source_path: Path, target: Path) -> None:
 
 def _source_sha256(source_path: Path) -> str:
     return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def hash_source_file_sha256(source_path: Path) -> str:
+    """Public wrapper for hashing a staged official source file."""
+    return _source_sha256(source_path)
 
 
 def _database_snapshot_sha256(database_path: Path) -> str:

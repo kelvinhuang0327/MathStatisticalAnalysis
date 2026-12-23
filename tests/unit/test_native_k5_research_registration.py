@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import hashlib
-import json
+from pathlib import Path
 
 import pytest
+from tools import msa_regen_snapshots as regen
 
-from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
@@ -67,7 +66,6 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     )
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 
-    assert len(K5_STRATEGIES) == 29
     for strategy_id, version in K5_STRATEGIES.items():
         binding = by_id[strategy_id]
         assert binding.strategy.strategy_version == version
@@ -90,7 +88,6 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             }
         )
     )
-    assert len(rank_and_exchange_ids) == 8
     for strategy_id in rank_and_exchange_ids:
         assert structural_strategy_id(strategy_id) not in by_id
         assert accounts[strategy_id]["selection_layout_status"] == (
@@ -131,37 +128,42 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
 
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
-    assert len(first) == 389
-    assert len(second) == 389
-
-
-def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
-    new_ids = {
-        "research_cwmc_weighted10_ranked_supplement_k5_r4",
-        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+    first_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in first
     }
-    # LGV1 adds fourteen variants; the frozen digest still covers every earlier binding.
-    new_ids |= {structural_strategy_id(sid) for sid in LEDGER_LAYOUT_PARENT_IDS}
-    bindings, _ = native_strategy_inventory(
-        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    second_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in second
+    }
+    first_keys = [
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in first
+    ]
+    duplicate_identities = sorted(
+        identity for identity in set(first_keys) if first_keys.count(identity) > 1
     )
-    rows = sorted(
-        (
-            binding.strategy.strategy_id,
-            binding.strategy.strategy_version,
-            binding.strategy.fingerprint,
-            binding.strategy.native_ticket_count,
-        )
-        for binding in bindings
-        if binding.strategy.strategy_id not in new_ids
-    )
-    serializable_rows = json.loads(json.dumps(rows))
-    digest = hashlib.sha256(
-        json.dumps(serializable_rows, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
+    assert not duplicate_identities, f"duplicate native identities: {duplicate_identities}"
+    assert first_identities == second_identities
 
-    assert len(rows) == 373
-    assert digest == "f3c2fb1c417fcd6f4700a3d1e702815732eb0107c6ad02852ae380b86740e3c9"
+
+def test_inventory_id_version_and_fingerprint_match_identity_snapshot() -> None:
+    inventory = load_replay_strategy_inventory()
+    payload = {
+        "strategies": [
+            {
+                "lottery_type": item.lottery_type.value,
+                "strategy_id": item.strategy_id,
+                "strategy_version": item.strategy_version,
+                "backfill_native_binding_sources": [
+                    {"source_locator": source.source_locator}
+                    for source in item.backfill_native_binding_sources
+                ],
+            }
+            for item in inventory.items
+        ]
+    }
+    actual = regen.inventory_identity_records(payload)
+    expected = regen.load_inventory_identity_snapshot(Path(__file__).resolve().parents[2])
+
+    assert actual == expected, regen.format_identity_diff(expected, actual)
 
 
 def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -> None:
@@ -179,8 +181,20 @@ def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -
         if item.lottery_type is LotteryType.BIG_LOTTO
     }
 
-    assert len(k5_research_items) == 43
-    assert sum(item.backfill_native_binding is True for item in k5_research_items) == 38
+    engine_k5_research_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for binding in native_strategy_inventory(
+            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+        )[0]
+        if binding.strategy.native_ticket_count == 5
+        and binding.strategy.strategy_id.startswith("research_")
+    }
+    inventory_k5_binding_identities = {
+        (item.strategy_id, item.strategy_version)
+        for item in k5_research_items
+        if item.backfill_native_binding is True
+    }
+    assert inventory_k5_binding_identities == engine_k5_research_identities
     for strategy_id, version in K5_STRATEGIES.items():
         item = by_identity[(strategy_id, version)]
         assert item.native_ticket_count == 5

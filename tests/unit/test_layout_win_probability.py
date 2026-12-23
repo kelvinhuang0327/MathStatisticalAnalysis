@@ -17,7 +17,7 @@ from lottolab.research.other_lottery_bounds_r1 import POWER, T539
 
 
 def test_proven_optima_match_the_best_known_layouts() -> None:
-    proven_max = {"BIG_LOTTO": 10, "DAILY_539": 10, "POWER_LOTTO": 8}
+    proven_max = {"BIG_LOTTO": 10, "DAILY_539": 10, "POWER_LOTTO": 9}
     for lottery in LOTTERIES:
         for ticket_count in range(1, proven_max[lottery] + 1):
             result = layout_win_probability(lottery, ticket_count)
@@ -39,12 +39,12 @@ def test_big_lotto_optima_are_the_certified_outcome_counts() -> None:
 @pytest.mark.parametrize(
     ("lottery", "ticket_count", "ceiling"),
     [
-        ("BIG_LOTTO", 11, Fraction(839067, 2603048)),
-        ("BIG_LOTTO", 12, Fraction(35220589, 100217348)),
+        ("BIG_LOTTO", 11, Fraction(9116463, 28633528)),
+        ("BIG_LOTTO", 12, Fraction(29468125, 85900584)),
         ("BIG_LOTTO", 34, Fraction(596724805, 601304088)),
     ],
 )
-def test_upper_bounds_come_from_the_chained_certificates(
+def test_upper_bounds_come_from_the_certificates(
     lottery: str, ticket_count: int, ceiling: Fraction
 ) -> None:
     result = layout_win_probability(lottery, ticket_count)  # type: ignore[arg-type]
@@ -84,7 +84,13 @@ def test_539_probability_and_gap_use_current_r4_layouts() -> None:
             "PROVEN_OPTIMUM",
         ),
         ("POWER_LOTTO", 8, Fraction(725988, 920227), Fraction(725988, 920227), "PROVEN_OPTIMUM"),
-        ("POWER_LOTTO", 9, Fraction(2610143, 3155064), Fraction(1292633, 1577532), "UPPER_BOUND"),
+        (
+            "POWER_LOTTO",
+            9,
+            Fraction(1292633, 1577532),
+            Fraction(1292633, 1577532),
+            "PROVEN_OPTIMUM",
+        ),
     ],
 )
 def test_certified_other_ceilings(
@@ -120,8 +126,11 @@ def test_certified_ceilings_match_frozen_certificate_values() -> None:
             power[f"k{count}"]["optimum_probability"]
         )
     tree = certificate("p638-k9-tree-bound-r1.json")
+    nine = certificate("p638-k9-degree-two-enumeration-r1.json")
     result = layout_win_probability("POWER_LOTTO", 9)
-    assert result.ceiling == Fraction(tree["bound"]["probability"])
+    assert result.ceiling == Fraction(nine["optimum"]["probability"])
+    assert result.ceiling is not None
+    assert result.ceiling <= Fraction(tree["bound"]["probability"])
     assert result.best_known == Fraction(tree["catalog"]["probability"])
     assert result.best_known == Fraction(power["k9"]["catalog_probability"])
     assert (T539.max_disjoint, POWER.max_disjoint) == (7, 6)

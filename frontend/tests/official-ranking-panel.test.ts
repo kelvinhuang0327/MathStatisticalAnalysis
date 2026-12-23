@@ -9,6 +9,14 @@ import {
   type OfficialRankingResponse,
 } from '../src/api/rankingMatrix'
 
+vi.mock('../src/api/layoutWinProbability', () => ({
+  queryLayoutDecisionTable: vi.fn(async (lottery: string) => ({
+    lottery,
+    win_definition: 'ANY_PRIZE',
+    rows: Array.from({ length: 20 }, (_, index) => ({ ticket_count: index + 1, best_known_value: 0.5 })),
+  })),
+}))
+
 function response(
   item: Record<string, unknown>,
   runDiagnostics: OfficialRankingRunDiagnostic[] = [],
@@ -83,8 +91,8 @@ describe('official ranking status counts', () => {
     expect(cells[10]?.text()).toBe('1')
     expect(cells[11]?.text()).toBe('1')
     expect(cells[12]?.text()).toBe('1')
-    expect(cells[23]?.text()).toContain('FAILED')
-    expect(cells[23]?.text()).toContain('NOT_ELIGIBLE')
+    expect(cells[24]?.text()).toContain('FAILED')
+    expect(cells[24]?.text()).toContain('NOT_ELIGIBLE')
   })
 
   it('shows an invalid-manifest run diagnostic without a strategy identity', async () => {

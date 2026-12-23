@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
 from lottolab.application.holdout.promotion import selection_upper_bound
@@ -29,6 +29,21 @@ _MANIFEST = "l8a1_selection_manifest_v1.json"
 _MANIFEST_SHA256 = "97a7a5378ddf40761f35a4d4ff17f1ac3154d73804c20dda7faebb19ce6ca233"
 _HISTORY_INDEX = "l8a1_selection_source_grid_native_portfolios_wave46.json.gz"
 _HISTORY_INDEX_SHA256 = "3ccf37e94c38a15f52448287d3deab85052ae254e6803597a1511a877a0021e2"
+
+# Ledger identities whose frozen source is not causal.  Their extracts stay
+# packaged and unchanged, but they are never bound for replay.
+CAUSALITY_REJECTED: Final = {
+    "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7": (
+        "CAUSALITY_NOT_PROVEN: tools/backtest_diversified_3bet.py seeds its generator once "
+        "per run (lines 45-47) and takes its first target from the length of the whole "
+        "dataset (lines 57-58), so a ticket changes with the number of draws after its target."
+    ),
+    "legacy_biglotto__test_5bet_optimization__987f6c374c09": (
+        "CAUSALITY_NOT_PROVEN: tools/test_5bet_optimization.py seeds once per run (line 83) "
+        "and takes its targets from the length of the whole dataset (lines 86-90), so a "
+        "ticket changes with the number of draws after its target."
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +151,8 @@ class SelectionLedgerReplay:
 def selection_ledger_bindings() -> tuple[ReplayStrategyBinding, ...]:
     bindings: list[ReplayStrategyBinding] = []
     for spec in ledger_specs():
+        if spec.strategy_id in CAUSALITY_REJECTED:
+            continue
         implementation = SelectionLedgerReplay(spec)
         # These existing catalog identities had no strategy fingerprint. Keep
         # that identity stable; the worker execution identity pins this module,

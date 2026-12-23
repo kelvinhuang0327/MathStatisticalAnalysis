@@ -8,9 +8,10 @@ For each lottery and ticket count this reports two exact numbers:
   upper bound from the research certificates.
 
 The gap between them is the most a better layout could still add. Big Lotto
-optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
-proven for 1-10 and bounded for 11-18; Power Lotto optima are proven for 1-8
-and bounded for 9-15. Outside those ranges no bound below 100% is known, so
+optima are proven for 1-10 tickets and bounded for 11-34 (11-20 by the
+overlap linear program, the rest by the chained bounds); 539 optima are
+proven for 1-10 and bounded for 11-18; Power Lotto optima are proven for 1-9
+and bounded for 10-15. Outside those ranges no bound below 100% is known, so
 there is no ceiling. Nothing here reads draw history or predicts numbers.
 """
 
@@ -34,6 +35,9 @@ from lottolab.research.b649_k1_k8_global_optimality import (
     OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES,
 )
 from lottolab.research.b649_k11_upper_bound_r1 import K10_OPTIMUM_OUTCOMES
+from lottolab.research.biglotto_overlap_lp_upper_bounds_r1 import (
+    CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_BOUND_OUTCOMES,
+)
 from lottolab.research.other_lottery_bounds_r1 import (
     POWER,
     T539,
@@ -59,7 +63,8 @@ BIG_LOTTO_PROVEN_MAX: Final = 10
 
 # Exact results from the frozen exhaustive and tree-bound research certificates.
 # These values are separate from the disjoint-ticket proof and require no search.
-POWER_K9_UPPER_BOUND: Final = Fraction(2610143, 3155064)
+# Every K=9 structure counted: p638-k9-degree-two-enumeration-r1.json.
+POWER_K9_OPTIMUM: Final = Fraction(1292633, 1577532)
 CERTIFIED_OTHER_CEILINGS: Final[
     dict[tuple[LayoutLottery, int], tuple[Fraction, LayoutCeilingKind]]
 ] = {
@@ -68,7 +73,7 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("DAILY_539", 10): (Fraction(156697, 191919), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
-    ("POWER_LOTTO", 9): (POWER_K9_UPPER_BOUND, "UPPER_BOUND"),
+    ("POWER_LOTTO", 9): (POWER_K9_OPTIMUM, "PROVEN_OPTIMUM"),
     # docs/certificates/t539-k11-k20-density-ceilings.json; K19-K20 only have the trivial bound of 1.
     ("DAILY_539", 11): (Fraction(501379, 575757), "UPPER_BOUND"),
     ("DAILY_539", 12): (Fraction(74245, 82251), "UPPER_BOUND"),
@@ -80,13 +85,13 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("DAILY_539", 18): (Fraction(575756, 575757), "UPPER_BOUND"),
     ("DAILY_539", 19): (Fraction(1), "UPPER_BOUND"),
     ("DAILY_539", 20): (Fraction(1), "UPPER_BOUND"),
-    # p638-k10-k20-layout-search-r2.json; K16-K20 only have the trivial bound of 1.
-    ("POWER_LOTTO", 10): (Fraction(4919975, 5521362), "UPPER_BOUND"),
-    ("POWER_LOTTO", 11): (Fraction(2550761, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 12): (Fraction(2621261, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 13): (Fraction(892501, 920227), "UPPER_BOUND"),
-    ("POWER_LOTTO", 14): (Fraction(2719487, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 15): (Fraction(10607, 10659), "UPPER_BOUND"),
+    # p638-k10-k15-zone-ceilings-r1.json; K16-K20 only have the trivial bound of 1.
+    ("POWER_LOTTO", 10): (Fraction(169545, 193732), "UPPER_BOUND"),
+    ("POWER_LOTTO", 11): (Fraction(6665117, 7361816), "UPPER_BOUND"),
+    ("POWER_LOTTO", 12): (Fraction(20599729, 22085448), "UPPER_BOUND"),
+    ("POWER_LOTTO", 13): (Fraction(3521803, 3680908), "UPPER_BOUND"),
+    ("POWER_LOTTO", 14): (Fraction(2695424, 2760681), "UPPER_BOUND"),
+    ("POWER_LOTTO", 15): (Fraction(10957733, 11042724), "UPPER_BOUND"),
 }
 
 
@@ -127,9 +132,16 @@ def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
 
 @cache
 def _big_lotto_upper_bounds() -> dict[int, Fraction]:
-    return {
-        step.ticket_count: Fraction(step.bound_outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+    """The chained bounds, lowered for 11-20 tickets by the overlap LP certificate."""
+    outcomes = {
+        step.ticket_count: step.bound_outcomes
         for step in big_lotto_chained_bounds(last_useful_ticket_count())
+    }
+    for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
+        outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+    return {
+        ticket_count: Fraction(bound, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+        for ticket_count, bound in outcomes.items()
     }
 
 

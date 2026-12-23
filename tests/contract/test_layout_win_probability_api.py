@@ -44,7 +44,7 @@ def test_bounded_count_reports_ceiling_and_gap() -> None:
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["ceiling_kind"] == "UPPER_BOUND"
-    assert body["ceiling_probability"] == "839067/2603048"
+    assert body["ceiling_probability"] == "9116463/28633528"
     assert body["best_known_source"] is not None
     assert 0 < body["gap_value"] < 0.01
 
@@ -57,7 +57,7 @@ def test_bounded_count_reports_ceiling_and_gap() -> None:
         ("DAILY_539", 10, "156697/191919", "156697/191919", "PROVEN_OPTIMUM", "stored"),
         ("POWER_LOTTO", 7, "1319525/1840454", "1319525/1840454", "PROVEN_OPTIMUM", "stored"),
         ("POWER_LOTTO", 8, "725988/920227", "725988/920227", "PROVEN_OPTIMUM", "search"),
-        ("POWER_LOTTO", 9, "2610143/3155064", "1292633/1577532", "UPPER_BOUND", "search"),
+        ("POWER_LOTTO", 9, "1292633/1577532", "1292633/1577532", "PROVEN_OPTIMUM", "search"),
     ],
 )
 def test_certified_counts_in_api(

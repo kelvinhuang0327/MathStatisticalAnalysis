@@ -519,6 +519,14 @@ class ReviewRound:
         self.aliases = self._aliases()
 
 
+class PreviewResult(dict[str, Any]):
+    """Public preview data with its internal verification round attached."""
+
+    def __init__(self, value: dict[str, Any], review_round: ReviewRound) -> None:
+        super().__init__(value)
+        self.review_round = review_round
+
+
 def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
     source = runtime.main_checkout or runtime.repo
     return (
@@ -730,12 +738,15 @@ def preview(
                 "kept": kept_count,
             }
         )
-    return {
-        "observed_at": dt.datetime.now(TAIPEI).isoformat(),
-        "candidates": candidates,
-        "kept": kept,
-        "root_summary": root_summary,
-    }
+    return PreviewResult(
+        {
+            "observed_at": dt.datetime.now(TAIPEI).isoformat(),
+            "candidates": candidates,
+            "kept": kept,
+            "root_summary": root_summary,
+        },
+        round_context,
+    )
 
 
 class Budget:
@@ -1115,16 +1126,12 @@ def assess_batch(
     if len(prepared_paths) != len(set(prepared_paths)):
         raise RuntimeError("duplicate candidate path in manifest")
 
-    round_context = (
-        ReviewRound(runtime, prepared_paths if scope_to_manifest else None)
-        if not scope_to_manifest or prepared_paths
-        else None
+    assessed = (
+        preview(runtime, only_paths=prepared_paths)
+        if scope_to_manifest
+        else preview(runtime)
     )
-    assessed = preview(
-        runtime,
-        only_paths=prepared_paths if scope_to_manifest else None,
-        review_round=round_context,
-    )
+    round_context = assessed.review_round if isinstance(assessed, PreviewResult) else None
     current: dict[str, dict[str, Any]] = {}
     current_rows = cast(list[dict[str, Any]], assessed["candidates"])
     for item in current_rows:

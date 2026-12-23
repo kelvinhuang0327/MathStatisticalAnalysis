@@ -209,6 +209,11 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "(mode=ro); it queries no draw table and reads no target draw id, "
         "payload, ticket or winning number"
     ),
+    "tools/msa_prediction_placebo.py": (
+        "read-only research CLI over caller-supplied SQLite clones; every draw and "
+        "replay target query binds the lottery's pinned selection_end, so holdout and "
+        "deferred-selection draws are never queried"
+    ),
     "src/lottolab/interfaces/cli/main.py": (
         "root CLI dispatcher with no draw SQL of its own; every draw-reading subcommand "
         "module is classified on its own in this file"

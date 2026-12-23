@@ -837,6 +837,7 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
     }
 
 

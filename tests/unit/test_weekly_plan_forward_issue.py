@@ -128,6 +128,50 @@ def test_preview_is_the_default_and_write_appends_once(
     assert _lines(log) == records  # the first pre-draw record stands
 
 
+def test_weekly_cycle_registration_appends_once_and_then_refuses_same_week(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    week = MONDAY + timedelta(days=7)
+    log = tmp_path / "forward" / "weekly.jsonl"
+    db = _db(tmp_path)
+    assert (
+        plan_cli.main(
+            [
+                "--format",
+                "record",
+                "--db",
+                str(db),
+                "--project-numbering",
+                "--week",
+                week.isoformat(),
+                "--budget",
+                "1000",
+                "--log",
+                str(log),
+            ],
+            now=SUNDAY_NOON,
+            draw_loader=_loader(),
+            commit_reader=lambda: "0" * 40,
+        )
+        == 0
+    )
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert records and all(record["week_start"] == week.isoformat() for record in records)
+
+    written, skipped = plan_cli.append_records(
+        log,
+        records,
+        reject_week_start=week.isoformat(),
+    )
+    assert written == len(records) and skipped == 0
+    original = log.read_bytes()
+    with pytest.raises(plan_cli.InputError, match="already registered"):
+        plan_cli.append_records(log, records, reject_week_start=week.isoformat())
+    with pytest.raises(plan_cli.InputError, match="already registered"):
+        plan_cli.append_records(log, [], reject_week_start=week.isoformat())
+    assert log.read_bytes() == original
+
+
 def test_write_at_or_after_the_draw_cutoff_is_rejected(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -4,6 +4,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
 import pydanticResponses from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
 
+vi.mock('../../../api/layoutWinProbability', () => ({
+  queryLayoutDecisionTable: vi.fn(async (lottery: string) => ({
+    lottery,
+    win_definition: 'ANY_PRIZE',
+    rows: Array.from({ length: 20 }, (_, index) => ({ ticket_count: index + 1, best_known_value: 0.5 })),
+  })),
+}))
+
 const responses = pydanticResponses as Record<string, unknown>
 const response = (lottery: string, window: string) => {
   const fixture = responses[`${lottery}|${window}`]

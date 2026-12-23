@@ -9,6 +9,7 @@ from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_P
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
 from lottolab.domain.draws import LotteryType
 
 pytestmark = pytest.mark.synthetic
@@ -131,8 +132,8 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
 
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
-    assert len(first) == 389
-    assert len(second) == 389
+    assert len(first) == 388
+    assert len(second) == 388
 
 
 def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
@@ -145,7 +146,11 @@ def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchan
     bindings, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
     )
-    rows = sorted(
+    # The pinned snapshot predates two changes: research_cluster_enhancements was bound
+    # and two non-causal ledgers were unbound.  Undo exactly those, so the unchanged
+    # digest proves that no other binding moved.
+    new_ids |= {"legacy_biglotto__research_cluster_enhancements__7b28a7881270"}
+    current = [
         (
             binding.strategy.strategy_id,
             binding.strategy.strategy_version,
@@ -154,7 +159,13 @@ def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchan
         )
         for binding in bindings
         if binding.strategy.strategy_id not in new_ids
-    )
+    ]
+    retired = [
+        (spec.strategy_id, spec.strategy_version, None, spec.ticket_count)
+        for spec in ledger_specs()
+        if spec.strategy_id in CAUSALITY_REJECTED
+    ]
+    rows = sorted(current + retired)
     serializable_rows = json.loads(json.dumps(rows))
     digest = hashlib.sha256(
         json.dumps(serializable_rows, ensure_ascii=False, separators=(",", ":")).encode()

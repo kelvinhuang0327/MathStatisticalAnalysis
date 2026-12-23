@@ -11,6 +11,7 @@ import pytest
 from tools import msa_inventory_ranking_coverage as coverage
 
 from lottolab.application.native_replay_inventory import SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED
 from lottolab.domain.draws import LotteryType
 
 
@@ -740,10 +741,13 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     registered_layouts = {f"{p}_layout" for p in parents} & dispositions.keys()
     assert excluded_ids == parents | registered_layouts
 
-    assert report["policy_excluded_count"] == 18
-    assert report["policy_denominator"] == len(dispositions) - 18
+    # The two non-causal ledgers are no longer bound, so they are already outside the
+    # denominator; the policy still names them and must keep matching them.
+    assert report["already_non_executable_account_count"] == 2
+    assert report["policy_excluded_count"] == 16
+    assert report["policy_denominator"] == len(dispositions) - 16
     assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == (
-        excluded_ids
+        excluded_ids - CAUSALITY_REJECTED.keys()
     )
     # The opt-in K5 research strategies are runnable, so they stay in the denominator.
     assert dispositions.keys() >= SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS

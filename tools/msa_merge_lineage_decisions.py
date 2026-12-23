@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,6 +76,50 @@ def _selection_manifest_filter() -> str:
     )
 
 
+_COHORT_COLUMNS = "lottery_type,strategy_id,strategy_version,execution_version"
+# CROSS JOIN pins the cohort's cells as the outer loop, so the probe stops at the
+# first cell that the run links to instead of walking every run of the cohort.
+_RUN_LINKS_COHORT_SQL = (
+    "SELECT 1 FROM replay_backfill_cells c "
+    "CROSS JOIN replay_backfill_run_cells rc "
+    "ON rc.cell_identity=c.cell_identity AND rc.run_id=? "
+    "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+    "AND c.execution_version=? LIMIT 1"
+)
+Declaration = tuple[str, str, str, str]
+
+
+def _observed_execution_versions(
+    connection: sqlite3.Connection,
+) -> dict[ExecutionCohortKey, set[str]]:
+    """List every cohort's versions with one index seek each, not a scan of all cells."""
+    select = f"SELECT {_COHORT_COLUMNS} FROM replay_backfill_cells "
+    order = f" ORDER BY {_COHORT_COLUMNS} LIMIT 1"
+    versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
+    row = connection.execute(select + order).fetchone()
+    while row is not None:
+        lottery_type, strategy_id, strategy_version, execution_version = row
+        key = cast(ExecutionCohortKey, (lottery_type, strategy_id, strategy_version))
+        versions_by_cohort.setdefault(key, set()).add(cast(str, execution_version))
+        row = connection.execute(
+            select + f"WHERE ({_COHORT_COLUMNS})>(?,?,?,?)" + order, tuple(row)
+        ).fetchone()
+    return versions_by_cohort
+
+
+def _declaring_runs(rows: Iterable[tuple[object, object]]) -> dict[Declaration, list[str]]:
+    """Map each declared execution to its run IDs in SQLite's binary text order."""
+    declaring: dict[Declaration, list[str]] = {}
+    for run_id, manifest_text in rows:
+        if not isinstance(run_id, str) or not isinstance(manifest_text, str):
+            continue
+        for declaration in _manifest_declarations(manifest_text, run_id):
+            declaring.setdefault(declaration, []).append(run_id)
+    for run_ids in declaring.values():
+        run_ids.sort()
+    return declaring
+
+
 def plan_single_version_activations(
     connection: sqlite3.Connection,
     evidence_directory: Path,
@@ -84,15 +129,7 @@ def plan_single_version_activations(
 ) -> ActivationPlan:
     """Return decisions only for unambiguous one-version cohorts with a matching run manifest."""
     verify_execution_lineage_schema(connection)
-    versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
-    for lottery_type, strategy_id, strategy_version, execution_version in connection.execute(
-        "SELECT lottery_type,strategy_id,strategy_version,execution_version "
-        "FROM replay_backfill_cells "
-        "GROUP BY lottery_type,strategy_id,strategy_version,execution_version "
-        "ORDER BY lottery_type,strategy_id,strategy_version,execution_version"
-    ):
-        key = cast(ExecutionCohortKey, (lottery_type, strategy_id, strategy_version))
-        versions_by_cohort.setdefault(key, set()).add(cast(str, execution_version))
+    versions_by_cohort = _observed_execution_versions(connection)
 
     existing = {
         cast(ExecutionCohortKey, (lottery_type, strategy_id, strategy_version))
@@ -101,27 +138,30 @@ def plan_single_version_activations(
             "FROM replay_backfill_execution_lineage"
         )
     }
-    safe_runs: dict[str, tuple[str, ...]] = {}
-    if selection_bounds is not None:
-        # Parse each candidate manifest once per lottery, not once per linked
-        # cell or strategy. Only run IDs leave this query; unsafe manifests do
-        # not return their embedded outcomes to the caller.
+    # Each manifest is read once per plan, then looked up by declared execution.
+    declaring_by_lottery: dict[str, dict[Declaration, list[str]]] = {}
+    every_declaring_run: dict[Declaration, list[str]] = {}
+    if selection_bounds is None:
+        every_declaring_run = _declaring_runs(
+            connection.execute("SELECT run_id,manifest_json FROM replay_backfill_runs")
+        )
+    else:
+        # The boundary filter runs inside SQLite, so unsafe manifests never
+        # return their embedded outcomes to the caller.
         for lottery, bound in selection_bounds.items():
             eligible_filter = ""
             eligible_parameters: tuple[object, ...] = ()
             if eligible_run_ids is not None:
                 ordered_run_ids = tuple(sorted(eligible_run_ids))
                 if not ordered_run_ids:
-                    safe_runs[lottery] = ()
                     continue
                 eligible_filter = " AND r.run_id IN (" + ",".join(
                     "?" for _ in ordered_run_ids
                 ) + ")"
                 eligible_parameters = ordered_run_ids
-            safe_runs[lottery] = tuple(
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT r.run_id FROM replay_backfill_runs r WHERE "
+            declaring_by_lottery[lottery] = _declaring_runs(
+                connection.execute(
+                    "SELECT r.run_id,r.manifest_json FROM replay_backfill_runs r WHERE "
                     "CASE WHEN json_valid(r.manifest_json) THEN "
                     "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
                     + eligible_filter
@@ -129,6 +169,7 @@ def plan_single_version_activations(
                     (lottery, *eligible_parameters, bound, bound, bound),
                 )
             )
+    manifests: dict[str, str] = {}
     candidates: list[ActivationCandidate] = []
     multi_version: list[MultiVersionCohort] = []
     skipped: list[SkippedCohort] = []
@@ -144,41 +185,34 @@ def plan_single_version_activations(
             skipped.append(SkippedCohort(key, "NO_EXECUTION_VERSION"))
             continue
         execution_version = versions[0]
-        upper_bound = selection_bounds.get(key[0]) if selection_bounds is not None else None
-        if selection_bounds is not None and upper_bound is None:
+        if selection_bounds is None:
+            declaring = every_declaring_run
+        elif selection_bounds.get(key[0]) is None:
             skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
             continue
-        safe_manifest = ""
-        safe_parameters: tuple[object, ...] = ()
-        if upper_bound is not None:
-            run_ids = safe_runs.get(key[0], ())
-            if not run_ids:
-                skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
-                continue
-            safe_manifest = " AND r.run_id IN (" + ",".join("?" for _ in run_ids) + ")"
-            safe_parameters = run_ids
-        rows = connection.execute(
-            "SELECT DISTINCT r.run_id,r.manifest_json "
-            "FROM replay_backfill_runs r "
-            "JOIN replay_backfill_run_cells rc ON rc.run_id=r.run_id "
-            "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
-            "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
-            "AND c.execution_version=?" + safe_manifest + " ORDER BY r.run_id",
-            (*key, execution_version, *safe_parameters),
+        else:
+            declaring = declaring_by_lottery.get(key[0], {})
+        run_id = next(
+            (
+                candidate_run
+                for candidate_run in declaring.get((*key, execution_version), [])
+                if connection.execute(
+                    _RUN_LINKS_COHORT_SQL, (candidate_run, *key, execution_version)
+                ).fetchone()
+                is not None
+            ),
+            None,
         )
-        selected: tuple[str, str] | None = None
-        for run_id_value, manifest_value in rows:
-            if not isinstance(run_id_value, str) or not isinstance(manifest_value, str):
-                continue
-            if _manifest_covers_cohort(manifest_value, run_id_value, key, execution_version):
-                selected = (run_id_value, manifest_value)
-                break
-        if selected is None:
+        if run_id is None:
             skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
             continue
 
-        run_id, manifest_text = selected
-        manifest_bytes = manifest_text.encode("utf-8")
+        if run_id not in manifests:
+            row = connection.execute(
+                "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            manifests[run_id] = cast(str, row[0])
+        manifest_bytes = manifests[run_id].encode("utf-8")
         source_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
         run_digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
         source_path = evidence_directory / f"run-manifest-{run_digest}.json"
@@ -202,8 +236,12 @@ def record_single_version_activations(
     decision_actor: str = "msa_merge",
     selection_bounds: dict[str, int] | None = None,
     eligible_run_ids: set[str] | None = None,
+    select: Callable[[ActivationPlan], ActivationPlan] | None = None,
 ) -> ActivationPlan:
-    """Materialize exact stored manifests and record source-hashed ACTIVATE rows."""
+    """Materialize exact stored manifests and record source-hashed ACTIVATE rows.
+
+    ``select`` narrows the freshly planned candidates to the Owner's approved choice.
+    """
     if not connection.in_transaction:
         raise ValueError("cohort decisions require an active write transaction")
     if not decision_actor.strip():
@@ -214,6 +252,8 @@ def record_single_version_activations(
         selection_bounds=selection_bounds,
         eligible_run_ids=eligible_run_ids,
     )
+    if select is not None:
+        plan = select(plan)
     if plan.candidates:
         _prepare_evidence_directory(evidence_directory)
     now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -418,38 +458,46 @@ def record_explicit_run_activations(
     return candidates
 
 
-def _manifest_covers_cohort(
+def _manifest_declarations(manifest_text: str, run_id: str) -> set[Declaration]:
+    """Every (lottery, strategy, version, execution) that a run manifest declares."""
+    try:
+        manifest_value = json.loads(manifest_text)
+    except json.JSONDecodeError:
+        return set()
+    if type(manifest_value) is not dict:
+        return set()
+    manifest = cast(dict[str, object], manifest_value)
+    if manifest.get("run_id") not in (None, run_id):
+        return set()
+    lottery_type = manifest.get("lottery_type")
+    strategies_value = manifest.get("strategies")
+    if not isinstance(lottery_type, str) or type(strategies_value) is not list:
+        return set()
+    declarations: set[Declaration] = set()
+    for strategy_value in cast(list[object], strategies_value):
+        if type(strategy_value) is not dict:
+            continue
+        strategy = cast(dict[str, object], strategy_value)
+        strategy_id = strategy.get("strategy_id")
+        strategy_version = strategy.get("strategy_version")
+        execution = strategy.get("execution_version", manifest.get("execution_version"))
+        if (
+            isinstance(strategy_id, str)
+            and isinstance(strategy_version, str)
+            and isinstance(execution, str)
+        ):
+            declarations.add((lottery_type, strategy_id, strategy_version, execution))
+    return declarations
+
+
+def _manifest_covers_cohort(  # pyright: ignore[reportUnusedFunction]
     manifest_text: str,
     run_id: str,
     cohort_key: ExecutionCohortKey,
     execution_version: str,
 ) -> bool:
-    try:
-        manifest_value = json.loads(manifest_text)
-    except json.JSONDecodeError:
-        return False
-    if type(manifest_value) is not dict:
-        return False
-    manifest = cast(dict[str, object], manifest_value)
-    if manifest.get("run_id") not in (None, run_id):
-        return False
-    if manifest.get("lottery_type") != cohort_key[0]:
-        return False
-    strategies_value = manifest.get("strategies")
-    if type(strategies_value) is not list:
-        return False
-    for strategy_value in cast(list[object], strategies_value):
-        if type(strategy_value) is not dict:
-            continue
-        strategy = cast(dict[str, object], strategy_value)
-        if (
-            strategy.get("strategy_id") == cohort_key[1]
-            and strategy.get("strategy_version") == cohort_key[2]
-            and strategy.get("execution_version", manifest.get("execution_version"))
-            == execution_version
-        ):
-            return True
-    return False
+    declaration = (*cohort_key, execution_version)
+    return declaration in _manifest_declarations(manifest_text, run_id)
 
 
 def _prepare_evidence_directory(directory: Path) -> None:

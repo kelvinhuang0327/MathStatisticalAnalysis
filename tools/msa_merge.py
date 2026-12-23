@@ -25,6 +25,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from stat import S_ISREG
@@ -303,6 +304,11 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
             print(f"Lease expired: {datetime.now(UTC) >= end}")
         except (OSError, ValueError, KeyError, TypeError):
             print("Lease expired: unknown (invalid or unreadable lease)")
+        else:
+            try:
+                print(f"Lease creator: {_lease_creator_state(lease_data)}")
+            except ValueError as exc:
+                print(f"Lease creator: {exc}")
     if lock.is_symlink():
         print("Writer lock held: unknown (symlink)")
     elif not lock.exists():
@@ -352,9 +358,153 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
         "Recovery guidance (manual only): ensure no writer holds the lock; allow SQLite "
         "to recover the journal; verify the resulting hash against the appropriate "
         "known pre-merge hash or verified backup and inspect the changelog; only then "
-        "have the Owner remove the stale lease using the prescribed procedure and retry. "
+        "preview --clear-stale-lease and have the Owner run it again with --execute, "
+        "then retry. "
         "Do not proceed if evidence conflicts. SIGKILL cannot be intercepted."
     )
+    return 0
+
+
+def _lease_snapshot(lease: Path) -> tuple[list[int], str, dict[str, object]]:
+    """Read one regular, parseable lease and the identity of the exact file read."""
+    if not S_ISREG(lease.lstat().st_mode):
+        raise ValueError("lease is not a regular file (symlinks are refused)")
+    with os.fdopen(os.open(lease, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        content = stream.read()
+    try:
+        text = content.decode("utf-8")
+        payload: object = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError("lease is not an object")
+        data = cast(dict[str, object], payload)
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id or data.get("mode") != "WRITE":
+            raise ValueError("task_id or WRITE mode is missing")
+        for field in ("started_at", "expected_end_at"):
+            if datetime.fromisoformat(str(data[field])).tzinfo is None:
+                raise ValueError(f"{field} has no timezone")
+    except (ValueError, KeyError) as exc:
+        raise ValueError(f"lease content cannot be parsed: {exc}") from exc
+    identity = [metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns]
+    return identity, text, data
+
+
+def _lease_creator_state(data: dict[str, object]) -> str:
+    """Describe the recorded creator; raise while it may still be running."""
+    if "creator_pid" not in data and "creator_start" not in data:
+        return "not recorded (old lease format)"
+    pid = data.get("creator_pid")
+    start = data.get("creator_start")
+    if not isinstance(pid, int) or pid <= 0 or not (start is None or isinstance(start, int)):
+        raise ValueError("lease creator fields cannot be parsed")
+    if start is None:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return f"pid {pid} is gone"
+        except OSError:
+            pass
+        raise ValueError(f"creator pid {pid} is alive and its start time was not recorded")
+    blocker = _creator_blocker(pid, start)
+    if blocker:
+        raise ValueError(blocker)
+    return f"pid {pid} is gone"
+
+
+def _stale_lease_evidence(target: Path, lease: Path, log: Path) -> dict[str, Any]:
+    """Every condition for clearing a lease, as JSON values; raise on the first failure."""
+    identity, text, data = _lease_snapshot(lease)
+    creator = _lease_creator_state(data)
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = Path(f"{target}{suffix}")
+        if os.path.lexists(sidecar):
+            raise ValueError(f"SQLite sidecar exists: {sidecar}; run --recover-check")
+    others = _other_merge_processes()
+    if others is None:
+        raise ValueError("cannot list processes to rule out another import")
+    if others:
+        raise ValueError(
+            "another msa_merge process is running: pid " + ", ".join(map(str, others))
+        )
+    if log.is_symlink() or not log.is_file():
+        raise ValueError(f"changelog is missing or not a regular file: {log}")
+    lines = [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    last: object = json.loads(lines[-1]) if lines else None
+    record = cast(dict[str, object], last) if isinstance(last, dict) else {}
+    after = record.get("after_sha256")
+    if not isinstance(after, str) or re.fullmatch(r"[0-9a-f]{64}", after) is None:
+        raise ValueError("last changelog entry has no after_sha256")
+    metadata = target.lstat()
+    if not S_ISREG(metadata.st_mode):
+        raise ValueError(f"target is not a regular file: {target}")
+    actual = _sha256(target)
+    if actual != after:
+        raise ValueError(
+            f"database SHA-256 {actual} differs from the last changelog after_sha256 {after}"
+        )
+    return {
+        "lease_identity": identity,
+        "lease_text": text,
+        "lease_creator": creator,
+        "target_identity": [
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+        ],
+        "target_sha256": actual,
+        "changelog_task_id": record.get("task_id"),
+    }
+
+
+def _clear_stale_lease(
+    target: Path, lease: Path, log: Path, clearance_log: Path, *, execute: bool
+) -> int:
+    """Preview or, after an interactive y, remove a lease that no writer owns."""
+    print(f"Target: {target}\nLease: {lease}")
+    if not os.path.lexists(lease):
+        print("No lease exists; nothing to clear.")
+        return 0
+    with _acquire_writer_lock(target):
+        evidence = _stale_lease_evidence(target, lease, log)
+        print(f"Lease content: {evidence['lease_text']}")
+        print(f"Lease creator: {evidence['lease_creator']}")
+        print("Writer lock: acquired and held")
+        print("SQLite sidecars: none")
+        print("Other msa_merge processes: none")
+        print(f"Database SHA-256 equals last after_sha256: {evidence['target_sha256']}")
+        if not execute:
+            print("Preview only; the lease was not changed. Add --execute to clear it.")
+            return 0
+        if input("Clear this stale lease? [y/N] ") != "y":
+            print("Cancelled")
+            return 1
+        if _stale_lease_evidence(target, lease, log) != evidence:
+            raise ValueError("evidence changed after confirmation; the lease was not cleared")
+        # A separate file, so readers of the last MERGE_CHANGELOG entry see no change.
+        _append_log(
+            clearance_log,
+            {
+                "time_utc": datetime.now(UTC).isoformat(),
+                "operation": "clear_stale_lease",
+                "target": str(target),
+                "lease_path": str(lease),
+                "before_sha256": evidence["target_sha256"],
+                "after_sha256": evidence["target_sha256"],
+                "evidence": evidence,
+                "checks": [
+                    "writer_lock_held",
+                    "no_sqlite_sidecars",
+                    "no_other_msa_merge_process",
+                    "sha256_equals_last_changelog_after_sha256",
+                    "same_regular_lease_file_before_and_after_confirmation",
+                ],
+                "authorization": "interactive terminal confirmation",
+            },
+        )
+        lease.unlink()
+    print(f"Stale lease cleared; record: {clearance_log}")
     return 0
 
 
@@ -370,6 +520,8 @@ def _lease(path: Path, task_id: str) -> Generator[None]:
         "started_at": now.isoformat(),
         "expected_end_at": (now + timedelta(hours=1)).isoformat(),
         "authorization_path": "interactive terminal confirmation",
+        "creator_pid": os.getpid(),
+        "creator_start": _process_start(os.getpid()),
     }
     identity = None
     try:
@@ -1596,7 +1748,71 @@ def _print_activation_plan(plan: ActivationPlan) -> None:
         )
 
 
-def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None) -> int:
+class _StrategySelection(NamedTuple):
+    """The Owner's --only-strategy or --exclude-strategy names; empty selects all."""
+
+    only: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+
+def _select_activation_candidates(
+    plan: ActivationPlan, selection: _StrategySelection
+) -> ActivationPlan:
+    """Narrow the candidates; refuse any name that does not pick exactly pending work."""
+    names = selection.only or selection.exclude
+    if not names:
+        return plan
+
+    def matches(name: str, key: tuple[str, str, str]) -> bool:
+        return name in (key[1], "|".join(key))
+
+    not_pending = [
+        *((item.cohort_key, "has several execution versions") for item in
+          plan.multi_version_cohorts),
+        *((item.cohort_key, item.reason) for item in plan.skipped),
+    ]
+    chosen: dict[tuple[str, str, str], str] = {}
+    problems: list[str] = []
+    for name in names:
+        pending = [item.cohort_key for item in plan.candidates if matches(name, item.cohort_key)]
+        if not pending:
+            reasons = sorted({reason for key, reason in not_pending if matches(name, key)})
+            problems.append(
+                f"{name}: not waiting for activation ({', '.join(reasons)})"
+                if reasons
+                else f"{name}: unknown strategy"
+            )
+        for key in pending:
+            if key in chosen:
+                problems.append(f"{name}: repeats {chosen[key]}")
+            chosen[key] = name
+    if problems:
+        raise ValueError("strategy selection refused: " + "; ".join(problems))
+    keep = bool(selection.only)
+    return dataclass_replace(
+        plan,
+        candidates=tuple(
+            item for item in plan.candidates if (item.cohort_key in chosen) is keep
+        ),
+    )
+
+
+_ALL_STRATEGIES = _StrategySelection()
+
+
+@contextmanager
+def _timed_step(label: str) -> Generator[None]:
+    started = time.monotonic()
+    yield
+    print(f"Step {label}: {time.monotonic() - started:.1f}s", flush=True)
+
+
+def _activate_single_version_cohorts(
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    selection: _StrategySelection = _ALL_STRATEGIES,
+) -> int:
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -1632,13 +1848,23 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
         for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
     }
     print(f"Planning bounded single-version activations for target: {target}", flush=True)
-    with closing(_readonly(target)) as connection:
+    with _timed_step("preview planning"), closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_single_version_activations(
+        full_plan = plan_single_version_activations(
             connection, evidence_directory, selection_bounds=bounds
         )
+    plan = _select_activation_candidates(full_plan, selection)
     print(f"Target: {target}")
     _print_activation_plan(plan)
+    excluded = sorted(
+        "|".join(item.cohort_key)
+        for item in full_plan.candidates
+        if item not in plan.candidates
+    )
+    if selection.only or selection.exclude:
+        print(f"Excluded by selection (not activated): {len(excluded)}")
+        for name in excluded:
+            print(f"EXCLUDED {name}")
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
@@ -1672,6 +1898,13 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
     if backup.exists():
         raise FileExistsError(f"backup already exists: {backup}")
 
+    selection_record: dict[str, Any] = {}
+    if selection.only or selection.exclude:
+        selection_record = {
+            "only_strategy": list(selection.only),
+            "exclude_strategy": list(selection.exclude),
+            "excluded_by_selection": excluded,
+        }
     with (
         _interrupt_to_exception(),
         _lease(lease, "activate-single-version-cohorts"),
@@ -1686,29 +1919,35 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
                 or verified.registry_sha256 != registry_sha256
             ):
                 raise ValueError("registry changed after confirmation")
-        with closing(_readonly(target)) as connection:
+        with _timed_step("locked re-planning"), closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
             locked_plan = plan_single_version_activations(
                 connection, evidence_directory, selection_bounds=bounds
             )
-        if _activation_plan_identity(locked_plan) != _activation_plan_identity(plan):
+        if _activation_plan_identity(locked_plan) != _activation_plan_identity(full_plan):
             raise ValueError("cohort activation plan changed after confirmation")
 
-        backup_artifact = _backup(
-            target, backup, workload_bytes=0, preserve_failed=clone_target is not None
-        )
+        with _timed_step("backup (hashes, clone, quick_check)"):
+            backup_artifact = _backup(
+                target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+            )
         try:
             store = SQLiteBackfillStore(target)
-            with store._open_connection(target, write=True) as connection:
+            with (
+                _timed_step("write and readback"),
+                store._open_connection(target, write=True) as connection,
+            ):
                 recorded = record_single_version_activations(
                     connection,
                     evidence_directory,
                     decision_actor="msa_merge",
                     selection_bounds=bounds,
+                    select=lambda fresh: _select_activation_candidates(fresh, selection),
                 )
             if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
                 raise ValueError("ACTIVATE readback differs from the approved plan")
-            after_hash = _sha256(target)
+            with _timed_step("result hash"):
+                after_hash = _sha256(target)
             _append_log(
                 root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
                 if clone_target is None
@@ -1725,6 +1964,7 @@ def _activate_single_version_cohorts(*, execute: bool, clone_target: Path | None
                     "activated_cohorts": len(recorded.candidates),
                     "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
                     "authorization": "interactive terminal confirmation",
+                    **selection_record,
                 },
             )
         except BaseException:
@@ -3157,6 +3397,14 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     )
     mode.add_argument("--activate-run", help="Explicitly activate the executions in one run")
     mode.add_argument(
+        "--clear-stale-lease",
+        action="store_true",
+        help=(
+            "Preview whether a leftover write lease is safe to remove; with --execute, "
+            "remove it after confirmation"
+        ),
+    )
+    mode.add_argument(
         "--clean-stale-previews",
         action="store_true",
         help=(
@@ -3228,7 +3476,25 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             "ACTIVATE decisions for eligible single-version cohorts"
         ),
     )
+    strategy_choice = parser.add_mutually_exclusive_group()
+    for option, meaning in (("--only-strategy", "only these"), ("--exclude-strategy", "all but")):
+        strategy_choice.add_argument(
+            option,
+            action="append",
+            default=[],
+            metavar="NAME",
+            help=(
+                f"With --activate-single-version-cohorts: activate {meaning}; repeatable. "
+                "NAME is a strategy_id or LOTTERY|strategy_id|strategy_version"
+            ),
+        )
     args = parser.parse_args(argv)
+    if (args.only_strategy or args.exclude_strategy) and not args.activate_single_version_cohorts:
+        parser.error(
+            "--only-strategy and --exclude-strategy require --activate-single-version-cohorts"
+        )
+    if args.clear_stale_lease and args.check:
+        parser.error("--clear-stale-lease cannot be combined with --check")
     if args.clone_target is not None and args.check and args.source is not None:
         parser.error("--check --source checks the registered target; omit --clone-target")
     if args.allow_identical_overlap and args.source is None:
@@ -3264,6 +3530,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         or cohort_mode
         or bool(args.activate_run)
         or args.clean_stale_previews
+        or args.clear_stale_lease
     )
     if args.clone_target is not None and not clone_target_mode:
         parser.error("--clone-target requires a database operation")
@@ -3274,6 +3541,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         or args.activate_run
         or args.and_activate_single_version_cohorts
         or args.clean_stale_previews
+        or args.clear_stale_lease
     ):
         parser.error("--execute requires an activation mode or --clean-stale-previews")
     if bool(args.activate_run) != bool(args.lottery_type):
@@ -3328,7 +3596,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     plain_merge = (
         args.source is not None and not args.check and not args.and_activate_single_version_cohorts
     )
-    if plain_merge and not sys.stdin.isatty():
+    if (plain_merge or (args.clear_stale_lease and args.execute)) and not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     # Argument and terminal rejections above write nothing, so they run before
@@ -3336,6 +3604,29 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     freshness_status = check_main_freshness("msa_merge", argv)
     if freshness_status:
         return freshness_status
+    if args.clear_stale_lease:
+        try:
+            root = canonical_project_root()
+            if args.clone_target is None:
+                target = _registered_backfill_database()
+                directory = root / "data" / "databases"
+                locks = directory / "locks"
+                prefix = ""
+            else:
+                target = _validated_clone_target(args.clone_target, root)
+                directory = locks = target.parent
+                prefix = "clone-"
+            return _clear_stale_lease(
+                target,
+                locks / f"{target.name}.lease.json",
+                directory
+                / ("clone-merge-changelog.jsonl" if prefix else "MERGE_CHANGELOG.jsonl"),
+                directory / f"{prefix}lease-clearance-log.jsonl",
+                execute=args.execute,
+            )
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
     if args.check and args.source is not None and not args.and_activate_single_version_cohorts:
         try:
             if _is_repair_delta_source(args.source):
@@ -3377,6 +3668,9 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             return _activate_single_version_cohorts(
                 execute=args.execute,
                 clone_target=args.clone_target,
+                selection=_StrategySelection(
+                    tuple(args.only_strategy), tuple(args.exclude_strategy)
+                ),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)

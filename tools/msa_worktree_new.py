@@ -60,7 +60,7 @@ def _run_git(
     *,
     input_bytes: bytes | None = None,
     check: bool = True,
-    timeout: float = 180,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     command: list[GitArg] = ["git", "-c", "core.fsmonitor=false", *args]
     try:
@@ -431,7 +431,7 @@ def create_worktree(
 
         gitlinks = [entry for entry in tree if entry.mode == "160000"]
         if gitlinks:
-            _run_git(target, ["submodule", "update", "--init", "--recursive"], timeout=120)
+            _run_git(target, ["submodule", "update", "--init", "--recursive"])
 
         actual_head = _run_git(target, ["rev-parse", "HEAD"]).stdout.decode().strip()
         if actual_head != base_commit_text:

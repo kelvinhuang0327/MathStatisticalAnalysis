@@ -154,6 +154,31 @@ def test_clone_failure_falls_back_to_git_checkout(
     assert "WARN: clonefile failed" in capsys.readouterr().err
 
 
+def test_git_commands_have_no_fixed_timeout_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[float | None] = []
+
+    def record_run(
+        command: Sequence[str | bytes], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        timeout = kwargs.get("timeout")
+        assert timeout is None or isinstance(timeout, float)
+        calls.append(timeout)
+        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(msa_worktree_new.subprocess, "run", record_run)
+
+    run_git = cast(
+        Callable[..., subprocess.CompletedProcess[bytes]],
+        vars(msa_worktree_new)["_run_git"],
+    )
+    result = run_git(tmp_path, ["status"])
+
+    assert result.returncode == 0
+    assert calls == [None]
+
+
 def test_repairs_cloned_target_content_mismatch(tmp_path: Path) -> None:
     repo, base = _make_repo(tmp_path)
 

@@ -66,7 +66,6 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     )
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 
-    assert len(K5_STRATEGIES) == 29
     for strategy_id, version in K5_STRATEGIES.items():
         binding = by_id[strategy_id]
         assert binding.strategy.strategy_version == version

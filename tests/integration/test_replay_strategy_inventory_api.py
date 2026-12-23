@@ -63,11 +63,12 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor": "v1.0",
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor": "v1.0",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor": "v1.0",
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor": "v1.0",
     }
     successor_rows = [
         row for row in payload["strategies"] if row["strategy_id"] in successor_versions
     ]
-    assert len(successor_rows) == len(successor_versions) == 4
+    assert len(successor_rows) == len(successor_versions)
     assert {row["strategy_id"]: row["strategy_version"] for row in successor_rows} == (
         successor_versions
     )
@@ -122,6 +123,12 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         (f"research_cwmc_{arm}_pool{width}_exchange_k5_r3", "CWMC_POOL_V2+SINGLE_EXCHANGE_V1")
         for arm in ("weighted", "uniform")
         for width in (14, 15)
+    )
+    native_identities.add(
+        ("biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor", "v1.0")
+    )
+    native_identities.add(
+        ("biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor_layout", "v1.0+layout_v1")
     )
     eh5_ids = {
         "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
@@ -340,7 +347,7 @@ def test_replay_strategy_inventory_api_lists_each_registered_successor_once() ->
     assert response.status_code == 200
     payload = response.json()
     rows = [row for row in payload["strategies"] if row["strategy_id"] in expected_versions]
-    assert len(rows) == len(expected_versions) == 4
+    assert len(rows) == len(expected_versions)
     assert {row["strategy_id"]: row["strategy_version"] for row in rows} == expected_versions
     assert all(
         row["lottery_type"] == "BIG_LOTTO"

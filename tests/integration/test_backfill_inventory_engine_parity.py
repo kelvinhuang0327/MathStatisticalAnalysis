@@ -98,6 +98,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             "research_cwmc_weighted_pool10_front12_partition_k5_r4",
             "CWMC_FRONT12_PARTITION_V1",
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+            "v1.0",
+        ),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in _LAYOUT_IDENTITIES),
         (
             LotteryType.BIG_LOTTO,

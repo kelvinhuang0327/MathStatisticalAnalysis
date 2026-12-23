@@ -26,12 +26,23 @@ def _identity(
 
 
 def _assert_identity_records_match(
-    expected: Sequence[regen.InventoryIdentity], actual: Sequence[regen.InventoryIdentity]
+    expected: Sequence[regen.InventoryIdentity],
+    actual: Sequence[regen.InventoryIdentity],
+    *,
+    expected_executable_ids: set[str],
+    actual_executable_ids: set[str],
 ) -> None:
     duplicates = regen.duplicate_identity_keys(actual)
     assert not duplicates, f"duplicate strategy identities: {duplicates}"
     difference = regen.format_identity_diff(expected, actual)
     assert difference == "identity sets match", difference
+    missing_executable = expected_executable_ids - actual_executable_ids
+    extra_executable = actual_executable_ids - expected_executable_ids
+    assert not missing_executable and not extra_executable, (
+        "execution identity mismatch: "
+        f"missing executable={sorted(missing_executable)}, "
+        f"unexpected executable={sorted(extra_executable)}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -50,6 +61,8 @@ def test_identity_guard_rejects_each_registration_mutation(
     alpha = _identity("cnt1_synthetic_alpha")
     baseline = [alpha, _identity("cnt1_synthetic_beta")]
     actual = list(baseline)
+    expected_executable_ids = {row["strategy_id"] for row in baseline}
+    actual_executable_ids = set(expected_executable_ids)
     if mutation == "removed":
         actual.remove(alpha)
     elif mutation == "duplicate":
@@ -59,16 +72,25 @@ def test_identity_guard_rejects_each_registration_mutation(
     elif mutation == "fingerprint":
         actual[0] = _identity(alpha["strategy_id"], fingerprint="b" * 64)
     elif mutation == "unexecutable":
-        executable_expected = list(baseline)
-        executable_actual = [baseline[1]]
+        actual_executable_ids.remove(alpha["strategy_id"])
         with pytest.raises(AssertionError, match=expected_message):
-            _assert_identity_records_match(executable_expected, executable_actual)
+            _assert_identity_records_match(
+                baseline,
+                actual,
+                expected_executable_ids=expected_executable_ids,
+                actual_executable_ids=actual_executable_ids,
+            )
         return
     else:
         pytest.fail(f"unknown mutation {mutation}")
 
     with pytest.raises(AssertionError, match=expected_message):
-        _assert_identity_records_match(baseline, actual)
+        _assert_identity_records_match(
+            baseline,
+            actual,
+            expected_executable_ids=expected_executable_ids,
+            actual_executable_ids=actual_executable_ids,
+        )
 
 
 @pytest.mark.parametrize(

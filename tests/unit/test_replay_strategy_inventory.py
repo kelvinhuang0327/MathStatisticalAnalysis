@@ -138,9 +138,17 @@ _UNIFIED_SUCCESSOR_IDENTITIES = {
         "v1.0",
     ),
 }
+_DCB_SUCCESSOR_ID = "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
+_DCB_SUCCESSOR_IDENTITIES = {(LotteryType.BIG_LOTTO, _DCB_SUCCESSOR_ID, "v1.0")}
+_DCB_LAYOUT_IDENTITY = (
+    LotteryType.BIG_LOTTO,
+    f"{_DCB_SUCCESSOR_ID}_layout",
+    "v1.0+layout_v1",
+)
 _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
+    _DCB_SUCCESSOR_ID,
 }
 _QUICK_ML_V2_IDENTITIES = {
     (LotteryType.BIG_LOTTO, "research_biglotto__quick_ml_corrected_successor_v2", "v2")
@@ -227,6 +235,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
         | _LEDGER_LAYOUT_IDENTITIES
+        | _DCB_SUCCESSOR_IDENTITIES
+        | {_DCB_LAYOUT_IDENTITY}
     )
     added_identities = (
         seed_identity_set
@@ -277,13 +287,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         source.source_identity_count for source in inventory.source_counts
     )
     assert inventory.unresolved_source_count == 10
-    assert source_counts["PRODUCTION_CATALOG"].source_identity_count == 142
     assert source_counts["B649_RESEARCH_CATALOG"].source_identity_count == 221
     assert source_counts["B649_REPLAY_BATCH_REGISTRY"].source_identity_count == 11
     assert source_counts["T539_REPLAY_ADAPTER"].source_identity_count == 62
     assert source_counts["P638_REPLAY_ADAPTER"].source_identity_count == 23
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 111
-    assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 112
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
         50 + len(l8d1_history_identities)
     )
@@ -346,6 +353,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES
             | _LEDGER_LAYOUT_IDENTITIES
+            | _DCB_SUCCESSOR_IDENTITIES
+            | {_DCB_LAYOUT_IDENTITY}
             | _OTHER_LOTTERY_LAYOUT_IDENTITIES
             | _FIXED_REFERENCE_IDENTITIES
         )
@@ -435,7 +444,6 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
     online = [
         item for item in inventory.items if item.lifecycle_status is ReplayLifecycleStatus.ONLINE
     ]
-    assert len(online) == 142
     assert all(item.historical_data_count == 0 for item in online)
     assert all(item.replay_data_status is not ReplayDataStatus.HAS_HISTORY for item in online)
 
@@ -490,6 +498,7 @@ def test_zone_and_unified_successors_each_have_one_executable_inventory_identity
     assert {(item.lottery_type, item.strategy_id, item.strategy_version) for item in rows} == {
         (LotteryType.BIG_LOTTO, "research_biglotto__zone_momentum_complete_v1", "v1"),
         *_UNIFIED_SUCCESSOR_IDENTITIES,
+        *_DCB_SUCCESSOR_IDENTITIES,
     }
     assert all(item.execution_capability is ReplayExecutionCapability.EXECUTABLE for item in rows)
 

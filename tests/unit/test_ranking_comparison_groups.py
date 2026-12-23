@@ -232,6 +232,34 @@ def test_duplicate_strategy_rows_are_not_ranked_or_counted_in_group_holm() -> No
     assert unique_b["comparison_p_holm"] == 0.08
 
 
+def test_identical_duplicate_strategy_rows_keep_one_canonical_group_member() -> None:
+    duplicate_a = _row(
+        "duplicate", run_id="run-a", dataset_identity="dataset-a", predictive_gain_p_value=0.03
+    )
+    duplicate_b = _row(
+        "duplicate", run_id="run-b", dataset_identity="dataset-b", predictive_gain_p_value=0.03
+    )
+    other = _row("other", predictive_gain_p_value=0.04)
+    rows = [duplicate_b, other, duplicate_a]
+
+    annotate_comparison_groups(
+        rows,
+        {id(row): "evidence" for row in rows},
+        lottery_type="POWER_LOTTO",
+        window="RECENT_50",
+    )
+
+    assert duplicate_a["comparison_group_id"] is not None
+    assert duplicate_a["comparison_group_size"] == 2
+    assert duplicate_a["comparison_rank"] is not None
+    assert duplicate_b["comparison_group_id"] is None
+    assert duplicate_b["comparison_group_size"] == 1
+    assert duplicate_b["comparison_rank"] is None
+    assert duplicate_b["comparison_note"] == "DUPLICATE_STRATEGY"
+    assert duplicate_b["comparison_p_holm"] is None
+    assert other["comparison_group_id"] == duplicate_a["comparison_group_id"]
+
+
 def test_warmup_ids_do_not_split_a_group_and_missing_evidence_blocks_it() -> None:
     longer_warmup = _row(
         "longer-warmup",

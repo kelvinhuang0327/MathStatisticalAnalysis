@@ -14,6 +14,8 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeVar, cast
@@ -61,12 +63,69 @@ SCRATCH_INFRA_NAMES = {
     "msa-guard-attempts": "reserved run-guard attempt state",
 }
 DATABASE_SUFFIXES = (".sqlite3", ".sqlite", ".db", "-wal", "-journal")
+SCRATCH_INSPECTION_WORKERS = 8
+SALVAGE_PREVIEW_WORKERS = 8
+SALVAGE_PREVIEW_TIMEOUT_SECONDS = 120
+WORKTREE_DELETE_WORKERS = 16
+WORKTREE_DELETE_TIMEOUT_SECONDS = 120
+WORKTREE_STATE_TIMEOUT_SECONDS = 45
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 DecisionFor = Callable[[Path], msa_delete.Decision]
 PrivateSizeFor = Callable[[Path], int | None]
 JsonObject = dict[str, object]
 _Result = TypeVar("_Result")
+
+
+@dataclass(frozen=True)
+class _WorktreeContext:
+    records: tuple[tuple[Path, str | None], ...]
+    trees: tuple[Path, ...]
+    locked: dict[Path, str]
+    protections: msa_delete.ProtectionSnapshot
+    protected_paths: list[tuple[msa_delete.ProtectedPath, set[Path]]]
+    busy_branches: set[str]
+    roots: tuple[Path, ...]
+    aliases: dict[Path, set[Path]]
+    states_by_path: dict[str, msa_delete.Worktree]
+    states_by_target: dict[str, tuple[msa_delete.Worktree, ...]]
+    worktree_list: subprocess.CompletedProcess[str]
+    worktree_entries: list[dict[str, str]]
+    path_index: tuple[dict[Path, int], dict[Path, int]]
+    recent_conversation_paths: set[str]
+    recent_conversation_targets: set[str]
+    recent_conversation_error: str | None
+
+
+class _PreparedWorktreeDeleteManager(msa_delete.DeleteManager):
+    """Reuse one immutable worktree and protection snapshot for each target."""
+
+    def __init__(self, runtime: msa_delete.Runtime, context: _WorktreeContext) -> None:
+        super().__init__(runtime)
+        self.context = context
+        self._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+        self._batch_protections = context.protections  # pyright: ignore[reportPrivateUsage]
+        self._batch_snapshot_at = time.monotonic()  # pyright: ignore[reportPrivateUsage]
+        self._batch_worktree_list = context.worktree_list  # pyright: ignore[reportPrivateUsage]
+        self._batch_worktree_entries = context.worktree_entries  # pyright: ignore[reportPrivateUsage]
+        self._batch_path_index = context.path_index  # pyright: ignore[reportPrivateUsage]
+        self.recent_conversation_paths = context.recent_conversation_paths
+        self._recent_conversation_targets = context.recent_conversation_targets
+        self.recent_conversation_error = context.recent_conversation_error
+
+    def _collect_target_protections(  # pyright: ignore[reportPrivateUsage]
+        self, snapshot: msa_delete.ProtectionSnapshot, target: Path
+    ) -> None:
+        snapshot.worktrees = list(
+            self.context.states_by_target.get(os.path.normpath(str(target)), ())
+        )
+        snapshot.open_pr_branches = self.context.protections.open_pr_branches
+        snapshot.gh_error = self.context.protections.gh_error
+
+    def _worktree_states(  # pyright: ignore[reportPrivateUsage]
+        self, target: Path
+    ) -> list[msa_delete.Worktree]:
+        return list(self.context.states_by_target.get(os.path.normpath(str(target)), ()))
 
 
 def _run(argv: Sequence[str], *, cwd: Path, timeout: int = 180) -> subprocess.CompletedProcess[str]:
@@ -127,6 +186,262 @@ def _worktree_records(runner: Runner, root: Path) -> list[tuple[Path, str | None
     return msa_worktree_salvage.parse_worktree_records(os.fsencode(result.stdout))
 
 
+def _read_worktree_state(
+    runtime: msa_delete.Runtime, path: Path, head: str, branch: str | None
+) -> msa_delete.Worktree:
+    """Read status and upstream state with one bounded status call per worktree."""
+    args = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        "-C",
+        str(path),
+        "status",
+        "--porcelain",
+        "--branch",
+        "--untracked-files=all",
+        "--ignored=matching",
+    ]
+    if not path.exists():
+        return msa_delete.Worktree(path, head, branch, True, True, "worktree 路徑不存在")
+    try:
+        status = subprocess.run(
+            args,
+            cwd=path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=WORKTREE_STATE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return msa_delete.Worktree(
+            path,
+            head,
+            branch,
+            True,
+            True,
+            f"git status timed out after {WORKTREE_STATE_TIMEOUT_SECONDS} seconds",
+        )
+    except OSError as exc:
+        return msa_delete.Worktree(path, head, branch, True, True, str(exc))
+    if status.returncode != 0:
+        detail = status.stderr.strip() or status.stdout.strip() or "no details"
+        return msa_delete.Worktree(path, head, branch, True, True, detail)
+
+    status_lines = tuple(line for line in status.stdout.splitlines() if not line.startswith("## "))
+    dirty = any(not line.startswith("!! ") for line in status_lines)
+    ignored_artifacts = tuple(
+        line
+        for line in status_lines
+        if line.startswith("!! ") and not msa_delete._is_ignored_regenerable_cache_entry(  # pyright: ignore[reportPrivateUsage]
+            line, path
+        )
+    )
+    header = next((line[3:] for line in status.stdout.splitlines() if line.startswith("## ")), "")
+    upstream: str | None = None
+    tracking_gone = " [gone]" in header
+    if "..." in header:
+        upstream_part = header.partition("...")[2]
+        upstream = upstream_part.split(" [", maxsplit=1)[0].strip()
+    if upstream and not tracking_gone:
+        tracking = header.partition(" [")[2].rstrip("]")
+        ahead_match = re.search(r"(?:^|, )ahead (\d+)(?:,|$)", tracking)
+        if tracking and "ahead" in tracking and ahead_match is None:
+            return msa_delete.Worktree(
+                path,
+                head,
+                branch,
+                dirty,
+                True,
+                "無法解析 upstream ahead commit 數量",
+                ignored_artifacts,
+            )
+        unpushed = bool(ahead_match and int(ahead_match.group(1)) > 0)
+        push_error = None
+    else:
+        try:
+            remote = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "--no-optional-locks",
+                    "-C",
+                    str(path),
+                    "branch",
+                    "--remotes",
+                    "--contains",
+                    "HEAD",
+                ],
+                cwd=path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=WORKTREE_STATE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return msa_delete.Worktree(
+                path,
+                head,
+                branch,
+                dirty,
+                True,
+                f"git branch --remotes timed out after {WORKTREE_STATE_TIMEOUT_SECONDS} seconds",
+                ignored_artifacts,
+            )
+        except OSError as exc:
+            return msa_delete.Worktree(path, head, branch, dirty, True, str(exc), ignored_artifacts)
+        if remote.returncode != 0:
+            detail = remote.stderr.strip() or remote.stdout.strip() or "no details"
+            return msa_delete.Worktree(path, head, branch, dirty, True, detail, ignored_artifacts)
+        unpushed = not bool(remote.stdout.strip())
+        push_error = None
+    return msa_delete.Worktree(
+        path, head, branch, dirty, unpushed, push_error, ignored_artifacts
+    )
+
+
+def _build_worktree_context(
+    runtime: msa_delete.Runtime,
+    records: Sequence[tuple[Path, str | None]],
+    protected: msa_delete.ProtectionSnapshot,
+    *,
+    worker_count: int = WORKTREE_DELETE_WORKERS,
+) -> _WorktreeContext:
+    """Load expensive shared state once and bound independent worktree status reads."""
+    if worker_count < 1:
+        raise ValueError("worktree state worker count must be positive")
+    root = runtime.main_checkout or runtime.repo
+    record_tuple = tuple(records)
+    trees = tuple(path for path, _lock_reason in records)
+    locked = {path: reason for path, reason in records if reason is not None}
+    roots = msa_worktree_salvage.candidate_roots(runtime)
+    secondary = [path for path in trees if not _same_path(path, root)]
+    aliases = {path: msa_delete._path_aliases(path) for path in secondary}  # pyright: ignore[reportPrivateUsage]
+
+    seed = msa_delete.DeleteManager(runtime)
+    seed._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    worktree_entries = seed._worktree_entries()  # pyright: ignore[reportPrivateUsage]
+    worktree_list = seed._batch_worktree_list  # pyright: ignore[reportPrivateUsage]
+    if worktree_list is None:
+        raise RuntimeError("worktree list cache was not populated")
+    path_index = seed._batch_path_index  # pyright: ignore[reportPrivateUsage]
+    if path_index is None:
+        seed._protected_overlap(root, protected)  # pyright: ignore[reportPrivateUsage]
+        path_index = seed._batch_path_index  # pyright: ignore[reportPrivateUsage]
+    if path_index is None:
+        raise RuntimeError("protected path index was not populated")
+
+    shared = msa_delete.ProtectionSnapshot(
+        paths=protected.paths,
+        labels=protected.labels,
+        errors=list(protected.errors),
+    )
+    first_target = next(
+        (path for path in secondary if path not in locked),
+        secondary[0] if secondary else None,
+    )
+    if first_target is not None and not shared.errors:
+        seed._collect_target_protections(shared, first_target)  # pyright: ignore[reportPrivateUsage]
+    if not shared.worktrees:
+        shared.worktrees = []
+
+    entries_by_path = {
+        os.path.normpath(value["worktree"]): value
+        for value in worktree_entries
+        if isinstance(value.get("worktree"), str)
+    }
+    paths_to_read = [path for path in secondary if path not in locked]
+
+    def read(path: Path) -> msa_delete.Worktree:
+        entry = entries_by_path.get(os.path.normpath(str(path)), {})
+        raw_branch = entry.get("branch")
+        branch = raw_branch.removeprefix("refs/heads/") if raw_branch else None
+        return _read_worktree_state(runtime, path, entry.get("HEAD", ""), branch)
+
+    states: dict[str, msa_delete.Worktree] = {}
+    if paths_to_read:
+        with ThreadPoolExecutor(
+            max_workers=min(worker_count, len(paths_to_read)),
+            thread_name_prefix="msa-worktree-state",
+        ) as pool:
+            futures = {pool.submit(read, path): path for path in paths_to_read}
+            for completed, future in enumerate(as_completed(futures), start=1):
+                path = futures[future]
+                try:
+                    state = future.result()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    state = msa_delete.Worktree(
+                        path, "", None, True, True, f"worktree state check failed: {exc}"
+                    )
+                states[os.path.normpath(str(path))] = state
+                if completed == 1 or completed % 25 == 0 or completed == len(paths_to_read):
+                    print(
+                        f"msa_reclaim_plan: worktree states {completed}/{len(paths_to_read)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+    main_aliases = msa_delete._path_aliases(root)  # pyright: ignore[reportPrivateUsage]
+    aliases_for_records = {
+        path: aliases.get(path, msa_delete._path_aliases(path))  # pyright: ignore[reportPrivateUsage]
+        for path in trees
+    }
+    states_by_target: dict[str, tuple[msa_delete.Worktree, ...]] = {}
+    for target in trees:
+        target_aliases = aliases_for_records[target]
+        target_is_inside_main = any(
+            msa_delete._is_ancestor_or_same(main_alias, target_alias)  # pyright: ignore[reportPrivateUsage]
+            for main_alias in main_aliases
+            for target_alias in target_aliases
+        )
+        matched: list[msa_delete.Worktree] = []
+        for candidate in secondary:
+            candidate_aliases = aliases_for_records[candidate]
+            if _same_path(candidate, root) and target_is_inside_main:
+                continue
+            if any(
+                msa_delete._paths_overlap(left, right)  # pyright: ignore[reportPrivateUsage]
+                for left in target_aliases
+                for right in candidate_aliases
+            ):
+                state = states.get(os.path.normpath(str(candidate)))
+                if state is not None:
+                    matched.append(state)
+        states_by_target[os.path.normpath(str(target))] = tuple(matched)
+
+    recent_targets = {
+        str(Path(os.path.normpath(str(path))).expanduser().absolute()) for path in paths_to_read
+    }
+    try:
+        seed.prepare_recent_conversation_paths(recent_targets)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        seed.recent_conversation_error = str(exc)
+    return _WorktreeContext(
+        records=record_tuple,
+        trees=trees,
+        locked=locked,
+        protections=shared,
+        protected_paths=msa_delete.prepare_protected_paths(shared),
+        busy_branches=msa_worktree_salvage.busy_branches(root / ".task-data/_scratch"),
+        roots=roots,
+        aliases=aliases,
+        states_by_path=states,
+        states_by_target=states_by_target,
+        worktree_list=worktree_list,
+        worktree_entries=worktree_entries,
+        path_index=path_index,
+        recent_conversation_paths=set(seed.recent_conversation_paths),
+        recent_conversation_targets=set(seed._recent_conversation_targets),  # pyright: ignore[reportPrivateUsage]
+        recent_conversation_error=seed.recent_conversation_error,
+    )
+
+
 def _same_path(left: Path, right: Path) -> bool:
     return os.path.normcase(os.path.normpath(str(left))) == os.path.normcase(
         os.path.normpath(str(right))
@@ -156,6 +471,7 @@ def classify_worktrees(
     delete_preview: DecisionFor,
     salvage_preview: JsonObject,
     salvage_complete: bool = True,
+    salvage_errors: dict[str, str] | None = None,
     private_size: PrivateSizeFor = lambda _path: None,
 ) -> list[JsonObject]:
     """Return exactly one worktree category for each porcelain record."""
@@ -197,6 +513,9 @@ def classify_worktrees(
                     reason = decision.reason
                     if decision.allowed:
                         category = "DELETE_NOW"
+                    elif salvage_errors and os.path.normpath(str(path)) in salvage_errors:
+                        category = "ERROR"
+                        reason = f"{salvage_errors[os.path.normpath(str(path))]}; {reason}"
                     elif os.path.normpath(str(path)) in candidate_paths:
                         category = "SALVAGE_NOW"
                         reason = "salvage preview candidate; " + reason
@@ -246,6 +565,209 @@ def classify_worktrees(
             }
         )
     return items
+
+
+def _salvage_preview_parallel(
+    runtime: msa_delete.Runtime,
+    paths: Sequence[Path],
+    *,
+    context: _WorktreeContext,
+    worker_count: int = SALVAGE_PREVIEW_WORKERS,
+    timeout: int = SALVAGE_PREVIEW_TIMEOUT_SECONDS,
+) -> tuple[JsonObject, dict[str, str]]:
+    """Assess salvage targets concurrently while preserving per-target outcomes."""
+    if worker_count < 1 or timeout < 1:
+        raise ValueError("salvage preview limits must be positive")
+    requested = list(dict.fromkeys(paths))
+    if not requested:
+        return {"candidates": [], "kept": {}}, {}
+
+    root = runtime.main_checkout or runtime.repo
+    trees = list(context.trees)
+    locked = context.locked
+    if not trees:
+        raise RuntimeError("no worktrees")
+    protections = context.protections
+    if protections.errors or protections.gh_error:
+        raise RuntimeError(f"protection checks failed: {protections.errors} {protections.gh_error}")
+    protected_paths = context.protected_paths
+    busy = context.busy_branches
+    aliases = context.aliases
+    roots = context.roots
+
+    def assess(path: Path) -> tuple[JsonObject | None, list[str] | None]:
+        if path == root or not any(path.is_relative_to(candidate_root) for candidate_root in roots):
+            return None, None
+        if path not in trees or path not in aliases:
+            return None, ["worktree unavailable"]
+        if path in locked:
+            return None, [f"{msa_worktree_salvage.LOCKED_REASON_PREFIX}{locked[path]}"]
+        original = _PreparedWorktreeDeleteManager(runtime, context)
+        reviewer = msa_worktree_salvage.ReviewManager(runtime, protections)
+        reviewer.recent_conversation_paths = set(context.recent_conversation_paths)
+        reviewer._recent_conversation_targets = set(  # pyright: ignore[reportPrivateUsage]
+            context.recent_conversation_targets
+        )
+        reviewer.recent_conversation_error = context.recent_conversation_error
+        return msa_worktree_salvage.assess_worktree(
+            runtime,
+            path,
+            source=root,
+            trees=trees,
+            aliases=aliases,
+            protections=protections,
+            protected_paths=protected_paths,
+            busy=busy,
+            roots=roots,
+            original=original,
+            reviewer=reviewer,
+        )
+
+    candidates: list[JsonObject] = []
+    kept: JsonObject = {}
+    errors: dict[str, str] = {}
+    started_at: dict[object, float] = {}
+    last_reported = 0
+    with ThreadPoolExecutor(
+        max_workers=min(worker_count, len(requested)), thread_name_prefix="msa-salvage"
+    ) as pool:
+        futures = {pool.submit(assess, path): path for path in requested}
+        started_at.update({future: time.monotonic() for future in futures})
+        pending = set(futures)
+        completed = 0
+        while pending:
+            finished, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            now = time.monotonic()
+            for future in finished:
+                path = futures[future]
+                pending.remove(future)
+                try:
+                    candidate, reasons = future.result()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    errors[os.path.normpath(str(path))] = f"salvage target check failed: {exc}"
+                else:
+                    if reasons:
+                        kept[str(path)] = reasons
+                    if candidate is not None:
+                        candidates.append(
+                            {"path": candidate["path"], "size": candidate["size"]}
+                        )
+                completed += 1
+            for future in tuple(pending):
+                if now - started_at[future] >= timeout:
+                    path = futures[future]
+                    errors[os.path.normpath(str(path))] = (
+                        f"salvage target check timed out after {timeout} seconds"
+                    )
+                    pending.remove(future)
+                    completed += 1
+            if completed != last_reported and completed and (
+                completed == 1 or completed % 10 == 0 or completed == len(requested)
+            ):
+                print(
+                    f"msa_reclaim_plan: salvage targets {completed}/{len(requested)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_reported = completed
+    return {"candidates": candidates, "kept": kept}, errors
+
+
+def _worktree_delete_results(
+    records: Sequence[tuple[Path, str | None]],
+    *,
+    runtime: msa_delete.Runtime,
+    protected: msa_delete.ProtectionSnapshot,
+    delete_preview: DecisionFor,
+    worker_count: int = 1,
+) -> tuple[dict[str, msa_delete.Decision | Exception], list[Path]]:
+    """Cache deletion previews and select only blocked salvage candidates."""
+    if worker_count < 1:
+        raise ValueError("worktree delete worker count must be positive")
+    results: dict[str, msa_delete.Decision | Exception] = {}
+    if protected.errors or protected.gh_error:
+        return results, []
+
+    prepared = msa_delete.prepare_protected_paths(protected)
+    source = (runtime.main_checkout or runtime.repo).resolve()
+    roots = msa_worktree_salvage.candidate_roots(runtime)
+    eligible: list[Path] = []
+    for path, lock_reason in records:
+        if _same_path(path, source) or lock_reason is not None:
+            continue
+        if msa_delete.protected_overlap(path, protected, prepared) is not None:
+            continue
+        eligible.append(path)
+
+    def evaluate(path: Path) -> msa_delete.Decision | Exception:
+        try:
+            return delete_preview(path)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return exc
+
+    decisions: dict[str, msa_delete.Decision | Exception] = {}
+    if eligible:
+        with ThreadPoolExecutor(
+            max_workers=min(worker_count, len(eligible)), thread_name_prefix="msa-delete-preview"
+        ) as pool:
+            futures = {pool.submit(evaluate, path): path for path in eligible}
+            started_at = {future: time.monotonic() for future in futures}
+            pending = set(futures)
+            completed = 0
+            last_reported = 0
+            while pending:
+                finished, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                now = time.monotonic()
+                for future in finished:
+                    path = futures[future]
+                    pending.remove(future)
+                    try:
+                        decisions[os.path.normpath(str(path))] = future.result()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        decisions[os.path.normpath(str(path))] = exc
+                    completed += 1
+                for future in tuple(pending):
+                    if now - started_at[future] >= WORKTREE_DELETE_TIMEOUT_SECONDS:
+                        path = futures[future]
+                        decisions[os.path.normpath(str(path))] = TimeoutError(
+                            f"worktree delete preview timed out after "
+                            f"{WORKTREE_DELETE_TIMEOUT_SECONDS} seconds"
+                        )
+                        pending.remove(future)
+                        completed += 1
+                if completed != last_reported and completed and (
+                    completed == 1 or completed % 25 == 0 or completed == len(eligible)
+                ):
+                    print(
+                        f"msa_reclaim_plan: worktree delete previews {completed}/{len(eligible)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_reported = completed
+
+    salvage_targets: list[Path] = []
+    for path in eligible:
+        key = os.path.normpath(str(path))
+        decision = decisions[key]
+        if isinstance(decision, Exception):
+            results[key] = decision
+            continue
+        results[key] = decision
+        if not decision.allowed and any(path.is_relative_to(root) for root in roots):
+            salvage_targets.append(path)
+    return results, salvage_targets
+
+
+def _independent_worktree_delete_preview(
+    runtime: msa_delete.Runtime,
+    context: _WorktreeContext,
+) -> DecisionFor:
+    """Create isolated managers backed by one precomputed read-only worktree snapshot."""
+    def evaluate(path: Path) -> msa_delete.Decision:
+        manager = _PreparedWorktreeDeleteManager(runtime, context)
+        return manager.evaluate(str(path))
+
+    return evaluate
 
 
 def _private_size(path: Path) -> int | None:
@@ -619,6 +1141,34 @@ def classify_scratch(
         except OSError:
             continue
 
+    def inspect(path: Path) -> tuple[float | None, bool, int | None, str | None, str | None]:
+        try:
+            newest, has_database = _scratch_metadata(path)
+        except OSError as exc:
+            return None, False, None, None, f"cannot read directory metadata: {exc}"
+        size, size_error = _scratch_du(runner, path, root)
+        return newest, has_database, size, size_error, None
+
+    measurements: list[tuple[float | None, bool, int | None, str | None, str | None] | None] = [
+        None
+    ] * len(paths)
+    if paths:
+        worker_count = min(SCRATCH_INSPECTION_WORKERS, len(paths))
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="msa-scratch") as pool:
+            futures = {pool.submit(inspect, path): index for index, path in enumerate(paths)}
+            for completed, future in enumerate(as_completed(futures), start=1):
+                index = futures[future]
+                try:
+                    measurements[index] = future.result()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    measurements[index] = (None, False, None, None, str(exc))
+                if completed == 1 or completed % 25 == 0 or completed == len(paths):
+                    print(
+                        f"msa_reclaim_plan: scratch assessment {completed}/{len(paths)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
     claims, claim_error = _claim_data(runner, root, scratch_root, now_epoch=now_epoch)
     references, reference_error = _scratch_references(
         root, scratch_root, names, cutoff_epoch=now_epoch - 7 * 24 * 60 * 60
@@ -634,22 +1184,33 @@ def classify_scratch(
             global_failures.append({"source": source, "error": error})
 
     items: list[JsonObject] = []
-    for path in paths:
-        try:
-            newest, has_database = _scratch_metadata(path)
-        except OSError as exc:
+    for index, path in enumerate(paths):
+        measurement = measurements[index]
+        if measurement is None:
             items.append(
                 {
                     "path": str(path),
                     "category": "SCRATCH_UNKNOWN",
-                    "reason": f"cannot read directory metadata: {exc}",
+                    "reason": "scratch inspection did not return a result",
                     "logical_bytes": None,
                     "newest_mtime": None,
                     "task_code": None,
                 }
             )
             continue
-        size, size_error = _scratch_du(runner, path, root)
+        newest, has_database, size, size_error, metadata_error = measurement
+        if metadata_error is not None or newest is None:
+            items.append(
+                {
+                    "path": str(path),
+                    "category": "SCRATCH_UNKNOWN",
+                    "reason": metadata_error or "cannot read directory metadata",
+                    "logical_bytes": None,
+                    "newest_mtime": None,
+                    "task_code": None,
+                }
+            )
+            continue
         task_codes = sorted(claims.get(path.name.casefold(), []))
         reason: str
         category: str
@@ -963,7 +1524,7 @@ def build_plan(
     runner: Runner = _run,
     delete_preview: DecisionFor | None = None,
     protection_snapshot: msa_delete.ProtectionSnapshot | None = None,
-    salvage_preview: Callable[[msa_delete.Runtime], JsonObject] = msa_worktree_salvage.preview,
+    salvage_preview: Callable[[msa_delete.Runtime], JsonObject] | None = None,
     private_size: PrivateSizeFor = _private_size,
 ) -> tuple[JsonObject, int]:
     """Collect sources and assemble JSON-safe output; caller owns output writes."""
@@ -1092,7 +1653,11 @@ def build_plan(
 
         delete_manager = msa_delete.DeleteManager(runtime)
         delete_manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
-        protected = protection_snapshot or msa_delete.ProtectionSnapshot()
+        protected: msa_delete.ProtectionSnapshot = (
+            protection_snapshot
+            if protection_snapshot is not None
+            else msa_delete.ProtectionSnapshot()
+        )
         if protection_snapshot is None:
             try:
                 protected = timed("protection_snapshot", delete_manager._collect_protections)  # pyright: ignore[reportPrivateUsage]
@@ -1102,21 +1667,6 @@ def build_plan(
                 failures.append({"source": "protection_snapshot", "error": str(exc)})
                 protected.errors.append(str(exc))
 
-        salvage_data: JsonObject = {}
-        salvage_complete = False
-        if records:
-            try:
-                salvage_data = _object(
-                    timed("salvage_preview", lambda: salvage_preview(runtime)), "salvage preview"
-                )
-                salvage_complete = True
-                sources["salvage"] = {"status": "ok"}
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                failures.append({"source": "salvage_preview", "error": str(exc)})
-                sources["salvage"] = {"status": "failed"}
-        else:
-            sources["salvage"] = {"status": "not_run", "reason": "no worktrees listed"}
-
         def assess(path: Path) -> msa_delete.Decision:
             if protected.errors or protected.gh_error:
                 return msa_delete.Decision(
@@ -1124,15 +1674,99 @@ def build_plan(
                 )
             return delete_manager.evaluate(str(path))
 
+        context: _WorktreeContext | None = None
+        if delete_preview is None and records and not protected.errors and not protected.gh_error:
+            try:
+                context = timed(
+                    "worktree_context",
+                    lambda: _build_worktree_context(runtime, records, protected),
+                )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                failures.append({"source": "worktree_context", "error": str(exc)})
+                protected.errors.append(f"worktree context failed: {exc}")
+            else:
+                protected = context.protections
+        preview_for_target = (
+            _independent_worktree_delete_preview(runtime, context)
+            if delete_preview is None and context is not None
+            else delete_preview or assess
+        )
+        decision_cache: dict[str, msa_delete.Decision | Exception] = {}
+        salvage_targets: list[Path] = []
+        if records:
+            decision_cache, salvage_targets = timed(
+                "worktree_precheck",
+                lambda: _worktree_delete_results(
+                    records,
+                    runtime=runtime,
+                    protected=protected,
+                    delete_preview=preview_for_target,
+                    worker_count=(
+                        WORKTREE_DELETE_WORKERS if delete_preview is None else 1
+                    ),
+                ),
+            )
+
+        def cached_preview(path: Path) -> msa_delete.Decision:
+            cached = decision_cache.get(os.path.normpath(str(path)))
+            if isinstance(cached, msa_delete.Decision):
+                return cached
+            if isinstance(cached, Exception):
+                raise cached
+            return preview_for_target(path)
+
+        salvage_data: JsonObject = {}
+        salvage_errors: dict[str, str] = {}
+        salvage_complete = False
+        if records:
+            try:
+                if salvage_preview is None:
+                    if protected.errors or protected.gh_error or not salvage_targets:
+                        salvage_data = {"candidates": [], "kept": {}}
+                    elif context is None:
+                        salvage_data = _object(
+                            timed(
+                                "salvage_preview",
+                                lambda: msa_worktree_salvage.preview(runtime),
+                            ),
+                            "salvage preview",
+                        )
+                    else:
+                        salvage_data, salvage_errors = timed(
+                            "salvage_preview",
+                            lambda: _salvage_preview_parallel(
+                                runtime, salvage_targets, context=context
+                            ),
+                        )
+                else:
+                    salvage_data = _object(
+                        timed(
+                            "salvage_preview", lambda: salvage_preview(runtime)
+                        ),
+                        "salvage preview",
+                    )
+                salvage_complete = True
+                sources["salvage"] = {
+                    "status": "partial" if salvage_errors else "ok",
+                    "checked_count": len(salvage_targets),
+                    "error_count": len(salvage_errors),
+                }
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                failures.append({"source": "salvage_preview", "error": str(exc)})
+                sources["salvage"] = {"status": "failed"}
+        else:
+            sources["salvage"] = {"status": "not_run", "reason": "no worktrees listed"}
+
         worktree_items = timed(
             "worktree_assessment",
             lambda: classify_worktrees(
                 records,
                 main_checkout=root,
                 protected=protected,
-                delete_preview=delete_preview or assess,
+                delete_preview=cached_preview,
                 salvage_preview=salvage_data,
                 salvage_complete=salvage_complete,
+                salvage_errors=salvage_errors,
                 private_size=private_size,
             ),
         )

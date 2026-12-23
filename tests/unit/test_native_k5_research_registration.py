@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
@@ -130,8 +131,8 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
 
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
-    assert len(first) == 377
-    assert len(second) == 377
+    assert len(first) == 391
+    assert len(second) == 391
 
 
 def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
@@ -141,6 +142,8 @@ def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchan
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor_layout",
     }
+    # LGV1 adds fourteen variants; the frozen digest still covers every earlier binding.
+    new_ids |= {structural_strategy_id(sid) for sid in LEDGER_LAYOUT_PARENT_IDS}
     bindings, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
     )

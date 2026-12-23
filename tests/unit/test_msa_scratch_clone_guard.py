@@ -1798,7 +1798,7 @@ def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(
     assert sidecar.read_bytes() == original_record
     assert destination.exists()
 
-    release_code = guard._release_cli(destination, "task-code")  # pyright: ignore[reportPrivateUsage]
+    release_code = guard._release_cli(destination, "task-code", keep=True)  # pyright: ignore[reportPrivateUsage]
     output = capsys.readouterr()
     assert release_code == 0
     assert "RELEASED" in output.out
@@ -1807,6 +1807,7 @@ def test_persistent_clone_and_release_rejects_wrong_holder_without_deleting(
     record = json.loads(sidecar.read_text(encoding="utf-8"))
     assert record["released_at"].endswith("Z")
     assert destination.exists() and sidecar.exists()
+    assert "KEPT" not in output.out
 
 
 @pytest.mark.parametrize(
@@ -1843,3 +1844,346 @@ def test_lsof_requires_empty_streams_and_expected_exit_codes(
     )
     is_clear, _ = guard._lsof_clear(path)  # pyright: ignore[reportPrivateUsage]
     assert is_clear is expected
+
+
+_SOURCE_MTIME_NS = 1_600_000_000 * 10**9
+_LATER_MTIME_NS = 4_100_000_000 * 10**9
+
+
+class _ReleaseCase(NamedTuple):
+    source: Path
+    clone: Path
+    lock: Path
+    holder: Path
+
+
+def _clone_keeping_mtime(source: Path, destination: Path) -> None:
+    shutil.copy2(source, destination)  # clonefile also keeps the source mtime
+
+
+def _release_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ReleaseCase:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    os.utime(source, ns=(_SOURCE_MTIME_NS, _SOURCE_MTIME_NS))
+    _allow_space(monkeypatch, 4 * 1024**3)
+    clone = scratch_dir / "persistent.sqlite3"
+    guard._persistent_apfs_clone(  # pyright: ignore[reportPrivateUsage]
+        source, clone, holder="task-code", purpose=None, clone_file=_clone_keeping_mtime
+    )
+    return _ReleaseCase(
+        source,
+        clone,
+        Path(f"{clone}.writer.lock"),
+        guard._holder_sidecar(clone),  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def _lsof_says(opened: bool | None, detail: str | None = None) -> guard.LsofStatusChecker:
+    def check(
+        paths: Sequence[Path], _output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        return {path: (opened, detail) for path in paths}
+
+    return check
+
+
+def _source_state(source: Path) -> tuple[str, int, int]:
+    metadata = source.stat()
+    return _sha256(source), metadata.st_size, metadata.st_mtime_ns
+
+
+def _release(case: _ReleaseCase, checker: guard.LsofStatusChecker | None = None) -> int:
+    return guard._release_cli(  # pyright: ignore[reportPrivateUsage]
+        case.clone, "task-code", lsof_status_checker=checker or _lsof_says(False)
+    )
+
+
+def _assert_kept(case: _ReleaseCase, output: str, reason: str) -> None:
+    assert all(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
+    assert json.loads(case.holder.read_text(encoding="utf-8"))["released_at"].endswith("Z")
+    assert output.count("msa_delete.py") == 3
+    kept = [line for line in output.splitlines() if line.startswith("KEPT: ")]
+    assert len(kept) == 1 and reason in kept[0]
+
+
+def test_release_removes_only_the_three_files_of_an_unmodified_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    neighbour = case.clone.with_name("neighbour.sqlite3")
+    shutil.copy2(case.source, neighbour)
+    before = _source_state(case.source)
+    observed: list[tuple[tuple[Path, ...], Path]] = []
+
+    def record_probe(
+        paths: Sequence[Path], output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        observed.append((tuple(paths), output_dir))
+        return {path: (False, None) for path in paths}
+
+    assert _release(case, record_probe) == 0
+
+    assert not any(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
+    assert list(case.clone.parent.iterdir()) == [neighbour]
+    assert _source_state(case.source) == before
+    assert observed == [((case.clone, case.lock, case.holder), case.clone.parent)]
+    output = capsys.readouterr().out
+    assert "removed the unmodified clone" in output
+    assert "KEPT" not in output and "msa_delete" not in output
+
+
+def _write_row(case: _ReleaseCase) -> None:
+    case.clone.chmod(0o644)
+    with sqlite3.connect(case.clone) as connection:
+        connection.execute("INSERT INTO sample VALUES ('written after clone')")
+
+
+def _grow(case: _ReleaseCase) -> None:
+    case.clone.chmod(0o644)
+    with case.clone.open("ab") as stream:
+        stream.write(b"\0")
+    os.utime(case.clone, ns=(_SOURCE_MTIME_NS, _SOURCE_MTIME_NS))
+
+
+def _touch_later(case: _ReleaseCase) -> None:
+    os.utime(case.clone, ns=(_LATER_MTIME_NS, _LATER_MTIME_NS))
+
+
+def _add_sqlite_file(suffix: str) -> Callable[[_ReleaseCase], None]:
+    def add(case: _ReleaseCase) -> None:
+        Path(f"{case.clone}{suffix}").write_bytes(b"")
+
+    return add
+
+
+def _replace_lock(case: _ReleaseCase) -> None:
+    replacement = case.lock.with_name("replacement.lock")
+    replacement.write_bytes(b"")
+    os.replace(replacement, case.lock)
+
+
+def _turn_into_link(case: _ReleaseCase) -> None:
+    target = case.clone.with_name("target.sqlite3")
+    case.clone.rename(target)
+    case.clone.symlink_to(target)
+
+
+def _add_hard_link(case: _ReleaseCase) -> None:
+    os.link(case.clone, case.clone.with_name("second-name.sqlite3"))
+
+
+def _drop_lock_identity(case: _ReleaseCase) -> None:
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    del record["writer_lock_identity"]
+    case.holder.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_write_row, "differs from the recorded source version"),
+        (_grow, "differs from the recorded source version"),
+        (_touch_later, "modified after it was created"),
+        (_add_sqlite_file("-journal"), "SQLite -journal file"),
+        (_add_sqlite_file("-wal"), "SQLite -wal file"),
+        (_add_sqlite_file("-shm"), "SQLite -shm file"),
+        (_replace_lock, "writer lock was replaced"),
+        (_turn_into_link, "not a regular file"),
+        (_add_hard_link, "more than one hard link"),
+        (_drop_lock_identity, "no writer_lock_identity"),
+    ],
+    ids=[
+        "written",
+        "size",
+        "mtime-only",
+        "journal",
+        "wal",
+        "shm",
+        "lock-replaced",
+        "symlink",
+        "hard-link",
+        "record-field-missing",
+    ],
+)
+def test_release_keeps_a_clone_that_is_not_provably_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: Callable[[_ReleaseCase], None],
+    reason: str,
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    change(case)
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, reason)
+
+
+@pytest.mark.parametrize(
+    ("opened", "detail", "reason"),
+    [
+        (True, "4242", "is open in process 4242"),
+        (None, "lsof stderr", "could not check open files: lsof stderr"),
+    ],
+)
+def test_release_keeps_a_clone_that_is_open_or_cannot_be_checked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    opened: bool | None,
+    detail: str,
+    reason: str,
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+
+    assert _release(case, _lsof_says(opened, detail)) == 0
+
+    _assert_kept(case, capsys.readouterr().out, reason)
+
+
+def test_release_keeps_a_clone_whose_writer_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+
+    with case.lock.open("rb") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "writer lock is held")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [_touch_later, _add_sqlite_file("-journal"), _replace_lock, _add_hard_link],
+    ids=["mtime", "journal", "lock", "hard-link"],
+)
+def test_release_keeps_a_clone_that_changes_just_before_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: Callable[[_ReleaseCase], None],
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+
+    def change_during_probe(
+        paths: Sequence[Path], _output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        change(case)
+        return {path: (False, None) for path in paths}
+
+    assert _release(case, change_during_probe) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "changed while being checked")
+
+
+def test_release_keep_option_only_marks_the_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+
+    def unexpected_probe(
+        _paths: Sequence[Path], _output_dir: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        raise AssertionError("--keep must not probe")
+
+    monkeypatch.setattr(guard, "lsof_status", unexpected_probe)
+
+    code = guard.main(["release", "--clone", str(case.clone), "--holder", "task-code", "--keep"])
+
+    assert code == 0
+    assert case.clone.is_file() and case.lock.is_file() and case.holder.is_file()
+    output = capsys.readouterr().out
+    assert output.splitlines()[0] == "RELEASED; files were not deleted."
+    assert output.count("msa_delete.py") == 3 and "KEPT" not in output
+
+
+def test_second_release_never_removes_what_later_sits_at_the_same_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    assert _release(case) == 0
+
+    assert _release(case) == 2
+    assert "an earlier release may have removed it" in capsys.readouterr().err
+
+    shutil.copy2(case.source, case.clone)
+    assert _release(case) == 2
+    assert "holder record cannot be read" in capsys.readouterr().err
+    assert case.clone.read_bytes() == case.source.read_bytes()
+
+
+def test_release_never_removes_a_previously_released_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    assert _release(case, _lsof_says(True, "4242")) == 0
+    capsys.readouterr()
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "already released earlier")
+
+
+def test_release_reports_what_is_left_when_removal_fails_part_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    real_unlink = Path.unlink
+
+    def refuse_lock(path: Path, missing_ok: bool = False) -> None:
+        if path == case.lock:
+            raise PermissionError("refused")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse_lock)
+
+    assert _release(case) == 0
+
+    assert not case.clone.exists() and case.lock.exists() and case.holder.exists()
+    output = capsys.readouterr().out
+    assert "RELEASED; removal stopped part-way." in output
+    assert f"KEPT: could not remove {case.lock.name} (refused); already removed: " in output
+    assert output.count("msa_delete.py") == 3
+
+
+def test_release_refuses_an_invalid_holder_record_without_changing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    del record["source_change_counter"]
+    case.holder.write_text(json.dumps(record), encoding="utf-8")
+    original = case.holder.read_bytes()
+
+    assert _release(case) == 2
+
+    assert case.holder.read_bytes() == original
+    assert case.clone.is_file() and case.lock.is_file()
+
+
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="lsof is not installed")
+def test_release_with_real_lsof_keeps_an_open_clone_and_removes_a_closed_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    opened_case = _release_case(tmp_path / "opened", monkeypatch)
+    script = "import sys; f = open(sys.argv[1], 'rb'); print('ready', flush=True); sys.stdin.read()"
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", script, str(opened_case.clone)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as holder_process:
+        assert holder_process.stdout is not None and holder_process.stdin is not None
+        assert holder_process.stdout.readline() == "ready\n"
+        code = guard._release_cli(opened_case.clone, "task-code")  # pyright: ignore[reportPrivateUsage]
+        holder_process.stdin.close()
+
+    assert code == 0
+    _assert_kept(opened_case, capsys.readouterr().out, f"is open in process {holder_process.pid}")
+
+    closed_case = _release_case(tmp_path / "closed", monkeypatch)
+    assert guard._release_cli(closed_case.clone, "task-code") == 0  # pyright: ignore[reportPrivateUsage]
+    assert list(closed_case.clone.parent.iterdir()) == []

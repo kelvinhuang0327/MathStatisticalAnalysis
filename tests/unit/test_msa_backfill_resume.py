@@ -7,7 +7,6 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import time
 from dataclasses import asdict, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -358,9 +357,9 @@ def test_overlapping_manifest_without_cells_is_identity_checked_read_only(
     assert SQLiteBackfillStore(database, read_only=True).query()["total_count"] == 0
 
 
-@pytest.mark.parametrize("kill_after_seconds", (0.05, 1.7, 3.4, 5.1, 6.8))
-def test_sigkill_at_five_times_resumes_to_uninterrupted_database(
-    kill_after_seconds: float,
+@pytest.mark.parametrize("kill_after_cells", (1, 15, 30, 45, 59))
+def test_sigkill_at_five_progress_checkpoints_resumes_to_uninterrupted_database(
+    kill_after_cells: int,
     project_root: Path,
     tmp_path: Path,
 ) -> None:
@@ -369,27 +368,27 @@ def test_sigkill_at_five_times_resumes_to_uninterrupted_database(
     assert replay_backfill_cli.main(_cli_args(source, baseline)) == 2
     assert SQLiteBackfillStore(baseline, read_only=True).query()["total_count"] == 60
 
-    database = _output_database(project_root, f"sigkill-{kill_after_seconds:.2f}")
-    marker = tmp_path / f"started-{kill_after_seconds:.2f}.txt"
+    database = _output_database(project_root, f"sigkill-{kill_after_cells:02d}")
     project_root_literal = repr(str(project_root))
-    marker_literal = repr(str(marker))
     argv_literal = repr([*_resume_args(source, database, SOCIAL_STRATEGY), "--run"])
+    notify_read, notify_write = os.pipe()
+    release_read, release_write = os.pipe()
     script = f"""
-import time
+import os
 from pathlib import Path
 import lottolab.infrastructure.persistence.project_database_paths as project_paths
 project_paths.PROJECT_ROOT = Path({project_root_literal})
 from lottolab.application.use_cases.historical_replay_controller import HistoricalReplayController
 original = HistoricalReplayController.execute
-first = [True]
-def slow(self, request):
+calls = [0]
+def gate(self, request):
     result = original(self, request)
-    if first[0]:
-        Path({marker_literal}).write_text('started', encoding='utf-8')
-        first[0] = False
-    time.sleep(0.15)
+    calls[0] += 1
+    if calls[0] == {kill_after_cells}:
+        os.write({notify_write}, b'K')
+        os.read({release_read}, 1)
     return result
-HistoricalReplayController.execute = slow
+HistoricalReplayController.execute = gate
 import msa_backfill_resume
 raise SystemExit(msa_backfill_resume.main({argv_literal}))
 """
@@ -400,23 +399,29 @@ raise SystemExit(msa_backfill_resume.main({argv_literal}))
         ),
         "PYTHONUNBUFFERED": "1",
     }
-    process = subprocess.Popen(
-        [sys.executable, "-B", "-c", script],
-        cwd=repository_root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 30
-    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert marker.exists(), "replay did not reach a target cell before timeout"
-    time.sleep(kill_after_seconds)
-    assert process.poll() is None, "replay completed before the requested SIGKILL point"
-    process.send_signal(signal.SIGKILL)
-    process.communicate(timeout=15)
-    assert process.returncode == -signal.SIGKILL
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", script],
+            cwd=repository_root,
+            env=env,
+            pass_fds=(notify_write, release_read),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        os.close(notify_write)
+        notify_write = -1
+        os.close(release_read)
+        release_read = -1
+        reached_checkpoint = os.read(notify_read, 1)
+        assert reached_checkpoint == b"K", "replay exited before the requested cell checkpoint"
+        process.send_signal(signal.SIGKILL)
+        process.communicate()
+        assert process.returncode == -signal.SIGKILL
+    finally:
+        for file_descriptor in (notify_read, notify_write, release_read, release_write):
+            if file_descriptor >= 0:
+                os.close(file_descriptor)
 
     assert resume.main([*_resume_args(source, database, SOCIAL_STRATEGY), "--run"]) == 0
     assert _table_rows_without_time_columns(database) == _table_rows_without_time_columns(

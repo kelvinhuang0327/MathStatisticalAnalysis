@@ -2,7 +2,7 @@
 
 Win: some ticket hits three or more first-zone numbers, or one or two of them
 together with its zone number. The full proof is in
-``docs/research/p638-k10-k15-zone-ceilings-r1.md``; in short:
+``docs/certificates/p638-k10-k15-zone-ceilings-r1.md``; in short:
 
 1. By the zone and compression lemmas of ``p638_k7_k9_optimality_r1`` some best
    layout uses all eight zones and all 38 numbers.
@@ -261,7 +261,7 @@ def upper_bound(ticket_count: int, game: Game = POWER) -> Fraction:
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CERTIFICATE_PATH = (
-    REPO_ROOT / "docs/research/matrix-native-results/p638-k10-k15-zone-ceilings-r1.json"
+    REPO_ROOT / "docs/certificates/p638-k10-k15-zone-ceilings-r1.json"
 )
 CHECK_COMMAND: Final = (
     "PYTHONPATH=src python -m lottolab.research.p638_k10_k15_zone_ceilings_r1 --check"

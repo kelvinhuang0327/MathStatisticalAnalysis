@@ -1,7 +1,7 @@
 """Recompute the Power Lotto K=10..15 ceilings without the module that made them.
 
 Reads only the certificate. It shares the proof
-(``docs/research/p638-k10-k15-zone-ceilings-r1.md``) but no code, and takes a
+(``docs/certificates/p638-k10-k15-zone-ceilings-r1.md``) but no code, and takes a
 different route through each step: draw counts by complement, the pair floor by
 its Lagrangian dual, every value of ``Q`` instead of the smallest per ``t``, and
 the zones by ordered ticket quotas on numpy grids.
@@ -31,7 +31,7 @@ ZONES: Final = 8
 OUTCOMES: Final = ZONES * comb(NUMBERS, PICK)
 CERTIFICATE: Final = (
     Path(__file__).resolve().parents[1]
-    / "docs/research/matrix-native-results/p638-k10-k15-zone-ceilings-r1.json"
+    / "docs/certificates/p638-k10-k15-zone-ceilings-r1.json"
 )
 UNREACHED: Final = 1 << 60
 SCALE: Final = 60

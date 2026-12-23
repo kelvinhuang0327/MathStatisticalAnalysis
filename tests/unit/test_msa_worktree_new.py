@@ -418,6 +418,9 @@ def test_registers_cloned_files_once_and_first_status_reuses_it(
     (repo / "two.data").write_bytes(
         b"second content\n" + b"y" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
     )
+    old_mtime_ns = 1_600_000_000_000_000_000
+    for source in (repo / "one.data", repo / "two.data"):
+        os.utime(source, ns=(old_mtime_ns, old_mtime_ns))
     _git(repo, "add", "--", "one.data", "two.data")
     _git(repo, "commit", "-m", "filtered content")
     base = _git(repo, "rev-parse", "HEAD")

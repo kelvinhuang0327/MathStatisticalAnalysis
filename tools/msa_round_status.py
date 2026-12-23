@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 _START = re.compile(r"(?<![\w./-])msa_start[ \t]+")
+_START_OPTIONS = ("--goal", "--branch", "--output-root", "--pr", "--continue-of", "--check-only")
 _DATE_DIR = re.compile(r"(?:\d{8}|\d{4}-\d{2}-\d{2})")
 _CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
@@ -158,8 +159,25 @@ def _parse_invocations(prompt_text: str) -> list[dict[str, Any]]:
     for line_number, line in enumerate(prompt_text.splitlines(), start=1):
         matches = list(_START.finditer(line))
         for match in matches:
+            prefix = line[: match.start()].rstrip()
+            if prefix and not prefix.endswith((";", "|", "&&", "||")):
+                continue
             command = _command_text(line, match.end())
-            invocations.append(_parse_invocation(command, line_number))
+            try:
+                tokens = shlex.split(command, posix=True)
+            except ValueError:
+                continue
+            if len(tokens) < 2 or not any(
+                tokens[1] == option or tokens[1].startswith(option + "=")
+                for option in _START_OPTIONS
+            ):
+                continue
+            invocation = _parse_invocation(command, line_number)
+            code = invocation.get("code")
+            # Management forms such as `msa_start --finish CODE` have no
+            # task code at the first position and are not starts.
+            if isinstance(code, str) and _CODE.fullmatch(code):
+                invocations.append(invocation)
     return invocations
 
 
@@ -235,6 +253,126 @@ def _owner_records(scratch_root: Path, code: str) -> list[dict[str, Any]]:
             record["error"] = "owner.json code does not match its directory"
         records.append(record)
     return records
+
+
+def _completion_record(scratch_root: Path, code: str) -> dict[str, Any]:
+    """Read the single run-guard DONE marker for a code without changing it."""
+    try:
+        guard_dirs = sorted(scratch_root.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        return {
+            "status": "UNKNOWN",
+            "code": code,
+            "finished_at": None,
+            "outcome": None,
+            "reason": None,
+            "result": None,
+            "path": None,
+            "error": f"cannot scan run-guard records: {exc}",
+        }
+    done_paths: list[Path] = []
+    for guard_dir in guard_dirs:
+        if (
+            not guard_dir.name.startswith("run-guard-")
+            or not _date_folder(guard_dir.name.removeprefix("run-guard-"))
+            or guard_dir.is_symlink()
+            or not guard_dir.is_dir()
+        ):
+            continue
+        task_dir = guard_dir / code
+        if task_dir.is_symlink():
+            return {
+                "status": "UNKNOWN",
+                "code": code,
+                "finished_at": None,
+                "outcome": None,
+                "reason": None,
+                "result": None,
+                "path": str(task_dir / "DONE"),
+                "error": "task directory is a symlink",
+            }
+        if not task_dir.is_dir():
+            continue
+        marker = task_dir / "DONE"
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return {
+                "status": "UNKNOWN",
+                "code": code,
+                "finished_at": None,
+                "outcome": None,
+                "reason": None,
+                "result": None,
+                "path": str(marker),
+                "error": f"cannot inspect DONE record: {exc}",
+            }
+        done_paths.append(marker)
+    if not done_paths:
+        return {
+            "status": "NOT_FINISHED",
+            "code": code,
+            "finished_at": None,
+            "outcome": None,
+            "reason": "尚未結案 找不到 DONE 記錄",
+            "result": None,
+            "path": None,
+            "error": None,
+        }
+    if len(done_paths) != 1:
+        return {
+            "status": "UNKNOWN",
+            "code": code,
+            "finished_at": None,
+            "outcome": None,
+            "reason": None,
+            "result": None,
+            "path": None,
+            "error": f"multiple DONE records found ({len(done_paths)})",
+        }
+    marker = done_paths[0]
+    if marker.is_symlink() or not marker.is_file():
+        error = "DONE is not a regular file"
+    else:
+        try:
+            raw_record: Any = json.loads(
+                marker.read_bytes().decode("utf-8"), object_pairs_hook=_unique_json_object
+            )
+        except (OSError, UnicodeError, ValueError):
+            error = "DONE is unreadable or invalid"
+        else:
+            if not isinstance(raw_record, dict):
+                error = "DONE is not an object"
+            else:
+                record = cast(dict[str, Any], raw_record)
+                required = ("code", "finished_at", "outcome", "reason", "result")
+                if any(not isinstance(record.get(field), str) for field in required):
+                    error = "DONE is missing required string fields"
+                elif record["code"] != code:
+                    error = "DONE code does not match its directory"
+                else:
+                    return {
+                        "status": "DONE",
+                        "code": code,
+                        "finished_at": record["finished_at"],
+                        "outcome": record["outcome"],
+                        "reason": record["reason"],
+                        "result": record["result"],
+                        "path": str(marker),
+                        "error": None,
+                    }
+    return {
+        "status": "UNKNOWN",
+        "code": code,
+        "finished_at": None,
+        "outcome": None,
+        "reason": None,
+        "result": None,
+        "path": str(marker),
+        "error": error,
+    }
 
 
 def _output_root_identity(value: Any, scratch_root: Path) -> tuple[str, str] | None:
@@ -1149,6 +1287,19 @@ def analyze_prompt(
         claim = _claim_evidence(invocation, owners, scratch_root)
         invocation["owners"] = owners
         invocation["output_folders"] = outputs
+        if isinstance(code, str):
+            invocation["completion"] = _completion_record(scratch_root, code)
+        else:
+            invocation["completion"] = {
+                "status": "UNKNOWN",
+                "code": None,
+                "finished_at": None,
+                "outcome": None,
+                "reason": None,
+                "result": None,
+                "path": None,
+                "error": "task code is invalid",
+            }
         invocation["gh"] = gh
         invocation["status"], invocation["reasons"] = _status_for(
             invocation, owners, outputs, gh, claim["status"]
@@ -1301,8 +1452,8 @@ def _field_values(invocations: list[dict[str, Any]], key: str) -> Any:
 def render_markdown(results: list[dict[str, Any]]) -> str:
     rows = [
         "| Prompt | Code | Goal | Branch | PR requested | Continue of | Status | Claim | "
-        "Evidence | Owners | Outputs / status | GH PRs | Reasons |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "Evidence | Owners | Outputs / status | Completion | GH PRs | Reasons |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for result in results:
         invocations = result["invocations"]
@@ -1350,6 +1501,7 @@ def render_markdown(results: list[dict[str, Any]]) -> str:
             },
             owners,
             outputs,
+            [invocation.get("completion") for invocation in invocations],
             gh_results,
             result["reasons"],
         ]
@@ -1375,6 +1527,13 @@ def _compact_result(result: dict[str, Any]) -> dict[str, Any]:
         "code": code,
         "claim": result.get("claim_status"),
         "evidence": {"status": result.get("evidence_status"), "items": evidence},
+        "completion": (
+            invocations[0].get("completion")
+            if len(invocations) == 1
+            else [item.get("completion") for item in invocations]
+            if invocations
+            else None
+        ),
         "reason": reasons,
     }
 

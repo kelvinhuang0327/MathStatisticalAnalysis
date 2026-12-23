@@ -443,6 +443,109 @@ def test_multiple_formal_calls_are_ambiguous_and_fields_are_parsed(tmp_path: Pat
     assert report_rows[2].split(" | ")[6] == "AMBIGUOUS"
 
 
+@pytest.mark.parametrize(
+    ("body", "expected_codes"),
+    [
+        ("msa_start --finish finished-task --result 12 --outcome COMPLETED", []),
+        ("msa_start --release released-task", []),
+        ("msa_start --attempt-summary --days 7", []),
+        (
+            "This explanation mentions msa_start in prose and describes how it works.",
+            [],
+        ),
+        ("msa_start is the documented name of the command.", []),
+        (
+            "msa_start first-task --goal one\nmsa_start second-task --goal two",
+            ["first-task", "second-task"],
+        ),
+    ],
+)
+def test_only_formal_start_invocations_count_as_work(
+    tmp_path: Path, body: str, expected_codes: list[str]
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    prompt = write_prompt(round_dir, "invocation-kinds.txt", body)
+
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert [item["code"] for item in result["invocations"]] == expected_codes
+    if len(expected_codes) == 2:
+        assert result["status"] == "AMBIGUOUS"
+        assert result["reasons"] == ["multiple formal msa_start calls found (2)"]
+
+
+def test_done_record_is_exposed_in_markdown_json_and_compact(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "finished-task"
+    owner_path = add_owner(scratch, "20261216", code)
+    done_path = owner_path.parent / "DONE"
+    done = {
+        "code": code,
+        "finished_at": "2026-12-16T19:20:00+08:00",
+        "outcome": "PARTIAL",
+        "reason": "follow-up remains",
+        "result": "/.task-data/_scratch/finished/result.txt",
+    }
+    done_path.write_text(json.dumps(done), encoding="utf-8")
+    prompt = write_prompt(round_dir, "finished.txt", f"msa_start {code} --goal fixture-goal")
+
+    result = status.analyze_prompt(prompt, scratch)
+    completion = result["invocations"][0]["completion"]
+
+    assert completion == {"status": "DONE", **done, "path": str(done_path), "error": None}
+    assert "follow-up remains" in status.render_markdown([result])
+    assert _private_helper("_compact_result")(result)["completion"] == completion
+
+
+def test_missing_and_invalid_done_records_are_distinguished(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    missing_code = "not-finished"
+    add_owner(scratch, "20261216", missing_code)
+    invalid_code = "invalid-done"
+    invalid_owner = add_owner(scratch, "20261216", invalid_code)
+    (invalid_owner.parent / "DONE").write_text("{broken", encoding="utf-8")
+    missing_prompt = write_prompt(
+        round_dir, "missing.txt", f"msa_start {missing_code} --goal fixture-goal"
+    )
+    invalid_prompt = write_prompt(
+        round_dir, "invalid.txt", f"msa_start {invalid_code} --goal fixture-goal"
+    )
+
+    missing = status.analyze_prompt(missing_prompt, scratch)["invocations"][0]["completion"]
+    invalid = status.analyze_prompt(invalid_prompt, scratch)["invocations"][0]["completion"]
+
+    assert missing["status"] == "NOT_FINISHED"
+    assert missing["reason"] == "尚未結案 找不到 DONE 記錄"
+    assert invalid["status"] == "UNKNOWN"
+    assert invalid["error"] == "DONE is unreadable or invalid"
+
+
+def test_done_record_does_not_follow_symlinks(tmp_path: Path) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "linked-done"
+    owner = add_owner(scratch, "20261216", code)
+    external = tmp_path / "external-done"
+    external.write_text(
+        json.dumps(
+            {
+                "code": code,
+                "finished_at": "2026-12-16T19:20:00+08:00",
+                "outcome": "COMPLETED",
+                "reason": "external",
+                "result": "123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (owner.parent / "DONE").symlink_to(external)
+    prompt = write_prompt(round_dir, "linked.txt", f"msa_start {code} --goal fixture-goal")
+
+    completion = status.analyze_prompt(prompt, scratch)["invocations"][0]["completion"]
+
+    assert completion["status"] == "UNKNOWN"
+    assert completion["error"] == "DONE is not a regular file"
+
+
 def test_output_without_status_is_present_with_an_explanation(tmp_path: Path) -> None:
     scratch, round_dir = scratch_tree(tmp_path)
     (scratch / "unknown-status-20261216").mkdir()
@@ -984,7 +1087,8 @@ def test_explicit_evidence_is_pinned_and_unknown_scope_is_not_failure(
     compact = json.loads(capsys.readouterr().out)
 
     assert exit_code == 0
-    assert set(compact[0]) == {"code", "claim", "evidence", "reason"}
+    assert set(compact[0]) == {"code", "claim", "evidence", "completion", "reason"}
+    assert compact[0]["completion"]["status"] == "NOT_FINISHED"
     assert compact[0]["code"] == "impact-code"
     assert compact[0]["evidence"]["status"] == "UNKNOWN"
     assert compact[0]["evidence"]["items"][0]["artifact_status"] == "UNKNOWN_SCOPE"

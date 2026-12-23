@@ -1232,8 +1232,27 @@ def _status_for(
         ambiguous = True
     prs = gh.get("prs", [])
     if len(prs) > 1:
-        reasons.append(f"multiple matching PRs found ({len(prs)})")
-        ambiguous = True
+        completion = invocation.get("completion")
+        completion_record = cast(dict[str, Any], completion) if isinstance(completion, dict) else {}
+        result = completion_record.get("result")
+        completion_is_done = completion_record.get("status") == "DONE"
+        result_number = result.removeprefix("#") if isinstance(result, str) else ""
+        branch = invocation.get("branch")
+        selected_prs = [
+            pr
+            for pr in prs
+            if completion_is_done
+            and result_number.isdecimal()
+            and str(pr.get("number")) == result_number
+            and (not isinstance(branch, str) or pr.get("branch") == branch)
+        ]
+        if len(selected_prs) == 1:
+            prs = selected_prs
+            gh["selected_pr"] = selected_prs[0]
+            gh["selection_basis"] = "DONE.result"
+        else:
+            reasons.append(f"multiple matching PRs found ({len(prs)})")
+            ambiguous = True
     if prs and invocation.get("branch") and prs[0].get("branch") != invocation["branch"]:
         reasons.append("PR head branch does not match the prompt branch")
         ambiguous = True
@@ -1482,6 +1501,8 @@ def render_markdown(results: list[dict[str, Any]]) -> str:
                 "code": invocation.get("code"),
                 "check": invocation["gh"].get("status"),
                 "prs": invocation["gh"].get("prs", []),
+                "selected_pr": invocation["gh"].get("selected_pr"),
+                "selection_basis": invocation["gh"].get("selection_basis"),
                 "error": invocation["gh"].get("error"),
             }
             for invocation in invocations

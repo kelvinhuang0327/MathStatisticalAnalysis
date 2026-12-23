@@ -639,6 +639,51 @@ def test_merged_pr_without_acceptance_does_not_prove_validation(
     assert result["invocations"][0]["evidence_status"] == "UNKNOWN"
 
 
+def test_done_result_selects_matching_pr_when_branch_has_multiple_merged_prs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    code = "follow-up-merged"
+    owner = add_owner(scratch, "20261216", code)
+    (owner.parent / "DONE").write_text(
+        json.dumps(
+            {
+                "code": code,
+                "finished_at": "2026-12-16T19:20:00+08:00",
+                "outcome": "COMPLETED",
+                "reason": "completed",
+                "result": "#123",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prompt = write_prompt(
+        round_dir,
+        "multiple-prs.txt",
+        f"msa_start {code} --goal fixture-goal --branch codex/fixture",
+    )
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args[:3] == ["gh", "pr", "list"]
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            '[{"number":122,"state":"MERGED","isDraft":false,"headRefName":"codex/fixture"},'
+            '{"number":123,"state":"MERGED","isDraft":false,"headRefName":"codex/fixture"}]',
+            "",
+        )
+
+    monkeypatch.setattr(status.subprocess, "run", fake_run)
+
+    result = status.analyze_prompt(prompt, scratch, check_gh=True)
+    invocation = result["invocations"][0]
+
+    assert invocation["status"] == "PR_MERGED"
+    assert len(invocation["gh"]["prs"]) == 2
+    assert invocation["gh"]["selected_pr"]["number"] == 123
+    assert invocation["gh"]["selection_basis"] == "DONE.result"
+
+
 def test_report_output_is_confined_to_scratch(tmp_path: Path) -> None:
     scratch, _ = scratch_tree(tmp_path)
     safe = scratch / "report.md"

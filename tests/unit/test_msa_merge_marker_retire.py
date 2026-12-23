@@ -424,3 +424,42 @@ def test_report_can_live_under_scratch_when_top_level_is_marker_free(case: Case)
         "owner-decision.csv",
         "summary.md",
     }
+
+
+def test_unknown_private_size_is_not_reported_as_releasable(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = case.scratch / "unknown-size"
+    folder.mkdir()
+    (folder / "payload").write_bytes(b"data")
+
+    def unsupported_private_size(_path: Path) -> int:
+        raise OSError("unsupported platform")
+
+    monkeypatch.setattr(retire, "private_size_for_path", unsupported_private_size)
+
+    size, _latest = retire.measure(folder)
+    assert size is None
+
+    results = [
+        retire.Result(
+            folder / retire.PENDING,
+            retire.PROVEN,
+            runs=1,
+            found=1,
+        )
+    ]
+    output = case.scratch / "report-unknown"
+    output.mkdir()
+    retire.report(case.scratch, results, output, 1)
+
+    summary = (output / "summary.md").read_text(encoding="utf-8")
+    assert "全部標記均已證明且私有大小可量測的資料夾 0 個" in summary
+    assert "另有 1 個全部標記均已證明但私有大小未知的資料夾" in summary
+    assert "## 私有大小未知 (未列入可解除標記清單)" in summary
+    eligible = summary.split("## 全部標記均已證明的資料夾", 1)[1].split(
+        "## 私有大小未知 (", 1
+    )[0]
+    unknown = summary.split("## 私有大小未知 (", 1)[1]
+    assert "unknown-size" not in eligible
+    assert "unknown-size" in unknown

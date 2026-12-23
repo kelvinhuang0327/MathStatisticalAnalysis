@@ -555,10 +555,10 @@ def restore(scratch: Path, proof: Path, *, execute: bool) -> None:
             rename_exclusive(directory, EVIDENCE, PENDING)
 
 
-def measure(folder: Path) -> tuple[int, float]:
+def measure(folder: Path) -> tuple[int | None, float]:
     """Latest descendant mtime, private bytes counted once per inode within a folder."""
     latest = folder.lstat().st_mtime
-    size = 0
+    size: int | None = 0
     seen: set[tuple[int, int]] = set()
     for directory, dirs, files in os.walk(folder, onerror=fail_scan):
         for name in (*dirs, *files):
@@ -568,7 +568,13 @@ def measure(folder: Path) -> tuple[int, float]:
             key = info.st_dev, info.st_ino
             if stat.S_ISREG(info.st_mode) and key not in seen:
                 seen.add(key)
-                size += private_size_for_path(file)
+                try:
+                    measured = private_size_for_path(file)
+                except OSError:
+                    size = None
+                else:
+                    if size is not None:
+                        size += measured
     return size, latest
 
 
@@ -586,7 +592,7 @@ def report(
     results: list[Result],
     output: Path,
     now: float,
-    measure_folder: Callable[[Path], tuple[int, float]] = measure,
+    measure_folder: Callable[[Path], tuple[int | None, float]] = measure,
 ) -> None:
     try:
         relative_output = output.relative_to(scratch)
@@ -599,8 +605,9 @@ def report(
         groups[scratch / item.marker.relative_to(scratch).parts[0]].append(item)
     if scratch / relative_output.parts[0] in groups:
         raise Refused("report directory is inside a folder containing markers")
-    decisions: list[tuple[int, Path, str, str, str, int | None, int | None]] = []
+    decisions: list[tuple[int | str, Path, str, str, str, int | None, int | None]] = []
     eligible: list[tuple[Path, int]] = []
+    unknown_size: list[Path] = []
     mixed = 0
     for folder, group in groups.items():
         kinds = {item.category for item in group}
@@ -609,13 +616,16 @@ def report(
         if ABSENT not in kinds:
             if kinds == {PROVEN}:
                 size, _latest = measure_folder(folder)
-                eligible.append((folder, size))
+                if size is None:
+                    unknown_size.append(folder)
+                else:
+                    eligible.append((folder, size))
             continue
         size, latest = measure_folder(folder)
         if now - latest > 7 * 86400:
             decisions.append(
                 (
-                    size,
+                    size if size is not None else "",
                     folder,
                     datetime.fromtimestamp(latest, UTC).isoformat(),
                     " | ".join(sorted(kinds)),
@@ -689,8 +699,10 @@ def report(
         "",
         *(f"- {key} {counts[key]}" for key in (PROVEN, PARTLY, ABSENT, UNKNOWN)),
         "",
-        f"全部標記均已證明的資料夾 {len(eligible)} 個。私有大小 {private:,} bytes "
+        f"全部標記均已證明且私有大小可量測的資料夾 {len(eligible)} 個。私有大小 {private:,} bytes "
         f" ({private / 2**30:.3f} GiB)。這是可解除標記的上限。其他刪除條件仍須另查。",
+        f"另有 {len(unknown_size)} 個全部標記均已證明但私有大小未知的資料夾, "
+        "未列入可解除標記清單或私有大小合計。",
         "改名不回收空間。此預覽未改名。",
         "",
         f"owner-decision.csv 列出含 NOT_IN_FORMAL 標記且最後異動超過 7 天的 "
@@ -713,6 +725,10 @@ def report(
         "## 全部標記均已證明的資料夾",
         "",
         *(f"- {folder} ({size:,} bytes)" for folder, size in eligible),
+        "",
+        "## 私有大小未知 (未列入可解除標記清單)",
+        "",
+        *(f"- {folder}" for folder in unknown_size),
     ]
     with (output / "summary.md").open("x", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")

@@ -271,27 +271,27 @@ def test_synthetic_proven_optimum_counts_use_generic_shortcut(
     )
 
 
-def test_power_k9_with_upper_bound_runs_each_requested_seed(
+def test_power_k10_with_upper_bound_runs_each_requested_seed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    proof = layout_win_probability("POWER_LOTTO", 9)
+    proof = layout_win_probability("POWER_LOTTO", 10)
     assert proof.ceiling_kind == "UPPER_BOUND"
     assert proof.best_known is not None and proof.ceiling is not None
     assert proof.best_known < proof.ceiling
     calls: list[int] = []
-    tickets = tuple(((1, 2, 3, 4, 5, 6), 1) for _ in range(9))
+    tickets = tuple(((1, 2, 3, 4, 5, 6), 1) for _ in range(10))
     probability = exact_power_success(tickets)
 
     def search_spy(
         ticket_count: int, *, seed: int, max_evaluations: int
     ) -> SearchResult[PowerTicket]:
         calls.append(seed)
-        assert ticket_count == 9
+        assert ticket_count == 10
         assert max_evaluations == 17
         return SearchResult(tickets, probability, probability, 5)
 
     monkeypatch.setattr(tool, "search_power", search_spy)
-    result = tool.run("POWER_LOTTO", 9, seeds=2, max_evaluations=17)
+    result = tool.run("POWER_LOTTO", 10, seeds=2, max_evaluations=17)
     assert calls == [0, 1]
     assert result["stop_reason"] == "SEARCH_COMPLETED"
     assert result["seeds_completed"] == 2

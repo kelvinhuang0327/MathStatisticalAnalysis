@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -182,12 +183,22 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         for spec in native_source_specs()
     }
     assert ledger_identities <= exposed
+    ledger_layout_identities = {
+        (LotteryType.BIG_LOTTO, strategy_id, version)
+        for lottery, strategy_id, version in engine
+        if lottery is LotteryType.BIG_LOTTO
+        and strategy_id.removesuffix("_layout") in LEDGER_LAYOUT_PARENT_IDS
+        and strategy_id.endswith("_layout")
+    }
+    assert len(ledger_layout_identities) == 14
+    assert ledger_layout_identities <= exposed
     assert len(exposed) == (
         211
         + len(expected_new_identities)
         + len(other_lottery_layouts)
         + len(fixed_layout_references)
         + len(ledger_identities)
+        + len(ledger_layout_identities)
     )
     assert (
         len(
@@ -196,6 +207,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             - other_lottery_layouts
             - fixed_layout_references
             - ledger_identities
+            - ledger_layout_identities
         )
         == 211
     )

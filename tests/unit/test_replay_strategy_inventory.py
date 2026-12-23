@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -143,6 +144,21 @@ _FIXED_REFERENCE_IDENTITIES = {
     for binding in fixed_best_known_layout_reference_bindings(lottery)
 }
 
+# LGV1: best-layout variants of fourteen listed parents above ten tickets. The
+# last three parents are catalog adapters; the first eleven are ledger extracts.
+_LEDGER_LAYOUT_PARENT_VERSIONS = {
+    **{spec.strategy_id: spec.strategy_version for spec in ledger_specs()},
+    **{strategy_id: "v0.1" for strategy_id in LEDGER_LAYOUT_PARENT_IDS[-3:]},
+}
+_LEDGER_LAYOUT_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        f"{strategy_id}_layout",
+        f"{_LEDGER_LAYOUT_PARENT_VERSIONS[strategy_id]}+layout_v1",
+    )
+    for strategy_id in LEDGER_LAYOUT_PARENT_IDS
+}
+
 
 def _catalog_bound_count() -> int:
     # Frozen ledgers and native producers, minus the ledgers that are not causal.
@@ -229,6 +245,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _DISJOINT_REPAIR_IDENTITIES
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
+        | _LEDGER_LAYOUT_IDENTITIES
     )
     native_identity_count = len(native_identities)
     added_identities = (
@@ -257,7 +274,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + 2 * len(_COVERAGE_IDENTITIES)
         + len(_RANK30_EXCHANGE_IDENTITIES)
         + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
+        + len(_LEDGER_LAYOUT_IDENTITIES)
     )
+    assert len(_LEDGER_LAYOUT_IDENTITIES) == 14
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
     assert len(_FIXED_REFERENCE_IDENTITIES) == 10
     assert len(eh5_identities) == 5
@@ -287,7 +306,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         _version_fingerprint_snapshot_sha256(
             inventory,
-                _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities,
+            _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities | _LEDGER_LAYOUT_IDENTITIES,
         )
         == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
@@ -390,6 +409,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _DISJOINT_REPAIR_IDENTITIES
             | _LAYOUT_IDENTITIES
             | _QUICK_ML_V2_IDENTITIES
+            | _LEDGER_LAYOUT_IDENTITIES
             | _OTHER_LOTTERY_LAYOUT_IDENTITIES
             | _FIXED_REFERENCE_IDENTITIES
         )

@@ -66,7 +66,10 @@ watch(
 )
 
 function percent(value: number): string {
-  return (value * 100).toFixed(3) + '%'
+  const formatted = (value * 100).toFixed(3)
+  // A bound just below 1 must not read as certainty.
+  if (value < 1 && formatted === '100.000') return '大於 99.999%'
+  return formatted + '%'
 }
 
 function points(value: number, isPositiveGap = false): string {

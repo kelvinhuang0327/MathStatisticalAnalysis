@@ -102,6 +102,35 @@ it('accepts the exact 539 K9 proven optimum and labels it as optimal', async () 
   wrapper.unmount()
 })
 
+it('shows the current 539 K17 layout against the new certified ceiling', async () => {
+  const bestFraction = '14978/15561'
+  const ceilingFraction = '573635/575757'
+  const bestValue = fractionValue(bestFraction)
+  const ceilingValue = fractionValue(ceilingFraction)
+  const response = body({
+    lottery: 'DAILY_539',
+    ticket_count: 17,
+    best_known_probability: bestFraction,
+    best_known_value: bestValue,
+    ceiling_probability: ceilingFraction,
+    ceiling_value: ceilingValue,
+    gap_value: ceilingValue - bestValue,
+  })
+  expect(isLayoutWinProbabilityResponse(response, 'DAILY_539', 17)).toBe(true)
+
+  const wrapper = renderWithResponse('DAILY_539', 17, response)
+  await wrapper.get('[data-testid="layout-gap-load"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="layout-gap-best"]').text()).toBe(
+    (bestValue * 100).toFixed(3) + '%',
+  )
+  expect(wrapper.get('[data-testid="layout-gap-ceiling"]').text()).toBe(
+    (ceilingValue * 100).toFixed(3) + '%',
+  )
+  expect(wrapper.get('[data-testid="layout-gap-facts"]').text()).toContain('理論上限（尚未證明最佳）')
+  wrapper.unmount()
+})
+
 it('shows the POWER K10 theoretical upper bound and positive exact gap', async () => {
   const bestFraction = '18738271/22085448'
   const ceilingFraction = '4919975/5521362'
@@ -165,6 +194,24 @@ it('shows a tiny positive exact gap below the display precision', async () => {
   await wrapper.get('[data-testid="layout-gap-load"]').trigger('click')
   await flushPromises()
   expect(wrapper.get('[data-testid="layout-gap-value"]').text()).toBe('到理論上限最多還能提高 小於 0.001 個百分點')
+  wrapper.unmount()
+})
+
+it('does not round a ceiling just below 1 up to 100%', async () => {
+  const ceilingValue = fractionValue('575756/575757')
+  const response = body({
+    lottery: 'DAILY_539',
+    ticket_count: 18,
+    best_known_probability: '1/2',
+    best_known_value: 0.5,
+    ceiling_probability: '575756/575757',
+    ceiling_value: ceilingValue,
+    gap_value: ceilingValue - 0.5,
+  })
+  const wrapper = renderWithResponse('DAILY_539', 18, response)
+  await wrapper.get('[data-testid="layout-gap-load"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="layout-gap-ceiling"]').text()).toBe('大於 99.999%')
   wrapper.unmount()
 })
 

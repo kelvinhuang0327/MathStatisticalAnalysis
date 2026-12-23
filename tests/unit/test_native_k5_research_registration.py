@@ -134,8 +134,17 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
     fixed_layout_ids = fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
-    assert len(first) == 388 + len(fixed_layout_ids)
-    assert len(second) == 388 + len(fixed_layout_ids)
+    dcb_successor_ids = {
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor_layout",
+    }
+    first_ids = {binding.strategy.strategy_id for binding in first}
+    second_ids = {binding.strategy.strategy_id for binding in second}
+    assert dcb_successor_ids <= first_ids
+    assert dcb_successor_ids <= second_ids
+    expected_count = 388 + len(fixed_layout_ids) + len(dcb_successor_ids)
+    assert len(first) == expected_count
+    assert len(second) == expected_count
 
 
 def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:

@@ -32,11 +32,11 @@ from lottolab.application.layout_win_probability import (
     LayoutLottery,
     layout_ceiling,
 )
-from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_probability,
 )
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
 DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
@@ -122,7 +122,7 @@ def _best(
     if lottery == "BIG_LOTTO":
         return _big_lotto_best(ticket_count)
     if lottery == "DAILY_539":
-        daily = best_known_t539(ticket_count)
+        daily = current_best_t539(ticket_count)
         if daily is None:
             raise LookupError(f"no 539 layout for {ticket_count} tickets")
         return (

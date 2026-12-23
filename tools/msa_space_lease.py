@@ -15,17 +15,19 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 if __package__:
+    from . import msa_run_guard  # pyright: ignore[reportPrivateUsage]
     from .msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
     )
 else:
+    import msa_run_guard  # type: ignore[no-redef]  # pyright: ignore[reportPrivateUsage]
     from msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
@@ -48,6 +50,8 @@ GIB = 1024**3
 HEAVY_MIN_GIB = 3.0
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 _MAX_LEASE_BYTES = sys.maxsize
+IDLE_TIMEOUT_MINUTES = 30
+MAX_HEAVY_LEASES = 2
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -87,6 +91,21 @@ class ReservationDecision:
     max_heavy: int
     allowed: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class LeaseParticipation:
+    counted: bool
+    basis: str
+    state: str
+    evidence: Path | None = None
+
+
+@dataclass(frozen=True)
+class GuardSnapshot:
+    current_root: Path
+    roots: tuple[Path, ...]
+    continued_codes: frozenset[str] | None
 
 
 class _AllocationSize(int):
@@ -632,14 +651,10 @@ def _read_preview_snapshot(root: Path) -> list[Lease]:
     return leases
 
 
-def _lease_states(leases: list[Lease], now: dt.datetime) -> list[tuple[Lease, str]]:
-    return [(lease, _state(lease, now)) for lease in leases]
-
-
 def _print_preview(
     code: str,
     decision: ReservationDecision,
-    states: list[tuple[Lease, str]],
+    states: list[tuple[Lease, LeaseParticipation]],
     duplicate: bool,
     usage_by_lease: dict[int, tuple[int, int]] | None = None,
 ) -> None:
@@ -664,8 +679,9 @@ def _print_preview(
                 f"LEASE_USAGE {lease['code']} need_gib={lease['need_gib']}"
                 f"{_lease_usage_suffix(lease, usage_by_lease)}"
             )
-        if state in {"EXPIRED", "PID_GONE"}:
-            print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state}")
+        if state.basis in {"EXPIRED", "PID_GONE"}:
+            print(f"MANUAL_CONFIRMATION_REQUIRED {lease['code']} state={state.basis}")
+    _print_ignored(states)
 
 
 def _state(lease: Lease, now: dt.datetime) -> str:
@@ -680,6 +696,221 @@ def _state(lease: Lease, now: dt.datetime) -> str:
         except PermissionError:
             pass
     return "ACTIVE"
+
+
+def _guard_snapshot(now: dt.datetime) -> GuardSnapshot:
+    scratch_root = DEFAULT_ROOT.parent
+    roots: list[Path] = []
+    for days_ago in range(7):
+        day = now.date() - dt.timedelta(days=days_ago)
+        roots.extend(
+            (
+                scratch_root / f"run-guard-{day:%Y%m%d}",
+                scratch_root / f"run-guard-{day:%Y-%m-%d}",
+            )
+        )
+    current_root = scratch_root / f"run-guard-{now:%Y%m%d}"
+    try:
+        owner_paths, unknown_path = msa_run_guard._continuation_owner_paths(  # pyright: ignore[reportPrivateUsage]
+            roots
+        )
+        if unknown_path is not None:
+            return GuardSnapshot(current_root, tuple(roots), None)
+        continued_codes: set[str] = set()
+        for owner_path in owner_paths:
+            if msa_run_guard._entry_is_released(  # pyright: ignore[reportPrivateUsage]
+                owner_path, roots
+            ):
+                continue
+            owner = msa_run_guard._read_owner(owner_path)  # pyright: ignore[reportPrivateUsage]
+            code = owner.get("continued_from")
+            if code is None:
+                continue
+            if not isinstance(code, str) or not code:
+                return GuardSnapshot(current_root, tuple(roots), None)
+            continued_codes.add(code)
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return GuardSnapshot(current_root, tuple(roots), None)
+    return GuardSnapshot(current_root, tuple(roots), frozenset(continued_codes))
+
+
+def _read_check_activity(root: Path, code: str) -> tuple[dt.datetime | None, bool]:
+    path = root / f".msa-check-{code}.activity"
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    if not stat.S_ISREG(metadata.st_mode):
+        return None, True
+    try:
+        loaded: object = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, RecursionError):
+        return None, True
+    if not isinstance(loaded, dict):
+        return None, True
+    record = cast(dict[str, object], loaded)
+    if record.get("code") != code:
+        return None, True
+    checked_at = record.get("checked_at")
+    if not isinstance(checked_at, str):
+        return None, True
+    try:
+        parsed = dt.datetime.fromisoformat(checked_at)
+    except (OverflowError, ValueError):
+        return None, True
+    if parsed.utcoffset() is None:
+        return None, True
+    return parsed, False
+
+
+def _write_check_activity(root: Path, code: str, now: dt.datetime) -> None:
+    path = root / f".msa-check-{code}.activity"
+    record = {"code": code, "checked_at": now.isoformat()}
+    payload = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".msa-check-{code}.", suffix=".tmp", dir=root
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        with suppress(FileNotFoundError):
+            temporary_path.unlink()
+
+
+def _claim_activity_basis(
+    claim_path: Path, current_root: Path, now: dt.datetime
+) -> tuple[str, Path | None]:
+    try:
+        owner = msa_run_guard._read_owner(claim_path)  # pyright: ignore[reportPrivateUsage]
+        if not owner:
+            return "UNKNOWN", None
+        latest = msa_run_guard._owner_created_epoch(  # pyright: ignore[reportPrivateUsage]
+            owner, claim_path
+        )
+        output_path = msa_run_guard._output_path_for_owner(  # pyright: ignore[reportPrivateUsage]
+            owner, current_root
+        )
+        if output_path is not None:
+            output_time, overflow = msa_run_guard._output_activity(  # pyright: ignore[reportPrivateUsage]
+                output_path
+            )
+            if overflow:
+                return "RECENT", claim_path
+            if output_time is not None:
+                latest = max(latest, output_time)
+        if now.timestamp() - latest < IDLE_TIMEOUT_MINUTES * 60:
+            return "RECENT", claim_path
+
+        branch = owner.get("branch")
+        if branch is not None and not isinstance(branch, str):
+            return "UNKNOWN", claim_path
+        if isinstance(branch, str) and branch:
+            worktree_time = msa_run_guard._worktree_activity(  # pyright: ignore[reportPrivateUsage]
+                branch, now.timestamp()
+            )
+            if (
+                worktree_time is not None
+                and now.timestamp() - worktree_time < IDLE_TIMEOUT_MINUTES * 60
+            ):
+                return "RECENT", claim_path
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return "UNKNOWN", claim_path
+    return "IDLE", claim_path
+
+
+def _lease_participation(
+    lease: Lease,
+    now: dt.datetime,
+    root: Path,
+    snapshot: GuardSnapshot,
+) -> LeaseParticipation:
+    legacy_state = _state(lease, now)
+    if legacy_state == "EXPIRED":
+        return LeaseParticipation(False, "EXPIRED", legacy_state)
+
+    code = lease["code"]
+    if snapshot.continued_codes is None:
+        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
+    if code in snapshot.continued_codes:
+        return LeaseParticipation(False, "CONTINUED", "IGNORED")
+
+    try:
+        claim_paths = msa_run_guard._active_identifier_paths(  # pyright: ignore[reportPrivateUsage]
+            code, list(snapshot.roots)
+        )
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
+    try:
+        done_flags = [
+            msa_run_guard._entry_is_done(  # pyright: ignore[reportPrivateUsage]
+                path, list(snapshot.roots)
+            )
+            for path in claim_paths
+        ]
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
+    if any(done_flags):
+        if all(done_flags):
+            return LeaseParticipation(False, "DONE", "IGNORED", claim_paths[0])
+        return LeaseParticipation(True, "GUARD_AMBIGUOUS", legacy_state)
+
+    checked_at, check_error = _read_check_activity(root, code)
+    if check_error:
+        return LeaseParticipation(True, "CHECK_RECORD_UNREADABLE", legacy_state)
+    if checked_at is not None and now - checked_at < dt.timedelta(minutes=IDLE_TIMEOUT_MINUTES):
+        return LeaseParticipation(True, "RECENT_CHECK", "ACTIVE")
+    if lease["pid"] is not None and legacy_state == "ACTIVE":
+        return LeaseParticipation(True, "PID_ALIVE", "ACTIVE")
+    if not claim_paths:
+        if legacy_state == "PID_GONE":
+            return LeaseParticipation(False, "PID_GONE", legacy_state)
+        return LeaseParticipation(True, "CLAIM_NOT_FOUND", "ACTIVE")
+
+    active_evidence: Path | None = None
+    for claim_path in claim_paths:
+        activity, evidence = _claim_activity_basis(claim_path, snapshot.current_root, now)
+        if activity == "UNKNOWN":
+            return LeaseParticipation(True, "GUARD_ACTIVITY_UNKNOWN", "ACTIVE", evidence)
+        if activity == "RECENT":
+            active_evidence = claim_path
+    if active_evidence is not None:
+        return LeaseParticipation(True, "RECENT_RUN_ACTIVITY", "ACTIVE", active_evidence)
+    if legacy_state == "PID_GONE":
+        return LeaseParticipation(False, "PID_GONE", legacy_state)
+    return LeaseParticipation(False, "IDLE_TIMEOUT_30M", "IGNORED", claim_paths[0])
+
+
+def _lease_states(
+    leases: list[Lease], now: dt.datetime, root: Path
+) -> list[tuple[Lease, LeaseParticipation]]:
+    if not leases:
+        return []
+    snapshot = _guard_snapshot(now)
+    return [(lease, _lease_participation(lease, now, root, snapshot)) for lease in leases]
+
+
+def _print_ignored(states: list[tuple[Lease, LeaseParticipation]]) -> None:
+    for lease, participation in states:
+        if participation.counted:
+            continue
+        evidence = f" evidence={participation.evidence}" if participation.evidence else ""
+        print(
+            f"IGNORED {lease['code']} need_gib={lease['need_gib']} "
+            f"basis={participation.basis}{evidence}"
+        )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -719,9 +950,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "preview":
             leases = _read_preview_snapshot(root)
             now = _now_taipei()
-            states = _lease_states(leases, now)
+            states = _lease_states(leases, now, root)
             duplicate = any(lease["code"] == args.code for lease in leases)
-            active = [lease for lease, state in states if state == "ACTIVE"]
+            active = [lease for lease, state in states if state.counted]
             usage_by_lease = {
                 id(lease): _lease_usage(lease) for lease, _ in states if lease.get("paths")
             }
@@ -765,15 +996,28 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
             leases = _read_leases(root)
-            now = dt.datetime.now(TAIPEI)
+            now = _now_taipei()
             if args.command == "status":
-                for lease in leases:
+                states = _lease_states(leases, now, root)
+                for lease, participation in states:
+                    state = (
+                        participation.state
+                        if participation.counted or participation.basis in {"EXPIRED", "PID_GONE"}
+                        else "IGNORED"
+                    )
                     print(
-                        f"{_state(lease, now)} {lease['code']} "
+                        f"{state} {lease['code']} "
                         f"need_gib={lease['need_gib']} pid={lease['pid']} "
                         f"expires_at={lease['expires_at']}"
                         f"{_lease_usage_suffix(lease)}"
                     )
+                    if not participation.counted:
+                        evidence = (
+                            f" evidence={participation.evidence}"
+                            if participation.evidence
+                            else ""
+                        )
+                        print(f"IGNORED {lease['code']} basis={participation.basis}{evidence}")
                 return 0
 
             if args.command == "check":
@@ -781,6 +1025,38 @@ def main(argv: list[str] | None = None) -> int:
                 if target is None:
                     print(f"NOT_FOUND {args.code}")
                     return 2
+                before_states = _lease_states(leases, now, root)
+                before_participation = next(
+                    participation
+                    for lease, participation in before_states
+                    if lease["code"] == args.code
+                )
+                terminal_stop = before_participation.basis in {"EXPIRED", "DONE", "CONTINUED"}
+                if terminal_stop:
+                    print(
+                        f"LEASE_NOT_COUNTED code={args.code} "
+                        f"basis={before_participation.basis}"
+                    )
+                heartbeat_error: OSError | None = None
+                if not terminal_stop:
+                    try:
+                        _write_check_activity(root, args.code, now)
+                    except OSError as exc:
+                        heartbeat_error = exc
+                states = _lease_states(leases, now, root)
+                if heartbeat_error is not None:
+                    states = [
+                        (
+                            lease,
+                            LeaseParticipation(True, "CHECK_WRITE_FAILED", "ACTIVE")
+                            if lease["code"] == args.code
+                            else participation,
+                        )
+                        for lease, participation in states
+                    ]
+                    print(f"CHECK_ACTIVITY_ERROR code={args.code} detail={heartbeat_error}")
+                elif before_participation.basis in {"IDLE_TIMEOUT_30M", "PID_GONE"}:
+                    print(f"REACTIVATED {args.code} basis=RECENT_CHECK")
                 clone_paths = _find_apfs_clone_paths(target.get("paths", []))
                 used_bytes, fallback_files = _lease_usage(target)
                 used_gib = used_bytes / GIB
@@ -788,12 +1064,33 @@ def main(argv: list[str] | None = None) -> int:
                 available_gib = available_bytes / GIB
                 overrun = used_gib > target["need_gib"]
                 low_space = available_gib < args.floor_gib
+                active = [lease for lease, participation in states if participation.counted]
+                capacity = _reservation_decision(active, available_bytes, 0, MAX_HEAVY_LEASES + 1)
+                active_heavy_count = sum(
+                    lease["need_gib"] >= HEAVY_MIN_GIB for lease in active
+                )
+                capacity_overrun = capacity.remaining_bytes is None or capacity.remaining_bytes < 0
+                too_many_heavy = active_heavy_count > MAX_HEAVY_LEASES
                 print(
                     f"CHECK {args.code} USED_BYTES={used_bytes} USED_GIB={used_gib:.3f} "
                     f"NEED_GIB={target['need_gib']:.3f} "
                     f"AVAILABLE_BYTES={available_bytes} AVAILABLE_GIB={available_gib:.3f} "
                     f"FLOOR_GIB={args.floor_gib:.3f} FALLBACK_FILES={fallback_files}"
                 )
+                if capacity_overrun or too_many_heavy:
+                    reason = (
+                        "INSUFFICIENT_SPACE_AND_MAX_PARALLEL"
+                        if capacity_overrun and too_many_heavy
+                        else "INSUFFICIENT_SPACE"
+                        if capacity_overrun
+                        else "MAX_PARALLEL"
+                    )
+                    print(
+                        f"REACTIVATION_BLOCKED code={args.code} reason={reason} "
+                        f"available_gib={available_gib:.3f} "
+                        f"reserved_gib={capacity.reserved_gib:.3f} "
+                        f"active_heavy={active_heavy_count} max_heavy={MAX_HEAVY_LEASES}"
+                    )
                 for clone_path in clone_paths:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
@@ -804,7 +1101,16 @@ def main(argv: list[str] | None = None) -> int:
                         f"LOW_SPACE available_gib={available_gib:.3f} "
                         f"floor_gib={args.floor_gib:.3f}"
                     )
-                return 5 if overrun or low_space else 0
+                return (
+                    5
+                    if overrun
+                    or low_space
+                    or capacity_overrun
+                    or too_many_heavy
+                    or terminal_stop
+                    or heartbeat_error is not None
+                    else 0
+                )
 
             if (root / f"{args.code}.json").exists():
                 print(f"DUPLICATE {args.code}")
@@ -815,8 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
                 return _APFS_CLONE_EXIT
-            states = _lease_states(leases, now)
-            active = [lease for lease, state in states if state == "ACTIVE"]
+            states = _lease_states(leases, now, root)
+            active = [lease for lease, state in states if state.counted]
             decision = _reservation_decision(
                 active, _read_available_bytes(), args.need_gib, args.max_heavy
             )
@@ -833,6 +1139,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"ACTIVE {lease['code']} need_gib={lease['need_gib']} "
                         f"used_gib={_lease_used_gib(lease):.3f} expires_at={lease['expires_at']}"
                     )
+                _print_ignored(states)
                 return 4
             lease: Lease = {
                 "code": args.code,
@@ -854,6 +1161,7 @@ def main(argv: list[str] | None = None) -> int:
                 json.dump(lease, output, ensure_ascii=False)
                 output.write("\n")
             print(f"ACQUIRED {args.code} need_gib={args.need_gib}")
+            _print_ignored(states)
             return 0
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)

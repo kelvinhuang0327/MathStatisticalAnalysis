@@ -48,6 +48,15 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
         "tools/msa_promote.py",
         "tools/msa_main_freshness.py",
     ),
+    "msa_backfill_resume": (
+        "tools/msa_backfill_resume.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_merge_marker_retire": (
+        "tools/msa_merge_marker_retire.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_space_snapshot.py",
+    ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 
@@ -93,8 +102,10 @@ def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         )
     if tool_name == "msa_delete":
         return "--execute" in args and "--files-only-preview" not in args
-    if tool_name == "msa_backup_retention":
+    if tool_name in {"msa_backup_retention", "msa_merge_marker_retire"}:
         return "--execute" in args
+    if tool_name == "msa_backfill_resume":
+        return "--run" in args
     if tool_name == "msa_promote":
         required = ("--strategy", "--registration-date", "--source", "--tickets")
         return "--print-outcome-hash" not in args and all(
@@ -139,25 +150,24 @@ def check_official_tool_version(
     if tool_checkout == official_checkout:
         return 0
 
-    try:
-        incorporated = _version_git(
-            ["merge-base", "--is-ancestor", ORIGIN_MAIN, "HEAD"], tool_checkout
-        )
-        if incorporated.returncode == 0:
-            return 0
-        if incorporated.returncode != 1:
-            detail = incorporated.stderr.strip() or f"git exited {incorporated.returncode}"
-            raise ValueError(detail)
+    official_paths = OFFICIAL_TOOL_PATHS[tool_name]
+    if tool_name == "msa_merge" and "--clean-stale-previews" in action_args and not writes:
+        # This read-only mode only inspects preview files. Keep its freshness check
+        # to the CLI and checker it actually runs so unrelated merge dependencies
+        # do not block or slow down a preview.
+        official_paths = ("tools/msa_merge.py", "tools/msa_main_freshness.py")
 
+    try:
         compared = _version_git(
             [
                 "diff",
                 "--quiet",
+                "--merge-base",
                 "--no-ext-diff",
                 "HEAD",
                 ORIGIN_MAIN,
                 "--",
-                *OFFICIAL_TOOL_PATHS[tool_name],
+                *official_paths,
             ],
             tool_checkout,
         )
@@ -173,6 +183,11 @@ def check_official_tool_version(
         return 0
 
     if compared.returncode == 0:
+        return 0
+
+    if tool_name == "msa_merge" and "--clean-stale-previews" in action_args and not writes:
+        # Listing stale preview files has no write path. It may run with an older
+        # merge dependency so the operator can inspect leftovers before updating.
         return 0
 
     command = _tool_version_command(official_checkout, tool_name, action_args)

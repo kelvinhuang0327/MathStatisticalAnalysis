@@ -8,7 +8,9 @@ from itertools import combinations, pairwise
 from typing import Protocol, cast
 
 from lottolab.application.biglotto_best_layout import validate_big_lotto_tickets
-from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.biglotto_selection_layout import BigLottoSelectionLayout
+from lottolab.application.biglotto_wide_marginal_coverage import WeightedPool10K5
+from lottolab.application.historical_replay_adapters import binding_from_implementation
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw, ReplayTicket
 
@@ -219,18 +221,8 @@ class FrontTwoPartitionK5:
     min_history = MIN_HISTORY
 
     def __init__(self) -> None:
-        bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
-        parent_binding = next(
-            (
-                binding
-                for binding in bindings
-                if binding.strategy.strategy_id == PARENT_ID
-            ),
-            None,
-        )
-        if parent_binding is None:
-            raise ValueError(f"native parent layout {PARENT_ID!r} is unavailable")
-        self._parent = cast(_ParentLayout, parent_binding.implementation)
+        parent_binding = binding_from_implementation(WeightedPool10K5())
+        self._parent = cast(_ParentLayout, BigLottoSelectionLayout(parent_binding))
         if self._parent.strategy_id != PARENT_ID:
             raise ValueError("parent implementation has a different strategy ID")
         self.min_history = self._parent.min_history
@@ -238,10 +230,19 @@ class FrontTwoPartitionK5:
     def get_replay_tickets(
         self, history: tuple[ReplayDraw, ...], target: ReplayDraw
     ) -> tuple[ReplayTicket, ...]:
-        if len(history) != self.min_history:
-            raise ValueError(f"exactly {self.min_history} prior draws are required")
-        parent_tickets = self._parent.get_replay_tickets(history, target)
-        choice = choose_front_two_partition(history, target, parent_tickets)
+        if len(history) < self.min_history:
+            raise ValueError(f"at least {self.min_history} prior draws are required")
+        if target.lottery_type is not LotteryType.BIG_LOTTO or any(
+            draw.lottery_type is not LotteryType.BIG_LOTTO
+            or draw.sort_key >= target.sort_key
+            for draw in history
+        ):
+            raise ValueError("history must contain only strictly earlier Big Lotto draws")
+        if any(previous.sort_key >= current.sort_key for previous, current in pairwise(history)):
+            raise ValueError("history must be chronologically ordered")
+        training_history = history[-self.min_history :]
+        parent_tickets = self._parent.get_replay_tickets(training_history, target)
+        choice = choose_front_two_partition(training_history, target, parent_tickets)
         tickets = (*choice.tickets, *(ticket.main_numbers for ticket in parent_tickets[2:]))
         return tuple(
             ReplayTicket(ticket_position=index, main_numbers=numbers)

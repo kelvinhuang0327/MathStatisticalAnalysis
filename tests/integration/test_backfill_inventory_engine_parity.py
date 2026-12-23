@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
@@ -86,6 +87,16 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             )
             for arm in ("weighted", "uniform")
             for width in (14, 15)
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted10_ranked_supplement_k5_r4",
+            "CWMC_CROSS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+            "CWMC_FRONT12_PARTITION_V1",
         ),
         *((LotteryType.BIG_LOTTO, sid, version) for sid, version in _LAYOUT_IDENTITIES),
         (
@@ -177,11 +188,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert len(fixed_layout_references) == 39
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
-    assert len(expected_new_identities) == 197
+    assert len(expected_new_identities) == 199
     assert expected_new_identities <= exposed
     assert expected_new_identities <= set(engine)
-    assert len(expected_new_identities & exposed) == 197
-    assert len(expected_new_identities & set(engine)) == 197
+    assert len(expected_new_identities & exposed) == 199
+    assert len(expected_new_identities & set(engine)) == 199
     ledger_identities = {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
     }
@@ -190,12 +201,22 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         for spec in native_source_specs()
     }
     assert ledger_identities <= exposed
+    ledger_layout_identities = {
+        (LotteryType.BIG_LOTTO, strategy_id, version)
+        for lottery, strategy_id, version in engine
+        if lottery is LotteryType.BIG_LOTTO
+        and strategy_id.removesuffix("_layout") in LEDGER_LAYOUT_PARENT_IDS
+        and strategy_id.endswith("_layout")
+    }
+    assert len(ledger_layout_identities) == 14
+    assert ledger_layout_identities <= exposed
     assert len(exposed) == (
         211
         + len(expected_new_identities)
         + len(other_lottery_layouts)
         + len(fixed_layout_references)
         + len(ledger_identities)
+        + len(ledger_layout_identities)
     )
     assert (
         len(
@@ -204,6 +225,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
             - other_lottery_layouts
             - fixed_layout_references
             - ledger_identities
+            - ledger_layout_identities
         )
         == 211
     )

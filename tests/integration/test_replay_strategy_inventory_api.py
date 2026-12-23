@@ -11,9 +11,12 @@ from fastapi.testclient import TestClient
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES, SELECTION_PARENTS
 from tools import msa_regen_snapshots as regen
 
+from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
 )
+from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
 from lottolab.interfaces.api.replay_strategy_inventory import (
@@ -133,16 +136,34 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         for spec in FIXED_LAYOUT_REFERENCE_SPECS
         if spec.lottery_type.value == "BIG_LOTTO" and spec.ticket_count <= 10
     }
-    assert {
+    actual_layout_counts = {
         (row["strategy_id"], row["strategy_version"]): row["native_ticket_count"]
         for row in payload["strategies"]
         if row["lottery_type"] == "BIG_LOTTO" and row["strategy_id"].endswith("_layout")
         and row["backfill_runnable"] and row["strategy_version"].endswith("+layout_v1")
-    } == {
+    }
+    expected_layout_counts = {
         (f"{sid}_layout", f"{parent.strategy_version}+layout_v1"): parent.native_ticket_count
         for sid, parent in SELECTION_PARENTS.items()
         if sid not in fixed_small_layout_reference_ids
     }
+    ledger_parents = {
+        binding.strategy.strategy_id: binding.strategy
+        for binding in native_strategy_inventory(
+            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+        )[0]
+        if binding.strategy.strategy_id in LEDGER_LAYOUT_PARENT_IDS
+    }
+    assert set(ledger_parents) == set(LEDGER_LAYOUT_PARENT_IDS)
+    expected_layout_counts.update(
+        {
+            (f"{strategy_id}_layout", f"{parent.strategy_version}+layout_v1"): (
+                parent.native_ticket_count
+            )
+            for strategy_id, parent in ledger_parents.items()
+        }
+    )
+    assert actual_layout_counts == expected_layout_counts
     assert len(eh5_ids) == 5
     # Totals live in a snapshot so a catalog change needs one command, not hand edits.
     counts_path = Path(__file__).parent.parent / regen.INVENTORY_COUNTS.relative_to("tests")

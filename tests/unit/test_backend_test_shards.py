@@ -173,4 +173,55 @@ def test_run_shard_preserves_environment_and_pytest_exit_code(
     assert isinstance(env, dict)
     assert env["PYTEST_PLUGINS"] == "other.plugin,tools.backend_test_durations"
     assert env["MSA_BACKEND_TEST_SHARD"] == "shard-3"
+    assert env["MSA_PYTEST_GROUP_KEY"] == "shard-3"
     assert env["BTM1_TEST_ENV"] == "preserved"
+
+
+def test_integrity_check_emits_per_group_node_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    monkeypatch.setattr(shard_planner, "CERTIFICATE_FILES", ())
+    node_ids = [
+        "tests/unit/test_a.py::test_one",
+        "tests/unit/test_b.py::test_two",
+    ]
+
+    exit_code = shard_planner.check_integrity(
+        node_ids=node_ids,
+        timing_payload={"timings_seconds": {"tests/unit/test_a.py": 2.0}},
+    )
+
+    lines = capsys.readouterr().out.splitlines()
+    manifest_lines = [
+        line.removeprefix("BACKEND_TEST_NODE_MANIFEST_JSON=")
+        for line in lines
+        if line.startswith("BACKEND_TEST_NODE_MANIFEST_JSON=")
+    ]
+    assert exit_code == 0
+    assert len(manifest_lines) == 1
+    manifest = json.loads(manifest_lines[0])
+    assert manifest["collected_node_count"] == 2
+    assert manifest["certificate_node_count"] == 0
+    assert sum(row["collected_node_count"] for row in manifest["shards"]) == 2
+    assert all(len(row["collected_node_ids_sha256"]) == 64 for row in manifest["shards"])
+
+
+def test_integrity_check_rejects_a_duplicate_collected_node_id(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = "tests/unit/test_duplicate.py"
+    monkeypatch.setattr(shard_planner, "CERTIFICATE_FILES", ())
+
+    exit_code = shard_planner.check_integrity(
+        node_ids=[f"{path}::test_case", f"{path}::test_case"],
+        timing_payload={"timings_seconds": {path: 2.0}},
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert "DUPLICATE_COLLECTED_TEST_NODE_IDS=1" in output
+    assert "BACKEND_TEST_NODE_MANIFEST_JSON=" not in output

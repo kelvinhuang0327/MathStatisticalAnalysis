@@ -27,12 +27,14 @@ from lottolab.research import (
 from lottolab.strategies.adapters.base import CausalDrawRow, InsufficientHistory, InvalidOutput
 
 
-def _synthetic_history(count: int = 751) -> tuple[CausalDrawRow, ...]:
+def _synthetic_history(
+    count: int = 751, *, start_issue: int = 1, pattern_offset: int = 0
+) -> tuple[CausalDrawRow, ...]:
     return tuple(
         CausalDrawRow(
-            draw=f"{index + 1:09d}",
-            date=(date(2000, 1, 1) + timedelta(days=index)).isoformat(),
-            numbers=tuple(((index + offset * 7) % 49) + 1 for offset in range(6)),
+            draw=f"{start_issue + index:09d}",
+            date=(date(2000, 1, 1) + timedelta(days=pattern_offset + index)).isoformat(),
+            numbers=tuple(((pattern_offset + index + offset * 7) % 49) + 1 for offset in range(6)),
         )
         for index in range(count)
     )
@@ -110,6 +112,17 @@ def test_cross_adapter_rejects_insufficient_history_and_future_history() -> None
         WeightedRankedSupplementK5().get_bets_for_target(
             history, LotteryType.BIG_LOTTO, "000000751"
         )
+
+
+def test_weighted_ranked_cross_ignores_extra_earlier_history() -> None:
+    history = _synthetic_history(751, start_issue=11, pattern_offset=10)
+    extended_history = _synthetic_history(761)
+
+    assert WeightedRankedSupplementK5().get_bets_for_target(
+        history, LotteryType.BIG_LOTTO, "000000762"
+    ) == WeightedRankedSupplementK5().get_bets_for_target(
+        extended_history, LotteryType.BIG_LOTTO, "000000762"
+    )
 
 
 def test_fixed_k5_geometry_remains_equal_to_existing_control() -> None:

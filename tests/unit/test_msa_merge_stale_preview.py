@@ -568,6 +568,16 @@ def test_real_lsof_reports_a_file_this_process_holds(tmp_path: Path) -> None:
 
 
 def test_real_ps_reports_another_merge_process() -> None:
+    zsh = Path("/bin/zsh")
+    if not zsh.is_file():
+        pytest.skip("/bin/zsh is unavailable here")
+    shell = subprocess.Popen(
+        [
+            str(zsh),
+            "-c",
+            "# python tools/msa_merge.py\nsleep 60 & wait",
+        ]
+    )
     child = subprocess.Popen(
         [sys.executable, "-B", "-c", "import time; time.sleep(60)", "tools/msa_merge.py"]
     )
@@ -576,9 +586,12 @@ def test_real_ps_reports_another_merge_process() -> None:
     finally:
         child.terminate()
         child.wait()
+        shell.terminate()
+        shell.wait()
     if processes is None:
         pytest.skip("ps cannot list processes here")
     assert child.pid in processes
+    assert shell.pid not in processes
     assert os.getpid() not in processes
 
 
@@ -588,12 +601,36 @@ def test_process_list_ignores_own_shells_editors_and_other_modules(
     own = os.getpid()
     rows = [
         f"{own} 50 /venv/bin/python tools/msa_merge.py --clean-stale-previews",
-        "50 1 /bin/zsh -c python tools/msa_merge.py --clean-stale-previews",
+        "50 1 /bin/zsh -c "
+        "'printf \"%s\\n\" \"only while no msa_merge process/journal exists; "
+        "python tools/msa_merge.py\"; sleep 60'",
+        "51 1 /bin/sh -c 'python tools/msa_merge.py'",
+        "52 1 /bin/bash -c 'python tools/msa_merge.py'",
+        "53 1 -zsh -c 'python tools/msa_merge.py'",
+        "54 1 /bin/dash -c 'python tools/msa_merge.py'",
+        "55 1 /usr/bin/ksh -c 'python tools/msa_merge.py'",
+        "56 1 /usr/local/bin/fish -c 'python tools/msa_merge.py'",
         "60 1 /Library/Python.app/Contents/MacOS/Python -B tools/msa_merge.py --source x",
         "61 1 /venv/bin/python -m tools.msa_merge --check",
-        "62 1 vim tools/msa_merge.py",
-        "63 1 /venv/bin/python -m pytest tests/unit/test_msa_merge_stale_preview.py",
-        "64 1 /venv/bin/python tools/msa_merge_safety.py",
+        "62 1 /venv/bin/python -B tools/msa_merge.py --clean-stale-previews",
+        "63 1 /usr/bin/timeout 30 /venv/bin/python tools/msa_merge.py --check",
+        "64 1 /usr/bin/nohup /venv/bin/python tools/msa_merge.py --check",
+        "65 1 /usr/bin/caffeinate -i /venv/bin/python -m tools.msa_merge --check",
+        "66 1 '/Applications/Python Builds/Python.app/Contents/MacOS/Python' -B tools/msa_merge.py",
+        "67 1",
+        "68 1 /usr/local/bin/zsh-helper python tools/msa_merge.py",
+        "69 1 vim tools/msa_merge.py",
+        "70 1 /venv/bin/python -m pytest tests/unit/test_msa_merge_stale_preview.py",
+        "71 1 /venv/bin/python tools/msa_merge_safety.py",
+        "72 1 /bin/csh -c 'python tools/msa_merge.py'",
+        "73 1 /bin/tcsh -c 'python tools/msa_merge.py'",
+        "74 1 /bin/ash -c 'python tools/msa_merge.py'",
+        "75 1 /usr/local/bin/mksh -c 'python tools/msa_merge.py'",
+        "76 1 /usr/local/bin/yash -c 'python tools/msa_merge.py'",
+        "77 1 /opt/homebrew/bin/nu -c 'python tools/msa_merge.py'",
+        "78 1 /usr/local/bin/elvish -c 'python tools/msa_merge.py'",
+        "79 1 /usr/local/bin/xonsh -c 'python tools/msa_merge.py'",
+        "80 1 /bin/zsh -c 'python tools/msa_merge.py",
     ]
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -601,7 +638,18 @@ def test_process_list_ignores_own_shells_editors_and_other_modules(
 
     monkeypatch.setattr(merge.subprocess, "run", run)
 
-    assert merge._other_merge_processes() == [60, 61]
+    assert merge._other_merge_processes() == [
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        80,
+    ]
 
     rows.pop(0)  # a listing without this process cannot be trusted
     assert merge._other_merge_processes() is None

@@ -10,8 +10,8 @@ For each lottery and ticket count this reports two exact numbers:
 The gap between them is the most a better layout could still add. Big Lotto
 optima are proven for 1-10 tickets and bounded for 11-34 (11-20 by the
 overlap linear program, the rest by the chained bounds); 539 optima are
-proven for 1-10 and bounded for 11-17; Power Lotto optima are proven for 1-8
-and bounded for 9-15. Outside those ranges no bound below 100% is known, so
+proven for 1-10 and bounded for 11-17; Power Lotto optima are proven for 1-9
+and bounded for 10-15. Outside those ranges no bound below 100% is known, so
 there is no ceiling. Nothing here reads draw history or predicts numbers.
 """
 
@@ -63,7 +63,8 @@ BIG_LOTTO_PROVEN_MAX: Final = 10
 
 # Exact results from the frozen exhaustive and tree-bound research certificates.
 # These values are separate from the disjoint-ticket proof and require no search.
-POWER_K9_UPPER_BOUND: Final = Fraction(2610143, 3155064)
+# Every K=9 structure counted: p638-k9-degree-two-enumeration-r1.json.
+POWER_K9_OPTIMUM: Final = Fraction(1292633, 1577532)
 CERTIFIED_OTHER_CEILINGS: Final[
     dict[tuple[LayoutLottery, int], tuple[Fraction, LayoutCeilingKind]]
 ] = {
@@ -72,7 +73,7 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("DAILY_539", 10): (Fraction(156697, 191919), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
-    ("POWER_LOTTO", 9): (POWER_K9_UPPER_BOUND, "UPPER_BOUND"),
+    ("POWER_LOTTO", 9): (POWER_K9_OPTIMUM, "PROVEN_OPTIMUM"),
     # t539-k11-k20-certificate.json; K18-K20 only have the trivial bound of 1.
     ("DAILY_539", 11): (Fraction(514799, 575757), "UPPER_BOUND"),
     ("DAILY_539", 12): (Fraction(186572, 191919), "UPPER_BOUND"),

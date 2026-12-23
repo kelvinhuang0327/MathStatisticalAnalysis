@@ -933,6 +933,41 @@ def test_process_metadata_distinguishes_certificate_groups(
     }
 
 
+def test_heavy_slot_gate_selects_architecture_full_suite_and_more_than_twenty_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    should_use_slot = cast(Callable[..., bool], module._should_use_heavy_slot)
+    synthetic_suite = tmp_path / "synthetic-suite"
+    synthetic_suite.mkdir()
+    files = [synthetic_suite / f"test_{index}.py" for index in range(21)]
+    for file in files:
+        file.write_text("def test_probe():\n    assert True\n", encoding="utf-8")
+
+    assert should_use_slot([str(files[0])], {}) is False
+    assert should_use_slot([str(synthetic_suite)], {}) is True
+    assert should_use_slot(["tests/architecture/test_dependency_rules.py::test_probe"], {}) is True
+    assert should_use_slot(["tests"], {}) is True
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"CI": "true"},
+        {"CI": "1"},
+        {"MSA_HEAVY_SLOT_HELD": "1"},
+        {"MSA_HEAVY_SLOT_ATTEMPTED": "1"},
+    ],
+)
+def test_heavy_slot_gate_is_disabled_in_ci_or_inside_an_existing_slot(
+    monkeypatch: pytest.MonkeyPatch, environment: dict[str, str]
+) -> None:
+    module = _load_dispatch_module(monkeypatch)
+    should_use_slot = cast(Callable[..., bool], module._should_use_heavy_slot)
+
+    assert should_use_slot(["tests"], environment) is False
+
+
 @pytest.mark.parametrize(
     "unsafe_target", ["wrong-prefix", "outside-root", "different-created-path"]
 )

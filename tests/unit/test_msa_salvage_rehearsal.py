@@ -10,10 +10,12 @@ import stat
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from tools import msa_salvage_rehearsal as rehearsal
 from tools.msa_salvage_rehearsal import (
     RehearsalError,
     load_saved_input,
@@ -789,11 +791,153 @@ def test_untracked_archive_cli_returns_masked_summary(
     assert "STATUS=PASS" in result.stdout
     assert "private/name" not in result.stdout
     assert "secret-bytes" not in result.stdout
-    result = json.loads(output.read_text())
-    assert result["status"] == "PASS"
-    assert result["extraction"] == "NOT_PERFORMED"
+    details = json.loads(output.read_text())
+    assert details["status"] == "PASS"
+    assert details["extraction"] == "NOT_PERFORMED"
     assert "private/name" not in output.read_text()
     assert not (tmp_path / "private").exists()
+
+
+def _main_cli_setup(tmp_path: Path) -> tuple[dict[str, Path], Path, Path, list[str]]:
+    paths = {
+        "base_csv": tmp_path / "base.csv",
+        "restore_csv": tmp_path / "restore.csv",
+        "manifest": tmp_path / "manifest.json",
+    }
+    for name, path in paths.items():
+        path.write_text(f"{name}\n", encoding="utf-8")
+    output_root = tmp_path / "output-root"
+    output_root.mkdir()
+    output = tmp_path / "rehearsal.json"
+    arguments = [
+        "--base-csv",
+        str(paths["base_csv"]),
+        "--restore-csv",
+        str(paths["restore_csv"]),
+        "--manifest",
+        str(paths["manifest"]),
+        "--saved-root",
+        str(tmp_path / "saved"),
+        "--source-objects",
+        str(tmp_path / "objects"),
+        "--output-root",
+        str(output_root),
+        "--output",
+        str(output),
+    ]
+    return paths, output_root, output, arguments
+
+
+def _input_hashes(paths: dict[str, Path]) -> dict[str, str]:
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+
+
+def _stub_rehearse(
+    calls: list[dict[str, str]],
+) -> Callable[[Path, Path, Path, Path, Path, Path, dict[str, str] | None], dict[str, object]]:
+    def run(
+        _base_csv: Path,
+        _restore_csv: Path,
+        _manifest: Path,
+        _saved_root: Path,
+        _source_objects: Path,
+        _output_root: Path,
+        expected_input_sha256: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        selected = expected_input_sha256 or {}
+        calls.append(selected)
+        return {
+            "status": "COMPLETED",
+            "pass_count": 6,
+            "hold_count": 0,
+            "input_sha256": selected,
+        }
+
+    return run
+
+
+def test_main_cli_accepts_all_expected_hashes_and_records_selected_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, _output_root, output, arguments = _main_cli_setup(tmp_path)
+    expected = _input_hashes(paths)
+    calls: list[dict[str, str]] = []
+    monkeypatch.setattr(rehearsal, "rehearse", _stub_rehearse(calls))
+    for name, flag in (
+        ("base_csv", "--expected-base-csv-sha256"),
+        ("restore_csv", "--expected-restore-csv-sha256"),
+        ("manifest", "--expected-manifest-sha256"),
+    ):
+        arguments.extend([flag, expected[name]])
+
+    assert rehearsal.main(arguments) == 0
+
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert calls == [expected]
+    assert result["input_sha256"] == expected
+    expected_output = f"INPUT_SHA256={json.dumps(expected, sort_keys=True, separators=(',', ':'))}"
+    assert expected_output in capsys.readouterr().out
+
+
+def test_main_cli_uses_current_pinned_hashes_when_expected_hashes_are_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, _output_root, output, arguments = _main_cli_setup(tmp_path)
+    expected = _input_hashes(paths)
+    calls: list[dict[str, str]] = []
+    monkeypatch.setattr(rehearsal, "EXPECTED_INPUT_SHA256", expected)
+    monkeypatch.setattr(rehearsal, "rehearse", _stub_rehearse(calls))
+
+    assert rehearsal.main(arguments) == 0
+
+    assert calls == [expected]
+    assert json.loads(output.read_text(encoding="utf-8"))["input_sha256"] == expected
+
+
+def test_main_cli_rejects_partial_expected_hashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, _output_root, _output, arguments = _main_cli_setup(tmp_path)
+    arguments.extend(["--expected-base-csv-sha256", _input_hashes(paths)["base_csv"]])
+
+    assert rehearsal.main(arguments) == 2
+    assert "ERROR=EXPECTED_HASHES_INCOMPLETE" in capsys.readouterr().out
+
+
+def test_main_cli_rejects_malformed_expected_hashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _paths, _output_root, _output, arguments = _main_cli_setup(tmp_path)
+    arguments.extend(
+        [
+            "--expected-base-csv-sha256",
+            "not-a-sha256",
+            "--expected-restore-csv-sha256",
+            "a" * 64,
+            "--expected-manifest-sha256",
+            "b" * 64,
+        ]
+    )
+
+    assert rehearsal.main(arguments) == 2
+    assert "ERROR=EXPECTED_HASH_FORMAT_INVALID" in capsys.readouterr().out
+
+
+def test_main_cli_rejects_input_content_that_does_not_match_supplied_hashes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, _output_root, _output, arguments = _main_cli_setup(tmp_path)
+    expected = _input_hashes(paths)
+    paths["base_csv"].write_text("changed after hash selection\n", encoding="utf-8")
+    for name, flag in (
+        ("base_csv", "--expected-base-csv-sha256"),
+        ("restore_csv", "--expected-restore-csv-sha256"),
+        ("manifest", "--expected-manifest-sha256"),
+    ):
+        arguments.extend([flag, expected[name]])
+
+    assert rehearsal.main(arguments) == 2
+    assert "ERROR=BASE_CSV_HASH_MISMATCH" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

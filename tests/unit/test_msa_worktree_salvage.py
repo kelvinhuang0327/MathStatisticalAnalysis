@@ -546,8 +546,85 @@ def test_preview_output_matches_pre_refactor_contract(
             }
         ],
         "kept": {},
+        "root_summary": [
+            {
+                "root": str(root),
+                "registered": int(index == 0),
+                "candidates": int(index == 0),
+                "kept": 0,
+            }
+            for index, root in enumerate(salvage.candidate_roots(runtime))
+        ],
     }
     assert isinstance(observed_at, str)
+
+
+def test_preview_accepts_workspace_sibling_worktrees_and_rejects_root_and_outside(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = repos
+    root = repo.parent / ".worktrees"
+    target = root / "candidate"
+    root.mkdir()
+    git(repo, "worktree", "add", "-b", "sibling-worktree", str(target), "main")
+    (target / "tracked.txt").write_text("workspace sibling change\n", encoding="utf-8")
+    outside = tmp_path / "outside-source"
+    git(repo, "worktree", "add", "-b", "outside-source", str(outside), "main")
+    (outside / "tracked.txt").write_text("outside change\n", encoding="utf-8")
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target_path: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target_path, Path(target_path), "none", None, "synthetic")
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def fixed_size(_target: Path) -> int:
+        return 123
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "du_size", fixed_size)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    accepted = salvage.preview(runtime, only_paths=[target])
+    root_result = salvage.preview(runtime, only_paths=[root])
+    outside_result = salvage.preview(runtime, only_paths=[outside])
+
+    assert [row["path"] for row in accepted["candidates"]] == [str(target)]
+    assert root_result["kept"][str(root)] == ["worktree unavailable"]
+    assert outside_result["kept"][str(outside)] == ["worktree unavailable"]
+    assert accepted["root_summary"][-1] == {
+        "root": str(root),
+        "registered": 1,
+        "candidates": 1,
+        "kept": 0,
+    }
 
 
 def test_preview_keeps_git_locked_worktree_from_porcelain_output(
@@ -1540,6 +1617,67 @@ def test_multiple_preparations_keep_previous_batch(
     assert Path(second["manifest"]).is_file()
     assert first["candidates"][0]["directory"] == second["candidates"][0]["directory"]
     assert salvage.verify_batch(runtime, Path(first["manifest"]))[0] == first["candidates"]
+
+
+def test_prepare_reuses_saved_main_that_is_ancestor_of_current_main(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("saved change\n", encoding="utf-8")
+    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
+
+    def assessed(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [item], "kept": {}}
+
+    monkeypatch.setattr(salvage, "preview", assessed)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+    root = tmp_path / "batches"
+    first = salvage.prepare(runtime, root)
+
+    (repo / "main-advance.txt").write_text("advance main\n", encoding="utf-8")
+    git(repo, "add", "main-advance.txt")
+    git(repo, "commit", "-m", "advance main")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    second = salvage.prepare(runtime, root)
+
+    assert first["candidates"][0]["directory"] == second["candidates"][0]["directory"]
+
+
+def test_prepare_resaves_when_saved_main_is_not_ancestor_of_current_main(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("saved change\n", encoding="utf-8")
+    item = {"path": str(tree), "snapshot": salvage.snapshot(tree), "size": 10, "ignored_count": 0}
+
+    def assessed(_runtime: msa_delete.Runtime) -> dict[str, Any]:
+        return {"candidates": [item], "kept": {}}
+
+    monkeypatch.setattr(salvage, "preview", assessed)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+    root = tmp_path / "batches"
+    first = salvage.prepare(runtime, root)
+
+    treeish = git(repo, "rev-parse", "HEAD^{tree}")
+    unrelated_main = git(repo, "commit-tree", treeish, "-m", "unrelated main")
+    git(repo, "update-ref", "refs/remotes/origin/main", unrelated_main)
+    second = salvage.prepare(runtime, root)
+
+    assert first["candidates"][0]["directory"] != second["candidates"][0]["directory"]
 
 
 def test_prepare_uses_separate_sub_gib_batches_per_worktree(

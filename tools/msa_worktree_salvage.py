@@ -405,6 +405,7 @@ def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
         source.parent / ".task-worktrees",
         source / ".task-worktrees",
         source / ".worktrees",
+        source.parent / ".worktrees",
     )
 
 
@@ -523,7 +524,15 @@ def preview(
     trees = worktrees(source)
     locked = worktree_locks(source)
     if requested == []:
-        return {"observed_at": dt.datetime.now(TAIPEI).isoformat(), "candidates": [], "kept": {}}
+        return {
+            "observed_at": dt.datetime.now(TAIPEI).isoformat(),
+            "candidates": [],
+            "kept": {},
+            "root_summary": [
+                {"root": str(root), "registered": 0, "candidates": 0, "kept": 0}
+                for root in candidate_roots(runtime)
+            ],
+        }
     if not trees:
         raise RuntimeError("no worktrees")
     # This established check obtains protected paths, open PRs and errors.
@@ -575,10 +584,25 @@ def preview(
                 candidates.append(candidate)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             kept[str(tree)] = [f"check failed: {exc}"]
+    root_summary: list[dict[str, Any]] = []
+    for root in roots:
+        candidate_count = sum(
+            Path(item["path"]).is_relative_to(root) for item in candidates
+        )
+        kept_count = sum(Path(path).is_relative_to(root) for path in kept)
+        root_summary.append(
+            {
+                "root": str(root),
+                "registered": candidate_count + kept_count,
+                "candidates": candidate_count,
+                "kept": kept_count,
+            }
+        )
     return {
         "observed_at": dt.datetime.now(TAIPEI).isoformat(),
         "candidates": candidates,
         "kept": kept,
+        "root_summary": root_summary,
     }
 
 
@@ -809,7 +833,14 @@ def prepare(runtime: msa_delete.Runtime, root: Path) -> dict[str, Any]:
                     meta.get("path") != item["path"]
                     or meta.get("snapshot") != item["snapshot"]
                     or meta.get("du_bytes") != item["size"]
-                    or meta.get("origin_main") != main_head
+                    or not isinstance(meta.get("origin_main"), str)
+                    or not git_ok(
+                        Path(item["path"]),
+                        "merge-base",
+                        "--is-ancestor",
+                        cast(str, meta.get("origin_main")),
+                        main_head,
+                    )
                     or _json_roundtrip(meta.get("ignored_files") or [])
                     != _json_roundtrip(item.get("ignored_files") or [])
                     or not isinstance(artifacts, dict)

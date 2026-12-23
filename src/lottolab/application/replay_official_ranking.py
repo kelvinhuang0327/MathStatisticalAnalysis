@@ -1383,6 +1383,13 @@ def _comparison_order(row: JsonObject) -> tuple[Any, ...]:
     )
 
 
+def _comparison_duplicate_signature(row: JsonObject) -> JsonObject:
+    """Normalize the evaluation fields used to decide whether a duplicate is identical."""
+    ignored = {"run_id", "dataset_identity", "rank", "predictive_gain_p_holm", *COMPARISON_FIELDS}
+    payload = {key: value for key, value in row.items() if key not in ignored}
+    return json.loads(json.dumps(payload, sort_keys=True, allow_nan=False))
+
+
 def annotate_comparison_groups(
     rows: list[JsonObject],
     draw_evidence_by_row: dict[int, str | None],
@@ -1414,9 +1421,25 @@ def annotate_comparison_groups(
     for (ticket_count, _), pool in pools.items():
         for evidence, group in pool.items():
             note = "DRAW_EVIDENCE_MISMATCH" if len(pool) > 1 else None
-            strategy_counts = Counter(row["strategy_id"] for row in group)
-            duplicates = [row for row in group if strategy_counts[row["strategy_id"]] > 1]
-            comparable = [row for row in group if strategy_counts[row["strategy_id"]] == 1]
+            rows_by_strategy: dict[str, list[JsonObject]] = {}
+            for row in group:
+                rows_by_strategy.setdefault(row["strategy_id"], []).append(row)
+            duplicates: list[JsonObject] = []
+            comparable: list[JsonObject] = []
+            for strategy_rows in rows_by_strategy.values():
+                if len(strategy_rows) == 1:
+                    comparable.append(strategy_rows[0])
+                    continue
+                canonical = sorted(
+                    strategy_rows,
+                    key=lambda row: (row["dataset_identity"], row["run_id"]),
+                )
+                signature = _comparison_duplicate_signature(canonical[0])
+                if all(_comparison_duplicate_signature(row) == signature for row in canonical[1:]):
+                    comparable.append(canonical[0])
+                    duplicates.extend(canonical[1:])
+                else:
+                    duplicates.extend(canonical)
             for row in duplicates:
                 row["comparison_group_size"] = 1
                 row["comparison_note"] = "DUPLICATE_STRATEGY"

@@ -282,7 +282,9 @@ def test_dangerous_manifest_directory_exports_no_candidate(
         _trusted_clear,
     )
 
-    def no_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
+    def no_worktrees(
+        _root: Path, **_kwargs: Any
+    ) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
         return [], True
 
     monkeypatch.setattr(msa_scratch_audit, "collect_worktrees", no_worktrees)
@@ -418,7 +420,9 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     def no_active_processes(_directory: Path) -> tuple[list[int], str]:
         return [], msa_scratch_audit.TRUSTED_NO_ACTIVE_PROCESSES
 
-    def synthetic_worktrees(_root: Path) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
+    def synthetic_worktrees(
+        _root: Path, **_kwargs: Any
+    ) -> tuple[list[msa_scratch_audit.WorktreeState], bool]:
         trees = [msa_scratch_audit.WorktreeState(scratch.resolve(), "parent", True)]
         if nested:
             trees.append(msa_scratch_audit.WorktreeState(child.resolve(), "child", True))
@@ -460,6 +464,42 @@ def test_json_cli_reports_sizes_and_leaves_scratch_unchanged(
     assert f"cleanup_candidates: {report['cleanup_candidate_count']}" in text_report
     assert f"merge_pending_manifests: {report['merge_pending_manifest_count']}" in text_report
     assert _snapshot(scratch) == before
+
+
+def test_subdirectory_timeout_is_partial_and_json_compatible(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    database = tmp_path / "formal.sqlite3"
+    database.touch()
+    _sparse_file(scratch / "slow-directory" / "large.db", 2048)
+
+    report = msa_scratch_audit.inspect_scratch(
+        scratch,
+        database,
+        1024,
+        process_probe=_trusted_clear,
+        worktrees=[],
+        worktree_inventory_known=True,
+        directory_budget_seconds=0.0,
+    )
+    parsed = json.loads(json.dumps(report))
+
+    assert parsed["status"] == "PARTIAL"
+    assert parsed["partial_subdirectory_count"] == 1
+    partial = parsed["partial_subdirectories"][0]
+    assert partial == {
+        "path": str((scratch / "slow-directory").resolve()),
+        "name": "slow-directory",
+        "status": "PARTIAL",
+        "reason": "subdirectory_time_limit_exceeded",
+        "files_scanned": 0,
+        "observed_bytes_lower_bound": 0,
+    }
+    oversized = parsed["oversized_subdirectories"][0]
+    assert oversized["scan_status"] == "PARTIAL"
+    assert oversized["partial_reason"] == partial["reason"]
+    assert oversized["total_bytes_is_lower_bound"] is True
+    assert oversized["cleanup_candidate"] is False
+    assert "scan_incomplete" in oversized["cleanup_exclusion_reasons"]
 
 
 def test_check_code_copies_flags_shutil_copy2_and_honors_backup_whitelist(
@@ -634,7 +674,10 @@ def test_incomplete_git_inventory_withholds_candidates(
         "incomplete": f"worktree {child}\0HEAD abc",
     }[record]
 
-    def fake_git(_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    def fake_git(
+        _root: Path, *args: str, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        del timeout
         if args == ("worktree", "list", "--porcelain", "-z"):
             return subprocess.CompletedProcess(args, 0, listing)
         assert args == ("rev-parse", "--verify", "origin/main^{commit}")

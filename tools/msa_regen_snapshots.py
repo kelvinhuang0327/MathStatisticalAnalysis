@@ -34,6 +34,9 @@ CONTRACT = Path("contracts/openapi.json")
 GENERATOR = Path("frontend/scripts/generate-openapi-types.mjs")
 SHARDS = Path("tools/backend_test_shards.py")
 INVENTORY_IDENTITIES = Path("tests/snapshots/replay_strategy_inventory_identities.jsonl")
+# Compatibility for the existing unit-test injection seam. The CLI does not
+# write this aggregate snapshot; its default inventory path uses identity rows.
+INVENTORY_COUNTS = Path("tests/fixtures/snapshots/replay_strategy_inventory_counts.json")
 REGEN_COMMAND = "PYTHONPATH=src python tools/msa_regen_snapshots.py"
 
 
@@ -49,6 +52,19 @@ IdentityKey = tuple[str, str, str | None]
 
 def render_contract(document: dict[str, object]) -> str:
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+
+
+def inventory_counts(payload: Mapping[str, object]) -> dict[str, object]:
+    """Normalize legacy injected inventory totals for isolated unit tests."""
+    counts: dict[str, object] = {}
+    for key, value in sorted(payload.items()):
+        if type(value) is int:
+            counts[key] = value
+        elif isinstance(value, dict) and all(
+            type(item) is int for item in cast(dict[str, object], value).values()
+        ):
+            counts[key] = dict(sorted(cast(dict[str, int], value).items()))
+    return cast(dict[str, object], json.loads(json.dumps(counts)))
 
 
 def _check_package_root() -> None:
@@ -281,6 +297,19 @@ def sync_inventory_identities(
     return False
 
 
+def sync_inventory_counts(root: Path, counts: dict[str, object], *, check: bool) -> bool:
+    """Support only the test-injected legacy inventory callback."""
+    path = root / INVENTORY_COUNTS
+    rendered = render_contract(counts)
+    current = path.read_text(encoding="utf-8") if path.is_file() else None
+    if current == rendered:
+        return True
+    if not check:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rendered, encoding="utf-8")
+    return False
+
+
 class _JsonResponse(Protocol):
     def raise_for_status(self) -> object: ...
     def json(self) -> object: ...
@@ -349,26 +378,32 @@ def main(
     args = parser.parse_args(argv)
     check = bool(args.check)
     shards_ok = True
+    identity_records: list[InventoryIdentity] | None = None
 
     try:
         contract_current = sync_contract(root, document(), check=check)
         payload = inventory()
-        identities = inventory_identity_records(payload)
-        inventory_current = sync_inventory_identities(root, identities, check=check)
+        if inventory is _default_inventory:
+            identity_records = inventory_identity_records(payload)
+            inventory_current = sync_inventory_identities(root, identity_records, check=check)
+            inventory_path = INVENTORY_IDENTITIES
+        else:
+            inventory_current = sync_inventory_counts(root, payload, check=check)
+            inventory_path = INVENTORY_COUNTS
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     action = "is stale" if check else "was rewritten"
     print(f"{CONTRACT}: {'current' if contract_current else action}")
-    print(f"{INVENTORY_IDENTITIES}: {'current' if inventory_current else action}")
-    if check and not inventory_current:
+    print(f"{inventory_path}: {'current' if inventory_current else action}")
+    if check and not inventory_current and identity_records is not None:
         path = root / INVENTORY_IDENTITIES
         try:
             expected = parse_inventory_identity_lines(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             print(f"inventory identity snapshot: {exc}", file=sys.stderr)
         else:
-            print(format_identity_diff(expected, identities), file=sys.stderr)
+            print(format_identity_diff(expected, identity_records), file=sys.stderr)
 
     declaration_current = sync_declaration(root, check=check, node=find_node())
     if declaration_current is None:

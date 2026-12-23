@@ -19,6 +19,12 @@ from lottolab.strategies.adapters.base import InsufficientHistory
 _PATCH_DRAWS = frozenset({"96000058", "96000090", "97000069", "98000072", "100000003", "100000034"})
 _SELECTION_END = 115000011
 _EXCLUDED = {"tools/historical_audit_rigorous.py", "tools/predict_consensus_ensemble.py"}
+# Ledger strategies outside the 32-strategy roster this backfill covers.
+_OUTSIDE_ROSTER = {
+    "tools/backtest_diversified_3bet.py",
+    "tools/biglotto_diversified_ensemble.py",
+    "tools/test_5bet_optimization.py",
+}
 # Real main numbers of BIG_LOTTO 96000001..96000058, in draw order.
 _MAIN_NUMBERS = (
     "13 21 23 27 31 49,12 19 23 42 44 48,26 28 35 39 44 45,10 16 26 28 31 33,"
@@ -106,7 +112,7 @@ def test_backfill_fills_only_gaps_at_or_above_each_floor() -> None:
     source_ids = set(cast("list[str]", index["targets"])) | {"96000001"}
     official = sorted(source_ids | _PATCH_DRAWS, key=int)
     backfill = _backfill()
-    assert set(backfill) == set(specs) - _EXCLUDED
+    assert set(backfill) == set(specs) - _EXCLUDED - _OUTSIDE_ROSTER
     unfilled: dict[str, list[str]] = {}
     for source_path, entry in backfill.items():
         spec = specs[source_path]

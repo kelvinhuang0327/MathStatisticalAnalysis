@@ -56,11 +56,13 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
 2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
    - 有未提交或未推送改動的 worktree，用 `tools/msa_worktree_salvage.py` 先保存再移除（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）。
    - 以下路徑一律不動：正式排程 launchd `com.lottolab.b649-goalc-r1` 和它的 worktree `B649_PRODUCTION_56c9715c…`、`~/Library/Application Support/LottoLab/`、`/Users/kelvin/VibeCoding-WorkSpace/.task-data/*_OPERATIONAL_PREDICTION_LOOP_R1/`、產品程式有引用的專案外路徑、`data/` 和所有備份。例外：msa_merge 寫入前建立的 APFS clone 備份只保留最新一份，較舊的用 tools/msa_backup_retention.py（預設預覽；--execute 由 Owner 在終端機輸入 y）處理。
    - 窄例外：`data/databases/legacy/`、`imported/`、`backups/` 中，本機 SHA-256 等於雲端 SHA256SUMS、雲端物件大小／雜湊相符、無引用且未被開啟的檔，可用 `tools/msa_cloud_verified_delete.py`（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）移到 Trash；msa_merge 最新 clone 與其他 `data/` 路徑照舊不動。
+   - 窄例外：`tools/msa_scratch_clone_guard.py release` 可刪除它自己建立、檔頭版本未變、沒有人開啟的 `_scratch` 複本。
    - 主 checkout 不准執行 `git clean -x` 或 `git clean -X`。
 3. **實驗與正式分開**：實驗結果和正式結果分開存放、分開顯示。同一個策略重跑時，用同一個識別碼覆寫。這道護欄生效之前，實驗結果只寫進 `_scratch`。
 4. **封存保留期**：
@@ -91,7 +93,7 @@ msa_start() (
 
 - 正式庫放在主 checkout 的 `data/`，只有 G1 可以寫。雲端備份和還原的做法見 `data/databases/CLOUD_BACKUP_RESTORE.md`。
 - 任務產生的資料庫和暫存檔，放在 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/<名稱>/`。名稱不能含 `B649`（不分大小寫），路徑裡不能有叫 `LotteryNew` 的目錄。產品程式只放行這個子目錄。
-- 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，並在回報附上 `msa_delete` 指令。
+- 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，工具會直接清掉自己建立、內容未改、沒有人開啟的複本；印出 KEPT 的才在回報附上 `msa_delete` 指令。分片合併並逐列核對後，中間檔也要在回報附上 `msa_delete` 指令。
 - 不在專案外建新資料。專案外現有的路徑，沒有發布計畫就不搬。
 
 ## 舊規則

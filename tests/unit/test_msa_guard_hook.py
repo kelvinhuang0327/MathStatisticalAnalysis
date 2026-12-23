@@ -5,7 +5,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -193,3 +196,262 @@ def test_codex_project_hooks_register_shared_bash_pretooluse_guard() -> None:
     assert handler["timeout"] == 10
     assert "git rev-parse --show-toplevel" in handler["command"]
     assert ".claude/hooks/msa_guard.py" in handler["command"]
+
+
+RunFake = Callable[..., "subprocess.CompletedProcess[str]"]
+
+
+@pytest.fixture
+def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A main checkout plus one linked worktree, written as plain Git metadata files."""
+    for name in ("CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    main = (tmp_path / "main").resolve()
+    linked = (tmp_path / "linked").resolve()
+    entry = main / ".git" / "worktrees" / "linked"
+    entry.mkdir(parents=True)
+    linked.mkdir()
+    (main / ".git" / "HEAD").write_text("ref: refs/heads/topic\n", encoding="utf-8")
+    (entry / "HEAD").write_text("ref: refs/heads/linked\n", encoding="utf-8")
+    (entry / "commondir").write_text("../..\n", encoding="utf-8")
+    (entry / "gitdir").write_text(f"{linked / '.git'}\n", encoding="utf-8")
+    (linked / ".git").write_text(f"gitdir: {entry}\n", encoding="utf-8")
+    return main, linked
+
+
+def _time_out(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    raise subprocess.TimeoutExpired(cmd="git", timeout=2)
+
+
+def _git_answers(answers: dict[str, tuple[int, str]]) -> RunFake:
+    """Fake `subprocess.run` keyed by Git subcommand; unlisted subcommands time out."""
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        subcommand = command[3]
+        if subcommand not in answers:
+            return _time_out()
+        returncode, stdout = answers[subcommand]
+        return subprocess.CompletedProcess(command, returncode, stdout, "")
+
+    return run
+
+
+def test_worktree_lookup_timeout_still_blocks_deleting_another_worktree(
+    fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, linked = fake_repo
+    monkeypatch.setattr(subprocess, "run", _time_out)
+    assert GUARD.check_command(f"rm -rf {linked}", str(main)) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git push", "git push origin", "git push origin HEAD", "git push -u origin HEAD"],
+)
+def test_branch_lookup_timeout_blocks_push_with_retry_message(
+    command: str, fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setattr(subprocess, "run", _time_out)
+    reason = GUARD.check_command(command, str(main))
+    assert reason is not None
+    assert "temporary" in reason
+    assert "retry" in reason
+
+
+def test_failed_branch_lookup_is_not_treated_as_detached_head(
+    fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setattr(subprocess, "run", _git_answers({"branch": (128, "")}))
+    reason = GUARD.check_command("git push", str(main))
+    assert reason is not None
+    assert "retry" in reason
+
+
+def test_detached_head_is_a_known_answer_and_allows_bare_push(
+    fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setattr(subprocess, "run", _git_answers({"branch": (0, "")}))
+    assert GUARD.check_command("git push", str(main)) is None
+
+
+def test_upstream_lookup_timeout_blocks_bare_push(
+    fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setattr(subprocess, "run", _git_answers({"branch": (0, "topic\n")}))
+    reason = GUARD.check_command("git push", str(main))
+    assert reason is not None
+    assert "retry" in reason
+
+
+@pytest.mark.parametrize(
+    ("upstream", "blocked"),
+    [("", False), ("refs/remotes/origin/topic\n", False), ("refs/remotes/origin/main\n", True)],
+)
+def test_bare_push_is_decided_by_the_upstream_branch(
+    upstream: str,
+    blocked: bool,
+    fake_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _git_answers({"branch": (0, "topic\n"), "for-each-ref": (0, upstream)}),
+    )
+    assert (GUARD.check_command("git push", str(main)) is not None) is blocked
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -la",
+        "cat AGENTS.md",
+        "grep -rn pattern src | head -20",
+        "sed -n 1,20p AGENTS.md",
+        "ls | xargs grep -l pattern",
+        "git status --short",
+        "git push -u origin v2/task-branch",
+        "git push --force origin topic",
+        "git push origin main",
+        "git worktree remove somewhere",
+        "gh pr view 1",
+        "sqlite3 data/databases/lottolab.db 'select 1'",
+        "rm --help",
+    ],
+)
+def test_commands_that_need_no_repository_facts_never_look_them_up(
+    command: str, fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    calls: list[str] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        calls.append(repr(args))
+        raise AssertionError("unexpected repository lookup")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.setattr(GUARD, "_worktree_roots", record)
+    GUARD.check_command(command, str(main))
+    assert calls == []
+
+
+def test_deletion_check_does_not_start_git(
+    fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    calls: list[str] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        calls.append(repr(args))
+        raise AssertionError("unexpected git call")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    assert GUARD.check_command("rm -rf scratch/cache", str(main)) is None
+    assert calls == []
+
+
+@pytest.mark.parametrize("recorded", [None, "", "not-a-worktree-path\n", "/a/.git\n/b/.git\n"])
+def test_damaged_worktree_registration_blocks_deletion(
+    recorded: str | None, fake_repo: tuple[Path, Path]
+) -> None:
+    main, _ = fake_repo
+    gitdir = main / ".git" / "worktrees" / "linked" / "gitdir"
+    if recorded is None:
+        gitdir.unlink()
+    else:
+        gitdir.write_text(recorded, encoding="utf-8")
+    reason = GUARD.check_command("rm -rf scratch/cache", str(main))
+    assert reason is not None
+    assert "retry" in reason
+
+
+def test_damaged_registration_exits_two_through_the_hook_entry_point(
+    fake_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    main, _ = fake_repo
+    (main / ".git" / "worktrees" / "linked" / "gitdir").unlink()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_sample("rm -rf scratch", cwd=str(main))))
+    assert GUARD.main() == 2
+    assert "retry" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", [b"{not json", b"\xff\xfe\x00", b"[" * 100_000])
+def test_unreadable_hook_input_exits_two(raw: bytes) -> None:
+    result = subprocess.run(
+        [sys.executable, str(HOOK_PATH)], input=raw, capture_output=True, check=False, timeout=60
+    )
+    assert result.returncode == 2
+    assert b"hook input was unreadable" in result.stderr
+
+
+def test_cwd_outside_any_repository_still_protects_the_project_worktrees(
+    fake_repo: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, linked = fake_repo
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(main))
+    assert GUARD.check_command(f"rm -rf {linked}", str(outside)) is not None
+    assert GUARD.check_command("rm -rf cache", str(outside)) is None
+
+
+def test_cwd_outside_any_repository_stays_a_protected_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(subprocess, "run", _time_out)
+    assert GUARD.check_command("rm -rf data", str(tmp_path)) is not None
+
+
+def test_no_readable_repository_at_all_blocks_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "not-a-repository"))
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_COMMON_DIR", raising=False)
+    reason = GUARD.check_command("rm -rf cache", str(tmp_path))
+    assert reason is not None
+    assert "retry" in reason
+
+
+def test_registry_reading_matches_git_worktree_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name in ("CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    main = tmp_path / "main"
+    main.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "seed")
+    git("worktree", "add", "-q", "-b", "one", str(tmp_path / "linked one"))
+    git("worktree", "add", "-q", "--detach", str(tmp_path / "detached"))
+    git("worktree", "add", "-q", "--detach", str(tmp_path / "gone"))
+    (tmp_path / "gone" / ".git").unlink()
+    (tmp_path / "gone").rmdir()
+    expected = [
+        Path(line[len("worktree ") :]).resolve()
+        for line in git("worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    ]
+    assert len(expected) == 4
+    for cwd in (main, tmp_path / "linked one", tmp_path / "detached"):
+        assert sorted(GUARD._worktree_roots(cwd.resolve())) == sorted(expected)

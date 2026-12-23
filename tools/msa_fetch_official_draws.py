@@ -11,7 +11,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Protocol, cast
@@ -132,6 +132,9 @@ class DatabaseSnapshot:
     draws_create_sql: str
     ingestion_runs_create_sql: str
     draws_columns: tuple[str, ...]
+    existing_gap_draw_records: dict[LotteryType, dict[str, Draw]] = field(
+        default_factory=lambda: cast(dict[LotteryType, dict[str, Draw]], {})
+    )
 
 
 class DrawProvider(Protocol):
@@ -258,6 +261,7 @@ def load_database_snapshot(database_path: Path) -> DatabaseSnapshot:
         known_last_30: dict[LotteryType, tuple[Draw, ...]] = {}
         baseline_json: dict[tuple[LotteryType, str], tuple[str, str]] = {}
         existing_gap_draw_numbers: dict[LotteryType, frozenset[str]] = {}
+        existing_gap_draw_records: dict[LotteryType, dict[str, Draw]] = {}
         for lottery_type in LOTTERY_ORDER:
             rows = connection.execute(
                 "SELECT lottery_type, draw_number, draw_date, main_numbers_json, "
@@ -280,13 +284,16 @@ def load_database_snapshot(database_path: Path) -> DatabaseSnapshot:
 
             gap_start = GAP_STARTS[lottery_type].isoformat()
             gap_rows = connection.execute(
-                "SELECT draw_number FROM draws "
+                "SELECT lottery_type, draw_number, draw_date, main_numbers_json, "
+                "special_numbers_json FROM draws "
                 "WHERE lottery_type = ? AND draw_date >= ?",
                 (lottery_type.value, gap_start),
             ).fetchall()
-            existing_gap_draw_numbers[lottery_type] = frozenset(
-                str(row["draw_number"]) for row in gap_rows
-            )
+            existing_records = {
+                str(row["draw_number"]): _database_draw(row) for row in gap_rows
+            }
+            existing_gap_draw_records[lottery_type] = existing_records
+            existing_gap_draw_numbers[lottery_type] = frozenset(existing_records)
 
         connection.execute("COMMIT")
         return DatabaseSnapshot(
@@ -298,6 +305,7 @@ def load_database_snapshot(database_path: Path) -> DatabaseSnapshot:
             draws_create_sql=draws_create_sql,
             ingestion_runs_create_sql=ingestion_runs_create_sql,
             draws_columns=columns,
+            existing_gap_draw_records=existing_gap_draw_records,
         )
     except Exception:
         if connection.in_transaction:
@@ -484,7 +492,7 @@ def _record_number_errors(record: Draw) -> list[str]:
     return errors
 
 
-def _validate_gap_records(
+def validate_gap_records(
     lottery_type: LotteryType,
     records: tuple[Draw, ...],
     *,
@@ -492,6 +500,7 @@ def _validate_gap_records(
     date_from: date,
     date_to: date,
     existing_database_numbers: frozenset[str],
+    existing_database_draws: Mapping[str, Draw] | None = None,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     anomalies: list[dict[str, object]] = []
     sorted_records = tuple(
@@ -529,17 +538,32 @@ def _validate_gap_records(
             }
         )
 
-    database_overlaps = sorted(
-        set(draw_number_counts) & set(existing_database_numbers)
-    )
+    database_overlaps = sorted(set(draw_number_counts) & set(existing_database_numbers))
+    matching_database_records = 0
     for draw_number in database_overlaps:
-        anomalies.append(
-            {
-                "lottery": lottery_type.value,
-                "kind": "draw_already_present_in_database",
-                "draw_number": draw_number,
-            }
-        )
+        observed = next(record for record in sorted_records if record.draw_number == draw_number)
+        existing = (existing_database_draws or {}).get(draw_number)
+        if existing is not None and observed.comparison_value() == existing.comparison_value():
+            matching_database_records += 1
+            continue
+        if existing is None:
+            anomalies.append(
+                {
+                    "lottery": lottery_type.value,
+                    "kind": "draw_already_present_in_database",
+                    "draw_number": draw_number,
+                }
+            )
+        else:
+            anomalies.append(
+                {
+                    "lottery": lottery_type.value,
+                    "kind": "database_draw_conflict",
+                    "draw_number": draw_number,
+                    "database": existing.json_value(),
+                    "official": observed.json_value(),
+                }
+            )
 
     number_range_errors = 0
     date_errors = 0
@@ -596,7 +620,7 @@ def _validate_gap_records(
 
     period_errors = 0
     previous = anchor
-    for record in sorted_records:
+    for record in (row for row in sorted_records if row.draw_date > anchor.draw_date):
         if record.draw_date <= previous.draw_date:
             period_errors += 1
             anomalies.append(
@@ -643,14 +667,6 @@ def _validate_gap_records(
                     "draw_number": draw_number,
                 }
             )
-        for draw_number in sorted(observed_by_number.keys() - expected_numbers):
-            anomalies.append(
-                {
-                    "lottery": lottery_type.value,
-                    "kind": "pr511_unexpected_draw",
-                    "draw_number": draw_number,
-                }
-            )
         for draw_number in sorted(expected_numbers & observed_by_number.keys()):
             expected_date, expected_main, expected_special = PR511_BIG_LOTTO[draw_number]
             actual = observed_by_number[draw_number]
@@ -681,7 +697,8 @@ def _validate_gap_records(
         "duplicate_draw_dates": len(duplicate_dates),
         "draw_dates_reasonable": date_errors == 0,
         "number_range_errors": number_range_errors,
-        "database_overlaps": len(database_overlaps),
+        "database_overlaps": len(database_overlaps) - matching_database_records,
+        "matching_database_records": matching_database_records,
     }
     if lottery_type is LotteryType.BIG_LOTTO:
         checks["pr511_expected_draws"] = len(PR511_BIG_LOTTO)
@@ -1009,15 +1026,20 @@ def collect_and_validate(
             raise ValueError("provider version changed during one staging run")
 
         records = _provider_draws(response, lottery_type)
-        records_by_lottery[lottery_type] = records
         anchor = snapshot.known_last_30[lottery_type][-1]
-        checks, anomalies = _validate_gap_records(
+        checks, anomalies = validate_gap_records(
             lottery_type,
             records,
             anchor=anchor,
             date_from=date_from,
             date_to=today,
             existing_database_numbers=snapshot.existing_gap_draw_numbers[lottery_type],
+            existing_database_draws=snapshot.existing_gap_draw_records.get(lottery_type),
+        )
+        records_by_lottery[lottery_type] = tuple(
+            record
+            for record in records
+            if record.draw_number not in snapshot.existing_gap_draw_numbers[lottery_type]
         )
         checks_by_lottery[lottery_type] = checks
         gap_anomalies.extend(anomalies)

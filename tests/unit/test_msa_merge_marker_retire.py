@@ -432,6 +432,9 @@ def test_unknown_private_size_is_not_reported_as_releasable(
     folder = case.scratch / "unknown-size"
     folder.mkdir()
     (folder / "payload").write_bytes(b"data")
+    decision_folder = case.scratch / "unknown-decision"
+    decision_folder.mkdir()
+    (decision_folder / "payload").write_bytes(b"data")
 
     def unsupported_private_size(_path: Path) -> int:
         raise OSError("unsupported platform")
@@ -447,19 +450,32 @@ def test_unknown_private_size_is_not_reported_as_releasable(
             retire.PROVEN,
             runs=1,
             found=1,
-        )
+        ),
+        retire.Result(
+            decision_folder / retire.PENDING,
+            retire.ABSENT,
+            runs=1,
+            found=0,
+        ),
     ]
     output = case.scratch / "report-unknown"
     output.mkdir()
-    retire.report(case.scratch, results, output, 1)
+    now = max(folder.stat().st_mtime, decision_folder.stat().st_mtime) + 8 * 86400
+    retire.report(case.scratch, results, output, now)
 
     summary = (output / "summary.md").read_text(encoding="utf-8")
     assert "全部標記均已證明且私有大小可量測的資料夾 0 個" in summary
-    assert "另有 1 個全部標記均已證明但私有大小未知的資料夾" in summary
+    assert "以上資料夾已量測私有大小合計 0 bytes" in summary
+    assert "另有 2 個資料夾私有大小未知" in summary
     assert "## 私有大小未知 (未列入可解除標記清單)" in summary
     eligible = summary.split("## 全部標記均已證明的資料夾", 1)[1].split(
         "## 私有大小未知 (", 1
     )[0]
     unknown = summary.split("## 私有大小未知 (", 1)[1]
     assert "unknown-size" not in eligible
+    assert "unknown-decision" not in eligible
     assert "unknown-size" in unknown
+    assert "unknown-decision" in unknown
+    with (output / "owner-decision.csv").open(encoding="utf-8-sig") as stream:
+        (decision_row,) = list(csv.DictReader(stream))
+    assert decision_row["private_bytes"] == "unknown"

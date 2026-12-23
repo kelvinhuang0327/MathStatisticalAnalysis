@@ -607,7 +607,7 @@ def report(
         raise Refused("report directory is inside a folder containing markers")
     decisions: list[tuple[int | str, Path, str, str, str, int | None, int | None]] = []
     eligible: list[tuple[Path, int]] = []
-    unknown_size: list[Path] = []
+    unknown_size: set[Path] = set()
     mixed = 0
     for folder, group in groups.items():
         kinds = {item.category for item in group}
@@ -617,15 +617,17 @@ def report(
             if kinds == {PROVEN}:
                 size, _latest = measure_folder(folder)
                 if size is None:
-                    unknown_size.append(folder)
+                    unknown_size.add(folder)
                 else:
                     eligible.append((folder, size))
             continue
         size, latest = measure_folder(folder)
+        if size is None:
+            unknown_size.add(folder)
         if now - latest > 7 * 86400:
             decisions.append(
                 (
-                    size if size is not None else "",
+                    size if size is not None else "unknown",
                     folder,
                     datetime.fromtimestamp(latest, UTC).isoformat(),
                     " | ".join(sorted(kinds)),
@@ -699,14 +701,16 @@ def report(
         "",
         *(f"- {key} {counts[key]}" for key in (PROVEN, PARTLY, ABSENT, UNKNOWN)),
         "",
-        f"全部標記均已證明且私有大小可量測的資料夾 {len(eligible)} 個。私有大小 {private:,} bytes "
+        f"全部標記均已證明且私有大小可量測的資料夾 {len(eligible)} 個。"
+        f"以上資料夾已量測私有大小合計 {private:,} bytes "
         f" ({private / 2**30:.3f} GiB)。這是可解除標記的上限。其他刪除條件仍須另查。",
-        f"另有 {len(unknown_size)} 個全部標記均已證明但私有大小未知的資料夾, "
-        "未列入可解除標記清單或私有大小合計。",
+        f"另有 {len(unknown_size)} 個資料夾私有大小未知, "
+        "未列入可解除標記清單或已量測合計。",
         "改名不回收空間。此預覽未改名。",
         "",
         f"owner-decision.csv 列出含 NOT_IN_FORMAL 標記且最後異動超過 7 天的 "
-        f"{len(decisions)} 個資料夾。策略和格數為標記加總。空白表示未知。",
+        f"{len(decisions)} 個資料夾。private_bytes 欄位的 unknown 表示無法量測; "
+        "策略和格數空白表示未知。",
         "",
         "## Owner 終端機操作",
         "",
@@ -728,7 +732,7 @@ def report(
         "",
         "## 私有大小未知 (未列入可解除標記清單)",
         "",
-        *(f"- {folder}" for folder in unknown_size),
+        *(f"- {folder}" for folder in sorted(unknown_size)),
     ]
     with (output / "summary.md").open("x", encoding="utf-8") as stream:
         stream.write("\n".join(lines) + "\n")

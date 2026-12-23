@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import marshal
 import os
 import stat
 from collections.abc import Callable
@@ -50,6 +51,10 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayLifecycleStatus,
     ReplayStrategyInventoryItem,
 )
+from lottolab.infrastructure.persistence.official_ranking_result_cache import (
+    OfficialRankingResultCache,
+    ranking_program_digest,
+)
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     is_project_scratch_database_boundary,
@@ -70,6 +75,7 @@ _PERIODS = {"50": 50, "300": 300, "750": 750, "ALL": None}
 ReplayWindowDrawReader = Callable[[LotteryType, date, date], tuple[tuple[str, str], ...]]
 READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
 _READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
+_official_ranking_cache: OfficialRankingResultCache | None = None
 
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
@@ -954,7 +960,36 @@ def create_replay_backfill_router(
             if not registered or store.database.resolve() != Path(registered).resolve():
                 return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
             require_project_database_write_ready(store.database.resolve())
-            return ranking_response(store, lottery_type, window, include_excluded)
+            global _official_ranking_cache
+            if _official_ranking_cache is None:
+                source_root = Path(__file__).resolve().parents[4]
+                project_root = canonical_project_root()
+                cache_directory = (
+                    project_root / ".task-data" / "_scratch" / "official-ranking-result-cache"
+                )
+
+                def ranking_digest() -> str:
+                    from lottolab.application import replay_official_ranking as ranking_module
+
+                    source_digest = ranking_program_digest(
+                        source_root,
+                        manifest_path=cache_directory / ".program-inputs.json",
+                    )
+                    ranking_code = marshal.dumps(ranking_module.ranking_target_sort_key.__code__)
+                    return hashlib.sha256(source_digest.encode() + ranking_code).hexdigest()
+
+                _official_ranking_cache = OfficialRankingResultCache(
+                    cache_directory,
+                    program_digest=ranking_digest,
+                )
+            selected_store = store
+            return _official_ranking_cache.get_or_compute(
+                store.database.resolve(),
+                lottery_type.value,
+                window,
+                include_excluded,
+                lambda: ranking_response(selected_store, lottery_type, window, include_excluded),
+            )
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 

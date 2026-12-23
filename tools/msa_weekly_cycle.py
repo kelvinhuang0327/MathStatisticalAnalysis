@@ -15,6 +15,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
@@ -23,6 +24,7 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
+from lottolab.research.exact_coverage_baseline import exact_random_portfolio_coverage
 from tools import msa_sync_draws, msa_weekly_purchase_plan
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -155,6 +157,8 @@ def _exact_text(value: object) -> str:
 def _percent(value: object) -> str:
     if value is None:
         return "未提供"
+    if isinstance(value, Fraction):
+        return f"{float(value):.4%}"
     if isinstance(value, (float, int)):
         return f"{value:.4%}"
     text = str(value)
@@ -165,8 +169,29 @@ def _percent(value: object) -> str:
     return f"{number:.4%}"
 
 
+def random_baseline_probability(lottery: str, ticket_count: int) -> Fraction | None:
+    if type(ticket_count) is not int or ticket_count < 1:
+        return None
+    if lottery == "DAILY_539":
+        return exact_random_portfolio_coverage(39, 5, 2, ticket_count)
+    if lottery == "BIG_LOTTO":
+        from lottolab.application.biglotto_layout_catalog import (
+            OFFICIAL_ANY_PRIZE,
+            random_win_probability,
+        )
+
+        return random_win_probability(OFFICIAL_ANY_PRIZE, ticket_count)
+    if lottery == "POWER_LOTTO":
+        from lottolab.application.other_lottery_win_probability_audit import (
+            random_win_probability,
+        )
+
+        return random_win_probability(lottery, ticket_count)
+    return None
+
+
 def _line_table(
-    records: Sequence[dict[str, object]], baseline_by_cell: dict[tuple[str, int], object]
+    records: Sequence[dict[str, object]],
 ) -> list[str]:
     lines = [
         "| 彩種 | 開獎日／期號 | 票數 | 結果 | 精確期望 | 隨機基準 |",
@@ -187,7 +212,7 @@ def _line_table(
             result = "否"
         else:
             result = "待開獎"
-        baseline = baseline_by_cell.get((lottery, count))
+        baseline = random_baseline_probability(lottery, count)
         lines.append(
             f"| {lottery} | {draw_date}／{draw_number} | {count} | {result} | "
             f"{_exact_text(record.get('exact_portfolio_probability'))} | {_percent(baseline)} |"
@@ -220,12 +245,6 @@ def render_summary(
             for key in ("evaluated_draws", "missing_draws")
         )
     ]
-    baseline_by_cell: dict[tuple[str, int], object] = {}
-    for row in report_rows:
-        lottery, count = row.get("lottery_type"), row.get("ticket_count")
-        if isinstance(lottery, str) and isinstance(count, int):
-            baseline_by_cell[(lottery, count)] = row.get("table_p0")
-
     lines = [
         f"Owner 要做的事：若正式庫有缺口，請在互動終端機執行 `{owner_command}`，並輸入 `y` 確認。",
         "",
@@ -244,7 +263,7 @@ def render_summary(
         "",
     ]
     if settled_records:
-        lines.extend(_line_table(settled_records, baseline_by_cell))
+        lines.extend(_line_table(settled_records))
     else:
         lines.append("目前沒有已結算紀錄。")
     lines += [
@@ -256,7 +275,7 @@ def render_summary(
         "",
     ]
     if planned_records:
-        lines.extend(_line_table(planned_records, baseline_by_cell))
+        lines.extend(_line_table(planned_records))
     else:
         lines.append("本週計畫沒有可登記的購買期別。")
     lines += ["", "## 累計成功期數／評估期數", ""]
@@ -266,11 +285,19 @@ def render_summary(
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for row in report_rows:
+            lottery = row.get("lottery_type")
+            ticket_count = row.get("ticket_count")
+            random_baseline = (
+                random_baseline_probability(lottery, ticket_count)
+                if isinstance(lottery, str) and type(ticket_count) is int
+                else None
+            )
             lines.append(
-                f"| {row.get('lottery_type', '未知')} | {row.get('ticket_count', '未知')} | "
+                f"| {lottery if isinstance(lottery, str) else '未知'} | "
+                f"{ticket_count if type(ticket_count) is int else '未知'} | "
                 f"{row.get('wins', 0)}／{row.get('evaluated_draws', 0)} | "
                 f"{row.get('missing_draws', 0)} | {_percent(row.get('observed_rate'))} | "
-                f"{_percent(row.get('theoretical_rate'))} | {_percent(row.get('table_p0'))} |"
+                f"{_percent(row.get('theoretical_rate'))} | {_percent(random_baseline)} |"
             )
     else:
         lines.append("週報沒有可彙總的觀測。")

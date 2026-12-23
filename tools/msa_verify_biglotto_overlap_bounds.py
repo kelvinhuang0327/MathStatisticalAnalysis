@@ -1,0 +1,271 @@
+"""Independent recheck of the Big Lotto 11-20 ticket upper bounds.
+
+Reads the certificate of ``biglotto_overlap_lp_upper_bounds_r1`` and recomputes
+every bound from the stored multipliers. It deliberately imports nothing from
+``lottolab``: outcome counts come from a number-by-number dynamic program, and
+the linear program is evaluated column by column from the lemmas in
+``docs/research/biglotto-overlap-lp-upper-bounds-r1.md``.
+
+Exit code 0 means every recomputed bound equals the stored one.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import sys
+from collections.abc import Iterator, Sequence
+from fractions import Fraction
+from functools import cache
+from math import comb
+from pathlib import Path
+from typing import Any
+
+POOL = 49
+SIZE = 6
+DRAWN = 7  # six main numbers and the special
+NEEDED = 3
+K10_OPTIMUM_OUTCOMES = 176_345_645
+CERTIFICATE = Path(__file__).resolve().parents[1] / (
+    "docs/research/matrix-native-results/biglotto-overlap-lp-upper-bounds-r1.json"
+)
+
+
+@cache
+def sets_winning_all(memberships: tuple[int, ...], tickets: int) -> int:
+    """7-sets holding >= 3 numbers of every ticket; ``memberships`` has one mask per number."""
+    states: dict[tuple[int, ...], int] = {(0,) * (tickets + 1): 1}
+    for mask in memberships:
+        grown = dict(states)
+        for state, ways in states.items():
+            if state[0] == DRAWN:
+                continue
+            after = (
+                state[0] + 1,
+                *(min(NEEDED, hit + (mask >> i & 1)) for i, hit in enumerate(state[1:])),
+            )
+            grown[after] = grown.get(after, 0) + ways
+        states = grown
+    return states.get((DRAWN, *(NEEDED,) * tickets), 0)
+
+
+def numbers_of(blocks: Sequence[tuple[int, int]]) -> tuple[int, ...]:
+    masks = [mask for size, mask in blocks for _ in range(size)]
+    return tuple(masks + [0] * (POOL - len(masks)))
+
+
+SINGLE = sets_winning_all(numbers_of([(SIZE, 1)]), 1)
+
+
+def pair(t: int) -> int:
+    return sets_winning_all(numbers_of([(SIZE - t, 1), (SIZE - t, 2), (t, 3)]), 2)
+
+
+def three_ticket_types(cap: int) -> Iterator[tuple[tuple[int, int, int], int, int]]:
+    """``(sorted pairwise overlaps, common overlap, sets all three win)``."""
+    for overlaps in itertools.combinations_with_replacement(range(cap + 1), 3):
+        for common in range(overlaps[0] + 1):
+            ab, ac, bc = (t - common for t in overlaps)
+            a = SIZE - common - ab - ac
+            b = SIZE - common - ab - bc
+            c = SIZE - common - ac - bc
+            blocks = [(common, 7), (ab, 3), (ac, 5), (bc, 6), (a, 1), (b, 2), (c, 4)]
+            if min(a, b, c) < 0 or sum(size for size, _ in blocks) > POOL:
+                continue
+            yield overlaps, common, sets_winning_all(numbers_of(blocks), 3)
+
+
+def overlap_limit(previous_sets: int) -> int:
+    total = comb(POOL, DRAWN)
+    return max(
+        (
+            t
+            for t in range(SIZE)
+            if Fraction(SINGLE - pair(t)) >= Fraction(SINGLE * (total - previous_sets), total)
+        ),
+        default=0,
+    )
+
+
+def vectors_in(box: Sequence[tuple[int, int]], ceiling: int) -> Iterator[tuple[int, ...]]:
+    """Non-increasing vectors with the i-th entry inside the i-th interval."""
+    if not box:
+        yield ()
+        return
+    low, high = box[0]
+    for first in range(low, min(high, ceiling) + 1):
+        for rest in vectors_in(box[1:], first):
+            yield (first, *rest)
+
+
+def missing_vectors(k: int, boxes: Sequence[Sequence[tuple[int, int]]]) -> int:
+    depth = len(boxes[0])
+    slots = SIZE * k
+    spare = POOL - depth
+    needed = {
+        vector
+        for vector in vectors_in([(1, k)] * depth, k)
+        if sum(vector) + spare <= slots <= sum(vector) + spare * vector[-1]
+    }
+    for box in boxes:
+        needed.difference_update(vectors_in(box, k))
+    return len(needed)
+
+
+class Problem:
+    """Everything about one ticket count that does not depend on the box."""
+
+    def __init__(self, k: int, previous_sets: int) -> None:
+        self.k = k
+        self.cap = overlap_limit(previous_sets)
+        self.types = list(three_ticket_types(self.cap))
+        self.pairs = {t: pair(t) for t in range(self.cap + 1)}
+
+    def bound(self, box: Sequence[tuple[int, int]], raw: dict[str, int], scale: int) -> Fraction:
+        """``y.rhs + sum upper * positive reduced cost``, column by column."""
+        k, depth, top = self.k, len(box), box[0][1]
+        overlaps = range(self.cap + 1)
+        used: set[str] = set()
+
+        def y(name: str, inequality: bool = True) -> int:
+            value = raw.get(name, 0)
+            if inequality and value < 0:
+                raise ValueError(f"negative multiplier on {name}")
+            used.add(name)
+            return value
+
+        ranks = range(1, depth + 1)
+        taus = range(1, top)
+        total = (
+            y("numbers", False) * POOL
+            + y("slots", False) * SIZE * k
+            + y("triples", False) * comb(k, 3)
+            + y("moment1", False) * k * SINGLE
+        )
+        for i in ranks:
+            total += y(f"at_least_{i}") * -i + y(f"at_most_{i}") * (i - 1)
+        for r in ranks:
+            total += y(f"excess_triple_{r}") * -sum(comb(low, 3) for low, _ in box[:r])
+            total += y(f"excess_pair_{r}") * -sum(comb(low, 2) for low, _ in box[:r])
+
+        def column(cost: int, upper: int) -> int:
+            return max(0, cost) * upper
+
+        # c_j: how many 7-sets exactly j tickets win.
+        for j in range(1, k + 1):
+            price = (
+                y("moment1", False) * j
+                + y("moment2", False) * comb(j, 2)
+                + y("moment3", False) * comb(j, 3)
+            )
+            total += column(scale - price, k * SINGLE // j)
+        # n_d: how many numbers are on exactly d tickets.
+        for d in range(1, top + 1):
+            price = (
+                y("numbers", False)
+                + y("slots", False) * d
+                - y("pair_overlaps", False) * comb(d, 2)
+                - y("triple_overlaps", False) * comb(d, 3)
+            )
+            for i, (low, high) in enumerate(box, start=1):
+                price += y(f"at_least_{i}") * (-1 if d >= low else 0)
+                price += y(f"at_most_{i}") * (1 if d > high else 0)
+            for r in ranks:
+                price -= y(f"excess_triple_{r}") * comb(d, 3)
+                price -= y(f"excess_pair_{r}") * comb(d, 2)
+            for tau in taus:
+                price -= y(f"ticket_tau_{tau}_sum") * (k - 1) * d * max(0, d - 1 - tau)
+                price -= y(f"common_tau_{tau}_sum") * comb(d, 2) * max(0, d - 2 - tau)
+            total += column(-price, POOL)
+        # y_type: how many ticket triples overlap in this way.
+        for triple, common, wins in self.types:
+            price = (
+                y("triples", False)
+                + y("triple_overlaps", False) * common
+                - y("moment3", False) * wins
+            )
+            for r in ranks:
+                price += y(f"excess_triple_{r}") * max(0, common - r)
+            for t in overlaps:
+                times = triple.count(t)
+                in_common = times * common
+                on_tickets = times * (sum(triple) - t)
+                price += y(f"pairs_in_triples_{t}", False) * times
+                price += y(f"common_cap_{t}") * in_common + y(f"ticket_cap_{t}") * on_tickets
+                for tau in taus:
+                    price += y(f"common_tau_{tau}_{t}") * in_common
+                    price += y(f"ticket_tau_{tau}_{t}") * on_tickets
+            name = "y" + "".join(map(str, (*triple, common)))
+            used.add(name)
+            total += column(-price, comb(k, 3))
+        # P_t: how many ticket pairs share t numbers.
+        highs = [box[min(i, depth - 1)][1] for i in range(SIZE)]
+        for t in overlaps:
+            price = (
+                y(f"pairs_in_triples_{t}", False) * -(k - 2)
+                + y("pair_overlaps", False) * t
+                - y("moment2", False) * self.pairs[t]
+                - y(f"common_cap_{t}") * sum(max(0, d - 2) for d in highs[:t])
+                - y(f"ticket_cap_{t}") * 2 * max(0, sum(d - 1 for d in highs) - t)
+            )
+            for r in ranks:
+                price += y(f"excess_pair_{r}") * max(0, t - r)
+            for tau in taus:
+                price -= y(f"ticket_tau_{tau}_{t}") * 2 * (SIZE * tau - t)
+                price -= y(f"common_tau_{tau}_{t}") * t * tau
+            total += column(-price, comb(k, 2))
+        # Excess variables are unbounded above, so their columns must be closed.
+        for tau in taus:
+            for t in overlaps:
+                if y(f"ticket_tau_{tau}_{t}") > y(f"ticket_tau_{tau}_sum"):
+                    raise ValueError(f"open ticket excess column at tau={tau} t={t}")
+                if y(f"common_tau_{tau}_{t}") > y(f"common_tau_{tau}_sum"):
+                    raise ValueError(f"open common excess column at tau={tau} t={t}")
+        unknown = set(raw) - used
+        if unknown:
+            raise ValueError(f"unknown rows in certificate: {sorted(unknown)}")
+        return Fraction(total, scale)
+
+
+def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
+    """``(ticket count, bound in outcomes)`` for every row, plus any problems."""
+    previous = K10_OPTIMUM_OUTCOMES // DRAWN
+    bounds: list[tuple[int, int]] = []
+    problems: list[str] = []
+    for expected, row in zip(range(11, 21), payload["rows"], strict=True):
+        k = row["ticket_count"]
+        if k != expected:
+            return bounds, [f"expected K={expected}, found K={k}"]
+        problem = Problem(k, previous)
+        boxes = [[(low, high) for low, high in leaf["box"]] for leaf in row["leaves"]]
+        if missed := missing_vectors(k, boxes):
+            problems.append(f"K={k}: {missed} degree vectors are in no box")
+        worst = max(
+            problem.bound(box, leaf["duals"], payload["dual_scale"])
+            for box, leaf in zip(boxes, row["leaves"], strict=True)
+        )
+        previous = worst.numerator // worst.denominator
+        bounds.append((k, previous * DRAWN))
+        if row["upper_bound_outcomes"] != previous * DRAWN:
+            problems.append(f"K={k}: recomputed {previous * DRAWN} differs from the stored bound")
+    return bounds, problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("certificate", nargs="?", type=Path, default=CERTIFICATE)
+    args = parser.parse_args(argv)
+    payload = json.loads(args.certificate.read_text(encoding="utf-8"))["payload"]
+    bounds, problems = recheck(payload)
+    total = comb(POOL, DRAWN) * DRAWN
+    for k, outcomes in bounds:
+        print(f"K={k} bound {Fraction(outcomes, total)} = {outcomes / total:.4%}")
+    for problem in problems:
+        print(f"FAIL: {problem}", file=sys.stderr)
+    print("OK" if not problems else "FAILED")
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

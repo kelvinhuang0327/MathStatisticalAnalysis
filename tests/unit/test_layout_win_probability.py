@@ -38,12 +38,12 @@ def test_big_lotto_optima_are_the_certified_outcome_counts() -> None:
 @pytest.mark.parametrize(
     ("lottery", "ticket_count", "ceiling"),
     [
-        ("BIG_LOTTO", 11, Fraction(839067, 2603048)),
-        ("BIG_LOTTO", 12, Fraction(35220589, 100217348)),
+        ("BIG_LOTTO", 11, Fraction(9116463, 28633528)),
+        ("BIG_LOTTO", 12, Fraction(29468125, 85900584)),
         ("BIG_LOTTO", 34, Fraction(596724805, 601304088)),
     ],
 )
-def test_upper_bounds_come_from_the_chained_certificates(
+def test_upper_bounds_come_from_the_certificates(
     lottery: str, ticket_count: int, ceiling: Fraction
 ) -> None:
     result = layout_win_probability(lottery, ticket_count)  # type: ignore[arg-type]

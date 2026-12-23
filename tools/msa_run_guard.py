@@ -110,6 +110,8 @@ class _GuardArguments(argparse.Namespace):
     finish: str | None
     result: str | None
     outcome: str | None
+    next: str | None
+    next_by: str | None
     attempt_summary: bool
     days: int
     check_only: bool
@@ -169,6 +171,17 @@ def _positive_goal_argument(value: str) -> str:
     if not normalized:
         raise argparse.ArgumentTypeError("target normalizes to an empty value")
     return value
+
+
+def _next_step_argument(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise argparse.ArgumentTypeError("next step must not be empty")
+    if "\n" in value or "\r" in value:
+        raise argparse.ArgumentTypeError("next step must be a single line")
+    if len(normalized) > 200:
+        raise argparse.ArgumentTypeError("next step must be at most 200 characters")
+    return normalized
 
 
 def _build_parser() -> _GuardParser:
@@ -233,6 +246,16 @@ def _build_parser() -> _GuardParser:
         "--outcome",
         choices=FINISH_OUTCOMES,
         help="how the task ended (required for a scratch path; PR results default to COMPLETED)",
+    )
+    parser.add_argument(
+        "--next",
+        type=_next_step_argument,
+        help="one-line next step (up to 200 characters; use with --finish)",
+    )
+    parser.add_argument(
+        "--next-by",
+        choices=("owner", "agent"),
+        help="who should take the next step (default: agent; requires --next)",
     )
     parser.add_argument(
         "--attempt-summary",
@@ -1265,6 +1288,7 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"ALREADY_DONE={path}")
         return 0
     outcome = args.outcome or "COMPLETED"
+    next_by = args.next_by or "agent"
     free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1272,6 +1296,8 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         "result": result,
         "outcome": outcome,
         "reason": args.reason or outcome.lower(),
+        "next_step": args.next,
+        "next_by": next_by,
         "free_bytes_at_finish": free_bytes_at_finish,
     }
     record = json.loads(json.dumps(record, ensure_ascii=False))
@@ -1295,6 +1321,13 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         and not result.isdecimal()
     ):
         print("WARN=COMPLETED_WITHOUT_PR")
+    if outcome != "COMPLETED" and args.next is None:
+        print("WARN=NEXT_STEP_MISSING")
+        print(
+            "EXAMPLE=msa_start --finish "
+            f"{shlex.quote(identifier)} --result {shlex.quote(result)} "
+            f"--outcome {outcome} --next '補上明確的下一步' --next-by agent"
+        )
     _print_free_space(free_bytes_at_finish)
     _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
@@ -1823,6 +1856,8 @@ def main() -> NoReturn:
         finish=None,
         result=None,
         outcome=None,
+        next=None,
+        next_by=None,
         attempt_summary=False,
         days=7,
         check_only=False,
@@ -1839,6 +1874,12 @@ def main() -> NoReturn:
                 args.output_root,
             )
         ) or bool(args.distinct_from)
+        if args.next is not None and args.finish is None:
+            parser.error("--next can only be used with --finish")
+        if args.next_by is not None and args.finish is None:
+            parser.error("--next-by can only be used with --finish")
+        if args.next_by is not None and args.next is None:
+            parser.error("--next-by requires --next")
         if args.outcome is not None and args.finish is None:
             parser.error("--outcome can only be used with --finish")
         if args.attempt_summary:
@@ -1892,7 +1933,14 @@ def main() -> NoReturn:
                 args.identifier = argv[0]
             if "--check-only" in argv:
                 args.check_only = True
-            _append_attempt(args, int(exc.code or 2), "", parser.error_message)
+            uses_next_option = any(
+                argument in {"--next", "--next-by"}
+                or argument.startswith("--next=")
+                or argument.startswith("--next-by=")
+                for argument in argv
+            )
+            if not (args.finish is None and uses_next_option):
+                _append_attempt(args, int(exc.code or 2), "", parser.error_message)
         raise
     raise SystemExit(_run(args))
 

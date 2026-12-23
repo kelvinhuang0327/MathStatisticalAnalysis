@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print K tickets for the next draw on the best-known layout (read-only).
+"""Print K tickets for the next draw on the current best-known layout (read-only).
 
 Usage:
     msa_next_tickets.py --lottery BIG_LOTTO --k 5
@@ -36,10 +36,10 @@ from lottolab.application.biglotto_layout_catalog import (
     random_win_probability,
     supported_ticket_counts,
 )
-from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 MAX_LISTED_TICKETS = 60
@@ -70,7 +70,7 @@ def _layout(lottery: str, ticket_count: int) -> tuple[str, tuple[Ticket, ...], F
             return None
         return choice.source, tuple((t, None) for t in choice.tickets), choice.probability
     if lottery == "DAILY_539":
-        known539 = best_known_t539(ticket_count)
+        known539 = current_best_t539(ticket_count)
         if known539 is None:
             return None
         return known539.source, tuple((t, None) for t in known539.tickets), known539.probability

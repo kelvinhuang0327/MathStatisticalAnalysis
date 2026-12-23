@@ -20,7 +20,7 @@ Selection window: 2093 official BIG_LOTTO draws through 115000011. With Owner au
 | `legacy_biglotto__predict_biglotto_7bets__778d3a46678e` | `legacy_source_native_portfolios_wave28.py` | Bound: source producer, strictly prior history | 4: 8, 5: 27, 6: 643, 7: 1414 (tickets: periods) | 2092 available; 1 insufficient history; 0 source closure; 0 failed |
 | `legacy_biglotto__predict_biglotto_best__8f7cb601fb6c` | `legacy_source_native_portfolios_wave7.py` | Not bound: Original random skew state not preserved | 7 (last target sample) | not established |
 | `legacy_biglotto__predict_biglotto_radical__1f1c6e060b19` | `legacy_source_native_portfolios_wave31.py` | Bound: source producer, strictly prior history | 1: 2068 (tickets: periods) | 2068 available; 1 insufficient history; 24 source closure; 0 failed |
-| `legacy_biglotto__research_cluster_enhancements__7b28a7881270` | `legacy_source_native_portfolios_wave8.py` | Not bound: Module also loads fixed purchased ticket inputs with unverified timing | 15 (last target sample) | not established |
+| `legacy_biglotto__research_cluster_enhancements__7b28a7881270` | `legacy_source_native_portfolios_wave8.py` | Bound in L8A9: its producer reads only prior history (see below) | 14: 43, 15: 111 (tickets: periods) | 154 available; 100 insufficient history; 1839 source closure; 0 failed |
 | `legacy_biglotto__research_true_orthogonal__d8652a872a49` | `legacy_source_native_portfolios_wave9.py` | Bound: source producer, strictly prior history | 17: 2, 18: 25, 19: 159, 20: 1156, 21: 651 (tickets: periods) | 1993 available; 100 insufficient history; 0 source closure; 0 failed |
 | `legacy_biglotto__sbp_baseline_check__90e91add9209` | `legacy_source_native_portfolios_wave6.py` | Not bound: Original horizon-dependent random stream not preserved | 3 (last target sample) | not established |
 | `legacy_biglotto__scientific_baseline_report__a638f456eb66` | `legacy_source_native_portfolios_wave17.py` | Not bound: Original global random state not preserved | 7 (last target sample) | not established |
@@ -30,3 +30,10 @@ Selection window: 2093 official BIG_LOTTO draws through 115000011. With Owner au
 | `legacy_biglotto__predict_biglotto_triple_strike__236fe529c01f` | `not identified` | Not bound: Original producer and per-target tickets unavailable | unknown | not established |
 
 Each unavailable source closure is counted separately from successful availability: `predict_biglotto_radical` emitted an invalid native ticket for 24 targets, and `verify_gemini_3bet_claim` had a candidate pool below the required slice for 7 targets. The orthogonal producer can emit up to 21 tickets from its nine configurations; an initial sample-derived limit of 20 was corrected and the entire strategy rechecked. The nine unbound entries do not establish the original historical availability; last-target sample counts are evidence from the present substitute module only. The five unpreserved-random-state cases are not claimed to be unreproducible in all circumstances; their particular historical realizations are not available. Two source-wave8 strategies are excluded pending proof that fixed inputs predate the target or a safe separation of unrelated inputs.
+
+## L8A9: the two source-wave8 strategies
+
+`optimize_3rd_bet` and `research_cluster_enhancements` share a ported module but not their inputs.
+
+- `tools/research_cluster_enhancements.py` contains no purchased tickets, and `_cluster_enhancements` reads only the history it is given. A test replaces both constants and obtains the same tickets. It is bound, which makes 16 producers in the manifest.
+- `tools/optimize_3rd_bet.py` builds its ticket on two hand-written purchased tickets. The file and the constants first appear in the legacy repository on 2026-02-24 (commit `e56ce9f1`), after the last selection draw (2026-02-06), so they cannot be shown to predate any target. It stays unbound.

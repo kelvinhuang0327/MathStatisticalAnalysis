@@ -24,7 +24,10 @@ from lottolab.application.historical_replay_adapters import (
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.native_source_replay import NativeSourceReplay
-from lottolab.application.selection_ledger_replay import SelectionLedgerReplay
+from lottolab.application.selection_ledger_replay import (
+    CAUSALITY_REJECTED,
+    SelectionLedgerReplay,
+)
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -1415,6 +1418,14 @@ def _apply_execution_capabilities(
             item.execution_block_reason = "NO_CALLABLE_REPLAY_WRAPPER"
         else:
             item.execution_block_reason = None
+
+
+def _block_causality_rejected(items: Iterable[_MutableItem]) -> None:
+    for item in items:
+        reason = CAUSALITY_REJECTED.get(item.strategy_id)
+        if reason is not None:
+            item.reconstruction_reason = reason
+            item.execution_block_reason = reason
 
 
 _IMPORTED_REPLAY_SOURCE_KIND = "REPLAY_BACKFILL_IMPORTED_RESULT"
@@ -13171,6 +13182,7 @@ def load_replay_strategy_inventory(
         for evidence in resolved_native_binding_evidence
     ):
         raise ValueError("native_binding_evidence contains an invalid binding identity")
+    _block_causality_rejected(items.values())
     _apply_execution_capabilities(items.values(), tuple(resolved_native_binding_evidence))
 
     source_counts = (

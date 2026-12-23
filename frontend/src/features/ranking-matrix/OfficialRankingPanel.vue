@@ -9,7 +9,14 @@ import {
   type LotteryType,
   type RankingWindow,
 } from '../../api/rankingMatrix'
+import { queryLayoutDecisionTable } from '../../api/layoutWinProbability'
 import { renderBestTest, renderFamilyVerdict } from './familyVerdictText'
+import {
+  calculateLayoutUpgrade,
+  calculateLuckLine,
+  withinGroupOnlyWarningRows,
+  type LuckLine,
+} from './rankingComparison'
 
 const lottery = ref<LotteryType>('BIG_LOTTO')
 const windowSize = ref<RankingWindow>('RECENT_300')
@@ -21,7 +28,12 @@ const familyVerdict = ref<OfficialRankingFamilyVerdict | null>(null)
 const eligibilitySummary = ref<OfficialRankingResponse['eligibility_summary'] | null>(null)
 const error = ref('')
 const loading = ref(false)
+const layoutProbabilities = ref<Map<number, number | null>>(new Map())
+const layoutLoading = ref(true)
+const layoutLoadError = ref(false)
+const layoutTableCache = new Map<LotteryType, Map<number, number | null>>()
 let generation = 0
+let layoutGeneration = 0
 watch([lottery, windowSize], async () => {
   ticketFilter.value = 'ALL'
   const current = ++generation
@@ -43,6 +55,29 @@ watch([lottery, windowSize], async () => {
     if (current === generation) error.value = e instanceof Error ? e.message : '載入失敗'
   } finally {
     if (current === generation) loading.value = false
+  }
+}, { immediate: true })
+watch(lottery, async (selectedLottery) => {
+  const current = ++layoutGeneration
+  layoutLoading.value = true
+  layoutLoadError.value = false
+  const cached = layoutTableCache.get(selectedLottery)
+  if (cached !== undefined) {
+    layoutProbabilities.value = cached
+    layoutLoading.value = false
+    return
+  }
+  try {
+    const table = await queryLayoutDecisionTable(selectedLottery)
+    if (current === layoutGeneration) {
+      const probabilities = new Map(table.rows.map((row) => [row.ticket_count, row.best_known_value] as const))
+      layoutTableCache.set(selectedLottery, probabilities)
+      layoutProbabilities.value = probabilities
+    }
+  } catch {
+    if (current === layoutGeneration) layoutLoadError.value = true
+  } finally {
+    if (current === layoutGeneration) layoutLoading.value = false
   }
 }, { immediate: true })
 const ticketCounts = computed(() => [...new Set(rows.value.flatMap(row => row.ticket_count === null ? [] : [row.ticket_count]))].sort((a, b) => a - b))
@@ -74,8 +109,44 @@ function comparisonNoteText(row: OfficialRankingRow): string {
   }
 }
 const rowsWithoutExact = computed(() => visibleRows.value.filter(row => row.evaluated > 0 && (row.exact_expectation ?? null) === null).length)
+const groupOnlyWarningRows = computed(() => withinGroupOnlyWarningRows(rows.value))
+const groupLuckLines = computed(() => {
+  const grouped = new Map<string, OfficialRankingRow[]>()
+  for (const row of rows.value) {
+    if (row.comparison_group_id === null || row.comparison_group_id === undefined) continue
+    const group = grouped.get(row.comparison_group_id) ?? []
+    group.push(row)
+    grouped.set(row.comparison_group_id, group)
+  }
+  return new Map<string, LuckLine>([...grouped].map(([id, group]) => [
+    id,
+    calculateLuckLine(group, group[0]?.comparison_group_size, lottery.value),
+  ]))
+})
 function percent(n: number | null): string { return n === null ? 'UNKNOWN' : `${(n * 100).toFixed(2)}%` }
 function delta(n: number | null): string { return n === null ? 'UNKNOWN' : `${(n * 100).toFixed(2)} pp` }
+function signedDelta(n: number): string { return `${n > 0 ? '+' : ''}${(n * 100).toFixed(2)} pp` }
+function layoutUpgradeText(row: OfficialRankingRow): string {
+  if (layoutLoading.value) return '最佳排法資料載入中'
+  if (layoutLoadError.value) return '無法比較：最佳排法資料載入失敗'
+  const result = calculateLayoutUpgrade(row, lottery.value, layoutProbabilities.value.get(row.ticket_count ?? -1))
+  if (result.kind === 'already_best') return '已是最佳排法'
+  if (result.kind === 'unavailable') return `無法比較：${result.reason}`
+  return `+${result.percentagePoints.toFixed(2)} 個百分點`
+}
+function isLastVisibleComparisonRow(row: OfficialRankingRow, index: number): boolean {
+  const id = row.comparison_group_id
+  if (id === null || id === undefined || (row.comparison_group_size ?? 0) <= 1) return false
+  return visibleRows.value[index + 1]?.comparison_group_id !== id
+}
+function luckLineText(groupId: string | null | undefined): string {
+  if (groupId === null || groupId === undefined) return ''
+  const result = groupLuckLines.value.get(groupId)
+  if (result === undefined || result.kind === 'unavailable') {
+    return `純運氣線：無法比較（${result?.reason ?? '組內列資料缺漏'}）`
+  }
+  return `純運氣線：${percent(result.expectedRate)}（${result.strategyCount} 個獨立、沒有預測力策略的最高成功率期望）；第一名實際 ${percent(result.firstRate)}；差 ${signedDelta(result.difference)}。假設策略互相獨立；組內策略相似時運氣線會偏高。`
+}
 function gainInterval(row: OfficialRankingRow): string {
   const low = row.predictive_gain_ci_low ?? null
   const high = row.predictive_gain_ci_high ?? null
@@ -110,8 +181,8 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
     <p v-if="loading">載入中…</p><p v-else-if="error" role="alert">{{ error }}</p>
-    <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
-      <tr v-for="row in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small></td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr>
+    <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>改用最佳排法</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
+      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
     </tbody></table><p v-if="!visibleRows.length">沒有結果。</p></div>
   </section>
 </template>
@@ -120,4 +191,5 @@ label { display: inline-flex; gap: .4rem; margin: .5rem 1rem .5rem 0; }
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: .85rem; }
 th, td { border-bottom: 1px solid #ccd3dd; padding: .5rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.luck-line-row td { background: #f4f7fb; color: #25324a; font-weight: 500; }
 </style>

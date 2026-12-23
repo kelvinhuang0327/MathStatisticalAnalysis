@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -122,41 +123,173 @@ def _unwrap(tokens: Sequence[str]) -> tuple[str | None, list[str]]:
     return Path(args[index]).name, args[index + 1 :]
 
 
+class LookupUnavailable(Exception):
+    """A repository fact needed for a decision could not be read."""
+
+
+def _read_metadata(path: Path) -> str:
+    return os.fsdecode(path.read_bytes()).rstrip()
+
+
+def _common_dir(git_dir: Path) -> Path:
+    try:
+        value = _read_metadata(git_dir / "commondir")
+    except FileNotFoundError:
+        return git_dir.resolve(strict=False)
+    if not value:
+        raise OSError(f"empty {git_dir / 'commondir'}")
+    return (git_dir / value).resolve(strict=False)
+
+
+def _repository_at(start: Path) -> Path | None:
+    """Return the shared Git directory for `start`, or None outside any repository."""
+    for directory in (start, *start.parents):
+        dot_git = directory / ".git"
+        try:
+            mode = dot_git.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            # A bare repository, or a directory inside `.git`, is its own Git directory.
+            if all((directory / name).exists() for name in ("HEAD", "objects", "refs")):
+                return _common_dir(directory)
+            continue
+        if stat.S_ISDIR(mode):
+            if (dot_git / "HEAD").exists():
+                return _common_dir(dot_git)
+            continue
+        content = _read_metadata(dot_git)
+        git_dir = directory / content[len("gitdir: ") :]
+        if not content.startswith("gitdir: ") or not (git_dir / "HEAD").exists():
+            raise OSError(f"invalid {dot_git}")
+        return _common_dir(git_dir)
+    return None
+
+
+def _override_dir(cwd: Path) -> Path | None:
+    """Git honours these overrides, so the repository they name is protected as well."""
+    common = os.environ.get("GIT_COMMON_DIR")
+    if common:
+        return (cwd / common).resolve(strict=False)
+    git_dir = os.environ.get("GIT_DIR")
+    return _common_dir(cwd / git_dir) if git_dir else None
+
+
+def _registered_worktree(entry: Path) -> Path | None:
+    """Return the worktree one registration names, or None if it is not a registration."""
+    if not entry.is_dir():
+        return None
+    try:
+        recorded = _read_metadata(entry / "gitdir")
+    except FileNotFoundError:
+        if not entry.is_dir():  # removed while listing
+            return None
+        raise
+    if not recorded.endswith("/.git") or "\n" in recorded or "\0" in recorded:
+        raise OSError(f"damaged worktree registration {entry}")
+    return (entry / recorded[: -len("/.git")]).resolve(strict=False)
+
+
+def _registered_worktrees(common_dir: Path) -> list[Path]:
+    """Return what `git worktree list` reports, main checkout first, without running Git."""
+    # Imported here so that commands which delete nothing do not pay for it.
+    from concurrent.futures import ThreadPoolExecutor
+
+    main_checkout = common_dir.parent if common_dir.name == ".git" else common_dir
+    registry = common_dir / "worktrees"
+    try:
+        names = os.listdir(registry)
+    except FileNotFoundError:
+        names = []
+    # Opening hundreds of small files one by one takes seconds on a busy machine.
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        found = list(pool.map(_registered_worktree, [registry / name for name in names]))
+    linked = sorted((path for path in found if path is not None), key=str)
+    return [main_checkout, *linked]
+
+
 def _worktree_roots(cwd: Path) -> list[Path]:
     roots: list[Path] = []
     try:
+        discovered = _repository_at(cwd)
+        if discovered is None:
+            # Outside any repository: protect the directory itself and every project worktree.
+            project = os.environ.get("CLAUDE_PROJECT_DIR")
+            roots.append(Path(project or str(cwd)).resolve(strict=False))
+            project = project or str(Path(__file__).resolve().parents[2])
+            discovered = _repository_at(Path(project).resolve(strict=False))
+        if discovered is None:
+            raise OSError("no Git repository found")
+        roots.extend(_registered_worktrees(discovered))
+        override = _override_dir(cwd)
+        if override is not None:
+            roots.extend(_registered_worktrees(override))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise LookupUnavailable(
+            "Blocked because the worktree list could not be read; this may be temporary, "
+            f"so retry the command ({exc})."
+        ) from exc
+    return list(dict.fromkeys(roots))
+
+
+def _git_answer(cwd: Path, fact: str, args: Sequence[str]) -> str:
+    unavailable = (
+        f"Blocked because the {fact} could not be determined; this may be temporary, so retry, "
+        "or name the task branch explicitly (`git push origin <branch>`)."
+    )
+    try:
         result = subprocess.run(
-            ["git", "-C", str(cwd), "worktree", "list", "--porcelain"],
+            ["git", "-C", str(cwd), *args],
             check=False,
             capture_output=True,
             text=True,
             timeout=2,
         )
-        if result.returncode == 0:
-            for line in result.stdout.splitlines():
-                if line.startswith("worktree "):
-                    roots.append(Path(line[len("worktree ") :]).resolve(strict=False))
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if not roots:
-        fallback = os.environ.get("CLAUDE_PROJECT_DIR")
-        roots.append(Path(fallback or str(cwd)).resolve(strict=False))
-    return roots
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LookupUnavailable(unavailable) from exc
+    if result.returncode != 0:
+        raise LookupUnavailable(unavailable)
+    return result.stdout.strip()
 
 
 def _current_branch(cwd: Path) -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd), "branch", "--show-current"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    branch = result.stdout.strip()
-    return branch if result.returncode == 0 and branch else None
+    """Return the checked-out branch, or None for a detached HEAD."""
+    return _git_answer(cwd, "current Git branch", ["branch", "--show-current"]) or None
+
+
+def _upstream_branch(cwd: Path, branch: str) -> str | None:
+    """Return the last component of the upstream of `branch`, or None if it has none."""
+    upstream = _git_answer(
+        cwd, "push upstream", ["for-each-ref", "--format=%(upstream)", f"refs/heads/{branch}"]
+    )
+    return upstream.rsplit("/", 1)[-1] or None
+
+
+class _RepoFacts:
+    """Repository facts for one evaluation, looked up only when a rule needs them."""
+
+    def __init__(self, cwd: Path, roots: list[Path] | None, current_branch: str | None) -> None:
+        self._cwd = cwd
+        self._roots = roots
+        self._given_branch = current_branch
+        self._branches: dict[Path, str | None] = {}
+
+    def roots(self) -> list[Path]:
+        if self._roots is None:
+            self._roots = _worktree_roots(self._cwd)
+        return self._roots
+
+    def _checked_out(self, cwd: Path) -> str | None:
+        if cwd not in self._branches:
+            self._branches[cwd] = _current_branch(cwd)
+        return self._branches[cwd]
+
+    def current_branch(self, cwd: Path) -> str | None:
+        if cwd == self._cwd and self._given_branch is not None:
+            return self._given_branch
+        return self._checked_out(cwd)
+
+    def upstream_branch(self, cwd: Path) -> str | None:
+        branch = self._checked_out(cwd)
+        return None if branch is None else _upstream_branch(cwd, branch)
 
 
 def _normalize_path(raw: str, cwd: Path) -> Path | None:
@@ -208,7 +341,6 @@ def _target_paths(args: Sequence[str], cwd: Path) -> list[Path]:
 
 def _protected_path_reason(path: Path, roots: Sequence[Path]) -> str | None:
     for root in roots:
-        root = root.resolve(strict=False)
         for protected_name, label in (("data", "data/"), (".task-data", ".task-data/")):
             protected = root / protected_name
             if _is_within(path, protected) or _is_within(protected, path):
@@ -218,11 +350,9 @@ def _protected_path_reason(path: Path, roots: Sequence[Path]) -> str | None:
     return None
 
 
-def _deletion_block(
-    command_name: str, args: Sequence[str], roots: Sequence[Path], cwd: Path
-) -> str | None:
+def _deletion_block(args: Sequence[str], facts: _RepoFacts, cwd: Path) -> str | None:
     for path in _target_paths(args, cwd):
-        protected = _protected_path_reason(path, roots)
+        protected = _protected_path_reason(path, facts.roots())
         if protected:
             return (
                 f"Blocked destructive command on {protected}. Use `tools/msa_delete.py` "
@@ -288,7 +418,7 @@ def _push_positionals(args: Sequence[str]) -> list[str]:
     return positionals
 
 
-def _git_block(args: Sequence[str], cwd: Path, current_branch: str | None) -> str | None:
+def _git_block(args: Sequence[str], cwd: Path, facts: _RepoFacts) -> str | None:
     subcommand, subargs, effective_cwd = _git_subcommand(args, cwd)
     if subcommand == "worktree" and subargs and subargs[0] in {"remove", "prune"}:
         return (
@@ -315,50 +445,24 @@ def _git_block(args: Sequence[str], cwd: Path, current_branch: str | None) -> st
             or arg.startswith("--force-with-lease")
             for arg in subargs
         )
+        if force:
+            return "Blocked force push. Push the task branch normally; use a PR for `main`."
         positionals = _push_positionals(subargs)
         main_target = any(_is_main_ref(ref) for ref in positionals[1:])
         pushes_all = "--all" in subargs or "--mirror" in subargs
-        effective_branch = (
-            current_branch if effective_cwd == cwd else _current_branch(effective_cwd)
-        )
-        if force:
-            return "Blocked force push. Push the task branch normally; use a PR for `main`."
+        names_no_branch = len(positionals) <= 1
         if (
             main_target
             or pushes_all
-            or (effective_branch == "main" and (len(positionals) <= 1 or positionals[-1] == "HEAD"))
+            or (
+                (names_no_branch or positionals[-1] == "HEAD")
+                and facts.current_branch(effective_cwd) == "main"
+            )
         ):
             return "Blocked push to `main`. Push a task branch and open a PR for Owner review."
-        if len(positionals) <= 1:
-            upstream = _upstream_branch(effective_cwd)
-            if upstream == "main":
-                return "Blocked push whose upstream is `main`. Push a task branch and open a PR."
+        if names_no_branch and facts.upstream_branch(effective_cwd) == "main":
+            return "Blocked push whose upstream is `main`. Push a task branch and open a PR."
     return None
-
-
-def _upstream_branch(cwd: Path) -> str | None:
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(cwd),
-                "rev-parse",
-                "--abbrev-ref",
-                "--symbolic-full-name",
-                "@{upstream}",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    branch = result.stdout.strip().rsplit("/", 1)[-1]
-    return branch or None
 
 
 def _gh_block(args: Sequence[str]) -> str | None:
@@ -457,8 +561,7 @@ def _python_database_block(args: Sequence[str], cwd: Path) -> str | None:
 def _inspect_segment(
     tokens: Sequence[str],
     cwd: Path,
-    roots: Sequence[Path],
-    current_branch: str | None,
+    facts: _RepoFacts,
     depth: int = 0,
 ) -> str | None:
     if not tokens or depth > 5:
@@ -469,20 +572,20 @@ def _inspect_segment(
     if command_name in SHELL_COMMANDS:
         for index, arg in enumerate(args):
             if arg in {"-c", "--command"} and index + 1 < len(args):
-                return _inspect_command(args[index + 1], cwd, roots, current_branch, depth + 1)
+                return _inspect_command(args[index + 1], cwd, facts, depth + 1)
             if (
                 arg.startswith("-")
                 and not arg.startswith("--")
                 and "c" in arg[1:]
                 and index + 1 < len(args)
             ):
-                return _inspect_command(args[index + 1], cwd, roots, current_branch, depth + 1)
+                return _inspect_command(args[index + 1], cwd, facts, depth + 1)
     if command_name in DELETE_COMMANDS:
-        reason = _deletion_block(command_name, args, roots, cwd)
+        reason = _deletion_block(args, facts, cwd)
         if reason:
             return reason
     if command_name == "git":
-        reason = _git_block(args, cwd, current_branch)
+        reason = _git_block(args, cwd, facts)
         if reason:
             return reason
     if command_name == "gh":
@@ -494,13 +597,13 @@ def _inspect_segment(
         while index < len(args) and args[index].startswith("-"):
             option = args[index]
             index += 2 if option in WRAPPER_VALUE_OPTIONS["xargs"] and index + 1 < len(args) else 1
-        nested = _inspect_segment(args[index:], cwd, roots, current_branch, depth + 1)
+        nested = _inspect_segment(args[index:], cwd, facts, depth + 1)
         if nested:
             return nested
     if command_name in {"find", "find.exe"}:
         for index, arg in enumerate(args):
             if arg in {"-exec", "-execdir"}:
-                nested = _inspect_segment(args[index + 1 :], cwd, roots, current_branch, depth + 1)
+                nested = _inspect_segment(args[index + 1 :], cwd, facts, depth + 1)
                 if nested:
                     return nested
     if command_name == "sqlite3":
@@ -513,8 +616,7 @@ def _inspect_segment(
 def _inspect_command(
     command: str,
     cwd: Path,
-    roots: Sequence[Path],
-    current_branch: str | None,
+    facts: _RepoFacts,
     depth: int = 0,
 ) -> str | None:
     try:
@@ -526,7 +628,7 @@ def _inspect_command(
             )
         return None
     for segment in segments:
-        reason = _inspect_segment(segment, cwd, roots, current_branch, depth)
+        reason = _inspect_segment(segment, cwd, facts, depth)
         if reason:
             return reason
     return None
@@ -542,10 +644,13 @@ def check_command(
     roots = (
         [Path(root).resolve(strict=False) for root in worktree_roots]
         if worktree_roots is not None
-        else _worktree_roots(working_directory)
+        else None
     )
-    branch = current_branch if current_branch is not None else _current_branch(working_directory)
-    return _inspect_command(command, working_directory, roots, branch)
+    facts = _RepoFacts(working_directory, roots, current_branch)
+    try:
+        return _inspect_command(command, working_directory, facts)
+    except LookupUnavailable as exc:
+        return str(exc)
 
 
 def evaluate_payload(payload: Any) -> str | None:
@@ -565,7 +670,7 @@ def evaluate_payload(payload: Any) -> str | None:
 def main() -> int:
     try:
         payload: Any = json.load(sys.stdin)
-    except (json.JSONDecodeError, OSError):
+    except Exception:  # Bad JSON, bad encoding, nesting too deep, I/O errors.
         print("Blocked because hook input was unreadable.", file=sys.stderr)
         return 2
     try:

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
+import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
 import type { FamilyVerdict } from '../familyVerdictText'
@@ -67,7 +68,12 @@ function verdictSeedRow(seed: VerdictSeedCase, row: VerdictSeedRow, ticketCount 
   }
 }
 
-afterEach(() => vi.unstubAllGlobals())
+vi.mock('../../../api/layoutWinProbability', () => ({ queryLayoutDecisionTable: vi.fn() }))
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.mocked(queryLayoutDecisionTable).mockReset()
+})
 
 it('resets the ticket filter when lottery or window changes', async () => {
   const row = (strategy_id: string, ticket_count: number) => ({
@@ -121,20 +127,20 @@ it('resets the ticket filter when lottery or window changes', async () => {
   expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('無 manifest 1')
 
   await ticket.setValue('30')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankingRows(wrapper)).toHaveLength(1)
   await lottery.setValue('POWER_LOTTO')
   await flushPromises()
   expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(rankingRows(wrapper)).toHaveLength(2)
   expect(wrapper.get('tbody').text()).toContain('power-2')
   expect(wrapper.get('tbody').text()).toContain('power-5')
 
   await ticket.setValue('2')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankingRows(wrapper)).toHaveLength(1)
   await window.setValue('FULL')
   await flushPromises()
   expect((ticket.element as HTMLSelectElement).value).toBe('ALL')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(rankingRows(wrapper)).toHaveLength(2)
 })
 
 it('shows excluded warmup periods beside the displayed date range only when present', async () => {
@@ -177,7 +183,7 @@ it('shows excluded warmup periods beside the displayed date range only when pres
 
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-  const rows = wrapper.findAll('tbody tr')
+  const rows = rankingRows(wrapper)
 
   expect(rows[0]?.text()).toContain('2008-01-24–2025-08-14')
   expect(rows[0]?.text()).toContain('排除熱身 30 期')
@@ -249,13 +255,13 @@ it('switches lottery and window and displays Power Lotto success-rate results', 
   expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('lottery_type=POWER_LOTTO&window=RECENT_50')
   expect(wrapper.text()).toContain('威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。')
   expect(wrapper.text()).not.toContain('精確期望、排法增益、預測增益尚未計算。')
-  expect(wrapper.get('tbody tr').text()).toContain('100.00%')
-  expect(wrapper.get('tbody tr').text()).toContain('11.78%')
-  expect(wrapper.get('tbody tr').findAll('td').slice(16, 19).map(cell => cell.text())).toEqual([
-    'UNKNOWN',
-    'UNKNOWN',
-    'UNKNOWN',
-  ])
+  expect(rankingRows(wrapper)[0]!.text()).toContain('100.00%')
+  expect(rankingRows(wrapper)[0]!.text()).toContain('11.78%')
+  const resultCells = rankingRows(wrapper)[0]!.findAll('td')
+  expect(resultCells[16]?.text()).toBe('UNKNOWN')
+  expect(resultCells[17]?.text()).toContain('無法比較')
+  expect(resultCells[18]?.text()).toBe('UNKNOWN')
+  expect(resultCells[19]?.text()).toBe('UNKNOWN')
   expect(wrapper.get('[data-testid="gain-fallback"]').text()).toContain('照舊看「成功率 vs 基準」')
 })
 
@@ -266,8 +272,8 @@ it('does not display zero successes when a cohort has no evaluated periods', asy
   })))
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-  expect(wrapper.get('tbody tr').text()).toContain('UNKNOWN')
-  expect(wrapper.get('tbody tr').text()).not.toMatch(/\s0\s/)
+  expect(rankingRows(wrapper)[0]!.text()).toContain('UNKNOWN')
+  expect(rankingRows(wrapper)[0]!.text()).not.toMatch(/\s0\s/)
 })
 
 it('shows an undetermined window without a rate or rank', async () => {
@@ -282,7 +288,7 @@ it('shows an undetermined window without a rate or rank', async () => {
   })))
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-  const row = wrapper.get('tbody tr').text()
+  const row = rankingRows(wrapper)[0]!.text()
   expect(row).toContain('WINDOW_UNDETERMINED')
   expect(row).toContain('窗口無法判定')
   expect(row).toContain('UNKNOWN')
@@ -336,9 +342,9 @@ it('shows exact expectation and both gains, using UNKNOWN for null values', asyn
   expect(wrapper.get('thead').text()).toContain('結構增益')
   expect(wrapper.get('thead').text()).toContain('預測增益')
   expect(wrapper.get('thead').text()).not.toContain('排法增益')
-  const rows = wrapper.findAll('tbody tr')
-  expect(rows[0]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['42.00%', '7.00 pp', '13.00 pp'])
-  expect(rows[1]?.findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN', 'UNKNOWN'])
+  const rows = rankingRows(wrapper)
+  expect(rows[0]?.findAll('td').slice(16, 20).map(cell => cell.text())).toEqual(['42.00%', '無法比較：最佳排法資料載入失敗', '7.00 pp', '13.00 pp'])
+  expect(rows[1]?.findAll('td').slice(16, 20).map(cell => cell.text())).toEqual(['UNKNOWN', '無法比較：最佳排法資料載入失敗', 'UNKNOWN', 'UNKNOWN'])
   expect(rows[1]?.findAll('td').slice(13, 16).map(cell => cell.text())).toEqual(['55.00%', '35.00%', '20.00 pp'])
   expect(wrapper.get('[data-testid="gain-fallback"]').text()).toBe('1 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。')
 })
@@ -363,8 +369,12 @@ it('shows both gain columns for every Big Lotto row with #689 hand-checked value
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   const headers = wrapper.findAll('thead th').map(cell => cell.text())
-  expect(headers.slice(16, 19)).toEqual(['精確期望', '結構增益', '預測增益'])
-  expect(wrapper.get('tbody tr').findAll('td').slice(16, 19).map(cell => cell.text())).toEqual(['15.30%', '0.75 pp', '1.19 pp'])
+  expect(headers.slice(16, 20)).toEqual(['精確期望', '改用最佳排法', '結構增益', '預測增益'])
+  const layoutCells = rankingRows(wrapper)[0]!.findAll('td')
+  expect(layoutCells[16]?.text()).toBe('15.30%')
+  expect(layoutCells[17]?.text()).toContain('無法比較')
+  expect(layoutCells[18]?.text()).toBe('0.75 pp')
+  expect(layoutCells[19]?.text()).toBe('1.19 pp')
   expect(wrapper.find('[data-testid="gain-fallback"]').exists()).toBe(false)
 })
 
@@ -395,13 +405,13 @@ it('shows read-only reliability columns without changing the server rank order',
   expect(wrapper.get('thead').text()).toContain('預測增益 95% 區間')
   expect(wrapper.get('thead').text()).toContain('p 值 / 組內 Holm 校正')
   expect(wrapper.get('thead').text()).toContain('收縮後預測增益')
-  const rows = wrapper.findAll('tbody tr')
+  const rows = rankingRows(wrapper)
   expect(rows.map(row => row.get('[data-testid="comparison-rank"]').text()))
     .toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
-  expect(rows[0]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['-0.77 pp ~ 9.60 pp', '0.0800 / 0.1600', '0.00 pp'])
-  expect(rows[1]?.findAll('td').slice(19, 22).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN / UNKNOWN', 'UNKNOWN'])
+  expect(rows[0]?.findAll('td').slice(20, 23).map(cell => cell.text())).toEqual(['-0.77 pp ~ 9.60 pp', '0.0800 / 0.1600', '0.00 pp'])
+  expect(rows[1]?.findAll('td').slice(20, 23).map(cell => cell.text())).toEqual(['UNKNOWN', 'UNKNOWN / UNKNOWN', 'UNKNOWN'])
   expect(wrapper.get('thead').text()).toContain('最小可偵測增益')
-  expect(rows.map(row => row.findAll('td')[22]?.text())).toEqual(['4.25 pp', 'UNKNOWN'])
+  expect(rows.map(row => row.findAll('td')[23]?.text())).toEqual(['4.25 pp', 'UNKNOWN'])
 })
 
 it('marks zero-gain strategies and merged aliases', async () => {
@@ -426,7 +436,7 @@ it('marks zero-gain strategies and merged aliases', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
 
-  const rows = wrapper.findAll('tbody tr')
+  const rows = rankingRows(wrapper)
   expect(rows[0]?.find('[data-testid="zero-gain"]').text()).toBe('零增益')
   expect(rows[0]?.find('[data-testid="merged-alias"]').exists()).toBe(false)
   expect(rows[1]?.find('[data-testid="merged-alias"]').text()).toBe('別名，已合併到 kept')
@@ -477,7 +487,8 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
 
     if (seed.id === 'layout-expectation-but-lower-observed-rate') {
       expect(line).toContain('未顯著不證明效果為零。')
-      expect(wrapper.get('tbody tr').findAll('td').slice(13, 19).map(cell => cell.text())).toEqual([
+      const cells = rankingRows(wrapper)[0]!.findAll('td')
+      expect([13, 14, 15, 16, 18, 19].map(index => cells[index]?.text())).toEqual([
         '1.00%', '2.00%', '-1.00 pp', '3.00%', '1.00 pp', '-2.00 pp',
       ])
     } else if (seed.id === 'positive-observed-difference-not-holm-significant') {
@@ -491,7 +502,8 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
     } else if (seed.id === 'significant-residual-but-random-baseline-higher') {
       expect(line).toContain('觀測成功率高於各自的精確結構期望')
       expect(line).toContain('不代表觀測成功率高於隨機選票基準')
-      expect(wrapper.get('tbody tr').findAll('td').slice(13, 19).map(cell => cell.text())).toEqual([
+      const cells = rankingRows(wrapper)[0]!.findAll('td')
+      expect([13, 14, 15, 16, 18, 19].map(index => cells[index]?.text())).toEqual([
         '14.00%', '20.00%', '-6.00 pp', '10.00%', '-10.00 pp', '4.00 pp',
       ])
     } else if (seed.id === 'partial-testability-whole-page-holm') {
@@ -518,14 +530,14 @@ it('keeps the family verdict denominator at whole-page scope after ticket filter
   await flushPromises()
   const line = wrapper.get('[data-testid="family-verdict"]').text()
   const ticketFilter = wrapper.get('select:not([data-testid])')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(5)
+  expect(rankingRows(wrapper)).toHaveLength(5)
   expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
 
   await ticketFilter.setValue('3')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(3)
+  expect(rankingRows(wrapper)).toHaveLength(3)
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toBe(line)
   await ticketFilter.setValue('5')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+  expect(rankingRows(wrapper)).toHaveLength(2)
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toBe(line)
 })
 
@@ -564,7 +576,7 @@ it('does not describe the minimum-p strategy as the highest-rate or top-ranked s
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   const line = wrapper.get('[data-testid="family-verdict"]').text()
-  const rows = wrapper.findAll('tbody tr')
+  const rows = rankingRows(wrapper)
 
   expect(rows[0]?.findAll('td')[1]?.text()).toContain('高成功率策略')
   expect(rows[0]?.findAll('td')[13]?.text()).toBe('90.00%')
@@ -631,14 +643,14 @@ it('shows structural versions by default and the replaced originals on request',
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
 
-  let rows = wrapper.findAll('tbody tr')
+  let rows = rankingRows(wrapper)
   expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'Q'])
   expect(rows[0]?.get('[data-testid="structural-original"]').text()).toBe('結構版；原版 p 同窗口成功率 25.00%（2 期）')
   const toggle = wrapper.get('[data-testid="show-replaced-originals"]')
   expect(toggle.element.parentElement?.textContent).toContain('也顯示有結構版的原版（1 列）')
 
   await toggle.setValue(true)
-  rows = wrapper.findAll('tbody tr')
+  rows = rankingRows(wrapper)
   expect(rows).toHaveLength(3)
   expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
 })
@@ -649,7 +661,7 @@ it('hides the original toggle when no row has a structural version', async () =>
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.find('[data-testid="show-replaced-originals"]').exists()).toBe(false)
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankingRows(wrapper)).toHaveLength(1)
 })
 
 function comparisonRow(strategy_id: string, overrides: Record<string, unknown> = {}) {
@@ -673,8 +685,71 @@ async function mountRows(items: unknown[], extra: Record<string, unknown> = {}) 
   return wrapper
 }
 
+function layoutTable(lottery: LayoutLottery, bestByTicket: Record<number, number>): LayoutDecisionTableResponse {
+  return {
+    lottery,
+    win_definition: 'ANY_PRIZE',
+    rows: Array.from({ length: 20 }, (_, index) => ({
+      ticket_count: index + 1,
+      best_known_value: bestByTicket[index + 1] ?? 0.5,
+    })),
+  } as unknown as LayoutDecisionTableResponse
+}
+
+const rankingRows = (wrapper: ReturnType<typeof mount>) =>
+  wrapper.findAll('tbody tr').filter(row => row.find('[data-testid="ranking-cell"]').exists())
+
 const rankTexts = (wrapper: ReturnType<typeof mount>) =>
   wrapper.findAll('[data-testid="comparison-rank"]').map(cell => cell.text())
+
+it('shows the best-layout gain and labels a row that is already at that probability', async () => {
+  vi.mocked(queryLayoutDecisionTable).mockImplementation(async (lottery) => layoutTable(lottery, { 5: 0.516 }))
+  const items = [
+    comparisonRow('layout-gain', {
+      ticket_count: 5, exact_expectation: 0.4539, evaluated: 100,
+      target_ids: ['114000081'],
+    }),
+    comparisonRow('already-optimal', {
+      ticket_count: 5, exact_expectation: 0.516, evaluated: 100,
+      target_ids: ['114000081'],
+    }),
+  ]
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ items }) } as Response)))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  await wrapper.get('[data-testid="official-lottery"]').setValue('DAILY_539')
+  await flushPromises()
+
+  expect(rankingRows(wrapper).map(row => row.get('[data-testid="layout-upgrade"]').text()))
+    .toContain('+6.21 個百分點')
+  expect(rankingRows(wrapper).map(row => row.get('[data-testid="layout-upgrade"]').text()))
+    .toContain('已是最佳排法')
+  wrapper.unmount()
+})
+
+it('shows the group luck line and the group-only correction note without changing p cells', async () => {
+  vi.mocked(queryLayoutDecisionTable).mockImplementation(async (lottery) => layoutTable(lottery, { 5: 0.2 }))
+  const group = { comparison_group_id: 'real-group', comparison_group_size: 2 }
+  const wrapper = await mountRows([
+    comparisonRow('first', {
+      ...group, comparison_rank: 1, comparison_p_holm: 0.04,
+      predictive_gain_p_value: 0.04, target_ids: ['114000081'],
+    }),
+    comparisonRow('second', {
+      ...group, comparison_rank: 2, comparison_p_holm: 0.04,
+      predictive_gain_p_value: 0.04, target_ids: ['114000081'], successes: 8,
+    }),
+  ])
+
+  expect(wrapper.findAll('[data-testid="within-group-only-warning"]').map(cell => cell.text()))
+    .toEqual(['只通過組內校正，全彩種未通過', '只通過組內校正，全彩種未通過'])
+  const luckLine = wrapper.get('[data-testid="luck-line"]').text()
+  expect(luckLine).toContain('最高成功率期望')
+  expect(luckLine).toContain('第一名實際 10.00%')
+  expect(luckLine).toContain('組內策略相似時運氣線會偏高')
+  expect(rankingRows(wrapper).map(row => row.findAll('td')[21]?.text()))
+    .toEqual(['0.0400 / 0.0400', '0.0400 / 0.0400'])
+})
 
 it('shows a multi-row group in comparison order with both gains and the group Holm value', async () => {
   const group = { comparison_group_id: 'g', comparison_group_size: 3 }
@@ -687,10 +762,10 @@ it('shows a multi-row group in comparison order with both gains and the group Ho
 
   expect(wrapper.get('thead th').text()).toBe('同組排名')
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 3 個', '第 2 名／共 3 個', '第 3 名／共 3 個'])
-  const first = wrapper.findAll('tbody tr')[0]
+  const first = rankingRows(wrapper)[0]
   expect(first.findAll('td')[1].text()).toContain('(first)')
   expect(first.get('[data-testid="comparison-gains"]').text()).toBe('結構 2.00 pp／預測 -0.50 pp')
-  expect(first.findAll('td')[20].text()).toBe('0.0400 / 0.1200')
+  expect(first.findAll('td')[21].text()).toBe('0.0400 / 0.1200')
   const note = wrapper.get('[data-testid="ranking-rank-scope-note"]').text()
   expect(note).toContain('不分 Run')
   expect(note).toContain('不代表策略有效')
@@ -702,7 +777,7 @@ it('never shows rank one for single-row groups, even for 275 of them', async () 
   }))
   const wrapper = await mountRows(items)
 
-  expect(wrapper.findAll('tbody tr')).toHaveLength(275)
+  expect(rankingRows(wrapper)).toHaveLength(275)
   expect(rankTexts(wrapper).every(text => text === '無法比較')).toBe(true)
   expect(wrapper.get('tbody').text()).not.toContain('第 1 名')
   expect(wrapper.get('[data-testid="comparison-note"]').text()).toBe('組內只有一列')
@@ -723,7 +798,7 @@ it('leaves an excluded row unranked after the compared rows and explains a draw 
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個', '無法比較', '未排名'])
   expect(wrapper.findAll('[data-testid="comparison-note"]').map(cell => cell.text()))
     .toEqual(['同注數同期別另有開獎依據不同的列，未併組'])
-  expect(wrapper.findAll('tbody tr')[3].text()).toContain('期別來源 UNKNOWN')
+  expect(rankingRows(wrapper)[3].text()).toContain('期別來源 UNKNOWN')
 })
 
 it('keeps the server tie-break order for equal rates and structural gains', async () => {
@@ -734,7 +809,7 @@ it('keeps the server tie-break order for equal rates and structural gains', asyn
   ])
 
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
-  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[1].text().split(' ')[0]))
+  expect(rankingRows(wrapper).map(row => row.findAll('td')[1].text().split(' ')[0]))
     .toEqual(['a-tied', 'z-tied'])
 })
 
@@ -747,7 +822,7 @@ it('ranks a row without a p-value and shows its corrected value as UNKNOWN', asy
   ])
 
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 2 名／共 2 個'])
-  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[20].text()))
+  expect(rankingRows(wrapper).map(row => row.findAll('td')[21].text()))
     .toEqual(['UNKNOWN / UNKNOWN', '0.0400 / 0.0400'])
 })
 
@@ -767,7 +842,7 @@ it('shows duplicate strategy rows as incomparable and outside the Holm group', a
       '同策略有多列，為避免重複計算未比較',
       '同策略有多列，為避免重複計算未比較',
     ])
-  expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[20]?.text()))
+  expect(rankingRows(wrapper).map(row => row.findAll('td')[21]?.text()))
     .toEqual(['0.0400 / UNKNOWN', '0.0400 / UNKNOWN'])
 })
 
@@ -787,13 +862,13 @@ it('keeps the same strategy in FULL and RECENT_750 in separate single-row result
   await window.setValue('FULL')
   await flushPromises()
   expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=FULL')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankingRows(wrapper)).toHaveLength(1)
   expect(rankTexts(wrapper)).toEqual(['無法比較'])
 
   await window.setValue('RECENT_750')
   await flushPromises()
   expect(fetchMock.mock.calls.at(-1)?.[0]).toContain('window=RECENT_750')
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  expect(rankingRows(wrapper)).toHaveLength(1)
   expect(rankTexts(wrapper)).toEqual(['無法比較'])
   expect(wrapper.get('tbody').text()).not.toContain('第 1 名')
 })

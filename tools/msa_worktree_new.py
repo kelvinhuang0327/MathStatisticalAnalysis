@@ -18,6 +18,7 @@ from time import perf_counter
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 DELETE_TOOL = CANONICAL_REPO / "tools/msa_delete.py"
 PYTHON = CANONICAL_REPO / ".venv/bin/python"
+CLONEFILE_MIN_SIZE_BYTES = 256 * 1024
 
 GitArg = str | bytes
 CloneFile = Callable[[Path, Path], None]
@@ -128,145 +129,115 @@ def _git_mode_matches(path: Path, git_mode: str) -> bool:
 
 
 def _clone_candidates(main_checkout: Path, entries: Sequence[TreeEntry]) -> list[TreeEntry]:
-    """Pick regular source files with the right mode; verify their bytes after cloning."""
-    return [
-        entry
-        for entry in entries
-        if entry.object_type == "blob"
-        and entry.mode in {"100644", "100755"}
-        and _git_mode_matches(main_checkout / os.fsdecode(entry.path), entry.mode)
-    ]
-
-
-def _read_blob_contents(repo: Path, entries: Sequence[TreeEntry]) -> dict[bytes, bytes]:
-    """Read expected blob bytes in one cat-file process for direct symlink checks."""
-    if not entries:
-        return {}
-    request = b"\n".join(entry.object_id.encode("ascii") for entry in entries) + b"\n"
-    output = _run_git(repo, ["cat-file", "--batch"], input_bytes=request).stdout
-    result: dict[bytes, bytes] = {}
-    offset = 0
+    """Pick large, non-executable regular files that can be verified through the index."""
+    candidates: list[TreeEntry] = []
     for entry in entries:
-        header_end = output.find(b"\n", offset)
-        if header_end < 0:
-            raise WorktreeCreationError("Git returned a malformed cat-file header")
-        header = output[offset:header_end].split(b" ")
-        if len(header) != 3 or header[0].decode("ascii") != entry.object_id or header[1] != b"blob":
-            raise WorktreeCreationError("Git returned an unexpected cat-file object")
-        try:
-            content_size = int(header[2])
-        except ValueError as exc:
-            raise WorktreeCreationError("Git returned an invalid blob size") from exc
-        content_start = header_end + 1
-        content_end = content_start + content_size
-        if content_end >= len(output) or output[content_end : content_end + 1] != b"\n":
-            raise WorktreeCreationError("Git returned a truncated cat-file blob")
-        result[entry.path] = output[content_start:content_end]
-        offset = content_end + 1
-    return result
-
-
-def _unquote_git_path(value: bytes) -> bytes:
-    if not (value.startswith(b'"') and value.endswith(b'"')):
-        return value
-    escapes = {
-        ord('"'): b'"',
-        ord("\\"): b"\\",
-        ord("a"): b"\a",
-        ord("b"): b"\b",
-        ord("t"): b"\t",
-        ord("n"): b"\n",
-        ord("v"): b"\v",
-        ord("f"): b"\f",
-        ord("r"): b"\r",
-    }
-    decoded = bytearray()
-    offset = 1
-    end = len(value) - 1
-    while offset < end:
-        current = value[offset]
-        offset += 1
-        if current != ord("\\"):
-            decoded.append(current)
+        if entry.object_type != "blob" or entry.mode != "100644":
             continue
-        if offset >= end:
-            raise WorktreeCreationError("Git returned a malformed quoted path")
-        escaped = value[offset]
-        offset += 1
-        if escaped in escapes:
-            decoded.extend(escapes[escaped])
-        elif ord("0") <= escaped <= ord("7"):
-            digits = bytearray([escaped])
-            while offset < end and len(digits) < 3 and ord("0") <= value[offset] <= ord("7"):
-                digits.append(value[offset])
-                offset += 1
-            decoded.append(int(digits, 8))
-        else:
-            raise WorktreeCreationError("Git returned an unsupported path escape")
-    return bytes(decoded)
+        source = main_checkout / os.fsdecode(entry.path)
+        try:
+            source_stat = source.lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISREG(source_stat.st_mode)
+            and not (source_stat.st_mode & 0o111)
+            and source_stat.st_size >= CLONEFILE_MIN_SIZE_BYTES
+            and _git_mode_matches(source, entry.mode)
+        ):
+            candidates.append(entry)
+    return candidates
 
 
-def parse_refresh_mismatches(output: bytes) -> list[bytes]:
-    suffix = b": needs update"
-    mismatches: list[bytes] = []
-    for line in output.splitlines():
-        encoded_path, separator, _ = line.rpartition(suffix)
-        if not separator:
-            raise WorktreeCreationError("Git returned an unrecognized index refresh error")
-        mismatches.append(_unquote_git_path(encoded_path))
-    return mismatches
-
-
-def _verify_and_repair_tree(repo: Path, entries: Sequence[TreeEntry]) -> list[bytes]:
-    """Refresh Git's stat cache while checking content, then restore mismatches from the index."""
-    blob_entries = [entry for entry in entries if entry.object_type == "blob"]
-    mismatches = {
-        entry.path
-        for entry in blob_entries
-        if not _git_mode_matches(repo / os.fsdecode(entry.path), entry.mode)
-    }
-    regular_entries = [
-        entry
-        for entry in blob_entries
-        if entry.path not in mismatches and entry.mode in {"100644", "100755"}
-    ]
-    if mismatches:
-        _checkout_paths(repo, sorted(mismatches))
-        mismatches.clear()
-
-    symlink_entries = [
-        entry
-        for entry in blob_entries
-        if entry.path not in mismatches and entry.mode == "120000"
-    ]
-    expected_targets = _read_blob_contents(repo, symlink_entries)
-    mismatches.update(
-        entry.path
-        for entry in symlink_entries
-        if os.fsencode(os.readlink(repo / os.fsdecode(entry.path)))
-        != expected_targets[entry.path]
+def _source_fingerprint(path: Path) -> tuple[int, int, int, int, int, int] | None:
+    try:
+        source_stat = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(source_stat.st_mode):
+        return None
+    return (
+        source_stat.st_dev,
+        source_stat.st_ino,
+        source_stat.st_size,
+        source_stat.st_mtime_ns,
+        source_stat.st_ctime_ns,
+        stat.S_IMODE(source_stat.st_mode),
     )
-    if regular_entries:
-        refresh = _run_git(
+
+
+def _snapshot_sources(
+    main_checkout: Path,
+    entries: Sequence[TreeEntry],
+) -> dict[bytes, tuple[int, int, int, int, int, int] | None]:
+    """Remember candidate metadata so changes during clonefile are repaired from Git."""
+    return {
+        entry.path: _source_fingerprint(main_checkout / os.fsdecode(entry.path))
+        for entry in entries
+    }
+
+
+def parse_nul_paths(output: bytes) -> list[bytes]:
+    if output and not output.endswith(b"\0"):
+        raise WorktreeCreationError("Git returned a malformed NUL-delimited path list")
+    return [path for path in output.split(b"\0") if path]
+
+
+def _register_cloned_paths(repo: Path, paths: Sequence[bytes]) -> None:
+    if paths:
+        _run_git(
             repo,
-            ["-c", "core.quotePath=true", "update-index", "--refresh"],
-            check=False,
+            ["update-index", "-z", "--stdin"],
+            input_bytes=b"\0".join(paths) + b"\0",
         )
-        if refresh.returncode not in {0, 1}:
-            detail = refresh.stderr.decode(errors="replace").strip()
-            raise WorktreeCreationError(
-                "Git index refresh failed"
-                + (f": {detail}" if detail else f" with exit {refresh.returncode}")
-            )
-        if refresh.returncode == 1:
-            refreshed_mismatches = parse_refresh_mismatches(refresh.stdout)
-            allowed_paths = {entry.path for entry in entries}
-            if any(path not in allowed_paths for path in refreshed_mismatches):
-                raise WorktreeCreationError("Git refresh reported a path outside the target tree")
-            mismatches.update(refreshed_mismatches)
-    mismatch_paths = sorted(mismatches)
-    _checkout_paths(repo, mismatch_paths)
-    return mismatch_paths
+
+
+def _reset_index_entries(repo: Path, entries: Sequence[TreeEntry]) -> None:
+    if not entries:
+        return
+    records = b"".join(
+        entry.mode.encode("ascii")
+        + b" "
+        + entry.object_id.encode("ascii")
+        + b"\t"
+        + entry.path
+        + b"\0"
+        for entry in entries
+    )
+    _run_git(repo, ["update-index", "-z", "--index-info"], input_bytes=records)
+
+
+def _verify_and_repair_clones(
+    repo: Path,
+    base_commit: str,
+    tree: Sequence[TreeEntry],
+    clone_paths: Sequence[bytes],
+    changed_sources: set[bytes],
+) -> list[bytes]:
+    """Register cloned files once, compare the index with the target, and restore failures."""
+    candidate_paths = set(clone_paths)
+    repair_paths = set(changed_sources)
+    registered_paths = sorted(candidate_paths - repair_paths)
+    _register_cloned_paths(repo, registered_paths)
+
+    diff_result = _run_git(
+        repo,
+        ["diff-index", "--cached", "--name-only", "-z", base_commit, "--"],
+    )
+    mismatched_paths = set(parse_nul_paths(diff_result.stdout))
+    unexpected_paths = mismatched_paths - candidate_paths
+    if unexpected_paths:
+        raise WorktreeCreationError("staged clone paths did not match their source candidates")
+    repair_paths.update(mismatched_paths)
+
+    entries_by_path = {entry.path: entry for entry in tree}
+    missing_entries = repair_paths - entries_by_path.keys()
+    if missing_entries:
+        raise WorktreeCreationError("clone verification returned a path outside the target tree")
+    repair_entries = [entries_by_path[path] for path in sorted(repair_paths)]
+    _reset_index_entries(repo, repair_entries)
+    _checkout_paths(repo, [entry.path for entry in repair_entries])
+    return sorted(repair_paths)
 
 
 def _clonefile(source: Path, destination: Path) -> None:
@@ -293,13 +264,6 @@ def _checkout_paths(repo: Path, paths: Sequence[bytes]) -> None:
 
 def _checkout_everything(repo: Path) -> None:
     _run_git(repo, ["checkout-index", "--all", "--force", "--index"])
-
-
-def _set_assume_unchanged(repo: Path, paths: Sequence[bytes], enabled: bool) -> None:
-    flag = "--assume-unchanged" if enabled else "--no-assume-unchanged"
-    batch_size = 128
-    for offset in range(0, len(paths), batch_size):
-        _run_git(repo, ["update-index", flag, "--", *paths[offset : offset + batch_size]])
 
 
 def _print_residual(target: Path) -> None:
@@ -396,6 +360,7 @@ def create_worktree(
         phase_timings.append(("index", perf_counter() - phase_started))
         cloneable = _clone_candidates(main_checkout, tree)
         cloneable_paths = {entry.path for entry in cloneable}
+        source_snapshots = _snapshot_sources(main_checkout, cloneable)
         clone_fn = clone_file or _clonefile
         fallback = False
         phase_started = perf_counter()
@@ -415,6 +380,13 @@ def create_worktree(
             )
             _checkout_everything(target)
             cloneable_paths.clear()
+            changed_sources: set[bytes] = set()
+        else:
+            changed_sources = {
+                path
+                for path, original in source_snapshots.items()
+                if _source_fingerprint(main_checkout / os.fsdecode(path)) != original
+            }
         phase_timings.append(("clone", perf_counter() - phase_started))
 
         phase_started = perf_counter()
@@ -439,31 +411,28 @@ def create_worktree(
                 f"HEAD mismatch: expected {base_commit_text}, got {actual_head}"
             )
         phase_started = perf_counter()
-        full_file_reads = sum(
-            1
-            for entry in tree
-            if entry.path in cloneable_paths and entry.mode in {"100644", "100755"}
+        full_file_reads = len(cloneable_paths - changed_sources)
+        mismatches = _verify_and_repair_clones(
+            target,
+            base_commit_text,
+            tree,
+            sorted(cloneable_paths),
+            changed_sources,
         )
-        mismatches = _verify_and_repair_tree(target, tree)
         cloneable_paths.difference_update(mismatches)
         phase_timings.append(("verification", perf_counter() - phase_started))
-        blob_paths = [entry.path for entry in tree if entry.object_type == "blob"]
         phase_started = perf_counter()
-        try:
-            _set_assume_unchanged(target, blob_paths, enabled=True)
-            status = _run_git(
-                target,
-                [
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                ],
-            ).stdout
-        finally:
-            _set_assume_unchanged(target, blob_paths, enabled=False)
+        status = _run_git(
+            target,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+        ).stdout
         phase_timings.append(("final_status", perf_counter() - phase_started))
         if status:
             raise WorktreeCreationError(

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from types import ModuleType
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -27,6 +28,7 @@ def isolate_guard_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "run-guard-root"
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(root))
     monkeypatch.setenv("MSA_RUN_GUARD_NOW", datetime.now(TAIPEI).isoformat())
+    monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
     return root
 
 
@@ -43,6 +45,7 @@ def _run_guard(
         preserve_parent_activity = None
     environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment.setdefault("MSA_RUN_GUARD_FREE_BYTES", str(4 * 1024**3))
     if "--continue-of" in arguments and preserve_parent_activity is None:
         current = datetime.fromisoformat(environment["MSA_RUN_GUARD_NOW"])
         environment["MSA_RUN_GUARD_NOW"] = (current + timedelta(minutes=31)).isoformat()
@@ -56,7 +59,7 @@ def _run_guard(
     )
 
 
-def _load_guard_module():
+def _load_guard_module() -> Any:
     spec = importlib.util.spec_from_file_location("msa_run_guard_under_test", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -2025,8 +2028,10 @@ def test_idle_parent_output_is_unchanged_by_a_terminal_record(tmp_path: Path) ->
     )
 
     assert preview.returncode == 0
+    assert any(line.startswith("FREE_GIB=") for line in preview.stdout.splitlines())
     assert all(
-        line.startswith(("CONTINUING=", "CHECK_ONLY=")) for line in preview.stdout.splitlines()
+        line.startswith(("CONTINUING=", "CHECK_ONLY=", "FREE_GIB=", "WARN=LOW_SPACE"))
+        for line in preview.stdout.splitlines()
     )
 
 
@@ -2166,9 +2171,15 @@ def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedPr
     environment.pop("MSA_RUN_GUARD_NOW", None)
     environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    script = SCRIPT.read_text(encoding="utf-8").replace(
+        "import shutil\n",
+        "import shutil\nfrom types import SimpleNamespace\n"
+        "shutil.disk_usage = lambda _path: SimpleNamespace(free=4 * 1024**3)\n",
+        1,
+    )
     return subprocess.run(
         [sys.executable, "-I", "-B", "-", *arguments],
-        input=SCRIPT.read_text(encoding="utf-8"),
+        input=script,
         cwd=repo / "tools",
         env=environment,
         check=False,
@@ -2287,3 +2298,107 @@ def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
     assert taken.returncode == 0 and "WARN=PARENT_DONE" in taken.stdout
     assert summary.returncode == 0
     assert "REASON CLAIMED=3" in summary.stdout
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "free_text", "warns"),
+    [
+        (4 * 1024**3, "4.00", False),
+        (2 * 1024**3, "2.00", True),
+        (3 * 1024**3, "3.00", False),
+        (None, "UNKNOWN", False),
+    ],
+)
+def test_start_and_check_only_report_injected_free_space(
+    isolate_guard_root: Path,
+    free_bytes: int | None,
+    free_text: str,
+    warns: bool,
+) -> None:
+    injected = "UNKNOWN" if free_bytes is None else str(free_bytes)
+    arguments = ("space-task", "--goal", "space tracking")
+    preview = _run_guard(
+        *arguments,
+        "--check-only",
+        extra_env={"MSA_RUN_GUARD_FREE_BYTES": injected},
+    )
+    assert not (isolate_guard_root / "space-task").exists()
+    claimed = _run_guard(*arguments, extra_env={"MSA_RUN_GUARD_FREE_BYTES": injected})
+
+    assert preview.returncode == claimed.returncode == 0
+    assert f"FREE_GIB={free_text}" in preview.stdout
+    assert f"FREE_GIB={free_text}" in claimed.stdout
+    warning = "WARN=LOW_SPACE 測試與正式庫複本需要 3 GiB\uFF0C請先請 Owner 清空間"
+    assert (warning in preview.stdout) is warns
+    assert (warning in claimed.stdout) is warns
+    assert (isolate_guard_root / "space-task").is_dir()
+    owner = json.loads((isolate_guard_root / "space-task" / "owner.json").read_text())
+    assert owner["free_bytes_at_start"] == free_bytes
+
+
+def test_finish_records_free_space_and_marks_delta_as_machine_wide(
+    isolate_guard_root: Path,
+) -> None:
+    start_bytes = 5 * 1024**3
+    finish_bytes = 2 * 1024**3 + 256 * 1024**2
+    claimed = _run_guard(
+        "space-finish",
+        "--goal",
+        "space finish tracking",
+        extra_env={"MSA_RUN_GUARD_FREE_BYTES": str(start_bytes)},
+    )
+    finished = _run_guard(
+        "--finish",
+        "space-finish",
+        "--result",
+        "951",
+        extra_env={"MSA_RUN_GUARD_FREE_BYTES": str(finish_bytes)},
+    )
+
+    owner = json.loads((isolate_guard_root / "space-finish" / "owner.json").read_text())
+    done = json.loads((isolate_guard_root / "space-finish" / "DONE").read_text())
+    assert claimed.returncode == 0 and "FREE_GIB=5.00" in claimed.stdout
+    assert finished.returncode == 0
+    assert done["free_bytes_at_finish"] == finish_bytes
+    assert "FREE_GIB=2.25" in finished.stdout
+    assert (
+        "FREE_GIB_DELTA=-2.75 FREE_BYTES_DELTA=-2952790016 "
+        "(全機差值\uFF0C不等於本任務用量)"
+    ) in finished.stdout
+    assert owner["free_bytes_at_start"] == start_bytes
+
+
+def test_finish_unknown_space_and_legacy_start_field_remain_nonblocking(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard("legacy-space", "--goal", "legacy free space")
+    owner_path = isolate_guard_root / "legacy-space" / "owner.json"
+    owner = json.loads(owner_path.read_text())
+    owner.pop("free_bytes_at_start")
+    owner_path.write_text(json.dumps(owner), encoding="utf-8")
+
+    finished = _run_guard(
+        "--finish",
+        "legacy-space",
+        "--result",
+        "952",
+        extra_env={"MSA_RUN_GUARD_FREE_BYTES": "UNKNOWN"},
+    )
+    done = json.loads((isolate_guard_root / "legacy-space" / "DONE").read_text())
+
+    assert claimed.returncode == finished.returncode == 0
+    assert done["free_bytes_at_finish"] is None
+    assert "FREE_GIB=UNKNOWN" in finished.stdout
+    assert "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN" in finished.stdout
+
+
+def test_disk_usage_read_failure_returns_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_guard_module()
+    monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
+
+    def fail_disk_usage(_path: Path) -> Any:
+        raise PermissionError("injected disk usage failure")
+
+    monkeypatch.setattr(module.shutil, "disk_usage", fail_disk_usage)
+
+    assert module._read_free_bytes() is None

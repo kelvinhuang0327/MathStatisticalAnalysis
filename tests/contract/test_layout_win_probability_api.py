@@ -42,7 +42,7 @@ def test_bounded_count_reports_ceiling_and_gap() -> None:
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["ceiling_kind"] == "UPPER_BOUND"
-    assert body["ceiling_probability"] == "839067/2603048"
+    assert body["ceiling_probability"] == "9116463/28633528"
     assert body["best_known_source"] is not None
     assert 0 < body["gap_value"] < 0.01
 

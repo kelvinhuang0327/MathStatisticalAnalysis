@@ -8,7 +8,8 @@ For each lottery and ticket count this reports two exact numbers:
   upper bound from the research certificates.
 
 The gap between them is the most a better layout could still add. Big Lotto
-optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
+optima are proven for 1-10 tickets and bounded for 11-34 (11-20 by the
+overlap linear program, the rest by the chained bounds); 539 optima are
 proven for 1-10 and bounded for 11-17; Power Lotto optima are proven for 1-8
 and bounded for 9-15. Outside those ranges no bound below 100% is known, so
 there is no ceiling. Nothing here reads draw history or predicts numbers.
@@ -34,6 +35,9 @@ from lottolab.research.b649_k1_k8_global_optimality import (
     OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES,
 )
 from lottolab.research.b649_k11_upper_bound_r1 import K10_OPTIMUM_OUTCOMES
+from lottolab.research.biglotto_overlap_lp_upper_bounds_r1 import (
+    CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_BOUND_OUTCOMES,
+)
 from lottolab.research.other_lottery_bounds_r1 import (
     POWER,
     T539,
@@ -124,9 +128,16 @@ def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
 
 @cache
 def _big_lotto_upper_bounds() -> dict[int, Fraction]:
-    return {
-        step.ticket_count: Fraction(step.bound_outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+    """The chained bounds, lowered for 11-20 tickets by the overlap LP certificate."""
+    outcomes = {
+        step.ticket_count: step.bound_outcomes
         for step in big_lotto_chained_bounds(last_useful_ticket_count())
+    }
+    for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
+        outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+    return {
+        ticket_count: Fraction(bound, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+        for ticket_count, bound in outcomes.items()
     }
 
 

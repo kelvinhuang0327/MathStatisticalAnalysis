@@ -25,6 +25,7 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.native_source_replay import native_source_specs
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
@@ -108,6 +109,40 @@ _DISJOINT_REPAIR_IDENTITIES = {
         "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
     )
 }
+_SOURCE_ORDER_PARENT_IDS = {
+    "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+    "legacy_biglotto__auto_optimizer_alpha__7eaa9572e384",
+    "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad",
+    "legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511",
+    "legacy_biglotto__predict_biglotto_7bets__778d3a46678e",
+    "legacy_biglotto__predict_biglotto_radical__1f1c6e060b19",
+    "legacy_biglotto__research_variant_history__149648f9fffc",
+    "legacy_biglotto__test_4bet_dcb__3c7e3e661ad8",
+    "legacy_biglotto__test_asm__d39a233a4c75",
+    "legacy_biglotto__test_cag__7ca5343dfedd",
+    "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "legacy_biglotto__test_dcb__c3299c25ca59",
+    "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "legacy_biglotto__test_zdp__e80cc7e95453",
+}
+_SOURCE_ORDER_LAYOUT_PARENT_IDS = {
+    "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+    "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad",
+    "legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511",
+    "legacy_biglotto__predict_biglotto_7bets__778d3a46678e",
+    "legacy_biglotto__predict_biglotto_radical__1f1c6e060b19",
+    "legacy_biglotto__test_4bet_dcb__3c7e3e661ad8",
+    "legacy_biglotto__test_asm__d39a233a4c75",
+    "legacy_biglotto__test_cag__7ca5343dfedd",
+    "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "legacy_biglotto__test_dcb__c3299c25ca59",
+    "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "legacy_biglotto__test_zdp__e80cc7e95453",
+}
 _STR4_FIXED_SMALL_LAYOUT_SPECS = tuple(
     spec
     for spec in FIXED_LAYOUT_REFERENCE_SPECS
@@ -188,6 +223,39 @@ def _catalog_bound_count() -> int:
     return len(ledger_specs()) - len(CAUSALITY_REJECTED) + len(native_source_specs())
 
 
+def _source_order_variant_identities(
+    inventory: ReplayStrategyInventory,
+) -> set[tuple[LotteryType, str, str | None]]:
+    by_id = {item.strategy_id: item for item in inventory.items}
+    native_bindings, _accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+    native_by_id = {binding.strategy.strategy_id: binding for binding in native_bindings}
+    expected_ids = {
+        f"{parent_id}__source_order_v1" for parent_id in _SOURCE_ORDER_PARENT_IDS
+    } | {
+        f"{parent_id}__source_order_v1_layout"
+        for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS
+    }
+    actual_ids = {strategy_id for strategy_id in by_id if "__source_order_v1" in strategy_id}
+    assert actual_ids == expected_ids
+    assert len(_SOURCE_ORDER_PARENT_IDS) == 16
+    assert len(_SOURCE_ORDER_LAYOUT_PARENT_IDS) == 14
+    for parent_id in _SOURCE_ORDER_PARENT_IDS:
+        parent = native_by_id[parent_id].strategy
+        variant = by_id[f"{parent_id}__source_order_v1"]
+        assert variant.strategy_version == f"{parent.strategy_version}+source_order_v1"
+    for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS:
+        variant = by_id[f"{parent_id}__source_order_v1"]
+        layout = by_id[f"{parent_id}__source_order_v1_layout"]
+        assert layout.strategy_version == f"{variant.strategy_version}+layout_v1"
+    return {
+        (item.lottery_type, item.strategy_id, item.strategy_version)
+        for strategy_id, item in by_id.items()
+        if strategy_id in expected_ids
+    }
+
+
 def _version_fingerprint_snapshot_sha256(
     inventory: ReplayStrategyInventory,
     excluded: Collection[tuple[LotteryType, str, str | None]],
@@ -230,6 +298,7 @@ def _version_fingerprint_snapshot_sha256(
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
     inventory = load_replay_strategy_inventory()
+    source_order_identities = _source_order_variant_identities(inventory)
     source_counts = {source.source_kind: source for source in inventory.source_counts}
     seed_identity_set = _seed_identity_tuples()
     seed_identity_count = len(seed_identity_set)
@@ -269,6 +338,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _LAYOUT_IDENTITIES
         | _QUICK_ML_V2_IDENTITIES
         | _LEDGER_LAYOUT_IDENTITIES
+        | source_order_identities
     )
     native_identity_count = len(native_identities)
     added_identities = (
@@ -291,13 +361,16 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert len(_RANK30_EXCHANGE_IDENTITIES) == 6
     assert len(_DISJOINT_REPAIR_IDENTITIES) == 8
     assert len(_UNIFIED_SUCCESSOR_IDENTITIES) == 3
-    assert len(_LAYOUT_IDENTITIES) == 144 + len(_COVERAGE_IDENTITIES)
+    assert len(_LAYOUT_IDENTITIES) == (
+        144 + len(_COVERAGE_IDENTITIES) + len(_SOURCE_ORDER_LAYOUT_PARENT_IDS) - 2
+    )
     assert native_identity_count == (
         161
         + 2 * len(_COVERAGE_IDENTITIES)
         + len(_RANK30_EXCHANGE_IDENTITIES)
         + len(_K5_EXPLICIT_RESEARCH_IDENTITIES)
         + len(_LEDGER_LAYOUT_IDENTITIES)
+        + len(source_order_identities)
     )
     assert len(_LEDGER_LAYOUT_IDENTITIES) == 14
     assert len(_OTHER_LOTTERY_LAYOUT_IDENTITIES) == 51
@@ -329,7 +402,10 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     assert (
         _version_fingerprint_snapshot_sha256(
             inventory,
-            _FIXED_REFERENCE_IDENTITIES | l8d1_history_identities | _LEDGER_LAYOUT_IDENTITIES,
+            _FIXED_REFERENCE_IDENTITIES
+            | l8d1_history_identities
+            | _LEDGER_LAYOUT_IDENTITIES
+            | source_order_identities,
         )
         == "7383f6ff8051fdb56bb6d47ae6edf73bf8eec1d16fc96defbf9740704320d911"
     )
@@ -425,6 +501,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
 
 def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> None:
     inventory = load_replay_strategy_inventory()
+    source_order_identities = _source_order_variant_identities(inventory)
     l8d1_history_count = sum(
         "Registered for history lookup only" in item.reconstruction_reason
         for item in inventory.items
@@ -444,6 +521,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _LEDGER_LAYOUT_IDENTITIES
             | _OTHER_LOTTERY_LAYOUT_IDENTITIES
             | _FIXED_REFERENCE_IDENTITIES
+            | source_order_identities
         )
         + 4
         + _catalog_bound_count(),

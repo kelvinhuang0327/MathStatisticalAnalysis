@@ -27,6 +27,11 @@ from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
     BigLottoSelectionLayout,
 )
+from lottolab.application.biglotto_source_order_v1 import (
+    SOURCE_ORDER_V1_PARENT_IDS,
+    source_order_v1_adapter_type,
+    source_order_v1_native_replay,
+)
 from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
 from lottolab.application.biglotto_swap_k5 import (
     ExchangeUniformPool14K5,
@@ -44,6 +49,7 @@ from lottolab.application.fixed_layout_reference_replay import (
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
+    ReplayStrategyImplementation,
     binding_from_implementation,
     binding_from_p638_spec,
     t539_replay_bindings,
@@ -69,7 +75,7 @@ from lottolab.application.use_cases.replay_backfill import JsonObject, identity
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayStrategy
 from lottolab.domain.strategies import ResponseShape
-from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.adapters.base import BetAdapter, CausalDrawRow, PortfolioBetAdapter
 from lottolab.strategies.adapters.biglotto_batch16 import _EvolutionEngine
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     BigLottoCausalWeightedSubsetOddsK2Adapter,
@@ -803,6 +809,15 @@ def native_strategy_inventory(
     # LGV1: fourteen listed parents only; runs after every parent above is bound.
     if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         add_ledger_layout_variants(bindings, accounts)
+    if lottery_type is LotteryType.BIG_LOTTO:
+        _add_source_order_v1_variants(bindings, accounts)
+        source_order_bindings = {
+            strategy_id: binding
+            for strategy_id, binding in bindings.items()
+            if strategy_id.endswith("__source_order_v1")
+        }
+        _add_selection_layouts(source_order_bindings, accounts)
+        bindings.update(source_order_bindings)
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)
@@ -824,6 +839,129 @@ def native_strategy_inventory(
             account["training_status"] = "NOT_TRAINABLE"
         account["source_identity"] = account.get("source_sha256") or binding.strategy.fingerprint
     return tuple(bindings[k] for k in sorted(bindings)), accounts
+
+
+def _add_source_order_v1_variants(
+    bindings: dict[str, ReplayStrategyBinding], accounts: JsonObject
+) -> None:
+    """Register source-order siblings without changing their frozen parents."""
+
+    variants: dict[str, type[object]] = {}
+    for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
+        parent = bindings.get(parent_id)
+        if parent is None:
+            continue
+        strategy_id = f"{parent_id}__source_order_v1"
+        if isinstance(parent.implementation, NativeSourceReplay):
+            if strategy_id in bindings:
+                raise ValueError(f"duplicate source-order strategy id: {strategy_id}")
+            version = f"{parent.strategy.strategy_version}+source_order_v1"
+            implementation = source_order_v1_native_replay(
+                parent.implementation,
+                strategy_id=strategy_id,
+                strategy_version=version,
+            )
+            source_path = inspect.getsourcefile(type(implementation))
+            parent_path = inspect.getsourcefile(NativeSourceReplay)
+            if source_path is None or parent_path is None:
+                raise ValueError(f"source-order native source is unavailable: {strategy_id}")
+            source_sha = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+            parent_sha = hashlib.sha256(Path(parent_path).read_bytes()).hexdigest()
+            fingerprint = identity(
+                {
+                    "contract": "BIG_LOTTO_SOURCE_ORDER_V1",
+                    "parent_strategy_id": parent_id,
+                    "parent_fingerprint": parent.strategy.fingerprint,
+                    "strategy_id": strategy_id,
+                    "strategy_version": version,
+                    "source_sha256": {
+                        source_path: source_sha,
+                        parent_path: parent_sha,
+                    },
+                }
+            )
+            bindings[strategy_id] = binding_from_implementation(
+                cast(NativeReplayStrategyImplementation, implementation),
+                behavior=parent.strategy.behavior,
+                fingerprint=fingerprint,
+                seed_contract=parent.strategy.seed_contract,
+            )
+            accounts[strategy_id] = {
+                "status": "EXECUTABLE",
+                "strategy_version": version,
+                "source": "lottolab.strategies.adapters.biglotto_source_order_v1",
+                "source_sha256": source_sha,
+                "parent_strategy_id": parent_id,
+                "parent_source_sha256": parent_sha,
+                "fingerprint": fingerprint,
+                "behavior": parent.strategy.behavior.value,
+                "catalog_provenance": [
+                    f"source_order_parent:{parent_id}",
+                    "source_order_variant:source_order_v1",
+                ],
+            }
+            continue
+        if not isinstance(parent.implementation, (BetAdapter, PortfolioBetAdapter)):
+            continue
+        if strategy_id in bindings:
+            raise ValueError(f"duplicate source-order strategy id: {strategy_id}")
+        version = f"{parent.strategy.strategy_version}+source_order_v1"
+        implementation_type = source_order_v1_adapter_type(
+            cast(type[object], type(parent.implementation)),
+            strategy_id=strategy_id,
+            strategy_name=f"{parent.strategy.strategy_name} / 原始期序修正版",
+            strategy_version=version,
+            parent_variant_types=variants,
+        )
+        implementation = cast(
+            BetAdapter | PortfolioBetAdapter,
+            implementation_type.__new__(implementation_type),
+        )
+        vars(implementation).update(vars(parent.implementation))
+        parent_adapter_type = getattr(implementation_type, "parent_adapter_type", None)
+        if isinstance(parent_adapter_type, type):
+            cast(Any, implementation)._parent = parent_adapter_type()
+        source_path = inspect.getsourcefile(implementation_type)
+        parent_path = inspect.getsourcefile(type(parent.implementation))
+        if source_path is None or parent_path is None:
+            raise ValueError(f"source-order adapter source is unavailable: {strategy_id}")
+        source_sha = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+        parent_sha = hashlib.sha256(Path(parent_path).read_bytes()).hexdigest()
+        fingerprint = identity(
+            {
+                "contract": "BIG_LOTTO_SOURCE_ORDER_V1",
+                "parent_strategy_id": parent_id,
+                "parent_fingerprint": parent.strategy.fingerprint,
+                "strategy_id": strategy_id,
+                "strategy_version": version,
+                "source_sha256": {
+                    source_path: source_sha,
+                    parent_path: parent_sha,
+                },
+            }
+        )
+        binding = binding_from_implementation(
+            cast(ReplayStrategyImplementation, implementation),
+            behavior=parent.strategy.behavior,
+            fingerprint=fingerprint,
+            seed_contract=parent.strategy.seed_contract,
+        )
+        bindings[strategy_id] = binding
+        variants[strategy_id] = implementation_type
+        accounts[strategy_id] = {
+            "status": "EXECUTABLE",
+            "strategy_version": version,
+            "source": "lottolab.strategies.adapters.biglotto_source_order_v1",
+            "source_sha256": source_sha,
+            "parent_strategy_id": parent_id,
+            "parent_source_sha256": parent_sha,
+            "fingerprint": fingerprint,
+            "behavior": parent.strategy.behavior.value,
+            "catalog_provenance": [
+                f"source_order_parent:{parent_id}",
+                "source_order_variant:source_order_v1",
+            ],
+        }
 
 
 def _add_selection_layouts(

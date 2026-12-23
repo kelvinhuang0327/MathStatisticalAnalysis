@@ -22,6 +22,7 @@ same budget keeps its first record. After the draw, ``msa_forward_settle.py
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -212,11 +213,27 @@ def _record_key(record: dict[str, object]) -> str:
     return json.dumps(record["key"], sort_keys=True)
 
 
-def append_records(log: Path, records: Sequence[dict[str, object]]) -> tuple[int, int]:
-    """Append records whose key is not yet in the log; return (written, skipped)."""
+def append_records(
+    log: Path,
+    records: Sequence[dict[str, object]],
+    *,
+    reject_week_start: str | None = None,
+) -> tuple[int, int]:
+    """Append records; optionally refuse any prior registration for one whole week."""
+    if not records and reject_week_start is None:
+        return 0, 0
+    if reject_week_start is not None and any(
+        record.get("week_start") != reject_week_start for record in records
+    ):
+        raise InputError("all records must belong to the requested registration week")
+
+    log.parent.mkdir(parents=True, exist_ok=True)
     existing: set[str] = set()
-    if log.exists():
-        for line_number, line in enumerate(log.read_text(encoding="utf-8").splitlines(), 1):
+    fresh: list[dict[str, object]] = []
+    with log.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        handle.seek(0)
+        for line_number, line in enumerate(handle.read().splitlines(), 1):
             if not line.strip():
                 continue
             try:
@@ -228,11 +245,17 @@ def append_records(log: Path, records: Sequence[dict[str, object]]) -> tuple[int
             old_record = cast(dict[str, object], old)
             if old_record.get("settlement_sha256") != record_sha256(old_record):
                 raise InputError(f"{log}:{line_number} fails its settlement hash")
+            if (
+                reject_week_start is not None
+                and old_record.get("week_start") == reject_week_start
+            ):
+                raise InputError(
+                    f"week {reject_week_start} is already registered; existing records were kept"
+                )
             existing.add(_record_key(old_record))
-    fresh = [r for r in records if _record_key(r) not in existing]
-    if fresh:
-        log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as handle:
+        fresh = [record for record in records if _record_key(record) not in existing]
+        if fresh:
+            handle.seek(0, os.SEEK_END)
             for record in fresh:
                 handle.write(
                     json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"

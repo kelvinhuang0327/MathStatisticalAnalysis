@@ -3763,6 +3763,29 @@ _PRODUCTION_DESCRIPTORS = (
         response_shape=ResponseShape.PORTFOLIO,
         native_ticket_count=3,
     ),
+    StrategyDescriptor(
+        strategy_id="biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        strategy_name="大樂透 4注 DCB 全池覆蓋預測器（候選排名續補）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_dcb_rank_successor:"
+            "BigLottoTestFourBetDcbSuccessorAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "successor_of:legacy_biglotto__test_4bet_dcb__3c7e3e661ad8@v0.1",
+            "successor_semantics:EXTEND_POOL_TO_18_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+            "fallback_weights:DEVIATION_1.5_MARKOV_1.5",
+            "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+            "migration_task:BIGLOTTO_DCB_RANK_SUCCESSOR_20261222_R1",
+            "predictive_advantage_claimed:NO",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=4,
+    ),
 )
 
 

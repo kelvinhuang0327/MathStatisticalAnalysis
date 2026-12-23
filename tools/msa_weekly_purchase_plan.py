@@ -44,7 +44,6 @@ else:
 from lottolab.application.weekly_budget import BIG, DAILY, POWER, Game
 from lottolab.application.weekly_plan_settlement import record_sha256
 from lottolab.application.weekly_purchase_plan import (
-    POWER_K9_UPPER_BOUND,
     DrawPurchase,
     WeekPurchasePlan,
     build_week_plan,
@@ -95,8 +94,6 @@ def text_report(week: WeekPurchasePlan) -> str:
             lines.append(f"  {head}　不買")
             continue
         status = _STATUS[draw.status] if draw.status else ""
-        if draw.status == "BEST_KNOWN" and draw.game == POWER:
-            status += f"，上界 {float(POWER_K9_UPPER_BOUND):.4%}"
         lines.append(
             f"  {head}　{len(draw.tickets)} 注 {draw.cost} 元　"
             f"本期中獎機率 {float(draw.probability):.4%}　{status}　"

@@ -2049,13 +2049,121 @@ def _clone_cli(
     return 0
 
 
-def _release_cli(clone_path: Path, holder: str) -> int:
+def _removal_snapshot(path: Path) -> tuple[int, int, int, int]:
+    """Return device, inode, size and mtime; anything but a regular file raises."""
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"not a regular file: {path.name}")
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
+
+
+def _clone_shape_issue(clone_path: Path) -> str | None:
+    if clone_path.lstat().st_nlink != 1:
+        return "clone has more than one hard link"
+    for suffix in _SIDECAR_SUFFIXES:
+        if _lexists(Path(f"{clone_path}{suffix}")):
+            return f"clone has a SQLite {suffix} file"
+    return None
+
+
+def _remove_unmodified_clone(
+    clone_path: Path,
+    record: dict[str, Any],
+    check_lsof_status: LsofStatusChecker,
+) -> str | None:
+    """Delete one released clone, its writer lock and then its holder record.
+
+    Return None once all three are gone, otherwise why something was kept. Only
+    a clone that is provably unchanged and unused is removed; every doubt,
+    including a failed check, keeps the files.
+    """
+    writer_lock = Path(f"{clone_path}.writer.lock")
+    paths = (clone_path, writer_lock, _holder_sidecar(clone_path))  # removal order
+    try:
+        before = {path: _removal_snapshot(path) for path in paths}
+        issue = _clone_shape_issue(clone_path)
+        if issue is not None:
+            return issue
+        source_version = (
+            record["source_change_counter"],
+            record["source_page_count"],
+            record["source_size_bytes"],
+        )
+        if _sqlite_header_version(clone_path) != source_version:
+            return "clone header or size differs from the recorded source version"
+        # WAL writes and same-size rewrites can leave the header unchanged. A clone
+        # keeps its source's mtime, so a later mtime means it was written here.
+        created_at = _aware_datetime(record["created_at"])
+        if created_at is None:
+            return "holder record created_at is not a timestamp"
+        # created_at is truncated to whole seconds.
+        if before[clone_path][3] >= (created_at.timestamp() + 1) * 1_000_000_000:
+            return "clone was modified after it was created"
+
+        recorded_lock = record.get("writer_lock_identity")
+        if recorded_lock is None:
+            return "holder record has no writer_lock_identity"
+        lock_device, lock_inode = before[writer_lock][:2]
+        if recorded_lock != {"device": lock_device, "inode": lock_inode}:
+            return "writer lock was replaced"
+
+        # Probe before opening the lock, so this process is not one of the openers.
+        observations = check_lsof_status(paths, clone_path.parent)
+        for path in paths:
+            opened, detail = observations.get(path, (None, "no result"))
+            if opened is None:
+                return f"could not check open files: {detail}"
+            if opened:
+                return f"{path.name} is open in process {detail}"
+
+        descriptor = os.open(writer_lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "writer lock is held"
+            locked = os.fstat(descriptor)
+            if (
+                (locked.st_dev, locked.st_ino) != (lock_device, lock_inode)
+                or any(_removal_snapshot(path) != before[path] for path in paths)
+                or _clone_shape_issue(clone_path) is not None
+            ):
+                return "files changed while being checked"
+            removed: list[str] = []
+            for path in paths:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    done = ", ".join(removed) or "nothing"
+                    return f"could not remove {path.name} ({exc}); already removed: {done}"
+                removed.append(path.name)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError) as exc:
+        return f"could not verify the clone: {exc}"
+    return None
+
+
+def _release_cli(
+    clone_path: Path,
+    holder: str,
+    *,
+    keep: bool = False,
+    lsof_status_checker: LsofStatusChecker | None = None,
+) -> int:
     try:
         if not clone_path.is_absolute() or ".." in clone_path.parts:
             raise ValueError("clone must be an absolute path without parent traversal")
         _validate_scratch_dir(clone_path.parent)
-        metadata = clone_path.lstat()
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        try:
+            metadata = clone_path.lstat()
+        except FileNotFoundError:
+            raise ValueError(
+                f"clone does not exist (an earlier release may have removed it): {clone_path}"
+            ) from None
+        # A link is released and reported as kept; it is never followed or removed.
+        kept_link = stat.S_ISLNK(metadata.st_mode) and not keep
+        if not stat.S_ISREG(metadata.st_mode) and not kept_link:
             raise ValueError("clone must be an existing regular, non-symlink file")
         sidecar = _holder_sidecar(clone_path)
         record, error = _record_from_sidecar(sidecar)
@@ -2065,6 +2173,7 @@ def _release_cli(clone_path: Path, holder: str) -> int:
             raise ValueError(
                 f"holder mismatch: recorded={record['holder']!r}, requested={holder!r}"
             )
+        previously_released = "released_at" in record
         record["released_at"] = (
             datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         )
@@ -2073,10 +2182,27 @@ def _release_cli(clone_path: Path, holder: str) -> int:
         print(f"RELEASE REFUSED: {exc}", file=sys.stderr)
         return 2
 
+    kept_reason: str | None = None
+    if not keep:
+        if previously_released:
+            kept_reason = "already released earlier; earlier releases are never removed"
+        else:
+            kept_reason = _remove_unmodified_clone(
+                clone_path, record, lsof_status_checker or lsof_status
+            )
+        if kept_reason is None:
+            print("RELEASED; removed the unmodified clone.")
+            for path in (clone_path, Path(f"{clone_path}.writer.lock"), sidecar):
+                print(f"REMOVED {path}")
+            return 0
+
     project_root = _canonical_project_root()
     python = project_root / ".venv" / "bin" / "python"
     delete_tool = project_root / "tools" / "msa_delete.py"
-    print("RELEASED; files were not deleted.")
+    if os.path.lexists(clone_path):
+        print("RELEASED; files were not deleted.")
+    else:
+        print("RELEASED; removal stopped part-way.")
     print("Owner preview commands:")
     print(
         f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} {shlex.quote(str(clone_path))}"
@@ -2089,6 +2215,8 @@ def _release_cli(clone_path: Path, holder: str) -> int:
         f"{shlex.quote(str(python))} {shlex.quote(str(delete_tool))} "
         f"{shlex.quote(str(Path(f'{clone_path}.writer.lock')))}"
     )
+    if kept_reason is not None:
+        print(f"KEPT: {kept_reason}")
     return 0
 
 
@@ -2187,9 +2315,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="read holder/lifecycle metadata without probing clone files or writing a list",
     )
-    release_parser = subparsers.add_parser("release", help="mark a clone holder as released")
+    release_parser = subparsers.add_parser(
+        "release", help="mark a clone holder as released and remove the unmodified clone"
+    )
     release_parser.add_argument("--clone", type=Path, required=True)
     release_parser.add_argument("--holder", required=True)
+    release_parser.add_argument(
+        "--keep", action="store_true", help="only mark the holder as released; delete nothing"
+    )
     args = parser.parse_args(argv)
     if args.command == "check":
         return _check_cli(args.source, args.dest)
@@ -2218,7 +2351,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_holders_table(safe_report))
         return 0
     if args.command == "release":
-        return _release_cli(args.clone, args.holder)
+        return _release_cli(args.clone, args.holder, keep=args.keep)
     return 2
 
 

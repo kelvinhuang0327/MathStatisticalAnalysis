@@ -17,7 +17,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.interfaces.cli import replay_backfill as worker
@@ -174,7 +174,9 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     assert len(expected_new_identities & exposed) == 199
     assert len(expected_new_identities & set(engine)) == 199
     ledger_identities = {
-        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version) for spec in ledger_specs()
+        (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)
+        for spec in ledger_specs()
+        if spec.strategy_id not in CAUSALITY_REJECTED
     }
     ledger_identities |= {
         (LotteryType.BIG_LOTTO, spec.strategy_id, spec.strategy_version)

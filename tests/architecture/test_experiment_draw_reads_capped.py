@@ -45,6 +45,10 @@ _OTHER_CONTRACTS = (
     # The trust audit reads persisted replay-target metadata to verify manifest
     # coverage; it never reads draw outcomes or uses these IDs to select tickets.
     "tools/msa_ranking_trust_audit.py:_read_runs:replay_backfill_targets",
+    # The placebo CLI composes each SELECT from string fragments; the runtime
+    # query binds the pinned per-lottery selection_end in its final predicate.
+    "tools/msa_prediction_placebo.py:load_data:draws",
+    "tools/msa_prediction_placebo.py:load_data:replay_backfill_targets",
     # Authorized promotion, official ingestion, reconciliation and migration.
     "tools/msa_promote.py:fetch_holdout_draws:draws",
     "tools/msa_check_draws.py:_read_database:draws",

@@ -34,6 +34,10 @@ from lottolab.application.biglotto_swap_k5 import (
     ExchangeWeightedPool14K5,
     ExchangeWeightedPool15K5,
 )
+from lottolab.application.fixed_layout_reference_registration import (
+    FixedLayoutReferenceImplementation,
+    fixed_layout_reference_bindings,
+)
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
@@ -51,7 +55,9 @@ from lottolab.application.other_lottery_layout_replay import (
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.selection_ledger_replay import (
+    CAUSALITY_REJECTED,
     SelectionLedgerReplay,
+    ledger_specs,
     selection_ledger_bindings,
 )
 from lottolab.application.strategy_descriptors import strategy_descriptors
@@ -586,6 +592,11 @@ def native_strategy_inventory(
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
         bindings[reference_id] = binding
+    for binding in fixed_layout_reference_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
     for descriptor in strategy_descriptors():
         if descriptor.lottery_type is not lottery_type:
             continue
@@ -769,6 +780,14 @@ def native_strategy_inventory(
                     SelectionLedgerReplay, binding.implementation
                 ).spec.resource_sha256,
             }
+        for spec in ledger_specs():
+            if spec.strategy_id in CAUSALITY_REJECTED:
+                # Keep the identity accounted for: it is known, but never bound.
+                accounts[spec.strategy_id] = {
+                    "status": "BLOCKED",
+                    "strategy_version": spec.strategy_version,
+                    "reason": CAUSALITY_REJECTED[spec.strategy_id],
+                }
         for binding in native_source_bindings():
             sid = binding.strategy.strategy_id
             if sid in bindings:
@@ -824,6 +843,11 @@ def _add_selection_layouts(
     }
     for parent in tuple(bindings.values()):
         strategy = parent.strategy
+        if isinstance(parent.implementation, FixedLayoutReferenceImplementation):
+            accounts[strategy.strategy_id]["selection_layout_status"] = (
+                "NOT_DERIVED_FIXED_LAYOUT_REFERENCE"
+            )
+            continue
         if strategy.strategy_id in SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS:
             accounts[strategy.strategy_id]["selection_layout_status"] = (
                 "NOT_DERIVED_EXPLICIT_K5_RESEARCH_PORTFOLIO"

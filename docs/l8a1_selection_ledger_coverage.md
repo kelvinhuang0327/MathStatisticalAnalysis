@@ -38,14 +38,14 @@ For varying ticket counts, the table shows each observed count and its number of
 | L8A3 | `tools/advanced_methods_benchmark.py` | `legacy_advanced_methods_native_portfolios_wave63.py` | Bound in this PR | 2086 | 25: 2086 |
 | L8A3 | `tools/backtest_big_lotto_3bet.py` | `legacy_fft_native_portfolios_wave45.py` | Bound in this PR | 1587 | 3: 1587 |
 | L8A3 | `tools/backtest_biglotto_triple_strike_original.py` | `legacy_fft_native_portfolios_wave45.py` | Bound in this PR | 1587 | 3: 1587 |
-| L8A3 | `tools/backtest_diversified_3bet.py` | `legacy_diversified_native_portfolios_wave62.py` | Bound in this PR | 438 | 3: 350, 6: 88 |
+| L8A3 | `tools/backtest_diversified_3bet.py` | `legacy_diversified_native_portfolios_wave62.py` | Unbound in L8A9: causality not proven | 438 | 3: 350, 6: 88 |
 | L8A3 | `tools/backtest_fcf_vs_ts3.py` | `legacy_fft_native_portfolios_wave45.py` | Bound in this PR | 1937 | 6: 1937 |
 | L8A3 | `tools/biglotto_diversified_ensemble.py` | `legacy_diversified_native_portfolios_wave62.py` | Bound in this PR | 2037 | 3: 2037 |
 | L8A3 | `tools/hybrid_integration_benchmark.py` | `legacy_seeded_benchmark_native_portfolios_wave60.py` | Bound in this PR | 2086 | 12: 2086 |
 | L8A3 | `tools/orthogonal_diversification_benchmark.py` | `legacy_seeded_benchmark_native_portfolios_wave60.py` | Bound in this PR | 2086 | 35: 2086 |
 | L8A3 | `tools/predict_6expert.py` | `legacy_checkpoint_native_portfolios_wave55.py` | Not bound: no tickets in the selection period | 0 | — |
 | L8A3 | `tools/predict_next_draw.py` | `legacy_checkpoint_native_portfolios_wave55.py` | Not bound: no tickets in the selection period | 0 | — |
-| L8A3 | `tools/test_5bet_optimization.py` | `legacy_five_bet_native_portfolios_wave61.py` | Bound in this PR | 133 | 15: 49, 25: 84 |
+| L8A3 | `tools/test_5bet_optimization.py` | `legacy_five_bet_native_portfolios_wave61.py` | Unbound in L8A9: causality not proven | 133 | 15: 49, 25: 84 |
 | L8A3 | `tools/zone_split_optimizer.py` | `legacy_seeded_benchmark_native_portfolios_wave60.py` | Bound in this PR | 2086 | 18: 2086 |
 | L8A4 | `lottery_api/models/quantum_random_predictor.py` | `legacy_history_native_portfolios_wave3.py` | Deferred: native producer needs parity and availability verification | unknown | unknown |
 | L8A4 | `tools/backtest_biglotto_7bet_optimized.py` | `legacy_source_native_portfolios_wave29.py` | Deferred: native producer needs parity and availability verification | unknown | unknown |
@@ -73,3 +73,15 @@ For varying ticket counts, the table shows each observed count and its number of
 | L8A4 | `tools/predict_biglotto_triple_strike.py` | `—` | Not bound: no source module identified | unknown | unknown |
 
 The six selection-empty entries are not proof that a source is permanently unreproducible. For the subsequent L8A4 audit and current decisions, see [the native source follow-up](l8a1_native_source_followup.md).
+
+## Causality of three ledger strategies (L8A5 audit, applied in L8A9)
+
+Each was run from the frozen source (commit `49a25effa62f`) with only the draws after the target changed.
+
+| Source | Verdict | Source lines | Measured |
+| --- | --- | --- | --- |
+| `tools/biglotto_diversified_ensemble.py` | Causal: stays bound | 35–36 reseed for every new instance; 279–284 predict from the history passed in | 100 sampled targets: 0 changed by a rewritten future, 0 changed between two processes, 100 equal to the ledger; no data or model file opened while predicting |
+| `tools/backtest_diversified_3bet.py` | Not causal: unbound | 45–47 seed once per run; 57–58 first target from the dataset length | One added future draw: 0 of 87 common targets identical (150-draw horizon), 0 of 437 (500-draw horizon) |
+| `tools/test_5bet_optimization.py` | Not causal: unbound | 83 seed once per run; 86–90 targets from the dataset length | One added future draw: 120 of 137 common targets identical; no future draws at all: 28 of 138 |
+
+The two unbound ledger extracts stay packaged and unchanged. Their inventory rows are `UNAVAILABLE` with a `CAUSALITY_NOT_PROVEN` reason. The ranking coverage exclusion policy still lists both; they are now outside the denominator because they are not bound.

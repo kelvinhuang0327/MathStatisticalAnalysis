@@ -99,14 +99,14 @@ def test_preview_is_the_default_and_write_appends_once(
     log = tmp_path / "forward" / "weekly.jsonl"
     assert _issue(tmp_path, log, now=SUNDAY_NOON, write=False) == 0
     out = capsys.readouterr()
-    assert len(out.out.splitlines()) == 3 and "preview only" in out.err
+    assert len(out.out.splitlines()) == 2 and "preview only" in out.err
     assert not log.exists()
 
     assert _issue(tmp_path, log, now=SUNDAY_NOON, budgets=(1000, 2000)) == 0
-    assert "wrote 5 records" in capsys.readouterr().out
+    assert "wrote 3 records" in capsys.readouterr().out
     records = _lines(log)
     keys = {json.dumps(r["key"], sort_keys=True) for r in records}
-    assert len(keys) == 5  # budgets 1000 and 2000 both buy Monday, under separate streams
+    assert len(keys) == 3  # budgets 1000 and 2000 share Monday under separate streams
     streams = {cast(dict[str, object], r["key"])["forecast_stream_id"] for r in records}
     assert streams == {forecast_stream_id(1000), forecast_stream_id(2000)}
     # Both budgets cover the same draw and K, so the report reads one stream at a time
@@ -120,7 +120,7 @@ def test_preview_is_the_default_and_write_appends_once(
         ]
         for budget in (1000, 2000)
     ]
-    assert sum(cast(list[int], used)) == 5 and all(cast(list[int], used))
+    assert sum(cast(list[int], used)) == 3 and all(cast(list[int], used))
 
     later = SUNDAY_NOON + timedelta(hours=1)
     assert _issue(tmp_path, log, now=later, budgets=(2000,)) == 0
@@ -180,7 +180,7 @@ def test_write_at_or_after_the_draw_cutoff_is_rejected(
     assert _issue(tmp_path, log, now=monday_cutoff) == 2
     assert "past 20:00" in capsys.readouterr().err and not log.exists()
     assert _issue(tmp_path, log, now=monday_cutoff - timedelta(seconds=1)) == 0
-    assert [r["recorded_at"] for r in _lines(log)] == ["2026-12-21T11:59:59+00:00"] * 3
+    assert [r["recorded_at"] for r in _lines(log)] == ["2026-12-21T11:59:59+00:00"] * 2
 
 
 @pytest.mark.parametrize("budget", (100, 300, 500, 1000))
@@ -249,7 +249,7 @@ def test_from_date_records_match_the_original_week_subset_and_keep_first_write(
         LotteryType.DAILY_539, "115000300", date(2026, 12, 12), (2, 9, 16, 23, 30), None
     )
     db = _db(tmp_path)
-    original = build_week_plan(2000, week_day)
+    original = build_week_plan(2050, week_day)
     expected_week = replace(
         original, draws=tuple(draw for draw in original.draws if draw.draw_date >= from_date)
     )
@@ -270,7 +270,7 @@ def test_from_date_records_match_the_original_week_subset_and_keep_first_write(
     )
     assert len(expected_records) == 1
     assert expected_week.purchases[0].draw_date == from_date
-    assert expected_week.purchases[0].cost == 100
+    assert expected_week.purchases[0].cost == 50
 
     argv = [
         "--format",
@@ -282,7 +282,7 @@ def test_from_date_records_match_the_original_week_subset_and_keep_first_write(
         "--from-date",
         from_date.isoformat(),
         "--budget",
-        "2000",
+        "2050",
     ]
     assert (
         plan_cli.main(
@@ -301,7 +301,7 @@ def test_from_date_records_match_the_original_week_subset_and_keep_first_write(
         dict[str, object], expected_records[0]["key"]
     )
     tickets = cast(list[dict[str, object]], actual_records[0]["archived_tickets"])
-    assert len(tickets) == 2
+    assert len(tickets) == 1
     assert actual_records[0]["ticket_count"] == len(tickets)
     assert len(tickets) * expected_week.purchases[0].game.price == expected_week.purchases[0].cost
     assert "purchases kept 1/3, excluded 2" in out.err
@@ -370,7 +370,7 @@ def test_from_date_still_rejects_a_selected_draw_at_or_after_cutoff(
         "--from-date",
         "2026-12-15",
         "--budget",
-        "1000",
+        "1050",
     ]
     assert plan_cli.main(args, now=cutoff, draw_loader=_history_loader(last)) == 2
     out = capsys.readouterr()
@@ -397,7 +397,7 @@ def test_from_date_preserves_roc_draw_id_rollover_and_closed_date_guard(
         "--from-date",
         from_date.isoformat(),
         "--budget",
-        "5000",
+        "5050",
     ]
     assert (
         plan_cli.main(
@@ -576,20 +576,20 @@ def test_projected_number_mismatches_are_missing_with_a_report_reason(
     )
     capsys.readouterr()
     mismatches = _lines(settled)
-    assert len(mismatches) == 3
+    assert len(mismatches) == 2
     assert {record["status"] for record in mismatches} == {"PROJECTED_NUMBER_MISMATCH"}
     report = build_report(load_observations(log.parent), {})
     rows = cast(list[dict[str, object]], report["summary"])
     daily_rows = [
         row for row in rows if row["lottery_type"] == "DAILY_539" and "missing_draws" in row
     ]
-    assert sum(cast(int, row["missing_draws"]) for row in daily_rows) == 3
+    assert sum(cast(int, row["missing_draws"]) for row in daily_rows) == 2
     reasons = [
         reason
         for row in daily_rows
         for reason in cast(list[dict[str, object]], row.get("missing_reasons", []))
     ]
-    assert len(reasons) == 3
+    assert len(reasons) == 2
     assert all(reason["status"] == "PROJECTED_NUMBER_MISMATCH" for reason in reasons)
     assert all("no official draw has both" in cast(str, reason["reason"]) for reason in reasons)
     assert weekly_report_cli.main(["--log-dir", str(log.parent)]) == 0
@@ -679,14 +679,14 @@ def test_settled_records_keep_the_key_and_score_each_ticket(
 ) -> None:
     log, records = _issued(tmp_path)
     capsys.readouterr()
-    assert _settle(tmp_path, log, _draw("115000301", 21, (1, 3, 18, 29, 37))) == 0
+    assert _settle(tmp_path, log, _draw("115000301", 21, (1, 2, 11, 18, 30))) == 0
     out = capsys.readouterr()
-    assert "settled 1 records; 2 still wait" in out.err
+    assert "settled 1 records; 1 still wait" in out.err
     (settled,) = [json.loads(line) for line in out.out.splitlines()]
     assert settled["key"] == records[0]["key"]
     assert settled["status"] == "SCORED" and settled["any_prize"] is True
     assert settled["settlement_sha256"] == record_sha256(settled)
     assert settled["archived_tickets"] == records[0]["archived_tickets"]
     tickets = cast(list[dict[str, object]], settled["tickets"])
-    assert len(tickets) == 19 and tickets[0]["main_hits"] == 5
+    assert len(tickets) == 20 and tickets[0]["main_hits"] == 5
     assert tickets[0]["prize_tier"] is not None

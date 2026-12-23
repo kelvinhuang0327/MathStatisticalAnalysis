@@ -9,7 +9,8 @@ import pytest
 from tools import msa_next_tickets as tool
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
-from lottolab.application.other_lottery_layout_search import best_known_power, best_known_t539
+from lottolab.application.other_lottery_layout_search import best_known_power
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
 
 @pytest.mark.parametrize("ticket_count", [1, 2, 3, 5])
@@ -21,7 +22,7 @@ def test_relabeled_tickets_keep_the_best_known_probability(lottery: str, ticket_
     if lottery == "BIG_LOTTO":
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
     elif lottery == "DAILY_539":
-        choice = best_known_t539(ticket_count)
+        choice = current_best_t539(ticket_count)
     else:
         choice = best_known_power(ticket_count)
     assert choice is not None
@@ -34,6 +35,16 @@ def test_relabeled_tickets_keep_the_best_known_probability(lottery: str, ticket_
         assert (zone is None) is (lottery != "POWER_LOTTO")
         if zone is not None:
             assert 1 <= zone <= 8
+
+
+@pytest.mark.parametrize("ticket_count", [11, 16, 17, 19, 20])
+def test_539_next_tickets_use_the_current_best_layout(ticket_count: int) -> None:
+    result = tool.next_tickets("DAILY_539", ticket_count, random.Random(ticket_count))
+    layout = current_best_t539(ticket_count)
+    assert layout is not None
+    assert len(result.tickets) == ticket_count
+    assert result.probability == layout.probability
+    assert tool.exact_probability("DAILY_539", result.tickets) == layout.probability
 
 
 def test_the_seed_repeats_and_different_seeds_change_the_numbers() -> None:

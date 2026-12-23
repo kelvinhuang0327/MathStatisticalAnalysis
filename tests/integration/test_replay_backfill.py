@@ -1394,7 +1394,16 @@ def test_cli_default_target_respects_writable_registry(
     monkeypatch.setattr(
         replay_backfill_cli, "require_project_database_write_ready", refuse_unregistered_target
     )
-    assert main(["--lottery-type", "BIG_LOTTO", "--latest", "1500", "--all-strategies"]) == 1
+    assert main(
+        [
+            "--lottery-type",
+            "BIG_LOTTO",
+            "--latest",
+            "1500",
+            "--strategy-id",
+            "legacy_biglotto__optimize_moderate_selection__7e2c3a0ab92f",
+        ]
+    ) == 1
     assert "writable_databases" in capsys.readouterr().err
     assert main(["--schema"]) == 0
     assert "UNIQUE" in capsys.readouterr().out

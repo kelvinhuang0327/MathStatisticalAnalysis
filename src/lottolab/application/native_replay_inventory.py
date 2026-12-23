@@ -51,7 +51,9 @@ from lottolab.application.other_lottery_layout_replay import (
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.selection_ledger_replay import (
+    CAUSALITY_REJECTED,
     SelectionLedgerReplay,
+    ledger_specs,
     selection_ledger_bindings,
 )
 from lottolab.application.strategy_descriptors import strategy_descriptors
@@ -769,6 +771,14 @@ def native_strategy_inventory(
                     SelectionLedgerReplay, binding.implementation
                 ).spec.resource_sha256,
             }
+        for spec in ledger_specs():
+            if spec.strategy_id in CAUSALITY_REJECTED:
+                # Keep the identity accounted for: it is known, but never bound.
+                accounts[spec.strategy_id] = {
+                    "status": "BLOCKED",
+                    "strategy_version": spec.strategy_version,
+                    "reason": CAUSALITY_REJECTED[spec.strategy_id],
+                }
         for binding in native_source_bindings():
             sid = binding.strategy.strategy_id
             if sid in bindings:

@@ -27,7 +27,7 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (
@@ -170,6 +170,11 @@ _LEDGER_LAYOUT_IDENTITIES = {
 }
 
 
+def _catalog_bound_count() -> int:
+    # Frozen ledgers and native producers, minus the ledgers that are not causal.
+    return len(ledger_specs()) - len(CAUSALITY_REJECTED) + len(native_source_specs())
+
+
 def _version_fingerprint_snapshot_sha256(
     inventory: ReplayStrategyInventory,
     excluded: Collection[tuple[LotteryType, str, str | None]],
@@ -301,9 +306,9 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
     # Quick ML v2 adds a duplicate source row; the four registered successors
     # add eight source rows for three new identities (Zone Momentum was known).
     # The DCB successor parent has two source rows: catalog and adapter code.
-    assert inventory.total_discovered_strategies == 765 + len(added_identities) + 6 + 1 + len(
-        ledger_specs()
-    ) + len(native_source_specs())
+    assert inventory.total_discovered_strategies == (
+        765 + len(added_identities) + 6 + 1 + _catalog_bound_count()
+    )
     assert inventory.total_unique_strategies == expected_unique_count
     assert len(actual_identity_set) == len(inventory.items) == expected_unique_count
     assert actual_identity_set == preserved_main_identities | added_identities
@@ -328,7 +333,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + 4
         + len(_DCB_SUCCESSOR_IDENTITIES)
         + len(_OTHER_LOTTERY_LAYOUT_IDENTITIES)
-        + (len(ledger_specs()) + len(native_source_specs()))
+        + _catalog_bound_count()
         + len(_FIXED_REFERENCE_IDENTITIES)
     )
     assert inventory.unresolved_source_count == 10
@@ -341,7 +346,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         "NATIVE_BACKFILL_ENGINE"
     ].source_identity_count == 10 + native_identity_count + len(
         _OTHER_LOTTERY_LAYOUT_IDENTITIES
-    ) + len(_FIXED_REFERENCE_IDENTITIES) + (len(ledger_specs()) + len(native_source_specs()))
+    ) + len(_FIXED_REFERENCE_IDENTITIES) + _catalog_bound_count()
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_identity_count == 112
     assert source_counts["STRATEGY_ADAPTER_CODE"].source_row_count == 113
     assert source_counts["REPLAY_BACKFILL_IMPORTED_RESULT"].source_identity_count == (
@@ -380,7 +385,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         + native_identity_count
         + 4
         + len(_DCB_SUCCESSOR_IDENTITIES)
-        + (len(ledger_specs()) + len(native_source_specs())),
+        + _catalog_bound_count(),
         LotteryType.DAILY_539: 62 + 35 + 3,
         LotteryType.POWER_LOTTO: 23 + 16 + 7,
     }
@@ -430,8 +435,8 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
             | _FIXED_REFERENCE_IDENTITIES
         )
         + 4
-        + (len(ledger_specs()) + len(native_source_specs())),
-        ReplayDataStatus.ARTIFACT_ONLY: 135 - (len(ledger_specs()) + len(native_source_specs())),
+        + _catalog_bound_count(),
+        ReplayDataStatus.ARTIFACT_ONLY: 135 - _catalog_bound_count(),
         ReplayDataStatus.REJECTED: 74,
         ReplayDataStatus.NO_HISTORY: 75
         + len(_seed_identity_tuples())
@@ -464,7 +469,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         for item in inventory.items
         if item.replay_data_status is ReplayDataStatus.ARTIFACT_ONLY
     ]
-    assert len(artifact_only) == 135 - (len(ledger_specs()) + len(native_source_specs()))
+    assert len(artifact_only) == 135 - _catalog_bound_count()
     assert all(item.historical_data_count == 0 for item in artifact_only)
     assert all(
         item.execution_capability is not ReplayExecutionCapability.EXECUTABLE

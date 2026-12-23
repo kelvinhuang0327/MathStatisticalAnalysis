@@ -33,6 +33,7 @@ from lottolab.application.other_lottery_layout_search import (
 )
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
 LOTTERIES = ("DAILY_539", "POWER_LOTTO")
 
@@ -165,7 +166,7 @@ def best_known_rows(lottery: str, max_tickets: int) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for ticket_count in range(1, max_tickets + 1):
         best = (
-            best_known_t539(ticket_count)
+            current_best_t539(ticket_count)
             if lottery == "DAILY_539"
             else best_known_power(ticket_count)
         )

@@ -5,7 +5,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
+import sys
+import time
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any, cast
@@ -557,6 +560,128 @@ def test_preview_output_matches_pre_refactor_contract(
         ],
     }
     assert isinstance(observed_at, str)
+
+
+def test_preview_shares_conversation_and_worktree_scans(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    changed = tree / "tracked.txt"
+    changed.write_text("old synthetic change\n", encoding="utf-8")
+    os.utime(changed, (OLD_SYNTHETIC_MTIME, OLD_SYNTHETIC_MTIME))
+    counts = {"worktree_list": 0, "conversation_scan": 0}
+    original_scan = msa_delete._recent_conversation_path_matches  # pyright: ignore[reportPrivateUsage]
+    original_git = salvage.git
+
+    def count_scan(
+        manager: msa_delete.DeleteManager, targets: set[str], *, now_ns: int
+    ) -> tuple[set[str], str | None]:
+        counts["conversation_scan"] += 1
+        return original_scan(manager, targets, now_ns=now_ns)
+
+    def count_git(
+        git_repo: Path, *args: str, env: dict[str, str] | None = None
+    ) -> bytes:
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            counts["worktree_list"] += 1
+        return original_git(git_repo, *args, env=env)
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_files(_target: Path) -> bool:
+        return False
+
+    def synthetic_du_size(_target: Path) -> int:
+        return 10
+
+    monkeypatch.setattr(msa_delete, "_recent_conversation_path_matches", count_scan)
+    monkeypatch.setattr(salvage, "git", count_git)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_files)
+    monkeypatch.setattr(salvage, "du_size", synthetic_du_size)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    result = salvage.preview(runtime, only_paths=[tree])
+
+    assert [item["path"] for item in result["candidates"]] == [str(tree)]
+    assert counts == {"worktree_list": 1, "conversation_scan": 1}
+
+
+def test_review_round_refreshes_registration_after_removal_and_conversations_after_300_seconds(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, tree = repos
+    counts = {"worktree_list": 0, "conversation_scan": 0}
+    original_scan = msa_delete._recent_conversation_path_matches  # pyright: ignore[reportPrivateUsage]
+    original_git = salvage.git
+
+    def count_scan(
+        manager: msa_delete.DeleteManager, targets: set[str], *, now_ns: int
+    ) -> tuple[set[str], str | None]:
+        counts["conversation_scan"] += 1
+        return original_scan(manager, targets, now_ns=now_ns)
+
+    def count_git(
+        git_repo: Path, *args: str, env: dict[str, str] | None = None
+    ) -> bytes:
+        if args == ("worktree", "list", "--porcelain", "-z"):
+            counts["worktree_list"] += 1
+        return original_git(git_repo, *args, env=env)
+
+    monkeypatch.setattr(msa_delete, "_recent_conversation_path_matches", count_scan)
+    monkeypatch.setattr(salvage, "git", count_git)
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    review_round = salvage.ReviewRound(runtime, [tree])
+    review_round.refresh_registration()
+    review_round.conversation_scanned_at = time.monotonic() - 301
+    review_round.ensure_recent_conversations([tree])
+
+    assert counts == {"worktree_list": 2, "conversation_scan": 2}
 
 
 def test_preview_accepts_workspace_sibling_worktrees_and_rejects_root_and_outside(
@@ -1174,7 +1299,7 @@ def test_scoped_assessment_skips_manifest_worktree_removed_from_registration(
 
     assert assessment.executable == []
     assert assessment.skipped == [
-        {"path": str(tree), "reason": "不再是候選", "estimated_bytes": 10}
+        {"path": str(tree), "reason": "先前已移除", "estimated_bytes": 10}
     ]
     assert checked == []
 
@@ -1272,7 +1397,10 @@ def test_execute_skips_locked_worktree_and_continues_with_other_candidate(
         for record in records
     )
     assert not any(record.get("event") == "EXECUTE_FAILED" for record in records)
-    assert f"跳過 Git 鎖定工作樹: {locked_tree}; {reason}" in capsys.readouterr().out
+    assert (
+        f"重新核對 1/2 結果: 保留 Git 鎖定工作樹 {locked_tree}; {reason}"
+        in capsys.readouterr().out
+    )
 
 
 def test_execute_logs_failure_after_partial_removal(
@@ -1517,6 +1645,311 @@ def test_execute_rechecks_only_one_tree_and_fails_closed_before_removal(
     assert checked_trees == [tree]
     assert removals == []
     assert tree.is_dir()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "new_untracked",
+        "head_changed",
+        "open_file",
+        "recent_conversation",
+        "saved_hash",
+        "scan_failure",
+    ],
+)
+def test_confirmation_round_blocks_new_changes_and_scan_failures(
+    change: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, tree = repos
+    changed = tree / "tracked.txt"
+    changed.write_text("synthetic dirty worktree\n", encoding="utf-8")
+    os.utime(changed, (OLD_SYNTHETIC_MTIME, OLD_SYNTHETIC_MTIME))
+    _, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    confirmed = False
+    main_checks = 0
+    scan_calls = 0
+    original_conversation_scan = msa_delete._recent_conversation_path_matches  # pyright: ignore[reportPrivateUsage]
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def main_is_current(_source: Path) -> None:
+        nonlocal confirmed, main_checks
+        main_checks += 1
+        if main_checks != 2:
+            return
+        confirmed = True
+        if change == "new_untracked":
+            (tree / "new-after-confirmation.txt").write_text("new\n", encoding="utf-8")
+        elif change == "head_changed":
+            (tree / "head-change.txt").write_text("new commit\n", encoding="utf-8")
+            git(tree, "add", "head-change.txt")
+            git(tree, "commit", "-m", "change head after confirmation")
+        elif change == "recent_conversation":
+            session = tmp_path / ".codex" / "sessions" / "rollout-recent.jsonl"
+            session.parent.mkdir(parents=True, exist_ok=True)
+            session.write_text(
+                json.dumps({"payload": {"cwd": str(tree)}}) + "\n",
+                encoding="utf-8",
+            )
+        elif change == "saved_hash":
+            Path(cast(str, record["directory"]), "tracked.patch").write_bytes(
+                b"changed saved artifact"
+            )
+
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def conversation_scan(
+        manager: msa_delete.DeleteManager, targets: set[str], *, now_ns: int
+    ) -> tuple[set[str], str | None]:
+        nonlocal scan_calls
+        scan_calls += 1
+        if change == "scan_failure" and confirmed:
+            return set(), "synthetic conversation scan failure"
+        return original_conversation_scan(manager, targets, now_ns=now_ns)
+
+    def recent_use_block(
+        manager: msa_delete.DeleteManager,
+        target: str,
+        **_kwargs: object,
+    ) -> str | None:
+        if change == "recent_conversation" and target in manager.recent_conversation_paths:
+            return "synthetic recent conversation"
+        return None
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def changed_open_file(_target: Path) -> bool:
+        return change == "open_file" and confirmed
+
+    monkeypatch.setattr(salvage, "main_is_current", main_is_current)
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(
+        salvage,
+        "is_open",
+        changed_open_file,
+    )
+    monkeypatch.setattr(msa_delete, "_recent_conversation_path_matches", conversation_scan)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", recent_use_block)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+    if change == "scan_failure":
+        with pytest.raises(RuntimeError, match="synthetic conversation scan failure"):
+            salvage.execute(runtime, manifest)
+    else:
+        assert salvage.execute(runtime, manifest) == 1
+
+    assert main_checks == 2
+    assert tree.is_dir()
+    assert scan_calls == 2
+
+
+def test_execute_resumes_same_manifest_after_sigkill_at_tenth_removal(
+    repos: tuple[Path, Path], tmp_path: Path
+) -> None:
+    repo, first_tree = repos
+    trees = [first_tree]
+    batch_root = tmp_path / "batch"
+    batch_root.mkdir()
+    records: list[dict[str, object]] = []
+    snapshot_value: dict[str, object] = {
+        "head": "synthetic-head",
+        "branch": None,
+        "files": {},
+        "index_sha256": "0" * 64,
+        "untracked": [],
+    }
+    artifact_names = ("tracked.patch", "index.patch", "unstaged.patch", "untracked.tar.gz")
+    for index in range(30):
+        if index == 0:
+            tree = first_tree
+        else:
+            tree = tmp_path / ".codex" / "worktrees" / f"candidate-{index:02d}"
+            git(repo, "worktree", "add", "-b", f"task-{index:02d}", str(tree), "main")
+            trees.append(tree)
+        saved = batch_root / f"saved-{index:02d}"
+        saved.mkdir()
+        artifacts: dict[str, str] = {}
+        for name in artifact_names:
+            artifact = saved / name
+            artifact.write_bytes(b"")
+            artifacts[name] = salvage.sha(artifact)
+        meta: dict[str, object] = {
+            "format": 1,
+            "path": str(tree),
+            "snapshot": snapshot_value,
+            "du_bytes": 10,
+            "ignored_count": 0,
+            "ignored_files": [],
+            "created_at": "synthetic",
+            "artifacts": artifacts,
+        }
+        meta_path = saved / "meta.json"
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        records.append(
+            {
+                "path": str(tree),
+                "directory": str(saved),
+                "meta_sha256": salvage.sha(meta_path),
+            }
+        )
+    manifest = write_manifest(batch_root, records)
+    logs = tmp_path / "logs"
+    runner_script = tmp_path / "runner.py"
+    runner_script.write_text(
+        """
+import io
+import os
+import signal
+import sys
+from pathlib import Path
+from tools import msa_delete
+from tools import msa_worktree_salvage as salvage
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+repo, home, manifest, log_root, mode = map(Path, sys.argv[1:6])
+runtime = msa_delete.Runtime(
+    repo=repo,
+    protected_file=repo / "protected",
+    home=home,
+    trash=home / "trash",
+    log_root=log_root,
+    main_checkout=repo,
+)
+snapshot_value = {
+    "head": "synthetic-head",
+    "branch": None,
+    "files": {},
+    "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "untracked": [],
+}
+salvage.main_is_current = lambda _source: None
+salvage.ProtectionDiscovery._collect_protections = (
+    lambda _manager, _target=None: msa_delete.ProtectionSnapshot()
+)
+salvage.ReviewManager.evaluate = lambda _manager, target, files_only_preview=False: (
+    msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+)
+salvage.busy_branches = lambda _root: set()
+salvage.recent_file = lambda _target: False
+salvage.is_open = lambda _target: False
+salvage.du_size = lambda _target: 10
+salvage.snapshot = lambda _tree: snapshot_value
+salvage.assess_worktree = lambda _runtime, tree, **_kwargs: (
+    {
+        "path": str(tree),
+        "snapshot": snapshot_value,
+        "size": 10,
+        "ignored_count": 0,
+    },
+    None,
+)
+salvage.LOG_ROOT = log_root
+salvage.sys.stdin = Terminal("y\\n")
+
+if mode.name == "kill":
+    original_append = salvage.append_salvage_record
+    removed = [0]
+    def append_and_kill(record):
+        original_append(record)
+        if record.get("result") == "removed":
+            removed[0] += 1
+            if removed[0] == 10:
+                os.kill(os.getpid(), signal.SIGKILL)
+    salvage.append_salvage_record = append_and_kill
+
+salvage.execute(runtime, manifest)
+""",
+        encoding="utf-8",
+    )
+    worktree_root = Path(salvage.__file__).resolve().parents[1]
+    child_env = os.environ.copy()
+    prior_pythonpath = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = str(worktree_root) + os.pathsep + prior_pythonpath
+
+    killed = subprocess.run(
+        [
+            sys.executable,
+            str(runner_script),
+            str(repo),
+            str(tmp_path),
+            str(manifest),
+            str(logs),
+            "kill",
+        ],
+        cwd=worktree_root,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert killed.returncode == -signal.SIGKILL
+    assert sum(not tree.exists() for tree in trees) == 10
+    assert sum(tree.exists() for tree in trees) == 20
+
+    resumed = subprocess.run(
+        [
+            sys.executable,
+            str(runner_script),
+            str(repo),
+            str(tmp_path),
+            str(manifest),
+            str(logs),
+            "resume",
+        ],
+        cwd=worktree_root,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert all(not tree.exists() for tree in trees)
+    removal_records = [
+        json.loads(line)
+        for line in (logs / "salvage.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("result") == "removed"
+    ]
+    removal_paths = [record["path"] for record in removal_records]
+    assert len(removal_records) == 30
+    assert len(set(removal_paths)) == 30
+    assert "先前已移除" in resumed.stdout
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert listed.count("worktree ") == 1
 
 
 def test_unsupported_index_flags_are_retained(repos: tuple[Path, Path]) -> None:

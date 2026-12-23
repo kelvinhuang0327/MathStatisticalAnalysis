@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import multiprocessing
 import os
 import platform
 import plistlib
@@ -47,6 +48,32 @@ def _file_identity(path: Path) -> tuple[int, int]:
 
 def _copy_clone(source: Path, destination: Path) -> None:
     shutil.copyfile(source, destination)
+
+
+def _synthetic_extent_reader(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+    digest = hashlib.sha256(os.pread(file_descriptor, file_size, 0)).digest()
+    return [(int.from_bytes(digest[:8], "big"), file_size)]
+
+
+def _clone_verification_process(
+    source: Path,
+    scratch_dir: Path,
+    barrier: Any,
+    results: Any,
+) -> None:
+    barrier.wait(timeout=10)
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with clone:
+        results.put(clone.verification_mode)
+
+
+def _crash_with_verification_lock(lock_path: Path, ready: Any) -> None:
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    ready.set()
+    os._exit(0)
 
 
 def _write_holder_clone(
@@ -999,6 +1026,194 @@ def test_apfs_readonly_clone_rejects_identical_malformed_sqlite_bytes(
     assert not clone_context.clone_path.exists()
     assert not clone_context.clone_path.parent.exists()
     assert source.read_bytes() == source_bytes
+
+
+def test_apfs_clone_verification_reuses_authenticated_source_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+
+    first = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with first:
+        assert first.verification_mode == "FULL"
+        assert first.verification_record_time is not None
+
+    record_path = next((project_root / ".task-data/_scratch/clone-source-verified").glob("*.json"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert stat.S_IMODE(record_path.stat().st_mode) == 0o600
+    assert record["quick_check"] == "ok"
+    assert record["record_sha256"] == guard._source_verification_digest(record)  # pyright: ignore[reportPrivateUsage]
+
+    second = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with second:
+        assert second.verification_mode == "REUSED"
+        assert second.verification_record_time == first.verification_record_time
+
+    forced = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone, full_verify=True
+    )
+    with forced:
+        assert forced.verification_mode == "FULL"
+
+
+@pytest.mark.parametrize("record_state", ["tampered", "truncated", "symlink"])
+def test_apfs_clone_verification_falls_back_for_unsafe_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_state: str
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+
+    first = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with first:
+        assert first.verification_mode == "FULL"
+    record_path = next((project_root / ".task-data/_scratch/clone-source-verified").glob("*.json"))
+    if record_state == "tampered":
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["sha256"] = "0" * 64
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    elif record_state == "truncated":
+        record_path.write_text('{"source_path":', encoding="utf-8")
+    else:
+        target = tmp_path / "record-target.json"
+        target.write_text(record_path.read_text(encoding="utf-8"), encoding="utf-8")
+        record_path.unlink()
+        record_path.symlink_to(target)
+
+    second = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    if record_state == "symlink":
+        with pytest.raises(ValueError, match="non-symlink"):
+            second.__enter__()
+    else:
+        with second:
+            assert second.verification_mode == "FULL"
+
+
+@pytest.mark.parametrize("source_change", ["content", "same-size-mtime", "inode", "counter"])
+def test_apfs_clone_verification_falls_back_when_source_version_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_change: str
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    first = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with first:
+        assert first.verification_mode == "FULL"
+    old_stat = source.stat()
+    if source_change in {"content", "same-size-mtime"}:
+        with sqlite3.connect(source) as connection:
+            value = (
+                "updated test entry"
+                if source_change == "same-size-mtime"
+                else "changed test row"
+            )
+            connection.execute("UPDATE sample SET value=?", (value,))
+        if source_change == "same-size-mtime":
+            os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    elif source_change == "inode":
+        replacement = tmp_path / "replacement.sqlite3"
+        shutil.copyfile(source, replacement)
+        replacement.replace(source)
+    else:
+        with sqlite3.connect(source) as connection:
+            connection.execute("PRAGMA user_version=1")
+
+    second = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with second:
+        assert second.verification_mode == "FULL"
+
+
+def test_apfs_clone_verification_rejects_modified_clone_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+
+    def modify_clone(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+        with destination.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            final_byte = stream.read(1)
+            stream.seek(-1, os.SEEK_END)
+            stream.write(bytes([final_byte[0] ^ 1]))
+
+    first = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with first:
+        assert first.verification_mode == "FULL"
+    changed = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=modify_clone
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"), changed:
+        pytest.fail("a page-modified clone must fail the full verification fallback")
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="fork required")
+def test_apfs_clone_verification_serializes_three_processes_and_recovers_dead_lock_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    context = multiprocessing.get_context("fork")
+    barrier = context.Barrier(3)
+    results = context.Queue()
+    workers = [
+        context.Process(
+            target=_clone_verification_process,
+            args=(source, scratch_dir, barrier, results),
+        )
+        for _ in range(3)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+    modes = sorted(results.get(timeout=2) for _ in workers)
+    assert modes == ["FULL", "REUSED", "REUSED"]
+
+    record_path, lock_path = guard._source_verification_paths(source)  # pyright: ignore[reportPrivateUsage]
+    record_path.unlink()
+    ready = context.Event()
+    dead_holder = context.Process(
+        target=_crash_with_verification_lock, args=(lock_path, ready)
+    )
+    dead_holder.start()
+    assert ready.wait(timeout=5)
+    dead_holder.join(timeout=5)
+    assert dead_holder.exitcode == 0
+    successor = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with successor:
+        assert successor.verification_mode == "FULL"
 
 
 def test_apfs_readonly_clone_rejects_truncated_snapshot_and_cleans_up(

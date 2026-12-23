@@ -119,7 +119,7 @@ def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
         assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", ticket_count)) == expected
     zones = {
         row["ticket_count"]: Fraction(row["upper_bound_probability"])
-        for row in _report("../certificates/p638-k10-k15-zone-ceilings-r1.json")["results"]
+        for row in _report("matrix-native-results/p638-k10-k15-zone-ceilings-r1.json")["results"]
     }
     for ticket_count in range(10, 21):
         bound = Fraction(power[ticket_count]["proven_upper_bound"])

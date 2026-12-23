@@ -11,6 +11,100 @@ import pytest
 from tools import msa_ledger_page as ledger
 
 
+def test_integrated_review_rechecks_inventory_before_suggesting_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    scratch = tmp_path / ".task-data" / "_scratch"
+    directory = scratch / "inventory"
+    directory.mkdir(parents=True)
+    output = str(scratch / "test-output")
+    claim = scratch / "run-guard-20261223" / "example"
+    claim.mkdir(parents=True)
+    (claim / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "example",
+                "created_at": now.isoformat(),
+                "output_root_path": output,
+            }
+        )
+    )
+    (claim / "DONE").write_text(
+        json.dumps(
+            {
+                "code": "example",
+                "finished_at": now.isoformat(),
+                "outcome": "COMPLETED",
+                "result": output,
+                "review_paths": ["tools/old.py"],
+                "next_by": "agent",
+            }
+        )
+    )
+    plan: dict[str, object] = {
+        "status": "COMPLETE",
+        "exit_code": 0,
+        "failures": [],
+        "scratch_only": False,
+        "origin_main": "a" * 40,
+        "project_root": str(tmp_path),
+        "observed_at": now.isoformat(),
+        "items": [{"path": output, "category": "SCRATCH_DELETE_NOW", "logical_bytes": 10}],
+    }
+    (directory / "plan.json").write_text(json.dumps(plan))
+    revision = "a" * 40
+
+    def current_main(_root: Path) -> str:
+        return revision
+
+    monkeypatch.setattr(ledger, "_current_main", current_main)
+    ledger_dir = scratch / "ledger"
+
+    def refresh(at: datetime) -> dict[str, object]:
+        return ledger.summarize_reclaim_plan(plan, observed_at=at, plan_path=directory)
+
+    def run(at: datetime) -> tuple[set[str], list[str]]:
+        _, alerts, _ = ledger.update_page(
+            repo_root=tmp_path,
+            scratch_root=scratch,
+            ledger_dir=ledger_dir,
+            now=at,
+            auto=at == now,
+            cleanup_refresh=refresh,
+            pr_fetcher=lambda _: ([], None),
+            free_bytes_reader=lambda _: 20 * ledger.GIB,
+        )
+        state = json.loads((ledger_dir / "state.json").read_text())
+        assert state["digest"]["tasks"][0]["formal_data"] == "UNKNOWN"
+        return {row["status"] for row in state["digest"]["resources"]}, alerts
+
+    assert run(now)[0] == {"PREVIEW_ONLY", "CODE_REVIEW"}
+    assert run(now + timedelta(minutes=1))[1] == []
+    revision = "b" * 40
+    assert run(now + timedelta(hours=1))[0] == {"HOLD", "CODE_REVIEW"}
+    assert "owner_commands.md" not in (ledger_dir / "README.md").read_text()
+    (directory / "plan.json").write_text(json.dumps({**plan, "status": "PARTIAL"}))
+    statuses, alerts = run(now + timedelta(hours=2))
+    assert "PREVIEW_ONLY" not in statuses
+    assert "盤點不完整" in alerts
+    assert run(now + timedelta(hours=3))[1] == []
+    (directory / "plan.json").write_text(json.dumps(plan))
+    assert run(now + timedelta(hours=37))[0] == {"HOLD", "CODE_REVIEW"}
+
+
+def test_no_reclaim_plan_lookup_through_external_link(tmp_path: Path) -> None:
+    scratch = tmp_path / "_scratch"
+    scratch.mkdir()
+    redirect = scratch / "redirect"
+    redirect.symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "plan.json").write_text(json.dumps({"items": [{"path": "wrong"}]}))
+    rows, issue = ledger.load_plan_items(
+        {"plan_path": str(redirect)}, tmp_path, scratch, datetime.now(UTC)
+    )
+    assert rows == [] and issue
+
+
 def _task(
     code: str,
     *,
@@ -144,9 +238,7 @@ def test_fetch_prs_joins_light_history_with_open_checks(
     ]
     commands: list[list[str]] = []
 
-    def fake_run(
-        command: list[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, json.dumps(responses[len(commands) - 1]), "")
 

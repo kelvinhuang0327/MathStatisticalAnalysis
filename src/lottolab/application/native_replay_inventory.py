@@ -19,6 +19,9 @@ from lottolab.application.biglotto_layout_replay import (
     LAYOUT_ADAPTER_TYPES,
     BigLottoLayoutAdapter,
 )
+from lottolab.application.biglotto_ledger_layout_variants import (
+    add_ledger_layout_variants,
+)
 from lottolab.application.biglotto_rank30_k5 import Rank30K5, Rank30SerpentineK5
 from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
@@ -778,6 +781,9 @@ def native_strategy_inventory(
                     NativeSourceReplay, binding.implementation
                 ).spec.source_sha256,
             }
+    # LGV1: fourteen listed parents only; runs after every parent above is bound.
+    if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
+        add_ledger_layout_variants(bindings, accounts)
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)

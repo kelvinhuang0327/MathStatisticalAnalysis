@@ -19,6 +19,9 @@ from lottolab.application.biglotto_layout_catalog import (
 from lottolab.application.biglotto_layout_replay import BigLottoLayoutAdapter
 from lottolab.application.biglotto_selection_layout import BigLottoSelectionLayout
 from lottolab.application.biglotto_structural_variants import structural_variant
+from lottolab.application.fixed_layout_reference_registration import (
+    FIXED_LAYOUT_REFERENCE_SPECS,
+)
 from lottolab.application.historical_replay_adapters import BigLottoReplayAdapter
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.use_cases.historical_replay_controller import HistoricalReplayController
@@ -49,10 +52,25 @@ RANKED_PRIZE_RESEARCH_IMPORT_ALLOWLIST = frozenset(
 def test_layout_bindings_preserve_parent_contracts() -> None:
     bindings, accounts = native_strategy_inventory(LotteryType.BIG_LOTTO)
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
+    fixed_small_layout_reference_ids = {
+        spec.strategy_id
+        for spec in FIXED_LAYOUT_REFERENCE_SPECS
+        if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
+    }
+    selection_parents = {
+        sid: parent
+        for sid, parent in SELECTION_PARENTS.items()
+        if sid not in fixed_small_layout_reference_ids
+    }
+    expected_layout_identities = LAYOUT_IDENTITIES - {
+        (f"{spec.strategy_id}_layout", f"{spec.strategy_version}+layout_v1")
+        for spec in FIXED_LAYOUT_REFERENCE_SPECS
+        if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
+    }
     assert {
         (sid, b.strategy.strategy_version) for sid, b in by_id.items() if sid.endswith("_layout")
-    } == LAYOUT_IDENTITIES
-    assert Counter(p.native_ticket_count for p in SELECTION_PARENTS.values()) == {
+    } == expected_layout_identities
+    assert Counter(p.native_ticket_count for p in selection_parents.values()) == {
         1: 57,
         2: 25,
         3: 26,
@@ -63,7 +81,7 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         8: 3,
         10: 3,
     }
-    for sid, strategy in SELECTION_PARENTS.items():
+    for sid, strategy in selection_parents.items():
         child = by_id[f"{sid}_layout"]
         assert isinstance(child.implementation, BigLottoSelectionLayout)
         assert child.implementation.parent == strategy

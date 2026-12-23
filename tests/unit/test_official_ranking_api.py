@@ -2249,6 +2249,8 @@ def test_artifact_only_run_cells_are_not_evaluated_ranking_periods(
 
 
 def _one_ticket_ranking_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    # The API cache tests below count calls to the legacy evaluator fallback.
+    monkeypatch.setattr(ranking_module, "GEOMETRY_CLASS_COMPOSITION_MAX", 0)
     database = tmp_path / "exact-expectation-ranking.sqlite3"
     with sqlite3.connect(database) as connection:
         connection.executescript(SCHEMA_SQL)

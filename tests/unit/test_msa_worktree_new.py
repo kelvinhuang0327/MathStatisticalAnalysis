@@ -368,3 +368,24 @@ def test_cli_parser_accepts_branch_or_detach() -> None:
     assert branch_args.branch == "codex/new-name"
     assert detach_args.detach is True
     assert detach_args.base == "abc123"
+
+
+@pytest.mark.parametrize("run_from_linked_worktree", [False, True])
+def test_cli_uses_the_same_root_beside_the_main_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_from_linked_worktree: bool,
+) -> None:
+    repo, base = _make_repo(tmp_path)
+    linked = tmp_path / "elsewhere" / "linked"
+    _git(repo, "worktree", "add", "--detach", str(linked), base)
+    checkout = linked if run_from_linked_worktree else repo
+    monkeypatch.setattr(msa_worktree_new, "CANONICAL_REPO", repo.resolve())
+    monkeypatch.setattr(
+        msa_worktree_new, "__file__", str(checkout / "tools" / "msa_worktree_new.py")
+    )
+
+    assert msa_worktree_new.main(["from-cli", "--detach", "--base", base]) == 0
+
+    created = repo.resolve().parent / ".task-worktrees" / "from-cli"
+    assert _git(created, "rev-parse", "HEAD") == base

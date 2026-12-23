@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,10 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_THRESHOLD_MB = 500
 MIB = 1024 * 1024
+DEFAULT_AUDIT_BUDGET_SECONDS = 420.0
+DEFAULT_DIRECTORY_BUDGET_SECONDS = 5.0
+MAX_DIRECTORY_ENTRIES = 100_000
+GIT_COMMAND_TIMEOUT_SECONDS = 2.0
 SQLITE_SUFFIXES = frozenset({".sqlite3", ".db"})
 FORMAL_DATABASE_NAMES = frozenset({"replay-backfill.sqlite3", "lottolab.db"})
 
@@ -46,6 +51,7 @@ class WorktreeState:
 
 
 ProcessProbe = Callable[[Path], tuple[list[int] | None, str]]
+ProgressCallback = Callable[[str], None]
 TRUSTED_NO_ACTIVE_PROCESSES = "trusted_no_active_processes"
 
 
@@ -64,6 +70,7 @@ def discover_project_roots() -> tuple[Path, Path]:
         check=True,
         capture_output=True,
         text=True,
+        timeout=5,
     )
     project_root = Path(project_result.stdout.strip()).resolve()
     common_result = subprocess.run(
@@ -79,6 +86,7 @@ def discover_project_roots() -> tuple[Path, Path]:
         check=True,
         capture_output=True,
         text=True,
+        timeout=5,
     )
     common_dir = Path(common_result.stdout.strip())
     if not common_dir.is_absolute():
@@ -86,7 +94,9 @@ def discover_project_roots() -> tuple[Path, Path]:
     return project_root, common_dir.resolve().parent
 
 
-def _git_output(project_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _git_output(
+    project_root: Path, *args: str, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
             "git",
@@ -100,22 +110,53 @@ def _git_output(project_root: Path, *args: str) -> subprocess.CompletedProcess[s
         check=False,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
 
 
-def collect_worktrees(project_root: Path) -> tuple[list[WorktreeState], bool]:
+def collect_worktrees(
+    project_root: Path,
+    *,
+    deadline: float | None = None,
+    progress: ProgressCallback | None = None,
+) -> tuple[list[WorktreeState], bool]:
     """Find scratch-owning worktrees and whether each HEAD is in origin/main."""
+
+    def git_call(*args: str) -> subprocess.CompletedProcess[str] | None:
+        timeout = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            timeout = min(GIT_COMMAND_TIMEOUT_SECONDS, remaining)
+        try:
+            if timeout is None:
+                return _git_output(project_root, *args)
+            return _git_output(project_root, *args, timeout=timeout)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+
     try:
-        listing = _git_output(project_root, "worktree", "list", "--porcelain", "-z")
+        listing = git_call("worktree", "list", "--porcelain", "-z")
     except (OSError, UnicodeError):
         return [], False
-    if listing.returncode != 0 or not listing.stdout.endswith("\0\0"):
+    if listing is None or listing.returncode != 0 or not listing.stdout.endswith("\0\0"):
         return [], False
-    main_result = _git_output(project_root, "rev-parse", "--verify", "origin/main^{commit}")
-    main_head = main_result.stdout.strip() if main_result.returncode == 0 else ""
+    main_result = git_call("rev-parse", "--verify", "origin/main^{commit}")
+    main_head = (
+        main_result.stdout.strip()
+        if main_result is not None and main_result.returncode == 0
+        else ""
+    )
     worktrees: list[WorktreeState] = []
     inventory_known = bool(main_head)
+    next_progress = time.monotonic() + 15.0
     for block in listing.stdout.removesuffix("\0\0").split("\0\0"):
+        if deadline is not None and time.monotonic() >= deadline:
+            inventory_known = False
+        if progress is not None and time.monotonic() >= next_progress:
+            progress(f"worktree inventory: {len(worktrees)} records examined")
+            next_progress = time.monotonic() + 15.0
         fields = block.split("\0")
         paths = [
             field.removeprefix("worktree ") for field in fields if field.startswith("worktree ")
@@ -136,20 +177,19 @@ def collect_worktrees(project_root: Path) -> tuple[list[WorktreeState], bool]:
             continue
         head = heads[0]
         merged: bool | None = None
-        if main_head:
-            ancestor = _git_output(
-                project_root,
-                "merge-base",
-                "--is-ancestor",
-                head,
-                main_head,
-            )
-            if ancestor.returncode in (0, 1):
+        if main_head and (deadline is None or time.monotonic() < deadline):
+            ancestor = git_call("merge-base", "--is-ancestor", head, main_head)
+            if ancestor is not None and ancestor.returncode in (0, 1):
                 merged = ancestor.returncode == 0
-        status = _git_output(worktree_path, "status", "--porcelain", "--untracked-files=normal")
-        clean = status.returncode == 0 and not status.stdout.strip()
-        if status.returncode != 0:
+        status = (
+            git_call("status", "--porcelain", "--untracked-files=normal")
+            if deadline is None or time.monotonic() < deadline
+            else None
+        )
+        clean = status is not None and status.returncode == 0 and not status.stdout.strip()
+        if status is None or status.returncode != 0:
             clean = None
+            inventory_known = False
         worktrees.append(WorktreeState(worktree_path, head, merged, clean))
     return worktrees, inventory_known
 
@@ -207,17 +247,38 @@ def probe_active_processes(directory: Path) -> tuple[list[int] | None, str]:
     return None, "empty_result_unverified"
 
 
-def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str], int]:
+def _regular_files(
+    root: Path,
+    *,
+    deadline: float,
+    audit_deadline: float,
+    max_entries: int = MAX_DIRECTORY_ENTRIES,
+) -> tuple[list[tuple[Path, int]], list[str], int, str | None]:
     """List regular files and manifests without following symlinks."""
     files: list[tuple[Path, int]] = []
     errors: list[str] = []
     merge_pending_count = 0
+    visited_entries = 0
+    partial_reason: str | None = None
     pending = [root]
     while pending:
         directory = pending.pop()
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    if time.monotonic() >= deadline:
+                        partial_reason = (
+                            "audit_time_budget_exhausted"
+                            if deadline == audit_deadline
+                            else "subdirectory_time_limit_exceeded"
+                        )
+                        errors.append(f"{directory}: {partial_reason}")
+                        break
+                    if visited_entries >= max_entries:
+                        partial_reason = "directory_entry_limit_exceeded"
+                        errors.append(f"{directory}: {partial_reason}")
+                        break
+                    visited_entries += 1
                     try:
                         if entry.name == "MERGE_PENDING.json":
                             merge_pending_count += 1
@@ -233,9 +294,11 @@ def _regular_files(root: Path) -> tuple[list[tuple[Path, int]], list[str], int]:
                             errors.append(f"{entry.path}: UnsupportedEntryType")
                     except OSError as exc:
                         errors.append(f"{entry.path}: {type(exc).__name__}")
+                if partial_reason is not None:
+                    break
         except OSError as exc:
             errors.append(f"{directory}: {type(exc).__name__}")
-    return files, errors, merge_pending_count
+    return files, errors, merge_pending_count, partial_reason
 
 
 def _worktree_for(directory: Path, worktrees: list[WorktreeState]) -> WorktreeState | None:
@@ -252,17 +315,23 @@ def inspect_scratch(
     process_probe: ProcessProbe = probe_active_processes,
     worktrees: list[WorktreeState] | None = None,
     worktree_inventory_known: bool = True,
+    audit_budget_seconds: float = DEFAULT_AUDIT_BUDGET_SECONDS,
+    directory_budget_seconds: float = DEFAULT_DIRECTORY_BUDGET_SECONDS,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Return a JSON-compatible report without writing to any inspected path."""
     if scratch_root.is_symlink():
         raise OSError(f"scratch root is a symlink: {scratch_root}")
     scratch_root = scratch_root.resolve()
+    audit_deadline = time.monotonic() + max(0.0, audit_budget_seconds)
     if worktrees is None:
         if project_root is None:
             worktrees = []
             worktree_inventory_known = False
         else:
-            worktrees, worktree_inventory_known = collect_worktrees(project_root)
+            worktrees, worktree_inventory_known = collect_worktrees(
+                project_root, deadline=audit_deadline, progress=progress
+            )
 
     try:
         disk_free_bytes = shutil.disk_usage(scratch_root).free
@@ -278,16 +347,34 @@ def inspect_scratch(
     oversized_files: list[dict[str, Any]] = []
     oversized_directories: list[dict[str, Any]] = []
     scan_errors: list[str] = []
+    partial_subdirectories: list[dict[str, Any]] = []
     merge_pending_manifest_count = 0
     merge_pending_top_level_directories: set[str] = set()
     manifest_scan_complete = True
+    root_scan_complete = True
     try:
+        top_entries: list[os.DirEntry[str]] = []
         with os.scandir(scratch_root) as entries:
-            top_entries = list(entries)
+            for entry in entries:
+                if time.monotonic() >= audit_deadline:
+                    root_scan_complete = False
+                    scan_errors.append(
+                        f"{scratch_root}: audit_time_budget_exhausted_during_root_scan"
+                    )
+                    break
+                if len(top_entries) >= MAX_DIRECTORY_ENTRIES:
+                    root_scan_complete = False
+                    scan_errors.append(f"{scratch_root}: root_entry_limit_exceeded")
+                    break
+                top_entries.append(entry)
     except OSError as exc:
         raise OSError(f"cannot scan scratch root: {scratch_root}") from exc
 
-    for entry in top_entries:
+    next_progress = time.monotonic() + 15.0
+    for entry_index, entry in enumerate(top_entries):
+        if progress is not None and time.monotonic() >= next_progress:
+            progress(f"scratch scan: {entry_index}/{len(top_entries)} top-level entries")
+            next_progress = time.monotonic() + 15.0
         try:
             if entry.name == "MERGE_PENDING.json":
                 merge_pending_manifest_count += 1
@@ -297,7 +384,21 @@ def inspect_scratch(
                 continue
             if entry.is_dir(follow_symlinks=False):
                 directory = Path(entry.path).resolve()
-                files, errors, merge_pending_count = _regular_files(directory)
+                if time.monotonic() >= audit_deadline:
+                    files: list[tuple[Path, int]] = []
+                    errors = []
+                    merge_pending_count = 0
+                    partial_reason = "audit_time_budget_exhausted_before_directory_scan"
+                else:
+                    directory_deadline = min(
+                        audit_deadline,
+                        time.monotonic() + max(0.0, directory_budget_seconds),
+                    )
+                    files, errors, merge_pending_count, partial_reason = _regular_files(
+                        directory,
+                        deadline=directory_deadline,
+                        audit_deadline=audit_deadline,
+                    )
                 scan_errors.extend(errors)
                 merge_pending_manifest_count += merge_pending_count
                 if merge_pending_count:
@@ -316,9 +417,38 @@ def inspect_scratch(
                             "suspected_sqlite": path.suffix.lower() in SQLITE_SUFFIXES,
                         }
                     )
-                if total_bytes <= threshold_bytes:
+                if partial_reason is not None:
+                    partial_subdirectories.append(
+                        {
+                            "path": str(directory),
+                            "name": directory.name,
+                            "status": "PARTIAL",
+                            "reason": partial_reason,
+                            "files_scanned": len(files),
+                            "observed_bytes_lower_bound": total_bytes,
+                        }
+                    )
+                    manifest_scan_complete = False
+                if total_bytes <= threshold_bytes and partial_reason is None:
                     continue
-                active_pids, process_status = process_probe(directory)
+                remaining = audit_deadline - time.monotonic()
+                if partial_reason is not None or remaining <= 5.0:
+                    active_pids, process_status = None, "audit_time_budget_exhausted"
+                    if partial_reason is None:
+                        partial_reason = "audit_time_budget_exhausted_before_process_probe"
+                        partial_subdirectories.append(
+                            {
+                                "path": str(directory),
+                                "name": directory.name,
+                                "status": "PARTIAL",
+                                "reason": partial_reason,
+                                "files_scanned": len(files),
+                                "observed_bytes_lower_bound": total_bytes,
+                            }
+                        )
+                        manifest_scan_complete = False
+                else:
+                    active_pids, process_status = process_probe(directory)
                 tree = _worktree_for(directory, worktrees)
                 if tree is None:
                     worktree_status = "unassociated"
@@ -330,7 +460,7 @@ def inspect_scratch(
                     worktree_status = "dirty"
                 else:
                     worktree_status = "merged"
-                scan_complete = not any(
+                scan_complete = partial_reason is None and not any(
                     error == f"{directory}" or error.startswith(f"{directory}/") for error in errors
                 )
                 exclusion_reasons: list[str] = []
@@ -354,6 +484,7 @@ def inspect_scratch(
                         "path": str(directory),
                         "name": directory.name,
                         "total_bytes": total_bytes,
+                        "total_bytes_is_lower_bound": partial_reason is not None,
                         "maximum_file": (
                             {
                                 "path": str(largest[0]),
@@ -368,6 +499,8 @@ def inspect_scratch(
                             path.suffix.lower() in SQLITE_SUFFIXES for path, _ in files
                         ),
                         "scan_complete": scan_complete,
+                        "scan_status": "COMPLETE" if scan_complete else "PARTIAL",
+                        "partial_reason": partial_reason,
                         "merge_pending_manifest_count": merge_pending_count,
                         "active_pids": active_pids,
                         "process_check": process_status,
@@ -413,9 +546,13 @@ def inspect_scratch(
         "cleanup_candidate_count": len(candidates),
         "merge_pending_manifest_count": merge_pending_manifest_count,
         "merge_pending_top_level_directory_count": len(merge_pending_top_level_directories),
-        "manifest_scan_complete": manifest_scan_complete,
+        "manifest_scan_complete": manifest_scan_complete and root_scan_complete,
         "worktree_inventory_known": worktree_inventory_known,
         "scan_errors": scan_errors,
+        "partial_subdirectories": partial_subdirectories,
+        "partial_subdirectory_count": len(partial_subdirectories),
+        "root_scan_complete": root_scan_complete,
+        "status": "PARTIAL" if partial_subdirectories or not root_scan_complete else "COMPLETE",
     }
 
 
@@ -588,6 +725,8 @@ def _format_text(report: dict[str, Any]) -> str:
         f"cleanup_candidates: {report['cleanup_candidate_count']}",
         f"merge_pending_manifests: {report['merge_pending_manifest_count']}",
         f"manifest_scan_complete: {report['manifest_scan_complete']}",
+        f"status: {report['status']}",
+        f"partial_subdirectories: {report['partial_subdirectory_count']}",
     ]
     details = report["oversized_subdirectories"]
     shown = details[:14]
@@ -644,12 +783,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         project_root, main_root = discover_project_roots()
         scratch_root = args.scratch_root or main_root / ".task-data" / "_scratch"
         database = main_root / "data" / "databases" / "replay-backfill.sqlite3"
+        print(
+            f"msa_scratch_audit: scanning _scratch with a "
+            f"{DEFAULT_AUDIT_BUDGET_SECONDS:.0f}s total budget; "
+            f"each directory has a {DEFAULT_DIRECTORY_BUDGET_SECONDS:.0f}s budget",
+            file=sys.stderr,
+            flush=True,
+        )
         report = inspect_scratch(
             scratch_root,
             database,
             threshold_bytes,
             project_root=project_root,
             process_probe=probe_active_processes,
+            progress=lambda message: print(
+                f"msa_scratch_audit: {message}", file=sys.stderr, flush=True
+            ),
         )
         if args.write_list is not None:
             _write_candidate_list(args.write_list, report["cleanup_candidates"])

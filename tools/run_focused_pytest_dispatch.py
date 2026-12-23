@@ -7,11 +7,91 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from backend_test_shards import CERTIFICATE_FILES
 
 ROOT = Path(__file__).resolve().parents[1]
+HEAVY_SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
+
+
+def _target_arguments(arguments: list[str]) -> list[str]:
+    targets: list[str] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in ("-k", "-m"):
+            index += 2
+        elif argument.startswith("-"):
+            index += 1
+        else:
+            targets.append(argument)
+            index += 1
+    return targets
+
+
+def _should_use_heavy_slot(
+    targets: list[str], environment: Mapping[str, str] | None = None
+) -> bool:
+    """Gate only architecture, full-suite, and broad file selections outside CI."""
+
+    env = os.environ if environment is None else environment
+    ci_value = env.get("CI", "").strip().lower()
+    if ci_value not in ("", "0", "false", "no", "off"):
+        return False
+    if (
+        env.get("MSA_HEAVY_SLOT_HELD") == "1"
+        or env.get("MSA_HEAVY_SLOT_ATTEMPTED") == "1"
+    ):
+        return False
+
+    tests_root = (ROOT / "tests").resolve()
+    architecture_root = (tests_root / "architecture").resolve()
+    selected_files: set[Path] = set()
+    includes_architecture = False
+    for target in targets:
+        path_text = target.split("::", 1)[0]
+        candidate = Path(path_text)
+        path = candidate.resolve() if candidate.is_absolute() else (ROOT / candidate).resolve()
+        if (
+            path == tests_root
+            or path.is_relative_to(architecture_root)
+            or architecture_root.is_relative_to(path)
+        ):
+            includes_architecture = True
+
+        if path.is_file():
+            selected_files.add(path)
+        elif path.is_dir():
+            selected_files.update(file.resolve() for file in path.rglob("*.py"))
+
+    return includes_architecture or len(selected_files) > 20
+
+
+def _enter_heavy_slot(dispatch_arguments: list[str]) -> bool:
+    command = [
+        sys.executable,
+        "-B",
+        str(HEAVY_SLOT_TOOL),
+        "run",
+        "--label",
+        f"focused-pytest-{os.getpid()}",
+        "--",
+        sys.executable,
+        "-B",
+        str(Path(__file__).resolve()),
+        *dispatch_arguments,
+    ]
+    try:
+        os.execvpe(sys.executable, command, os.environ.copy())
+    except OSError as exc:
+        print(
+            f"WARNING: could not start heavy-slot wrapper: {exc}; running without a slot",
+            flush=True,
+        )
+        return False
+    return True
 
 
 def _finish_basetemp(
@@ -136,6 +216,9 @@ def main() -> int:
     basetemp_argument = sys.argv[1]
     validated_temp_root_argument = sys.argv[2]
     base = Path(basetemp_argument)
+    selected_targets = _target_arguments(sys.argv[3:])
+    if _should_use_heavy_slot(selected_targets):
+        _enter_heavy_slot(sys.argv[1:])
     options, groups = partition(sys.argv[3:])
     if not groups:
         _finish_basetemp(

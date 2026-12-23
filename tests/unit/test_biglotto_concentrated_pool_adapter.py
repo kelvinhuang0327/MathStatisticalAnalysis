@@ -184,6 +184,8 @@ def test_catalog_registry_and_production_portfolio_path_match_donor() -> None:
 def test_production_catalog_preserves_concentrated_pool_append_position() -> None:
     catalog = production_catalog()
     all_ids = tuple(descriptor.strategy_id for descriptor in catalog)
+    assert all_ids[-1] == "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
+    all_ids = all_ids[:-1]
     assert all_ids[-4:] == (
         "research_biglotto__zone_momentum_complete_v1",
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",

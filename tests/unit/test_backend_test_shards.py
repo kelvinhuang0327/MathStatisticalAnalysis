@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +11,42 @@ import tools.backend_test_shards as shard_planner
 from tools.backend_test_shards import SHARD_IDS, build_assignment_plan
 
 
-def test_untimed_test_file_is_assigned_with_median_weight() -> None:
+def _write_ci_run_records(
+    destination: Path,
+    run_id: int,
+    durations: dict[str, tuple[str, float]],
+) -> None:
+    lines: list[str] = []
+    for shard in SHARD_IDS:
+        files = [
+            {"test_file": path, "observed_total_seconds": seconds, "complete": True}
+            for path, (owner_shard, seconds) in durations.items()
+            if owner_shard == shard
+        ]
+        lines.append(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "job_id": run_id * 10 + int(shard.removeprefix("shard-")),
+                    "shard": shard,
+                    "record": {
+                        "schema_version": 1,
+                        "shard": shard,
+                        "pytest_exit_code": 0,
+                        "complete": True,
+                        "files": files,
+                    },
+                }
+            )
+        )
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_untimed_test_file_is_assigned_with_median_weight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     timings = {
         "tests/unit/test_known_a.py": 10.0,
         "tests/unit/test_known_b.py": 20.0,
@@ -23,6 +60,75 @@ def test_untimed_test_file_is_assigned_with_median_weight() -> None:
     assert plan.default_seconds == 25.0
     assert plan.untimed_files == (untimed_path,)
     assert plan.assignments["shard-5"] == [untimed_path]
+
+    first = "tests/unit/test_first.py"
+    second = "tests/unit/test_second.py"
+    missing = "tests/unit/test_missing.py"
+    node_ids = [f"{path}::test_case" for path in (first, second, missing)]
+    timings_path = tmp_path / "backend_test_timings.json"
+    timings_path.write_text(
+        json.dumps({"timings_seconds": {"tests/unit/test_stale.py": 99.0}}),
+        encoding="utf-8",
+    )
+    run_paths = [tmp_path / f"run-{run_id}.jsonl" for run_id in (701, 702, 703)]
+    first_seconds = (10.0, 12.0, 14.0)
+    second_seconds = (4.0, 6.0, 8.0)
+    for index, run_path in enumerate(run_paths):
+        _write_ci_run_records(
+            run_path,
+            701 + index,
+            {
+                first: ("shard-1", first_seconds[index]),
+                second: ("shard-2", second_seconds[index]),
+            },
+        )
+
+    monkeypatch.setattr(shard_planner, "CERTIFICATE_FILES", ())
+    monkeypatch.setattr(shard_planner, "ROOT", tmp_path)
+    monkeypatch.setattr(shard_planner, "TIMINGS_PATH", timings_path)
+    monkeypatch.setattr(shard_planner, "_collect_node_ids", lambda: node_ids)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["backend_test_shards.py", "--refresh-timings", *(str(path) for path in run_paths)],
+    )
+
+    assert shard_planner.main() == 0
+
+    output = capsys.readouterr().out
+    payload = json.loads(timings_path.read_text(encoding="utf-8"))
+    assert "TIMING_CI_RUN_IDS=701,702,703" in output
+    assert "TIMING_CI_SHARD_RECORDS=15" in output
+    assert "NO_RECORD_DURATION_FILES=1" in output
+    assert payload["timings_seconds"] == {first: 12.0, missing: 0.0, second: 6.0}
+    assert payload["defaulted_seconds"] == {missing: 0.0}
+    assert payload["source_run_ids"] == [701, 702, 703]
+    assert payload["timing_overrides_seconds"] == {}
+
+    plan = build_assignment_plan(
+        payload["timings_seconds"],
+        {first, second, missing},
+        set(payload["defaulted_seconds"]),
+    )
+    assert plan.untimed_files == (missing,)
+    assigned_duration = sum(
+        payload["timings_seconds"][path]
+        for paths in plan.assignments.values()
+        for path in paths
+    )
+    assert assigned_duration == 18.0
+
+    incomplete_path = tmp_path / "run-801.jsonl"
+    _write_ci_run_records(
+        incomplete_path,
+        801,
+        {"tests/unit/test_a.py": ("shard-1", 2.0)},
+    )
+    rows = incomplete_path.read_text(encoding="utf-8").splitlines()
+    rows[0] = rows[0].replace('"complete": true', '"complete": false', 1)
+    incomplete_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="incomplete or unsuccessful"):
+        shard_planner.read_ci_duration_records([incomplete_path])
 
 
 def test_deleted_timing_path_is_only_a_successful_integrity_reminder(

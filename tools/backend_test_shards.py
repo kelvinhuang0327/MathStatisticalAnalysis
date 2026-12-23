@@ -134,14 +134,27 @@ def build_assignment_plan(
     )
 
     for path in sorted(known_files, key=lambda path: (-timings[path], path)):
-        shard_id = min(SHARD_IDS, key=lambda candidate: (loads[candidate], candidate))
+        shard_id = min(
+            SHARD_IDS,
+            key=lambda candidate: (loads[candidate], len(assignments[candidate]), candidate),
+        )
         assignments[shard_id].append(path)
         loads[shard_id] += timings[path]
 
     for path in untimed_files:
-        shard_id = min(SHARD_IDS, key=lambda candidate: (loads[candidate], candidate))
+        duration = timings.get(path, default_seconds)
+        if duration == 0:
+            shard_id = min(
+                SHARD_IDS,
+                key=lambda candidate: (len(assignments[candidate]), loads[candidate], candidate),
+            )
+        else:
+            shard_id = min(
+                SHARD_IDS,
+                key=lambda candidate: (loads[candidate], len(assignments[candidate]), candidate),
+            )
         assignments[shard_id].append(path)
-        loads[shard_id] += default_seconds
+        loads[shard_id] += duration
 
     for paths in assignments.values():
         paths.sort()
@@ -240,9 +253,7 @@ def check_integrity(
     for shard_id in SHARD_IDS:
         paths = plan.assignments[shard_id]
         baseline_seconds = sum(
-            timings[path]
-            if path in timings and path not in defaulted_files
-            else plan.default_seconds
+            timings.get(path, plan.default_seconds)
             for path in paths
         )
         print(
@@ -343,12 +354,13 @@ def _refresh_timings() -> int:
     certificate_set = set(CERTIFICATE_FILES)
     for path in sorted(collected_files):
         if path in certificate_set:
-            if path in timings:
-                new_timings[path] = timings[path]
+            new_timings[path] = timings.get(path, 0.0)
+            if path not in timings:
+                new_defaulted[path] = 0.0
             continue
         if path in plan.untimed_files:
-            new_timings[path] = plan.default_seconds
-            new_defaulted[path] = plan.default_seconds
+            new_timings[path] = 0.0
+            new_defaulted[path] = 0.0
         else:
             new_timings[path] = timings[path]
 
@@ -372,6 +384,171 @@ def _refresh_timings() -> int:
     return 0
 
 
+def read_ci_duration_records(
+    record_paths: list[Path],
+) -> tuple[dict[str, list[float]], list[int], int]:
+    """Read complete shard records from at least three successful CI runs."""
+    if not record_paths:
+        raise ValueError("At least three successful CI run records are required")
+
+    observed: dict[str, list[float]] = {}
+    run_shards: dict[int, set[str]] = {}
+    seen_run_shards: set[tuple[int, str]] = set()
+    seen_run_files: set[tuple[int, str]] = set()
+    record_count = 0
+
+    for record_path in record_paths:
+        try:
+            lines = record_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise ValueError(f"Could not read CI duration records at {record_path}: {exc}") from exc
+
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            location = f"{record_path}:{line_number}"
+            try:
+                raw_entry: Any = json.loads(line)
+                entry_value: Any = json.loads(json.dumps(raw_entry, allow_nan=False))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid JSON CI duration record at {location}: {exc}") from exc
+            if not isinstance(entry_value, dict):
+                raise ValueError(f"CI duration record at {location} must be an object")
+            entry = cast(dict[str, Any], entry_value)
+
+            run_id = entry.get("run_id")
+            shard = entry.get("shard")
+            record_value = entry.get("record")
+            if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
+                raise ValueError(f"Invalid CI run_id at {location}: {run_id!r}")
+            if not isinstance(shard, str) or shard not in SHARD_IDS:
+                raise ValueError(f"Invalid CI shard at {location}: {shard!r}")
+            if not isinstance(record_value, dict):
+                raise ValueError(f"Missing CI duration object at {location}")
+            record = cast(dict[str, Any], record_value)
+            exit_code = record.get("pytest_exit_code")
+            if (
+                record.get("schema_version") != 1
+                or record.get("shard") != shard
+                or record.get("complete") is not True
+                or isinstance(exit_code, bool)
+                or exit_code != 0
+            ):
+                raise ValueError(f"CI duration record at {location} is incomplete or unsuccessful")
+            files_value = record.get("files")
+            if not isinstance(files_value, list):
+                raise ValueError(f"CI duration files at {location} must be an array")
+
+            run_shard = (run_id, shard)
+            if run_shard in seen_run_shards:
+                raise ValueError(f"Duplicate CI shard record for run {run_id}: {shard}")
+            seen_run_shards.add(run_shard)
+            run_shards.setdefault(run_id, set()).add(shard)
+            record_count += 1
+
+            for file_value in cast(list[object], files_value):
+                if not isinstance(file_value, dict):
+                    raise ValueError(f"Invalid CI file duration at {location}")
+                file_record = cast(dict[str, Any], file_value)
+                test_file = file_record.get("test_file")
+                duration = file_record.get("observed_total_seconds")
+                if (
+                    not isinstance(test_file, str)
+                    or not test_file.startswith("tests/")
+                    or not test_file.endswith(".py")
+                    or any(part in {"", ".", ".."} for part in Path(test_file).parts)
+                ):
+                    raise ValueError(f"Invalid CI test file path at {location}: {test_file!r}")
+                if file_record.get("complete") is not True:
+                    raise ValueError(f"Incomplete CI file duration for {test_file} at {location}")
+                if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+                    raise ValueError(
+                        f"Invalid CI duration for {test_file} at {location}: {duration!r}"
+                    )
+                seconds = float(duration)
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError(
+                        f"Invalid CI duration for {test_file} at {location}: {duration!r}"
+                    )
+                run_file = (run_id, test_file)
+                if run_file in seen_run_files:
+                    raise ValueError(f"Duplicate CI duration for {test_file} in run {run_id}")
+                seen_run_files.add(run_file)
+                observed.setdefault(test_file, []).append(seconds)
+
+    run_ids = sorted(run_shards)
+    if len(run_ids) < 3:
+        raise ValueError(
+            "At least three successful CI runs with five shard records each are required"
+        )
+    expected_shards = set(SHARD_IDS)
+    for run_id in run_ids:
+        if run_shards[run_id] != expected_shards:
+            missing = ",".join(sorted(expected_shards - run_shards[run_id])) or "NONE"
+            extra = ",".join(sorted(run_shards[run_id] - expected_shards)) or "NONE"
+            raise ValueError(
+                f"CI run {run_id} must contain all five shard records; "
+                f"missing={missing}, extra={extra}"
+            )
+    return observed, run_ids, record_count
+
+
+def _refresh_timings_from_ci(record_paths: list[Path]) -> int:
+    """Refresh the complete file inventory from per-file CI medians."""
+    payload = _load_timing_payload()
+    node_ids = _collect_node_ids()
+    collected_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
+    missing_certificates = sorted(
+        path
+        for path in CERTIFICATE_FILES
+        if path not in collected_files or not (ROOT / path).is_file()
+    )
+    if missing_certificates:
+        for path in missing_certificates:
+            print(f"::error::Required certificate file is missing: {path}", file=sys.stderr)
+        return 1
+
+    observed, run_ids, record_count = read_ci_duration_records(record_paths)
+    new_timings: dict[str, float] = {}
+    new_defaulted: dict[str, float] = {}
+    for path in sorted(collected_files):
+        values = observed.get(path)
+        if values:
+            new_timings[path] = round(float(statistics.median(values)), 3)
+        else:
+            new_timings[path] = 0.0
+            new_defaulted[path] = 0.0
+
+    stale_ci_files = sorted(set(observed) - collected_files)
+    payload["timings_seconds"] = new_timings
+    payload["defaulted_seconds"] = new_defaulted
+    payload["timing_overrides_seconds"] = {}
+    payload["measurement"] = (
+        "Per-file medians of complete successful CI backend shard records; files missing from "
+        "all supplied records are assigned zero seconds."
+    )
+    payload["source_run_ids"] = run_ids
+    payload["source_record_count"] = record_count
+    payload["source_step"] = "Run backend test shard 1..5"
+    for obsolete_key in ("source_run_id", "source_head", "source_url"):
+        payload.pop(obsolete_key, None)
+
+    normalized_payload = json.loads(json.dumps(payload, allow_nan=False))
+    TIMINGS_PATH.write_text(
+        json.dumps(normalized_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    plan = build_assignment_plan(new_timings, collected_files, set(new_defaulted))
+    print(f"TIMING_CI_RUN_IDS={','.join(str(run_id) for run_id in run_ids)}")
+    print(f"TIMING_CI_SHARD_RECORDS={record_count}")
+    print(f"TIMING_RECORDED_TEST_FILES={len(set(observed) & collected_files)}")
+    print(f"NO_RECORD_DURATION_FILES={len(new_defaulted)}")
+    print(f"STALE_CI_RECORD_FILES={len(stale_ci_files)}")
+    _report_timing_differences(plan)
+    print(f"TIMING_FILE_REFRESHED={TIMINGS_PATH}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group(required=True)
@@ -384,15 +561,22 @@ def main() -> int:
     )
     actions.add_argument(
         "--refresh-timings",
-        action="store_true",
-        help="refresh the timing inventory; new files receive the current median estimate",
+        nargs="*",
+        type=Path,
+        metavar="CI_JSONL",
+        help=(
+            "refresh timing inventory; with three or more per-run CI JSONL inputs, use the "
+            "median observed duration for each file and zero for files absent from all inputs"
+        ),
     )
     args = parser.parse_args()
 
     if args.check:
         return check_integrity()
 
-    if args.refresh_timings:
+    if args.refresh_timings is not None:
+        if args.refresh_timings:
+            return _refresh_timings_from_ci(args.refresh_timings)
         return _refresh_timings()
 
     if args.run_certificates:

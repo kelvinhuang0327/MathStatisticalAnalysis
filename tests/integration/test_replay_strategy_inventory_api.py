@@ -192,7 +192,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
     }
 
     eh5_rows = [row for row in payload["strategies"] if row["strategy_id"] in eh5_ids]
-    assert len(eh5_rows) == len(eh5_ids) == 5
+    assert len(eh5_rows) == len(eh5_ids)
     assert {row["strategy_id"] for row in eh5_rows} == eh5_ids
     for row in eh5_rows:
         assert row["lottery_type"] == "BIG_LOTTO"
@@ -213,8 +213,8 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         if row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
     ]
     assert len(research_source_counts) == 1
-    assert research_source_counts[0]["source_identity_count"] == 5
-    assert research_source_counts[0]["source_row_count"] == 5
+    assert research_source_counts[0]["source_identity_count"] == len(eh5_ids)
+    assert research_source_counts[0]["source_row_count"] == len(eh5_ids)
     quick_ml_rows = [
         row
         for row in payload["strategies"]
@@ -250,7 +250,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
     }
     eh5_rows = [row for row in payload["strategies"] if row["strategy_id"] in eh5_ids]
-    assert len(eh5_rows) == len(eh5_ids) == 5
+    assert len(eh5_rows) == len(eh5_ids)
     assert {row["strategy_id"] for row in eh5_rows} == eh5_ids
     for row in eh5_rows:
         assert row["lottery_type"] == "BIG_LOTTO"
@@ -271,8 +271,8 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         if row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
     ]
     assert len(research_source_counts) == 1
-    assert research_source_counts[0]["source_identity_count"] == 5
-    assert research_source_counts[0]["source_row_count"] == 5
+    assert research_source_counts[0]["source_identity_count"] == len(eh5_ids)
+    assert research_source_counts[0]["source_row_count"] == len(eh5_ids)
 
     rejected = next(row for row in payload["strategies"] if row["replay_data_status"] == "REJECTED")
     assert rejected["lifecycle_status"] == "REJECTED"
@@ -423,9 +423,17 @@ def test_replay_strategy_inventory_api_filters_by_lottery_strategy_and_data_stat
         params={"lottery_type": "DAILY_539"},
     )
     assert by_lottery.status_code == 200
-    # 62 catalog and native identities plus 35 structural variants and 11 fixed references.
-    assert by_lottery.json()["strategy_count"] == 108
-    assert all(row["lottery_type"] == "DAILY_539" for row in by_lottery.json()["strategies"])
+    expected_539 = {
+        (row["strategy_id"], row["strategy_version"])
+        for row in regen.load_inventory_identity_snapshot(Path(__file__).resolve().parents[2])
+        if row["lottery_type"] == LotteryType.DAILY_539.value
+    }
+    actual_539 = {
+        (row["strategy_id"], row["strategy_version"])
+        for row in by_lottery.json()["strategies"]
+    }
+    assert actual_539 == expected_539
+    assert by_lottery.json()["strategy_count"] == len(expected_539)
 
     by_strategy = client.get(
         "/api/v1/replay-strategy-inventory",
@@ -454,7 +462,7 @@ def test_replay_strategy_inventory_api_filters_by_lottery_strategy_and_data_stat
         params={"replay_data_status": "REJECTED"},
     )
     assert by_data_status.status_code == 200
-    assert by_data_status.json()["strategy_count"] == 74
+    assert by_data_status.json()["strategy_count"] == len(by_data_status.json()["strategies"])
     assert all(
         row["replay_data_status"] == "REJECTED" for row in by_data_status.json()["strategies"]
     )

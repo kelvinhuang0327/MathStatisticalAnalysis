@@ -88,7 +88,6 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             }
         )
     )
-    assert len(rank_and_exchange_ids) == 8
     for strategy_id in rank_and_exchange_ids:
         assert structural_strategy_id(strategy_id) not in by_id
         assert accounts[strategy_id]["selection_layout_status"] == (

@@ -20,7 +20,50 @@ if (( total_diff_status > 1 )); then
     printf 'ERROR: could not compare the branch with origin/main.\n' >&2
     exit 2
 fi
-if (( total_diff_status == 0 )); then
+
+uncommitted_python_changes=false
+for diff_scope in staged working-tree; do
+    if [[ "$diff_scope" == staged ]]; then
+        if git -C "$repo_root" diff --cached --quiet --no-renames HEAD -- '*.py'; then
+            :
+        else
+            uncommitted_diff_status=$?
+            if (( uncommitted_diff_status == 1 )); then
+                uncommitted_python_changes=true
+            else
+                printf 'ERROR: could not inspect staged Python changes.\n' >&2
+                exit 2
+            fi
+        fi
+    else
+        if git -C "$repo_root" diff --quiet --no-renames -- '*.py'; then
+            :
+        else
+            uncommitted_diff_status=$?
+            if (( uncommitted_diff_status == 1 )); then
+                uncommitted_python_changes=true
+            else
+                printf 'ERROR: could not inspect unstaged Python changes.\n' >&2
+                exit 2
+            fi
+        fi
+    fi
+done
+if untracked_python_paths=$(git -C "$repo_root" ls-files --others --exclude-standard -- '*.py'); then
+    if [[ -n "$untracked_python_paths" ]]; then
+        uncommitted_python_changes=true
+    fi
+else
+    untracked_python_status=$?
+    printf 'ERROR: could not inspect untracked Python files (exit code %d).\n' \
+        "$untracked_python_status" >&2
+    exit 2
+fi
+if [[ "$uncommitted_python_changes" == true ]]; then
+    printf 'Reminder: uncommitted .py changes are not part of the push; running full-project Pyright against the worktree.\n' >&2
+fi
+
+if (( total_diff_status == 0 )) && [[ "$uncommitted_python_changes" != true ]]; then
     printf 'No committed file changes relative to origin/main.\n'
     printf 'If this is a pure-data task, do not open a PR or push an empty commit.\n'
     printf 'Deliver the task-local _scratch database and verification results to the Owner.\n'
@@ -152,6 +195,9 @@ while IFS= read -r -d '' change_status && IFS= read -r -d '' path; do
             ;;
     esac
 done < "$changed_paths_file"
+if [[ "$uncommitted_python_changes" == true ]]; then
+    pyright_force_full=true
+fi
 if ! rm -f -- "$changed_paths_file"; then
     printf 'ERROR: could not remove the temporary changed-file list %s.\n' \
         "$changed_paths_file" >&2
@@ -287,11 +333,13 @@ if [[ "$pyright_force_full" != true && "$has_python_changes" == true ]]; then
         printf '%s\0' "$path" >> "$analysis_paths_file"
     done
     if "$python" "$repo_root/tools/msa_import_dependents.py" \
-        --repo-root "$repo_root" --changed-paths-file "$analysis_paths_file" >"$analysis_file"; then
+        --repo-root "$repo_root" --changed-paths-file "$analysis_paths_file" \
+        --cache-dir "$project_root/.task-data/_scratch/import-dependents-cache" >"$analysis_file"; then
         while IFS= read -r path; do pyright_files+=("$path"); done < "$analysis_file"
         if (( ${#pyright_files[@]} > 400 )); then
             if "$python" "$repo_root/tools/msa_import_dependents.py" \
                 --repo-root "$repo_root" --changed-paths-file "$analysis_paths_file" \
+                --cache-dir "$project_root/.task-data/_scratch/import-dependents-cache" \
                 --direct-only >"$analysis_file"; then
                 pyright_files=()
                 while IFS= read -r path; do pyright_files+=("$path"); done < "$analysis_file"

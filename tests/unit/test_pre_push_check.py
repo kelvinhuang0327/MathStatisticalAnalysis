@@ -294,6 +294,34 @@ def test_pre_push_check_runs_full_project_for_renamed_python_files(tmp_path: Pat
     assert "Pyright mode: full project." in output
 
 
+def test_pre_push_check_runs_full_project_when_dependency_tool_fails(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="src/module.py")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "analysis_failure")
+    python = env_bin / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+        "    printf 'simulated dependency analyzer failure\\n' >&2\n"
+        "    exit 17\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "simulated dependency analyzer failure" in output
+    assert "import-dependency analysis failed (exit code 17)" in output
+    assert "Pyright mode: full project." in output
+    assert "PYRIGHT_FROM_analysis_failure --pythonpath" in output
+
+
 def test_pre_push_check_limits_concurrent_pyright_and_releases_dead_holder(
     tmp_path: Path,
 ) -> None:
@@ -463,6 +491,30 @@ def test_pre_push_check_ignores_uncommitted_unrelated_test_work(tmp_path: Path) 
     assert result.returncode == 0, output
     assert "Local-path architecture check passed for 1 committed test file(s)." in output
     assert "tests/unit/test_uncommitted_wip.py" not in output
+    assert "Reminder: uncommitted .py changes are not part of the push" in output
+    assert "Pyright mode: full project." in output
+
+
+def test_pre_push_check_runs_full_project_for_only_uncommitted_python_changes(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    uncommitted = repository / "src" / "uncommitted.py"
+    uncommitted.write_text("VALUE = 1\n", encoding="utf-8")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "uncommitted_only")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Reminder: uncommitted .py changes are not part of the push" in output
+    assert "No committed file changes relative to origin/main." not in output
+    assert "Pyright mode: full project." in output
+    assert "PYRIGHT_FROM_uncommitted_only --pythonpath" in output
 
 
 def test_pre_push_check_keeps_architecture_frozen_file_allowlist_effective(

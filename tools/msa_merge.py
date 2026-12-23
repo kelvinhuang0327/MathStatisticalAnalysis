@@ -2808,8 +2808,8 @@ def _other_merge_processes() -> list[int] | None:
     table: dict[int, tuple[int, str]] = {}
     for line in result.stdout.splitlines():
         fields = line.split(None, 2)
-        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
-            table[int(fields[0])] = (int(fields[1]), fields[2])
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) == 3 else "")
     if result.returncode != 0 or os.getpid() not in table:
         return None
     # This process and the shells that started it also name msa_merge.
@@ -2818,11 +2818,47 @@ def _other_merge_processes() -> list[int] | None:
     while current in table and current not in lineage:
         lineage.add(current)
         current = table[current][0]
-    return sorted(
-        pid
-        for pid, (_parent, command) in table.items()
-        if pid not in lineage and "python" in command.lower() and _MERGE_COMMAND.search(command)
-    )
+    shell_names = {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ksh93",
+        "mksh",
+        "pdksh",
+        "oksh",
+        "lksh",
+        "posh",
+        "ash",
+        "csh",
+        "tcsh",
+        "fish",
+        "yash",
+        "nu",
+        "elvish",
+        "xonsh",
+    }
+    found: list[int] = []
+    for pid, (_parent, command) in table.items():
+        if pid in lineage:
+            continue
+        if not command.strip():
+            # An empty command field is inconclusive; keep the preview protected.
+            found.append(pid)
+            continue
+        if "python" not in command.lower() or _MERGE_COMMAND.search(command) is None:
+            continue
+        try:
+            executable = shlex.split(command)[0]
+        except (ValueError, IndexError):
+            # Do not interpret malformed ps text as proof that a shell is harmless.
+            found.append(pid)
+            continue
+        name = os.path.basename(executable).removeprefix("-").lower()
+        if name not in shell_names:
+            found.append(pid)
+    return sorted(found)
 
 
 def _writer_lock_may_be_held(

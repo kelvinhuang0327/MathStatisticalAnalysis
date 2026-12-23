@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Screen Big Lotto portfolios with exact expectations before a full replay.
+"""Screen lottery portfolios with exact expectations before a full replay.
 
 CSV and replay-store sources are read only. Every supplied draw ID is checked
 against the current selection endpoint before its outcome is read or scored.
@@ -10,30 +10,45 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import re
 import sqlite3
 import sys
-from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
+
 from lottolab.application.backtest_protocol_v3 import minimum_detectable_gain, periods_needed
 from lottolab.application.holdout.promotion import selection_upper_bound
 from lottolab.application.replay_official_ranking import (
     era_scorer,
+    exact_daily_539_portfolio_probability,
     exact_portfolio_probability,
+    exact_power_lotto_portfolio_probability,
     iid_period_probability,
+    score_period,
 )
 from lottolab.application.win_rate_multiple_comparison import holm_adjust
-from lottolab.application.win_rate_reliability import poisson_binomial_upper_tail
+from lottolab.domain.lottery_rules import (
+    BIG_LOTTO_RULE_CONTRACT,
+    DAILY_539_RULE_CONTRACT,
+    POWER_LOTTO_RULE_CONTRACT,
+)
+from lottolab.domain.prize_evaluation import (
+    DAILY_FIVE39_PRIZE_RULE_CONTRACT,
+    POWER_LOTTO_PRIZE_RULE_CONTRACT,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOTTERY_TYPE = "BIG_LOTTO"
+LOTTERY_TYPES = (LOTTERY_TYPE, "DAILY_539", "POWER_LOTTO")
 CONCLUSION_CODES = ("結構增益較高", "只是運氣範圍內", "資料不足")
+Ticket = tuple[int, ...] | tuple[tuple[int, ...], int]
 
 
 class PrecheckError(ValueError):
@@ -43,7 +58,7 @@ class PrecheckError(ValueError):
 @dataclass(frozen=True, slots=True)
 class Period:
     draw_id: str
-    tickets: tuple[tuple[int, ...], ...]
+    tickets: tuple[Ticket, ...]
     success: bool
 
 
@@ -66,7 +81,7 @@ class CsvSource:
     draw_id_column: str
     tickets_column: str
     winning_main_column: str
-    special_column: str
+    special_column: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +98,13 @@ class CandidateGroup:
     signature: str
 
 
-def _draw_id(value: object, upper_bound: int) -> str:
+def _draw_id(
+    value: object, upper_bound: int, *, lottery_type: str = LOTTERY_TYPE
+) -> str:
+    valid_lengths = (9,) if lottery_type == LOTTERY_TYPE else (8, 9)
     if (
         not isinstance(value, str)
-        or len(value) != 9
+        or len(value) not in valid_lengths
         or not value.isascii()
         or not value.isdecimal()
     ):
@@ -96,12 +114,19 @@ def _draw_id(value: object, upper_bound: int) -> str:
         raise PrecheckError(f"draw ID must be positive: {value!r}")
     if draw_number > upper_bound:
         raise PrecheckError(
-            f"draw ID {value} exceeds the BIG_LOTTO selection endpoint {upper_bound}"
+            f"draw ID {value} exceeds the {lottery_type} selection endpoint {upper_bound}"
         )
     return value
 
 
-def _numbers(raw: object, *, count: int, label: str) -> tuple[int, ...]:
+def _numbers(
+    raw: object,
+    *,
+    count: int,
+    label: str,
+    minimum: int = 1,
+    maximum: int = 49,
+) -> tuple[int, ...]:
     if not isinstance(raw, (list, tuple)):
         raise PrecheckError(f"{label} must contain exactly {count} numbers")
     sequence = cast(list[object] | tuple[object, ...], raw)
@@ -115,31 +140,87 @@ def _numbers(raw: object, *, count: int, label: str) -> tuple[int, ...]:
             number = int(value)
         else:
             raise PrecheckError(f"{label} contains an invalid number: {value!r}")
-        if not 1 <= number <= 49:
-            raise PrecheckError(f"{label} number is outside 1..49: {number}")
+        if not minimum <= number <= maximum:
+            raise PrecheckError(f"{label} number is outside {minimum}..{maximum}: {number}")
         values.append(number)
     if len(set(values)) != count:
         raise PrecheckError(f"{label} contains a repeated number")
     return tuple(sorted(values))
 
 
-def _parse_tickets(raw: object, *, label: str) -> tuple[tuple[int, ...], ...]:
+def _main_spec(lottery_type: str) -> tuple[int, int]:
+    if lottery_type == LOTTERY_TYPE:
+        return (
+            BIG_LOTTO_RULE_CONTRACT.main_number_count,
+            BIG_LOTTO_RULE_CONTRACT.main_number_max,
+        )
+    if lottery_type == "DAILY_539":
+        return (
+            DAILY_539_RULE_CONTRACT.main_number_count,
+            DAILY_539_RULE_CONTRACT.main_number_max,
+        )
+    if lottery_type == "POWER_LOTTO":
+        return (
+            POWER_LOTTO_RULE_CONTRACT.main_number_count,
+            POWER_LOTTO_RULE_CONTRACT.main_number_max,
+        )
+    raise PrecheckError(f"unsupported lottery type: {lottery_type}")
+
+
+def _parse_tickets(
+    raw: object, *, label: str, lottery_type: str = LOTTERY_TYPE
+) -> tuple[Ticket, ...]:
     if not isinstance(raw, str) or not raw.strip():
         raise PrecheckError(f"{label} has no tickets")
-    tickets: list[tuple[int, ...]] = []
+    main_count, main_maximum = _main_spec(lottery_type)
+    tickets: list[Ticket] = []
     for position, part in enumerate(raw.split("/"), start=1):
-        if not re.fullmatch(r"[0-9\s,]+", part):
-            raise PrecheckError(f"{label} ticket {position} has invalid characters")
-        pieces = [piece for piece in re.split(r"[\s,]+", part.strip()) if piece]
-        tickets.append(_numbers(pieces, count=6, label=f"{label} ticket {position}"))
+        ticket_label = f"{label} ticket {position}"
+        if lottery_type == "POWER_LOTTO":
+            if part.count(":") != 1:
+                raise PrecheckError(f"{ticket_label} must use MAIN_NUMBERS:ZONE2 format")
+            raw_main, raw_zone2 = part.split(":", maxsplit=1)
+            if not re.fullmatch(r"[0-9\s,]+", raw_main):
+                raise PrecheckError(f"{ticket_label} has invalid main-number characters")
+            main_values = [piece for piece in re.split(r"[\s,]+", raw_main.strip()) if piece]
+            main = _numbers(
+                main_values,
+                count=main_count,
+                label=f"{ticket_label} main numbers",
+                maximum=main_maximum,
+            )
+            zone2 = _numbers(
+                [raw_zone2.strip()],
+                count=1,
+                label=f"{ticket_label} second-zone number",
+                maximum=8,
+            )[0]
+            tickets.append((main, zone2))
+        else:
+            if not re.fullmatch(r"[0-9\s,]+", part):
+                raise PrecheckError(f"{ticket_label} has invalid characters")
+            pieces = [piece for piece in re.split(r"[\s,]+", part.strip()) if piece]
+            tickets.append(
+                _numbers(
+                    pieces,
+                    count=main_count,
+                    label=ticket_label,
+                    maximum=main_maximum,
+                )
+            )
     if not tickets:
         raise PrecheckError(f"{label} has no tickets")
     return tuple(tickets)
 
 
 def _parse_draw(
-    raw_main: object, raw_special: object, *, label: str
-) -> tuple[tuple[int, ...], int]:
+    raw_main: object,
+    raw_special: object,
+    *,
+    label: str,
+    lottery_type: str = LOTTERY_TYPE,
+) -> tuple[tuple[int, ...], int | None]:
+    main_count, main_maximum = _main_spec(lottery_type)
     if isinstance(raw_main, str):
         if not re.fullmatch(r"[0-9\s,]+", raw_main):
             raise PrecheckError(f"{label} winning numbers have invalid characters")
@@ -148,34 +229,63 @@ def _parse_draw(
         ]
     else:
         main_values = raw_main
-    main = _numbers(main_values, count=6, label=f"{label} winning numbers")
-    if isinstance(raw_special, str) and raw_special.isascii() and raw_special.isdecimal():
-        special = int(raw_special)
-    elif type(raw_special) is int:
-        special = raw_special
-    else:
-        raise PrecheckError(f"{label} has an invalid special number: {raw_special!r}")
-    if not 1 <= special <= 49 or special in main:
+    main = _numbers(
+        main_values,
+        count=main_count,
+        label=f"{label} winning numbers",
+        maximum=main_maximum,
+    )
+    if lottery_type == "DAILY_539":
+        if raw_special is not None:
+            raise PrecheckError(f"{label} DAILY_539 draw must not have a special number")
+        return main, None
+    maximum = 8 if lottery_type == "POWER_LOTTO" else 49
+    label_text = "second-zone number" if maximum == 8 else "special number"
+    special = _numbers(
+        [raw_special],
+        count=1,
+        label=f"{label} {label_text}",
+        maximum=maximum,
+    )[0]
+    if lottery_type == LOTTERY_TYPE and special in main:
         raise PrecheckError(f"{label} special number is invalid or overlaps the main draw")
     return main, special
 
 
 def _score(
     draw_id: str,
-    tickets: tuple[tuple[int, ...], ...],
+    tickets: tuple[Ticket, ...],
     main: tuple[int, ...],
-    special: int,
+    special: int | None,
+    *,
+    lottery_type: str = LOTTERY_TYPE,
 ) -> bool:
-    return any(
-        era_scorer.score_ticket(draw_id, ticket, main, special)["is_winner"]
-        for ticket in tickets
-    )
+    if lottery_type == LOTTERY_TYPE:
+        if special is None:
+            raise PrecheckError(f"{draw_id}: BIG_LOTTO special number is missing")
+        return any(
+            era_scorer.score_ticket(
+                draw_id, cast(tuple[int, ...], ticket), main, special
+            )["is_winner"]
+            for ticket in tickets
+        )
+    if lottery_type == "DAILY_539":
+        scored = score_period(
+            lottery_type, cast(tuple[tuple[int, ...], ...], tickets), main
+        )
+    else:
+        mains = tuple(cast(tuple[int, ...], ticket[0]) for ticket in tickets)
+        zones = tuple(ticket[1] for ticket in tickets)
+        scored = score_period(lottery_type, mains, main, special, zones)
+    if scored is None:
+        raise PrecheckError(f"{draw_id}: incomplete {lottery_type} draw evidence")
+    return scored
 
 
 def _portfolio(
     name: str,
     source: str,
-    rows: Sequence[tuple[str, tuple[tuple[int, ...], ...], bool]],
+    rows: Sequence[tuple[str, tuple[Ticket, ...], bool]],
     *,
     missing_periods: int = 0,
 ) -> Portfolio:
@@ -197,36 +307,57 @@ def _portfolio(
     )
 
 
-def read_csv_portfolio(source: CsvSource, *, upper_bound: int) -> Portfolio:
+def read_csv_portfolio(
+    source: CsvSource, *, upper_bound: int, lottery_type: str = LOTTERY_TYPE
+) -> Portfolio:
     """Read one candidate from a CSV with explicit evidence-column names."""
-    rows: list[tuple[str, tuple[tuple[int, ...], ...], bool]] = []
+    if lottery_type == "DAILY_539" and source.special_column is not None:
+        raise PrecheckError("DAILY_539 has no special column; use '-' for SPECIAL_COL")
+    if lottery_type != "DAILY_539" and source.special_column is None:
+        raise PrecheckError(f"{lottery_type} requires a special-number CSV column")
+    rows: list[tuple[str, tuple[Ticket, ...], bool]] = []
     try:
         stream = source.path.open(encoding="utf-8-sig", newline="")
     except OSError as error:
         raise PrecheckError(f"cannot open CSV {source.path}: {error}") from error
     with stream:
         reader = csv.DictReader(stream)
-        required = {
-            source.draw_id_column,
-            source.tickets_column,
-            source.winning_main_column,
-            source.special_column,
-        }
+        required = {source.draw_id_column, source.tickets_column, source.winning_main_column}
+        if source.special_column is not None:
+            required.add(source.special_column)
         missing = required - set(reader.fieldnames or ())
         if missing:
             raise PrecheckError(f"{source.path}: missing CSV columns: {', '.join(sorted(missing))}")
         seen: set[str] = set()
         for row_number, row in enumerate(reader, start=2):
             label = f"{source.path}:{row_number}"
-            draw_id = _draw_id(row[source.draw_id_column], upper_bound)
+            declared_lottery = row.get("lottery_type")
+            if declared_lottery and declared_lottery != lottery_type:
+                raise PrecheckError(
+                    f"{label}: CSV lottery type {declared_lottery} does not match {lottery_type}"
+                )
+            draw_id = _draw_id(
+                row[source.draw_id_column], upper_bound, lottery_type=lottery_type
+            )
             if draw_id in seen:
                 raise PrecheckError(f"{label}: duplicate draw ID {draw_id}")
             seen.add(draw_id)
-            tickets = _parse_tickets(row[source.tickets_column], label=label)
-            main, special = _parse_draw(
-                row[source.winning_main_column], row[source.special_column], label=label
+            tickets = _parse_tickets(
+                row[source.tickets_column], label=label, lottery_type=lottery_type
             )
-            rows.append((draw_id, tickets, _score(draw_id, tickets, main, special)))
+            main, special = _parse_draw(
+                row[source.winning_main_column],
+                row[source.special_column] if source.special_column is not None else None,
+                label=label,
+                lottery_type=lottery_type,
+            )
+            rows.append(
+                (
+                    draw_id,
+                    tickets,
+                    _score(draw_id, tickets, main, special, lottery_type=lottery_type),
+                )
+            )
     return _portfolio(source.name, f"csv:{source.path}", rows)
 
 
@@ -242,7 +373,9 @@ def _json_object(raw: object, *, label: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfolio:
+def read_replay_portfolio(
+    source: ReplaySource, *, upper_bound: int, lottery_type: str = LOTTERY_TYPE
+) -> Portfolio:
     """Read complete cells for one strategy through a read-only SQLite handle."""
     if not source.path.is_file():
         raise PrecheckError(f"replay database does not exist: {source.path}")
@@ -251,7 +384,7 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
         connection = sqlite3.connect(uri, uri=True)
     except sqlite3.Error as error:
         raise PrecheckError(f"cannot open replay database read only: {error}") from error
-    rows: list[tuple[str, tuple[tuple[int, ...], ...], bool]] = []
+    rows: list[tuple[str, tuple[Ticket, ...], bool]] = []
     missing_ids: set[str] = set()
     try:
         connection.execute("PRAGMA query_only=ON")
@@ -271,11 +404,11 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
         versions: set[str] = set()
         seen_ids: set[str] = set()
         for lottery, version, raw_draw_id, status in metadata:
-            if lottery != LOTTERY_TYPE:
+            if lottery != lottery_type:
                 raise PrecheckError(
-                    f"{source.name}: unsupported lottery type in replay data: {lottery}"
+                    f"{source.name}: replay lottery type {lottery} does not match {lottery_type}"
                 )
-            draw_id = _draw_id(raw_draw_id, upper_bound)
+            draw_id = _draw_id(raw_draw_id, upper_bound, lottery_type=lottery_type)
             if draw_id in seen_ids:
                 raise PrecheckError(f"{source.name}: duplicate draw ID {draw_id}")
             seen_ids.add(draw_id)
@@ -295,10 +428,10 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
             "WHERE strategy_id=? AND lottery_type=? AND execution_status='COMPLETE' "
             "AND CAST(target_draw_id AS INTEGER)<=? "
             "ORDER BY target_draw_id,strategy_version",
-            (source.strategy_id, LOTTERY_TYPE, upper_bound),
+            (source.strategy_id, lottery_type, upper_bound),
         ).fetchall()
         for raw_draw_id, raw_payload in selected:
-            draw_id = _draw_id(raw_draw_id, upper_bound)
+            draw_id = _draw_id(raw_draw_id, upper_bound, lottery_type=lottery_type)
             label = f"{source.name}:{draw_id}"
             payload = _json_object(raw_payload, label=label)
             if payload.get("strategy_id") != source.strategy_id:
@@ -308,19 +441,36 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
             raw_tickets = payload.get("predicted_tickets")
             if not isinstance(raw_tickets, list) or not raw_tickets:
                 raise PrecheckError(f"{label}: predicted_tickets is empty or invalid")
-            tickets: list[tuple[int, ...]] = []
+            tickets: list[Ticket] = []
             ticket_rows = cast(list[object], raw_tickets)
             for position, raw_ticket in enumerate(ticket_rows, start=1):
                 if not isinstance(raw_ticket, dict):
                     raise PrecheckError(f"{label}: ticket {position} is not an object")
                 ticket_payload = cast(dict[str, Any], raw_ticket)
-                tickets.append(
-                    _numbers(
-                        ticket_payload.get("main_numbers"),
-                        count=6,
-                        label=f"{label} ticket {position}",
-                    )
+                main_count, main_maximum = _main_spec(lottery_type)
+                ticket_main = _numbers(
+                    ticket_payload.get("main_numbers"),
+                    count=main_count,
+                    label=f"{label} ticket {position} main numbers",
+                    maximum=main_maximum,
                 )
+                if lottery_type == "POWER_LOTTO":
+                    ticket_zone = _numbers(
+                        [ticket_payload.get("special_number")],
+                        count=1,
+                        label=f"{label} ticket {position} second-zone number",
+                        maximum=8,
+                    )[0]
+                    tickets.append((ticket_main, ticket_zone))
+                else:
+                    if (
+                        lottery_type == "DAILY_539"
+                        and ticket_payload.get("special_number") is not None
+                    ):
+                        raise PrecheckError(
+                            f"{label}: DAILY_539 ticket must not have a special number"
+                        )
+                    tickets.append(ticket_main)
             winning = payload.get("winning_numbers")
             if not isinstance(winning, dict):
                 raise PrecheckError(f"{label}: winning_numbers is missing")
@@ -329,8 +479,11 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
                 winning_payload.get("main_numbers"),
                 winning_payload.get("special_number"),
                 label=label,
+                lottery_type=lottery_type,
             )
-            success = _score(draw_id, tuple(tickets), main, special)
+            success = _score(
+                draw_id, tuple(tickets), main, special, lottery_type=lottery_type
+            )
             saved_success = payload.get("combination_success")
             if type(saved_success) is not bool or saved_success is not success:
                 raise PrecheckError(f"{label}: saved success does not match the official scorer")
@@ -349,21 +502,51 @@ def read_replay_portfolio(source: ReplaySource, *, upper_bound: int) -> Portfoli
     )
 
 
-def _required_successes(probabilities: tuple[float, ...], alpha: float) -> int | None:
-    """Use the existing Poisson-binomial tail in a monotone binary search."""
-    if not probabilities:
+def _poisson_binomial_distribution(probabilities: Sequence[float]) -> list[float]:
+    """Build the exact-count distribution once for all tail lookups."""
+    distribution = np.array([1.0], dtype=np.float64)
+    for raw in probabilities:
+        probability = float(raw)
+        if not 0.0 <= probability <= 1.0:
+            raise ValueError("probabilities must lie in [0, 1]")
+        next_distribution = np.zeros(len(distribution) + 1, dtype=np.float64)
+        next_distribution[:-1] = distribution * (1.0 - probability)
+        next_distribution[1:] += distribution * probability
+        distribution = next_distribution
+    return distribution.tolist()
+
+
+def _distribution_upper_tail(successes: int, distribution: Sequence[float]) -> float:
+    if successes <= 0:
+        return 1.0
+    if successes >= len(distribution):
+        return 0.0
+    return min(1.0, math.fsum(distribution[successes:]))
+
+
+def _required_successes_from_distribution(
+    distribution: Sequence[float], alpha: float
+) -> int | None:
+    if len(distribution) <= 1:
         return None
     low = 0
-    high = len(probabilities)
+    high = len(distribution) - 1
     while low < high:
         middle = (low + high) // 2
-        if poisson_binomial_upper_tail(middle, probabilities) < alpha:
+        if _distribution_upper_tail(middle, distribution) < alpha:
             high = middle
         else:
             low = middle + 1
-    if poisson_binomial_upper_tail(low, probabilities) >= alpha:
+    if _distribution_upper_tail(low, distribution) >= alpha:
         return None
     return low
+
+
+def _required_successes(probabilities: tuple[float, ...], alpha: float) -> int | None:
+    """Use the existing Poisson-binomial tail in a monotone binary search."""
+    return _required_successes_from_distribution(
+        _poisson_binomial_distribution(probabilities), alpha
+    )
 
 
 @lru_cache(maxsize=32)
@@ -395,14 +578,27 @@ def group_identical_candidates(candidates: Sequence[Portfolio]) -> tuple[Candida
     )
 
 
-def _summarize(portfolio: Portfolio) -> dict[str, Any]:
+def _summarize(
+    portfolio: Portfolio, *, lottery_type: str = LOTTERY_TYPE
+) -> dict[str, Any]:
     periods = [portfolio.periods[draw_id] for draw_id in sorted(portfolio.periods, key=int)]
     probabilities: list[float] = []
     baselines: list[float] = []
     for period in periods:
-        rule_o = int(period.draw_id) < era_scorer.BOUNDARY
-        exact = exact_portfolio_probability(period.tickets, rule_o=rule_o)
-        baseline = iid_period_probability(LOTTERY_TYPE, len(period.tickets), rule_o=rule_o)
+        rule_o = lottery_type == LOTTERY_TYPE and int(period.draw_id) < era_scorer.BOUNDARY
+        if lottery_type == LOTTERY_TYPE:
+            exact = exact_portfolio_probability(
+                cast(tuple[tuple[int, ...], ...], period.tickets), rule_o=rule_o
+            )
+        elif lottery_type == "DAILY_539":
+            exact = exact_daily_539_portfolio_probability(
+                cast(tuple[tuple[int, ...], ...], period.tickets)
+            )
+        else:
+            exact = exact_power_lotto_portfolio_probability(
+                cast(tuple[tuple[tuple[int, ...], int], ...], period.tickets)
+            )
+        baseline = iid_period_probability(lottery_type, len(period.tickets), rule_o=rule_o)
         if baseline is None:
             raise PrecheckError(f"{portfolio.name}: random baseline is unavailable")
         probabilities.append(float(exact))
@@ -415,8 +611,10 @@ def _summarize(portfolio: Portfolio) -> dict[str, Any]:
     success_rate = successes / trials
     predictive_gain = success_rate - exact_expectation
     mde = minimum_detectable_gain(exact_expectation, trials)
-    required_005 = required_successes(probability_tuple, 0.05)
-    required_0005 = required_successes(probability_tuple, 0.005)
+    distribution = _poisson_binomial_distribution(probability_tuple)
+    one_sided_p = _distribution_upper_tail(successes, distribution)
+    required_005 = _required_successes_from_distribution(distribution, 0.05)
+    required_0005 = _required_successes_from_distribution(distribution, 0.005)
     return {
         "name": portfolio.name,
         "source": portfolio.source,
@@ -431,7 +629,7 @@ def _summarize(portfolio: Portfolio) -> dict[str, Any]:
         "exact_expectation": exact_expectation,
         "structural_gain": exact_expectation - random_baseline,
         "predictive_gain": predictive_gain,
-        "one_sided_p": poisson_binomial_upper_tail(successes, probability_tuple),
+        "one_sided_p": one_sided_p,
         "holm_adjusted_one_sided_p": None,
         "required_successes_p_lt_0_05": required_005,
         "required_successes_p_lt_0_005": required_0005,
@@ -443,10 +641,12 @@ def _summarize(portfolio: Portfolio) -> dict[str, Any]:
     }
 
 
-def _group_summaries(groups: Sequence[CandidateGroup]) -> list[dict[str, Any]]:
+def _group_summaries(
+    groups: Sequence[CandidateGroup], *, lottery_type: str = LOTTERY_TYPE
+) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for group in groups:
-        summary = _summarize(group.representative)
+        summary = _summarize(group.representative, lottery_type=lottery_type)
         summary["candidate_names"] = list(group.names)
         summary["merged_identical_candidates"] = len(group.names)
         summaries.append(summary)
@@ -500,47 +700,148 @@ def simulate_best_probability(
     *,
     seed: int,
     iterations: int,
+    lottery_type: str = LOTTERY_TYPE,
 ) -> tuple[float, float]:
     if iterations < 1:
         raise PrecheckError("simulation count must be positive")
     observed_best_rate = max(float(item["success_rate"]) for item in summaries)
-    by_draw: dict[str, list[tuple[int, tuple[int, ...]]]] = defaultdict(list)
+    draw_ids = sorted(
+        {
+            draw_id
+            for group in groups
+            for draw_id in group.representative.periods
+        },
+        key=int,
+    )
+    draw_indexes = {draw_id: index for index, draw_id in enumerate(draw_ids)}
     trial_counts = [0] * len(groups)
+    maximum_tickets = max(
+        group.representative.ticket_count for group in groups
+    )
+    ticket_masks = np.zeros(
+        (len(draw_ids), len(groups), maximum_tickets), dtype=np.uint64
+    )
+    zone2_values = np.zeros(
+        (len(draw_ids), len(groups), maximum_tickets), dtype=np.uint8
+    )
+    active_candidates = np.zeros((len(draw_ids), len(groups)), dtype=np.bool_)
     for candidate_index, group in enumerate(groups):
         for draw_id, period in group.representative.periods.items():
-            ticket_masks = tuple(
-                sum(1 << (number - 1) for number in ticket)
-                for ticket in period.tickets
-            )
-            by_draw[draw_id].append((candidate_index, ticket_masks))
+            draw_index = draw_indexes[draw_id]
+            active_candidates[draw_index, candidate_index] = True
             trial_counts[candidate_index] += 1
+            for ticket_index, ticket in enumerate(period.tickets):
+                if lottery_type == "POWER_LOTTO":
+                    main, zone2 = cast(tuple[tuple[int, ...], int], ticket)
+                    ticket_masks[draw_index, candidate_index, ticket_index] = sum(
+                        1 << (number - 1) for number in main
+                    )
+                    zone2_values[draw_index, candidate_index, ticket_index] = zone2
+                else:
+                    main = cast(tuple[int, ...], ticket)
 
+                    ticket_masks[draw_index, candidate_index, ticket_index] = sum(
+                        1 << (number - 1) for number in main
+                    )
     rng = random.Random(seed)
-    reached = 0
-    for _ in range(iterations):
-        successes = [0] * len(groups)
-        for draw_id in sorted(by_draw, key=int):
-            draw = rng.sample(range(1, 50), 7)
-            main = tuple(sorted(draw[:6]))
-            main_mask = sum(1 << (number - 1) for number in main)
-            special_mask = 1 << (draw[6] - 1)
-            historical_rule = int(draw_id) < era_scorer.BOUNDARY
-            for candidate_index, ticket_masks in by_draw[draw_id]:
-                portfolio_wins = False
-                for ticket_mask in ticket_masks:
-                    main_hits = (ticket_mask & main_mask).bit_count()
-                    special_hit = bool(ticket_mask & special_mask)
-                    tier = era_scorer.TIERS.get((main_hits, special_hit))
-                    if tier is not None and not (tier == "SEVENTH" and historical_rule):
-                        portfolio_wins = True
-                        break
-                if portfolio_wins:
-                    successes[candidate_index] += 1
-        best_rate = max(
-            successes[index] / trial_counts[index] for index in range(len(groups))
+    main_draw_masks = np.empty((iterations, len(draw_ids)), dtype=np.uint64)
+    special_draw_masks = (
+        np.empty((iterations, len(draw_ids)), dtype=np.uint64)
+        if lottery_type == LOTTERY_TYPE
+        else None
+    )
+    zone2_draws = (
+        np.empty((iterations, len(draw_ids)), dtype=np.uint8)
+        if lottery_type == "POWER_LOTTO"
+        else None
+    )
+    for iteration in range(iterations):
+        for draw_index in range(len(draw_ids)):
+            if lottery_type == LOTTERY_TYPE:
+                draw = rng.sample(range(1, 50), 7)
+                main_draw_masks[iteration, draw_index] = sum(
+                    1 << (number - 1) for number in draw[:6]
+                )
+                assert special_draw_masks is not None
+                special_draw_masks[iteration, draw_index] = 1 << (draw[6] - 1)
+            elif lottery_type == "DAILY_539":
+                draw = rng.sample(range(1, 40), 5)
+                main_draw_masks[iteration, draw_index] = sum(
+                    1 << (number - 1) for number in draw
+                )
+            else:
+                draw = rng.sample(range(1, 39), 6)
+                main_draw_masks[iteration, draw_index] = sum(
+                    1 << (number - 1) for number in draw
+                )
+                assert zone2_draws is not None
+                zone2_draws[iteration, draw_index] = rng.randrange(1, 9)
+
+    successes = np.zeros((iterations, len(groups)), dtype=np.uint32)
+    batch_size = 16
+    daily_winning_hits = np.array(
+        [
+            DAILY_FIVE39_PRIZE_RULE_CONTRACT.resolve(match_count=hit) is not None
+            for hit in range(6)
+        ],
+        dtype=np.bool_,
+    )
+    power_winning_hits = np.array(
+        [
+            [
+                POWER_LOTTO_PRIZE_RULE_CONTRACT.resolve(
+                    zone1_hits=hit, zone2_hit=zone_hit
+                )
+                is not None
+                for zone_hit in (False, True)
+            ]
+            for hit in range(7)
+        ],
+        dtype=np.bool_,
+    )
+    historical_rules = np.fromiter(
+        (int(draw_id) < era_scorer.BOUNDARY for draw_id in draw_ids),
+        dtype=np.bool_,
+        count=len(draw_ids),
+    )
+    for batch_start in range(0, len(draw_ids), batch_size):
+        batch_end = min(batch_start + batch_size, len(draw_ids))
+        batch_masks = ticket_masks[batch_start:batch_end]
+        hits = np.bitwise_count(
+            np.bitwise_and(
+                main_draw_masks[:, batch_start:batch_end, np.newaxis, np.newaxis],
+                batch_masks[np.newaxis, :, :, :],
+            )
         )
-        if best_rate >= observed_best_rate:
-            reached += 1
+        if lottery_type == LOTTERY_TYPE:
+            assert special_draw_masks is not None
+            special_hits = np.bitwise_and(
+                special_draw_masks[:, batch_start:batch_end, np.newaxis, np.newaxis],
+                batch_masks[np.newaxis, :, :, :],
+            ) != 0
+            ticket_wins = (hits >= 3) | (
+                (hits == 2)
+                & special_hits
+                & ~historical_rules[batch_start:batch_end][
+                    np.newaxis, :, np.newaxis, np.newaxis
+                ]
+            )
+        elif lottery_type == "DAILY_539":
+            ticket_wins = daily_winning_hits[hits]
+        else:
+            assert zone2_draws is not None
+            zone2_hits = (
+                zone2_values[batch_start:batch_end][np.newaxis, :, :, :]
+                == zone2_draws[:, batch_start:batch_end, np.newaxis, np.newaxis]
+            )
+            ticket_wins = power_winning_hits[hits, zone2_hits.astype(np.intp)]
+        candidate_wins = np.any(ticket_wins, axis=3)
+        candidate_wins &= active_candidates[batch_start:batch_end][np.newaxis, :, :]
+        successes += candidate_wins.sum(axis=1, dtype=np.uint32)
+
+    rates = successes / np.asarray(trial_counts, dtype=np.float64)[np.newaxis, :]
+    best_rates = np.max(rates, axis=1)
+    reached = int(np.count_nonzero(best_rates >= observed_best_rate))
     return observed_best_rate, reached / iterations
 
 
@@ -566,9 +867,10 @@ def build_report(
     simulations: int = 1000,
     lottery_type: str = LOTTERY_TYPE,
 ) -> dict[str, Any]:
-    if lottery_type != LOTTERY_TYPE:
+    if lottery_type not in LOTTERY_TYPES:
         raise PrecheckError(
-            f"unsupported lottery type: {lottery_type}; only BIG_LOTTO is supported"
+            f"unsupported lottery type: {lottery_type}; "
+            f"choose one of {', '.join(LOTTERY_TYPES)}"
         )
     if not candidates:
         raise PrecheckError("at least one candidate is required")
@@ -576,10 +878,14 @@ def build_report(
     if len(set(all_names)) != len(all_names):
         raise PrecheckError("candidate and incumbent names must be unique")
     groups = group_identical_candidates(candidates)
-    summaries = _group_summaries(groups)
+    summaries = _group_summaries(groups, lottery_type=lottery_type)
     comparisons = compare_incumbents(groups, incumbents)
     observed_best_rate, best_probability = simulate_best_probability(
-        groups, summaries, seed=seed, iterations=simulations
+        groups,
+        summaries,
+        seed=seed,
+        iterations=simulations,
+        lottery_type=lottery_type,
     )
     for summary in summaries:
         summary["conclusion_code"] = _conclusion(summary, best_probability=best_probability)
@@ -602,11 +908,11 @@ def build_report(
         draw_id for candidate in candidates for draw_id in candidate.periods
     ]
     return {
-        "lottery_type": LOTTERY_TYPE,
+        "lottery_type": lottery_type,
         "evaluation_range": {
             "start_draw_id": min(candidate_draw_ids, key=int),
             "end_draw_id": max(candidate_draw_ids, key=int),
-            "selection_endpoint": selection_upper_bound(LOTTERY_TYPE),
+            "selection_endpoint": selection_upper_bound(lottery_type),
         },
         "candidate_count": len(candidates),
         "unique_candidate_group_count": len(groups),
@@ -632,8 +938,16 @@ def render_markdown(report: dict[str, Any]) -> str:
     if not isinstance(candidates_raw, list):
         raise PrecheckError("internal report candidate format is invalid")
     candidates = cast(list[object], candidates_raw)
+    lottery_type = report["lottery_type"]
+    title = {
+        "BIG_LOTTO": "大樂透候選策略快篩",
+        "DAILY_539": "今彩 539 候選策略快篩",
+        "POWER_LOTTO": "威力彩候選策略快篩",
+    }.get(lottery_type)
+    if title is None:
+        raise PrecheckError(f"internal report has unsupported lottery type: {lottery_type}")
     lines = [
-        "# 大樂透候選策略快篩",
+        f"# {title}",
         "",
         f"評估期號: {report['evaluation_range']['start_draw_id']}-"
         f"{report['evaluation_range']['end_draw_id']}"
@@ -740,7 +1054,9 @@ def _main_checkout_root() -> Path:
     return common_directory.parent
 
 
-def _csv_specs(raw: Sequence[Sequence[str]]) -> list[CsvSource]:
+def _csv_specs(
+    raw: Sequence[Sequence[str]], *, lottery_type: str
+) -> list[CsvSource]:
     return [
         CsvSource(
             name=name,
@@ -748,7 +1064,11 @@ def _csv_specs(raw: Sequence[Sequence[str]]) -> list[CsvSource]:
             draw_id_column=draw_id_column,
             tickets_column=tickets_column,
             winning_main_column=winning_main_column,
-            special_column=special_column,
+            special_column=(
+                None
+                if lottery_type == "DAILY_539" and special_column == "-"
+                else special_column
+            ),
         )
         for name, path, draw_id_column, tickets_column, winning_main_column, special_column in raw
     ]
@@ -763,14 +1083,20 @@ def _replay_specs(raw: Sequence[Sequence[str]]) -> list[ReplaySource]:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lottery-type", default=LOTTERY_TYPE)
+    parser.add_argument("--lottery-type", choices=LOTTERY_TYPES, default=LOTTERY_TYPE)
     parser.add_argument(
         "--candidate-csv",
         action="append",
         nargs=6,
         metavar=("NAME", "PATH", "DRAW_ID_COL", "TICKETS_COL", "WINNING_MAIN_COL", "SPECIAL_COL"),
         default=[],
-        help="add a CSV candidate; repeat for each candidate",
+        help=(
+            "add a CSV candidate; repeat for each candidate. Keep the six existing "
+            "arguments for BIG_LOTTO. For DAILY_539, set SPECIAL_COL to '-' and "
+            "use five main numbers in TICKETS_COL. For POWER_LOTTO, write each "
+            "ticket as 'n1 n2 n3 n4 n5 n6:zone2' and use SPECIAL_COL for the "
+            "winning second-zone column."
+        ),
     )
     parser.add_argument(
         "--incumbent-csv",
@@ -778,7 +1104,10 @@ def _parser() -> argparse.ArgumentParser:
         nargs=6,
         metavar=("NAME", "PATH", "DRAW_ID_COL", "TICKETS_COL", "WINNING_MAIN_COL", "SPECIAL_COL"),
         default=[],
-        help="add a CSV incumbent; repeat for each incumbent",
+        help=(
+            "add a CSV incumbent; repeat for each incumbent, using the same "
+            "lottery-specific CSV format as --candidate-csv"
+        ),
     )
     parser.add_argument(
         "--candidate-replay",
@@ -818,26 +1147,25 @@ def _write_outputs(report: dict[str, Any], output_dir: Path) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        if args.lottery_type != LOTTERY_TYPE:
-            raise PrecheckError(
-                f"unsupported lottery type: {args.lottery_type}; "
-                "only BIG_LOTTO is supported"
-            )
         if not any((args.candidate_csv, args.candidate_replay)):
             raise PrecheckError("supply at least one --candidate-csv or --candidate-replay")
         upper_bound = selection_upper_bound(args.lottery_type)
         candidates = [
-            read_csv_portfolio(item, upper_bound=upper_bound)
-            for item in _csv_specs(args.candidate_csv)
+            read_csv_portfolio(item, upper_bound=upper_bound, lottery_type=args.lottery_type)
+            for item in _csv_specs(args.candidate_csv, lottery_type=args.lottery_type)
         ] + [
-            read_replay_portfolio(item, upper_bound=upper_bound)
+            read_replay_portfolio(
+                item, upper_bound=upper_bound, lottery_type=args.lottery_type
+            )
             for item in _replay_specs(args.candidate_replay)
         ]
         incumbents = [
-            read_csv_portfolio(item, upper_bound=upper_bound)
-            for item in _csv_specs(args.incumbent_csv)
+            read_csv_portfolio(item, upper_bound=upper_bound, lottery_type=args.lottery_type)
+            for item in _csv_specs(args.incumbent_csv, lottery_type=args.lottery_type)
         ] + [
-            read_replay_portfolio(item, upper_bound=upper_bound)
+            read_replay_portfolio(
+                item, upper_bound=upper_bound, lottery_type=args.lottery_type
+            )
             for item in _replay_specs(args.incumbent_replay)
         ]
         report = build_report(

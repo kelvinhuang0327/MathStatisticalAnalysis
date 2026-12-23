@@ -74,7 +74,7 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 9): (POWER_K9_OPTIMUM, "PROVEN_OPTIMUM"),
-    # docs/certificates/t539-k11-k20-density-ceilings.json; K19-K20 only have the trivial bound of 1.
+    # K19-K20 only have the trivial bound of 1; see the 539 ceiling certificate.
     ("DAILY_539", 11): (Fraction(501379, 575757), "UPPER_BOUND"),
     ("DAILY_539", 12): (Fraction(74245, 82251), "UPPER_BOUND"),
     ("DAILY_539", 13): (Fraction(41234, 44289), "UPPER_BOUND"),

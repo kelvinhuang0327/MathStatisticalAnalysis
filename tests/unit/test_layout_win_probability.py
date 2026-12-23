@@ -159,9 +159,11 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
 def test_539_k19_k20_keep_only_the_trivial_one_hundred_percent_bound() -> None:
     for ticket_count in (19, 20):
         result = layout_win_probability("DAILY_539", ticket_count)
-        assert result.ceiling == Fraction(1)
+        ceiling = result.ceiling
+        assert ceiling is not None
+        assert ceiling == Fraction(1)
         assert result.ceiling_kind == "UPPER_BOUND"
-        assert result.best_known is not None and result.best_known < result.ceiling
+        assert result.best_known is not None and result.best_known < ceiling
 
 
 def test_invalid_queries_are_rejected() -> None:

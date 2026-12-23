@@ -140,6 +140,7 @@ def test_daily_539_table_reports_r4_probability_and_ceiling() -> None:
         current = current_best_t539(ticket_count)
         assert current is not None
         ceiling, kind = layout_ceiling("DAILY_539", ticket_count)
+        assert ceiling is not None
         row = rows[ticket_count]
         assert row["best_known_probability"] == str(current.probability)
         assert row["best_known_source"] == current.source

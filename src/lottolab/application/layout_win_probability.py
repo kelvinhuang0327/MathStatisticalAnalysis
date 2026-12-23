@@ -82,13 +82,13 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("DAILY_539", 15): (Fraction(44272, 44289), "UPPER_BOUND"),
     ("DAILY_539", 16): (Fraction(575711, 575757), "UPPER_BOUND"),
     ("DAILY_539", 17): (Fraction(575756, 575757), "UPPER_BOUND"),
-    # p638-k10-k20-layout-search-r2.json; K16-K20 only have the trivial bound of 1.
-    ("POWER_LOTTO", 10): (Fraction(4919975, 5521362), "UPPER_BOUND"),
-    ("POWER_LOTTO", 11): (Fraction(2550761, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 12): (Fraction(2621261, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 13): (Fraction(892501, 920227), "UPPER_BOUND"),
-    ("POWER_LOTTO", 14): (Fraction(2719487, 2760681), "UPPER_BOUND"),
-    ("POWER_LOTTO", 15): (Fraction(10607, 10659), "UPPER_BOUND"),
+    # p638-k10-k15-zone-ceilings-r1.json; K16-K20 only have the trivial bound of 1.
+    ("POWER_LOTTO", 10): (Fraction(169545, 193732), "UPPER_BOUND"),
+    ("POWER_LOTTO", 11): (Fraction(6665117, 7361816), "UPPER_BOUND"),
+    ("POWER_LOTTO", 12): (Fraction(20599729, 22085448), "UPPER_BOUND"),
+    ("POWER_LOTTO", 13): (Fraction(3521803, 3680908), "UPPER_BOUND"),
+    ("POWER_LOTTO", 14): (Fraction(2695424, 2760681), "UPPER_BOUND"),
+    ("POWER_LOTTO", 15): (Fraction(10957733, 11042724), "UPPER_BOUND"),
 }
 
 

@@ -280,7 +280,8 @@ def test_text_and_json_show_both_week_probabilities(capsys: pytest.CaptureFixtur
     assert "2026-12-21 至 2026-12-27" in text
     assert "逐期合成 81293/82251" in text
     assert "#707 理論值 98.8353%（81293/82251）　相等" in text
-    assert "01 02 03 04 05" in text and "已證明最佳" in text and "已知最佳（未證明）" in text
+    assert "01 02 11 18 30" in text and "已知最佳（未證明）" in text
+    assert "已證明最佳" not in text
     assert cli.main(["--budget", "100", "300", "500", "1000", "--format", "json"], now=now) == 0
     document = json.loads(capsys.readouterr().out)
     for result, (budget, theory) in zip(document["results"], ACCEPTANCE.items(), strict=True):

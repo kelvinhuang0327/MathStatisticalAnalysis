@@ -53,7 +53,7 @@ def test_issue_settle_report_matches_hand_counts(
     tue_tickets = [set(t.main_numbers) for t in purchases[1].tickets]
     assert max(len(set(TUE_LOSS) & t) for t in tue_tickets) == 1
     assert purchases[0].tickets[0].main_numbers == MON_WIN
-    assert purchases[2].tickets[0].main_numbers == (1, 2, 3, 4, 5)
+    assert purchases[1].tickets[0].main_numbers == MON_WIN
 
     draw_dir = tmp_path / "draw-copy"
     paths = LocalDataPaths(draw_dir, draw_dir / "lottolab.db")

@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
@@ -367,6 +368,8 @@ def test_repairs_main_checkout_mode_or_missing_file(
 def test_refreshes_index_during_single_content_read_and_first_status_reuses_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("APFS clonefile read-count behavior requires macOS")
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(tmp_path, "init", "-b", "main", str(repo))
@@ -434,7 +437,11 @@ def test_refreshes_index_during_single_content_read_and_first_status_reuses_it(
 
 def test_reports_optional_phase_timings(tmp_path: Path) -> None:
     repo, base = _make_repo(tmp_path)
-    result = _create(repo, tmp_path, base=base, timings=True)
+
+    def copy_file(source: Path, destination: Path) -> None:
+        shutil.copy2(source, destination)
+
+    result = _create(repo, tmp_path, base=base, clone_file=copy_file, timings=True)
 
     assert [name for name, _ in result.phase_timings] == [
         "branch_query",

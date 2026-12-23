@@ -176,6 +176,7 @@ export function captureOfficialRankingDom(request) {
   }
 
   const rowElements = Array.from(table.querySelectorAll('tbody tr'))
+    .filter(row => !row.hasAttribute('data-testid') || row.getAttribute('data-testid') !== 'luck-line-row')
   const visibleRowElements = rowElements.filter(visible)
   result.truncation.dom_rows = rowElements.length
   result.truncation.visible_rows = visibleRowElements.length

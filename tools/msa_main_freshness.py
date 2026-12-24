@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import sys
@@ -13,12 +14,187 @@ MAIN_CHECKOUT = "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
 MAIN_PYTHON = f"{MAIN_CHECKOUT}/.venv/bin/python"
 MAIN_CHECKOUT_COMMAND = f"cd {MAIN_CHECKOUT} && {MAIN_PYTHON} tools/msa_update_main.py"
 ORIGIN_MAIN = "refs/remotes/origin/main"
+OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
+    "msa_merge": (
+        "tools/msa_merge.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_merge_lineage_chain.py",
+        "tools/msa_merge_lineage_decisions.py",
+        "tools/msa_merge_lineage_extend.py",
+        "tools/msa_merge_lineage_takeover.py",
+        "tools/msa_merge_lineage_terminal.py",
+        "tools/msa_merge_preflight.py",
+        "tools/msa_merge_safety.py",
+        "tools/msa_repair_delta.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_space_snapshot.py",
+        "tools/msa_stale_clones.py",
+    ),
+    "msa_delete": (
+        "tools/msa_delete.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_space_snapshot.py",
+        "tools/msa_stale_clones.py",
+    ),
+    "msa_backup_retention": (
+        "tools/msa_backup_retention.py",
+        "tools/msa_delete.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_space_snapshot.py",
+        "tools/msa_stale_clones.py",
+    ),
+    "msa_promote": (
+        "tools/msa_promote.py",
+        "tools/msa_main_freshness.py",
+    ),
+}
+TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 
 
 def _git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, check=False
     )
+
+
+def _version_git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Read local Git objects with a short timeout and no remote access."""
+    return subprocess.run(
+        ["git", "-c", "core.fsmonitor=false", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TOOL_VERSION_GIT_TIMEOUT_SECONDS,
+    )
+
+
+def _has_option(args: Sequence[str], option: str) -> bool:
+    return any(argument == option or argument.startswith(f"{option}=") for argument in args)
+
+
+def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
+    """Classify actions before their parsers or databases are entered."""
+    if tool_name == "msa_merge":
+        if "--check" in args or "--recover-check" in args:
+            return False
+        if "--clean-stale-previews" in args:
+            return "--execute" in args
+        return any(
+            _has_option(args, flag)
+            for flag in (
+                "--execute",
+                "--source",
+                "--install-lineage-schema",
+                "--activate-run",
+                "--and-activate-single-version-cohorts",
+            )
+        )
+    if tool_name == "msa_delete":
+        return "--execute" in args and "--files-only-preview" not in args
+    if tool_name == "msa_backup_retention":
+        return "--execute" in args
+    if tool_name == "msa_promote":
+        required = ("--strategy", "--registration-date", "--source", "--tickets")
+        return "--print-outcome-hash" not in args and all(
+            _has_option(args, option) for option in required
+        )
+    return False
+
+
+def _tool_version_command(main_checkout: Path, tool_name: str, args: Sequence[str]) -> str:
+    python = main_checkout / ".venv" / "bin" / "python"
+    command = [str(python), f"tools/{tool_name}.py", *args]
+    return f"cd {shlex.quote(str(main_checkout))} && {shlex.join(command)}"
+
+
+def check_official_tool_version(
+    tool_name: str,
+    args: Sequence[str] | None = None,
+    *,
+    tool_path: Path | None = None,
+    main_checkout: Path | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Refuse stale official tools in linked worktrees before doing any work.
+
+    The check compares only the selected CLI and its declared ``tools/msa_*``
+    imports. It reads local Git metadata only; it never fetches or scans a tree.
+    """
+    if tool_name not in OFFICIAL_TOOL_PATHS:
+        return 0
+    # Unit tests set this via tests/unit/conftest.py without importing the
+    # official tools (importing them pollutes certificate source-closure
+    # checks). Only honored inside pytest and only on the production CLI
+    # path (main_checkout unset); direct guard tests pass main_checkout
+    # explicitly and still exercise the real check.
+    if (
+        main_checkout is None
+        and os.environ.get("MSA_OFFICIAL_TOOL_VERSION_CHECK") == "off"
+        and "PYTEST_CURRENT_TEST" in os.environ
+    ):
+        return 0
+
+    output = stdout or sys.stdout
+    errors = stderr or sys.stderr
+    action_args = list(args if args is not None else sys.argv[1:])
+    writes = _version_check_is_write_action(tool_name, action_args)
+    official_checkout = Path(main_checkout or MAIN_CHECKOUT).resolve()
+    source = tool_path or Path(__file__).resolve().parent.parent / "tools" / f"{tool_name}.py"
+    source_path = Path(source).resolve()
+    tool_checkout = source_path.parent.parent
+
+    # The primary checkout keeps its existing freshness behavior and messages.
+    if tool_checkout == official_checkout:
+        return 0
+
+    try:
+        incorporated = _version_git(
+            ["merge-base", "--is-ancestor", ORIGIN_MAIN, "HEAD"], tool_checkout
+        )
+        if incorporated.returncode == 0:
+            return 0
+        if incorporated.returncode != 1:
+            detail = incorporated.stderr.strip() or f"git exited {incorporated.returncode}"
+            raise ValueError(detail)
+
+        compared = _version_git(
+            [
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "HEAD",
+                ORIGIN_MAIN,
+                "--",
+                *OFFICIAL_TOOL_PATHS[tool_name],
+            ],
+            tool_checkout,
+        )
+        if compared.returncode not in {0, 1}:
+            detail = compared.stderr.strip() or f"git exited {compared.returncode}"
+            raise ValueError(detail)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        message = f"msa tool version warning: cannot verify {tool_name} against origin/main: {exc}."
+        if writes:
+            print(f"{message} Refusing write.", file=errors)
+            return 2
+        print(f"{message} Continuing read-only action.", file=output)
+        return 0
+
+    if compared.returncode == 0:
+        return 0
+
+    command = _tool_version_command(official_checkout, tool_name, action_args)
+    print(
+        f"msa tool version refusal: {tool_name} or one of its tools/msa_* dependencies "
+        "differs from origin/main.",
+        file=errors,
+    )
+    print(f"Run the main checkout version with: {command}", file=errors)
+    return 2
 
 
 def _primary_worktree(repo_path: Path) -> tuple[Path, Path]:

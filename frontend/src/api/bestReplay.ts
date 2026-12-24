@@ -46,6 +46,43 @@ export function formatDeltaPercentage(delta: number | null | undefined): string 
   return `${sign}${(delta * 100).toFixed(2)}%`
 }
 
+export function rankByNativeTicketCount(items: BestReplayItem[]): BestReplayItem[] {
+  const groups = new Map<string, BestReplayItem[]>()
+  for (const item of items) {
+    if (!item.isAvailable || item.ticketCount === null || item.hitRate === null) continue
+    const key = `${item.game}:${item.ticketCount}`
+    groups.set(key, [...(groups.get(key) ?? []), item])
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => (b.hitRate ?? -Infinity) - (a.hitRate ?? -Infinity) || a.strategyId.localeCompare(b.strategyId))
+    let previousRate: number | null = null
+    let currentRank = 0
+    group.forEach((item, index) => {
+      if (item.hitRate !== previousRate) currentRank = index + 1
+      item.rank = currentRank
+      item.evidenceStatus = deriveEvidenceStatus(
+        item.isAvailable,
+        currentRank,
+        item.hitRate,
+        item.baselineDelta,
+        item.evaluatedTargets,
+      )
+      item.notes = deriveEvidenceNotes(
+        item.isAvailable,
+        currentRank,
+        item.baselineDelta,
+        item.evaluatedTargets,
+        item.ticketCount as TicketCount,
+      )
+      previousRate = item.hitRate
+    })
+  }
+  for (const item of items) {
+    if (!item.isAvailable || item.ticketCount === null || item.hitRate === null) item.rank = null
+  }
+  return items
+}
+
 export function extractBestHit(prizeCounts: BestReplayPrizeCounts | null | undefined): string {
   if (!prizeCounts) return 'Unavailable'
   if (prizeCounts.first > 0) return `1st Prize (${prizeCounts.first})`
@@ -294,8 +331,7 @@ export async function loadP638BestReplayData(
   horizon: HorizonKey,
   signal?: AbortSignal,
 ): Promise<BestReplayItem[]> {
-  if (!ticketCounts.includes(1)) return []
-
+  void ticketCounts
   const horizonDef = CANONICAL_HORIZONS.find((h) => h.key === horizon)
   const horizonLabel = horizonDef?.label ?? horizon
 
@@ -309,13 +345,14 @@ export async function loadP638BestReplayData(
           const rankingPage = await getP638Rankings(latestRun.run_id, signal)
           if (rankingPage.items.length > 0) {
             return rankingPage.items.map((r: P638Ranking): BestReplayItem => ({
-              id: `P638-${r.strategy_id}-1-${horizon}`,
+              id: `P638-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
+              sourceRank: r.rank,
               rank: null,
               strategyId: r.strategy_id,
               strategyVersion: r.strategy_version || null,
               methodFamily: 'p638_native',
               game: 'P638',
-              ticketCount: 1,
+              ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
               horizon,
               horizonLabel,
               evaluatedTargets: null,
@@ -362,11 +399,13 @@ export async function loadP638BestReplayData(
 
     const rankingPage = await getP638Rankings(latestRun.run_id, signal)
 
-    return rankingPage.items.map((r: P638Ranking): BestReplayItem => {
-      const evaluatedTargets = latestRun.complete_target_count ?? null
-      const hitRate = r.winning_target_rate
+    return rankByNativeTicketCount(rankingPage.items.map((r: P638Ranking): BestReplayItem => {
+      const evaluatedTargets = r.eligible_target_count ?? null
+      const hitRate = evaluatedTargets && evaluatedTargets > 0 && r.winning_target_count !== null
+        ? r.winning_target_count / evaluatedTargets
+        : null
       const winningTargets = r.winning_target_count ?? null
-      const rank = r.rank
+      const rank = r.native_ticket_count > 0 ? r.rank : null
 
       const prizeCounts: BestReplayPrizeCounts = {
         first: r.prize_tier_counts.find((p) => p.prize_tier === 'first' || p.prize_tier === '1')?.count ?? 0,
@@ -392,13 +431,14 @@ export async function loadP638BestReplayData(
       )
 
       return {
-        id: `P638-${r.strategy_id}-1-${horizon}`,
+        id: `P638-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
+        sourceRank: rank,
         rank,
         strategyId: r.strategy_id,
         strategyVersion: r.strategy_version || null,
         methodFamily: 'p638_native',
         game: 'P638',
-        ticketCount: 1,
+        ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
         horizon,
         horizonLabel,
         evaluatedTargets,
@@ -415,7 +455,7 @@ export async function loadP638BestReplayData(
         notes,
         isAvailable: true,
       }
-    })
+    }))
   } catch {
     return []
   }
@@ -426,8 +466,7 @@ export async function loadT539BestReplayData(
   horizon: HorizonKey,
   signal?: AbortSignal,
 ): Promise<BestReplayItem[]> {
-  if (!ticketCounts.includes(1)) return []
-
+  void ticketCounts
   const horizonDef = CANONICAL_HORIZONS.find((h) => h.key === horizon)
   const horizonLabel = horizonDef?.label ?? horizon
 
@@ -441,13 +480,14 @@ export async function loadT539BestReplayData(
           const rankingPage = await getT539Rankings(latestRun.run_id, signal)
           if (rankingPage.items.length > 0) {
             return rankingPage.items.map((r: T539Ranking): BestReplayItem => ({
-              id: `T539-${r.strategy_id}-1-${horizon}`,
+              id: `T539-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
+              sourceRank: r.rank,
               rank: null,
               strategyId: r.strategy_id,
               strategyVersion: r.strategy_version || null,
               methodFamily: 't539_native',
               game: 'T539',
-              ticketCount: 1,
+              ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
               horizon,
               horizonLabel,
               evaluatedTargets: null,
@@ -494,11 +534,13 @@ export async function loadT539BestReplayData(
 
     const rankingPage = await getT539Rankings(latestRun.run_id, signal)
 
-    return rankingPage.items.map((r: T539Ranking): BestReplayItem => {
-      const evaluatedTargets = latestRun.eligible_target_count ?? null
-      const hitRate = r.winning_target_rate
+    return rankByNativeTicketCount(rankingPage.items.map((r: T539Ranking): BestReplayItem => {
+      const evaluatedTargets = r.eligible_target_count ?? null
+      const hitRate = r.eligible_target_count > 0 && r.winning_target_count !== null
+        ? r.winning_target_count / r.eligible_target_count
+        : null
       const winningTargets = r.winning_target_count ?? null
-      const rank = r.rank
+      const rank = r.native_ticket_count > 0 ? r.rank : null
 
       const prizeCounts: BestReplayPrizeCounts = {
         first: r.prize_tier_counts.find((p) => p.prize_tier === 'first' || p.prize_tier === '1')?.count ?? 0,
@@ -524,13 +566,14 @@ export async function loadT539BestReplayData(
       )
 
       return {
-        id: `T539-${r.strategy_id}-1-${horizon}`,
+        id: `T539-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
+        sourceRank: rank,
         rank,
         strategyId: r.strategy_id,
         strategyVersion: r.strategy_version || null,
         methodFamily: 't539_native',
         game: 'T539',
-        ticketCount: 1,
+        ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
         horizon,
         horizonLabel,
         evaluatedTargets,
@@ -547,7 +590,7 @@ export async function loadT539BestReplayData(
         notes,
         isAvailable: true,
       }
-    })
+    }))
   } catch {
     return []
   }

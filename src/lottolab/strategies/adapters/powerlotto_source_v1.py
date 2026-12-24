@@ -5,6 +5,7 @@ is the history in the order supplied by the original caller, which is not
 necessarily chronological.
 """
 
+import math
 from collections import Counter
 
 from lottolab.strategies.adapters.powerlotto_biglotto_core import (
@@ -157,4 +158,102 @@ VARIANT_HISTORY_SOURCE_V1 = P638StrategySpec(
         "research_variant_history; not registered for replay pending source-parity acceptance."
     ),
     _predictor=_variant_history_source_v1,
+)
+
+
+def _bayesian_desc_ticket(history: tuple[P638HistoryRow, ...]) -> tuple[int, ...]:
+    total_draws = len(history)
+    long_term = Counter(number for draw in history for number in draw.numbers)
+    recent = history[:20] if total_draws > 20 else history
+    recent_frequency = Counter(number for draw in recent for number in draw.numbers)
+    if len(recent) < 5:
+        stability = 0.5
+    else:
+        values = list(Counter(number for draw in recent for number in draw.numbers).values())
+        if len(values) < 2:
+            stability = 0.5
+        else:
+            mean = sum(values) / len(values)
+            variance = sum((value - mean) ** 2 for value in values) / len(values)
+            stability = 0.5 if mean == 0 else 1 / (1 + math.sqrt(variance) / mean)
+    if total_draws < 50:
+        likelihood_weight, prior_weight = 0.75, 0.25
+    elif total_draws < 100:
+        likelihood_weight, prior_weight = (0.65, 0.35) if stability > 0.7 else (0.55, 0.45)
+    else:
+        likelihood_weight, prior_weight = (0.6, 0.4) if stability > 0.7 else (0.5, 0.5)
+    scores: dict[int, float] = {}
+    for number in range(MINIMUM, MAXIMUM + 1):
+        prior = long_term.get(number, 0) / (total_draws * PICK_COUNT)
+        if prior == 0:
+            prior = 1 / (total_draws * PICK_COUNT * 10)
+        likelihood = recent_frequency.get(number, 0) / len(recent)
+        scores[number] = likelihood * likelihood_weight + prior * prior_weight
+    return ticket(sorted(scores, key=lambda number: scores[number], reverse=True)[:PICK_COUNT])
+
+
+def _negative_excluded(history_desc: tuple[P638HistoryRow, ...]) -> set[int]:
+    cold_frequency = Counter(
+        number for draw in history_desc[: min(100, len(history_desc))] for number in draw.numbers
+    )
+    counts = [(number, cold_frequency.get(number, 0)) for number in range(MINIMUM, MAXIMUM + 1)]
+    counts.sort(key=lambda item: item[1])
+    cold = {number for number, _value in counts[: int(MAXIMUM * 20 / 100)]}
+    last_seen = {number: 9999 for number in range(MINIMUM, MAXIMUM + 1)}
+    for index, draw in enumerate(history_desc[: min(50, len(history_desc))]):
+        for number in draw.numbers:
+            if last_seen[number] > index:
+                last_seen[number] = index
+    overdue = {number for number, gap in last_seen.items() if gap >= 15}
+    recent_frequency = Counter(number for draw in history_desc[:20] for number in draw.numbers)
+    recent_cold = {
+        number for number in range(MINIMUM, MAXIMUM + 1) if recent_frequency.get(number, 0) < 2
+    }
+    return (cold & overdue) | (cold & recent_cold)
+
+
+def _filter_prediction(
+    prediction: tuple[int, ...],
+    excluded: set[int],
+    history_desc: tuple[P638HistoryRow, ...],
+) -> tuple[int, ...]:
+    frequency = Counter(number for draw in history_desc[:50] for number in draw.numbers)
+    available = [
+        number
+        for number in range(MINIMUM, MAXIMUM + 1)
+        if number not in excluded and number not in prediction
+    ]
+    available.sort(key=lambda number: -frequency.get(number, 0))
+    replacements = iter(available)
+    result: list[int] = []
+    for number in prediction:
+        if number in excluded:
+            result.append(next(replacements, number))
+        else:
+            result.append(number)
+    return ticket(sorted(set(result))[: len(prediction)])
+
+
+def _enhanced_dual_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    history_desc = tuple(reversed(history))
+    excluded = _negative_excluded(history_desc)
+    first = source_zone_balance_ticket(history_desc[:500])
+    second = _bayesian_desc_ticket(history[-300:])
+    if excluded:
+        first = _filter_prediction(first, excluded, history_desc)
+        second = _filter_prediction(second, excluded, history_desc)
+    return (ticket(first), ticket(second))
+
+
+ENHANCED_DUAL_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_enhanced_dual_2bet__source_v1",
+    strategy_version="v1-source-order-zones-p638",
+    native_ticket_count=2,
+    min_history=100,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source history order and range-dependent zone-count correction "
+        "for enhanced dual; not registered for replay pending source-parity acceptance."
+    ),
+    _predictor=_enhanced_dual_source_v1,
 )

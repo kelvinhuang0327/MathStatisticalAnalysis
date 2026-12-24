@@ -28,6 +28,9 @@ run is ``COMPLETE``). Earlier executions keep identity evidence only.
   existing explicit chain advances with one edge from its current terminal to
   the new terminal. Earlier chain rows stay immutable; other outside versions
   still receive retirement edges.
+* The advance happens only when the new terminal evaluates every selection draw
+  the current one evaluates; otherwise the cohort is skipped whole with
+  ``SHORTER_EVALUATION_WINDOW`` and both counts, and nothing is written for it.
 * Every other cohort with a lineage decision is left alone.
 
 Evidence files never contain a draw number after the selection end, a winning
@@ -70,6 +73,7 @@ from tools.msa_merge_lineage_decisions import (
 )
 from tools.msa_merge_lineage_extend import (
     _refresh_warmup_run_evidence,
+    _shorter_window_reason,
     _warmup_eligibility_by_version,
     _WarmupVersionStatus,
 )
@@ -334,6 +338,18 @@ def _plan_in_snapshot(
             )
             if reason is not None:
                 skipped.append(SkippedCohort(key, reason))
+                continue
+        # Last gate, so every earlier refusal keeps its own reason.
+        if superseded_terminal is not None:
+            blocked = _shorter_window_reason(
+                connection,
+                key,
+                current=superseded_terminal,
+                replacement=terminal_version,
+                selection_end=bound,
+            )
+            if blocked is not None:
+                skipped.append(SkippedCohort(key, blocked))
                 continue
         candidates.append(candidate)
     skipped.sort(key=lambda item: item.cohort_key)

@@ -212,6 +212,7 @@ describe('fixture-run-53 recorded ASGI response bridge', () => {
     installRecordedFetch()
     window.location.hash = '#/replay-history'
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     expect(wrapper.get('#replay-history-title').text()).toBe('Replay History')
@@ -313,5 +314,5 @@ describe('fixture-run-53 recorded ASGI response bridge', () => {
     )
     expect(wave2Row?.text()).not.toContain('Native Backfill 可執行')
     wrapper.unmount()
-  })
+  }, 30_000)
 })

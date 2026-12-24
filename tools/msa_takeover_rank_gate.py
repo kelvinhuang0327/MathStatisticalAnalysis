@@ -100,9 +100,10 @@ def _stage_losses(
 
 @lru_cache(maxsize=8)
 def _candidate_has_current_rank(
-    connection: sqlite3.Connection, candidate: RankLoss, upper_bound: int
+    connection: sqlite3.Connection, candidate: RankLoss
 ) -> bool:
     """Check one candidate's current effective run through indexed SQLite reads."""
+    from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
     from lottolab.application.strategy_dispositions import alias_targets
     from lottolab.infrastructure.persistence.replay_backfill_lineage import (
         _resolve_execution_group,
@@ -115,6 +116,9 @@ def _candidate_has_current_rank(
 
     if candidate.strategy_id in alias_targets(candidate.lottery_type):
         return False
+    upper_bound = draw_upper_bound(candidate.lottery_type, DrawReadMode.EXPERIMENT)
+    if upper_bound is None:
+        raise ValueError(f"no experiment selection end for {candidate.lottery_type}")
     verify_execution_lineage_schema(connection)
     key = (candidate.lottery_type, candidate.strategy_id, candidate.strategy_version)
     observed = {
@@ -356,7 +360,7 @@ def _currently_ranked(target: Path, candidates: Iterable[RankLoss]) -> set[tuple
             upper_bound = draw_upper_bound(candidate.lottery_type, DrawReadMode.EXPERIMENT)
             if upper_bound is None:
                 raise ValueError(f"no experiment selection end for {candidate.lottery_type}")
-            if _candidate_has_current_rank(connection, candidate, upper_bound):
+            if _candidate_has_current_rank(connection, candidate):
                 ranked.add(
                     (candidate.lottery_type, candidate.strategy_id, candidate.strategy_version)
                 )

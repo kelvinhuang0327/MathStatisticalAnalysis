@@ -24,8 +24,35 @@ from lottolab.application.replay_strategy_inventory import (  # noqa: E402
 
 SCHEMA = "msa-outside-ranking-denominator/1"
 CONFIG = ROOT / "config" / "outside_denominator_classification.json"
-LIMITS = {"BIG_LOTTO": "115000011", "DAILY_539": "115000102", "POWER_LOTTO": "114000065"}
-END_DATES = {"BIG_LOTTO": "2026-02-06", "DAILY_539": "2026-04-25", "POWER_LOTTO": "2025-08-14"}
+BOUNDARIES = ROOT / "config" / "holdout_boundaries.json"
+
+
+def _selection_limits() -> dict[str, int]:
+    values = json.loads(BOUNDARIES.read_text(encoding="utf-8"))
+    return {lottery: int(value["selection_end"]) for lottery, value in values.items()}
+
+
+LIMITS = _selection_limits()
+
+
+def _selection_end_dates(draw_database: Path) -> dict[str, str]:
+    uri = f"file:{draw_database.resolve().as_posix()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        result: dict[str, str] = {}
+        for lottery, draw_id in LIMITS.items():
+            row = connection.execute(
+                "SELECT draw_date FROM draws WHERE lottery_type=? AND draw_number=?",
+                (lottery, str(draw_id)),
+            ).fetchone()
+            if row is None:
+                raise ValueError(
+                    f"selection-end draw missing from draw database: {lottery}/{draw_id}"
+                )
+            result[lottery] = str(row[0])
+        return result
+    finally:
+        connection.close()
 
 
 def classify(item: Any, exceptions: dict[tuple[str, str, str], dict[str, str]]) -> tuple[str, str]:
@@ -75,6 +102,7 @@ def is_unexplained_complete(history: int, control: bool, reason: str) -> bool:
 
 def _rows_from_snapshot(
     snapshot_paths: list[Path],
+    endpoint_dates: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
     combined: dict[str, list[dict[str, Any]]] = defaultdict(list)
     hashes: dict[str, dict[str, Any]] = {}
@@ -103,9 +131,6 @@ def _rows_from_snapshot(
                 row = cast(dict[str, Any], row_value)
                 # Snapshot rows may identify their endpoint by date or draw ID.
                 # Compare like with like; draw IDs are numeric, not lexicographic.
-                end_date = row.get("end_date")
-                if isinstance(end_date, str) and end_date > END_DATES[lottery]:
-                    continue
                 end_draw_id = row.get("end_draw_id")
                 if end_draw_id is not None:
                     try:
@@ -113,6 +138,14 @@ def _rows_from_snapshot(
                             continue
                     except ValueError as exc:
                         raise ValueError(f"invalid end_draw_id in {path}: {end_draw_id!r}") from exc
+                else:
+                    end_date = row.get("end_date")
+                    if (
+                        isinstance(end_date, str)
+                        and endpoint_dates is not None
+                        and end_date > endpoint_dates[lottery]
+                    ):
+                        continue
                 combined[lottery].append(row)
             hashes[lottery] = {
                 "path": str(path),
@@ -121,7 +154,9 @@ def _rows_from_snapshot(
     return combined, hashes
 
 
-def _database_periods(database: Path, inventory: Any) -> dict[tuple[str, str, str], int]:
+def _database_periods(
+    database: Path, inventory: Any, include_random_controls: bool = False
+) -> dict[tuple[str, str, str], int]:
     """Count completed target periods from the backfill database, without writes."""
     uri = f"file:{database.resolve().as_posix()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
@@ -131,16 +166,23 @@ def _database_periods(database: Path, inventory: Any) -> dict[tuple[str, str, st
             lottery = item.lottery_type.value
             if lottery not in LIMITS:
                 continue
+            if not include_random_controls and any(
+                token in item.strategy_id.lower() for token in ("random", "histseed")
+            ):
+                continue
             rows = connection.execute(
-                "SELECT target_draw_id FROM replay_backfill_cells "
+                "SELECT target_draw_id, execution_version FROM replay_backfill_cells "
                 "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? "
-                "AND execution_status='COMPLETE' AND target_draw_date<=?",
-                (lottery, item.strategy_id, item.strategy_version or "", END_DATES[lottery]),
+                "AND execution_status='COMPLETE'",
+                (lottery, item.strategy_id, item.strategy_version or ""),
             )
-            draw_ids = {
-                str(row[0]) for row in rows if int(str(row[0])) <= int(LIMITS[lottery])
-            }
-            result[(lottery, item.strategy_id, item.strategy_version or "")] = len(draw_ids)
+            counts: dict[str, set[int]] = defaultdict(set)
+            for draw_id, execution_version in rows:
+                if int(str(draw_id)) <= LIMITS[lottery]:
+                    counts[str(execution_version or "")].add(int(str(draw_id)))
+            result[(lottery, item.strategy_id, item.strategy_version or "")] = max(
+                (len(draw_ids) for draw_ids in counts.values()), default=0
+            )
         return result
     finally:
         connection.close()
@@ -150,8 +192,10 @@ def build(
     snapshot_paths: list[Path],
     fail_unexplained: bool = False,
     database: Path | None = None,
+    include_random_controls: bool = False,
+    endpoint_dates: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    rows_by_lottery, source_info = _rows_from_snapshot(snapshot_paths)
+    rows_by_lottery, source_info = _rows_from_snapshot(snapshot_paths, endpoint_dates)
     snapshot: dict[str, Any] = {
         "rankings": {f"{lottery}/FULL": rows for lottery, rows in rows_by_lottery.items()}
     }
@@ -193,7 +237,9 @@ def build(
         not in denominator
     ]
     database_periods = (
-        _database_periods(database, outside_inventory) if database is not None else {}
+        _database_periods(database, outside_inventory, include_random_controls)
+        if database is not None
+        else {}
     )
     for item in inventory:
         key = (item.lottery_type.value, item.strategy_id, item.strategy_version or "")
@@ -224,8 +270,9 @@ def build(
         categories[key[0]][category] += 1
         outside.append(entry)
         complete_database_history = db_history is not None and db_history >= 750
-        if (row is not None and row.get("rank") is None and history > 0) or (
-            row is None and complete_database_history
+        lacks_rank = row is None or row.get("rank") is None
+        if lacks_rank and (
+            (row is not None and history > 0) or complete_database_history
         ):
             complete = (
                 (history >= 750 and row is not None
@@ -244,7 +291,9 @@ def build(
                 }
             )
             control = category == "隨機對照"
-            if complete and is_unexplained_complete(max(history, db_history or 0), control, entry["disposition"]):
+            if complete and is_unexplained_complete(
+                max(history, db_history or 0), control, str(entry["disposition"])
+            ):
                 unexplained.append(entry)
         if category == "未分類":
             unexplained.append(entry)
@@ -258,7 +307,12 @@ def build(
         "scope": {
             "ranking_snapshot_files": source_info,
             "draw_id_ceiling": LIMITS,
-            "database_period_lookup": str(database.resolve()) if database is not None else "期數未查",
+            "database_period_lookup": (
+                str(database.resolve()) if database is not None else "期數未查"
+            ),
+            "random_control_period_lookup": (
+                "已查" if include_random_controls else "對照組，未查（預設略過隨機對照身分）"
+            ),
         },
         "registered_count": len(inventory),
         "denominator_count": len(denominator),
@@ -297,6 +351,17 @@ def main() -> int:
         help="optional replay-backfill SQLite database; opened read-only",
     )
     parser.add_argument(
+        "--include-random-controls",
+        action="store_true",
+        help="also query the 1,001 registered random-control identities",
+    )
+    parser.add_argument(
+        "--draw-database",
+        type=Path,
+        required=True,
+        help="read-only draw database used to resolve selection-end dates",
+    )
+    parser.add_argument(
         "--fail-unexplained-complete",
         action="store_true",
         help="fail on >=750-period complete non-control strategies without a reason",
@@ -306,14 +371,20 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        report, code = build(args.snapshot, args.fail_unexplained_complete, args.database)
+        report, code = build(
+            args.snapshot,
+            args.fail_unexplained_complete,
+            args.database,
+            args.include_random_controls,
+            _selection_end_dates(args.draw_database),
+        )
         rendered = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
         if args.output:
             args.output.write_text(rendered, encoding="utf-8")
         else:
             print(rendered, end="")
         return code
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

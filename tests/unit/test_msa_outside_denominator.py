@@ -109,7 +109,7 @@ def test_fail_option_returns_nonzero_for_unexplained_750_period_row(
                         "strategy_version": "v1",
                         "category": "測試例外",
                         "reason": "",
-                "disposition": "",
+                        "disposition": "",
                     }
                 ],
             }
@@ -151,7 +151,35 @@ def test_snapshot_filters_dates_by_date_and_keeps_numeric_early_draw_ids(tmp_pat
         ),
         encoding="utf-8",
     )
-    rows, _ = report._rows_from_snapshot([snapshot])
+    rows, _ = report._rows_from_snapshot(  # pyright: ignore[reportPrivateUsage]
+        [snapshot], {"BIG_LOTTO": "2026-02-06"}
+    )
     assert [row["strategy_id"] for row in rows["BIG_LOTTO"]] == ["before", "old-id"]
+
+
+def test_database_periods_keeps_execution_versions_separate(tmp_path: Path) -> None:
+    database = tmp_path / "backfill.sqlite3"
+    connection = report.sqlite3.connect(database)
+    connection.execute(
+        "CREATE TABLE replay_backfill_cells (lottery_type TEXT, strategy_id TEXT, "
+        "strategy_version TEXT, execution_version TEXT, target_draw_id TEXT, execution_status TEXT)"
+    )
+    for execution_version, start in (("run-a", 96000001), ("run-b", 97000001)):
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES "
+            "('BIG_LOTTO','split-run','v1',?,?, 'COMPLETE')",
+            [(execution_version, str(start + offset)) for offset in range(400)],
+        )
+    connection.commit()
+    connection.close()
+    item = SimpleNamespace(
+        lottery_type=SimpleNamespace(value="BIG_LOTTO"),
+        strategy_id="split-run",
+        strategy_version="v1",
+    )
+    periods = report._database_periods(  # pyright: ignore[reportPrivateUsage]
+        database, [item]
+    )
+    assert periods[("BIG_LOTTO", "split-run", "v1")] == 400
 
 

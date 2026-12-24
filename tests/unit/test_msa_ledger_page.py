@@ -452,6 +452,58 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert "`clr2`" in page and "PR #983 已合併" in page
 
 
+def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    handoffs = [
+        {"from": f"handoff-{index}", "to": [f"successor-{index}"]}
+        for index in range(78)
+    ]
+    records: list[dict[str, object]] = [
+        {"code": "handoff-root", "handed_off": handoffs, "live_status": "進行中"}
+    ]
+    records.extend(
+        {
+            "code": f"merged-{index}",
+            "live_status": "PR 已合併但沒結案",
+            "merged_pr_number": 1000 + index,
+        }
+        for index in range(44)
+    )
+    records.extend(
+        {
+            "code": f"interrupted-{index}",
+            "live_status": "已停",
+            "interrupted_unclaimed": True,
+            "last_write": now.isoformat(),
+            "progress_last_line": "test progress",
+            "handoff_method": f"新代號加 --continue-of interrupted-{index}",
+        }
+        for index in range(24)
+    )
+
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=records,
+        task_count=len(records),
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "ledger",
+    )
+
+    assert len(page.splitlines()) <= ledger.PAGE_LIMIT
+    assert "## 已由後續代號接手\uFF08近三日\uFF09" in page
+    assert "另有 66 筆\uFF0C完整清單見 state.json" in page
+    assert "## PR 已合併但沒結案" in page
+    assert "## 中斷未接手" in page
+    assert "`interrupted-23`" in page
+
+
 def test_light_output_root_keeps_the_formal_ledger_untouched(tmp_path: Path) -> None:
     now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
     scratch = tmp_path / ".task-data" / "_scratch"

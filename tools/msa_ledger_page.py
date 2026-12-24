@@ -1634,7 +1634,9 @@ def render_page(
     if not handed_off:
         lines.append("- 近三日符合條件：0 筆。")
     else:
-        for chain_code, handoff in handed_off:
+        handoff_limit = 12
+        lines.append(f"- 近三日符合條件：{len(handed_off)} 筆；列出前 {handoff_limit} 筆。")
+        for chain_code, handoff in handed_off[:handoff_limit]:
             successors = handoff.get("to")
             target_codes = (
                 "、".join(_md(value, limit=72) for value in cast(list[object], successors))
@@ -1644,6 +1646,10 @@ def render_page(
             lines.append(
                 f"- `{_md(handoff.get('from'), limit=72)}` → `{target_codes}` "
                 f"（交接鏈 `{_md(chain_code, limit=72)}`）。"
+            )
+        if len(handed_off) > handoff_limit:
+            lines.append(
+                f"- 另有 {len(handed_off) - handoff_limit} 筆，完整清單見 state.json。"
             )
 
     merged_without_done = [

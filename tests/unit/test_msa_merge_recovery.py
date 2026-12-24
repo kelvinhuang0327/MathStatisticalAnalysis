@@ -15,7 +15,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 
 def _database(target: Path) -> None:
@@ -42,6 +48,7 @@ class Terminal(io.StringIO):
     def isatty(self): return True
 sys.stdin = Terminal("y\n")
 m.check_main_freshness = lambda *args: 0
+m.check_official_tool_version = lambda *args, **kwargs: 0
 m.canonical_project_root = lambda: root
 m._registered_backfill_database = lambda: target
 m.verify_registry = lambda _: SimpleNamespace(status="OK", registry_sha256="same")

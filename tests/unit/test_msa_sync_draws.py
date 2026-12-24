@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 import tools.msa_sync_draws as sync
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_sync_draws import (
     Draw,
     build_import_result,
@@ -20,6 +21,28 @@ from tools.msa_sync_draws import (
 
 from lottolab.infrastructure.persistence.draw_schema import LocalDataPaths, initialize_schema
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def stub_local_tool_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, sync)
+
+
+def _run_cli_without_live_version_check(*arguments: str) -> subprocess.CompletedProcess[str]:
+    command = (
+        "from tools import msa_sync_draws; "
+        "msa_sync_draws.check_official_tool_version = lambda *_args, **_kwargs: 0; "
+        "raise SystemExit(msa_sync_draws.main())"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", command, *arguments],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _source() -> dict[tuple[str, str], Draw]:
@@ -214,40 +237,21 @@ def test_sync_draws_has_no_sqlite_copy2_calls() -> None:
 
 @pytest.mark.parametrize("mode", ["--source", "--relabel-source"])
 def test_execute_refuses_noninteractive_terminal(tmp_path: Path, mode: str) -> None:
-    result = subprocess.run(
-        [
-            sys.executable,
-            "tools/msa_sync_draws.py",
-            mode,
-            str(tmp_path / "stage.db"),
-            "--execute",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = _run_cli_without_live_version_check(
+        mode, str(tmp_path / "stage.db"), "--execute"
     )
     assert result.returncode != 0
     assert "requires an interactive terminal" in result.stderr
 
 
 def test_sync_scheduler_execute_refuses_noninteractive_terminal() -> None:
-    result = subprocess.run(
-        [sys.executable, "tools/msa_sync_draws.py", "--sync-scheduler", "--execute"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_cli_without_live_version_check("--sync-scheduler", "--execute")
     assert result.returncode != 0
     assert "requires an interactive terminal" in result.stderr
 
 
 def test_official_apply_alias_refuses_noninteractive_terminal() -> None:
-    result = subprocess.run(
-        [sys.executable, "tools/msa_sync_draws.py", "--official", "--apply"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_cli_without_live_version_check("--official", "--apply")
 
     assert result.returncode != 0
     assert "--apply/--execute requires an interactive terminal" in result.stderr

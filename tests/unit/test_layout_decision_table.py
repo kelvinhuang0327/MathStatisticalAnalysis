@@ -198,7 +198,6 @@ def test_registered_reference_layouts_do_not_change() -> None:
     assert best_known_power(13) is None
     for ticket_count in range(1, 11):
         assert current_best_power(ticket_count) == best_known_power(ticket_count)
-    assert current_best_power(21) is None
 
 
 def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:

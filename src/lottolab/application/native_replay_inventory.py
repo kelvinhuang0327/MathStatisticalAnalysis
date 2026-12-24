@@ -13,6 +13,10 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from lottolab.application.biglotto_consensus_k5 import (
+    ConsensusAscendingSupplementK5,
+    ConsensusRankedSupplementK5,
+)
 from lottolab.application.biglotto_cross_k5 import WeightedRankedSupplementK5
 from lottolab.application.biglotto_front12_k5 import FrontTwoPartitionK5
 from lottolab.application.biglotto_layout_replay import (
@@ -34,6 +38,8 @@ from lottolab.application.biglotto_swap_k5 import (
     ExchangeWeightedPool14K5,
     ExchangeWeightedPool15K5,
 )
+from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
+from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FixedLayoutReferenceImplementation,
     fixed_layout_reference_bindings,
@@ -120,6 +126,9 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
         ExchangeUniformPool14K5,
         ExchangeWeightedPool15K5,
         ExchangeUniformPool15K5,
+        ConsensusAscendingSupplementK5,
+        ConsensusRankedSupplementK5,
+        InterleavedRank30TailK5,
     )
 )
 
@@ -210,6 +219,22 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/domain/era_scorer.py",
         "src/lottolab/strategies/adapters/base.py",
         "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+    ),
+    "k5_consensus": (
+        "src/lottolab/application/biglotto_consensus_k5.py",
+        "src/lottolab/application/biglotto_cross_k5.py",
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
+    ),
+    "rank30_interleaved_tail": (
+        "src/lottolab/application/biglotto_tail_blocks_k5.py",
+        "src/lottolab/application/biglotto_rank30_k5.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
     ),
     "disjoint_repair": (
         "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
@@ -326,6 +351,8 @@ def _native_implementation_fingerprint(
         "single_exchange",
         "k5_cross",
         "k5_front12",
+        "k5_consensus",
+        "rank30_interleaved_tail",
         "layout",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
@@ -522,7 +549,14 @@ def native_strategy_inventory(
             research_implementations: tuple[
                 tuple[
                     type[Any],
-                    Literal["rank30", "single_exchange", "k5_cross", "k5_front12"],
+                    Literal[
+                        "rank30",
+                        "single_exchange",
+                        "k5_cross",
+                        "k5_front12",
+                        "k5_consensus",
+                        "rank30_interleaved_tail",
+                    ],
                 ], ...
             ] = (
                 (Rank30K5, "rank30"),
@@ -533,6 +567,9 @@ def native_strategy_inventory(
                 (ExchangeUniformPool14K5, "single_exchange"),
                 (ExchangeWeightedPool15K5, "single_exchange"),
                 (ExchangeUniformPool15K5, "single_exchange"),
+                (ConsensusAscendingSupplementK5, "k5_consensus"),
+                (ConsensusRankedSupplementK5, "k5_consensus"),
+                (InterleavedRank30TailK5, "rank30_interleaved_tail"),
             )
             for implementation_type, algorithm in research_implementations:
                 research_implementation = cast(
@@ -588,6 +625,11 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
     for binding in fixed_best_known_layout_reference_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
+    for binding in fixed_layout_flr2_bindings(lottery_type):
         reference_id = binding.strategy.strategy_id
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")

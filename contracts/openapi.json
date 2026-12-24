@@ -8647,6 +8647,18 @@
           "portfolio_method_version": {
             "type": "string",
             "title": "Portfolio Method Version"
+          },
+          "k5_official_any_prize_probability": {
+            "type": "string",
+            "title": "K5 Official Any Prize Probability"
+          },
+          "k10_official_any_prize_probability": {
+            "type": "string",
+            "title": "K10 Official Any Prize Probability"
+          },
+          "k20_official_any_prize_probability": {
+            "type": "string",
+            "title": "K20 Official Any Prize Probability"
           }
         },
         "additionalProperties": false,
@@ -8665,7 +8677,10 @@
           "forecast_method_version",
           "portfolio_actual_sha256",
           "portfolio_method_id",
-          "portfolio_method_version"
+          "portfolio_method_version",
+          "k5_official_any_prize_probability",
+          "k10_official_any_prize_probability",
+          "k20_official_any_prize_probability"
         ],
         "title": "B649CanonicalForecastCurrentResponse",
         "description": "The complete read-only current B649 forecast projection."

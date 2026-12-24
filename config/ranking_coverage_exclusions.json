@@ -1,8 +1,8 @@
 {
   "schema": "msa-ranking-coverage-exclusions/1",
   "decided_by": "Owner",
-  "decided_on": "2026-12-22",
-  "decision": "以下 18 個策略移出完成率分母：16 個依設計或資料缺陷進不了 FULL 排行，另 2 個的出票取決於未來資料長度，成績不能代表當時可做的預測。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
+  "decided_on": "2026-12-23",
+  "decision": "以下 21 個策略移出完成率分母：17 個依設計或資料缺陷進不了 FULL 排行，另 4 個用到未來資料，成績不能代表當時可做的預測。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
   "exclusions": [
     {
       "lottery_type": "BIG_LOTTO",
@@ -111,6 +111,24 @@
       "strategy_id": "legacy_biglotto__test_5bet_optimization__987f6c374c09",
       "strategy_version": "legacy-source-49a25effa62f-987f6c374c09",
       "reason": "用到未來資料：凍結的原始程式以資料集最後 150／200 期決定每期出 15 注或 25 注，並在視窗起點重設亂數；資料變長，同一期的票就會改變。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__research_cluster_enhancements__7b28a7881270",
+      "strategy_version": "legacy-source-49a25effa62f-7b28a7881270",
+      "reason": "凍結的原始規則在 2,093 期中有 1,839 期輸出無效票；規則不得修改，評估期數湊不滿。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__predict_consensus_ensemble__3ceb975a355c",
+      "strategy_version": "legacy-source-49a25effa62f-3ceb975a355c",
+      "reason": "用到未來資料：每期都套用同一份配方 tools/data/best_config_BIG_LOTTO.json，而配方是用資料庫最後一段期別的命中率挑出來的（2026-02-24 進版）；更早的期別在當時不可能有這份配方。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__historical_audit_rigorous__bfb679104f60",
+      "strategy_version": "legacy-source-49a25effa62f-bfb679104f60",
+      "reason": "用到未來資料：每期都套用同一份配方 tools/data/best_config_BIG_LOTTO.json，而配方是用資料庫最後一段期別的命中率挑出來的（2026-02-24 進版）；更早的期別在當時不可能有這份配方。"
     }
   ]
 }

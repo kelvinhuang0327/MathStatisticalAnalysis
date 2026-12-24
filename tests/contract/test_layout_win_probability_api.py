@@ -11,6 +11,8 @@ from typing import Any, cast
 import pytest
 from fastapi.testclient import TestClient
 
+from lottolab.application.layout_win_probability import layout_ceiling
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.interfaces.api.app import create_app
 
 PATH = "/api/v1/layout-win-probability"
@@ -42,7 +44,7 @@ def test_bounded_count_reports_ceiling_and_gap() -> None:
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["ceiling_kind"] == "UPPER_BOUND"
-    assert body["ceiling_probability"] == "839067/2603048"
+    assert body["ceiling_probability"] == "9116463/28633528"
     assert body["best_known_source"] is not None
     assert 0 < body["gap_value"] < 0.01
 
@@ -125,6 +127,26 @@ def test_table_has_twenty_complete_rows(lottery: str) -> None:
             (ticket["special_number"] is None) == (lottery != "POWER_LOTTO")
             for ticket in row["tickets"]
         )
+
+
+def test_daily_539_table_reports_r4_probability_and_ceiling() -> None:
+    response = client().get(TABLE_PATH, params={"lottery": "DAILY_539"})
+    assert response.status_code == 200
+    rows = {
+        row["ticket_count"]: row
+        for row in cast(dict[str, Any], response.json())["rows"]
+    }
+    for ticket_count in range(11, 21):
+        current = current_best_t539(ticket_count)
+        assert current is not None
+        ceiling, kind = layout_ceiling("DAILY_539", ticket_count)
+        assert ceiling is not None
+        row = rows[ticket_count]
+        assert row["best_known_probability"] == str(current.probability)
+        assert row["best_known_source"] == current.source
+        assert row["ceiling_probability"] == f"{ceiling.numerator}/{ceiling.denominator}"
+        assert row["ceiling_kind"] == kind
+        assert row["gap_value"] == float(ceiling - current.probability)
 
 
 def test_table_rejects_unknown_lottery_and_extra_fields() -> None:

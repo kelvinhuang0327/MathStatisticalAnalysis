@@ -216,6 +216,7 @@ def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pa
     (entry / "commondir").write_text("../..\n", encoding="utf-8")
     (entry / "gitdir").write_text(f"{linked / '.git'}\n", encoding="utf-8")
     (linked / ".git").write_text(f"gitdir: {entry}\n", encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(main))
     return main, linked
 
 
@@ -455,3 +456,75 @@ def test_registry_reading_matches_git_worktree_list(
     assert len(expected) == 4
     for cwd in (main, tmp_path / "linked one", tmp_path / "detached"):
         assert sorted(GUARD._worktree_roots(cwd.resolve())) == sorted(expected)
+
+
+@pytest.fixture
+def other_repo(tmp_path: Path) -> Path:
+    """A Git repository that has nothing to do with the project."""
+    other = (tmp_path / "other").resolve()
+    (other / ".git").mkdir(parents=True)
+    (other / ".git" / "HEAD").write_text("ref: refs/heads/topic\n", encoding="utf-8")
+    return other
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf {main}",
+        "rm -rf {main}/data",
+        "rm -rf {main}/.task-data",
+        "rm -rf {linked}",
+        "mv {main} /tmp/moved-main",
+        "mv {main}/data /tmp/moved-data",
+        "mv {linked} /tmp/moved-worktree",
+    ],
+)
+def test_cwd_in_another_repository_still_protects_project_worktrees(
+    command: str,
+    fake_repo: tuple[Path, Path],
+    other_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main, linked = fake_repo
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(main))
+    rendered = command.format(main=main, linked=linked)
+    assert GUARD.check_command(rendered, str(other_repo)) is not None
+
+
+def test_cwd_in_another_repository_protects_the_checkout_that_holds_the_guard(
+    fake_repo: tuple[Path, Path], other_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    for name in ("CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(GUARD, "__file__", str(main / ".claude/hooks/msa_guard.py"))
+    assert GUARD.check_command(f"rm -rf {main / 'data'}", str(other_repo)) is not None
+
+
+def test_unreadable_project_repository_blocks_deletion_from_another_repository(
+    tmp_path: Path, other_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("GIT_DIR", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "not-a-repository"))
+    reason = GUARD.check_command("rm -rf cache", str(other_repo))
+    assert reason is not None
+    assert "retry" in reason
+
+
+@pytest.mark.parametrize("inside", [0, 1])
+def test_project_registry_is_read_once_from_inside_the_project(
+    inside: int, fake_repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main, _ = fake_repo
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(main))
+    read = GUARD._registered_worktrees
+    calls: list[Path] = []
+
+    def record(common_dir: Path) -> list[Path]:
+        calls.append(common_dir)
+        return read(common_dir)
+
+    monkeypatch.setattr(GUARD, "_registered_worktrees", record)
+    assert GUARD.check_command("rm -rf cache", str(fake_repo[inside])) is None
+    assert len(calls) == 1

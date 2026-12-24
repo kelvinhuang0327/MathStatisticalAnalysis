@@ -11,11 +11,17 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
+
+from lottolab.interfaces.cli.power_status import (
+    PowerStatus,
+    read_power_status,
+    wait_until_power_available,
+)
 
 DEFAULT_CAPACITY = 3
 DEFAULT_WAIT_SECONDS = 30 * 60
@@ -82,15 +88,15 @@ def _report_interval() -> float:
     return seconds if seconds > 0 else DEFAULT_REPORT_SECONDS
 
 
-def _wait_timeout() -> float:
+def _wait_timeout() -> float | None:
     value = os.environ.get("MSA_HEAVY_SLOT_WAIT_SECONDS")
     if value is None:
-        return DEFAULT_WAIT_SECONDS
+        return None
     try:
         seconds = float(value)
     except ValueError:
-        return DEFAULT_WAIT_SECONDS
-    return seconds if seconds > 0 else DEFAULT_WAIT_SECONDS
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _prepare_directory(directory: Path) -> None:
@@ -256,9 +262,12 @@ def wait_for_slot(
     *,
     directory: Path | None = None,
     capacity: int = DEFAULT_CAPACITY,
-    wait_seconds: float = DEFAULT_WAIT_SECONDS,
+    wait_seconds: float | None = DEFAULT_WAIT_SECONDS,
     report_seconds: float = DEFAULT_REPORT_SECONDS,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
+    respect_power: bool = False,
+    power_reader: Callable[[], PowerStatus] = read_power_status,
+    power_poll_seconds: float = 60,
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = print,
@@ -270,6 +279,16 @@ def wait_for_slot(
         raise ValueError("capacity must be positive")
     _prepare_directory(selected_directory)
     started = clock()
+    last_power_check = started
+    if respect_power:
+        wait_until_power_available(
+            power_reader,
+            sleeper=sleeper,
+            clock=clock,
+            emit=emit,
+            poll_seconds=power_poll_seconds,
+        )
+        last_power_check = clock()
     try:
         _, waiter_descriptor, waiter_path = _allocate_ticket(selected_directory, label)
     except OSError as exc:
@@ -282,6 +301,15 @@ def wait_for_slot(
     next_report = report_seconds
     try:
         while True:
+            if respect_power and clock() - last_power_check >= power_poll_seconds:
+                wait_until_power_available(
+                    power_reader,
+                    sleeper=sleeper,
+                    clock=clock,
+                    emit=emit,
+                    poll_seconds=power_poll_seconds,
+                )
+                last_power_check = clock()
             guard = _locked_descriptor(selected_directory, "queue.guard")
             lease: SlotLease | None = None
             try:
@@ -317,7 +345,7 @@ def wait_for_slot(
                 return lease
 
             elapsed = max(0.0, clock() - started)
-            if elapsed >= wait_seconds:
+            if wait_seconds is not None and elapsed >= wait_seconds:
                 _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
                 emit(
                     f"WARNING: heavy-slot wait exceeded {wait_seconds:g}s; running without a slot"
@@ -327,7 +355,10 @@ def wait_for_slot(
                 current = "; ".join(active) if active else "none"
                 emit(f"WAITING elapsed={elapsed:.0f}s active=[{current}]")
                 next_report += report_seconds
-            sleeper(min(poll_seconds, max(0.0, wait_seconds - elapsed)))
+            sleep_for = poll_seconds
+            if wait_seconds is not None:
+                sleep_for = min(sleep_for, max(0.0, wait_seconds - elapsed))
+            sleeper(sleep_for)
     except OSError as exc:
         _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
         emit(
@@ -361,7 +392,128 @@ def _usage() -> str:
 
 
 def _print_line(message: str) -> None:
-    print(message, flush=True)
+    print(message, file=sys.stderr, flush=True)
+
+
+def _ci_enabled(environment: Mapping[str, str]) -> bool:
+    return environment.get("CI", "").strip().casefold() not in ("", "0", "false", "no", "off")
+
+
+def _guard_scratch_root() -> Path:
+    override = os.environ.get("MSA_HEAVY_SLOT_GUARD_ROOT")
+    if override:
+        return Path(override)
+    repository_root = Path(__file__).resolve().parents[1]
+    git_marker = repository_root / ".git"
+    if git_marker.is_file():
+        try:
+            marker = git_marker.read_text(encoding="utf-8").strip()
+            if marker.startswith("gitdir:"):
+                git_directory = Path(marker.partition(":")[2].strip()).resolve()
+                repository_root = git_directory.parents[2]
+        except (OSError, IndexError):
+            pass
+    return repository_root / ".task-data" / "_scratch"
+
+
+def continued_by(
+    label: str,
+    *,
+    scratch_root: Path | None = None,
+    emit: Callable[[str], None] = _print_line,
+) -> str | None:
+    """Return the continuation code for a known label, or fail open with a warning."""
+
+    normalized_label = label.casefold()
+    if not re.fullmatch(r"[a-z0-9_.-]+", normalized_label):
+        return None
+    root = scratch_root or _guard_scratch_root()
+    try:
+        if not root.is_dir():
+            emit(f"WARNING: task guard data unavailable at {root}; allowing label={label}")
+            return None
+        run_roots = sorted(root.glob("run-guard-*"), reverse=True)
+        owners_for_label: list[Path] = []
+        for run_root in run_roots:
+            exact = run_root / normalized_label / "owner.json"
+            if exact.is_file():
+                owners_for_label.append(exact)
+            else:
+                owners_for_label.extend(run_root.glob(f"{normalized_label}-*/owner.json"))
+    except OSError as exc:
+        emit(f"WARNING: task guard data unavailable at {root}: {exc}; allowing label={label}")
+        return None
+    if not owners_for_label:
+        return None
+    try:
+        source_codes: set[str] = set()
+        for path in owners_for_label:
+            owner_value: object = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(owner_value, dict):
+                emit(f"WARNING: task guard data is invalid at {path}; allowing label={label}")
+                return None
+            owner = cast(dict[str, Any], owner_value)
+            code = owner.get("code")
+            if code is not None and not isinstance(code, str):
+                emit(f"WARNING: task guard data is invalid at {path}; allowing label={label}")
+                return None
+            source_codes.add(
+                code.casefold() if isinstance(code, str) else path.parent.name.casefold()
+            )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        emit(f"WARNING: task guard data unreadable under {root}: {exc}; allowing label={label}")
+        return None
+    if len(source_codes) != 1:
+        return None
+    source_code = next(iter(source_codes))
+    parent_date_keys = [
+        _run_guard_date_key(path.parent.parent) for path in owners_for_label
+    ]
+    known_parent_date_keys = [key for key in parent_date_keys if key is not None]
+    earliest_parent_date = min(known_parent_date_keys) if known_parent_date_keys else None
+    relevant_roots: list[Path] = []
+    for run_root in run_roots:
+        date_key = _run_guard_date_key(run_root)
+        if earliest_parent_date is None or date_key is None or date_key >= earliest_parent_date:
+            relevant_roots.append(run_root)
+
+    try:
+        owner_paths = [
+            path for run_root in relevant_roots for path in run_root.glob("*/owner.json")
+        ]
+        continuations: list[tuple[str, str]] = []
+        for path in owner_paths:
+            if path in owners_for_label:
+                continue
+            try:
+                owner_value: object = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                emit(
+                    f"WARNING: task guard data unreadable at {path}: {exc}; allowing label={label}"
+                )
+                return None
+            if not isinstance(owner_value, dict):
+                emit(f"WARNING: task guard data is invalid at {path}; allowing label={label}")
+                return None
+            owner = cast(dict[str, Any], owner_value)
+            continued_from = owner.get("continued_from")
+            code = owner.get("code")
+            if isinstance(continued_from, str) and continued_from.casefold() == source_code:
+                continuations.append(
+                    (
+                        str(owner.get("created_at", "")),
+                        code if isinstance(code, str) else path.parent.name,
+                    )
+                )
+    except OSError as exc:
+        emit(f"WARNING: task guard data unavailable at {root}: {exc}; allowing label={label}")
+        return None
+    return max(continuations)[1] if continuations else None
+
+
+def _run_guard_date_key(directory: Path) -> str | None:
+    match = re.fullmatch(r"run-guard-(\d{4})-?(\d{2})-?(\d{2})", directory.name)
+    return "".join(match.groups()) if match is not None else None
 
 
 def _exec_command(command: Sequence[str], *, slot_held: bool) -> None:
@@ -389,11 +541,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
     separator = args.index("--")
     options = args[1:separator]
     command = args[separator + 1 :]
-    if len(options) != 2 or options[0] != "--label" or not options[1] or not command:
+    if (
+        len(options) not in (2, 3)
+        or options[0] != "--label"
+        or not options[1]
+        or (len(options) == 3 and options[2] != "--wait-forever")
+        or not command
+    ):
         print(_usage(), file=sys.stderr)
         return 64
 
     label = options[1]
+    wait_forever = len(options) == 3
     inherited_slot = os.environ.get(HELD_ENVIRONMENT_VARIABLE) == "1"
     if inherited_slot or os.environ.get(ATTEMPTED_ENVIRONMENT_VARIABLE) == "1":
         try:
@@ -402,25 +561,46 @@ def main(arguments: Sequence[str] | None = None) -> int:
             print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
             return 127 if exc.errno == errno.ENOENT else 126
 
+    if _ci_enabled(os.environ):
+        try:
+            _exec_command(command, slot_held=False)
+        except OSError as exc:
+            print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
+            return 127 if exc.errno == errno.ENOENT else 126
+
+    continuation = continued_by(label)
+    if continuation is not None:
+        print(
+            f"REJECTED label={label} continued_by={continuation}; old task cannot start heavy work",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 75
+
     lease: SlotLease | None
+    wait_seconds = None if wait_forever else _wait_timeout()
     try:
         lease = wait_for_slot(
             label,
             directory=_lock_directory(),
             capacity=_capacity(),
-            wait_seconds=_wait_timeout(),
+            wait_seconds=wait_seconds,
             report_seconds=_report_interval(),
             poll_seconds=_poll_interval(),
+            respect_power=True,
             emit=_print_line,
         )
     except OSError as exc:
         print(
             f"WARNING: heavy-slot lock unavailable at {_lock_directory()}: {exc}; "
             "running without a slot",
+            file=sys.stderr,
             flush=True,
         )
         lease = None
 
+    if lease is None and wait_seconds is None:
+        return 75
     if lease is not None:
         os.set_inheritable(lease.descriptor, True)
     try:

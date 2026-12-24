@@ -1400,7 +1400,9 @@ def test_attempt_log_reasons_are_read_across_midnight_from_2340(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    start = datetime.now(TAIPEI).replace(hour=23, minute=40, second=0, microsecond=0)
+    start = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).replace(
+        hour=23, minute=40, second=0, microsecond=0
+    )
     monkeypatch.setenv("MSA_RUN_GUARD_NOW", start.isoformat())
 
     parent = _run_guard("midnight-parent", "--goal", "midnight parent")

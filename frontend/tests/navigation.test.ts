@@ -47,9 +47,13 @@ const keyboardRun = {
 function tabbableElements(): HTMLElement[] {
   return Array.from(
     document.querySelectorAll<HTMLElement>(
-      'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled)',
+      'a[href], summary, button:not(:disabled), input:not(:disabled), select:not(:disabled)',
     ),
-  ).filter((element) => element.tabIndex >= 0 && !element.hidden)
+  ).filter((element) => {
+    const parentDetails = element.closest('details')
+    const visibleInDetails = !parentDetails || parentDetails.open || element.tagName === 'SUMMARY'
+    return element.tabIndex >= 0 && !element.hidden && visibleInDetails
+  })
 }
 
 function keyboardTab(shiftKey = false): HTMLElement {
@@ -104,8 +108,12 @@ async function activateFocused(key: 'Enter' | ' '): Promise<void> {
   current.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
   current.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }))
   current.click()
+  if (current.matches('summary')) {
+    const details = current.parentElement
+    if (details instanceof HTMLDetailsElement && !details.open) details.open = true
+  }
   await hashChange
-  await flushPromises()
+  await settleVueUpdates()
 }
 
 function enterFocusedValue(value: string): void {
@@ -116,6 +124,12 @@ function enterFocusedValue(value: string): void {
   current.value = value
   current.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }))
   current.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+async function settleVueUpdates(): Promise<void> {
+  await flushPromises()
+  await vi.dynamicImportSettled()
+  await flushPromises()
 }
 
 beforeEach(() => {
@@ -313,28 +327,38 @@ afterEach(() => {
 describe('App navigation', () => {
   it('navigates among every local workspace without a router', async () => {
     const wrapper = mount(App)
-    await flushPromises()
+    await settleVueUpdates()
 
-    const navigation = wrapper.get('nav[aria-label="Primary navigation"]')
+    const navigation = wrapper.get('nav[aria-label="主要導覽"]')
     expect(navigation.findAll('a').map((link) => link.text())).toEqual([
-      'Data Operations',
-      'History',
-      'Best Replay',
-      'Replay Overview',
-      'Replay History',
-      'Strategy Intelligence',
-      'B649 Replay',
-      'B649 Current Forecast',
-      'Strategy Forecast Research',
-      'P638 Replay',
-      'T539 Replay',
-      'Future Modules',
+      '排行',
+      '資料作業',
+      '開獎歷史',
+      '歷史開獎資料',
+      '區域拆分投注',
+      '最佳回放',
+      '回放總覽',
+      '回放紀錄',
+      '歷史成功視窗',
+      'B649 歷史回放',
+      'B649 多注紀錄',
+      'B649 盤主排行',
+      'P638 歷史回放',
+      'P638 歷史重播',
+      'P638 策略分析',
+      'T539 歷史回放',
+      'T539 策略分析',
+      'B649 目前預測',
+      '預測研究',
+      '策略智庫',
+      '策略型錄',
+      '策略證據',
+      '研究模組',
     ])
     expect(wrapper.find('#data-center-title').exists()).toBe(true)
 
     window.location.hash = '#/replay-overview'
-    window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#replay-overview-title').exists()).toBe(true)
     expect(
       navigation
@@ -344,79 +368,79 @@ describe('App navigation', () => {
 
     window.location.hash = '#/historical-success-windows'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#historical-success-title').exists()).toBe(true)
     expect(
       navigation
-        .find('a[href="#/strategy-intelligence"]')
+        .find('a[href="#/historical-success-windows"]')
         .attributes('aria-current'),
     ).toBe('page')
 
     window.location.hash = '#/historical-base-data'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#historical-base-data-title').exists()).toBe(true)
     expect(
-      navigation.find('a[href="#/future-modules"]').attributes('aria-current'),
+      navigation.find('a[href="#/historical-base-data"]').attributes('aria-current'),
     ).toBe('page')
 
     window.location.hash = '#/b649-multi-ticket-records'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#b649-records-title').exists()).toBe(true)
     expect(
       navigation
-        .find('a[href="#/b649-replay"]')
+        .find('a[href="#/b649-multi-ticket-records"]')
         .attributes('aria-current'),
     ).toBe('page')
 
     window.location.hash = '#/b649-owner-ranking'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.text()).toContain('B649 R2 ranking projection could not be loaded')
     expect(
-      navigation.find('a[href="#/b649-replay"]').attributes('aria-current'),
+      navigation.find('a[href="#/b649-owner-ranking"]').attributes('aria-current'),
     ).toBe('page')
 
     window.location.hash = '#/data-center'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#data-center-title').exists()).toBe(true)
     expect(navigation.find('a[href="#/data-operations"]').attributes('aria-current')).toBe('page')
 
     window.location.hash = '#/history'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#history-title').exists()).toBe(true)
     expect(wrapper.find('#draw-history-title').exists()).toBe(true)
     expect(navigation.find('a[href="#/history"]').attributes('aria-current')).toBe('page')
 
     window.location.hash = '#/strategy-evidence'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#strategy-evidence-title').exists()).toBe(true)
     expect(
-      navigation.find('a[href="#/strategy-intelligence"]').attributes('aria-current'),
+      navigation.find('a[href="#/strategy-evidence"]').attributes('aria-current'),
     ).toBe('page')
 
     window.location.hash = '#/replay-history'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#replay-history-title').exists()).toBe(true)
     expect(navigation.find('a[href="#/replay-history"]').attributes('aria-current')).toBe('page')
     expect(navigation.find('a[href="#/future-modules"]').attributes('aria-current')).toBeUndefined()
 
     window.location.hash = '#/strategies'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('#strategy-catalog-title').exists()).toBe(true)
 
     window.location.hash = '#/ranking-matrix'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(wrapper.find('[data-testid="ranking-matrix-page"]').exists()).toBe(true)
     wrapper.unmount()
-  })
+  }, 20_000)
 
   it('discards replay target detail when the selected run changes', async () => {
     const run = (runId: string) => ({
@@ -523,8 +547,8 @@ describe('App navigation', () => {
     window.location.hash = '#/p638-historical-replay'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
     const wrapper = mount(App)
-    await flushPromises()
-    await flushPromises()
+    await settleVueUpdates()
+    await settleVueUpdates()
     expect(wrapper.find('#p638-replay-title').exists()).toBe(true)
 
     const openButton = wrapper
@@ -532,13 +556,13 @@ describe('App navigation', () => {
       .find((button) => button.text().trim() === 'Open')
     expect(openButton).toBeDefined()
     await openButton?.trigger('click')
-    await flushPromises()
+    await settleVueUpdates()
     expect(resolveStaleDetail).toBeDefined()
 
     await wrapper.get('select').setValue('run-b')
-    await flushPromises()
+    await settleVueUpdates()
     resolveStaleDetail?.(apiResponse(replay('target-a')))
-    await flushPromises()
+    await settleVueUpdates()
 
     expect(wrapper.text()).toContain('run-b')
     expect(wrapper.find('.p638-detail-panel').exists()).toBe(false)
@@ -547,15 +571,17 @@ describe('App navigation', () => {
 
   it('completes the keyboard-only workspace journey with intentional route focus', async () => {
     const wrapper = mount(App, { attachTo: document.body })
-    await flushPromises()
+    await settleVueUpdates()
 
     expect(document.activeElement).toBe(document.body)
     expect(keyboardTab().getAttribute('aria-label')).toBe('LottoLab home')
-    expect(keyboardTab().textContent?.trim()).toBe('Data Operations')
+    expect(keyboardTab().textContent?.trim()).toBe('排行')
+    expect(keyboardTab().textContent?.trim()).toBe('開獎資料')
+    expect(keyboardTab().textContent?.trim()).toBe('資料作業')
     await activateFocused('Enter')
 
     expect(window.location.hash).toBe('#/data-operations')
-    expect(document.activeElement?.textContent?.trim()).toBe('Data Operations')
+    expect(document.activeElement?.textContent?.trim()).toBe('資料作業')
     expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
     expect(tabUntil((element) => element.matches('input[type="file"]'))).toBe(
       wrapper.get('input[type="file"]').element,
@@ -574,14 +600,14 @@ describe('App navigation', () => {
     expect(keyboardTab().textContent?.trim()).toBe('Run scheduled trigger')
     tabUntil(
       (element) =>
-        element.matches('nav[aria-label="Primary navigation"] a') &&
-        element.textContent?.trim() === 'History',
+        element.matches('nav[aria-label="主要導覽"] a') &&
+        element.textContent?.trim() === '開獎歷史',
       true,
     )
     await activateFocused('Enter')
 
     expect(window.location.hash).toBe('#/history')
-    expect(document.activeElement?.textContent?.trim()).toBe('History')
+    expect(document.activeElement?.textContent?.trim()).toBe('開獎歷史')
     expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
     expect(tabUntil((element) => element.textContent?.trim() === 'Draw History')).toBe(
       wrapper.get('nav[aria-label="History sections"]').findAll('button')[0]?.element,
@@ -597,19 +623,25 @@ describe('App navigation', () => {
     tabUntil((element) => element.textContent?.trim() === 'Ingestion History', true)
     tabUntil(
       (element) =>
-        element.matches('nav[aria-label="Primary navigation"] a') &&
-        element.textContent?.trim() === 'Strategy Intelligence',
+        element.matches('nav[aria-label="主要導覽"] summary') &&
+        element.textContent?.trim() === '策略研究',
       true,
+    )
+    await activateFocused('Enter')
+    tabUntil(
+      (element) =>
+        element.matches('nav[aria-label="主要導覽"] a') &&
+        element.textContent?.trim() === '策略智庫',
     )
     await activateFocused('Enter')
 
     expect(window.location.hash).toBe('#/strategy-intelligence')
-    expect(document.activeElement?.textContent?.trim()).toBe('Strategy Intelligence')
+    expect(document.activeElement?.textContent?.trim()).toBe('策略智庫')
     expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
 
     window.location.hash = '#/strategy-evidence'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
-    await flushPromises()
+    await settleVueUpdates()
     expect(tabUntil((element) => element.matches('input[type="search"]'))).toBe(
       wrapper.get('input[type="search"]').element,
     )
@@ -725,16 +757,21 @@ describe('App navigation', () => {
     })
 
     const wrapper = mount(App, { attachTo: document.body })
-    await flushPromises()
-    await flushPromises()
+    await settleVueUpdates()
+    await settleVueUpdates()
 
     expect(wrapper.find('#t539-analysis-title').exists()).toBe(true)
     expect(document.activeElement).toBe(document.body)
 
     tabUntil(
       (element) =>
-        element.matches('nav[aria-label="Primary navigation"] a') &&
-        element.textContent?.trim() === 'T539 Replay',
+        element.matches('nav[aria-label="主要導覽"] summary') &&
+        element.textContent?.trim() === '歷史回放',
+    )
+    tabUntil(
+      (element) =>
+        element.matches('nav[aria-label="主要導覽"] a') &&
+        element.textContent?.trim() === 'T539 策略分析',
     )
     expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -24,6 +25,7 @@ from lottolab.application.replay_strategy_inventory import (  # noqa: E402
 SCHEMA = "msa-outside-ranking-denominator/1"
 CONFIG = ROOT / "config" / "outside_denominator_classification.json"
 LIMITS = {"BIG_LOTTO": "115000011", "DAILY_539": "115000102", "POWER_LOTTO": "114000065"}
+END_DATES = {"BIG_LOTTO": "2026-02-06", "DAILY_539": "2026-04-25", "POWER_LOTTO": "2025-08-14"}
 
 
 def classify(item: Any, exceptions: dict[tuple[str, str, str], dict[str, str]]) -> tuple[str, str]:
@@ -99,10 +101,18 @@ def _rows_from_snapshot(
                 if not isinstance(row_value, dict):
                     continue
                 row = cast(dict[str, Any], row_value)
-                # A snapshot can contain rows from after its pinned selection endpoint.
+                # Snapshot rows may identify their endpoint by date or draw ID.
+                # Compare like with like; draw IDs are numeric, not lexicographic.
                 end_date = row.get("end_date")
-                if isinstance(end_date, str) and end_date > ceiling:
+                if isinstance(end_date, str) and end_date > END_DATES[lottery]:
                     continue
+                end_draw_id = row.get("end_draw_id")
+                if end_draw_id is not None:
+                    try:
+                        if int(str(end_draw_id)) > int(ceiling):
+                            continue
+                    except ValueError as exc:
+                        raise ValueError(f"invalid end_draw_id in {path}: {end_draw_id!r}") from exc
                 combined[lottery].append(row)
             hashes[lottery] = {
                 "path": str(path),
@@ -111,7 +121,36 @@ def _rows_from_snapshot(
     return combined, hashes
 
 
-def build(snapshot_paths: list[Path], fail_unexplained: bool = False) -> tuple[dict[str, Any], int]:
+def _database_periods(database: Path, inventory: Any) -> dict[tuple[str, str, str], int]:
+    """Count completed target periods from the backfill database, without writes."""
+    uri = f"file:{database.resolve().as_posix()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        result: dict[tuple[str, str, str], int] = {}
+        for item in inventory:
+            lottery = item.lottery_type.value
+            if lottery not in LIMITS:
+                continue
+            rows = connection.execute(
+                "SELECT target_draw_id FROM replay_backfill_cells "
+                "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? "
+                "AND execution_status='COMPLETE' AND target_draw_date<=?",
+                (lottery, item.strategy_id, item.strategy_version or "", END_DATES[lottery]),
+            )
+            draw_ids = {
+                str(row[0]) for row in rows if int(str(row[0])) <= int(LIMITS[lottery])
+            }
+            result[(lottery, item.strategy_id, item.strategy_version or "")] = len(draw_ids)
+        return result
+    finally:
+        connection.close()
+
+
+def build(
+    snapshot_paths: list[Path],
+    fail_unexplained: bool = False,
+    database: Path | None = None,
+) -> tuple[dict[str, Any], int]:
     rows_by_lottery, source_info = _rows_from_snapshot(snapshot_paths)
     snapshot: dict[str, Any] = {
         "rankings": {f"{lottery}/FULL": rows for lottery, rows in rows_by_lottery.items()}
@@ -147,6 +186,15 @@ def build(snapshot_paths: list[Path], fail_unexplained: bool = False) -> tuple[d
             row_lookup[(lottery, str(row.get("strategy_id")), str(row.get("strategy_version")))] = (
                 row
             )
+    outside_inventory = [
+        item
+        for item in inventory
+        if (item.lottery_type.value, item.strategy_id, item.strategy_version or "")
+        not in denominator
+    ]
+    database_periods = (
+        _database_periods(database, outside_inventory) if database is not None else {}
+    )
     for item in inventory:
         key = (item.lottery_type.value, item.strategy_id, item.strategy_version or "")
         if key in denominator:
@@ -154,6 +202,7 @@ def build(snapshot_paths: list[Path], fail_unexplained: bool = False) -> tuple[d
         category, reason = classify(item, exceptions)
         row = row_lookup.get(key)
         history = int(row.get("evaluated", 0)) if row else 0
+        db_history = database_periods.get(key)
         count = row.get("ticket_count") if row else item.native_ticket_count
         entry = {
             "lottery_type": key[0],
@@ -161,35 +210,41 @@ def build(snapshot_paths: list[Path], fail_unexplained: bool = False) -> tuple[d
             "strategy_version": key[2],
             "category": category,
             "reason": reason,
+            "disposition": str(exceptions.get(key, {}).get("disposition", "")).strip(),
             "source_kind": item.source_kind,
             "execution_capability": item.execution_capability.value,
             "replay_data_status": item.replay_data_status.value,
             "wrapper_callable": item.wrapper_callable,
             "history_periods": history if row else None,
+            "database_complete_periods": db_history,
             "ticket_count": count,
             "has_snapshot_result": row is not None,
             "rank": row.get("rank") if row else None,
         }
         categories[key[0]][category] += 1
         outside.append(entry)
-        if row is not None and row.get("rank") is None and history > 0:
+        complete_database_history = db_history is not None and db_history >= 750
+        if (row is not None and row.get("rank") is None and history > 0) or (
+            row is None and complete_database_history
+        ):
             complete = (
-                history >= 750
-                and row.get("missing", 0) == 0
-                and row.get("failed_count", 0) == 0
-                and row.get("unknown", 0) == 0
+                (history >= 750 and row is not None
+                 and row.get("missing", 0) == 0
+                 and row.get("failed_count", 0) == 0
+                 and row.get("unknown", 0) == 0)
+                or complete_database_history
             )
             full_unranked.append(
                 {
                     **entry,
-                    "successes": row.get("successes"),
-                    "evaluated": history,
-                    "rate": row.get("rate"),
-                    "exact_expectation": row.get("exact_expectation"),
+                    "successes": row.get("successes") if row else None,
+                    "evaluated": history if row else db_history,
+                    "rate": row.get("rate") if row else None,
+                    "exact_expectation": row.get("exact_expectation") if row else None,
                 }
             )
             control = category == "隨機對照"
-            if complete and is_unexplained_complete(history, control, reason):
+            if complete and is_unexplained_complete(max(history, db_history or 0), control, entry["disposition"]):
                 unexplained.append(entry)
         if category == "未分類":
             unexplained.append(entry)
@@ -203,7 +258,7 @@ def build(snapshot_paths: list[Path], fail_unexplained: bool = False) -> tuple[d
         "scope": {
             "ranking_snapshot_files": source_info,
             "draw_id_ceiling": LIMITS,
-            "database_period_lookup": "期數未查",
+            "database_period_lookup": str(database.resolve()) if database is not None else "期數未查",
         },
         "registered_count": len(inventory),
         "denominator_count": len(denominator),
@@ -237,6 +292,11 @@ def main() -> int:
         help="FULL ranking snapshot JSON; repeat per lottery",
     )
     parser.add_argument(
+        "--database",
+        type=Path,
+        help="optional replay-backfill SQLite database; opened read-only",
+    )
+    parser.add_argument(
         "--fail-unexplained-complete",
         action="store_true",
         help="fail on >=750-period complete non-control strategies without a reason",
@@ -246,7 +306,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        report, code = build(args.snapshot, args.fail_unexplained_complete)
+        report, code = build(args.snapshot, args.fail_unexplained_complete, args.database)
         rendered = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
         if args.output:
             args.output.write_text(rendered, encoding="utf-8")

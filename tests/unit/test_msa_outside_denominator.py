@@ -109,6 +109,7 @@ def test_fail_option_returns_nonzero_for_unexplained_750_period_row(
                         "strategy_version": "v1",
                         "category": "測試例外",
                         "reason": "",
+                "disposition": "",
                     }
                 ],
             }
@@ -132,3 +133,25 @@ def test_fail_option_returns_nonzero_for_unexplained_750_period_row(
     result, exit_code = report.build([snapshot_path], fail_unexplained=True)
     assert exit_code != 0
     assert result["unexplained_complete_noncontrol"][0]["strategy_id"] == "synthetic-long-run"
+
+
+def test_snapshot_filters_dates_by_date_and_keeps_numeric_early_draw_ids(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "rankings": {
+                    "BIG_LOTTO/FULL": [
+                        {"strategy_id": "before", "end_date": "2026-02-06"},
+                        {"strategy_id": "after", "end_date": "2026-02-07"},
+                        {"strategy_id": "old-id", "end_draw_id": "96000001"},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows, _ = report._rows_from_snapshot([snapshot])
+    assert [row["strategy_id"] for row in rows["BIG_LOTTO"]] == ["before", "old-id"]
+
+

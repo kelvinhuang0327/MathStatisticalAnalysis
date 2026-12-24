@@ -22,6 +22,7 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategyIdentityMapping,
     ReplayStrategyInventoryItem,
 )
+from lottolab.infrastructure.persistence import project_database_paths
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
     install_cell_lineage_schema,
@@ -374,6 +375,15 @@ def test_with_ranking_confirms_done_rates_and_downgrades_missing_rate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database, inventory = delivery_fixture
+
+    def no_cache_registry(_environment: object) -> dict[str, str]:
+        return {}
+
+    monkeypatch.setattr(
+        project_database_paths,
+        "project_database_environment",
+        no_cache_registry,
+    )
 
     def fake_ranking_rows(
         _database: Path, _lottery: str, _window: str

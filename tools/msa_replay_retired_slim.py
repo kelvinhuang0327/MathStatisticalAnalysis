@@ -24,6 +24,7 @@ CHILD_TABLES = (
     "replay_backfill_cell_lineage",
 )
 LINEAGE_TABLE = "replay_backfill_execution_lineage"
+RETIRED_EXECUTION_PREFIX = "retired-before-terminal:"
 
 
 def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
@@ -141,13 +142,16 @@ def lineage_states(
         if len(edges) != 1:
             continue
         prior, replacement = edges[0]
-        # Keep every version in a multi-edge chain. Only the single historical
-        # execution in a one-edge cohort can be retired from the database.
-        if (
-            len(roots) == 1
-            and (*cohort, prior) in activated
-            and (*cohort, replacement) in effective
-        ):
+        # Keep every version in a multi-edge chain. A normal edge must point to
+        # the effective execution. A retirement marker is the store's explicit
+        # record that this prior execution was retired before the active
+        # terminal; it is removable only when that terminal is effective.
+        marker = replacement == f"{RETIRED_EXECUTION_PREFIX}{prior}"
+        effective_terminal = any((*cohort, root) in effective for root in roots)
+        has_effective_replacement = (
+            effective_terminal if marker else (*cohort, replacement) in effective
+        )
+        if len(roots) == 1 and (*cohort, prior) not in effective and has_effective_replacement:
             candidates.add((*cohort, prior))
     return candidates, effective, superseded
 
@@ -165,6 +169,74 @@ def _rows(connection: sqlite3.Connection, table: str, cell_ids: list[str]) -> li
             )
         )
     return results
+
+
+def _row_content_expression(connection: sqlite3.Connection, table: str, alias: str) -> str:
+    columns = [
+        str(row[1]) for row in connection.execute(f"PRAGMA table_info({_quote_identifier(table)})")
+    ]
+    if not columns:
+        raise ValueError(f"table has no columns: {table}")
+    return " + ".join(
+        f"COALESCE(length(CAST({alias}.{_quote_identifier(column)} AS BLOB)),0)"
+        for column in columns
+    )
+
+
+def _selected_rows_and_content_bytes(
+    connection: sqlite3.Connection,
+    table: str,
+    cell_ids: list[str],
+) -> tuple[int, int]:
+    if not cell_ids:
+        return 0, 0
+    expression = _row_content_expression(connection, table, "t")
+    row_count = 0
+    content_bytes = 0
+    for offset in range(0, len(cell_ids), 500):
+        batch = cell_ids[offset : offset + 500]
+        marks = ",".join("?" for _ in batch)
+        count, size = connection.execute(
+            f"SELECT COUNT(*),COALESCE(SUM({expression}),0) "
+            f"FROM {_quote_identifier(table)} AS t WHERE cell_identity IN ({marks})",
+            batch,
+        ).fetchone()
+        row_count += int(count)
+        content_bytes += int(size)
+    return row_count, content_bytes
+
+
+def _deletion_footprint(
+    connection: sqlite3.Connection,
+    candidates: list[tuple[str, str, str, str]],
+    child_tables: tuple[str, ...],
+) -> tuple[int, int, int]:
+    """Return deleted row count, UTF-8/blob payload bytes, and deleted cell count."""
+    deleted_rows = 0
+    content_bytes = 0
+    deleted_cells = 0
+    for key in candidates:
+        cells = list(
+            connection.execute(
+                "SELECT * FROM replay_backfill_cells WHERE lottery_type=? AND strategy_id=? "
+                "AND strategy_version=? AND execution_version=? ORDER BY cell_identity",
+                key,
+            )
+        )
+        ids = [str(row[0]) for row in cells]
+        deleted_cells += len(cells)
+        deleted_rows += len(cells)
+        for row in cells:
+            content_bytes += sum(
+                len(value) if isinstance(value, bytes) else len(str(value).encode("utf-8"))
+                for value in row
+                if value is not None
+            )
+        for table in child_tables:
+            row_count, table_bytes = _selected_rows_and_content_bytes(connection, table, ids)
+            deleted_rows += row_count
+            content_bytes += table_bytes
+    return deleted_rows, content_bytes, deleted_cells
 
 
 def _row_digest(table: str, values: tuple[Any, ...]) -> str:
@@ -190,54 +262,61 @@ def _clone_apfs(source: Path, destination: Path) -> None:
 
 
 def inventory(database: Path, output: Path) -> None:
-    """Write one line per lottery/status with cells, tickets, and UTF-8 content bytes."""
+    """Write one line per lottery/status with versions, cells, tickets, and stored value bytes."""
     output = _require_scratch_output(output)
     connection = _connect(database, read_only=True)
     try:
         _candidates, effective, superseded = lineage_states(connection)
-        query = """
-            WITH cell_totals AS (
-                SELECT lottery_type,strategy_id,strategy_version,execution_version,
-                    COUNT(*) AS cell_count,
-                    SUM(length(CAST(payload_json AS BLOB))) AS payload_bytes
-                FROM replay_backfill_cells
-                GROUP BY lottery_type,strategy_id,strategy_version,execution_version
-            ), ticket_totals AS (
-                SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,
-                    COUNT(*) AS ticket_count,
-                    SUM(length(CAST(t.main_numbers_json AS BLOB)) +
-                        length(CAST(t.special_numbers_json AS BLOB))) AS ticket_bytes
-                FROM replay_backfill_tickets AS t
-                JOIN replay_backfill_cells AS c USING(cell_identity)
-                GROUP BY c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version
-            )
-            SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,
-                c.cell_count,c.payload_bytes,COALESCE(t.ticket_count,0),
-                COALESCE(t.ticket_bytes,0)
-            FROM cell_totals AS c
-            LEFT JOIN ticket_totals AS t USING
-                (lottery_type,strategy_id,strategy_version,execution_version)
-        """
+        child_tables = _cell_child_tables(connection)
+        cell_expression = _row_content_expression(connection, CELL_TABLE, "c")
+        query = (
+            "SELECT lottery_type,strategy_id,strategy_version,execution_version,COUNT(*),"
+            f"SUM({cell_expression}) FROM replay_backfill_cells AS c "
+            "GROUP BY lottery_type,strategy_id,strategy_version,execution_version"
+        )
         aggregates: dict[tuple[str, str], list[int]] = {}
         versions: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        execution_versions: dict[
+            tuple[str, str], set[tuple[str, str, str, str]]
+        ] = {}
         total_versions: set[tuple[str, str, str]] = set()
-        retired_versions = {
-            (*cohort, prior) for cohort, edges in superseded.items() for prior, _target in edges
-        }
+        total_execution_versions: set[tuple[str, str, str, str]] = set()
         active_methods = {
             (lottery, strategy) for lottery, strategy, _version, _execution in effective
         }
+        retired_versions = {
+            (*cohort, prior) for cohort, edges in superseded.items() for prior, _target in edges
+        }
+        execution_totals: dict[tuple[str, str, str, str], list[int]] = {}
         for (
             lottery,
             strategy,
             version,
             execution,
             count,
-            payload_bytes,
-            count_tickets,
-            ticket_bytes,
+            content_bytes,
         ) in connection.execute(query):
-            identity = (lottery, strategy, version, execution)
+            identity = (str(lottery), str(strategy), str(version), str(execution))
+            execution_totals[identity] = [int(count), 0, int(content_bytes or 0)]
+        for table in child_tables:
+            expression = _row_content_expression(connection, table, "t")
+            ticket_count_expression = "COUNT(*)" if table == "replay_backfill_tickets" else "0"
+            rows = connection.execute(
+                "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.execution_version,"
+                f"{ticket_count_expression},COALESCE(SUM({expression}),0) "
+                f"FROM {_quote_identifier(table)} AS t JOIN replay_backfill_cells AS c "
+                "USING(cell_identity) GROUP BY c.lottery_type,c.strategy_id,"
+                "c.strategy_version,c.execution_version"
+            )
+            for lottery, strategy, version, execution, ticket_count, content_bytes in rows:
+                totals = execution_totals[
+                    (str(lottery), str(strategy), str(version), str(execution))
+                ]
+                totals[1] += int(ticket_count)
+                totals[2] += int(content_bytes)
+        for identity, values_for_execution in execution_totals.items():
+            lottery, strategy, version, execution = identity
+            count, count_tickets, content_bytes = values_for_execution
             state = (
                 "retired"
                 if identity in retired_versions
@@ -247,13 +326,15 @@ def inventory(database: Path, output: Path) -> None:
                 if (lottery, strategy) in active_methods
                 else "unactivated_no_active_method"
             )
-            key = (str(lottery), state)
+            key = (lottery, state)
             versions.setdefault(key, set()).add((str(strategy), str(version)))
+            execution_versions.setdefault(key, set()).add(identity)
             total_versions.add((str(lottery), str(strategy), str(version)))
+            total_execution_versions.add(identity)
             values = aggregates.setdefault(key, [0, 0, 0, 0])
-            values[0] += int(count)
-            values[1] += int(count_tickets)
-            values[2] += int(payload_bytes or 0) + int(ticket_bytes or 0)
+            values[0] += count
+            values[1] += count_tickets
+            values[2] += content_bytes
             values[3] += 1
         output.parent.mkdir(parents=True, exist_ok=True)
         temporary = output.with_name(f".{output.name}.partial")
@@ -263,7 +344,8 @@ def inventory(database: Path, output: Path) -> None:
                 (
                     "lottery_type",
                     "lineage_state",
-                    "version_count",
+                    "strategy_version_count",
+                    "execution_version_count",
                     "cell_count",
                     "ticket_count",
                     "content_bytes",
@@ -275,6 +357,7 @@ def inventory(database: Path, output: Path) -> None:
                         lottery,
                         state,
                         len(versions[(lottery, state)]),
+                        len(execution_versions[(lottery, state)]),
                         values[0],
                         values[1],
                         values[2],
@@ -285,12 +368,13 @@ def inventory(database: Path, output: Path) -> None:
                     "TOTAL",
                     "all_classified",
                     len(total_versions),
+                    len(total_execution_versions),
                     sum(values[0] for values in aggregates.values()),
                     sum(values[1] for values in aggregates.values()),
                     sum(values[2] for values in aggregates.values()),
                 )
             )
-            writer.writerow(("TOTAL", "unclassified", 0, 0, 0, 0))
+            writer.writerow(("TOTAL", "unclassified", 0, 0, 0, 0, 0))
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, output)
@@ -334,7 +418,13 @@ def _archive_execution(
     }
 
 
-def slim(database: Path, output: Path, lottery: str | None) -> None:
+def slim(
+    database: Path,
+    output: Path,
+    lottery: str | None,
+    *,
+    vacuum: bool = False,
+) -> None:
     """Clone a read-only APFS source, archive removable rows, then publish atomically."""
     if sys.platform != "darwin":
         raise RuntimeError("slim requires APFS clonefile support")
@@ -348,11 +438,54 @@ def slim(database: Path, output: Path, lottery: str | None) -> None:
     bundle.mkdir()
     try:
         source_path = database.resolve(strict=True)
-        minimum_free = source_path.stat().st_size + 2 * 1024**3
+        source = _connect(source_path, read_only=True)
+        try:
+            candidates, _effective, _superseded = lineage_states(source)
+            candidates_with_cells = {
+                key for key in candidates if lottery is None or key[0] == lottery
+            }
+            candidates = {
+                key
+                for key in candidates_with_cells
+                if source.execute(
+                    "SELECT 1 FROM replay_backfill_cells WHERE lottery_type=? "
+                    "AND strategy_id=? AND strategy_version=? AND execution_version=? LIMIT 1",
+                    key,
+                ).fetchone()
+                is not None
+            }
+            child_tables = _cell_child_tables(source)
+            deleted_rows, content_bytes, deleted_cells = _deletion_footprint(
+                source, sorted(candidates), child_tables
+            )
+            page_size = int(source.execute("PRAGMA page_size").fetchone()[0])
+        finally:
+            source.close()
+        mib = 1024**2
+        gib = 1024**3
+        # A byte of stored content may be archived and may dirty a COW page;
+        # reserve one page per deleted row plus a fixed 64 MiB index/metadata margin.
+        delete_bytes = 2 * content_bytes + deleted_rows * page_size + 64 * mib
+        vacuum_bytes = source_path.stat().st_size + 2 * gib if vacuum else 0
+        minimum_free = delete_bytes + vacuum_bytes
         free_bytes = shutil.disk_usage(output.parent).free
+        print(
+            "SPACE_PREFLIGHT_ALGORITHM=2*deleted_row_value_bytes "
+            "+ deleted_row_count*page_size + 64MiB; "
+            "--vacuum adds source_file_bytes + 2GiB"
+        )
+        print(
+            f"SPACE_PREFLIGHT_DELETED_CELLS={deleted_cells} DELETED_ROWS={deleted_rows} "
+            f"ROW_VALUE_BYTES={content_bytes} PAGE_SIZE={page_size}"
+        )
+        print(
+            f"SPACE_PREFLIGHT_REQUIRED_BYTES={minimum_free} AVAILABLE_BYTES={free_bytes} "
+            f"VACUUM={vacuum}"
+        )
         if free_bytes < minimum_free:
             raise OSError(
-                f"VACUUM needs at least {minimum_free} free bytes; only {free_bytes} are available"
+                f"space preflight needs {minimum_free} bytes for selected deletions; "
+                f"only {free_bytes} are available"
             )
         _clone_apfs(source_path, temporary_db)
         os.chmod(temporary_db, 0o644)
@@ -398,10 +531,15 @@ def slim(database: Path, output: Path, lottery: str | None) -> None:
                         batch,
                     )
                 connection.commit()
-            # Rebuild page maps so deleted cells reduce the published file size.
-            connection.execute("VACUUM")
+            if vacuum:
+                connection.execute("VACUUM")
             if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                 raise RuntimeError("slim database integrity check failed")
+            page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            freelist_bytes = (
+                int(connection.execute("PRAGMA freelist_count").fetchone()[0]) * page_size
+            )
+            output_bytes = temporary_db.stat().st_size
         finally:
             connection.close()
         manifest_path = bundle / "manifest.json"
@@ -409,6 +547,10 @@ def slim(database: Path, output: Path, lottery: str | None) -> None:
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         os.replace(staging_dir, output)
+        print(
+            f"SLIMMED_EXECUTIONS={len(candidates)} SLIMMED_CELLS={deleted_cells} "
+            f"OUTPUT_BYTES={output_bytes} FREELIST_BYTES={freelist_bytes} VACUUM={vacuum}"
+        )
     except BaseException:
         temporary_db.unlink(missing_ok=True)
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -471,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     p_slim.add_argument("database", type=Path)
     p_slim.add_argument("--output", type=Path, required=True)
     p_slim.add_argument("--lottery")
+    p_slim.add_argument("--vacuum", action="store_true")
     p_restore = subparsers.add_parser("restore")
     p_restore.add_argument("database", type=Path)
     p_restore.add_argument("bundle", type=Path)
@@ -483,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "inventory":
             inventory(args.database, args.output)
         elif args.action == "slim":
-            slim(args.database, args.output, args.lottery)
+            slim(args.database, args.output, args.lottery, vacuum=args.vacuum)
         else:
             count = restore(
                 args.database,

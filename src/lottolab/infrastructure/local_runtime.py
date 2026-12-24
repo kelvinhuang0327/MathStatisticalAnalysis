@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from lottolab.application.local_runtime import (
+    B649_GOALC_HEALTH_PATH_ENV,
     BACKEND_PORT,
     FRONTEND_PORT,
     HEALTH_PATH,
@@ -45,6 +46,7 @@ from lottolab.application.local_runtime import (
     RuntimeStatusKind,
     ServiceRole,
     SmokeReport,
+    default_b649_goalc_health_path,
     validate_frontend_document,
     validate_git_object_id,
     validate_health_payload,
@@ -70,6 +72,20 @@ class RuntimeDependencies:
     uv: str
     node: str
     lsof: str
+
+
+def build_service_environment(repository_root: Path, role: ServiceRole) -> dict[str, str]:
+    """Build a service environment with startup-only B649 health defaults."""
+
+    environment = os.environ.copy()
+    environment["UV_NO_SYNC"] = "1"
+    environment["NO_COLOR"] = "1"
+    if role is ServiceRole.BACKEND:
+        environment.setdefault(
+            B649_GOALC_HEALTH_PATH_ENV,
+            str(default_b649_goalc_health_path(repository_root)),
+        )
+    return environment
 
 
 @dataclass(frozen=True)
@@ -648,9 +664,7 @@ class LocalRuntimeSupervisor:
             source_commit=source_commit,
             child_command=child_command,
         )
-        environment = os.environ.copy()
-        environment["UV_NO_SYNC"] = "1"
-        environment["NO_COLOR"] = "1"
+        environment = build_service_environment(self.policy.repository_root, role)
         log_path = self.policy.log_path(role)
         with self.store.open_fresh_log(role) as log:
             process = subprocess.Popen(

@@ -791,7 +791,10 @@ def _write_check_activity(root: Path, code: str, now: dt.datetime) -> None:
 
 
 def _claim_activity_basis(
-    claim_path: Path, current_root: Path, now: dt.datetime
+    claim_path: Path,
+    current_root: Path,
+    now: dt.datetime,
+    wake_time: dt.datetime | None = None,
 ) -> tuple[str, Path | None]:
     try:
         owner = msa_run_guard._read_owner(claim_path)  # pyright: ignore[reportPrivateUsage]
@@ -800,6 +803,7 @@ def _claim_activity_basis(
         latest = msa_run_guard._owner_created_epoch(  # pyright: ignore[reportPrivateUsage]
             owner, claim_path
         )
+        wake_epoch = wake_time.timestamp() if wake_time is not None else None
         output_path = msa_run_guard._output_path_for_owner(  # pyright: ignore[reportPrivateUsage]
             owner, current_root
         )
@@ -811,7 +815,8 @@ def _claim_activity_basis(
                 return "RECENT", claim_path
             if output_time is not None:
                 latest = max(latest, output_time)
-        if now.timestamp() - latest < IDLE_TIMEOUT_MINUTES * 60:
+        activity_epoch = max(latest, wake_epoch) if wake_epoch is not None else latest
+        if now.timestamp() - activity_epoch < IDLE_TIMEOUT_MINUTES * 60:
             return "RECENT", claim_path
 
         branch = owner.get("branch")
@@ -821,9 +826,14 @@ def _claim_activity_basis(
             worktree_time = msa_run_guard._worktree_activity(  # pyright: ignore[reportPrivateUsage]
                 branch, now.timestamp()
             )
+            effective_worktree_time = (
+                max(worktree_time, wake_epoch)
+                if worktree_time is not None and wake_epoch is not None
+                else worktree_time
+            )
             if (
-                worktree_time is not None
-                and now.timestamp() - worktree_time < IDLE_TIMEOUT_MINUTES * 60
+                effective_worktree_time is not None
+                and now.timestamp() - effective_worktree_time < IDLE_TIMEOUT_MINUTES * 60
             ):
                 return "RECENT", claim_path
     except (OSError, RuntimeError, ValueError, OverflowError):
@@ -836,6 +846,7 @@ def _lease_participation(
     now: dt.datetime,
     root: Path,
     snapshot: GuardSnapshot,
+    wake_time: dt.datetime | None = None,
 ) -> LeaseParticipation:
     legacy_state = _state(lease, now)
     if legacy_state == "EXPIRED":
@@ -870,8 +881,13 @@ def _lease_participation(
     checked_at, check_error = _read_check_activity(root, code)
     if check_error:
         return LeaseParticipation(True, "CHECK_RECORD_UNREADABLE", legacy_state)
-    if checked_at is not None and now - checked_at < dt.timedelta(minutes=IDLE_TIMEOUT_MINUTES):
-        return LeaseParticipation(True, "RECENT_CHECK", "ACTIVE")
+    if checked_at is not None:
+        latest_check = max(
+            checked_at.timestamp(),
+            wake_time.timestamp() if wake_time is not None else checked_at.timestamp(),
+        )
+        if now.timestamp() - latest_check < IDLE_TIMEOUT_MINUTES * 60:
+            return LeaseParticipation(True, "RECENT_CHECK", "ACTIVE")
     if lease["pid"] is not None and legacy_state == "ACTIVE":
         return LeaseParticipation(True, "PID_ALIVE", "ACTIVE")
     if not claim_paths:
@@ -881,7 +897,9 @@ def _lease_participation(
 
     active_evidence: Path | None = None
     for claim_path in claim_paths:
-        activity, evidence = _claim_activity_basis(claim_path, snapshot.current_root, now)
+        activity, evidence = _claim_activity_basis(
+            claim_path, snapshot.current_root, now, wake_time
+        )
         if activity == "UNKNOWN":
             return LeaseParticipation(True, "GUARD_ACTIVITY_UNKNOWN", "ACTIVE", evidence)
         if activity == "RECENT":
@@ -894,12 +912,17 @@ def _lease_participation(
 
 
 def _lease_states(
-    leases: list[Lease], now: dt.datetime, root: Path
+    leases: list[Lease],
+    now: dt.datetime,
+    root: Path,
+    wake_time: dt.datetime | None = None,
 ) -> list[tuple[Lease, LeaseParticipation]]:
     if not leases:
         return []
     snapshot = _guard_snapshot(now)
-    return [(lease, _lease_participation(lease, now, root, snapshot)) for lease in leases]
+    return [
+        (lease, _lease_participation(lease, now, root, snapshot, wake_time)) for lease in leases
+    ]
 
 
 def _print_ignored(
@@ -953,7 +976,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "preview":
             leases = _read_preview_snapshot(root)
             now = _now_taipei()
-            states = _lease_states(leases, now, root)
+            wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
+            states = _lease_states(leases, now, root, wake_time)
             duplicate = any(lease["code"] == args.code for lease in leases)
             active = [lease for lease, state in states if state.counted]
             usage_by_lease = {
@@ -1004,8 +1028,9 @@ def main(argv: list[str] | None = None) -> int:
 
             leases = _read_leases(root)
             now = _now_taipei()
+            wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
             if args.command == "status":
-                states = _lease_states(leases, now, root)
+                states = _lease_states(leases, now, root, wake_time)
                 for lease, participation in states:
                     state = (
                         participation.state
@@ -1032,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
                 if target is None:
                     print(f"NOT_FOUND {args.code}")
                     return 2
-                before_states = _lease_states(leases, now, root)
+                before_states = _lease_states(leases, now, root, wake_time)
                 before_participation = next(
                     participation
                     for lease, participation in before_states
@@ -1050,7 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
                         _write_check_activity(root, args.code, now)
                     except OSError as exc:
                         heartbeat_error = exc
-                states = _lease_states(leases, now, root)
+                states = _lease_states(leases, now, root, wake_time)
                 if heartbeat_error is not None:
                     states = [
                         (
@@ -1128,7 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
                 return _APFS_CLONE_EXIT
-            states = _lease_states(leases, now, root)
+            states = _lease_states(leases, now, root, wake_time)
             active = [lease for lease, state in states if state.counted]
             decision = _reservation_decision(
                 active, _read_available_bytes(), args.need_gib, args.max_heavy

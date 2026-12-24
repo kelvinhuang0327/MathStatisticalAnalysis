@@ -365,7 +365,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(wrapper.get('[data-testid="backfill-catalog-scope"]').text()).toContain('latest-run')
     expect(catalogCells(0)[3]).toContain('有歷史資料')
     expect(catalogCells(0)[3]).not.toContain('無歷史資料')
-    expect(catalogCells(0)[5]).toBe('已保存預測 7 筆')
+    expect(catalogCells(0)[5]).toContain('已保存預測 7 筆')
+    expect(catalogCells(0)[5]).toContain('執行狀態期數：尚未計算')
     expect(catalogCells(1)[3]).toBe('本 Run 的歷史狀態待確認')
     expect(catalogCells(1)[5]).toBe('API未提供')
 
@@ -596,9 +597,11 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
         .map((td) => td.text().trim())
 
     expect(rowCells(0)[3]).toContain('無歷史資料')
-    expect(rowCells(0)[5]).toBe('已保存預測 0 筆')
+    expect(rowCells(0)[5]).toContain('已保存預測 0 筆')
+    expect(rowCells(0)[5]).toContain('執行狀態期數：尚未計算')
     expect(rowCells(1)[3]).toContain('有歷史資料')
-    expect(rowCells(1)[5]).toBe('已保存預測 4 筆')
+    expect(rowCells(1)[5]).toContain('已保存預測 4 筆')
+    expect(rowCells(1)[5]).toContain('執行狀態期數：尚未計算')
 
     await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-unselected-a')
     await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
@@ -620,7 +623,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(wrapper.get('[data-testid="selected-exact-run-primary-count"]').text()).not.toContain('0')
     expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('次要資訊')
     expect(wrapper.get('[data-testid="selected-exact-run-legacy-count"]').text()).toContain('歷史資料 0 筆')
-    expect(rowCells(1)[5]).toBe('已保存預測 4 筆')
+    expect(rowCells(1)[5]).toContain('已保存預測 4 筆')
+    expect(rowCells(1)[5]).toContain('執行狀態期數：尚未計算')
     wrapper.unmount()
   })
 
@@ -767,7 +771,11 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
               ...(options.historyStatus ? {
                 history_run_id: runId,
                 history_status: options.historyStatus,
-                history_counts: { saved_prediction_cell_count: options.savedCount ?? 0 },
+                history_counts: {
+                  persisted_cell_count: options.savedCount ?? 0,
+                  saved_prediction_cell_count: options.savedCount ?? 0,
+                  execution_status_counts: { COMPLETE: options.savedCount ?? 0 },
+                },
               } : {}),
             })]),
             history_scope: { runs: { BIG_LOTTO: { run_id: runId } } },
@@ -847,6 +855,7 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
       .find('tbody tr')
     expect(row3.text()).toContain('已保存預測 5 筆')
+    expect(row3.text()).toContain('執行狀態期數：有票 5 期')
     expect(row3.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：5')
     expect(row3.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：UNVERIFIED')
     expect(row3.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
@@ -1003,7 +1012,7 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     await flushPromises()
     expect(fallback.text()).toContain('API total: 1,234')
     expect(fallback.text()).toContain('來源標記：VERIFIED')
-    expect(fallback.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+    expect(fallback.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
 
     // Load more strategies to bring row #101 into table; overlay moves into row cell without duplicating button
     await wrapper.findAll('button').find((b) => b.text().trim() === 'Load more strategies')!.trigger('click')
@@ -1020,7 +1029,7 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(overlayCell.text()).toContain('已取得這個 Run×版本的歷史')
     expect(targetRow.get('[data-testid="selected-exact-run-primary-count"]').text()).toContain('API total：1,234')
     expect(targetRow.get('[data-testid="selected-exact-run-primary-provenance"]').text()).toContain('來源標記（API 回傳樣本）：VERIFIED')
-    expect(overlayCell.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+    expect(overlayCell.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

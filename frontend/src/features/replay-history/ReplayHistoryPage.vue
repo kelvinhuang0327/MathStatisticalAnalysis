@@ -63,6 +63,7 @@ import {
   assessReplayScoreTrust,
   type ReplayScoreTrustAssessment,
 } from './replayScoreTrust'
+import { historyCountsContradiction, historyStatusCountsLabel, unlistedHistoryCount, type HistoryCounts } from './historyCounts'
 
 function lotteryLabel(value: string): string {
   return lotteryTypeDisplayLabel(value as LotteryType)
@@ -288,7 +289,7 @@ interface ReplayStrategyCatalogRow {
   execution_capability: string
   historical_data_count: number | null
   historical_execution_count: number | null
-  replay_history: { status: string; savedPredictionCount: number | null } | null
+  replay_history: { status: string; savedPredictionCount: number | null; counts: HistoryCounts } | null
   reconstruction_reason: string
   from_inventory: boolean
 }
@@ -462,6 +463,12 @@ function backfillStrategyRow(strategy: ReplayBackfillStrategyItem, runId: string
       status,
       savedPredictionCount: typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
         ? count : null,
+      counts: {
+        persistedCellCount: typeof strategy.history_counts?.persisted_cell_count === 'number' && Number.isSafeInteger(strategy.history_counts.persisted_cell_count)
+          ? strategy.history_counts.persisted_cell_count : null,
+        savedPredictionCellCount: typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null,
+        executionStatusCounts: strategy.history_counts?.execution_status_counts ?? null,
+      },
     } : null,
     reconstruction_reason: '',
     from_inventory: false,
@@ -775,37 +782,10 @@ function exactRunHistoryContradiction(
   }
   const exactTotal = overlay.totalCount
   const scoped = strategy.replay_history
-  const conflicts: string[] = []
-
-  if (exactTotal > 0) {
-    if (scoped && ['NO_HISTORY', 'NOT_SELECTED_IN_RUN', 'MISSING', 'FAILED', 'ARTIFACT_ONLY'].includes(scoped.status)) {
-      conflicts.push(`Replay API 狀態「${replayHistoryLabel(scoped.status)}」`)
-    }
-    if (scoped && scoped.savedPredictionCount !== null && scoped.savedPredictionCount !== exactTotal) {
-      conflicts.push(`既有已保存預測 ${scoped.savedPredictionCount.toLocaleString('zh-TW')} 筆`)
-    }
-    if (['NO_HISTORY', 'CODE_ONLY', 'ARTIFACT_ONLY', 'REJECTED'].includes(strategy.data_status)) {
-      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」`)
-    } else if (strategy.data_status === 'HISTORY_UNCONFIRMED' && strategy.historical_data_count === 0) {
-      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」（歷史筆數 ${strategy.historical_data_count}）`)
-    }
-    if (strategy.available_target_count === 0) {
-      conflicts.push('Available periods = 0')
-    }
-  } else {
-    if (scoped?.status === 'HAS_HISTORY') {
-      conflicts.push(`Replay API 狀態「${replayHistoryLabel(scoped.status)}」`)
-    }
-    if (scoped && scoped.savedPredictionCount !== null && scoped.savedPredictionCount > 0) {
-      conflicts.push(`既有已保存預測 ${scoped.savedPredictionCount.toLocaleString('zh-TW')} 筆`)
-    }
-    if (strategy.data_status === 'HAS_HISTORY' && (!scoped || scoped.status === 'HAS_HISTORY')) {
-      conflicts.push(`Inventory／策略清單「${dataStatusLabel(strategy.data_status)}」`)
-    }
-  }
-
-  if (!conflicts.length) return null
-  return `狀態矛盾：既有標示（${conflicts.join('；')}）與 exact Run×版本 predictions API（${exactTotal.toLocaleString('zh-TW')} 筆）不一致，兩者並列保留。`
+  const conflict = historyCountsContradiction(scoped?.counts ?? null, exactTotal, scoped?.status ?? null)
+  if (conflict) return `${conflict}（exact Run×版本 predictions API：${exactTotal.toLocaleString('zh-TW')} 期）。`
+  const unlisted = unlistedHistoryCount(scoped?.counts ?? null, exactTotal)
+  return unlisted > 0 ? `另有 ${unlisted.toLocaleString('zh-TW')} 期不在清單統計範圍。` : null
 }
 
 async function loadSelectedRunHistory(identity: ExactRunHistoryIdentity): Promise<void> {
@@ -2655,12 +2635,14 @@ function predictedNumbers(value: number[] | null | undefined): string {
                       <template v-if="strategy.replay_history">
                         · 策略清單 API 已保存預測 {{ strategy.replay_history.savedPredictionCount === null
                           ? 'API未提供' : strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW') }} 筆
+                        <br />執行狀態期數：{{ historyStatusCountsLabel(strategy.replay_history.counts) }}
                       </template>
                     </p>
                   </template>
                   <template v-else-if="strategy.replay_history">
                     {{ strategy.replay_history.savedPredictionCount === null
                       ? 'API未提供' : `已保存預測 ${strategy.replay_history.savedPredictionCount.toLocaleString('zh-TW')} 筆` }}
+                    <p class="replay-backfill-reason">執行狀態期數：{{ historyStatusCountsLabel(strategy.replay_history.counts) }}</p>
                   </template>
                   <template v-else-if="needsRunHistory(strategy)">API未提供</template>
                   <template v-else>

@@ -674,7 +674,11 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
 ) -> None:
     target, source = _world(tmp_path, monkeypatch)
     free = 10 * 1024**3
-    monkeypatch.setattr(merge_module.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
+
+    def disk_usage(_path: object) -> SimpleNamespace:
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(merge_module.shutil, "disk_usage", disk_usage)
     monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
     leases = tmp_path / ".task-data" / "_scratch" / "space-leases"
     before = target.read_bytes()

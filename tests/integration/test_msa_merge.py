@@ -1612,7 +1612,11 @@ _SPACE_GIB = 1024**3
 def _space_world(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> Callable[[], None]:
     """10 GiB free; the returned call adds another task's 9 GiB reservation."""
     free = 10 * _SPACE_GIB
-    monkeypatch.setattr(merge.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
+
+    def disk_usage(_path: object) -> SimpleNamespace:
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(merge.shutil, "disk_usage", disk_usage)
     monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
     root = case.root / ".task-data" / "_scratch" / "space-leases"
 

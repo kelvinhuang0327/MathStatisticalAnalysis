@@ -37,10 +37,14 @@
       "baseline_probability": "49690339/85900584",
       "new_probability": "49690339/85900584",
       "gain_percentage_points": 0.0,
-      "cpu_seconds": 0.0,
+      "cpu_seconds": 120.0,
       "extension_rounds": 0,
-      "seeds": [],
-      "status": "NOT_SEARCHED"
+      "seeds": [
+        20263524,
+        20263525,
+        20263526
+      ],
+      "status": "NO_IMPROVEMENT"
     },
     "24": {
       "baseline_losing_7sets": 34591272,
@@ -48,10 +52,14 @@
       "baseline_probability": "2137888/3579191",
       "new_probability": "2137888/3579191",
       "gain_percentage_points": 0.0,
-      "cpu_seconds": 0.0,
+      "cpu_seconds": 120.0,
       "extension_rounds": 0,
-      "seeds": [],
-      "status": "NOT_SEARCHED"
+      "seeds": [
+        20263624,
+        20263625,
+        20263626
+      ],
+      "status": "NO_IMPROVEMENT"
     },
     "25": {
       "baseline_losing_7sets": 33120433,
@@ -59,10 +67,14 @@
       "baseline_probability": "52780151/85900584",
       "new_probability": "52780151/85900584",
       "gain_percentage_points": 0.0,
-      "cpu_seconds": 0.0,
+      "cpu_seconds": 120.0,
       "extension_rounds": 0,
-      "seeds": [],
-      "status": "NOT_SEARCHED"
+      "seeds": [
+        20263724,
+        20263725,
+        20263726
+      ],
+      "status": "NO_IMPROVEMENT"
     },
     "26": {
       "baseline_losing_7sets": 31785651,
@@ -70,21 +82,29 @@
       "baseline_probability": "18038311/28633528",
       "new_probability": "18038311/28633528",
       "gain_percentage_points": 0.0,
-      "cpu_seconds": 0.0,
+      "cpu_seconds": 120.0,
       "extension_rounds": 0,
-      "seeds": [],
-      "status": "NOT_SEARCHED"
+      "seeds": [
+        20263824,
+        20263825,
+        20263826
+      ],
+      "status": "NO_IMPROVEMENT"
     },
     "27": {
       "baseline_losing_7sets": 30494393,
-      "new_losing_7sets": 30494393,
+      "new_losing_7sets": 30489451,
       "baseline_probability": "55406191/85900584",
-      "new_probability": "55406191/85900584",
-      "gain_percentage_points": 0.0,
-      "cpu_seconds": 0.0,
+      "new_probability": "1288631/1997688",
+      "gain_percentage_points": 0.00575316,
+      "cpu_seconds": 120.0,
       "extension_rounds": 0,
-      "seeds": [],
-      "status": "NOT_SEARCHED"
+      "seeds": [
+        20263924,
+        20263925,
+        20263926
+      ],
+      "status": "IMPROVED"
     },
     "28": {
       "baseline_losing_7sets": 29143786,
@@ -673,6 +693,267 @@
           "new_losing_outcomes": 37855016,
           "sample_outcomes": 4194304,
           "evaluations": 51328
+        }
+      ]
+    },
+    "27": {
+      "tickets": [
+        [
+          1,
+          5,
+          9,
+          22,
+          26,
+          43
+        ],
+        [
+          1,
+          6,
+          11,
+          21,
+          35,
+          44
+        ],
+        [
+          1,
+          7,
+          10,
+          14,
+          20,
+          47
+        ],
+        [
+          2,
+          17,
+          20,
+          26,
+          34,
+          41
+        ],
+        [
+          2,
+          7,
+          9,
+          21,
+          24,
+          28
+        ],
+        [
+          2,
+          10,
+          29,
+          43,
+          44,
+          46
+        ],
+        [
+          3,
+          4,
+          9,
+          11,
+          14,
+          29
+        ],
+        [
+          3,
+          5,
+          10,
+          17,
+          28,
+          35
+        ],
+        [
+          3,
+          16,
+          20,
+          21,
+          22,
+          46
+        ],
+        [
+          4,
+          8,
+          12,
+          15,
+          19,
+          32
+        ],
+        [
+          4,
+          23,
+          30,
+          31,
+          33,
+          37
+        ],
+        [
+          5,
+          16,
+          24,
+          34,
+          44,
+          47
+        ],
+        [
+          6,
+          8,
+          18,
+          23,
+          25,
+          38
+        ],
+        [
+          6,
+          15,
+          29,
+          33,
+          36,
+          39
+        ],
+        [
+          16,
+          19,
+          35,
+          42,
+          43,
+          49
+        ],
+        [
+          8,
+          13,
+          37,
+          39,
+          41,
+          48
+        ],
+        [
+          11,
+          26,
+          28,
+          46,
+          47,
+          49
+        ],
+        [
+          12,
+          13,
+          27,
+          33,
+          34,
+          38
+        ],
+        [
+          7,
+          12,
+          18,
+          31,
+          36,
+          48
+        ],
+        [
+          12,
+          24,
+          25,
+          37,
+          40,
+          42
+        ],
+        [
+          13,
+          23,
+          32,
+          36,
+          40,
+          45
+        ],
+        [
+          14,
+          15,
+          30,
+          38,
+          40,
+          48
+        ],
+        [
+          15,
+          18,
+          27,
+          37,
+          45,
+          49
+        ],
+        [
+          19,
+          22,
+          31,
+          38,
+          39,
+          45
+        ],
+        [
+          17,
+          25,
+          32,
+          33,
+          48,
+          49
+        ],
+        [
+          18,
+          30,
+          32,
+          34,
+          39,
+          42
+        ],
+        [
+          19,
+          25,
+          27,
+          30,
+          36,
+          41
+        ]
+      ],
+      "losing_outcomes": 213426157,
+      "winning_outcomes": 387877931,
+      "seven_set_losing_outcomes": 30489451,
+      "probability": "1288631/1997688",
+      "status": "IMPROVED",
+      "proven_optimal": false,
+      "total_cpu_seconds": 120,
+      "seeds": [
+        20263924,
+        20263925,
+        20263926
+      ],
+      "runs": [
+        {
+          "seed": 20263924,
+          "cpu_seconds": 40.0,
+          "start": "catalog-current-best",
+          "old_losing_outcomes": 30494393,
+          "new_losing_outcomes": 30499630,
+          "sample_outcomes": 4194304,
+          "evaluations": 10000
+        },
+        {
+          "seed": 20263925,
+          "cpu_seconds": 40.0,
+          "start": "adjacent-k26",
+          "old_losing_outcomes": 30834022,
+          "new_losing_outcomes": 30509469,
+          "sample_outcomes": 4194304,
+          "evaluations": 8544
+        },
+        {
+          "seed": 20263926,
+          "cpu_seconds": 40.0,
+          "start": "adjacent-k28",
+          "old_losing_outcomes": 30553407,
+          "new_losing_outcomes": 30489451,
+          "sample_outcomes": 4194304,
+          "evaluations": 7048
         }
       ]
     },

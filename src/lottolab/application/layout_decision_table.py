@@ -78,7 +78,7 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         24: ("searched_exchange_r2", 359165184),
         25: ("searched_exchange_r2", 369461057),
         26: ("searched_exchange_r2", 378804531),
-        27: ("searched_exchange_r2", 387843337),
+        27: ("search-r3", 387877931),
         28: ("searched_exchange_r2", 397297586),
         29: ("searched_exchange_r2", 406290185),
         30: ("searched_exchange_r2", 415226448),

@@ -67,6 +67,9 @@ _SCHEMA_ONLY = frozenset(
 )
 
 _GUARDED_LOADERS: dict[str, str] = {
+    "lottolab.application.holdout.forward_export_draws": (
+        "test_forward_export_draw_loader_refuses_reserved_ids_before_sql"
+    ),
     "lottolab.application.live_forecast_settlement": (
         "test_live_forecast_settlement_refuses_reserved_targets"
     ),
@@ -198,6 +201,7 @@ _ALLOWED_ENTRIES: dict[str, str] = {
     "tools/t539_forward_auto_cycle_adapter.py": _FORWARD,
     "tools/auto_cycle.py": _FORWARD,
     "tools/msa_forward_issue.py": _FORWARD,
+    "tools/msa_frozen_candidates_forward.py": _FORWARD,
     "tools/t539_p638_stage_c_prediction_seal.py": _FORWARD,
     "src/lottolab/interfaces/cli/pre_outcome_target.py": _FORWARD,
     "tools/msa_regen_snapshots.py": (

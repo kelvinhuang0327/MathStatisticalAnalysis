@@ -16,11 +16,17 @@ from pathlib import Path
 from typing import TextIO, cast
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_delete
 
 from lottolab.infrastructure import disk_gc_worktree
 
 FIXED_NOW = datetime(2026, 12, 13, 13, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_delete)
 
 
 def _git(path: Path, *args: str) -> str:

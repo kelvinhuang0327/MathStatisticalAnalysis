@@ -25,6 +25,7 @@ import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.msa_replay_source as replay_source
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
+import lottolab.application.holdout.forward_export_draws as forward_export_draws
 import lottolab.application.use_cases.replay_exact_native_targets as exact_native
 import lottolab.infrastructure.persistence.ordered_candidate_materialization_reader as ordered
 import lottolab.infrastructure.persistence.replay_backfill_store as backfill_store
@@ -78,6 +79,17 @@ _MAIN = {
     "DAILY_539": ("1|2|3|4|5", ""),
     "POWER_LOTTO": ("1|2|3|4|5|6", "7"),
 }
+
+
+def test_forward_export_draw_loader_refuses_reserved_ids_before_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise AssertionError("reserved IDs must be refused before opening the database")
+
+    monkeypatch.setattr(forward_export_draws.sqlite3, "connect", fail_connect)
+    with pytest.raises(HoldoutReadError, match="deferred"):
+        forward_export_draws.load_forward_export_draws(Path("unused.db"), ["115000112"])
 
 
 class _UnlimitedBound(int):

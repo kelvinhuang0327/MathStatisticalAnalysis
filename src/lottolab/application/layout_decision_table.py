@@ -102,9 +102,9 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         48: ("search-r3", 528962714),
         49: ("search-r3", 533559691),
         50: ("search-r3", 537724418),
-        51: ("searched_removal_chain", 541153004),
-        52: ("searched_removal_chain", 544845000),
-        53: ("searched_removal_chain", 548481395),
+        51: ("search-r3", 541335214),
+        52: ("search-r3", 544980583),
+        53: ("search-r3", 548773365),
         54: ("biglotto_best_layout", 552056414),
     }
 )

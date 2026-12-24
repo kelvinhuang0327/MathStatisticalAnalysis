@@ -262,6 +262,7 @@ export async function fetchOfficialRankingWithExclusionRecording(
   lottery: LotteryType,
   window: RankingWindow,
   request: typeof fetch,
+  onExclusionRecordError?: (message: string) => void,
 ): Promise<RankingPreviewResponse> {
   const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
   const exclusions = (result.excluded_items ?? []).flatMap((row) => {
@@ -271,14 +272,18 @@ export async function fetchOfficialRankingWithExclusionRecording(
       : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
   })
   if (exclusions.length > 0) {
-    const saved = await request('/api/experiment-results/ranking-exclusions', {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10_000)
+    void request('/api/experiment-results/ranking-exclusions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: exclusions }),
-    })
-    if (!saved.ok) {
-      throw new RankingPreviewError('HTTP_ERROR', `排行排除紀錄寫入實驗結果區失敗（${saved.status}）`, saved.status)
-    }
+      signal: controller.signal,
+    }).then((saved) => {
+      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
+    }).catch((cause: unknown) => {
+      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => clearTimeout(timeout))
   }
   return result
 }

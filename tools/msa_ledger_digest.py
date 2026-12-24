@@ -172,6 +172,37 @@ def build_digest(
         active_keys.update(key for key in prior if key.startswith("pr:"))
     outcomes = [row["status"] for row in recent]
     closed_statuses = {"COMPLETED", "PARTIAL", "FAILED", "BLOCKED"}
+    status_groups = {
+        "COMPLETED": {"COMPLETED"},
+        "PARTIAL": {"PARTIAL"},
+        "BLOCKED": {"BLOCKED"},
+        "FAILED": {"FAILED"},
+        "IN_PROGRESS": {"IN_PROGRESS", "進行中"},
+        "HISTORICAL_UNCONFIRMED": {"歷史未確認"},
+        "CLOSED": {"已結案"},
+        "RELEASED": {"已釋放"},
+        "UNAVAILABLE": {"查不到"},
+    }
+    status_counts = {
+        label: sum(value in members for value in outcomes)
+        for label, members in status_groups.items()
+    }
+    status_counts["OTHER_OR_UNKNOWN"] = len(outcomes) - sum(status_counts.values())
+    blocker_ownership = {
+        state: {
+            owner: sum(row["status"] == state and row["next_by"] == owner for row in recent)
+            for owner in ("owner", "agent")
+        }
+        for state in ("BLOCKED", "FAILED")
+    }
+    for state in blocker_ownership:
+        blocker_ownership[state]["unassigned"] = status_counts[state] - sum(
+            blocker_ownership[state].values()
+        )
+    missing_next_step = sum(
+        row["status"] in {"BLOCKED", "FAILED"} and row["next_step"] in {"", "UNKNOWN", "未填下一步"}
+        for row in recent
+    )
     summary = {
         "window_days": 7,
         "chains": len(recent),
@@ -179,6 +210,14 @@ def build_digest(
         "completed": sum(value == "COMPLETED" for value in outcomes),
         "blocked": sum(value in {"BLOCKED", "FAILED"} for value in outcomes),
         "active": sum(value in {"IN_PROGRESS", "進行中"} for value in outcomes),
+        "status_counts": status_counts,
+        "completion_rate": {
+            "numerator": status_counts["COMPLETED"],
+            "denominator": len(recent),
+            "rate": status_counts["COMPLETED"] / len(recent) if recent else None,
+        },
+        "blocker_ownership": blocker_ownership,
+        "blockers_missing_next_step": missing_next_step,
         "collapsed_handoffs": sum(
             row["handoff_count"]
             for row in recent

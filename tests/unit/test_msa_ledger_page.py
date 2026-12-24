@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,18 @@ from typing import cast
 
 import pytest
 from tools import msa_ledger_page as ledger
+
+
+def _origin_main(_root: Path) -> str:
+    return "a" * 40
+
+
+def _zero_main_lag(_root: Path, _commit: object) -> int:
+    return 0
+
+
+def _one_main_lag(_root: Path, _commit: object) -> int:
+    return 1
 
 
 def test_integrated_review_rechecks_inventory_before_suggesting_preview(
@@ -19,6 +32,9 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
     directory = scratch / "inventory"
     directory.mkdir(parents=True)
     output = str(scratch / "test-output")
+    Path(output).mkdir()
+    os.utime(Path(output), (now.timestamp() - 60, now.timestamp() - 60))
+    output_stat = Path(output).lstat()
     claim = scratch / "run-guard-20261223" / "example"
     claim.mkdir(parents=True)
     (claim / "owner.json").write_text(
@@ -43,6 +59,7 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
         )
     )
     plan: dict[str, object] = {
+        "format_version": 2,
         "status": "COMPLETE",
         "exit_code": 0,
         "failures": [],
@@ -50,7 +67,19 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
         "origin_main": "a" * 40,
         "project_root": str(tmp_path),
         "observed_at": now.isoformat(),
-        "items": [{"path": output, "category": "SCRATCH_DELETE_NOW", "logical_bytes": 10}],
+        "owner_list_status": {
+            name: {"status": "available", "reason": None}
+            for name in ledger.LIST_CATEGORIES
+        },
+        "items": [
+            {
+                "path": output,
+                "category": "SCRATCH_DELETE_NOW",
+                "logical_bytes": 10,
+                "path_kind": "directory",
+                "path_mtime_ns": output_stat.st_mtime_ns,
+            }
+        ],
     }
     (directory / "plan.json").write_text(json.dumps(plan))
     revision = "a" * 40
@@ -59,6 +88,7 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
         return revision
 
     monkeypatch.setattr(ledger, "_current_main", current_main)
+    monkeypatch.setattr(ledger, "_main_lag", _zero_main_lag)
     ledger_dir = scratch / "ledger"
 
     def refresh(at: datetime) -> dict[str, object]:
@@ -85,13 +115,15 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
     changed, _statuses, alerts = run(now + timedelta(minutes=1))
     assert not changed and alerts == []
     revision = "b" * 40
+    monkeypatch.setattr(ledger, "_main_lag", _one_main_lag)
     _changed, statuses, _alerts = run(now + timedelta(hours=1))
-    assert statuses == {"HOLD", "CODE_REVIEW"}
-    assert "owner_commands.md" not in (ledger_dir / "README.md").read_text()
+    assert statuses == {"PREVIEW_ONLY", "CODE_REVIEW"}
+    assert "落後 1 個提交" in (ledger_dir / "README.md").read_text()
+    assert "owner_commands.md" in (ledger_dir / "README.md").read_text()
     (directory / "plan.json").write_text(json.dumps({**plan, "status": "PARTIAL"}))
     _changed, statuses, alerts = run(now + timedelta(hours=2))
     assert "PREVIEW_ONLY" not in statuses
-    assert "盤點不完整" in alerts
+    assert "盤點格式不符" in alerts
     assert run(now + timedelta(hours=3))[2] == []
     (directory / "plan.json").write_text(json.dumps(plan))
     assert run(now + timedelta(hours=37))[1] == {"HOLD", "CODE_REVIEW"}
@@ -110,6 +142,295 @@ def test_no_reclaim_plan_lookup_through_external_link(tmp_path: Path) -> None:
         datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
     )
     assert rows == [] and issue
+
+
+def _inventory_item(path: Path, category: str, *, head: str | None = None) -> dict[str, object]:
+    metadata = path.lstat()
+    kind = "directory" if path.is_dir() else "file" if path.is_file() else "other"
+    if path.is_symlink():
+        kind = "symlink"
+    row: dict[str, object] = {
+        "path": str(path),
+        "category": category,
+        "reason": "fixture candidate",
+        "logical_bytes": 10,
+        "path_kind": kind,
+        "path_mtime_ns": metadata.st_mtime_ns,
+    }
+    if head is not None:
+        row["head"] = head
+    return row
+
+
+def _write_inventory(
+    root: Path,
+    now: datetime,
+    items: list[dict[str, object]],
+    *,
+    status: str = "COMPLETE",
+    failures: list[dict[str, object]] | None = None,
+    list_statuses: dict[str, dict[str, object]] | None = None,
+) -> tuple[Path, Path, dict[str, object], dict[str, object]]:
+    scratch = root / ".task-data" / "_scratch"
+    directory = scratch / "inventory"
+    directory.mkdir(parents=True, exist_ok=True)
+    owner_status = list_statuses or {
+        name: {"status": "available", "reason": None}
+        for name in ledger.LIST_CATEGORIES
+    }
+    code = 0 if status == "COMPLETE" else 2
+    plan: dict[str, object] = {
+        "format_version": 2,
+        "status": status,
+        "exit_code": code,
+        "failures": failures or [],
+        "scratch_only": False,
+        "origin_main": "a" * 40,
+        "project_root": str(root),
+        "observed_at": now.isoformat(),
+        "owner_list_status": owner_status,
+        "items": items,
+    }
+    (directory / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    cleanup = ledger.summarize_reclaim_plan(plan, observed_at=now, plan_path=directory)
+    return scratch, directory, plan, cleanup
+
+
+def test_partial_plan_keeps_independent_owner_lists_and_page_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    safe_path = root / ".task-data/_scratch/safe"
+    safe_path.mkdir(parents=True)
+    os.utime(safe_path, (now.timestamp() - 60, now.timestamp() - 60))
+    unknown_backup = root / "backups" / "unknown.db"
+    unknown_backup.parent.mkdir()
+    unknown_backup.write_bytes(b"backup")
+    os.utime(unknown_backup, (now.timestamp() - 60, now.timestamp() - 60))
+    unknown_clone = root / ".task-data/_scratch/unknown-clone"
+    unknown_clone.mkdir()
+    os.utime(unknown_clone, (now.timestamp() - 60, now.timestamp() - 60))
+    statuses: dict[str, dict[str, object]] = {
+        name: {"status": "available", "reason": None}
+        for name in ledger.LIST_CATEGORIES
+    }
+    statuses["backups"] = {"status": "disabled", "reason": "retention source failed"}
+    items = [
+        _inventory_item(safe_path, "SCRATCH_DELETE_NOW"),
+        _inventory_item(unknown_backup, "BACKUP_DELETE_NOW"),
+        _inventory_item(unknown_clone, "CLONE_UNKNOWN"),
+    ]
+    scratch, directory, _plan, cleanup = _write_inventory(
+        root,
+        now,
+        items,
+        status="PARTIAL",
+        failures=[{"source": "retention", "error": "retention source failed"}],
+        list_statuses=statuses,
+    )
+    monkeypatch.setattr(ledger, "_current_main", _origin_main)
+
+    rows, issue, list_status, omitted, lag = ledger._load_plan_inventory(  # pyright: ignore[reportPrivateUsage]
+        cleanup, root, scratch, now
+    )
+    visible = ledger._visible_cleanup_summary(  # pyright: ignore[reportPrivateUsage]
+        cleanup, rows, statuses=list_status, omitted=omitted, main_lag=lag
+    )
+    page = ledger.render_page(
+        now=now,
+        free_bytes=10 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now.isoformat(),
+        pr_stale=False,
+        cleanup=visible,
+        repo_root=root,
+        ledger_dir=scratch / "ledger",
+        plan_issue=issue,
+    )
+
+    assert issue == ""
+    assert [row["path"] for row in rows] == [str(safe_path)]
+    assert omitted == {}
+    assert list_status["scratch"]["item_count"] == 1
+    assert list_status["backups"]["status"] == "disabled"
+    assert "暫存資料夾清單可列 1 項" in page
+    assert "備份清單停用：retention source failed" in page  # noqa: RUF001
+    assert str(unknown_backup) not in page
+    assert str(unknown_clone) not in page
+    assert list_status["clones"]["item_count"] == 0
+    assert (directory / "plan.json").is_file()
+
+
+def test_expired_and_wrong_project_plans_list_no_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    candidate = root / ".task-data/_scratch/candidate"
+    candidate.mkdir(parents=True)
+    os.utime(candidate, (now.timestamp() - 60, now.timestamp() - 60))
+    scratch, directory, plan, cleanup = _write_inventory(
+        root, now, [_inventory_item(candidate, "SCRATCH_DELETE_NOW")]
+    )
+    monkeypatch.setattr(ledger, "_current_main", _origin_main)
+
+    rows, expired_issue = ledger.load_plan_items(
+        cleanup, root, scratch, now + timedelta(hours=37)
+    )
+    assert rows == []
+    assert "過期" in expired_issue
+
+    changed = {**plan, "project_root": str(tmp_path / "other-project")}
+    (directory / "plan.json").write_text(json.dumps(changed), encoding="utf-8")
+    rows, project_issue = ledger.load_plan_items(cleanup, root, scratch, now)
+    assert rows == []
+    assert project_issue == "盤點專案不符"
+
+
+def test_duplicate_candidate_paths_are_counted_but_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    candidate = root / ".task-data/_scratch/candidate"
+    candidate.mkdir(parents=True)
+    os.utime(candidate, (now.timestamp() - 60, now.timestamp() - 60))
+    item = _inventory_item(candidate, "SCRATCH_DELETE_NOW")
+    scratch, _directory, _plan, cleanup = _write_inventory(root, now, [item, item.copy()])
+    monkeypatch.setattr(ledger, "_current_main", _origin_main)
+
+    rows, issue, statuses, omitted, _lag = ledger._load_plan_inventory(  # pyright: ignore[reportPrivateUsage]
+        cleanup, root, scratch, now
+    )
+
+    assert issue == ""
+    assert rows == []
+    assert statuses["scratch"]["item_count"] == 0
+    assert omitted == {"盤點路徑重複": 2}
+
+
+def test_cleanable_list_uses_reclaim_plan_items_only(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    plan_path = tmp_path / ".task-data/_scratch/plan-candidate"
+    large_path = tmp_path / ".task-data/_scratch/large-file-example"
+    statuses = {
+        name: {"status": "available", "reason": None, "item_count": 1}
+        for name in ledger.LIST_CATEGORIES
+    }
+    cleanup: dict[str, object] = {
+        "status": "PARTIAL",
+        "observed_at": now.isoformat(),
+        "plan_path": str(tmp_path / ".task-data/_scratch/inventory"),
+        "owner_list_status": statuses,
+        "groups": {
+            "clear": {
+                "count": 1,
+                "items": [
+                    {
+                        "path": str(plan_path),
+                        "category": "SCRATCH_DELETE_NOW",
+                        "reason": "plan item",
+                        "logical_bytes": 100,
+                    }
+                ],
+            }
+        },
+    }
+
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=[
+            {
+                "code": "large-file-task",
+                "large_file_items": [
+                    {"path": str(large_path), "reason": "large file", "logical_bytes": 10}
+                ],
+            }
+        ],
+        task_count=1,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now.isoformat(),
+        pr_stale=False,
+        cleanup=cleanup,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / ".task-data/_scratch/ledger",
+        resources=[],
+        plan_issue="",
+    )
+
+    cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
+    assert str(plan_path) in cleanable_section
+    assert str(large_path) not in cleanable_section
+    assert str(large_path) in page
+
+
+def test_modified_path_and_changed_worktree_head_are_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    changed_path = root / ".task-data/_scratch/changed"
+    changed_path.mkdir(parents=True)
+    os.utime(changed_path, (now.timestamp() - 60, now.timestamp() - 60))
+    scratch, _directory, _plan, cleanup = _write_inventory(
+        root, now, [_inventory_item(changed_path, "SCRATCH_DELETE_NOW")]
+    )
+    changed_path.joinpath("new.txt").write_text("after inventory", encoding="utf-8")
+    os.utime(changed_path, (now.timestamp() + 60, now.timestamp() + 60))
+    monkeypatch.setattr(ledger, "_current_main", _origin_main)
+
+    rows, _issue, _statuses, omitted, _lag = ledger._load_plan_inventory(  # pyright: ignore[reportPrivateUsage]
+        cleanup, root, scratch, now
+    )
+    assert rows == []
+    assert omitted == {"修改時間晚於盤點": 1}
+
+    changed_type = root / ".task-data/_scratch/changed-type"
+    changed_type.mkdir()
+    os.utime(changed_type, (now.timestamp() - 60, now.timestamp() - 60))
+    scratch, _directory, _plan, cleanup = _write_inventory(
+        root, now, [_inventory_item(changed_type, "SCRATCH_DELETE_NOW")]
+    )
+    changed_type.rmdir()
+    changed_type.write_text("replaced directory", encoding="utf-8")
+    os.utime(changed_type, (now.timestamp() - 30, now.timestamp() - 30))
+    rows, _issue, _statuses, omitted, _lag = ledger._load_plan_inventory(  # pyright: ignore[reportPrivateUsage]
+        cleanup, root, scratch, now
+    )
+    assert rows == []
+    assert omitted == {"路徑類型已改變": 1}
+
+    worktree = root / ".task-worktrees/changed-head"
+    worktree.mkdir(parents=True)
+    os.utime(worktree, (now.timestamp() - 60, now.timestamp() - 60))
+    scratch, _directory, _plan, cleanup = _write_inventory(
+        root,
+        now,
+        [_inventory_item(worktree, "DELETE_NOW", head="b" * 40)],
+    )
+    def wrong_heads(_root: Path) -> dict[str, str]:
+        return {os.path.normpath(str(worktree)): "c" * 40}
+
+    monkeypatch.setattr(ledger, "_worktree_heads", wrong_heads)
+    rows, _issue, _statuses, omitted, _lag = ledger._load_plan_inventory(  # pyright: ignore[reportPrivateUsage]
+        cleanup, root, scratch, now
+    )
+    assert rows == []
+    assert omitted == {"工作樹 HEAD 已改變": 1}
 
 
 def _task(
@@ -197,12 +518,35 @@ def test_scan_uses_helper_owner_as_alias_without_counting_index_name(tmp_path: P
         encoding="utf-8",
     )
 
-    chains, count, legacy_count, issues = ledger.scan_run_guard(tmp_path)
+    chains, count, legacy_count, missing_owner_count, issues = ledger.scan_run_guard(tmp_path)
 
     assert count == 3
     assert legacy_count == 1
+    assert missing_owner_count == 0
     assert len(chains) == 3
     assert not issues
+
+
+def test_scan_run_guard_counts_legacy_missing_owner_without_hiding_new_errors(
+    tmp_path: Path,
+) -> None:
+    old_task = tmp_path / "run-guard-20261211" / "old-no-owner"
+    old_dashed_task = tmp_path / "run-guard-2026-12-12" / "old-dashed-no-owner"
+    new_task = tmp_path / "run-guard-20261220" / "new-no-owner"
+    new_dashed_task = tmp_path / "run-guard-2026-12-20" / "new-dashed-no-owner"
+    old_task.mkdir(parents=True)
+    old_dashed_task.mkdir(parents=True)
+    new_task.mkdir(parents=True)
+    new_dashed_task.mkdir(parents=True)
+
+    chains, count, _legacy_done, legacy_owner_count, issues = ledger.scan_run_guard(tmp_path)
+
+    assert count == 4
+    assert len(chains) == 4
+    assert legacy_owner_count == 2
+    assert len(issues) == 2
+    assert "new-no-owner: owner.json missing or unsafe file" in issues
+    assert "new-dashed-no-owner: owner.json missing or unsafe file" in issues
 
 
 def test_live_status_uses_injected_clock_and_boot_time() -> None:

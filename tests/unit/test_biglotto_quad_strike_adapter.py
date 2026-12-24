@@ -152,6 +152,14 @@ def test_authoritative_identity_is_unique_cataloged_four_ticket_portfolio() -> N
     catalog = production_catalog()
     descriptor = catalog.get(STRATEGY_ID)
     strategy_ids = tuple(item.strategy_id for item in catalog)
+    assert strategy_ids[-5:] == (
+        "midfreq_fourier_2bet__source_fft_v1",
+        "midfreq_fourier_mk_3bet__source_fft_v1",
+        "fourier_rhythm_3bet__source_fft_v1",
+        "power_precision_3bet__source_fft_v1",
+        "pp3_freqort_4bet__source_fft_v1",
+    )
+    strategy_ids = strategy_ids[:-5]
     assert strategy_ids[-1] == "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
     strategy_ids = strategy_ids[:-1]
     assert strategy_ids[-4:] == (

@@ -178,6 +178,84 @@ def test_audit_lists_both_kinds_without_reading_results_or_writing(
     assert database.read_bytes() == before
 
 
+def test_audit_can_restrict_to_one_lottery_type(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _database(database)
+    output = tmp_path / "big-lotto-audit.json"
+
+    assert audit.main([str(database), "--json", str(output), "--lottery-type", "BIG_LOTTO"]) == 0
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["selection_end"] == {}
+    assert report["multi_version_cohorts"] == 0
+    assert report["effective_shorter"] == []
+    assert report["undecided_shorter"] == []
+
+
+def test_audit_effective_only_skips_undecided_cohorts(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _database(database)
+    output = tmp_path / "effective-only.json"
+
+    assert audit.main(
+        [str(database), "--json", str(output), "--lottery-type", "DAILY_539", "--effective-only"]
+    ) == 0
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["effective_only"] is True
+    assert [item["strategy_id"] for item in report["effective_shorter"]] == ["cut"]
+    assert report["undecided_shorter"] == []
+
+
+def test_audit_count_only_matches_detail_counts(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite3"
+    _database(database)
+    detailed_output = tmp_path / "detailed.json"
+    count_output = tmp_path / "count-only.json"
+
+    assert audit.main(
+        [str(database), "--json", str(detailed_output), "--lottery-type", "DAILY_539"]
+    ) == 0
+    assert audit.main(
+        [
+            str(database),
+            "--json",
+            str(count_output),
+            "--lottery-type",
+            "DAILY_539",
+            "--count-only",
+        ]
+    ) == 0
+
+    detailed = json.loads(detailed_output.read_text(encoding="utf-8"))
+    counted = json.loads(count_output.read_text(encoding="utf-8"))
+    assert counted["count_only"] is True
+    for section in ("effective_shorter", "undecided_shorter"):
+        detail_counts = {
+            (item["strategy_id"], item["execution_version"]): (
+                item["periods"],
+                item["longest_periods"],
+                [
+                    (entry["execution_version"], entry["periods"])
+                    for entry in item["longer_versions"]
+                ],
+            )
+            for item in detailed[section]
+        }
+        count_counts = {
+            (item["strategy_id"], item["execution_version"]): (
+                item["periods"],
+                item["longest_periods"],
+                [
+                    (entry["execution_version"], entry["periods"])
+                    for entry in item["longer_versions"]
+                ],
+            )
+            for item in counted[section]
+        }
+        assert count_counts == detail_counts
+
+
 def test_audit_refuses_to_overwrite_a_report(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

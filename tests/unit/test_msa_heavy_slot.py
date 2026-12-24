@@ -108,22 +108,23 @@ def _spawn_worker(
     label: str,
     *,
     capacity: int = 2,
+    wait_forever: bool = False,
 ) -> subprocess.Popen[str]:
-    return subprocess.Popen(
+    command = [sys.executable, "-B", str(TOOL), "run", "--label", label]
+    if wait_forever:
+        command.append("--wait-forever")
+    command.extend(
         [
-            sys.executable,
-            "-B",
-            str(TOOL),
-            "run",
-            "--label",
-            label,
             "--",
             sys.executable,
             "-B",
             "-c",
             _worker_code(state_path),
             label,
-        ],
+        ]
+    )
+    return subprocess.Popen(
+        command,
         env=_environment(lock_directory, capacity=capacity),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -176,7 +177,10 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
     processes: list[subprocess.Popen[str]] = []
     try:
-        first = [_spawn_worker(lock_directory, state_path, f"active-{index}") for index in range(2)]
+        first = [
+            _spawn_worker(lock_directory, state_path, f"active-{index}", wait_forever=True)
+            for index in range(2)
+        ]
         processes.extend(first)
         assert [_read_until(process, "READY ") for process in first] == [
             "READY active-0",
@@ -185,7 +189,9 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
 
         queued: list[subprocess.Popen[str]] = []
         for index in range(4):
-            process = _spawn_worker(lock_directory, state_path, f"queued-{index}")
+            process = _spawn_worker(
+                lock_directory, state_path, f"queued-{index}", wait_forever=True
+            )
             processes.append(process)
             queued.append(process)
             assert _read_stderr_line(process).startswith("WAITING elapsed=")

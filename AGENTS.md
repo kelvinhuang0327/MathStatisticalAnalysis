@@ -60,6 +60,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。

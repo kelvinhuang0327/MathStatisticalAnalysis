@@ -206,6 +206,8 @@ const backfillPredictionsError = ref('')
 const backfillPredictions = ref<ReplayBackfillPredictionItem[]>([])
 const backfillPredictionRunId = ref('')
 const backfillPredictionTotal = ref(0)
+const replaySelectionEnd = ref<number | null>(null)
+const replayHiddenAfterSelection = ref(0)
 const backfillPredictionCursor = ref<string | null>(null)
 const backfillPredictionHasQueried = ref(false)
 const hedgeK3Version = computed(() => {
@@ -677,6 +679,8 @@ function clearPredictionResults(): void {
   backfillPredictions.value = []
   backfillPredictionRunId.value = ''
   backfillPredictionTotal.value = 0
+  replaySelectionEnd.value = null
+  replayHiddenAfterSelection.value = 0
   backfillPredictionCursor.value = null
   backfillPredictionHasQueried.value = false
 }
@@ -1318,6 +1322,8 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
     backfillPredictions.value = [...current, ...newItems]
     backfillPredictionRunId.value = page.run_id ?? ''
     backfillPredictionTotal.value = page.total_count
+    replaySelectionEnd.value = page.selection_end_draw_id ?? null
+    replayHiddenAfterSelection.value = page.hidden_after_selection_count ?? 0
     backfillPredictionCursor.value = page.next_cursor
     backfillPredictionsState.value = backfillPredictions.value.length ? 'ready' : 'empty'
     if (mainThreeState.value === 'idle' && query.lotteryType === 'BIG_LOTTO' && query.strategyId && page.run_id &&
@@ -2953,6 +2959,9 @@ function predictedNumbers(value: number[] | null | undefined): string {
         <div v-else-if="backfillPredictionsState === 'empty'" class="state-panel" data-testid="backfill-predictions-empty">
           {{ coverage?.completed_cell_count === 0 ? '尚無可查詢的正式Replay資料。' : '' }}目前Run／篩選條件沒有符合結果（No replay records match the selected filters.）。本次僅查詢目前指定的 Run 範圍（{{ backfillPredictionRunId ? ('Run: ' + backfillPredictionRunId) : '最新 Run' }}），尚未查詢其他Run，不代表其他Run沒有資料。
         </div>
+        <p v-if="replaySelectionEnd !== null" class="page-intro" data-testid="replay-selection-end-note">
+          挑選期終點：{{ replaySelectionEnd }}；另有 {{ replayHiddenAfterSelection }} 期不顯示。
+        </p>
         <div v-if="backfillPredictions.length" class="table-wrap">
           <table>
             <caption>Per-draw replay predictions — {{ backfillPredictionTotal }} total</caption>

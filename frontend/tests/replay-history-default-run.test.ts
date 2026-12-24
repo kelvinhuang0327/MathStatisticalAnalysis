@@ -118,6 +118,9 @@ function installDefaultApi(overrides: {
         overrides.inventoryStatus ?? 200,
       ))
     }
+    if (url.pathname === '/api/v1/replay-backfill/strategies' && url.searchParams.has('strategy_version')) {
+      return Promise.resolve(apiResponse({ strategy_history_counts: overrides.counts?.(url) }))
+    }
     if (url.pathname === '/api/v1/replay-backfill/strategies') {
       return Promise.resolve(apiResponse(
         overrides.strategies?.(url) ?? strategyPage(),
@@ -129,9 +132,6 @@ function installDefaultApi(overrides: {
         overrides.coverage?.(url) ?? coverage(),
         overrides.coverageStatus ?? 200,
       ))
-    }
-    if (url.pathname === '/api/v1/replay-backfill/strategy-history-counts') {
-      return Promise.resolve(apiResponse(overrides.counts?.(url)))
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       const predResult = overrides.predictions ? overrides.predictions(url) : predictionPage([])
@@ -243,7 +243,8 @@ describe('Replay history per-strategy default Run', () => {
     const urls = fetchMock.mock.calls.map(([input]) => new URL(String(input), 'http://localhost'))
     expect(urls.filter((url) => url.pathname.endsWith('/predictions')).at(-1)?.searchParams.get('run_id'))
       .toBe('typed-run')
-    expect(urls.some((url) => url.pathname.endsWith('/strategy-history-counts'))).toBe(false)
+    expect(urls.some((url) => url.searchParams.has('strategy_version') && url.pathname.endsWith('/strategies')))
+      .toBe(false)
     wrapper.unmount()
   })
 

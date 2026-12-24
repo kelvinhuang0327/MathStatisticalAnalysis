@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from typing import cast
 
-from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.promotion import selection_upper_bound
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     RETIRED_EXECUTION_PREFIX,
 )
@@ -107,13 +107,11 @@ def strategy_history_counts(
     strategy_id: str,
     strategy_version: str,
 ) -> dict[str, object] | None:
-    """Count one exact strategy version in one Run up to the experiment cutoff.
+    """Count one exact strategy version in one Run up to the selection end.
 
     Zero counts are a real answer for a version the Run lists; None means it lists none.
     """
-    upper_bound = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
-    if upper_bound is None:
-        raise ValueError("experiment selection end is required")
+    upper_bound = selection_upper_bound(lottery_type)
     with store.read_connection() as connection:
         rows = connection.execute(
             "SELECT c.execution_status,COUNT(DISTINCT c.cell_identity),"

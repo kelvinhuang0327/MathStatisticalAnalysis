@@ -2571,7 +2571,7 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         assert item["backfill_native_binding"] is is_zone_successor
         assert item["backfill_runnable"] is is_zone_successor
         counts_resp = overlay_client.get(
-            "/api/v1/replay-backfill/strategy-history-counts",
+            "/api/v1/replay-backfill/strategies",
             params={
                 "lottery_type": "BIG_LOTTO",
                 "run_id": run_id,
@@ -2580,13 +2580,13 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
             },
         )
         assert counts_resp.status_code == 200
-        counts = counts_resp.json()
+        counts = counts_resp.json()["strategy_history_counts"]
         assert counts["evaluated_target_count"] == 1
         assert counts["persisted_cell_count"] == 1
         assert counts["saved_ticket_count"] == 1
         assert counts["execution_status_counts"] == {"COMPLETE": 1}
         unlisted = overlay_client.get(
-            "/api/v1/replay-backfill/strategy-history-counts",
+            "/api/v1/replay-backfill/strategies",
             params={
                 "lottery_type": "BIG_LOTTO",
                 "run_id": run_id,

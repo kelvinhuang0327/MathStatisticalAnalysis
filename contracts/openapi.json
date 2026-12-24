@@ -6335,104 +6335,13 @@
         }
       }
     },
-    "/api/v1/replay-backfill/strategy-history-counts": {
-      "get": {
-        "tags": [
-          "replay-backfill"
-        ],
-        "summary": "Strategy History Counts Route",
-        "operationId": "strategy_history_counts_route_api_v1_replay_backfill_strategy_history_counts_get",
-        "parameters": [
-          {
-            "name": "lottery_type",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/LotteryType"
-            }
-          },
-          {
-            "name": "run_id",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200,
-              "title": "Run Id"
-            }
-          },
-          {
-            "name": "strategy_id",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200,
-              "title": "Strategy Id"
-            }
-          },
-          {
-            "name": "strategy_version",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200,
-              "title": "Strategy Version"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReplayBackfillStrategyHistoryCountsResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/ApiValidationErrorResponse"
-                    },
-                    {
-                      "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
-                    }
-                  ],
-                  "title": "Response 422 Strategy History Counts Route Api V1 Replay Backfill Strategy History Counts Get"
-                }
-              }
-            },
-            "description": "Unprocessable Content"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
-                }
-              }
-            },
-            "description": "Not Found"
-          }
-        }
-      }
-    },
     "/api/v1/replay-backfill/strategies": {
       "get": {
         "tags": [
           "replay-backfill"
         ],
         "summary": "Strategies",
+        "description": "List strategies, or count one exact version in one Run.\n\nWith strategy_id and strategy_version (plus run_id and lottery_type) the page holds\nonly strategy_history_counts, so no whole-Run aggregation is needed.",
         "operationId": "strategies_api_v1_replay_backfill_strategies_get",
         "parameters": [
           {
@@ -6542,6 +6451,42 @@
                 }
               ],
               "title": "Run Id"
+            }
+          },
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Strategy Id"
+            }
+          },
+          {
+            "name": "strategy_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Strategy Version"
             }
           }
         ],
@@ -17633,6 +17578,23 @@
             },
             "type": "array",
             "title": "Rows"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "type": "object",
@@ -20729,6 +20691,23 @@
               }
             ],
             "title": "Run Id"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -21333,6 +21312,23 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -21953,6 +21949,16 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "strategy_history_counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplayBackfillStrategyHistoryCountsResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -22754,6 +22760,23 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -24184,6 +24207,23 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,

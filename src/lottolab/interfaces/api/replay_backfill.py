@@ -23,6 +23,7 @@ from fastapi import APIRouter, FastAPI, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from lottolab.application.holdout.promotion import selection_upper_bound
 from lottolab.application.ranking_family_verdict import family_verdict
 from lottolab.application.replay_main_three_reference import (
     MAIN_THREE_EVENT,
@@ -66,6 +67,7 @@ from lottolab.infrastructure.persistence.replay_history_default_runs import (
     default_runs,
     strategy_history_counts,
 )
+from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 from lottolab.strategies.catalog import production_catalog
 
@@ -435,6 +437,21 @@ class ReplayBackfillHistoryScopeView(BaseModel):
     runs: dict[str, ReplayBackfillRunScopeView]
 
 
+class ReplayBackfillStrategyHistoryCountsResponse(BaseModel):
+    """Exact status counts for one strategy version in one Run."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str
+    lottery_type: LotteryType
+    strategy_id: str
+    strategy_version: str
+    evaluated_target_count: int = Field(ge=0)
+    persisted_cell_count: int = Field(ge=0)
+    saved_ticket_count: int = Field(ge=0)
+    execution_status_counts: dict[str, Annotated[int, Field(ge=0)]]
+
+
 class ReplayBackfillStrategyPageResponse(BaseModel):
     """Paginated strategy inventory response with run and history scope."""
 
@@ -444,6 +461,7 @@ class ReplayBackfillStrategyPageResponse(BaseModel):
     total_count: int = Field(ge=0)
     history_scope: ReplayBackfillHistoryScopeView | None = None
     next_cursor: str | None
+    strategy_history_counts: ReplayBackfillStrategyHistoryCountsResponse | None = None
 
 
 class ReplayBackfillStrategyRunItemResponse(BaseModel):
@@ -475,21 +493,6 @@ class ReplayBackfillStrategyRunsPageResponse(BaseModel):
     has_more: bool
     limit: int = Field(ge=1, le=250)
     offset: int = Field(ge=0, le=9_007_199_254_740_991)
-
-
-class ReplayBackfillStrategyHistoryCountsResponse(BaseModel):
-    """Exact status counts for one strategy version in one Run."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    run_id: str
-    lottery_type: LotteryType
-    strategy_id: str
-    strategy_version: str
-    evaluated_target_count: int = Field(ge=0)
-    persisted_cell_count: int = Field(ge=0)
-    saved_ticket_count: int = Field(ge=0)
-    execution_status_counts: dict[str, Annotated[int, Field(ge=0)]]
 
 
 class ReplayBackfillTicketIdentityView(BaseModel):
@@ -636,6 +639,8 @@ class ReplayBackfillPredictionPageResponse(BaseModel):
     total_count: int = Field(ge=0)
     items: list[ReplayBackfillPredictionItemView]
     next_cursor: str | None
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayUniformEightAggregateView(BaseModel):
@@ -660,6 +665,8 @@ class ReplayUniformEightSummaryView(BaseModel):
     strategy_id: str
     metric_id: Literal["REFERENCE_FIXED_EIGHT_TIER_ANY_PRIZE"]
     groups: list[ReplayUniformEightAggregateView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayMainThreeAggregateView(BaseModel):
@@ -686,6 +693,8 @@ class ReplayMainThreeSummaryView(BaseModel):
     metric_id: Literal["MAIN_HITS_GE_3_ANY_OF_THREE"]
     unrelated_cells: int = Field(ge=0)
     groups: list[ReplayMainThreeAggregateView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class K3ComparisonRowView(BaseModel):
@@ -716,6 +725,8 @@ class K3ComparisonResponse(BaseModel):
     fair_delta: float | None
     observed_minus_fair: float | None
     rows: list[K3ComparisonRowView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayBackfillCoverageResponse(BaseModel):
@@ -733,6 +744,8 @@ class ReplayBackfillCoverageResponse(BaseModel):
     complete_coverage_percent: float = Field(ge=0.0)
     missing_strategy_ids: list[str]
     run_id: str | None
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 def _as_json_object(value: object) -> JsonObject | None:
@@ -1097,38 +1110,6 @@ def create_replay_backfill_router(
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
     @router.get(
-        "/strategy-history-counts",
-        response_model=ReplayBackfillStrategyHistoryCountsResponse,
-        responses={
-            422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse},
-            404: {"model": ReplayBackfillErrorResponse},
-        },
-    )
-    def strategy_history_counts_route(
-        lottery_type: LotteryType,
-        run_id: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
-        strategy_id: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
-        strategy_version: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
-    ) -> JsonObject | JSONResponse:
-        if store is None:
-            return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
-        try:
-            result = strategy_history_counts(
-                store,
-                lottery_type.value,
-                run_id,
-                strategy_id,
-                strategy_version,
-            )
-            if result is None:
-                return _error(404, "REPLAY_BACKFILL_STRATEGY_HISTORY_NOT_FOUND")
-            return cast(JsonObject, result)
-        except ValueError:
-            return _error(422, "INVALID_QUERY")
-        except Exception:
-            return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
-
-    @router.get(
         "/strategies",
         response_model=ReplayBackfillStrategyPageResponse,
         responses={422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse}},
@@ -1141,7 +1122,16 @@ def create_replay_backfill_router(
         limit: Annotated[int, Query(ge=1, le=250)] = 50,
         cursor: str | None = None,
         run_id: str | None = None,
+        strategy_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
+        strategy_version: Annotated[
+            str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)
+        ] = None,
     ) -> JsonObject | JSONResponse:
+        """List strategies, or count one exact version in one Run.
+
+        With strategy_id and strategy_version (plus run_id and lottery_type) the page holds
+        only strategy_history_counts, so no whole-Run aggregation is needed.
+        """
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
         if run_id is not None:
@@ -1149,6 +1139,33 @@ def create_replay_backfill_router(
                 return _error(422, "INVALID_RUN_ID")
             if lottery_type is None:
                 return _error(422, "INVALID_QUERY")
+        has_cell_reader = callable(getattr(store, "read_connection", None))
+        if strategy_id is not None or strategy_version is not None:
+            if strategy_id is None or strategy_version is None or run_id is None:
+                return _error(422, "INVALID_QUERY")
+            assert lottery_type is not None
+            try:
+                counts = (
+                    strategy_history_counts(
+                        store, lottery_type.value, run_id, strategy_id, strategy_version
+                    )
+                    if has_cell_reader
+                    else None
+                )
+            except ValueError:
+                return _error(422, "INVALID_QUERY")
+            except Exception:
+                return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+            if counts is None:
+                return _error(404, "REPLAY_BACKFILL_STRATEGY_HISTORY_NOT_FOUND")
+            return {
+                "items": [],
+                "total_count": 0,
+                "next_cursor": None,
+                "strategy_history_counts": counts,
+            }
+        # Stores without the cell reader keep the original latest-Run listing.
+        per_strategy_runs = run_id is None and has_cell_reader
         try:
             inventory = load_replay_strategy_inventory()
         except Exception:
@@ -1168,7 +1185,7 @@ def create_replay_backfill_router(
                 getattr(store, "strategy_history_snapshot", None),
             )
             snapshots: dict[str, JsonObject]
-            if run_id is None:
+            if per_strategy_runs:
                 # Blank Run queries only need inventory and per-version Run identity.
                 # Defer cell aggregation until a concrete strategy Run is requested.
                 snapshots = {
@@ -1558,7 +1575,7 @@ def create_replay_backfill_router(
             }
             if run_id is not None:
                 filters["run_id"] = run_id
-            else:
+            if per_strategy_runs:
                 for selected_lottery in query_lotteries:
                     selected_defaults = default_runs(store, selected_lottery.value)
                     for row in rows:
@@ -1747,6 +1764,12 @@ def create_replay_backfill_router(
                 "metric_id": MAIN_THREE_EVENT,
                 "unrelated_cells": unrelated,
                 "groups": ordered,
+                "selection_end_draw_id": selection_upper_bound(LotteryType.BIG_LOTTO.value),
+                "hidden_after_selection_count": (
+                    store.selection_scope(LotteryType.BIG_LOTTO.value, run_id)[1]
+                    if isinstance(store, ReplayHistoryPageStore)
+                    else 0
+                ),
             }
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -1897,6 +1920,12 @@ def create_replay_backfill_router(
                 "strategy_id": strategy_id,
                 "metric_id": "REFERENCE_FIXED_EIGHT_TIER_ANY_PRIZE",
                 "groups": list(groups.values()),
+                "selection_end_draw_id": selection_upper_bound(LotteryType.BIG_LOTTO.value),
+                "hidden_after_selection_count": (
+                    store.selection_scope(LotteryType.BIG_LOTTO.value, selected_run)[1]
+                    if isinstance(store, ReplayHistoryPageStore) and selected_run is not None
+                    else 0
+                ),
             }
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -1918,7 +1947,15 @@ def create_replay_backfill_router(
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
         try:
-            return _build_k3_comparison(store, strategy)
+            result = _build_k3_comparison(store, strategy)
+            selection_end, hidden = (
+                store.selection_scope(LotteryType.BIG_LOTTO.value, result.get("run_id"))
+                if isinstance(store, ReplayHistoryPageStore)
+                else (selection_upper_bound(LotteryType.BIG_LOTTO.value), 0)
+            )
+            result["selection_end_draw_id"] = selection_end
+            result["hidden_after_selection_count"] = hidden
+            return result
         except KeyError:
             return _error(404, "K3_COMPARISON_NOT_AVAILABLE")
         except ValueError:
@@ -2037,9 +2074,17 @@ def create_replay_backfill_router(
                         "after": selected[-1]["key"],
                     }
                 )
+            selection_end = selection_upper_bound(lottery_type.value)
+            hidden_after_end = (
+                store.selection_scope(lottery_type.value, run_id)[1]
+                if isinstance(store, ReplayHistoryPageStore) and run_id is not None
+                else 0
+            )
             return {
                 "run_id": run_id,
                 "total_count": page["total_count"],
+                "selection_end_draw_id": selection_end,
+                "hidden_after_selection_count": hidden_after_end,
                 "items": [
                     _prediction_item(
                         row["payload"],
@@ -2096,7 +2141,19 @@ def create_replay_backfill_router(
                     "complete_coverage_percent": 0.0,
                     "missing_strategy_ids": [],
                     "run_id": None,
+                    "selection_end_draw_id": selection_upper_bound(lottery_type.value),
+                    "hidden_after_selection_count": 0,
                 }
+            selected_run = result.get("run_id")
+            hidden_after_end = (
+                store.selection_scope(
+                    lottery_type.value, selected_run if isinstance(selected_run, str) else None
+                )[1]
+                if isinstance(store, ReplayHistoryPageStore)
+                else 0
+            )
+            result["selection_end_draw_id"] = selection_upper_bound(lottery_type.value)
+            result["hidden_after_selection_count"] = hidden_after_end
             return result
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -2135,6 +2192,13 @@ def create_replay_backfill_router(
             return _error(422, "EXACTLY_FIVE_DISTINCT_STRATEGY_IDENTITIES_REQUIRED")
         try:
             targets = window_draw_reader(lottery_type, start_date, end_date)
+            selection_end = selection_upper_bound(lottery_type.value)
+            hidden_after_end = sum(int(draw_id) > selection_end for draw_id, _ in targets)
+            targets = tuple(
+                (draw_id, draw_date)
+                for draw_id, draw_date in targets
+                if int(draw_id) <= selection_end
+            )
             if len(targets) > 2500:
                 return _error(422, "WINDOW_EXCEEDS_2500_TARGETS")
             if not targets:
@@ -2163,14 +2227,19 @@ def create_replay_backfill_router(
                     "limit": limit,
                     "offset": offset,
                     "next_offset": None,
+                    "selection_end_draw_id": selection_end,
+                    "hidden_after_selection_count": hidden_after_end,
                 }
-            return store.scan_window_coverage(
+            result = store.scan_window_coverage(
                 lottery_type=lottery_type.value,
                 strategies=tuple(zip(strategy_id, strategy_version, strict=True)),
                 targets=targets,
                 limit=limit,
                 offset=offset,
             )
+            result["selection_end_draw_id"] = selection_end
+            result["hidden_after_selection_count"] = hidden_after_end
+            return result
         except ValueError:
             return _error(422, "INVALID_COVERAGE_SCAN_REQUEST")
         except Exception:
@@ -2198,7 +2267,7 @@ def create_replay_backfill_router(
         if start_date and end_date and start_date > end_date:
             return _error(422, "INVALID_DATE_RANGE")
         try:
-            return store.query(
+            result = store.query(
                 run_id=run_id,
                 lottery_type=lottery_type.value if lottery_type else None,
                 strategy_id=strategy_id,
@@ -2209,6 +2278,7 @@ def create_replay_backfill_router(
                 limit=limit,
                 offset=offset,
             )
+            return result
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
@@ -2839,7 +2909,7 @@ def _error(status: int, code: str) -> JSONResponse:
 def create_app() -> FastAPI:
     """Use only the explicit LOTTOLAB_REPLAY_BACKFILL_DB candidate path."""
     configured = os.environ.get("LOTTOLAB_REPLAY_BACKFILL_DB")
-    store = SQLiteBackfillStore(Path(configured), read_only=True) if configured else None
+    store = ReplayHistoryPageStore(Path(configured), read_only=True) if configured else None
     app = FastAPI(title="LottoLab Replay Backfill Results", version="1")
     app.include_router(
         create_replay_backfill_router(

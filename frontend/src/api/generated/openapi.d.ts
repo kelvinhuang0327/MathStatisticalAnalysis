@@ -2254,35 +2254,6 @@ export interface paths {
                 }
         }
     }
-  "/api/v1/replay-backfill/strategy-history-counts": {
-      get: {
-          parameters: {
-            "query": {
-              "lottery_type": components['schemas']["LotteryType"]
-              "run_id": string
-              "strategy_id": string
-              "strategy_version": string
-            }
-          }
-          responses: {
-                  200: {
-                          content: {
-                                    "application/json": components['schemas']["ReplayBackfillStrategyHistoryCountsResponse"]
-                                  }
-                        }
-                  404: {
-                          content: {
-                                    "application/json": components['schemas']["ReplayBackfillErrorResponse"]
-                                  }
-                        }
-                  422: {
-                          content: {
-                                    "application/json": components['schemas']["ApiValidationErrorResponse"] | components['schemas']["ReplayBackfillErrorResponse"]
-                                  }
-                        }
-                }
-        }
-    }
   "/api/v1/replay-backfill/strategies": {
       get: {
           parameters: {
@@ -2294,6 +2265,8 @@ export interface paths {
               "limit"?: number
               "cursor"?: string | null
               "run_id"?: string | null
+              "strategy_id"?: string | null
+              "strategy_version"?: string | null
             }
           }
           responses: {
@@ -4421,6 +4394,8 @@ export interface components {
           "fair_delta": number | null
           "observed_minus_fair": number | null
           "rows": Array<components['schemas']["K3ComparisonRowView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "K3ComparisonRowView": {
           "target_draw_number": string
@@ -4877,6 +4852,8 @@ export interface components {
           "complete_coverage_percent": number
           "missing_strategy_ids": Array<string>
           "run_id": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillErrorResponse": {
           "error_code": string
@@ -4951,6 +4928,8 @@ export interface components {
           "total_count": number
           "items": Array<components['schemas']["ReplayBackfillPredictionItemView"]>
           "next_cursor": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillResearchPortfolioDuplicateGroupView": {
           "main_numbers": Array<number>
@@ -5026,6 +5005,7 @@ export interface components {
           "total_count": number
           "history_scope"?: components['schemas']["ReplayBackfillHistoryScopeView"] | null
           "next_cursor": string | null
+          "strategy_history_counts"?: components['schemas']["ReplayBackfillStrategyHistoryCountsResponse"] | null
         }
     "ReplayBackfillStrategyRunItemResponse": {
           "run_id": string
@@ -5135,6 +5115,8 @@ export interface components {
           "metric_id": string
           "unrelated_cells": number
           "groups": Array<components['schemas']["ReplayMainThreeAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayOverallAggregateResponse": {
           "run_payload_sha256": string
@@ -5366,6 +5348,8 @@ export interface components {
           "strategy_id": string
           "metric_id": string
           "groups": Array<components['schemas']["ReplayUniformEightAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReproductionStatus": "BACKTESTED" | "CLOSED_UNEXECUTABLE" | "DUPLICATE_ALIAS" | "OWNER_DECISION_REQUIRED"
     "RequestValidationIssueView": {

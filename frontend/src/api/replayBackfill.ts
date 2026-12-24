@@ -658,17 +658,22 @@ export async function getReplayBackfillStrategyHistoryCounts(
     strategy_id: query.strategyId,
     strategy_version: query.strategyVersion,
   })
-  return getJson(
-    `/api/v1/replay-backfill/strategy-history-counts?${params.toString()}`,
+  const page = await getJson(
+    `/api/v1/replay-backfill/strategies?${params.toString()}`,
     signal,
-    (value): value is ReplayBackfillStrategyHistoryCounts => isRecord(value) &&
-      isString(value.run_id) && isLotteryType(value.lottery_type) &&
-      isString(value.strategy_id) && isString(value.strategy_version) &&
-      isNonNegativeSafeInteger(value.evaluated_target_count) &&
-      isNonNegativeSafeInteger(value.persisted_cell_count) &&
-      isNonNegativeSafeInteger(value.saved_ticket_count) && isRecord(value.execution_status_counts) &&
-      Object.values(value.execution_status_counts).every(isNonNegativeSafeInteger),
+    (value): value is { strategy_history_counts: ReplayBackfillStrategyHistoryCounts } =>
+      isRecord(value) && isHistoryCounts(value.strategy_history_counts),
   )
+  return page.strategy_history_counts
+}
+
+function isHistoryCounts(value: unknown): value is ReplayBackfillStrategyHistoryCounts {
+  return isRecord(value) && isString(value.run_id) && isLotteryType(value.lottery_type) &&
+    isString(value.strategy_id) && isString(value.strategy_version) &&
+    isNonNegativeSafeInteger(value.evaluated_target_count) &&
+    isNonNegativeSafeInteger(value.persisted_cell_count) &&
+    isNonNegativeSafeInteger(value.saved_ticket_count) && isRecord(value.execution_status_counts) &&
+    Object.values(value.execution_status_counts).every(isNonNegativeSafeInteger)
 }
 
 export async function listReplayStrategyInventory(

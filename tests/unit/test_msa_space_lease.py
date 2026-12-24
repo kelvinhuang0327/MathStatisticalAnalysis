@@ -8,9 +8,10 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import cast
+from typing import TextIO, cast
 
 import pytest
 import tools.msa_space_lease as lease
@@ -323,6 +324,30 @@ def test_expired_and_missing_pid_do_not_count(
 
 def test_release_allows_reacquire() -> None:
     assert acquire("one") == 0
+
+
+def test_stale_official_tool_cannot_release_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse_version_check(
+        tool_name: str,
+        args: Sequence[str] | None = None,
+        *,
+        tool_path: Path | None = None,
+        main_checkout: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del tool_name, args, tool_path, main_checkout, stdout, stderr
+        return 2
+
+    lease_path = tmp_path / "blocked.json"
+    lease_path.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
+    monkeypatch.setattr(lease, "check_official_tool_version", refuse_version_check)
+
+    assert lease.main(["release", "--code", "blocked"]) == 2
+    assert lease_path.read_text(encoding="utf-8") == "{}\n"
 
 
 def test_wait_without_existing_lease_acquires_after_two_stable_checks(

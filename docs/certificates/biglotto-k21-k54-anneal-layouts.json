@@ -1,0 +1,23 @@
+{
+  "task_id": "BGS2_BIGLOTTO_K21_K54_ANNEAL_LAYOUTS_R3",
+  "win_definition": "at least one 6-number ticket matches 3 or more of the 7 drawn numbers (6 main plus special)",
+  "total_outcomes": 85900584,
+  "sample_outcomes_per_run": 4194304,
+  "layouts": {
+    "32": {
+      "tickets": [[5,8,21,36,38,42],[1,9,18,27,34,49],[4,8,10,29,31,45],[2,4,15,22,39,41],[3,11,22,28,36,49],[3,8,14,16,18,44],[10,12,15,38,44,48],[2,12,17,25,28,32],[1,5,16,23,41,48],[3,20,31,34,35,42],[3,24,25,38,39,45],[1,2,6,30,35,43],[13,18,24,31,33,36],[15,19,25,26,30,34],[6,17,26,39,40,48],[13,19,23,35,44,45],[6,20,23,27,28,47],[6,29,32,33,34,46],[10,16,32,36,37,39],[7,11,14,21,23,31],[7,9,12,13,26,41],[1,8,11,19,20,46],[4,7,17,37,38,47],[10,19,21,24,40,41],[4,14,28,33,42,43],[13,14,22,25,47,48],[9,15,16,17,29,43],[5,24,27,30,44,46],[20,30,33,40,45,49],[5,12,18,22,37,43],[21,26,35,46,47,49],[2,27,29,37,40,42]],
+      "losing_outcomes": 24276753,
+      "winning_outcomes": 61623831,
+      "probability": "61623831/85900584",
+      "status": "IMPROVED",
+      "proven_optimal": false,
+      "total_cpu_seconds": 600,
+      "seeds": [20261224, 20261225],
+      "runs": [
+        {"seed": 20261224, "cpu_seconds": 300, "start": "catalog-current-best", "old_losing_outcomes": 24520040, "new_losing_outcomes": 24276753, "sample_outcomes": 4194304, "evaluations": 66248},
+        {"seed": 20261225, "cpu_seconds": 300, "start": "existing-seed-file", "old_losing_outcomes": 24321711, "new_losing_outcomes": 24292739, "sample_outcomes": 4194304, "evaluations": 72208}
+      ]
+    }
+  },
+  "scope": "K32 only; other K21-K54 counts were not searched in this partial run. Best known, not proven optimal."
+}

@@ -110,13 +110,14 @@ TABLE_PATH = PATH + "/table"
 
 
 @pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
-def test_table_has_twenty_complete_rows(lottery: str) -> None:
+def test_table_has_complete_rows(lottery: str) -> None:
     response = client().get(TABLE_PATH, params={"lottery": lottery})
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["lottery"] == lottery
     assert body["win_definition"] == "ANY_PRIZE"
-    assert [row["ticket_count"] for row in body["rows"]] == list(range(1, 21))
+    expected = range(1, 55) if lottery == "BIG_LOTTO" else range(1, 21)
+    assert [row["ticket_count"] for row in body["rows"]] == list(expected)
     for row in body["rows"]:
         best = Fraction(row["best_known_probability"])
         random = Fraction(row["random_probability"])

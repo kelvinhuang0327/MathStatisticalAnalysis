@@ -23,7 +23,7 @@ from functools import cache
 from math import comb
 from typing import Final, Literal
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.biglotto_searched_layouts_r3 import current_best_big_lotto
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_chained_upper_bounds_r1 import (
@@ -175,8 +175,8 @@ def layout_ceiling(
 
 def _best_known(lottery: LayoutLottery, ticket_count: int) -> tuple[Fraction | None, str | None]:
     if lottery == "BIG_LOTTO":
-        choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
-        return (None, None) if choice is None else (choice.probability, choice.source)
+        found = current_best_big_lotto(ticket_count)
+        return (None, None) if found is None else (found.probability, found.source)
     finder = current_best_t539 if lottery == "DAILY_539" else current_best_power
     found = finder(ticket_count)
     return (None, None) if found is None else (found.probability, found.source)

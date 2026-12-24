@@ -1,10 +1,13 @@
-"""Which layout to buy for 1-20 tickets in each lottery, with exact win chances.
+"""Which layout to buy, with exact win chances and the tickets to use.
 
 One row per ticket count puts the numbers needed for a decision side by side:
 
 * the chance that independent random tickets win at least one prize;
 * the same chance for the best layout this repository knows, and its tickets;
 * whether that layout is proven optimal, or how far the certified ceiling is.
+
+Big Lotto has rows for 1-54 tickets. Daily 539 and Power Lotto have rows for
+1-20 tickets.
 
 "Win" is any official prize, Big Lotto 普獎 included. Under a fair draw only the
 overlap between tickets changes these chances, so any relabelling of the
@@ -26,6 +29,7 @@ from lottolab.application.biglotto_layout_catalog import (
 from lottolab.application.biglotto_layout_catalog import (
     random_win_probability as big_lotto_random_probability,
 )
+from lottolab.application.biglotto_searched_layouts_r3 import current_best_big_lotto
 from lottolab.application.layout_win_probability import (
     LOTTERIES,
     LayoutCeilingKind,
@@ -103,6 +107,15 @@ class LayoutDecisionRow:
 
 
 def _big_lotto_best(ticket_count: int) -> tuple[Fraction, str, tuple[DecisionTicket, ...]]:
+    if ticket_count > 20:
+        current = current_best_big_lotto(ticket_count)
+        if current is None:
+            raise LookupError(f"no Big Lotto layout for {ticket_count} tickets")
+        return (
+            current.probability,
+            current.source,
+            tuple(DecisionTicket(tuple(ticket)) for ticket in current.tickets),
+        )
     source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
     tickets = next(
         candidate.tickets
@@ -141,11 +154,16 @@ def _best(
 
 
 def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ...]:
-    """Rows for 1-20 tickets: random chance, best-known layout, ceiling and tickets."""
+    """Rows for supported ticket counts, with extended Big Lotto coverage."""
     if lottery not in LOTTERIES:
         raise ValueError(f"unsupported lottery: {lottery}")
     rows: list[LayoutDecisionRow] = []
-    for ticket_count in DECISION_TICKET_COUNTS:
+    ticket_counts = (
+        (*DECISION_TICKET_COUNTS, *range(21, 55))
+        if lottery == "BIG_LOTTO"
+        else DECISION_TICKET_COUNTS
+    )
+    for ticket_count in ticket_counts:
         probability, source, tickets = _best(lottery, ticket_count)
         ceiling, kind = layout_ceiling(lottery, ticket_count)
         rows.append(

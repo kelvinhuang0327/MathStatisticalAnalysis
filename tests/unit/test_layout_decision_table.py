@@ -9,7 +9,15 @@ from typing import Any, cast
 
 import pytest
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.biglotto_layout_catalog import (
+    OFFICIAL_ANY_PRIZE,
+    best_known_layout,
+    exact_win_probability,
+)
+from lottolab.application.biglotto_searched_layouts_r3 import (
+    BIG_LOTTO_LAYOUTS_R3,
+    current_best_big_lotto,
+)
 from lottolab.application.layout_decision_table import (
     BIG_LOTTO_BEST_OUTCOMES,
     DECISION_TICKET_COUNTS,
@@ -48,7 +56,8 @@ def _report(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize("lottery", LOTTERIES)
 def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
     rows = layout_decision_table(lottery)  # type: ignore[arg-type]
-    assert [row.ticket_count for row in rows] == list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    expected_counts = range(1, 55) if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
+    assert [row.ticket_count for row in rows] == list(expected_counts)
     size, highest, special_max = SHAPES[lottery]
     previous = Fraction(0)
     for row in rows:
@@ -105,6 +114,34 @@ def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
     assert choice.probability == Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
     row = layout_decision_table("BIG_LOTTO")[ticket_count - 1]
     assert tuple(ticket.main_numbers for ticket in row.tickets) == choice.tickets
+
+
+def test_big_lotto_extended_rows_use_current_best_layouts() -> None:
+    rows = {row.ticket_count: row for row in layout_decision_table("BIG_LOTTO")}
+    for ticket_count in range(21, 55):
+        current = current_best_big_lotto(ticket_count)
+        assert current is not None
+        row = rows[ticket_count]
+        assert row.best_known == current.probability
+        assert row.source == current.source
+        assert tuple(ticket.main_numbers for ticket in row.tickets) == current.tickets
+        assert row.ceiling is None or row.best_known <= row.ceiling
+
+
+def test_big_lotto_r3_layout_matches_its_exact_certificate() -> None:
+    certificate_path = (
+        Path(__file__).resolve().parents[2]
+        / "docs/certificates/biglotto-k21-k54-anneal-layouts.json"
+    )
+    certificate = json.loads(certificate_path.read_text(encoding="utf-8"))
+    report = certificate["layouts"]["32"]
+    tickets, probability = BIG_LOTTO_LAYOUTS_R3[32]
+    assert tickets == tuple(tuple(ticket) for ticket in report["tickets"])
+    assert probability == Fraction(report["probability"])
+    assert probability == exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
+    assert report["losing_outcomes"] == OFFICIAL_ANY_PRIZE_DENOMINATOR - int(
+        probability * OFFICIAL_ANY_PRIZE_DENOMINATOR
+    )
 
 
 def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:

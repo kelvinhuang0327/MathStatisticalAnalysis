@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 CELL_TABLE = "replay_backfill_cells"
-CHILD_TABLES = ("replay_backfill_run_cells", "replay_backfill_tickets", "replay_backfill_training")
+CHILD_TABLES = (
+    "replay_backfill_run_cells",
+    "replay_backfill_tickets",
+    "replay_backfill_training",
+    "replay_backfill_cell_lineage",
+)
 LINEAGE_TABLE = "replay_backfill_execution_lineage"
 
 
@@ -39,6 +44,29 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def _cell_child_tables(connection: sqlite3.Connection) -> tuple[str, ...]:
+    names: list[str] = []
+    available = {
+        str(row[0])
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    for table in CHILD_TABLES:
+        if table in available:
+            names.append(table)
+    for (table,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+        table_name = str(table)
+        if table_name in names or table_name == CELL_TABLE:
+            continue
+        columns = {str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table_name}")')}
+        references_cells = any(
+            str(row[2]) == CELL_TABLE and str(row[4]) == "cell_identity"
+            for row in connection.execute(f'PRAGMA foreign_key_list("{table_name}")')
+        )
+        if references_cells and "cell_identity" in columns:
+            names.append(table_name)
+    return tuple(sorted(names))
 
 
 def _require_scratch_output(path: Path) -> Path:
@@ -222,7 +250,10 @@ def inventory(database: Path, output: Path) -> None:
 
 
 def _archive_execution(
-    source: sqlite3.Connection, key: tuple[str, str, str, str], path: Path
+    source: sqlite3.Connection,
+    key: tuple[str, str, str, str],
+    path: Path,
+    child_tables: tuple[str, ...],
 ) -> dict[str, Any]:
     cells = list(
         source.execute(
@@ -233,7 +264,7 @@ def _archive_execution(
     )
     ids = [str(row[0]) for row in cells]
     records: list[tuple[str, tuple[Any, ...]]] = [(CELL_TABLE, row) for row in cells]
-    for table in CHILD_TABLES:
+    for table in child_tables:
         records.extend(
             (table, row) for row in sorted(_rows(source, table, ids), key=lambda r: _json(r))
         )
@@ -274,11 +305,17 @@ def slim(database: Path, output: Path, lottery: str | None) -> None:
         try:
             removable, _effective, _superseded = lineage_states(connection)
             candidates = sorted(key for key in removable if lottery is None or key[0] == lottery)
-            manifest: dict[str, Any] = {"format": 1, "source": str(source_path), "executions": []}
+            child_tables = _cell_child_tables(connection)
+            manifest: dict[str, Any] = {
+                "format": 1,
+                "source": str(source_path),
+                "child_tables": list(child_tables),
+                "executions": [],
+            }
             archived_ids: list[str] = []
             for number, key in enumerate(candidates):
                 archive = bundle / f"execution-{number:04d}.jsonl.gz"
-                item = _archive_execution(connection, key, archive)
+                item = _archive_execution(connection, key, archive, child_tables)
                 manifest["executions"].append(item)
                 archived_ids.extend(
                     str(row[0])
@@ -294,7 +331,7 @@ def slim(database: Path, output: Path, lottery: str | None) -> None:
                 for offset in range(0, len(archived_ids), 500):
                     batch = archived_ids[offset : offset + 500]
                     marks = ",".join("?" for _ in batch)
-                    for table in CHILD_TABLES:
+                    for table in child_tables:
                         connection.execute(
                             f"DELETE FROM {table} WHERE cell_identity IN ({marks})", batch
                         )
@@ -329,7 +366,7 @@ def restore(database: Path, bundle: Path, identity: tuple[str, str, str, str]) -
     archive = bundle / item["archive"]
     if _file_sha256(archive) != item["archive_sha256"]:
         raise ValueError("archive SHA-256 mismatch")
-    tables = (CELL_TABLE, *CHILD_TABLES)
+    tables = (CELL_TABLE, *tuple(str(table) for table in manifest["child_tables"]))
     restored = 0
     connection = sqlite3.connect(database)
     try:

@@ -17541,6 +17541,23 @@
             },
             "type": "array",
             "title": "Rows"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "type": "object",
@@ -20637,6 +20654,23 @@
               }
             ],
             "title": "Run Id"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -21241,6 +21275,23 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -22578,6 +22629,23 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,
@@ -24008,6 +24076,23 @@
             },
             "type": "array",
             "title": "Groups"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
           }
         },
         "additionalProperties": false,

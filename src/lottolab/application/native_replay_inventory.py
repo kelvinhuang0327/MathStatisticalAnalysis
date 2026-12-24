@@ -8,7 +8,7 @@ import hashlib
 import inspect
 import random
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -261,6 +261,12 @@ _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS = {
     ),
     "legacy_biglotto__backtest_sum_constraint__acb3b118300d": (
         "ed9464715f8b435fae18643985f6cd9862a70fa07f1ccf092201a17dfaee3ee5"
+    ),
+    "legacy_biglotto__covering_strategy_research__214ecc206fc9_layout": (
+        "852d1667bf9d52ab9cba007ef659fa737bcb105d967a5e7bd86a650409b0c0f9"
+    ),
+    "legacy_biglotto__backtest_sum_constraint__acb3b118300d_layout": (
+        "c671a251ed53efcdb5ea8148af3fd9635b907c7144cc5bd621af5bbb5f180318"
     ),
 }
 
@@ -859,6 +865,13 @@ def native_strategy_inventory(
     # LGV1: fourteen listed parents only; runs after every parent above is bound.
     if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         add_ledger_layout_variants(bindings, accounts)
+    for strategy_id, fingerprint in _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS.items():
+        binding = bindings.get(strategy_id)
+        if binding is not None:
+            stable_strategy = replace(binding.strategy, fingerprint=fingerprint)
+            bindings[strategy_id] = ReplayStrategyBinding(stable_strategy, binding.implementation)
+            if strategy_id in accounts:
+                accounts[strategy_id]["fingerprint"] = fingerprint
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)

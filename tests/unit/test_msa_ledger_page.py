@@ -937,3 +937,72 @@ def test_page_stays_under_line_limit_and_reports_omitted_chains(tmp_path: Path) 
     assert len(page.splitlines()) <= 150
     assert "另有 170 筆" in page
     assert "20.0 GiB" in page
+
+
+def test_page_lists_existing_large_clear_candidates_from_full_task_chain(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    scratch = repo / ".task-data" / "_scratch"
+    output_root = scratch / "large-output"
+    output_root.mkdir(parents=True)
+    large_file = output_root / "kept-for-ledger.bin"
+    with large_file.open("wb") as stream:
+        stream.truncate(100 * 1024**2)
+    records = [
+        _task(
+            "large-parent",
+            created_at="2026-12-22T12:00:00+08:00",
+            done={
+                "code": "large-parent",
+                "finished_at": "2026-12-22T12:10:00+08:00",
+                "large_files": [
+                    {
+                        "relative_path": "kept-for-ledger.bin",
+                        "bytes": 100 * 1024**2,
+                        "classification": "CLEAR_CANDIDATE",
+                        "keep_reason": None,
+                    },
+                    {
+                        "relative_path": "removed.bin",
+                        "bytes": 100 * 1024**2,
+                        "classification": "CLEAR_CANDIDATE",
+                        "keep_reason": None,
+                    },
+                    {
+                        "relative_path": "retained.bin",
+                        "bytes": 100 * 1024**2,
+                        "classification": "RETAINED",
+                        "keep_reason": "needed for comparison",
+                    },
+                ],
+            },
+            owner_fields={"output_root_path": str(output_root)},
+        ),
+        _task(
+            "large-child",
+            created_at="2026-12-23T12:00:00+08:00",
+            continued_from="large-parent",
+            owner_fields={"output_root_path": str(scratch / "child-output")},
+        ),
+    ]
+    chains = ledger.build_chains(records)
+
+    page = ledger.render_page(
+        now=datetime(2026, 12, 23, 12, 0, tzinfo=UTC),
+        free_bytes=20 * ledger.GIB,
+        records=chains,
+        task_count=2,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=repo,
+        ledger_dir=scratch / "ledger",
+    )
+
+    assert str(large_file) in page
+    assert "msa_delete.py" in page
+    assert "實際釋放量以 msa_delete 預覽為準" in page
+    assert "removed.bin" not in page
+    assert "retained.bin" not in page

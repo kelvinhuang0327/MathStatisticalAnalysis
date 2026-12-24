@@ -21,12 +21,12 @@ import {
 
 const LOTTERY_VALUES: LotteryType[] = ['BIG_LOTTO', 'POWER_LOTTO', 'DAILY_539']
 const WINDOW_VALUES: RankingWindow[] = ['FULL', 'RECENT_750', 'RECENT_300', 'RECENT_50']
-const TICKET_VALUES = ['ALL', '2', '3', '5', '10', '20']
 const SHORT_HISTORY_THRESHOLD = 0.9
 const params = new URLSearchParams(window.location.search)
 const lottery = ref<LotteryType>(LOTTERY_VALUES.includes(params.get('lottery') as LotteryType) ? params.get('lottery') as LotteryType : 'BIG_LOTTO')
 const windowSize = ref<RankingWindow>(WINDOW_VALUES.includes(params.get('window') as RankingWindow) ? params.get('window') as RankingWindow : 'RECENT_300')
-const ticketFilter = ref(TICKET_VALUES.includes(params.get('tickets') ?? 'ALL') ? params.get('tickets') ?? 'ALL' : 'ALL')
+const initialTicketFilter = params.get('tickets') ?? 'ALL'
+const ticketFilter = ref(initialTicketFilter === 'ALL' || /^[1-9]\d*$/.test(initialTicketFilter) ? initialTicketFilter : 'ALL')
 const search = ref('')
 const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'evaluated'>('default')
 const showReplacedOriginals = ref(false)
@@ -40,6 +40,7 @@ const exclusionWarning = ref('')
 const loadedAt = ref('')
 const elapsedSeconds = ref(0)
 const rankingCache = new Map<string, { result: OfficialRankingResponse; loadedAt: string }>()
+const exclusionWarnings = new Map<string, string>()
 let elapsedTimer: ReturnType<typeof setInterval> | undefined
 let selectionInitialized = false
 const layoutProbabilities = ref<Map<number, number | null>>(new Map())
@@ -48,14 +49,19 @@ const layoutLoadError = ref(false)
 const layoutTableCache = new Map<LotteryType, Map<number, number | null>>()
 let generation = 0
 let layoutGeneration = 0
-watch([lottery, windowSize], async () => {
-  if (selectionInitialized) ticketFilter.value = 'ALL'
+async function loadRanking(force = false, resetTicket = false): Promise<void> {
+  if (resetTicket && selectionInitialized) ticketFilter.value = 'ALL'
   selectionInitialized = true
+  const selectedLottery = lottery.value
+  const selectedWindow = windowSize.value
+  const cacheKey = `${selectedLottery}/${selectedWindow}`
   const current = ++generation
-  const cacheKey = `${lottery.value}/${windowSize.value}`
+  if (force) rankingCache.delete(cacheKey)
   const cached = rankingCache.get(cacheKey)
-  exclusionWarning.value = ''
-  if (cached) {
+  exclusionWarning.value = exclusionWarnings.get(cacheKey) ?? ''
+  if (!force && cached) {
+    if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
+    elapsedTimer = undefined
     rows.value = cached.result.items
     runDiagnostics.value = cached.result.run_diagnostics ?? []
     familyVerdict.value = cached.result.family_verdict ?? null
@@ -76,12 +82,17 @@ watch([lottery, windowSize], async () => {
   familyVerdict.value = null
   eligibilitySummary.value = null
   try {
-    const result = await fetchOfficialRanking(lottery.value, windowSize.value, (reason) => {
-      if (current === generation) exclusionWarning.value = reason
+    const result = await fetchOfficialRanking(selectedLottery, selectedWindow, (reason) => {
+      const selectionChanged = `${lottery.value}/${windowSize.value}` !== cacheKey
+      if (current === generation || selectionChanged) exclusionWarnings.set(cacheKey, reason)
+      if (current === generation && !selectionChanged) exclusionWarning.value = reason
     })
     if (current === generation) {
       const loaded = new Date().toLocaleTimeString()
       rankingCache.set(cacheKey, { result, loadedAt: loaded })
+      if (ticketFilter.value !== 'ALL'
+        && !CANONICAL_TICKET_COUNTS.includes(Number(ticketFilter.value) as (typeof CANONICAL_TICKET_COUNTS)[number])
+        && !result.items.some((row) => String(row.ticket_count) === ticketFilter.value)) ticketFilter.value = 'ALL'
       rows.value = result.items
       runDiagnostics.value = result.run_diagnostics ?? []
       familyVerdict.value = result.family_verdict ?? null
@@ -94,56 +105,26 @@ watch([lottery, windowSize], async () => {
     if (current === generation) {
       loading.value = false
       if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
+      elapsedTimer = undefined
     }
   }
-}, { immediate: true })
+}
+watch([lottery, windowSize], () => { void loadRanking(false, true) }, { immediate: true })
 function refreshRanking(): void {
   const cacheKey = `${lottery.value}/${windowSize.value}`
-  rankingCache.delete(cacheKey)
-  void (async () => {
-    const current = ++generation
-    loading.value = true
-    error.value = ''
-    exclusionWarning.value = ''
-    rows.value = []
-    runDiagnostics.value = []
-    familyVerdict.value = null
-    eligibilitySummary.value = null
-    loadedAt.value = ''
-    elapsedSeconds.value = 0
-    if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
-    elapsedTimer = setInterval(() => { if (current === generation) elapsedSeconds.value += 1 }, 1000)
-    try {
-      const result = await fetchOfficialRanking(lottery.value, windowSize.value, (reason) => {
-        if (current === generation) exclusionWarning.value = reason
-      })
-      if (current !== generation) return
-      const loaded = new Date().toLocaleTimeString()
-      rankingCache.set(cacheKey, { result, loadedAt: loaded })
-      rows.value = result.items
-      runDiagnostics.value = result.run_diagnostics ?? []
-      familyVerdict.value = result.family_verdict ?? null
-      eligibilitySummary.value = result.eligibility_summary
-      loadedAt.value = loaded
-    } catch (cause) {
-      if (current === generation) error.value = cause instanceof Error ? cause.message : '載入失敗'
-    } finally {
-      if (current === generation) {
-        loading.value = false
-        if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
-      }
-    }
-  })()
+  exclusionWarnings.delete(cacheKey)
+  void loadRanking(true)
 }
 function updateUrl(): void {
   const next = new URL(window.location.href)
   next.searchParams.set('lottery', lottery.value)
   next.searchParams.set('window', windowSize.value)
-  next.searchParams.set('tickets', ticketFilter.value)
+  if (ticketFilter.value === 'ALL') next.searchParams.delete('tickets')
+  else next.searchParams.set('tickets', ticketFilter.value)
   window.history.replaceState(window.history.state, '', `${next.pathname}${next.search}${next.hash}`)
 }
-watch([lottery, windowSize, ticketFilter], updateUrl)
-onBeforeUnmount(() => { if (elapsedTimer !== undefined) clearInterval(elapsedTimer) })
+watch([lottery, windowSize, ticketFilter], updateUrl, { immediate: true })
+onBeforeUnmount(() => { if (elapsedTimer !== undefined) clearInterval(elapsedTimer); elapsedTimer = undefined })
 watch(lottery, async (selectedLottery) => {
   const current = ++layoutGeneration
   layoutLoading.value = true
@@ -198,6 +179,9 @@ const fullWindowMax = computed(() => rows.value.reduce((max, row) => Math.max(ma
 const shortHistoryRows = computed(() => windowSize.value === 'FULL'
   ? visibleRows.value.filter(row => row.evaluated < fullWindowMax.value * SHORT_HISTORY_THRESHOLD)
   : [])
+const allShortHistoryCount = computed(() => windowSize.value === 'FULL'
+  ? rows.value.filter(row => row.evaluated < fullWindowMax.value * SHORT_HISTORY_THRESHOLD).length
+  : 0)
 function isShortHistory(row: OfficialRankingRow): boolean {
   return windowSize.value === 'FULL' && row.evaluated < fullWindowMax.value * SHORT_HISTORY_THRESHOLD
 }
@@ -294,11 +278,11 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <small v-if="loadedAt" data-testid="ranking-loaded-at">取得時間：{{ loadedAt }}</small>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>
-    <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中有 {{ shortHistoryRows.length }} 列歷史較短（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>
+    <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中歷史較短：全部 {{ allShortHistoryCount }} 列；目前顯示 {{ shortHistoryRows.length }} 列（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
     <p v-if="loading">載入中…<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒；第一次計算可能需要數分鐘。</template></p><p v-else-if="error" role="alert">{{ error }}</p>
     <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>改用最佳排法</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
-      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong> <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
+      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong> <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="sortBy === 'default' && isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
     </tbody></table><p v-if="!visibleRows.length">沒有結果。</p></div>
   </section>
 </template>

@@ -19,7 +19,7 @@ const response = (lottery: string, window: string) => {
   return fixture
 }
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); window.history.replaceState(null, '', '/') })
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); window.history.replaceState(null, '', '/') })
 
 it('mounted panel reuses one GET per cached window and preserves excluded rows with zero POST', async () => {
   vi.stubEnv('VITE_RANKING_READONLY_PREVIEW', 'true')
@@ -142,6 +142,30 @@ it('does not display an older preview response after the user changes windows', 
   expect(wrapper.text()).not.toContain('BIG_LOTTO|RECENT_300-included')
   expect(calls).toHaveLength(2)
   expect(calls.every(url => url.includes('/readonly-preview?'))).toBe(true)
+})
+
+it('keeps only the last of three quick selections and clears every loading timer', async () => {
+  vi.useFakeTimers()
+  vi.stubEnv('VITE_RANKING_READONLY_PREVIEW', 'true')
+  const pending: Array<(value: Response) => void> = []
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => pending.push(resolve))))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  await wrapper.get('[data-testid="official-window"]').setValue('FULL')
+  await flushPromises()
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_50')
+  await flushPromises()
+  expect(pending).toHaveLength(3)
+  expect(vi.getTimerCount()).toBe(1)
+  pending[0]({ ok: true, json: async () => response('BIG_LOTTO', 'RECENT_300') } as Response)
+  pending[1]({ ok: true, json: async () => response('BIG_LOTTO', 'FULL') } as Response)
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('BIG_LOTTO|FULL-included')
+  pending[2]({ ok: true, json: async () => response('BIG_LOTTO', 'RECENT_50') } as Response)
+  await flushPromises()
+  expect(wrapper.text()).toContain('BIG_LOTTO|RECENT_50-included')
+  expect(wrapper.text()).not.toContain('BIG_LOTTO|RECENT_300-included')
+  expect(vi.getTimerCount()).toBe(0)
 })
 
 it('uses the URL selection, reuses loaded combinations, and refreshes only on request', async () => {

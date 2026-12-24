@@ -71,6 +71,7 @@ afterEach(() => {
   document.body.replaceChildren()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  window.history.replaceState(null, '', '/')
 })
 
 beforeEach(() => markLayoutVisible())

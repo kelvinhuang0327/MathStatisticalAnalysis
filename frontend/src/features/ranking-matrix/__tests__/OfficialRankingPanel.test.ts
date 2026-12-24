@@ -72,6 +72,7 @@ function verdictSeedRow(seed: VerdictSeedCase, row: VerdictSeedRow, ticketCount 
 vi.mock('../../../api/layoutWinProbability', () => ({ queryLayoutDecisionTable: vi.fn() }))
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.mocked(queryLayoutDecisionTable).mockReset()
@@ -246,6 +247,76 @@ it('keeps the ranking visible and reports an exclusion POST failure', async () =
   await flushPromises()
   expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').text()).toContain('HTTP 500')
+  expect(wrapper.find('table').exists()).toBe(true)
+})
+
+it('does not wait for exclusion POST and keeps its warning with the selection', async () => {
+  let rejectPost: ((cause: Error) => void) | undefined
+  const fetchMock = vi.fn<typeof fetch>((input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/experiment-results/ranking-exclusions') {
+      return new Promise<Response>((_resolve, reject) => { rejectPost = reject })
+    }
+    const params = new URL(url, 'http://localhost').searchParams
+    const result = rankingFixtures as Record<string, Record<string, unknown>>
+    return Promise.resolve({ ok: true, json: async () => result[`${params.get('lottery_type')}|${params.get('window')}`] } as Response)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('table').exists()).toBe(true)
+  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').exists()).toBe(false)
+  rejectPost?.(new Error('network down'))
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
+  await wrapper.get('[data-testid="official-window"]').setValue('FULL')
+  await flushPromises()
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_300')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
+})
+
+it.each([1, 4, 25])('preserves URL ticket filter %i when that count is in the loaded ranking', async (ticketCount) => {
+  window.history.replaceState(null, '', `/ranking?lottery=BIG_LOTTO&window=RECENT_300&tickets=${ticketCount}#ranking`)
+  const payload = (rankingFixtures as Record<string, { items: Array<Record<string, unknown>> }>)['BIG_LOTTO|RECENT_300']
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') return { ok: true } as Response
+    return { ok: true, json: async () => ({ ...payload, items: payload.items.map((row) => ({ ...row, ticket_count: ticketCount })) }) } as Response
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect((wrapper.get('select:not([data-testid])').element as HTMLSelectElement).value).toBe(String(ticketCount))
+  expect(new URL(window.location.href).searchParams.get('tickets')).toBe(String(ticketCount))
+})
+
+it('falls back to ALL for a numeric URL ticket filter missing from canonical and loaded counts', async () => {
+  window.history.replaceState(null, '', '/ranking?lottery=BIG_LOTTO&window=RECENT_300&tickets=26#ranking')
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') return { ok: true } as Response
+    return { ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect((wrapper.get('select:not([data-testid])').element as HTMLSelectElement).value).toBe('ALL')
+  expect(new URL(window.location.href).searchParams.has('tickets')).toBe(false)
+})
+
+it('reports the exclusion timeout while keeping the GET result visible', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Request timed out', 'AbortError')), { once: true })
+      })
+    }
+    return Promise.resolve({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('table').exists()).toBe(true)
+  await vi.advanceTimersByTimeAsync(10_000)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('Request timed out')
   expect(wrapper.find('table').exists()).toBe(true)
 })
 
@@ -711,6 +782,21 @@ function layoutTable(lottery: LayoutLottery, bestByTicket: Record<number, number
   } as unknown as LayoutDecisionTableResponse
 }
 
+it('marks only histories below ninety percent and reports all versus filtered counts', async () => {
+  window.history.replaceState(null, '', '/ranking?lottery=BIG_LOTTO&window=FULL&tickets=ALL')
+  const wrapper = await mountRows([
+    comparisonRow('long-history', { evaluated: 1000, successes: 100 }),
+    comparisonRow('at-threshold', { evaluated: 900, successes: 90 }),
+    comparisonRow('short-history', { evaluated: 899, successes: 89 }),
+  ])
+  expect(wrapper.get('[data-testid="short-history-summary"]').text()).toContain('全部 1 列；目前顯示 1 列')
+  expect(wrapper.findAll('[data-testid="short-history-mark"]')).toHaveLength(1)
+  expect(wrapper.get('[data-testid="short-history-mark"]').text()).toContain('899／1000 期')
+  await wrapper.get('[data-testid="ranking-search"]').setValue('long-history')
+  expect(wrapper.get('[data-testid="short-history-summary"]').text()).toContain('全部 1 列；目前顯示 0 列')
+  expect(wrapper.findAll('[data-testid="short-history-mark"]')).toHaveLength(0)
+})
+
 const rankingRows = (wrapper: ReturnType<typeof mount>) =>
   wrapper.findAll('tbody tr').filter(row => row.find('[data-testid="ranking-cell"]').exists())
 
@@ -764,6 +850,8 @@ it('shows the group luck line and the group-only correction note without changin
   expect(luckLine).toContain('組內策略相似時運氣線會偏高')
   expect(rankingRows(wrapper).map(row => row.findAll('td')[21]?.text()))
     .toEqual(['0.0400 / 0.0400', '0.0400 / 0.0400'])
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('rate')
+  expect(wrapper.findAll('[data-testid="luck-line-row"]')).toHaveLength(0)
 })
 
 it('shows a multi-row group in comparison order with both gains and the group Holm value', async () => {

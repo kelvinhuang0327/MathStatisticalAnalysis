@@ -153,9 +153,7 @@ def _rows_from_snapshot(
     return combined, hashes
 
 
-def _database_periods(
-    database: Path, inventory: Any, include_random_controls: bool = False
-) -> dict[tuple[str, str, str], int]:
+def _database_periods(database: Path, inventory: Any) -> dict[tuple[str, str, str], int]:
     """Count completed target periods from the backfill database, without writes."""
     uri = f"file:{database.resolve().as_posix()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
@@ -164,10 +162,6 @@ def _database_periods(
         for item in inventory:
             lottery = item.lottery_type.value
             if lottery not in LIMITS:
-                continue
-            if not include_random_controls and any(
-                token in item.strategy_id.lower() for token in ("random", "histseed")
-            ):
                 continue
             rows = connection.execute(
                 "SELECT target_draw_id, execution_version FROM replay_backfill_cells "
@@ -235,10 +229,15 @@ def build(
         if (item.lottery_type.value, item.strategy_id, item.strategy_version or "")
         not in denominator
     ]
+    # Skip only identities classified as random controls. A name that merely
+    # contains "random" can belong to a real method, which must still be counted.
+    queried_inventory = [
+        item
+        for item in outside_inventory
+        if include_random_controls or classify(item, exceptions)[0] != "隨機對照"
+    ]
     database_periods = (
-        _database_periods(database, outside_inventory, include_random_controls)
-        if database is not None
-        else {}
+        _database_periods(database, queried_inventory) if database is not None else {}
     )
     for item in inventory:
         key = (item.lottery_type.value, item.strategy_id, item.strategy_version or "")
@@ -310,7 +309,9 @@ def build(
                 str(database.resolve()) if database is not None else "期數未查"
             ),
             "random_control_period_lookup": (
-                "已查" if include_random_controls else "對照組，未查（預設略過隨機對照身分）"
+                "已查"
+                if include_random_controls
+                else f"對照組，未查 {len(outside_inventory) - len(queried_inventory)} 個"
             ),
         },
         "registered_count": len(inventory),
@@ -382,6 +383,13 @@ def main() -> int:
             args.output.write_text(rendered, encoding="utf-8")
         else:
             print(rendered, end="")
+        if code:
+            for row in report["unexplained_complete_noncontrol"]:
+                print(
+                    f"UNEXPLAINED: {row['lottery_type']} {row['strategy_id']} "
+                    f"{row['strategy_version']}",
+                    file=sys.stderr,
+                )
         return code
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

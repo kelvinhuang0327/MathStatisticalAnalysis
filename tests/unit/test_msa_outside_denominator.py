@@ -207,3 +207,46 @@ def test_selection_end_dates_come_from_the_guarded_repository(tmp_path: Path) ->
     assert report._selection_end_dates(database) == {  # pyright: ignore[reportPrivateUsage]
         lottery: "2000-01-02" for lottery in report.LIMITS
     }
+
+
+def test_only_classified_random_controls_skip_the_period_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_item(strategy_id: str, source_kind: str) -> Any:
+        return SimpleNamespace(
+            lottery_type=SimpleNamespace(value="BIG_LOTTO"),
+            strategy_id=strategy_id,
+            strategy_version="v1",
+            source_kind=source_kind,
+            replay_data_status=SimpleNamespace(value="NO_HISTORY"),
+            execution_capability=SimpleNamespace(value="UNAVAILABLE"),
+            execution_block_reason=None,
+            wrapper_callable=None,
+            native_ticket_count=1,
+        )
+
+    items = (
+        fake_item("method_random_split", "REPLAY_BACKFILL_IMPORTED_RESULT"),
+        fake_item("stage_random_control", "REPLAY_BACKFILL_STAGE_CANDIDATE"),
+    )
+    queried: list[str] = []
+
+    def fake_periods(_database: Path, inventory: Any) -> dict[tuple[str, str, str], int]:
+        queried.extend(item.strategy_id for item in inventory)
+        return {}
+
+    def fake_load_policy(_path: Path) -> tuple[list[object], str]:
+        return [], ""
+
+    def fake_build_report(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"lotteries": {}}
+
+    monkeypatch.setattr(
+        report, "load_replay_strategy_inventory", lambda: SimpleNamespace(items=items)
+    )
+    monkeypatch.setattr(report.coverage, "load_exclusion_policy", fake_load_policy)
+    monkeypatch.setattr(report.coverage, "build_report", fake_build_report)
+    monkeypatch.setattr(report, "_database_periods", fake_periods)
+    result, _ = report.build([], database=tmp_path / "unused.sqlite3")
+    assert queried == ["method_random_split"]
+    assert result["scope"]["random_control_period_lookup"] == "對照組，未查 1 個"

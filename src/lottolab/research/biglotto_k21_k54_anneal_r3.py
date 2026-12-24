@@ -17,6 +17,7 @@ from typing import Any
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, exact_win_probability
 
 TOTAL = 85_900_584
+OFFICIAL_TOTAL = 601_304_088
 C_SOURCE = Path(__file__).with_suffix(".c")
 
 
@@ -76,11 +77,14 @@ def check_certificate(path: Path) -> int:
     for raw in payload["layouts"].values():
         tickets = tuple(tuple(ticket) for ticket in raw["tickets"])
         probability = exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
-        if TOTAL - int(probability * TOTAL) != int(raw["losing_outcomes"]):
+        seven_set_losing = TOTAL - int(probability * TOTAL)
+        if seven_set_losing != int(raw["seven_set_losing_outcomes"]):
             raise SystemExit(f"Python exact mismatch for K={len(tickets)}: {probability}")
         result = _run_c(tickets, 0, int(raw["seeds"][0]))
-        if result["new_losing"] != int(raw["losing_outcomes"]):
+        if result["new_losing"] != seven_set_losing:
             raise SystemExit(f"C exact mismatch for K={len(tickets)}: {result['new_losing']}")
+        if int(probability * OFFICIAL_TOTAL) != int(raw["winning_outcomes"]):
+            raise SystemExit(f"official outcome count mismatch for K={len(tickets)}")
         checked += 1
     print(f"checked={checked} layouts; Python and C exact losing counts agree")
     return 0

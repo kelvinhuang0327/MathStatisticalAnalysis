@@ -86,6 +86,8 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     ),
     "msa_weekly_cycle": (
         "tools/msa_weekly_cycle.py",
+        "tools/msa_forward_next.py",
+        "tools/msa_forward_structural_log.py",
         "tools/msa_sync_draws.py",
         "tools/msa_scratch_clone_guard.py",
         "tools/msa_fetch_official_draws.py",

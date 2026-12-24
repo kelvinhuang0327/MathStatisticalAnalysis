@@ -13,9 +13,11 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
@@ -24,13 +26,29 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(_ROOT), str(_ROOT / "src")]
 
+from lottolab.application.holdout.promotion import CUTOVER
+from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.taiwan_lottery_draw_provider import DrawProviderTLSVerificationError
 from lottolab.research.exact_coverage_baseline import exact_random_portfolio_coverage
-from tools import msa_main_freshness, msa_sync_draws, msa_weekly_purchase_plan
+from tools import (
+    msa_forward_next,
+    msa_forward_structural_log,
+    msa_main_freshness,
+    msa_sync_draws,
+    msa_weekly_purchase_plan,
+)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 SCRATCH_COMPONENTS = (".task-data", "_scratch")
 DEFAULT_OUTPUT_ROOT_NAME = "weekly-cycle"
 DEFAULT_RECORDS_NAME = "records.jsonl"
+OFFLINE_FILENAME = "offline-settlement.json"
+NOT_CHECKED = "本次未核對官網"
+UNREACHABLE_TEXT = {"TLS_VERIFICATION": "官網憑證被攔截（TLS 驗證失敗）", "NETWORK": "連不上官網"}
+# Lunar New Year adds draws off the regular weekdays (Big Lotto daily, 539 on Sundays).
+# The extras of 2023-2026 all fell between 21 January and 2 March.
+NEW_YEAR_WINDOW = ((1, 15), (3, 10))
+EXTRA_DRAW_LOTTERIES = (LotteryType.BIG_LOTTO, LotteryType.DAILY_539)
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -38,11 +56,27 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 class CycleError(RuntimeError):
     """A cycle step stopped before later tools could run."""
 
-    def __init__(self, step: str, reason: str, command: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        step: str,
+        reason: str,
+        command: Sequence[str] | None = None,
+        *,
+        stderr: str = "",
+    ) -> None:
         self.step = step
         self.reason = reason
         self.command = tuple(command or ())
+        self.stderr = stderr
         super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class DrawGap:
+    """One reason the local database cannot vouch for every draw up to the check date."""
+
+    message: str
+    first_uncovered: date | None  # None when an earlier check date cannot help
 
 
 def _date(value: str) -> date:
@@ -114,8 +148,239 @@ def _run_step(
             or completed.stdout.strip()
             or "tool exited without output"
         )
-        raise CycleError(step, f"exit {completed.returncode}: {details}", command)
+        raise CycleError(
+            step, f"exit {completed.returncode}: {details}", command, stderr=completed.stderr
+        )
     return completed.stdout
+
+
+def _unreachable_reason(error: CycleError) -> str | None:
+    """Why the official site could not be reached, or None for every other failure."""
+    lines = error.stderr.splitlines()
+    if error.step == "draw-sync-preview":
+        marker = msa_sync_draws.UNREACHABLE_MARKER
+        for line in lines:
+            if line.startswith(marker):
+                return line.removeprefix(marker)
+    elif error.step == "official-draw-stage":
+        # That tool prints a traceback; its last line names the exception.
+        tls = DrawProviderTLSVerificationError
+        if any(line.startswith(f"{tls.__module__}.{tls.__qualname__}:") for line in lines):
+            return "TLS_VERIFICATION"
+    return None
+
+
+def _days(after: date, through: date) -> Iterator[date]:
+    day = after + timedelta(days=1)
+    while day <= through:
+        yield day
+        day += timedelta(days=1)
+
+
+def local_draw_gaps(
+    lottery: LotteryType,
+    draws: Sequence[tuple[str, date]],
+    *,
+    check_date: date,
+    now: datetime,
+) -> list[DrawGap]:
+    """What keeps ``draws`` from proving every draw since the switch date to ``check_date``.
+
+    Period numbers rise by one within a year, so a skipped number is a missing draw.
+    After the latest stored draw only the calendar is left: an absent regular draw day
+    counts as missing. ``now`` is Taipei time; today's draw is not expected before 20:00.
+    """
+    name = lottery.value
+    ordered = sorted(draws, key=lambda row: (row[1], int(row[0])))
+    earlier = [row for row in ordered if row[1] < CUTOVER]
+    rows = earlier[-1:] + ordered[len(earlier) :]
+    if not rows:
+        return [DrawGap(f"{name}：本機沒有開獎資料，無法判斷缺哪些期", None)]
+    weekdays = msa_forward_next.SCHEDULES[lottery]
+    gaps: list[DrawGap] = []
+    for (before_number, before), (number, day) in pairwise(rows):
+        first = int(before_number[-6:]) + 1
+        if number[:-6] != before_number[:-6]:
+            first = 1
+            gaps.extend(
+                DrawGap(f"{name} {missed}：本機沒有這一期（年底）", None)
+                for missed in _days(before, date(before.year, 12, 31))
+                if missed.weekday() in weekdays
+            )
+        missing = [f"{number[:-6]}{sequence:06d}" for sequence in range(first, int(number[-6:]))]
+        if missing:
+            expected = [
+                missed.isoformat()
+                for missed in _days(before, day - timedelta(days=1))
+                if missed.weekday() in weekdays
+            ]
+            gaps.append(
+                DrawGap(
+                    f"{name} 缺期號 {'、'.join(missing)}（{before} 與 {day} 之間；"
+                    f"例行開獎日 {'、'.join(expected) or '無法判斷'}）",
+                    None,
+                )
+            )
+    for day in _days(rows[-1][1], check_date):
+        if day == now.date() and now.time() < msa_forward_next.DRAW_CUTOFF:
+            continue
+        month_day = (day.month, day.day)
+        if day.weekday() in weekdays:
+            note = "（今天已過 20:00，可能已開獎）" if day == now.date() else ""
+            gaps.append(DrawGap(f"{name} {day}：本機沒有這一期{note}", day))
+        elif (
+            lottery in EXTRA_DRAW_LOTTERIES
+            and NEW_YEAR_WINDOW[0] <= month_day <= NEW_YEAR_WINDOW[1]
+        ):
+            gaps.append(DrawGap(f"{name} {day}：春節期間可能加開，本機無法判斷是否開獎", day))
+    return gaps
+
+
+def require_complete_local_draws(
+    database: Path,
+    *,
+    check_date: date,
+    now: datetime,
+    loader: msa_forward_next.DrawLoader,
+) -> None:
+    """Stop unless the local copy holds every draw of all three lotteries to ``check_date``."""
+    gaps: list[DrawGap] = []
+    for lottery in msa_forward_next.SCHEDULES:
+        try:
+            draws = [(row.draw_number, row.draw_date) for row in loader(database, lottery)]
+            gaps.extend(local_draw_gaps(lottery, draws, check_date=check_date, now=now))
+        except (OSError, ValueError, RuntimeError) as error:
+            raise CycleError(
+                "local-draw-completeness", f"cannot check {lottery.value}: {error}"
+            ) from error
+    if not gaps:
+        return
+    reason = f"本機開獎庫無法證明到 {check_date} 為止每一期都在：" + "".join(
+        f"\n  - {gap.message}" for gap in gaps
+    )
+    uncovered = [gap.first_uncovered for gap in gaps if gap.first_uncovered is not None]
+    if len(uncovered) == len(gaps):
+        complete = min(uncovered) - timedelta(days=1)
+        reason += (
+            f"\n本機完整到 {complete}；若只要結算到那一天，可加 --local-through {complete}"
+            "（之後的期別保持待開獎）。"
+        )
+    raise CycleError("local-draw-completeness", reason)
+
+
+def _offline_runs(output_root: Path) -> list[Path]:
+    return sorted(output_root.glob(f"run-*/{OFFLINE_FILENAME}"))
+
+
+def _write_offline_settlement(
+    path: Path,
+    *,
+    reason: str,
+    check_date: date,
+    created_at: datetime,
+    database_sha256: str,
+    settled_records: Sequence[dict[str, object]],
+) -> None:
+    """Keep the draws an unchecked settlement used, so a later run can compare them."""
+    fields = (
+        "key",
+        "status",
+        "draw_date",
+        "winning_main_numbers",
+        "winning_special_number",
+        "any_prize",
+        "actual_draws",
+    )
+    document = {
+        "official_check": "NOT_CHECKED",
+        "reason": reason,
+        "check_date": check_date.isoformat(),
+        "created_at": created_at.isoformat(),
+        "formal_database_sha256": database_sha256,
+        "settlements": [{name: record.get(name) for name in fields} for record in settled_records],
+    }
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def _used_draws(
+    settlement: dict[str, object],
+) -> list[tuple[str, str, tuple[int, ...] | None, tuple[int, ...]]]:
+    """(period, date, main numbers or None, special numbers) one settlement relied on."""
+    key = cast(dict[str, object], settlement["key"])
+    main = settlement.get("winning_main_numbers")
+    if isinstance(main, list):
+        special = settlement.get("winning_special_number")
+        return [
+            (
+                str(key["target_draw_number"]),
+                str(settlement["draw_date"]),
+                tuple(sorted(cast(list[int], main))),
+                () if special is None else (cast(int, special),),
+            )
+        ]
+    observed = cast(list[dict[str, object]], settlement.get("actual_draws") or [])
+    return [(str(row["draw_number"]), str(row["draw_date"]), None, ()) for row in observed]
+
+
+def recheck_offline_settlements(output_root: Path, stage_database: Path) -> list[str]:
+    """Compare what earlier unchecked settlements used with this run's official data."""
+    runs = _offline_runs(output_root)
+    if not runs:
+        return []
+    official = msa_sync_draws.load_official_source(stage_database)
+    matched: set[str] = set()
+    differing: set[str] = set()
+    outside: set[str] = set()
+    unreadable: list[str] = []
+    for path in runs:
+        try:
+            document = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+            for settlement in cast(list[dict[str, object]], document["settlements"]):
+                key = cast(dict[str, object], settlement["key"])
+                lottery = str(key["lottery_type"])
+                stream = str(key.get("forecast_stream_id", ""))
+                for number, day, main, special in _used_draws(settlement):
+                    label = f"{lottery} {number}（{stream}）"
+                    draw = official.get((lottery, number))
+                    if draw is None:
+                        outside.add(label)
+                    elif draw.date == day and (
+                        main is None
+                        or (tuple(sorted(draw.main)), tuple(draw.special)) == (main, special)
+                    ):
+                        matched.add(label)
+                    else:
+                        used = "" if main is None else f" {list(main)} {list(special)}"
+                        differing.add(
+                            f"{label}：當時用 {day}{used}，官方 "
+                            f"{draw.date} {list(draw.main)} {list(draw.special)}"
+                        )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            unreadable.append(f"- 無法讀取 {path}：{error}")
+    return [
+        f"- 一致 {len(matched)} 筆；需要更正 {len(differing)} 筆；"
+        f"超出本次官網覆核範圍 {len(outside)} 筆",
+        *(f"- 需要更正：{line}" for line in sorted(differing)),
+        *(f"- 未能覆核：{line}" for line in sorted(outside)),
+        *unreadable,
+    ]
+
+
+def _note_offline_history(error: CycleError, output_root: Path) -> None:
+    """On a data failure, point at the unchecked settlements that may be affected."""
+    runs = _offline_runs(output_root)
+    if not runs or _unreachable_reason(error) is not None:
+        return
+    error.reason += (
+        f"\n先前有 {len(runs)} 次{NOT_CHECKED}的結算，所用期號與號碼在 "
+        f"{output_root}/run-*/{OFFLINE_FILENAME}，請與上面的期號對照。"
+    )
+    error.args = (error.reason,)
 
 
 def _jsonl(text: str, source: str) -> list[dict[str, object]]:
@@ -192,6 +457,7 @@ def random_baseline_probability(lottery: str, ticket_count: int) -> Fraction | N
 
 def _line_table(
     records: Sequence[dict[str, object]],
+    result_note: str = "",
 ) -> list[str]:
     lines = [
         "| 彩種 | 開獎日／期號 | 票數 | 結果 | 精確期望 | 隨機基準 |",
@@ -212,6 +478,8 @@ def _line_table(
             result = "否"
         else:
             result = "待開獎"
+        if won is not None:
+            result += result_note
         baseline = random_baseline_probability(lottery, count)
         lines.append(
             f"| {lottery} | {draw_date}／{draw_number} | {count} | {result} | "
@@ -230,6 +498,9 @@ def render_summary(
     plan_week: date,
     draw_source: str,
     write_result: str,
+    unchecked_reason: str | None = None,
+    check_date: date | None = None,
+    recheck_lines: Sequence[str] = (),
 ) -> str:
     report_rows_value = weekly_report.get("summary", [])
     all_report_rows = (
@@ -245,13 +516,23 @@ def render_summary(
             for key in ("evaluated_draws", "missing_draws")
         )
     ]
+    action = f"若正式庫有缺口，請在互動終端機執行 `{owner_command}`，並輸入 `y` 確認。"
+    unchecked_lines: list[str] = []
+    if unchecked_reason is not None:
+        why = UNREACHABLE_TEXT.get(unchecked_reason, unchecked_reason)
+        action = f"{NOT_CHECKED}（{why}）；連得上官網時請再跑一次本流程覆核。{action}"
+        unchecked_lines.append(
+            f"- **{NOT_CHECKED}**：{why}。結算與期號只依本機開獎庫；"
+            f"本機到 {check_date} 為止沒有缺期。"
+        )
     lines = [
-        f"Owner 要做的事：若正式庫有缺口，請在互動終端機執行 `{owner_command}`，並輸入 `y` 確認。",
+        f"Owner 要做的事：{action}",
         "",
         "# 每週前瞻一頁摘要",
         "",
         f"- 私有複本結算來源：{draw_source}",
         "- 本頁只列描述統計；沒有顯著性或策略有效判定。",
+        *unchecked_lines,
         "",
         "## 開獎缺口與正式庫同步預覽",
         "",
@@ -263,9 +544,12 @@ def render_summary(
         "",
     ]
     if settled_records:
-        lines.extend(_line_table(settled_records))
+        note = "" if unchecked_reason is None else "（未核對官網）"
+        lines.extend(_line_table(settled_records, note))
     else:
         lines.append("目前沒有已結算紀錄。")
+    if recheck_lines:
+        lines += ["", "## 先前未核對官網的結算覆核", "", *recheck_lines]
     lines += [
         "",
         "## 下週登記",
@@ -333,6 +617,10 @@ def run_cycle(
     as_of: date,
     write: bool,
     runner: CommandRunner = subprocess.run,
+    local_draws_if_unreachable: bool = False,
+    draw_loader: msa_forward_next.DrawLoader | None = None,
+    now: datetime | None = None,
+    local_through: date | None = None,
 ) -> Path:
     worktree_root = Path(__file__).resolve().parents[1]
     main_root = main_checkout_root(worktree_root)
@@ -342,8 +630,12 @@ def run_cycle(
     if any(part.lower() == "lotterynew" for part in records_path.resolve().parts):
         raise CycleError("paths", "--records must not contain a LotteryNew directory")
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    observed = datetime.now(TAIPEI)
-    run_name = f"run-{observed:%Y%m%dT%H%M%S}-{os.getpid()}-{observed.microsecond:06d}"
+    started = datetime.now(TAIPEI)
+    observed = started if now is None else now.astimezone(TAIPEI)
+    # Only for the fallback; the official tools keep --as-of, which they reject when it
+    # is older than the latest draw on the official page.
+    check_date = min(local_through or as_of, observed.date())
+    run_name = f"run-{started:%Y%m%dT%H%M%S}-{os.getpid()}-{started.microsecond:06d}"
     run_root = output_root / run_name
     run_root.mkdir(mode=0o700)
     python = sys.executable
@@ -365,16 +657,25 @@ def run_cycle(
         "--as-of",
         as_of.isoformat(),
     ]
-    sync_preview = _run_step(
-        "draw-sync-preview",
-        sync_command,
-        cwd=worktree_root,
-        env=environment,
-        run_root=run_root,
-        runner=runner,
-    )
+    unchecked: str | None = None  # set when this run goes on without the official site
+    try:
+        sync_preview = _run_step(
+            "draw-sync-preview",
+            sync_command,
+            cwd=worktree_root,
+            env=environment,
+            run_root=run_root,
+            runner=runner,
+        )
+    except CycleError as error:
+        unchecked = _unreachable_reason(error) if local_draws_if_unreachable else None
+        if unchecked is None:
+            _note_offline_history(error, output_root)
+            raise
+        sync_preview = error.stderr
 
     clone_database = run_root / "private" / "lottolab.db"
+    clone_database.parent.mkdir(mode=0o700)  # the clone guard needs an existing folder
     clone_holder = f"wfc1-weekly-forward-cycle-{run_name.removeprefix('run-')}"
     clone_tool = worktree_root / "tools" / "msa_scratch_clone_guard.py"
     clone_command = [
@@ -400,37 +701,60 @@ def run_cycle(
     )
 
     try:
-        stage_root = run_root / "fetch" / ".task-data" / "_scratch" / "official-draws-stage"
-        fetch_command = [
-            python,
-            str(worktree_root / "tools" / "msa_fetch_official_draws.py"),
-            "--database",
-            str(clone_database),
-            "--output-dir",
-            str(stage_root),
-            "--as-of",
-            as_of.isoformat(),
-        ]
-        _run_step(
-            "official-draw-stage",
-            fetch_command,
-            cwd=worktree_root,
-            env=environment,
-            run_root=run_root,
-            runner=runner,
-        )
-        stage_database = stage_root / "staged_draws.sqlite3"
+        # The guard leaves the clone 0444; the draw loader and the private sync need 0600.
         try:
-            appended = apply_private_official_stage(
-                stage_database,
+            os.chmod(clone_database, 0o600)
+        except OSError as error:
+            raise CycleError("private-draw-clone", str(error)) from error
+        recheck_lines: list[str] = []
+        if unchecked is None:
+            stage_root = run_root / "fetch" / ".task-data" / "_scratch" / "official-draws-stage"
+            fetch_command = [
+                python,
+                str(worktree_root / "tools" / "msa_fetch_official_draws.py"),
+                "--database",
+                str(clone_database),
+                "--output-dir",
+                str(stage_root),
+                "--as-of",
+                as_of.isoformat(),
+            ]
+            try:
+                _run_step(
+                    "official-draw-stage",
+                    fetch_command,
+                    cwd=worktree_root,
+                    env=environment,
+                    run_root=run_root,
+                    runner=runner,
+                )
+            except CycleError as error:
+                unchecked = _unreachable_reason(error) if local_draws_if_unreachable else None
+                if unchecked is None:
+                    _note_offline_history(error, output_root)
+                    raise
+            else:
+                stage_database = stage_root / "staged_draws.sqlite3"
+                try:
+                    appended = apply_private_official_stage(
+                        stage_database,
+                        clone_database,
+                        run_root / "private-sync-backups",
+                    )
+                    recheck_lines = recheck_offline_settlements(output_root, stage_database)
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise CycleError("private-draw-sync", str(error)) from error
+                (run_root / "private-draw-sync.txt").write_text(
+                    f"private_clone_appended={appended}\nsource={stage_database}\n",
+                    encoding="utf-8",
+                )
+        if unchecked is not None:
+            require_complete_local_draws(
                 clone_database,
-                run_root / "private-sync-backups",
+                check_date=check_date,
+                now=observed,
+                loader=draw_loader or msa_forward_structural_log.load_draws,
             )
-        except (OSError, ValueError, RuntimeError) as error:
-            raise CycleError("private-draw-sync", str(error)) from error
-        (run_root / "private-draw-sync.txt").write_text(
-            f"private_clone_appended={appended}\nsource={stage_database}\n", encoding="utf-8"
-        )
 
         settlement_dir = run_root / "settlement"
         settlement_dir.mkdir(mode=0o700)
@@ -454,6 +778,15 @@ def run_cycle(
             runner=runner,
         )
         settled_records = _jsonl(settlement_path.read_text(encoding="utf-8"), "settlement")
+        if unchecked is not None:
+            _write_offline_settlement(
+                run_root / OFFLINE_FILENAME,
+                reason=unchecked,
+                check_date=check_date,
+                created_at=observed,
+                database_sha256=formal_before[2],
+                settled_records=settled_records,
+            )
 
         plan_command = [
             python,
@@ -536,6 +869,10 @@ def run_cycle(
         owner_command = _command_text(
             [python, str(worktree_root / "tools" / "msa_sync_draws.py"), "--official", "--execute"]
         )
+        draw_source = f"受控私有複本 {clone_database}；官方資料經 msa_fetch_official_draws 驗證"
+        if unchecked is not None:
+            draw_source = f"受控私有複本 {clone_database}；只用本機開獎庫，{NOT_CHECKED}"
+            cast(dict[str, object], weekly_report)["official_check"] = "NOT_CHECKED"
         summary = render_summary(
             owner_command=owner_command,
             sync_preview=sync_preview,
@@ -543,8 +880,11 @@ def run_cycle(
             planned_records=planned_records,
             weekly_report=cast(dict[str, object], weekly_report),
             plan_week=week,
-            draw_source=f"受控私有複本 {clone_database}；官方資料經 msa_fetch_official_draws 驗證",
+            draw_source=draw_source,
             write_result=write_result,
+            unchecked_reason=unchecked,
+            check_date=check_date,
+            recheck_lines=recheck_lines,
         )
         summary_path = run_root / "weekly-cycle.md"
         summary_path.write_text(summary, encoding="utf-8")
@@ -592,6 +932,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--budget", type=int, nargs="+", default=[100, 300, 500, 1000])
     parser.add_argument("--as-of", type=_date, help="official draw preview end date")
     parser.add_argument("--write", action="store_true", help="append next-week records once")
+    parser.add_argument(
+        "--local-draws-if-unreachable",
+        action="store_true",
+        help=(
+            "only when the official site cannot be reached (network or intercepted "
+            "certificate): go on with the local draw database after proving no draw is missing"
+        ),
+    )
+    parser.add_argument(
+        "--local-through",
+        type=_date,
+        help=(
+            "with --local-draws-if-unreachable: require local draws only up to this date "
+            "(default: --as-of); later draws stay waiting"
+        ),
+    )
     return parser
 
 
@@ -620,6 +976,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             raise CycleError("arguments", "--week must be a Monday")
         if any(budget < 1 for budget in args.budget):
             raise CycleError("arguments", "--budget values must be positive")
+        if args.local_through is not None and not args.local_draws_if_unreachable:
+            raise CycleError("arguments", "--local-through needs --local-draws-if-unreachable")
         summary_path = run_cycle(
             output_root=output_root,
             records_path=records_path,
@@ -629,6 +987,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             as_of=as_of,
             write=args.write,
             runner=runner,
+            local_draws_if_unreachable=args.local_draws_if_unreachable,
+            local_through=args.local_through,
         )
     except CycleError as error:
         print(f"STOP at {error.step}: {error.reason}", file=sys.stderr)

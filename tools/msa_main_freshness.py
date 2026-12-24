@@ -58,6 +58,12 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
         "tools/msa_main_freshness.py",
         "tools/msa_space_snapshot.py",
     ),
+    "msa_space_lease": (
+        "tools/msa_space_lease.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_run_guard.py",
+        "tools/msa_space_snapshot.py",
+    ),
     "msa_independent_recount": (
         "tools/msa_independent_recount.py",
         "tools/msa_independent_recount_reference.py",
@@ -147,6 +153,8 @@ def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         )
     if tool_name == "msa_delete":
         return "--execute" in args and "--files-only-preview" not in args
+    if tool_name == "msa_space_lease":
+        return bool(args) and args[0] in {"acquire", "check", "release", "wait"}
     if tool_name in {"msa_backup_retention", "msa_merge_marker_retire"}:
         return "--execute" in args
     if tool_name == "msa_backfill_resume":

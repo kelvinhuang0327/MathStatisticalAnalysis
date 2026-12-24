@@ -325,6 +325,18 @@ def test_release_allows_reacquire() -> None:
     assert acquire("one") == 0
 
 
+def test_stale_official_tool_cannot_release_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lease_path = tmp_path / "blocked.json"
+    lease_path.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
+    monkeypatch.setattr(lease, "check_official_tool_version", lambda *_args: 2)
+
+    assert lease.main(["release", "--code", "blocked"]) == 2
+    assert lease_path.read_text(encoding="utf-8") == "{}\n"
+
+
 def test_wait_without_existing_lease_acquires_after_two_stable_checks(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -1260,3 +1260,15 @@ def test_other_official_tools_check_version_before_runtime_setup(
     assert msa_delete.main(["--execute", "/unused/target"]) == 2
     assert msa_backup_retention.main([]) == 2
     assert msa_promote.main() == 2
+
+
+def test_space_lease_write_actions_are_classified_before_read_only_actions() -> None:
+    assert msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["release", "--code", "task"]
+    )
+    assert msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["acquire", "--code", "task", "--need-gib", "1"]
+    )
+    assert not msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["preview", "--code", "task", "--need-gib", "1"]
+    )

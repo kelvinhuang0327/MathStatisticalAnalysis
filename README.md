@@ -15,7 +15,7 @@ uv sync                        # 安裝依賴（Python 版本鎖定見 .python-v
 uv run pytest                  # unit / contract / architecture 測試
 uv run ruff check .            # lint
 uv run pyright                 # 型別檢查（strict）
-uv run uvicorn --factory lottolab.interfaces.api.app:create_app --reload   # API :8000
+LOTTOLAB_B649_GOALC_HEALTH_PATH="${LOTTOLAB_B649_GOALC_HEALTH_PATH-$(cd .. && pwd -P)/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/scheduler/health.json}" uv run uvicorn --factory lottolab.interfaces.api.app:create_app --reload   # API :8000
 cd frontend && npm install && npm run dev                                  # 前端
 ```
 
@@ -43,6 +43,8 @@ request 發生時唯讀開啟一個既有 Historical Results DB。
 它目前面向 POSIX/macOS，Windows 尚不支援；固定使用 8000 與 5173 port 是刻意的安全限制。
 成功停止後會移除 active state，但 task-owned 診斷 log 會保留在 repo 外、owner-only 的 runtime
 目錄。Controller 只使用已存在的 locked Python／frontend 環境，絕不自行 bootstrap 依賴。
+
+`local start` 與上方直接啟動 API 的指令會在服務啟動時，於未設定 `LOTTOLAB_B649_GOALC_HEALTH_PATH` 時使用 repository 上層 `.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/scheduler/health.json`；明確設定的環境變數優先，檔案不存在或不可用時 API 仍回傳 503。
 
 ## Strategy Overview（P600F R1）
 

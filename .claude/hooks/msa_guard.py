@@ -206,6 +206,13 @@ def _registered_worktrees(common_dir: Path) -> list[Path]:
     return [main_checkout, *linked]
 
 
+def _unreadable_worktree_list(exc: Exception) -> LookupUnavailable:
+    return LookupUnavailable(
+        "Blocked because the worktree list could not be read; this may be temporary, "
+        f"so retry the command ({exc})."
+    )
+
+
 def _worktree_roots(cwd: Path) -> list[Path]:
     roots: list[Path] = []
     try:
@@ -223,11 +230,24 @@ def _worktree_roots(cwd: Path) -> list[Path]:
         if override is not None:
             roots.extend(_registered_worktrees(override))
     except (OSError, RuntimeError, ValueError) as exc:
-        raise LookupUnavailable(
-            "Blocked because the worktree list could not be read; this may be temporary, "
-            f"so retry the command ({exc})."
-        ) from exc
+        raise _unreadable_worktree_list(exc) from exc
     return list(dict.fromkeys(roots))
+
+
+def _protected_roots(cwd: Path) -> list[Path]:
+    """Worktrees of the cwd's repository and of the project this guard belongs to."""
+    roots = _worktree_roots(cwd)
+    try:
+        configured = os.environ.get("CLAUDE_PROJECT_DIR")
+        project = Path(configured or Path(__file__).resolve().parents[2]).resolve(strict=False)
+        if project in roots:  # already covered; do not read the same registry twice
+            return roots
+        repository = _repository_at(project)
+        if repository is None:
+            raise OSError(f"no Git repository found at {project}")
+        return list(dict.fromkeys([*roots, *_registered_worktrees(repository)]))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _unreadable_worktree_list(exc) from exc
 
 
 def _git_answer(cwd: Path, fact: str, args: Sequence[str]) -> str:
@@ -274,7 +294,7 @@ class _RepoFacts:
 
     def roots(self) -> list[Path]:
         if self._roots is None:
-            self._roots = _worktree_roots(self._cwd)
+            self._roots = _protected_roots(self._cwd)
         return self._roots
 
     def _checked_out(self, cwd: Path) -> str | None:

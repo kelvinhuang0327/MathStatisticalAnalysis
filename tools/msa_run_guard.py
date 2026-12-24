@@ -1595,8 +1595,10 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
             print(f"ALREADY_DONE={path}")
             return 0
         raise
+    review_values = cast(list[str] | None, getattr(args, "review_path", None))
     review_paths = [
-        _normalize_review_path(value, scratch_root=scratch_root) for value in args.review_path or []
+        _normalize_review_path(value, scratch_root=scratch_root)
+        for value in review_values or []
     ]
     review_paths = list(dict.fromkeys(review_paths))
     if not result.isdecimal() and args.outcome is None:

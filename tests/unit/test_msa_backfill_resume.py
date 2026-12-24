@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_backfill_resume as resume
 
 import lottolab.infrastructure.persistence.project_database_paths as project_database_paths
@@ -29,6 +30,11 @@ from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
 
 SOCIAL_STRATEGY = "biglotto_social_wisdom_anti_popularity"
 LAYOUT_STRATEGY = "legacy_biglotto__biglotto_2bet_final__7eaedb330a07_layout"
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, resume)
 
 
 @pytest.fixture

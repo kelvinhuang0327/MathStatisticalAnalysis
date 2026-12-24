@@ -66,6 +66,7 @@ from lottolab.infrastructure.persistence.draw_schema import (
     verify_schema_read_only,
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 from lottolab.infrastructure.strategy_evidence_registry import (
     CommittedStrategyEvidenceRegistry,
@@ -196,7 +197,7 @@ def create_app(
     if resolved_replay_backfill_store is None:
         configured_replay_backfill_db = os.environ.get("LOTTOLAB_REPLAY_BACKFILL_DB")
         resolved_replay_backfill_store = (
-            SQLiteBackfillStore(Path(configured_replay_backfill_db), read_only=True)
+            ReplayHistoryPageStore(Path(configured_replay_backfill_db), read_only=True)
             if configured_replay_backfill_db
             else None
         )

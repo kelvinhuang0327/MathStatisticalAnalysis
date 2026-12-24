@@ -90,7 +90,7 @@ LIST_SOURCE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 LIST_CATEGORIES: dict[str, tuple[str, ...]] = {
     "stale_previews": ("STALE_PREVIEW_DELETE_NOW",),
     "backups": ("BACKUP_DELETE_NOW",),
-    "clones": ("CLONE_DELETE_NOW", "CLONE_UNKNOWN"),
+    "clones": ("CLONE_DELETE_NOW",),
     "worktrees": ("DELETE_NOW",),
     "scratch": ("SCRATCH_DELETE_NOW",),
     "salvage": ("SALVAGE_NOW",),
@@ -178,6 +178,13 @@ def _require_success(
         detail = result.stderr.strip() or result.stdout.strip() or "no details"
         raise RuntimeError(f"{source} exited {result.returncode}: {detail}")
     return result
+
+
+def _is_gh_timeout(error: str | None) -> bool:
+    if not error:
+        return False
+    lowered = error.casefold()
+    return any(token in lowered for token in ("timed out", "timeout", "逾時"))
 
 
 def _parse_json(text: str, source: str) -> object:
@@ -777,6 +784,7 @@ def classify_worktrees(
     salvage_errors: dict[str, str] | None = None,
     private_size: PrivateSizeFor = lambda _path: None,
     state_fingerprints: dict[str, str | None] | None = None,
+    worktree_heads: dict[str, str | None] | None = None,
 ) -> list[JsonObject]:
     """Return exactly one worktree category for each porcelain record."""
     prepared = msa_delete.prepare_protected_paths(protected)
@@ -871,9 +879,44 @@ def classify_worktrees(
                     if state_fingerprints is not None
                     else None
                 ),
+                "head": (
+                    worktree_heads.get(os.path.normpath(str(path)))
+                    if worktree_heads is not None
+                    else None
+                ),
             }
         )
     return items
+
+
+def _annotate_item_identity(
+    items: Sequence[JsonObject], *, worktree_heads: dict[str, str | None]
+) -> None:
+    """Capture the path identity the ledger must recheck before listing an item."""
+    for item in items:
+        raw_path = item.get("path")
+        path = Path(raw_path) if isinstance(raw_path, str) else None
+        kind: str | None = None
+        mtime_ns: int | None = None
+        if path is not None:
+            try:
+                metadata = path.lstat()
+            except OSError:
+                pass
+            else:
+                if stat.S_ISLNK(metadata.st_mode):
+                    kind = "symlink"
+                elif stat.S_ISREG(metadata.st_mode):
+                    kind = "file"
+                elif stat.S_ISDIR(metadata.st_mode):
+                    kind = "directory"
+                else:
+                    kind = "other"
+                mtime_ns = metadata.st_mtime_ns
+        item["path_kind"] = kind
+        item["path_mtime_ns"] = mtime_ns
+        if item.get("category") in WORKTREE_CATEGORIES and path is not None:
+            item["head"] = worktree_heads.get(os.path.normpath(str(path)))
 
 
 def _salvage_preview_parallel(
@@ -1429,11 +1472,18 @@ def classify_scratch(
     holders_report: JsonObject,
     now_epoch: float,
     worker_count: int = SCRATCH_INSPECTION_WORKERS,
+    paths: list[Path] | None = None,
+    recent_conversation_paths: set[str] | None = None,
+    recent_conversation_error: str | None = None,
 ) -> tuple[list[JsonObject], list[dict[str, str]]]:
     """Classify each top-level scratch directory exactly once, without changing it."""
     if worker_count < 1:
         raise ValueError("scratch worker count must be positive")
-    paths = _scratch_top_dirs(scratch_root)
+    paths = paths if paths is not None else _scratch_top_dirs(scratch_root)
+    recent_paths = {
+        os.path.normpath(str(Path(value).expanduser().absolute()))
+        for value in (recent_conversation_paths or set())
+    }
     names = {path.name.casefold() for path in paths}
     infra = {
         name.casefold(): reason for name, reason in _scratch_infra_reasons(root, output_dir).items()
@@ -1491,6 +1541,7 @@ def classify_scratch(
         ("scratch_claims", claim_error),
         ("scratch_references", reference_error),
         ("scratch_lsof", lsof_error),
+        ("scratch_recent_conversations", recent_conversation_error),
     ):
         if error:
             global_failures.append({"source": source, "error": error})
@@ -1523,17 +1574,33 @@ def classify_scratch(
                 }
             )
             continue
+        git_metadata_error: str | None = None
+        try:
+            (path / ".git").lstat()
+            has_git_metadata = True
+        except FileNotFoundError:
+            has_git_metadata = False
+        except OSError as exc:
+            has_git_metadata = False
+            git_metadata_error = f"cannot inspect .git metadata: {exc}"
         task_codes = sorted(claims.get(path.name.casefold(), []))
         reason: str
         category: str
         if size_error is not None:
             category, reason, size = "SCRATCH_UNKNOWN", f"du failed: {size_error}", None
+        elif recent_conversation_error is not None:
+            category, reason = (
+                "SCRATCH_UNKNOWN",
+                f"recent conversation path check failed: {recent_conversation_error}",
+            )
         elif lsof_error is not None:
             category, reason = "SCRATCH_UNKNOWN", lsof_error
         elif claim_error is not None:
             category, reason = "SCRATCH_UNKNOWN", claim_error
         elif reference_error is not None:
             category, reason = "SCRATCH_UNKNOWN", reference_error
+        elif git_metadata_error is not None:
+            category, reason = "SCRATCH_UNKNOWN", git_metadata_error
         elif path.name.casefold().startswith("run-guard-"):
             category, reason = "SCRATCH_INFRA", "run-guard owner and completion records"
         elif path.name.casefold().startswith("next-round-"):
@@ -1545,10 +1612,20 @@ def classify_scratch(
                 "SCRATCH_CLONE",
                 "contains a clone recognized by msa_scratch_clone_guard",
             )
+        elif has_git_metadata:
+            category, reason = (
+                "SCRATCH_REFERENCED",
+                "contains Git metadata; managed by the worktree list",
+            )
         elif has_database:
             category, reason = (
                 "SCRATCH_HAS_DATABASE",
                 "contains a SQLite database or WAL/journal sidecar",
+            )
+        elif os.path.normpath(str(path.expanduser().absolute())) in recent_paths:
+            category, reason = (
+                "SCRATCH_ACTIVE",
+                "within a recent 48-hour conversation working directory",
             )
         elif task_codes:
             category, reason = "SCRATCH_ACTIVE", "unfinished run-guard claim within the last 7 days"
@@ -1642,7 +1719,14 @@ def _retention_items(report: JsonObject) -> list[JsonObject]:
     return items
 
 
-def _clone_delete_items(report: JsonObject, private_size: PrivateSizeFor) -> list[JsonObject]:
+def _clone_delete_items(
+    report: JsonObject,
+    private_size: PrivateSizeFor,
+    *,
+    scratch_root: Path,
+    audit_path: Path,
+    runtime: msa_delete.Runtime,
+) -> list[JsonObject]:
     rows = report.get("items")
     if not isinstance(rows, list):
         raise RuntimeError("holders output is missing its items list")
@@ -1657,16 +1741,26 @@ def _clone_delete_items(report: JsonObject, private_size: PrivateSizeFor) -> lis
             if not isinstance(asset, str):
                 raise RuntimeError("clone deletion candidate has a non-string path")
             is_clone = asset == value.get("path")
+            merge_pending_reason, merge_pending_error = (
+                msa_delete._merge_pending_guard_for_file(  # pyright: ignore[reportPrivateUsage]
+                    Path(asset), scratch_root, audit_path, runtime
+                )
+            )
+            safety_issue = merge_pending_reason or merge_pending_error
             items.append(
                 {
                     "path": asset,
-                    "category": "CLONE_DELETE_NOW",
+                    "category": "CLONE_UNKNOWN" if safety_issue else "CLONE_DELETE_NOW",
                     "reason": (
-                        f"holders preview STATUS={value.get('status')}; "
+                        f"clone merge-pending check failed: {safety_issue}"
+                        if safety_issue
+                        else f"holders preview STATUS={value.get('status')}; "
                         f"holder={value.get('holder')}"
                     ),
-                    "logical_bytes": value.get("clone_size_bytes") if is_clone else None,
-                    "private_bytes": private_size(Path(asset)),
+                    "logical_bytes": (
+                        value.get("clone_size_bytes") if is_clone and not safety_issue else None
+                    ),
+                    "private_bytes": private_size(Path(asset)) if not safety_issue else None,
                     "data_source": "msa_scratch_clone_guard holders delete list",
                     "holder": value.get("holder"),
                     "version": value.get("source_version"),
@@ -1893,6 +1987,8 @@ def build_plan(
     timings: dict[str, float] = {}
     items: list[JsonObject] = []
     sources: dict[str, object] = {}
+    record_details: dict[str, dict[str, str]] = {}
+    records: list[tuple[Path, str | None]] = []
     worker_budget = {
         "scratch_inspections": adaptive_worker_count(SCRATCH_INSPECTION_WORKERS),
         "worktree_states": adaptive_worker_count(WORKTREE_DELETE_WORKERS),
@@ -1967,7 +2063,15 @@ def build_plan(
         holders_report = timed("holders", holders_call)
         if clones_list.is_symlink() or not clones_list.is_file():
             raise RuntimeError("holders did not create a regular clone delete list")
-        items.extend(_clone_delete_items(holders_report, private_size))
+        items.extend(
+            _clone_delete_items(
+                holders_report,
+                private_size,
+                scratch_root=scratch_root,
+                audit_path=scratch_root / "merge_pending_audit" / "merged_verified.json",
+                runtime=runtime,
+            )
+        )
         items.extend(_unknown_clones(holders_report, root / ".task-data/_scratch"))
         raw_delete_list: object = holders_report.get("delete_list", [])
         delete_assets = (
@@ -2011,6 +2115,12 @@ def build_plan(
     scratch_items: list[JsonObject] = []
     scratch_failures: list[dict[str, str]] = []
     try:
+        scratch_paths = _scratch_top_dirs(scratch_root)
+        scratch_recent = msa_delete.DeleteManager(runtime)
+        scratch_recent.prepare_recent_conversation_paths(
+            {str(path.expanduser().absolute()) for path in scratch_paths},
+            now_ns=int(effective_now * 1_000_000_000),
+        )
         scratch_items, scratch_failures = timed(
             "scratch_inventory",
             lambda: classify_scratch(
@@ -2021,6 +2131,9 @@ def build_plan(
                 holders_report=holders_report,
                 now_epoch=effective_now,
                 worker_count=worker_budget["scratch_inspections"],
+                paths=scratch_paths,
+                recent_conversation_paths=set(scratch_recent.recent_conversation_paths),
+                recent_conversation_error=scratch_recent.recent_conversation_error,
             ),
         )
         holders_complete = (
@@ -2059,8 +2172,6 @@ def build_plan(
         failures.append({"source": "scratch_inventory", "error": str(exc)})
         sources["scratch"] = {"status": "failed", "listed_count": 0, "reason": str(exc)}
 
-    records: list[tuple[Path, str | None]] = []
-    record_details: dict[str, dict[str, str]] = {}
     state_fingerprints: dict[str, str | None] = {}
     worktree_reuse_context: str | None = None
     reused_items: dict[str, JsonObject] = {}
@@ -2182,13 +2293,56 @@ def build_plan(
                 protected.errors.append(f"worktree context failed: {exc}")
                 protection_failed = True
                 sources["worktree_context"] = {"status": "failed", "reason": str(exc)}
+                reused_items.clear()
+                records_to_check = records
+                context = None
             else:
                 protected = context.protections
-                sources["worktree_context"] = {
-                    "status": "ok",
-                    "checked_count": len(records_to_check),
-                    "reused_count": len(reused_items),
-                }
+                context_issue = "; ".join(
+                    [*protected.errors, protected.gh_error or ""]
+                ).strip("; ")
+                if _is_gh_timeout(protected.gh_error):
+                    reused_items.clear()
+                    records_to_check = records
+                    try:
+                        context = timed(
+                            "worktree_context_retry",
+                            lambda: _build_worktree_context(
+                                runtime,
+                                records,
+                                protected,
+                                worker_count=worker_budget["worktree_states"],
+                            ),
+                        )
+                    except (
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ) as exc:
+                        context_issue = f"worktree context retry failed: {exc}"
+                    else:
+                        protected = context.protections
+                        context_issue = "; ".join(
+                            [*protected.errors, protected.gh_error or ""]
+                        ).strip("; ")
+                if protected.errors or protected.gh_error:
+                    context_issue = context_issue or "worktree protection could not be verified"
+                    failures.append({"source": "worktree_context", "error": context_issue})
+                    sources["worktree_context"] = {
+                        "status": "failed",
+                        "reason": context_issue,
+                    }
+                    protection_failed = True
+                    reused_items.clear()
+                    records_to_check = records
+                    context = None
+                else:
+                    sources["worktree_context"] = {
+                        "status": "ok",
+                        "checked_count": len(records_to_check),
+                        "reused_count": len(reused_items),
+                    }
         elif protection_failed:
             sources["worktree_context"] = {
                 "status": "not_run",
@@ -2306,6 +2460,9 @@ def build_plan(
                 salvage_errors=salvage_errors,
                 private_size=private_size,
                 state_fingerprints=state_fingerprints,
+                worktree_heads={
+                    key: details.get("HEAD") for key, details in record_details.items()
+                },
             ),
         )
         new_by_path = {
@@ -2368,6 +2525,8 @@ def build_plan(
     if not scratch_source_complete:
         scratch_sizes["SCRATCH_DELETE_NOW"] = None
 
+    worktree_heads = {key: details.get("HEAD") for key, details in record_details.items()}
+    _annotate_item_identity(items, worktree_heads=worktree_heads)
     counts: dict[str, int | None] = dict(count_categories(items, ALL_CATEGORIES))
     owner_list_status: dict[str, JsonObject] = {}
     for list_name, categories in LIST_CATEGORIES.items():

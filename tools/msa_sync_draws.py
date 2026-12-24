@@ -57,6 +57,11 @@ from lottolab.infrastructure.taiwan_lottery_draw_provider import (
     TaiwanLotteryDrawProvider,
 )
 
+try:
+    from .msa_main_freshness import check_official_tool_version
+except ImportError:
+    from msa_main_freshness import check_official_tool_version
+
 GAMES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 SCHEDULER_SOURCE_NAME = "official_scheduler_database"
 OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
@@ -1311,6 +1316,9 @@ def run_official_sync(
 
 
 def main() -> int:
+    version_status = check_official_tool_version("msa_sync_draws", tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--execute",

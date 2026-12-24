@@ -26,12 +26,18 @@ from lottolab.application.power_lotto_searched_layouts_r2 import (
     POWER_LAYOUTS_R2,
     current_best_power,
 )
+from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import (
+    SEARCHED_T539_LAYOUTS_R4,
+    current_best_t539,
+)
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 from lottolab.research.p638_k10_k20_layout_search_r2 import quota_bound
 from lottolab.research.t539_k11_k20_certificate import upper_bound
 
 DOCS = Path(__file__).resolve().parents[2] / "docs/research"
+DAILY_CEILINGS = "../certificates/t539-k11-k20-density-ceilings.json"
 SHAPES = {"BIG_LOTTO": (6, 49, None), "DAILY_539": (5, 39, None), "POWER_LOTTO": (6, 38, 8)}
 
 
@@ -75,6 +81,21 @@ def test_539_and_power_rows_score_their_own_tickets() -> None:
         assert exact_power_success(pairs) == row.best_known
 
 
+def test_539_r4_rows_use_exact_current_best_and_stay_under_their_ceilings() -> None:
+    rows = {row.ticket_count: row for row in layout_decision_table("DAILY_539")}
+    assert set(SEARCHED_T539_LAYOUTS_R4) == set(range(11, 21))
+    for ticket_count in range(11, 21):
+        row = rows[ticket_count]
+        current = current_best_t539(ticket_count)
+        assert current is not None
+        assert row.best_known == current.probability
+        assert row.best_known == exact_t539_success_probability(
+            tuple(ticket.main_numbers for ticket in row.tickets)
+        )
+        if row.ceiling is not None:
+            assert row.ceiling >= row.best_known
+
+
 @pytest.mark.parametrize("ticket_count", DECISION_TICKET_COUNTS)
 def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
     choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
@@ -95,6 +116,23 @@ def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:
         recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
         assert tickets == recorded
         assert probability == Fraction(row["p_layout"]) == exact_power_success(tickets)
+        best = layout_win_probability("POWER_LOTTO", ticket_count).best_known
+        current = current_best_power(ticket_count)
+        assert best is not None and current is not None
+        assert best == current.probability >= probability
+
+
+def test_power_r3_layouts_match_the_anneal_certificate() -> None:
+    report = _report("matrix-native-results/p638-k10-k20-anneal-search-r3.json")
+    rows = {row["K"]: row for row in report["results"]}
+    assert set(POWER_LAYOUTS_R3) == set(report["improved_k"])
+    for ticket_count, (tickets, probability) in POWER_LAYOUTS_R3.items():
+        row = rows[ticket_count]
+        assert row["status"] == "IMPROVED"
+        assert row["proven_optimal"] is False
+        recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
+        assert tickets == recorded
+        assert probability == Fraction(row["probability"]) == exact_power_success(tickets)
         assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
 
 
@@ -110,16 +148,23 @@ def test_registered_reference_layouts_do_not_change() -> None:
 
 
 def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
-    daily = {row["k"]: row for row in _report("t539-k11-k20-certificate.json")["results"]}
+    daily = {row["k"]: row for row in _report(DAILY_CEILINGS)["results"]}
     power = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
     for ticket_count in range(11, 21):
         bound = Fraction(daily[ticket_count]["upper_bound_exact"])
-        assert bound == Fraction(upper_bound(ticket_count)[0], 575_757)
-        expected = None if bound == 1 else (bound, "UPPER_BOUND")
+        assert bound <= Fraction(upper_bound(ticket_count)[0], 575_757)
+        expected = (bound, "UPPER_BOUND")
         assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", ticket_count)) == expected
+    zones = {
+        row["ticket_count"]: Fraction(row["upper_bound_probability"])
+        for row in _report("matrix-native-results/p638-k10-k15-zone-ceilings-r1.json")["results"]
+    }
     for ticket_count in range(10, 21):
         bound = Fraction(power[ticket_count]["proven_upper_bound"])
         assert bound == quota_bound(ticket_count)
+        if ticket_count in zones:  # K10-K15 are tightened by the zone ceilings
+            assert zones[ticket_count] < bound
+            bound = zones[ticket_count]
         expected = None if bound == 1 else (bound, "UPPER_BOUND")
         assert CERTIFIED_OTHER_CEILINGS.get(("POWER_LOTTO", ticket_count)) == expected
 

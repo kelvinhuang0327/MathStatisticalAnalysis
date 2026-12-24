@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-import hashlib
-import json
+from datetime import date, timedelta
+from pathlib import Path
+from typing import cast
 
 import pytest
+from tools import msa_regen_snapshots as regen
 
-from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
-from lottolab.application.fixed_layout_reference_registration import fixed_layout_reference_bindings
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.selection_ledger_replay import CAUSALITY_REJECTED, ledger_specs
 from lottolab.domain.draws import LotteryType
+from lottolab.strategies.adapters.base import (
+    CausalDrawRow,
+    InvalidOutput,
+    TargetAwarePortfolioBetAdapter,
+)
 
 pytestmark = pytest.mark.synthetic
 
@@ -39,6 +43,9 @@ K5_STRATEGIES = {
     },
     "research_cwmc_rank30_consecutive_k5_r3": "CWMC_RANK30_V1",
     "research_cwmc_rank30_serpentine_k5_r3": "CWMC_RANK30_V1",
+    "research_cwmc_consensus_borda10_ascending_k5_r6": "CWMC_CONSENSUS_V1",
+    "research_cwmc_consensus_borda10_ranked_k5_r6": "CWMC_CONSENSUS_V1",
+    "research_cwmc_rank30_interleaved_tail_k5_r6": "CWMC_RANK30_INTERLEAVED_TAIL_V1",
     "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
@@ -58,6 +65,9 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             in {
                 "research_cwmc_weighted10_ranked_supplement_k5_r4",
                 "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+                "research_cwmc_consensus_borda10_ascending_k5_r6",
+                "research_cwmc_consensus_borda10_ranked_k5_r6",
+                "research_cwmc_rank30_interleaved_tail_k5_r6",
             }
         )
     }
@@ -69,7 +79,6 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
     )
     by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 
-    assert len(K5_STRATEGIES) == 29
     for strategy_id, version in K5_STRATEGIES.items():
         binding = by_id[strategy_id]
         assert binding.strategy.strategy_version == version
@@ -89,10 +98,12 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             in {
                 "research_cwmc_weighted10_ranked_supplement_k5_r4",
                 "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+                "research_cwmc_consensus_borda10_ascending_k5_r6",
+                "research_cwmc_consensus_borda10_ranked_k5_r6",
+                "research_cwmc_rank30_interleaved_tail_k5_r6",
             }
         )
     )
-    assert len(rank_and_exchange_ids) == 8
     for strategy_id in rank_and_exchange_ids:
         assert structural_strategy_id(strategy_id) not in by_id
         assert accounts[strategy_id]["selection_layout_status"] == (
@@ -113,16 +124,45 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             "src/lottolab/application/biglotto_wide_marginal_coverage.py",
             "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
         },
+        "research_cwmc_consensus_borda10_ascending_k5_r6": {
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
+        "research_cwmc_consensus_borda10_ranked_k5_r6": {
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
+        "research_cwmc_rank30_interleaved_tail_k5_r6": {
+            "src/lottolab/application/biglotto_tail_blocks_k5.py",
+            "src/lottolab/application/biglotto_rank30_k5.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
     }.items():
         source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
         assert required_sources <= set(source_hashes)
         assert all(len(digest) == 64 for digest in source_hashes.values())
 
 
-def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> None:
+def test_repeated_native_inventory_builds_include_all_explicit_k5_strategies() -> None:
     expected = {
         "research_cwmc_weighted10_ranked_supplement_k5_r4",
         "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+        "research_cwmc_consensus_borda10_ascending_k5_r6",
+        "research_cwmc_consensus_borda10_ranked_k5_r6",
+        "research_cwmc_rank30_interleaved_tail_k5_r6",
     }
     first, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
@@ -133,63 +173,42 @@ def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> No
 
     assert expected <= {binding.strategy.strategy_id for binding in first}
     assert expected <= {binding.strategy.strategy_id for binding in second}
-    fixed_layout_ids = fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
-    dcb_successor_ids = {
-        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
-        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor_layout",
+    first_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in first
     }
-    first_ids = {binding.strategy.strategy_id for binding in first}
-    second_ids = {binding.strategy.strategy_id for binding in second}
-    assert dcb_successor_ids <= first_ids
-    assert dcb_successor_ids <= second_ids
-    expected_count = 388 + len(fixed_layout_ids) + len(dcb_successor_ids)
-    assert len(first) == expected_count
-    assert len(second) == expected_count
-
-
-def test_existing_native_inventory_id_version_and_fingerprint_snapshot_is_unchanged() -> None:
-    new_ids = {
-        "research_cwmc_weighted10_ranked_supplement_k5_r4",
-        "research_cwmc_weighted_pool10_front12_partition_k5_r4",
-        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
-        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor_layout",
+    second_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in second
     }
-    # LGV1 adds fourteen variants; the frozen digest still covers every earlier binding.
-    new_ids |= {structural_strategy_id(sid) for sid in LEDGER_LAYOUT_PARENT_IDS}
-    new_ids |= {
-        binding.strategy.strategy_id
-        for binding in fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
-    }
-    bindings, _ = native_strategy_inventory(
-        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    first_keys = [
+        (binding.strategy.strategy_id, binding.strategy.strategy_version) for binding in first
+    ]
+    duplicate_identities = sorted(
+        identity for identity in set(first_keys) if first_keys.count(identity) > 1
     )
-    # The pinned snapshot predates two changes: research_cluster_enhancements was bound
-    # and two non-causal ledgers were unbound.  Undo exactly those, so the unchanged
-    # digest proves that no other binding moved.
-    new_ids |= {"legacy_biglotto__research_cluster_enhancements__7b28a7881270"}
-    current = [
-        (
-            binding.strategy.strategy_id,
-            binding.strategy.strategy_version,
-            binding.strategy.fingerprint,
-            binding.strategy.native_ticket_count,
-        )
-        for binding in bindings
-        if binding.strategy.strategy_id not in new_ids
-    ]
-    retired = [
-        (spec.strategy_id, spec.strategy_version, None, spec.ticket_count)
-        for spec in ledger_specs()
-        if spec.strategy_id in CAUSALITY_REJECTED
-    ]
-    rows = sorted(current + retired)
-    serializable_rows = json.loads(json.dumps(rows))
-    digest = hashlib.sha256(
-        json.dumps(serializable_rows, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
+    assert not duplicate_identities, f"duplicate native identities: {duplicate_identities}"
+    assert first_identities == second_identities
 
-    assert len(rows) == 373
-    assert digest == "f3c2fb1c417fcd6f4700a3d1e702815732eb0107c6ad02852ae380b86740e3c9"
+
+def test_inventory_id_version_and_fingerprint_match_identity_snapshot() -> None:
+    inventory = load_replay_strategy_inventory()
+    payload = {
+        "strategies": [
+            {
+                "lottery_type": item.lottery_type.value,
+                "strategy_id": item.strategy_id,
+                "strategy_version": item.strategy_version,
+                "backfill_native_binding_sources": [
+                    {"source_locator": source.source_locator}
+                    for source in item.backfill_native_binding_sources
+                ],
+            }
+            for item in inventory.items
+        ]
+    }
+    actual = regen.inventory_identity_records(payload)
+    expected = regen.load_inventory_identity_snapshot(Path(__file__).resolve().parents[2])
+
+    assert actual == expected, regen.format_identity_diff(expected, actual)
 
 
 def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -> None:
@@ -207,8 +226,20 @@ def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -
         if item.lottery_type is LotteryType.BIG_LOTTO
     }
 
-    assert len(k5_research_items) == 43
-    assert sum(item.backfill_native_binding is True for item in k5_research_items) == 38
+    engine_k5_research_identities = {
+        (binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for binding in native_strategy_inventory(
+            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+        )[0]
+        if binding.strategy.native_ticket_count == 5
+        and binding.strategy.strategy_id.startswith("research_")
+    }
+    inventory_k5_binding_identities = {
+        (item.strategy_id, item.strategy_version)
+        for item in k5_research_items
+        if item.backfill_native_binding is True
+    }
+    assert inventory_k5_binding_identities == engine_k5_research_identities
     for strategy_id, version in K5_STRATEGIES.items():
         item = by_identity[(strategy_id, version)]
         assert item.native_ticket_count == 5
@@ -249,3 +280,57 @@ def test_strategy_fingerprints_include_generation_sources_and_numpy_runtime() ->
         assert "src/lottolab/application/biglotto_wide_marginal_coverage.py" in source_hashes
         assert "numpy" in dependencies
         assert by_id[strategy_id].fingerprint == accounts[strategy_id]["fingerprint"]
+
+
+def _causal_history(count: int) -> tuple[CausalDrawRow, ...]:
+    start = date(2000, 1, 1)
+    return tuple(
+        CausalDrawRow(
+            draw=f"{index + 1:09d}",
+            date=(start + timedelta(days=index)).isoformat(),
+            numbers=tuple(((index * 11 + offset * 7) % 49) + 1 for offset in range(6)),
+        )
+        for index in range(count)
+    )
+
+
+def test_round6_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -> None:
+    bindings, _accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO,
+        include_explicit_k5_research=True,
+    )
+    by_id = {
+        binding.strategy.strategy_id: cast(
+            TargetAwarePortfolioBetAdapter, binding.implementation
+        )
+        for binding in bindings
+    }
+    strategy_ids = (
+        "research_cwmc_consensus_borda10_ascending_k5_r6",
+        "research_cwmc_consensus_borda10_ranked_k5_r6",
+        "research_cwmc_rank30_interleaved_tail_k5_r6",
+    )
+    full_history = _causal_history(800)
+    recent_history = full_history[-751:]
+
+    for strategy_id in strategy_ids:
+        strategy = by_id[strategy_id]
+        assert strategy.get_bets_for_target(
+            recent_history, LotteryType.BIG_LOTTO, "000000801"
+        ) == strategy.get_bets_for_target(
+            full_history, LotteryType.BIG_LOTTO, "000000801"
+        )
+
+        for future_draw in (801, 802):
+            history_with_future = (
+                *full_history,
+                CausalDrawRow(
+                    draw=f"{future_draw:09d}",
+                    date=(date(2000, 1, 1) + timedelta(days=future_draw - 1)).isoformat(),
+                    numbers=(1, 2, 3, 4, 5, 6),
+                ),
+            )
+            with pytest.raises(InvalidOutput, match="strictly prior"):
+                strategy.get_bets_for_target(
+                    history_with_future, LotteryType.BIG_LOTTO, "000000801"
+                )

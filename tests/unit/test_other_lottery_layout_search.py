@@ -32,6 +32,7 @@ from lottolab.application.other_lottery_searched_layouts import (
 )
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
 T539_SINGLE = exact_t539_success_probability([(1, 2, 3, 4, 5)])
 POWER_SINGLE = exact_power_success([((1, 2, 3, 4, 5, 6), 1)])
@@ -77,7 +78,11 @@ def test_searched_539_layout_probability_is_exact_and_beats_baselines(ticket_cou
         assert len(ticket) == len(set(ticket)) == 5
         assert all(1 <= number <= 39 for number in ticket)
     assert exact_t539_success_probability(tickets) == recorded
-    assert layout_win_probability("DAILY_539", ticket_count).best_known == recorded
+    frozen = best_known_t539(ticket_count)
+    current = current_best_t539(ticket_count)
+    assert frozen is not None and frozen.probability == recorded
+    assert current is not None and current.probability >= recorded
+    assert layout_win_probability("DAILY_539", ticket_count).best_known == current.probability
     assert recorded > _random(T539_SINGLE, ticket_count)
     assert recorded >= exact_t539_success_probability(disjoint_t539(7))
 
@@ -158,6 +163,12 @@ def test_tool_best_known_rows_and_search_output(capsys: pytest.CaptureFixture[st
     assert [row["ticket_count"] for row in rows] == list(range(1, 9))
     assert rows[6]["best_known_percent"] == 68.4745
     assert all(float(str(row["gain_points"])) >= 0 for row in rows)
+    current_rows = tool.best_known_rows("DAILY_539", 20)
+    current_20 = current_best_t539(20)
+    assert current_20 is not None
+    assert current_rows[-1]["best_known_percent"] == round(
+        float(current_20.probability) * 100, 4
+    )
     argv = ["--lottery", "DAILY_539", "--tickets", "2", "--seeds", "1", "--max-evaluations", "50"]
     assert tool.main(argv) == 0
     payload = json.loads(capsys.readouterr().out)

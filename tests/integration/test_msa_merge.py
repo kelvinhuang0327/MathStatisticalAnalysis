@@ -1673,3 +1673,25 @@ def test_target_tampered_around_confirmation_is_never_merged_into(
     assert case.target.read_bytes() == tampered[0]
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
+def test_backup_hash_that_differs_from_the_evidence_under_lock_is_refused(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original_backup = merge._backup
+    tampered: list[bytes] = []
+
+    def tamper_then_backup(*args: Any, **kwargs: Any) -> msa_merge_safety.BackupArtifact:
+        with sqlite3.connect(case.target) as connection:
+            connection.execute("PRAGMA user_version=7")
+        tampered.append(case.target.read_bytes())
+        return original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(merge, "_backup", tamper_then_backup)
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    assert "target changed after integrity check" in capsys.readouterr().err
+    assert case.target.read_bytes() == tampered[0]
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()

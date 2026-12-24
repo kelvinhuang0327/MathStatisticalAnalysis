@@ -721,3 +721,29 @@ def test_post_write_foreign_key_violation_restores_the_original_clone(
     assert "foreign-key violations" in capsys.readouterr().err
     assert target.read_bytes() == before_bytes
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_combined_path_refuses_a_backup_that_differs_from_the_checked_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    original_backup = merge_module._backup
+    changed: list[str] = []
+
+    def tamper_then_backup(*args: Any, **kwargs: Any) -> Any:
+        with sqlite3.connect(target) as connection:
+            connection.execute("PRAGMA user_version=7")
+        changed.append(_sha256(target))
+        return original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(merge_module, "_backup", tamper_then_backup)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 1
+
+    assert "backup does not match the approved target snapshot" in capsys.readouterr().err
+    assert _sha256(target) == changed[0]
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()

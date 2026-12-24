@@ -15,6 +15,7 @@ _DRAWS = ("115000001", "115000002", "115000003", "115000004")
 _WINNING = (1, 2, 3, 4, 5)
 _HIT = (1, 2, 10, 11, 12)
 _MISS = (20, 21, 22, 23, 24)
+_OTHER_MISS = (19, 20, 21, 22, 23)
 
 
 def _run(
@@ -288,7 +289,7 @@ def test_identical_ticket_sequences_share_one_comparison_position() -> None:
         _run("r1", "first", [_HIT, _MISS, _MISS, _MISS]),
         _run("r2", "second", [_HIT, _MISS, _MISS, _MISS]),
         _run("r3", "third", [_HIT, _MISS, _MISS, _MISS]),
-        _run("r4", "different-one-draw", [_HIT, _MISS, _MISS, _HIT]),
+        _run("r4", "different-one-draw", [_HIT, _MISS, _MISS, _OTHER_MISS]),
         _run("r5", "different-window", [_HIT, _MISS, _MISS], draws=_DRAWS[:3]),
     )
     identical = [rows[name] for name in ("first", "second", "third")]
@@ -299,6 +300,11 @@ def test_identical_ticket_sequences_share_one_comparison_position() -> None:
     assert rows["third"]["same_tickets_as"] == "first"
     assert rows["first"]["same_tickets_as"] == "second"
     assert rows["different-one-draw"]["same_tickets_as"] is None
+    assert rows["different-one-draw"]["successes"] == rows["first"]["successes"]
+    assert (
+        rows["different-one-draw"]["predictive_gain_p_value"]
+        == rows["first"]["predictive_gain_p_value"]
+    )
     assert rows["different-window"]["comparison_group_size"] == 1
 
 

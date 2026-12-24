@@ -45,6 +45,8 @@ _TAIPEI = ZoneInfo("Asia/Taipei")
 _ORPHAN_MIN_AGE = timedelta(hours=24)
 _SOURCE_VERIFY_WAIT_SECONDS = 30 * 60
 _SOURCE_VERIFY_POLL_SECONDS = 0.1
+# A writer lock is made a few system calls after its holder record's created_at.
+_LOCK_CREATION_WINDOW_SECONDS = 60
 
 try:
     from msa_space_snapshot import read_file_physical_extents
@@ -287,6 +289,12 @@ def _directory_identity(path: Path) -> tuple[int, int] | None:
     return metadata.st_dev, metadata.st_ino
 
 
+def _birth_time(metadata: os.stat_result) -> float | None:
+    """Creation time in seconds, or None where the platform does not report one."""
+    value = getattr(metadata, "st_birthtime", None)
+    return value if isinstance(value, float) else None
+
+
 def _active_wal_issue(source: Path) -> str | None:
     wal_path = Path(f"{source}-wal")
     try:
@@ -518,7 +526,9 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None
 def _verify_clone_by_reuse(
     source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
 ) -> bool:
-    if any(record.get(key) != value for key, value in identity.items()):
+    # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
+    # still identify the source, so the device is not compared.
+    if any(record.get(key) != value for key, value in identity.items() if key != "device"):
         return False
     if (
         not isinstance(record.get("sha256"), str)
@@ -1125,6 +1135,7 @@ def _persistent_apfs_clone(
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
     writer_lock_identity: tuple[int, int] | None = None
+    writer_lock_birthtime: float | None = None
     published = False
     try:
         with context as temporary_clone:
@@ -1142,6 +1153,7 @@ def _persistent_apfs_clone(
                     os.fsync(lock_fd)
                     lock_stat = os.fstat(lock_fd)
                     writer_lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+                    writer_lock_birthtime = _birth_time(lock_stat)
                 finally:
                     os.close(lock_fd)
                 if _identity(writer_lock) != writer_lock_identity:
@@ -1151,6 +1163,9 @@ def _persistent_apfs_clone(
                     "device": writer_lock_identity[0],
                     "inode": writer_lock_identity[1],
                 }
+                if writer_lock_birthtime is not None:
+                    # Outside writer_lock_identity, which older checkouts compare whole.
+                    holder_record["writer_lock_birthtime"] = writer_lock_birthtime
                 with temporary_holder.open("w", encoding="utf-8") as stream:
                     json.dump(holder_record, stream, ensure_ascii=False, sort_keys=True)
                     stream.flush()
@@ -2283,6 +2298,51 @@ def _clone_shape_issue(clone_path: Path) -> str | None:
     return None
 
 
+def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | None:
+    """Why the writer lock cannot be shown to be the one made with the clone.
+
+    st_dev is renumbered by a reboot, so a changed device alone is not a replaced
+    lock. The inode must still match. When device and inode both match, compare
+    creation times if both sides expose one. A changed device needs creation-time
+    proof; older records use their created_at window for that proof.
+    """
+    recorded = record.get("writer_lock_identity")
+    if recorded is None:
+        return "holder record has no writer_lock_identity"
+    replaced = "writer lock was replaced"
+    if not isinstance(recorded, dict):
+        return replaced
+    identity = cast(dict[str, object], recorded)
+    if set(identity) != {"device", "inode"} or identity["inode"] != lock.st_ino:
+        return replaced
+    birth_time = _birth_time(lock)
+    if identity["device"] == lock.st_dev and "writer_lock_birthtime" in record:
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if (
+            birth_time is not None
+            and isinstance(recorded_birth_time, float)
+            and birth_time != recorded_birth_time
+        ):
+            return replaced
+        return None
+    if identity["device"] == lock.st_dev and birth_time is None:
+        return None
+    if "writer_lock_birthtime" in record:
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if birth_time is None or not isinstance(recorded_birth_time, float):
+            return replaced
+        return None if birth_time == recorded_birth_time else replaced
+    created_at = _aware_datetime(record["created_at"])
+    if (
+        birth_time is None
+        or created_at is None
+        # created_at is truncated to whole seconds.
+        or not 0 <= birth_time - created_at.timestamp() < _LOCK_CREATION_WINDOW_SECONDS
+    ):
+        return f"{replaced}: its creation time does not match the record"
+    return None
+
+
 def _remove_unmodified_clone(
     clone_path: Path,
     record: dict[str, Any],
@@ -2317,12 +2377,10 @@ def _remove_unmodified_clone(
         if before[clone_path][3] >= (created_at.timestamp() + 1) * 1_000_000_000:
             return "clone was modified after it was created"
 
-        recorded_lock = record.get("writer_lock_identity")
-        if recorded_lock is None:
-            return "holder record has no writer_lock_identity"
+        issue = _writer_lock_issue(record, writer_lock.lstat())
+        if issue is not None:
+            return issue
         lock_device, lock_inode = before[writer_lock][:2]
-        if recorded_lock != {"device": lock_device, "inode": lock_inode}:
-            return "writer lock was replaced"
 
         # Probe before opening the lock, so this process is not one of the openers.
         observations = check_lsof_status(paths, clone_path.parent)

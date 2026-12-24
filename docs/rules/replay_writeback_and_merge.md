@@ -29,6 +29,17 @@
         - 退出簽名條件、保留執行驗證：正式庫當時的 SHA-256、列數、合併後總數與備份大小退出授權簽名條件，改列為 Packet 撰寫時快照，仍須於執行當下實測並記入收據；執行當下若正式庫已被其他已授權寫入更新（符合「共用資源的租約與變更紀錄」之「已知寫入者」條件），依新狀態重核後繼續；若出現未知寫入者、暫存庫或 `MERGE_PENDING.json` SHA-256 不符、schema 不符、6 欄唯一鍵重疊不為 0、租約被占用或容量不足，仍必須停下；租約、`writer.lock`、可驗證備份、增量核對（`合併後 − 合併前 = 暫存庫數字`）與正式 API 讀回均照原流程不放寬。
     - 超過 24 小時（以 `created_at` 計）仍未合併的，通知 Owner 並說明原因（待授權句、資格檢查未過、前一批未完成等）。
     - 發現方式有兩種：資料庫整合 Planner 每次開工與每個批次截止時掃描 `.task-data/_scratch/*/`；另有只讀、只報告不寫入的定期掃描（由 C 支線排程），列出滿 24 小時的 `MERGE_PENDING.json`，以及含回測表卻沒有 `MERGE_PENDING.json` 的暫存庫，報告給 Owner。
+  - 匯入前先用 `tools/msa_independent_recount.py` 從票面號碼與開獎號碼獨立重算成功期數和評估期數。正式排行對照由另一個程序呼叫 `tools/msa_independent_recount_reference.py`；獨立重算程式只用 Python 標準函式庫，不匯入專案計分或排行程式。一般暫存庫用法：
+
+    ```bash
+    PYTHONPATH="$WORKTREE/src" \
+      /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B \
+      "$WORKTREE/tools/msa_independent_recount.py" \
+      --database "$STAGE_DB" --official-reference --output-dir "$CHECK_DIR"
+    ```
+
+    也可重複指定 `--reference-snapshot <FULL排行JSON>`，以匯入前固定的排行快照作對照。工具對來源資料庫使用 SQLite immutable read-only 模式，拒絕直接讀取主 checkout 的 `data/`，且依 `config/holdout_boundaries.json` 的 `selection_end` 在 SQL 查詢中限制開獎期號。計分只讀票面與開獎號碼，不讀取資料庫已存的命中數。以相同輸入和輸出目錄再次執行會略過已提交的策略列，支援中斷接續；`--workers` 只接受 1 到 3 個程序。`results.csv` 列出每個策略的參考值、重算值、缺票、多票和開獎證據衝突；`summary.md` 為摘要，`differences.csv` 列出不一致策略的期號、原始票面、開獎號碼和重算判定。退出碼 0 表示全部相符，1 表示存在差異，2 表示輸入不合格或尚未完成。退出碼不是 0 時不得把該次檢核記成通過。
+
   - 合併用 `replay-backfill import-stage`：來源先用 `cp -c` 複製進 `_scratch` 並核對 sha256；取租約，再備份、匯入、從 API 讀回、釋放租約。合併後原任務的收據補記 `MERGED` 與正式庫的 run_id。
     - 備份優先用 APFS clone（`cp -c -p`），以下條件全部成立才可用，任何一項不成立就改用 SQLite backup API：持有租約與 `<DB 檔名>.writer.lock`；沒有其他程序以寫入模式開啟該 DB；DB 不是 WAL 模式，且沒有 `-wal`、`-shm`、`-journal`；clone 前後來源的 sha256 相同，且等於 clone 的 sha256；clone 通過 `PRAGMA quick_check`。
     - 一批只做一次備份。該批讀回確認無誤後，前一批的備份才可以清除；清除備份需要 Owner 的授權句。

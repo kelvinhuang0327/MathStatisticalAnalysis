@@ -2,14 +2,39 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import socket
+import ssl
+import stat
 import subprocess
-from datetime import date
+import sys
+from datetime import date, datetime, timedelta
+from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 import pytest
-from tools import msa_sync_draws, msa_weekly_cycle
+from tools import (
+    msa_fetch_official_draws,
+    msa_forward_next,
+    msa_sync_draws,
+    msa_weekly_cycle,
+)
 
 from lottolab.application import biglotto_layout_catalog, other_lottery_win_probability_audit
+from lottolab.application.draw_automation import (
+    DrawProviderContractError,
+    DrawProviderUnavailableError,
+)
+from lottolab.application.weekly_plan_settlement import record_sha256
+from lottolab.domain.draws import LotteryType
+from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.infrastructure.taiwan_lottery_draw_provider import (
+    DrawProviderTLSVerificationError,
+    TaiwanLotteryDrawProvider,
+)
 
 
 def test_network_failure_stops_cycle_before_clone_or_settlement(
@@ -132,8 +157,8 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
             tool_name = "clone"
             calls[-1] = tool_name
             clone = Path(command[command.index("--dest") + 1])
-            clone.parent.mkdir(parents=True, exist_ok=True)
             clone.write_bytes(b"private clone")
+            clone.chmod(0o444)
         elif tool_name == "msa_fetch_official_draws.py":
             stage = Path(command[command.index("--output-dir") + 1])
             stage.mkdir(parents=True, exist_ok=True)
@@ -353,3 +378,559 @@ def test_random_baseline_uses_existing_helpers_for_other_lotteries() -> None:
         "POWER_LOTTO", 2
     ) == other_lottery_win_probability_audit.random_win_probability("POWER_LOTTO", 2)
     assert msa_weekly_cycle.random_baseline_probability("UNKNOWN", 2) is None
+
+
+LOCAL_FLAG = "--local-draws-if-unreachable"
+NOON = datetime(2026, 12, 23, 12, 0, tzinfo=msa_weekly_cycle.TAIPEI)
+CERTIFICATE_BLOCKED = URLError(ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED"))
+
+
+def _calendar(lottery: LotteryType, through: date = date(2026, 12, 22)) -> list[tuple[str, date]]:
+    """Every regular draw from the week before the switch date, numbered in order."""
+    days = [date(2026, 12, 4) + timedelta(days=offset) for offset in range(60)]
+    drawn = [
+        day
+        for day in days
+        if day <= through and day.weekday() in msa_forward_next.SCHEDULES[lottery]
+    ]
+    return [(f"115000{index:03d}", day) for index, day in enumerate(drawn, start=100)]
+
+
+def _loader(*missing: tuple[LotteryType, date]) -> msa_forward_next.DrawLoader:
+    def load(_database: Path, lottery: LotteryType) -> tuple[ReplayDraw, ...]:
+        special = None if lottery is LotteryType.DAILY_539 else 7
+        size = 5 if lottery is LotteryType.DAILY_539 else 6
+        return tuple(
+            ReplayDraw(lottery, number, day, tuple(range(1, size + 1)), special)
+            for number, day in _calendar(lottery)
+            if (lottery, day) not in missing
+        )
+
+    return load
+
+
+def _planned_record() -> dict[str, object]:
+    record: dict[str, object] = {
+        "key": {
+            "lottery_type": "DAILY_539",
+            "target_draw_number": "115000114",
+            "forecast_stream_id": "weekly_any_prize_budget_100twd",
+        },
+        "week_start": "2026-12-28",
+        "target_draw_date": "2026-12-28",
+        "ticket_count": 1,
+        "any_prize": None,
+    }
+    record["settlement_sha256"] = record_sha256(record)
+    return record
+
+
+SETTLED = {
+    "key": {
+        "lottery_type": "DAILY_539",
+        "target_draw_number": "115000112",
+        "forecast_stream_id": "weekly_any_prize_budget_100twd",
+    },
+    "status": "SCORED",
+    "target_draw_date": "2026-12-21",
+    "draw_date": "2026-12-21",
+    "winning_main_numbers": [1, 2, 3, 4, 5],
+    "winning_special_number": None,
+    "ticket_count": 1,
+    "any_prize": True,
+}
+
+
+class _Tools:
+    """Stand-ins for the step tools; the two official ones can fail through their real main()."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        root: Path,
+        *,
+        preview_error: BaseException | None = None,
+        stage_error: BaseException | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self.preview_error = preview_error
+        self.stage_error = stage_error
+        self.patch = monkeypatch
+        self.root = root
+
+    def __call__(
+        self, command: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        name = Path(command[1]).name
+        if command[2:3] in (["clone"], ["release"]):
+            name = command[2]
+        self.calls.append(name)
+        output = ""
+        if name == "msa_sync_draws.py" and self.preview_error is not None:
+            return self._run_sync(command, self.preview_error)
+        if name == "msa_fetch_official_draws.py":
+            if self.stage_error is not None:
+                return self._run_fetch(command, self.stage_error)
+            stage = Path(command[command.index("--output-dir") + 1])
+            stage.mkdir(parents=True, exist_ok=True)
+            (stage / "staged_draws.sqlite3").write_bytes(b"official stage")
+        elif name == "clone":
+            # Like the real clone guard: never create the folder, leave the clone read-only.
+            clone = Path(command[command.index("--dest") + 1])
+            clone.write_bytes(b"private clone")
+            clone.chmod(0o444)
+        elif name == "msa_forward_settle.py":
+            draw_db = Path(command[command.index("--draw-db") + 1])
+            assert stat.S_IMODE(draw_db.stat().st_mode) == 0o600  # the draw loader requires it
+            settled = Path(command[command.index("--output") + 1])
+            settled.write_text(json.dumps(SETTLED) + "\n", encoding="utf-8")
+        elif name == "msa_weekly_purchase_plan.py":
+            output = json.dumps(_planned_record()) + "\n"
+        elif name == "msa_forward_weekly_report.py":
+            output = '{"summary":[]}'
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    def _run_sync(
+        self, command: list[str], error: BaseException
+    ) -> subprocess.CompletedProcess[str]:
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise error
+
+        def fail(*_args: object, **_kwargs: object) -> object:
+            raise error
+
+        self.patch.setattr(msa_sync_draws, "_official_sync_plan", fail)
+        self.patch.setattr(msa_sync_draws, "_project_root", lambda: self.root)
+        self.patch.setattr(sys, "argv", command[1:])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = msa_sync_draws.main()
+        return subprocess.CompletedProcess(command, code, "", stderr.getvalue())
+
+    def _run_fetch(
+        self, command: list[str], error: BaseException
+    ) -> subprocess.CompletedProcess[str]:
+        def nothing(*_args: object, **_kwargs: object) -> None:
+            return None
+
+        def fail(*_args: object, **_kwargs: object) -> object:
+            raise error
+
+        self.patch.setattr(msa_fetch_official_draws, "_validate_cli_paths", nothing)
+        self.patch.setattr(msa_fetch_official_draws, "load_database_snapshot", nothing)
+        self.patch.setattr(msa_fetch_official_draws, "run_staging", fail)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = msa_fetch_official_draws.main(command[2:])
+        return subprocess.CompletedProcess(command, code, "", stderr.getvalue())
+
+
+def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """(output root, records, formal database) inside a throwaway main checkout."""
+    main_root = tmp_path / "main"
+    scratch_root = main_root / ".task-data" / "_scratch"
+    scratch_root.mkdir(parents=True)
+    database = main_root / "data" / "databases" / "lottolab.db"
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"official snapshot")
+    records = main_root / ".task-data" / "forward-weekly-any-prize" / "records.jsonl"
+    records.parent.mkdir(parents=True)
+    records.write_text("", encoding="utf-8")
+
+    def fake_main_root(_root: Path) -> Path:
+        return main_root
+
+    def apply_nothing(_stage: Path, _clone: Path, _scratch: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
+    monkeypatch.setattr(msa_weekly_cycle, "apply_private_official_stage", apply_nothing)
+    return scratch_root / "weekly-cycle", records, database
+
+
+def _run(
+    paths: tuple[Path, Path, Path],
+    tools: _Tools,
+    *,
+    local: bool = True,
+    write: bool = False,
+    loader: msa_forward_next.DrawLoader | None = None,
+    local_through: date | None = None,
+) -> str:
+    output_root, records, database = paths
+    return msa_weekly_cycle.run_cycle(
+        output_root=output_root,
+        records_path=records,
+        database_path=database,
+        week=date(2026, 12, 28),
+        budgets=(100,),
+        as_of=NOON.date(),
+        write=write,
+        runner=tools,
+        local_draws_if_unreachable=local,
+        draw_loader=loader or _loader(),
+        now=NOON,
+        local_through=local_through,
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        pytest.param(CERTIFICATE_BLOCKED, "TLS_VERIFICATION", id="certificate"),
+        pytest.param(DrawProviderTLSVerificationError("x"), "TLS_VERIFICATION", id="api-tls"),
+        pytest.param(URLError(socket.gaierror(8, "unknown host")), "NETWORK", id="dns"),
+        pytest.param(URLError(ConnectionRefusedError()), "NETWORK", id="refused"),
+        pytest.param(TimeoutError(), "NETWORK", id="timeout"),
+        pytest.param(ConnectionResetError(), "NETWORK", id="reset"),
+        pytest.param(
+            HTTPError("https://example.invalid", 503, "busy", Message(), None),
+            None,
+            id="http-status",
+        ),
+        pytest.param(ValueError("official records conflict"), None, id="conflict"),
+        pytest.param(FileNotFoundError("no draw database"), None, id="local-file"),
+        pytest.param(DrawProviderUnavailableError("rtCode=1"), None, id="api-error-code"),
+        pytest.param(DrawProviderContractError("not valid UTF-8 JSON"), None, id="format"),
+        pytest.param(URLError("no host given"), None, id="bad-url"),
+    ],
+)
+def test_only_an_unreachable_official_site_is_named_as_such(
+    error: BaseException, reason: str | None
+) -> None:
+    assert msa_sync_draws.unreachable_reason(error) == reason
+
+
+@pytest.mark.parametrize(
+    ("transport_error", "reason"),
+    [
+        (CERTIFICATE_BLOCKED, "TLS_VERIFICATION"),
+        (URLError(socket.gaierror(8, "unknown host")), "NETWORK"),
+        (HTTPError("https://example.invalid", 403, "no", Message(), None), None),
+    ],
+)
+def test_reason_survives_the_provider_wrapping(
+    transport_error: Exception, reason: str | None
+) -> None:
+    def fail(_url: str) -> bytes:
+        raise transport_error
+
+    with pytest.raises(DrawProviderUnavailableError) as raised:
+        TaiwanLotteryDrawProvider(transport=fail).fetch_draws(
+            lottery_type=LotteryType.DAILY_539,
+            date_from=date(2026, 12, 23),
+            date_to=date(2026, 12, 23),
+        )
+    assert msa_sync_draws.unreachable_reason(raised.value) == reason
+
+
+def test_without_the_option_a_blocked_certificate_still_stops_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        _run(paths, tools, local=False)
+
+    assert raised.value.step == "draw-sync-preview"
+    assert tools.calls == ["msa_sync_draws.py"]
+
+
+@pytest.mark.parametrize("failing", ["preview_error", "stage_error"])
+def test_unreachable_site_settles_from_local_draws_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    output_root, records, database = paths
+    error = (
+        CERTIFICATE_BLOCKED
+        if failing == "preview_error"
+        else DrawProviderTLSVerificationError("TLS 憑證驗證失敗")
+    )
+    tools = _Tools(monkeypatch, tmp_path, **{failing: error})
+
+    summary = _run(paths, tools)
+
+    fetched = ["msa_fetch_official_draws.py"] if failing == "stage_error" else []
+    assert tools.calls == [
+        "msa_sync_draws.py",
+        "clone",
+        *fetched,
+        "msa_forward_settle.py",
+        "msa_weekly_purchase_plan.py",
+        "msa_forward_weekly_report.py",
+        "release",
+    ]
+    assert summary.splitlines()[0].startswith("Owner 要做的事：本次未核對官網")
+    assert "- **本次未核對官網**：官網憑證被攔截" in summary
+    assert "| 是（未核對官網） |" in summary
+    [sidecar] = output_root.glob("run-*/offline-settlement.json")
+    saved = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert saved["official_check"] == "NOT_CHECKED"
+    assert saved["reason"] == "TLS_VERIFICATION"
+    assert saved["settlements"][0]["winning_main_numbers"] == [1, 2, 3, 4, 5]
+    report = json.loads((sidecar.parent / "weekly-report.json").read_text(encoding="utf-8"))
+    assert report["official_check"] == "NOT_CHECKED"
+    assert database.read_bytes() == b"official snapshot"
+    assert records.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        pytest.param("preview_error", ValueError("official records conflict"), id="conflict"),
+        pytest.param("preview_error", DrawProviderContractError("bad JSON"), id="format"),
+        pytest.param("preview_error", OSError("disk"), id="other-os-error"),
+        pytest.param(
+            "preview_error",
+            HTTPError("https://example.invalid", 500, "boom", Message(), None),
+            id="http-status",
+        ),
+        pytest.param(
+            "preview_error", subprocess.TimeoutExpired("sync", 180), id="hung-tool"
+        ),
+        pytest.param(
+            "stage_error",
+            msa_fetch_official_draws.StageValidationError(
+                "last-30 baseline", [{"kind": "mismatch"}]
+            ),
+            id="stage-mismatch",
+        ),
+        pytest.param("stage_error", DrawProviderContractError("bad"), id="stage-format"),
+        pytest.param("stage_error", DrawProviderUnavailableError("down"), id="stage-other"),
+    ],
+)
+def test_every_other_failure_still_stops_with_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, error: BaseException
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, **{kind: error})
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        _run(paths, tools)
+
+    assert raised.value.step == (
+        "draw-sync-preview" if kind == "preview_error" else "official-draw-stage"
+    )
+    assert "msa_forward_settle.py" not in tools.calls
+    assert not list(paths[0].glob("run-*/offline-settlement.json"))
+
+
+@pytest.mark.parametrize(
+    ("lottery", "missing", "number"),
+    [
+        (LotteryType.BIG_LOTTO, date(2026, 12, 18), "115000104"),
+        (LotteryType.DAILY_539, date(2026, 12, 18), "115000112"),
+        (LotteryType.POWER_LOTTO, date(2026, 12, 17), "115000103"),
+    ],
+)
+def test_one_missing_local_draw_stops_before_settlement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lottery: LotteryType,
+    missing: date,
+    number: str,
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        _run(paths, tools, loader=_loader((lottery, missing)))
+
+    assert raised.value.step == "local-draw-completeness"
+    assert f"{lottery.value} 缺期號 {number}" in raised.value.reason
+    assert f"例行開獎日 {missing}" in raised.value.reason
+    assert "--local-through" not in raised.value.reason
+    assert "msa_forward_settle.py" not in tools.calls
+    assert tools.calls[-1] == "release"
+
+
+@pytest.mark.parametrize(
+    ("lottery", "latest"),
+    [
+        (LotteryType.BIG_LOTTO, date(2026, 12, 22)),
+        (LotteryType.DAILY_539, date(2026, 12, 22)),
+        (LotteryType.POWER_LOTTO, date(2026, 12, 21)),
+    ],
+)
+def test_missing_latest_draw_names_the_day_and_the_complete_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lottery: LotteryType, latest: date
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        _run(paths, tools, loader=_loader((lottery, latest)))
+
+    assert f"{lottery.value} {latest}：本機沒有這一期" in raised.value.reason
+    assert f"--local-through {latest - timedelta(days=1)}" in raised.value.reason
+
+
+def test_local_through_narrows_the_check_but_not_the_official_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+    commands: list[list[str]] = []
+
+    def record(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return tools(command, **kwargs)
+
+    output_root, records, database = paths
+    summary = msa_weekly_cycle.run_cycle(
+        output_root=output_root,
+        records_path=records,
+        database_path=database,
+        week=date(2026, 12, 28),
+        budgets=(100,),
+        as_of=NOON.date(),
+        write=False,
+        runner=record,
+        local_draws_if_unreachable=True,
+        draw_loader=_loader((LotteryType.DAILY_539, date(2026, 12, 22))),
+        now=NOON,
+        local_through=date(2026, 12, 21),
+    ).read_text(encoding="utf-8")
+
+    assert "本機到 2026-12-21 為止沒有缺期" in summary
+    assert commands[0][commands[0].index("--as-of") + 1] == "2026-12-23"
+
+
+def _gaps(
+    lottery: LotteryType,
+    draws: list[tuple[str, date]],
+    check: date,
+    hour: int = 12,
+) -> list[str]:
+    now = datetime(check.year, check.month, check.day, hour, tzinfo=msa_weekly_cycle.TAIPEI)
+    found = msa_weekly_cycle.local_draw_gaps(lottery, draws, check_date=check, now=now)
+    return [gap.message for gap in found]
+
+
+@pytest.mark.parametrize("lottery", list(LotteryType))
+def test_exactly_complete_local_draws_pass(lottery: LotteryType) -> None:
+    assert _gaps(lottery, _calendar(lottery), date(2026, 12, 22), hour=23) == []
+
+
+def test_todays_draw_is_expected_only_after_the_cutoff() -> None:
+    draws = _calendar(LotteryType.DAILY_539)
+    today = date(2026, 12, 23)
+    assert _gaps(LotteryType.DAILY_539, draws, today, hour=19) == []
+    assert _gaps(LotteryType.DAILY_539, draws, today, hour=20) == [
+        "DAILY_539 2026-12-23：本機沒有這一期（今天已過 20:00，可能已開獎）"
+    ]
+
+
+def test_no_local_draws_cannot_be_judged() -> None:
+    assert "無法判斷" in _gaps(LotteryType.BIG_LOTTO, [], date(2026, 12, 22))[0]
+
+
+def test_new_year_boundary_requires_both_sides() -> None:
+    complete = [
+        ("115000311", date(2026, 12, 30)),
+        ("115000312", date(2026, 12, 31)),
+        ("116000001", date(2027, 1, 1)),
+    ]
+    assert _gaps(LotteryType.DAILY_539, complete, date(2027, 1, 1)) == []
+    assert _gaps(LotteryType.DAILY_539, [complete[0], complete[2]], date(2027, 1, 1)) == [
+        "DAILY_539 2026-12-31：本機沒有這一期（年底）"
+    ]
+    assert "缺期號 116000001" in _gaps(
+        LotteryType.DAILY_539,
+        [complete[1], ("116000002", date(2027, 1, 2))],
+        date(2027, 1, 2),
+    )[0]
+
+
+@pytest.mark.parametrize(
+    ("lottery", "latest", "unknown"),
+    [
+        (LotteryType.BIG_LOTTO, date(2027, 2, 9), date(2027, 2, 10)),
+        (LotteryType.DAILY_539, date(2027, 2, 13), date(2027, 2, 14)),
+    ],
+)
+def test_lunar_new_year_extra_days_are_never_guessed(
+    lottery: LotteryType, latest: date, unknown: date
+) -> None:
+    assert _gaps(lottery, [("116000020", latest)], unknown, hour=23) == [
+        f"{lottery.value} {unknown}：春節期間可能加開，本機無法判斷是否開獎"
+    ]
+    assert _gaps(LotteryType.POWER_LOTTO, [("116000010", date(2027, 2, 8))], date(2027, 2, 9)) == []
+
+
+def test_local_registration_keeps_only_the_first_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    records = paths[1]
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+
+    assert "已追加 1 筆" in _run(paths, tools, write=True)
+    first = records.read_bytes()
+    with pytest.raises(msa_weekly_cycle.CycleError, match="already registered"):
+        _run(paths, tools, write=True)
+
+    assert records.read_bytes() == first
+    assert len(first.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("official_numbers", "expected"),
+    [
+        ((1, 2, 3, 4, 5), "- 一致 1 筆；需要更正 0 筆"),
+        ((1, 2, 3, 4, 6), "- 需要更正：DAILY_539 115000112（weekly_any_prize_budget_100twd）"),
+    ],
+)
+def test_next_online_run_rechecks_unchecked_settlements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    official_numbers: tuple[int, ...],
+    expected: str,
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    _run(paths, _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED))
+
+    def official(_stage: Path) -> dict[tuple[str, str], msa_sync_draws.Draw]:
+        return {
+            ("DAILY_539", "115000112"): msa_sync_draws.Draw("2026-12-21", official_numbers, ())
+        }
+
+    monkeypatch.setattr(msa_sync_draws, "load_official_source", official)
+    summary = _run(paths, _Tools(monkeypatch, tmp_path), local=False)
+
+    assert "## 先前未核對官網的結算覆核" in summary
+    assert expected in summary
+    assert "（未核對官網）" not in summary.split("## 先前未核對官網的結算覆核")[0]
+
+
+def test_official_conflict_points_at_unchecked_settlements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    _run(paths, _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED))
+    tools = _Tools(monkeypatch, tmp_path, preview_error=ValueError("official records conflict"))
+
+    with pytest.raises(msa_weekly_cycle.CycleError, match="先前有 1 次本次未核對官網的結算"):
+        _run(paths, tools)
+
+
+def test_command_line_flag_is_off_by_default() -> None:
+    parser = msa_weekly_cycle._parser()  # pyright: ignore[reportPrivateUsage]
+    assert parser.parse_args([]).local_draws_if_unreachable is False
+    assert parser.parse_args([LOCAL_FLAG]).local_draws_if_unreachable is True
+
+
+def test_local_through_needs_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_main_root(_root: Path) -> Path:
+        return tmp_path
+
+    def never(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"no tool may run: {command}")
+
+    monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
+    assert msa_weekly_cycle.main(["--local-through", "2026-12-22"], runner=never) == 2
+    assert "needs --local-draws-if-unreachable" in capsys.readouterr().err

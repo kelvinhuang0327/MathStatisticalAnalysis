@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -40,7 +41,7 @@ def _environment(lock_directory: Path, *, capacity: int = 2) -> dict[str, str]:
             "MSA_HEAVY_SLOT_COUNT": str(capacity),
             "MSA_HEAVY_SLOT_POLL_SECONDS": "0.01",
             "MSA_HEAVY_SLOT_REPORT_SECONDS": "0.01",
-            "MSA_HEAVY_SLOT_WAIT_SECONDS": "2",
+            "MSA_HEAVY_SLOT_WAIT_SECONDS": "30",
         }
     )
     return environment
@@ -145,6 +146,17 @@ def _write_line(process: subprocess.Popen[str]) -> None:
     process.stdin.flush()
 
 
+def _wait_for_next_started(state_path: Path, current_count: int) -> list[str]:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = cast(dict[str, Any], json.loads(state_path.read_text(encoding="utf-8")))
+        started = cast(list[str], state["started"])
+        if len(started) > current_count:
+            return started
+        time.sleep(0.01)
+    raise AssertionError(f"no worker started after {current_count} workers")
+
+
 def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
     lock_directory = tmp_path / "locks"
     state_path = tmp_path / "state.json"
@@ -164,9 +176,37 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
             queued.append(process)
             assert _read_line(process).startswith("WAITING elapsed=")
 
-        for process in queued:
-            _write_line(process)
-        for process in first:
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=_environment(lock_directory),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        assert status.returncode == 0, status.stderr
+        waiter_lines = [
+            line for line in status.stdout.splitlines() if line.startswith("WAITING ticket=")
+        ]
+        waiter_labels = [line.split("label=", 1)[1].split(" ", 1)[0] for line in waiter_lines]
+        waiter_tickets = [
+            int(line.split("ticket=", 1)[1].split(" ", 1)[0]) for line in waiter_lines
+        ]
+        assert waiter_labels == [f"queued-{index}" for index in range(4)]
+        assert waiter_tickets == sorted(set(waiter_tickets))
+
+        started_count = 2
+        for blocker, expected_label in zip(
+            [first[0], first[1], queued[0], queued[1]],
+            [f"queued-{index}" for index in range(4)],
+            strict=True,
+        ):
+            _write_line(blocker)
+            started = _wait_for_next_started(state_path, started_count)
+            started_count += 1
+            assert started[-1] == expected_label
+
+        for process in queued[2:]:
             _write_line(process)
         assert [process.wait(timeout=5) for process in processes] == [0] * 6
 

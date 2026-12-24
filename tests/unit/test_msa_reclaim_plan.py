@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -337,12 +338,23 @@ def test_owner_commands_keep_order_absolute_paths_and_no_force(tmp_path: Path) -
         root=project,
         output_dir=output_dir,
         main={"matches_remote_main": False},
-        source_statuses={"retention": {"status": "ok"}, "holders": {"status": "ok"}},
+        source_statuses={
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok"},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+        },
         source_failures=[],
         backup_count=1,
         clone_count=2,
         delete_count=1,
         salvage_count=1,
+        scratch_count=0,
+        stale_preview_count=0,
     )
     ordered = [
         "msa_update_main.py",
@@ -359,23 +371,327 @@ def test_owner_commands_keep_order_absolute_paths_and_no_force(tmp_path: Path) -
     assert "--force" not in commands
 
 
-def test_owner_commands_pause_when_a_source_failed(tmp_path: Path) -> None:
+def test_owner_commands_pause_worktree_lists_when_protection_fails(tmp_path: Path) -> None:
     commands = msa_reclaim_plan.owner_commands(
         root=tmp_path / "project",
         output_dir=tmp_path / "project/.task-data/_scratch/report",
         main={"matches_remote_main": False},
-        source_statuses={"retention": {"status": "failed"}},
-        source_failures=[{"source": "retention", "error": "stale main"}],
-        backup_count=0,
-        clone_count=0,
-        delete_count=5,
-        salvage_count=3,
+        source_statuses={
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok"},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "failed", "reason": "product path scan timeout"},
+            "worktree_context": {"status": "not_run", "reason": "protection source failed"},
+            "salvage": {"status": "not_run", "reason": "protection source failed"},
+        },
+        source_failures=[
+            {"source": "worktree_protection", "error": "product path scan timeout"}
+        ],
+        backup_count=1,
+        clone_count=1,
+        delete_count=None,
+        salvage_count=None,
+        scratch_count=1,
+        stale_preview_count=0,
     )
-    assert "msa_update_main.py" in commands
-    assert "retention" in commands and "數量不完整" in commands
-    assert "完整重跑" in commands
-    assert "--execute" not in commands
-    assert "prepare" not in commands
+    assert "保護來源逾時" not in commands
+    assert "worktree 刪除清單停用" in commands
+    assert "salvage 清單停用" in commands
+    assert "msa_backup_retention.py --execute" in commands
+    assert "clones.txt" in commands
+    assert "scratch-delete.txt" in commands
+    assert "msa_worktree_salvage.py prepare" not in commands
+
+
+def test_owner_commands_keep_independent_lists_when_retention_fails(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    output_dir = project / ".task-data/_scratch/report"
+    commands = msa_reclaim_plan.owner_commands(
+        root=project,
+        output_dir=output_dir,
+        main={"matches_remote_main": True},
+        source_statuses={
+            "retention": {"status": "failed"},
+            "holders": {"status": "ok"},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+            "stale_previews": {"status": "ok"},
+        },
+        source_failures=[{"source": "retention", "error": "stale main"}],
+        backup_count=None,
+        clone_count=2,
+        delete_count=1,
+        salvage_count=1,
+        scratch_count=3,
+        stale_preview_count=0,
+    )
+
+    assert "備份清單停用" in commands
+    assert "msa_backup_retention.py --execute" not in commands
+    assert "clones.txt" in commands
+    assert "worktrees-delete.txt" in commands
+    assert "scratch-delete.txt" in commands
+    assert "msa_worktree_salvage.py prepare" in commands
+
+
+@pytest.mark.parametrize(
+    ("failed_source", "disabled_lists"),
+    [
+        ("holders", {"clones", "scratch"}),
+        ("scratch", {"scratch"}),
+        ("salvage", {"salvage"}),
+        ("protection_snapshot", {"worktrees", "salvage"}),
+        ("worktrees", {"worktrees", "salvage"}),
+        ("stale_previews", {"stale_previews"}),
+    ],
+)
+def test_source_dependencies_disable_only_their_owner_lists(
+    failed_source: str, disabled_lists: set[str]
+) -> None:
+    sources: msa_reclaim_plan.JsonObject = {
+        "retention": {"status": "ok"},
+        "holders": {"status": "ok"},
+        "scratch": {"status": "ok"},
+        "worktrees": {"status": "ok"},
+        "protection_snapshot": {"status": "ok"},
+        "worktree_context": {"status": "ok"},
+        "salvage": {"status": "ok"},
+        "stale_previews": {"status": "ok"},
+    }
+    sources[failed_source] = {"status": "failed", "reason": "synthetic source failure"}
+    failures = [{"source": failed_source, "error": "synthetic source failure"}]
+    actual_disabled = {
+        list_name
+        for list_name in msa_reclaim_plan.LIST_SOURCE_DEPENDENCIES
+        if msa_reclaim_plan.list_unavailable_reason(list_name, sources, failures) is not None
+    }
+    assert actual_disabled == disabled_lists
+
+
+def test_stale_preview_list_uses_official_inspection_and_private_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    preview_path = root / "data/databases/lottolab-preview.sqlite3"
+    preview_path.parent.mkdir(parents=True)
+    preview_path.write_bytes(b"preview")
+    observed: list[Path] = []
+
+    def inspect(directory: Path) -> list[SimpleNamespace]:
+        assert directory == root / "data/databases"
+        return [
+            SimpleNamespace(
+                path=preview_path,
+                stale=True,
+                size=7,
+                reason="creator pid is gone; not open",
+            ),
+            SimpleNamespace(
+                path=preview_path.with_name("keep.sqlite3"),
+                stale=False,
+                size=9,
+                reason="a process has it open",
+            ),
+        ]
+
+    monkeypatch.setattr(msa_reclaim_plan.msa_merge, "_inspect_previews", inspect)
+    rows = msa_reclaim_plan._stale_preview_items(  # pyright: ignore[reportPrivateUsage]
+        root, lambda path: observed.append(path) or 5
+    )
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(preview_path)
+    assert rows[0]["logical_bytes"] == 7
+    assert rows[0]["private_bytes"] == 5
+    assert rows[0]["category"] == "STALE_PREVIEW_DELETE_NOW"
+    assert observed == [preview_path]
+    output_dir = root / ".task-data/_scratch/report"
+    output_dir.mkdir(parents=True)
+    source_statuses: msa_reclaim_plan.JsonObject = {}
+    for source in (
+            "retention",
+            "holders",
+            "scratch",
+            "worktrees",
+            "protection_snapshot",
+            "worktree_context",
+            "salvage",
+            "stale_previews",
+    ):
+        source_statuses[source] = {"status": "ok"}
+    plan: msa_reclaim_plan.JsonObject = {
+        "items": rows,
+        "counts": {
+            "STALE_PREVIEW_DELETE_NOW": 1,
+            "BACKUP_DELETE_NOW": 0,
+            "CLONE_DELETE_NOW": 0,
+            "DELETE_NOW": 0,
+            "SALVAGE_NOW": 0,
+        },
+        "project_root": str(root),
+        "main_checkout": {"matches_remote_main": True},
+        "sources": source_statuses,
+        "failures": [],
+        "owner_list_status": {
+            name: {"status": "available"}
+            for name in msa_reclaim_plan.LIST_SOURCE_DEPENDENCIES
+        },
+        "scratch_delete_count": 0,
+        "scratch_only": False,
+    }
+    msa_reclaim_plan.write_outputs(output_dir, plan)
+    detail = (output_dir / "stale-preview-details.txt").read_text(encoding="utf-8")
+    assert str(preview_path) in detail
+    assert "獨占=5 B" in detail
+    assert "檔案大小=7 B" in detail
+
+
+def test_worktree_cache_rechecks_error_and_every_state_change(tmp_path: Path) -> None:
+    path = tmp_path / "worktree"
+    path.mkdir()
+    tracked = path / "tracked.txt"
+    tracked.write_text("before", encoding="utf-8")
+    context = "same protections and remote refs"
+
+    def fingerprint(head: str = "head-a", branch: str = "branch-a") -> str | None:
+        return msa_reclaim_plan._worktree_state_fingerprint(  # pyright: ignore[reportPrivateUsage]
+            path,
+            head,
+            branch,
+            None,
+            recent=False,
+            recent_error=None,
+            busy_branch=False,
+        )
+
+    base = fingerprint()
+    assert base is not None
+    cached: msa_reclaim_plan.JsonObject = {
+        "path": str(path),
+        "category": "DELETE_NOW",
+        "state_fingerprint": base,
+    }
+
+    def reusable(current: str | None) -> bool:
+        return (
+            msa_reclaim_plan._reusable_worktree_item(  # pyright: ignore[reportPrivateUsage]
+                cached,
+                current,
+                previous_context=context,
+                current_context=context,
+            )
+            is not None
+        )
+
+    assert reusable(fingerprint())
+    (path / "new.txt").write_text("new", encoding="utf-8")
+    assert not reusable(fingerprint())
+    changed_file = fingerprint()
+    tracked.write_text("modified content", encoding="utf-8")
+    assert changed_file is not None and not reusable(fingerprint())
+    assert not reusable(fingerprint(head="head-b"))
+    assert not reusable(fingerprint(branch="branch-b"))
+    cached["category"] = "ERROR"
+    cached["state_fingerprint"] = fingerprint()
+    assert not reusable(fingerprint())
+
+
+@pytest.mark.parametrize("change", ["new-file", "modify-file", "commit", "branch"])
+def test_build_plan_reuses_only_an_unchanged_worktree(
+    tmp_path: Path, change: str
+) -> None:
+    root = tmp_path / "project"
+    worktree = root / ".task-worktrees/fixture"
+    worktree.mkdir(parents=True)
+    (worktree / "tracked.txt").write_text("before", encoding="utf-8")
+    scratch = root / ".task-data/_scratch"
+    scratch.mkdir(parents=True)
+    state = {"head": "b" * 40, "branch": "refs/heads/fixture"}
+    delete_calls: list[Path] = []
+
+    def run(argv: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+        del cwd, timeout
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, "a" * 40 + "\n", "")
+        if argv[:3] == ["git", "rev-parse", "refs/remotes/origin/main"]:
+            return subprocess.CompletedProcess(argv, 0, "a" * 40 + "\n", "")
+        if argv[:3] == ["git", "ls-remote", "origin"]:
+            return subprocess.CompletedProcess(argv, 0, "a" * 40 + "\trefs/heads/main\n", "")
+        if argv[:4] == ["git", "-C", str(root), "worktree"]:
+            output = (
+                f"worktree {root}\0HEAD {'a' * 40}\0branch refs/heads/main\0\0"
+                f"worktree {worktree}\0HEAD {state['head']}\0branch {state['branch']}\0\0"
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if "for-each-ref" in argv:
+            return subprocess.CompletedProcess(argv, 0, "refs/remotes/origin/main " + "a" * 40, "")
+        if "msa_backup_retention.py" in " ".join(argv):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"rows": []}), "")
+        if "msa_scratch_clone_guard.py" in " ".join(argv):
+            list_path = Path(argv[argv.index("--delete-list") + 1])
+            list_path.write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(
+                argv, 0, 'JSON\n{"items": [], "delete_list": []}\nTABLE\n', ""
+            )
+        if argv[:2] == ["du", "-sk"]:
+            return subprocess.CompletedProcess(argv, 0, f"1\t{argv[-1]}\n", "")
+        if argv and argv[0] == "lsof":
+            sentinels = list(scratch.glob("*/.msa-reclaim-lsof-sentinel"))
+            output = "p99\n" + "".join(f"n{path.resolve()}\n" for path in sentinels)
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        return subprocess.CompletedProcess(argv, 2, "", f"unexpected command: {argv}")
+
+    def delete_preview(path: Path) -> msa_delete.Decision:
+        delete_calls.append(path)
+        return _decision(path, allowed=True, reason="safe", size=10)
+
+    def build(
+        output_name: str, previous: msa_reclaim_plan.JsonObject | None = None
+    ) -> msa_reclaim_plan.JsonObject:
+        output_dir = scratch / output_name
+        output_dir.mkdir()
+        plan, code = msa_reclaim_plan.build_plan(
+            output_dir,
+            runtime=_runtime(root),
+            protection_snapshot=msa_delete.ProtectionSnapshot(),
+            previous_plan=previous,
+            runner=run,
+            delete_preview=delete_preview,
+            salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
+            private_size=lambda _path: None,
+            now_epoch=FIXED_NOW_2026,
+        )
+        assert code == 0, plan["failures"]
+        return plan
+
+    first = build("first")
+    second = build("second", first)
+    assert len(delete_calls) == 1
+    sources = cast(dict[str, object], second["sources"])
+    reused = cast(dict[str, object], sources["worktree_context"])
+    assert reused["reused_count"] == 1
+
+    if change == "new-file":
+        (worktree / "new.txt").write_text("new", encoding="utf-8")
+    elif change == "modify-file":
+        (worktree / "tracked.txt").write_text("after!", encoding="utf-8")
+    elif change == "commit":
+        state["head"] = "c" * 40
+    else:
+        state["branch"] = "refs/heads/other"
+
+    build("third", second)
+    assert len(delete_calls) == 2
+
+
+def test_adaptive_worker_count_reduces_parallelism_under_load() -> None:
+    assert msa_reclaim_plan.adaptive_worker_count(8, load_1m=2, cpu_count=8) == 8
+    assert msa_reclaim_plan.adaptive_worker_count(8, load_1m=8, cpu_count=8) == 4
+    assert msa_reclaim_plan.adaptive_worker_count(8, load_1m=16, cpu_count=8) == 2
 
 
 def test_build_plan_never_invokes_execute_or_salvage_prepare(tmp_path: Path) -> None:
@@ -542,6 +858,7 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
     plan: msa_reclaim_plan.JsonObject = {
         "items": items,
         "counts": {
+            "STALE_PREVIEW_DELETE_NOW": 0,
             "BACKUP_DELETE_NOW": 0,
             "CLONE_DELETE_NOW": 0,
             "DELETE_NOW": 0,
@@ -549,10 +866,23 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
         },
         "project_root": str(root),
         "main_checkout": {"matches_remote_main": True},
-        "sources": {"retention": {"status": "ok"}, "holders": {"status": "ok"}},
+        "sources": {
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok", "private_bytes": 0},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+        },
         "failures": [],
         "scratch_only": True,
         "scratch_delete_count": counts["SCRATCH_DELETE_NOW"],
+        "owner_list_status": {
+            name: {"status": "available"}
+            for name in msa_reclaim_plan.LIST_SOURCE_DEPENDENCIES
+        },
     }
     msa_reclaim_plan.write_outputs(output_dir, plan)
     delete_list = (output_dir / "scratch-delete.txt").read_text(encoding="utf-8")
@@ -769,23 +1099,10 @@ def test_majority_protection_source_failure_is_unknown_and_pauses_delete_command
     plan_failures = cast(list[msa_reclaim_plan.JsonObject], cast(list[object], plan["failures"]))
     assert any(failure.get("source") == "worktree_protection" for failure in plan_failures)
     assert cast(dict[str, object], plan["counts"])["DELETE_NOW"] is None
-    commands = (
-        (output_dir / "owner_commands.md").read_text(encoding="utf-8")
-        if (output_dir / "owner_commands.md").exists()
-        else msa_reclaim_plan.owner_commands(
-            root=root,
-            output_dir=output_dir,
-            main={"matches_remote_main": True},
-            source_statuses={},
-            source_failures=plan_failures,
-            backup_count=0,
-            clone_count=0,
-            delete_count=0,
-            salvage_count=0,
-            scratch_count=0,
-        )
-    )
-    assert "保護來源逾時，請稍後重跑" in commands
+    msa_reclaim_plan.write_outputs(output_dir, plan)
+    commands = (output_dir / "owner_commands.md").read_text(encoding="utf-8")
+    assert "worktree 刪除清單停用" in commands
+    assert "salvage 清單停用" in commands
     assert "--execute" not in commands
     assert "scratch-delete.txt" not in commands
 
@@ -797,13 +1114,23 @@ def test_scratch_owner_step_uses_absolute_list_path_and_has_no_force(tmp_path: P
         root=project,
         output_dir=output_dir,
         main={"matches_remote_main": True},
-        source_statuses={"retention": {"status": "ok"}, "holders": {"status": "ok"}},
+        source_statuses={
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok"},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+        },
         source_failures=[],
         backup_count=0,
         clone_count=0,
         delete_count=0,
         salvage_count=0,
         scratch_count=5,
+        stale_preview_count=0,
     )
     assert str(output_dir / "scratch-delete.txt") in commands
     assert str(project / "tools/msa_delete.py") in commands

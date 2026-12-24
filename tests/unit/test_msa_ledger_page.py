@@ -593,7 +593,22 @@ def test_low_space_page_lists_only_the_supplied_stale_previews(tmp_path: Path) -
 def test_low_space_preview_section_uses_current_space_not_display_snapshot(
     tmp_path: Path,
 ) -> None:
-    content = ledger.render_page(
+    unknown = ledger.render_page(
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+        free_bytes=6 * ledger.GIB,
+        current_free_bytes=4 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "output",
+    )
+    no_stales = ledger.render_page(
         now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
         free_bytes=6 * ledger.GIB,
         current_free_bytes=4 * ledger.GIB,
@@ -609,25 +624,8 @@ def test_low_space_preview_section_uses_current_space_not_display_snapshot(
         ledger_dir=tmp_path / "output",
         stale_previews=[],
     )
-
-    assert "## 現在就能清的空間" in content
-    assert "已死的匯入預覽\uFF1A0 個" in content
-    assert "本頁不執行" in content
-    no_stales = ledger.render_page(
-        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
-        free_bytes=4 * ledger.GIB,
-        records=[],
-        task_count=0,
-        legacy_no_done_count=0,
-        scan_issues=[],
-        prs=[],
-        pr_snapshot_at=None,
-        pr_stale=False,
-        cleanup=None,
-        repo_root=tmp_path,
-        ledger_dir=tmp_path / "output",
-        stale_previews=[],
-    )
+    assert "## 現在就能清的空間" in unknown
+    assert "匯入預覽\uFF1A查不到" in unknown
     assert "## 現在就能清的空間" not in no_stales
     assert "已死的匯入預覽" not in no_stales
 

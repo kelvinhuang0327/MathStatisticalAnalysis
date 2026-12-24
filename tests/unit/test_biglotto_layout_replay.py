@@ -73,7 +73,7 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
     assert Counter(p.native_ticket_count for p in selection_parents.values()) == {
         1: 57,
         2: 25,
-        3: 26,
+        3: 27,
         4: 7,
         5: 22,
         6: 3,

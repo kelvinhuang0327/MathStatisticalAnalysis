@@ -152,8 +152,12 @@ def test_authoritative_identity_is_unique_cataloged_four_ticket_portfolio() -> N
     catalog = production_catalog()
     descriptor = catalog.get(STRATEGY_ID)
     strategy_ids = tuple(item.strategy_id for item in catalog)
-    assert strategy_ids[-1] == "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
-    strategy_ids = strategy_ids[:-1]
+    assert strategy_ids[-3:] == (
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+    )
+    strategy_ids = strategy_ids[:-3]
     assert strategy_ids[-4:] == (
         "research_biglotto__zone_momentum_complete_v1",
         "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",

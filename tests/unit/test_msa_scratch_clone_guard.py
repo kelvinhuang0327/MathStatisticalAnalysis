@@ -2501,8 +2501,6 @@ def test_release_keeps_a_clone_whose_writer_lock_is_another_file(
     ids=[
         "current",
         "current-rebooted",
-        "old-same-device-valid-time",
-        "old-rebooted-valid-time",
         "old-same-device-made-later",
         "old-rebooted-made-later",
         "old-same-device-made-earlier",

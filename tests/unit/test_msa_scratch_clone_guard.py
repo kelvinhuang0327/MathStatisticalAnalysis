@@ -2409,7 +2409,7 @@ def _fake_birth_times(monkeypatch: pytest.MonkeyPatch) -> dict[int, float]:
     times: dict[int, float] = {}
 
     def birth_time(metadata: os.stat_result) -> float | None:
-        return times.setdefault(metadata.st_ino, datetime.now(UTC).timestamp())
+        return times.setdefault(metadata.st_ino, 1_600_000_000.0)
 
     monkeypatch.setattr(guard, "_birth_time", birth_time)
     return times
@@ -2419,6 +2419,14 @@ def _edit_record(case: _ReleaseCase, change: Callable[[dict[str, Any]], None]) -
     record = json.loads(case.holder.read_text(encoding="utf-8"))
     change(record)
     case.holder.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _set_lock_birth_time_from_record(
+    case: _ReleaseCase, birth_times: dict[int, float], seconds_after_record: float
+) -> None:
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    created_at = datetime.fromisoformat(str(record["created_at"]).replace("Z", "+00:00"))
+    birth_times[case.lock.stat().st_ino] = created_at.timestamp() + seconds_after_record
 
 
 def _renumber_device(record: dict[str, Any]) -> None:
@@ -2445,12 +2453,13 @@ def test_release_removes_a_clone_with_a_valid_writer_lock_record(
     old_record: bool,
     device_changed: bool,
 ) -> None:
-    _fake_birth_times(monkeypatch)
+    birth_times = _fake_birth_times(monkeypatch)
     case = _release_case(tmp_path, monkeypatch)
     if device_changed:
         _edit_record(case, _renumber_device)
     if old_record:
         _edit_record(case, _as_old_record)
+        _set_lock_birth_time_from_record(case, birth_times, 1.0)
 
     assert _release(case) == 0
 
@@ -2514,7 +2523,7 @@ def test_release_keeps_a_rebuilt_writer_lock_that_reuses_the_inode(
         _edit_record(case, _renumber_device)
     if old_record:
         _edit_record(case, _as_old_record)
-    birth_times[case.lock.stat().st_ino] = datetime.now(UTC).timestamp() + seconds_later
+    _set_lock_birth_time_from_record(case, birth_times, seconds_later)
 
     assert _release(case) == 0
 

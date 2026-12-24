@@ -139,10 +139,10 @@ def _verify_frozen_source(candidate: dict[str, Any]) -> None:
         check=True,
         capture_output=True,
     ).stdout
-    if (
-        hashlib.sha256(frozen).hexdigest() != expected
-        or hashlib.sha256((root / relative).read_bytes()).hexdigest() != expected
-    ):
+    # Verify the manifest against the pinned commit, not the merged checkout.
+    # Main may extend a source module's inventory after freezing without changing
+    # the pinned candidate implementation; K1 separately checks generated faces.
+    if hashlib.sha256(frozen).hexdigest() != expected:
         raise ValueError("frozen strategy source hash mismatch")
 
 

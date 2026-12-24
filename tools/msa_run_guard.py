@@ -30,6 +30,8 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
 TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
 TEST_FREE_BYTES_OVERRIDE_ENV = "MSA_RUN_GUARD_FREE_BYTES"
+CODEX_SESSIONS_ROOT_ENV = "CODEX_SESSIONS_ROOT"
+CODEX_TAIL_BYTES = 1024 * 1024
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
@@ -454,6 +456,74 @@ def _conversation_id() -> str | None:
     if claude_id:
         return f"claude:{claude_id}"
     return None
+
+
+def _recent_codex_resume(now: datetime) -> tuple[bool | None, str | None, float | None]:
+    """Inspect only the tail of this Codex conversation log for a recent automatic resume.
+
+    ``None`` means the record cannot be classified; callers must fail open and warn.
+    """
+    conversation_id = os.environ.get("CODEX_THREAD_ID")
+    if not conversation_id or re.fullmatch(r"[A-Za-z0-9-]{1,128}", conversation_id) is None:
+        return None, None, None
+    sessions_root = Path(
+        os.environ.get(CODEX_SESSIONS_ROOT_ENV, str(Path.home() / ".codex" / "sessions"))
+    )
+    try:
+        candidates = list(sessions_root.glob(f"*/*/*/rollout-*-{conversation_id}.jsonl"))
+    except OSError:
+        return None, None, None
+    if len(candidates) != 1:
+        return None, None, None
+    session_path = candidates[0]
+    try:
+        with session_path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - CODEX_TAIL_BYTES))
+            tail = stream.read(CODEX_TAIL_BYTES)
+    except OSError:
+        return None, None, None
+    if not tail:
+        return None, None, None
+    latest: tuple[datetime, str] | None = None
+    event_type = re.compile(rb'"type"\s*:\s*"event_msg"')
+    task_type = re.compile(rb'"type"\s*:\s*"task_started"')
+    timestamp_pattern = re.compile(rb'"timestamp"\s*:\s*"([^"\\]*)"')
+    trigger_pattern = re.compile(rb'"turn_trigger"\s*:\s*"([^"\\]*)"')
+    for line in tail.splitlines():
+        if not event_type.search(line) or not task_type.search(line):
+            continue
+        timestamp_match = timestamp_pattern.search(line)
+        trigger_match = trigger_pattern.search(line)
+        if timestamp_match is None or trigger_match is None:
+            continue
+        try:
+            timestamp = timestamp_match.group(1).decode("ascii")
+            trigger = trigger_match.group(1).decode("ascii")
+            started_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=now.tzinfo)
+        if latest is None or started_at > latest[0]:
+            latest = (started_at, trigger)
+    if latest is None:
+        return None, None, None
+    elapsed = (now.astimezone(latest[0].tzinfo) - latest[0]).total_seconds() / 60
+    if elapsed < 0:
+        return None, latest[1], elapsed
+    return latest[1] in {"resume_interrupted_task", "app_update_resume"}, latest[1], elapsed
+
+
+def _owner_incomplete_stop_reason(reason: str | None) -> bool:
+    """Require an explicit Owner stop or Owner-only action for the incomplete exit."""
+    if reason is None:
+        return False
+    normalized = re.sub(r"\s+", "", reason).casefold()
+    return ("owner" in normalized and ("要求停止" in normalized or "要求停" in normalized)) or (
+        "owner" in normalized and ("需要owner" in normalized or "需owner" in normalized)
+    )
 
 
 def _print_duplicate(path: Path) -> None:
@@ -1741,6 +1811,28 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
 
     outcome = args.outcome or "COMPLETED"
     next_by = args.next_by or "agent"
+    resume_warning: str | None = None
+    if outcome != "COMPLETED" and registered_conversation is not None:
+        if registered_conversation.startswith("codex:"):
+            is_recent_resume, trigger, elapsed_minutes = _recent_codex_resume(now)
+            if is_recent_resume is None:
+                resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
+            elif (
+                is_recent_resume
+                and elapsed_minutes is not None
+                and elapsed_minutes < 30
+                and not _owner_incomplete_stop_reason(args.reason)
+            ):
+                output_root = _output_path_for_owner(owner, roots[0].parent) or path
+                print("INCOMPLETE_FINISH_BLOCKED=recent automatic Codex resume")
+                print(f"RESUME_TRIGGER={trigger}")
+                print(f"RESUMED_MINUTES_AGO={elapsed_minutes:.2f}")
+                print(f"PROGRESS_PATH={output_root / 'progress.md'}")
+                print("NEXT=接著做")
+                print("ERROR_CODE=4")
+                return 4
+        else:
+            resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
     free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1768,6 +1860,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
         return 1
     print(f"FINISHED={path}")
+    if resume_warning is not None:
+        print(resume_warning)
     if previous_marker is not None:
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)

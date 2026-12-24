@@ -2288,6 +2288,126 @@ def test_finish_rejects_a_different_conversation(
     assert not (isolate_guard_root / "conversation-owned" / "DONE").exists()
 
 
+def _resume_fixture_env(tmp_path: Path, trigger: str, minutes_ago: int) -> dict[str, str]:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    log_time = (now - timedelta(minutes=minutes_ago)).isoformat()
+    sessions_root = tmp_path / "sessions"
+    session_path = sessions_root / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+    session_path.mkdir(parents=True)
+    event = {
+        "type": "event_msg",
+        "timestamp": log_time,
+        "payload": {
+            "type": "task_started",
+            "turn_attribution": {"turn_trigger": trigger},
+        },
+    }
+    (session_path / "rollout-2026-12-24T00-00-00-resume-test.jsonl").write_text(
+        json.dumps(event) + "\n"
+    )
+    return {
+        "CODEX_THREAD_ID": "resume-test",
+        "CLAUDE_CODE_SESSION_ID": "",
+        "CODEX_SESSIONS_ROOT": str(sessions_root),
+    }
+
+
+def test_recent_automatic_resume_blocks_incomplete_finish(
+    isolate_guard_root: Path, tmp_path: Path
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 6)
+    claimed = _run_guard("resume-blocked", "--goal", "resume guard", extra_env=owner_env)
+    assert claimed.returncode == 0
+
+    rejected = _run_guard(
+        "--finish", "resume-blocked", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+
+    assert rejected.returncode == 4
+    assert "INCOMPLETE_FINISH_BLOCKED=" in rejected.stdout
+    assert "RESUME_TRIGGER=resume_interrupted_task" in rejected.stdout
+    assert "PROGRESS_PATH=" in rejected.stdout
+    assert "NEXT=接著做" in rejected.stdout
+    assert not (isolate_guard_root / "resume-blocked" / "DONE").exists()
+
+
+@pytest.mark.parametrize("reason", ["Owner 要求停止本任務", "需要 Owner 才能執行簽署"])
+def test_recent_resume_allows_explicit_owner_stop_reason(
+    isolate_guard_root: Path, tmp_path: Path, reason: str
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "app_update_resume", 3)
+    assert _run_guard("owner-stop", "--goal", "owner exit", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "owner-stop", "--result", "1", "--outcome", "BLOCKED",
+        "--reason", reason, extra_env=owner_env,
+    )
+    assert finished.returncode == 0
+    done = json.loads((isolate_guard_root / "owner-stop" / "DONE").read_text())
+    assert done["reason"] == reason
+
+
+def test_user_started_turn_does_not_block_incomplete_finish(
+    tmp_path: Path,
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "composer", 2)
+    assert _run_guard("composer-turn", "--goal", "composer", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "composer-turn", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+    assert finished.returncode == 0
+
+
+def test_resume_older_than_30_minutes_does_not_block_incomplete_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 31)
+    assert _run_guard("old-resume", "--goal", "old resume", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "old-resume", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+    assert finished.returncode == 0
+
+
+def test_missing_codex_record_fails_open_with_warning(tmp_path: Path) -> None:
+    owner_env = {
+        "CODEX_THREAD_ID": "missing-record",
+        "CLAUDE_CODE_SESSION_ID": "",
+        "CODEX_SESSIONS_ROOT": str(tmp_path / "missing-sessions"),
+    }
+    assert _run_guard("missing-log", "--goal", "missing log", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "missing-log", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+def test_truncated_codex_record_fails_open_with_warning(
+    tmp_path: Path,
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2)
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    path = (
+        tmp_path / "sessions" / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+        / "rollout-2026-12-24T00-00-00-resume-test.jsonl"
+    )
+    path.write_bytes(b"{" + b"x" * (300 * 1024))
+    assert _run_guard("truncated-log", "--goal", "truncated", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "truncated-log", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+def test_claude_incomplete_finish_keeps_legacy_behavior_with_warning() -> None:
+    owner_env = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
+    assert _run_guard("claude-finish", "--goal", "claude", extra_env=owner_env).returncode == 0
+    finished = _run_guard(
+        "--finish", "claude-finish", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+    )
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
 def test_registration_without_conversation_id_keeps_legacy_finish_behavior(
     isolate_guard_root: Path,
 ) -> None:

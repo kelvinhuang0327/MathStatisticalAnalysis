@@ -2,6 +2,10 @@
 
 Extracts are created outside experiment execution and contain no target after
 115000011. Runtime never opens the original mixed selection/holdout resources.
+
+A separate backfill resource holds tickets the pinned sources produced for
+targets the extracts leave empty, and the history each source needs before its
+first ticket. The extracts themselves are never rewritten.
 """
 
 from __future__ import annotations
@@ -23,12 +27,15 @@ from lottolab.domain.historical_replay import (
     ReplayStrategy,
     ReplayTicket,
 )
+from lottolab.strategies.adapters.base import InsufficientHistory
 
 _SELECTION_END = 115000011
 _MANIFEST = "l8a1_selection_manifest_v1.json"
 _MANIFEST_SHA256 = "97a7a5378ddf40761f35a4d4ff17f1ac3154d73804c20dda7faebb19ce6ca233"
 _HISTORY_INDEX = "l8a1_selection_source_grid_native_portfolios_wave46.json.gz"
 _HISTORY_INDEX_SHA256 = "3ccf37e94c38a15f52448287d3deab85052ae254e6803597a1511a877a0021e2"
+BACKFILL_RESOURCE = "l8a10_selection_backfill_v1.json.gz"
+_BACKFILL_SHA256 = "6b87299efe98a53a93cae1a79e2a54ec89efccee8510cccff5bd0770a410c202"
 
 # Ledger identities whose frozen source is not causal.  Their extracts stay
 # packaged and unchanged, but they are never bound for replay.
@@ -83,6 +90,22 @@ def _load_selection(resource: str, digest: str) -> dict[str, Any]:
     return result
 
 
+@lru_cache(maxsize=1)
+def _load_backfill() -> dict[str, Any]:
+    if selection_upper_bound("BIG_LOTTO") < _SELECTION_END:
+        raise ValueError("selection backfill exceeds the configured selection boundary")
+    raw = files("lottolab.strategies.data").joinpath(BACKFILL_RESOURCE).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _BACKFILL_SHA256:
+        raise ValueError("selection backfill checksum mismatch")
+    result = cast(dict[str, Any], json.loads(gzip.decompress(raw)))
+    if result.get("selection_end") != str(_SELECTION_END):
+        raise ValueError("selection backfill boundary mismatch")
+    strategies = cast(dict[str, dict[str, Any]], result["strategies"])
+    if any(int(t) > _SELECTION_END for entry in strategies.values() for t in entry["targets"]):
+        raise ValueError("selection backfill contains a restricted target")
+    return strategies
+
+
 @dataclass(frozen=True, slots=True)
 class SelectionLedgerReplay:
     spec: LedgerSpec
@@ -98,14 +121,18 @@ class SelectionLedgerReplay:
         if int(target.draw_number) > _SELECTION_END:
             raise ReplayTypedClosure("TARGET_AFTER_SELECTION_BOUNDARY")
         ledger = _load_selection(self.spec.resource, self.spec.resource_sha256)
-        try:
+        if target.draw_number in ledger["targets"]:
             index = ledger["targets"].index(target.draw_number)
-        except ValueError:
+            tickets = ledger["tickets"][self.spec.source_path][index]
+            if tickets is not None:
+                return tickets, cast(str, ledger["contexts"][index])
+        added = self._backfill().get("targets", {}).get(target.draw_number)
+        if added is None:
             return None
-        tickets = ledger["tickets"][self.spec.source_path][index]
-        if tickets is None:
-            return None
-        return tickets, cast(str, ledger["contexts"][index])
+        return added["tickets"], cast(str, added["context"])
+
+    def _backfill(self) -> dict[str, Any]:
+        return _load_backfill().get(self.spec.source_path, {})
 
     def expected_native_ticket_count(
         self, strategy: ReplayStrategy, history: tuple[ReplayDraw, ...], target: ReplayDraw
@@ -124,15 +151,18 @@ class SelectionLedgerReplay:
         if any(draw.sort_key >= target.sort_key for draw in history):
             raise ValueError("CAUSAL_CUTOFF_VIOLATION")
         portfolio = self._portfolio(target)
-        if portfolio is None:
-            raise ReplayTypedClosure("TARGET_OUTSIDE_AVAILABLE_SELECTION_LEDGER")
-        raw_tickets, expected_context = portfolio
         # Wave 46 lists every target of the original frozen dataset, beginning
         # with its second draw. The current official database contains extra
         # historical draws; they were not inputs to the frozen source runtime.
         index = _load_selection(_HISTORY_INDEX, _HISTORY_INDEX_SHA256)
         source_ids = frozenset(index["targets"]) | {"96000001"}
         source_history = tuple(draw for draw in history if draw.draw_number in source_ids)
+        if portfolio is None:
+            minimum = cast(int, self._backfill().get("minimum_history", 0))
+            if len(source_history) < minimum:
+                raise InsufficientHistory(f"SOURCE_REQUIRES_{minimum}_GOT_{len(source_history)}")
+            raise ReplayTypedClosure("TARGET_OUTSIDE_AVAILABLE_SELECTION_LEDGER")
+        raw_tickets, expected_context = portfolio
         context = (
             source_history[-self.spec.history_tail :] if self.spec.history_tail else source_history
         )

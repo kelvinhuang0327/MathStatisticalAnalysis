@@ -15,6 +15,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import unicodedata
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
@@ -38,6 +40,10 @@ TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
 TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
 ATTEMPT_DETAIL_MAX_CHARS = 300
 GIB_BYTES = 1024**3
+LARGE_FILE_BYTES = 100 * 1024**2
+LARGE_FILE_SCAN_TIMEOUT_SECONDS = 10.0
+LARGE_FILE_SCAN_MAX_ITEMS = 50_000
+MERGE_PENDING_NAME = "MERGE_PENDING.json"
 LOW_SPACE_BYTES = 3 * GIB_BYTES
 BLOCK_REASONS = {
     "IDENTIFIER_ACTIVE",
@@ -53,7 +59,14 @@ BLOCK_REASONS = {
 }
 # The shared launcher feeds the origin/main blob on stdin from the primary
 # checkout's tools directory, even when no guard file exists there.
-REPOSITORY_ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
+if __file__ == "<stdin>":
+    _working_directory = Path.cwd()
+    _repository_root = (
+        _working_directory.parent if _working_directory.name == "tools" else _working_directory
+    )
+else:
+    _repository_root = Path(__file__).resolve().parents[1]
+REPOSITORY_ROOT = _repository_root
 
 
 def _read_free_bytes() -> int | None:
@@ -73,12 +86,12 @@ def _read_free_bytes() -> int | None:
         return None
 
 
-def _print_free_space(free_bytes: int | None) -> None:
+def _print_free_space(free_bytes: int | None, *, warn_low_space: bool = True) -> None:
     if free_bytes is None:
         print("FREE_GIB=UNKNOWN")
         return
     print(f"FREE_GIB={free_bytes / GIB_BYTES:.2f}")
-    if free_bytes < LOW_SPACE_BYTES:
+    if warn_low_space and free_bytes < LOW_SPACE_BYTES:
         print("WARN=LOW_SPACE 測試與正式庫複本需要 3 GiB\uFF0C請先請 Owner 清空間")
 
 
@@ -97,6 +110,30 @@ def _print_free_space_delta(start_bytes: object, finish_bytes: int | None) -> No
     )
 
 
+def _recent_wake_time(now: datetime) -> datetime | None:
+    """Return the latest macOS wake time when it is valid and not in the future."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        match = re.search(r"\bsec\s*=\s*(\d+)\b", result.stdout)
+        if match is None:
+            return None
+        seconds = int(match.group(1))
+        if seconds == 0:
+            return None
+        wake_time = datetime.fromtimestamp(seconds, tz=now.tzinfo)
+    except (OSError, subprocess.SubprocessError, OverflowError, ValueError):
+        return None
+    return wake_time if wake_time <= now else None
+
+
 class _GuardArguments(argparse.Namespace):
     identifier: str | None
     pr: int | None
@@ -110,6 +147,9 @@ class _GuardArguments(argparse.Namespace):
     finish: str | None
     result: str | None
     outcome: str | None
+    next: str | None
+    next_by: str | None
+    keep: list[str] | None
     attempt_summary: bool
     days: int
     check_only: bool
@@ -169,6 +209,33 @@ def _positive_goal_argument(value: str) -> str:
     if not normalized:
         raise argparse.ArgumentTypeError("target normalizes to an empty value")
     return value
+
+
+def _next_step_argument(value: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise argparse.ArgumentTypeError("next step must not be empty")
+    if "\n" in value or "\r" in value:
+        raise argparse.ArgumentTypeError("next step must be a single line")
+    if len(normalized) > 200:
+        raise argparse.ArgumentTypeError("next step must be at most 200 characters")
+    return normalized
+
+
+def _keep_argument(value: str) -> str:
+    relative, separator, reason = value.partition("=")
+    parts = relative.split("/")
+    if (
+        not separator
+        or not relative
+        or relative.startswith("/")
+        or "\\" in relative
+        or any(part in {"", ".", ".."} for part in parts)
+    ):
+        raise argparse.ArgumentTypeError("--keep must be <relative-path>=<reason>")
+    if not reason.strip() or "\n" in reason or "\r" in reason:
+        raise argparse.ArgumentTypeError("--keep reason must be a non-empty single line")
+    return f"{relative}={reason.strip()}"
 
 
 def _build_parser() -> _GuardParser:
@@ -233,6 +300,23 @@ def _build_parser() -> _GuardParser:
         "--outcome",
         choices=FINISH_OUTCOMES,
         help="how the task ended (required for a scratch path; PR results default to COMPLETED)",
+    )
+    parser.add_argument(
+        "--next",
+        type=_next_step_argument,
+        help="one-line next step (up to 200 characters; use with --finish)",
+    )
+    parser.add_argument(
+        "--next-by",
+        choices=("owner", "agent"),
+        help="who should take the next step (default: agent; requires --next)",
+    )
+    parser.add_argument(
+        "--keep",
+        action="append",
+        type=_keep_argument,
+        metavar="RELATIVE_PATH=REASON",
+        help="keep a large task output file and record why; repeat for multiple files",
     )
     parser.add_argument(
         "--attempt-summary",
@@ -845,20 +929,18 @@ def _matching_worktree(branch: str) -> Path | None:
 
 
 def _dirty_path_activity(
-    file_path: Path, worktree: Path, now_epoch: float, for_record: bool
+    file_path: Path, worktree: Path, for_record: bool
 ) -> float:
     try:
         return _changed_at(file_path.stat(follow_symlinks=False), for_record)
     except FileNotFoundError:
-        # A dirty deletion has no remaining file mtime. For the idle rule, treat
-        # it as current activity to avoid allowing a live takeover. Against a
-        # stop record, the nearest surviving directory shows when it happened.
-        if not for_record:
-            return now_epoch
+        # A deleted path has no mtime left, so its nearest surviving directory
+        # dates the deletion. Tools such as `rsync -a` set a directory's mtime
+        # back afterwards, so its ctime counts under both rules.
         directory = file_path.parent
         while directory != worktree and not directory.is_dir():
             directory = directory.parent
-        return _changed_at(directory.stat(), for_record)
+        return _changed_at(directory.stat(), for_record=True)
 
 
 def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
@@ -911,13 +993,13 @@ def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = Fals
             raise OSError(f"malformed git status output in {worktree}")
         staged = staged or record[:1] not in (b" ", b"?", b"!")
         file_path = worktree / os.fsdecode(record[3:])
-        times.append(_dirty_path_activity(file_path, worktree, now_epoch, for_record))
+        times.append(_dirty_path_activity(file_path, worktree, for_record))
         if b"R" in record[:2] or b"C" in record[:2]:
             if index >= len(records):
                 raise OSError(f"incomplete rename status in {worktree}")
             renamed_path = worktree / os.fsdecode(records[index])
             index += 1
-            times.append(_dirty_path_activity(renamed_path, worktree, now_epoch, for_record))
+            times.append(_dirty_path_activity(renamed_path, worktree, for_record))
     # A plain git status elsewhere can rewrite the index of a clean tree, so its
     # mtime only says something while the index holds staged changes.
     if staged:
@@ -950,11 +1032,21 @@ def _parent_idle_block(parent_path: Path, current_root: Path, now: datetime) -> 
         latest, overflow = _parent_activity(parent_path, current_root, now.timestamp())
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         return f"PARENT_UNKNOWN={parent_path} detail={exc}"
-    elapsed = now.timestamp() - latest
+    wake_time = _recent_wake_time(now)
+    wake_adjusted = wake_time is not None and wake_time.timestamp() > latest
+    effective_latest = max(latest, wake_time.timestamp()) if wake_time is not None else latest
+    elapsed = now.timestamp() - effective_latest
     idle_minutes = max(0, int(elapsed // 60))
     if overflow or elapsed < PARENT_IDLE_MINUTES * 60:
         suffix = " scan_limit_exceeded=50000" if overflow else ""
-        return f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}"
+        message = f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}"
+        if wake_adjusted and wake_time is not None:
+            last_activity = datetime.fromtimestamp(latest, tz=now.tzinfo)
+            message += (
+                "\nPARENT_WAKE_ACTIVITY="
+                f"last_activity_at={last_activity.isoformat()} wake_time={wake_time.isoformat()}"
+            )
+        return message
     return None
 
 
@@ -1224,6 +1316,166 @@ def _print_outcome_retry_commands(code: str, result: str) -> None:
         print(f"  {command} --outcome {outcome}", file=sys.stderr)
 
 
+def _keep_reasons(values: list[str] | None) -> dict[str, str]:
+    reasons: dict[str, str] = {}
+    for value in values or []:
+        relative, separator, reason = value.partition("=")
+        if not separator:
+            raise ValueError("invalid --keep value")
+        reasons[relative] = reason
+    return reasons
+
+
+def _has_merge_pending(directory: Path) -> bool:
+    marker = directory / MERGE_PENDING_NAME
+    try:
+        metadata = marker.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode):
+        raise OSError(f"{MERGE_PENDING_NAME} is a symlink: {marker}")
+    return stat.S_ISREG(metadata.st_mode)
+
+
+def _scan_large_files(
+    output_root: Path,
+    *,
+    scratch_root: Path,
+    keep_reasons: dict[str, str],
+) -> list[dict[str, object]]:
+    """List large regular files without following links or escaping scratch."""
+    root = Path(os.path.abspath(os.fspath(output_root)))
+    scratch = Path(os.path.abspath(os.fspath(scratch_root)))
+    try:
+        root.relative_to(scratch)
+    except ValueError as exc:
+        raise OSError("task output root is outside shared scratch") from exc
+    current = root
+    while True:
+        if current.is_symlink():
+            raise OSError(f"task output path contains a symlink: {current}")
+        if current == scratch:
+            break
+        parent = current.parent
+        if parent == current:
+            raise OSError("task output root is outside shared scratch")
+        current = parent
+
+    started = time.monotonic()
+    visited = 0
+    found: list[dict[str, object]] = []
+    pending_directories: list[tuple[Path, bool]] = [(root, False)]
+
+    def check_limits() -> None:
+        if time.monotonic() - started >= LARGE_FILE_SCAN_TIMEOUT_SECONDS:
+            raise TimeoutError("10-second scan limit reached")
+
+    while pending_directories:
+        check_limits()
+        directory, inherited_pending = pending_directories.pop()
+        pending = inherited_pending or _has_merge_pending(directory)
+        child_directories: list[Path] = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    check_limits()
+                    visited += 1
+                    if visited > LARGE_FILE_SCAN_MAX_ITEMS:
+                        raise TimeoutError("50,000-item scan limit reached")
+                    metadata = entry.stat(follow_symlinks=False)
+                    entry_path = Path(entry.path)
+                    if stat.S_ISDIR(metadata.st_mode):
+                        child_directories.append(entry_path)
+                        continue
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size < LARGE_FILE_BYTES:
+                        continue
+                    relative = entry_path.relative_to(root).as_posix()
+                    if "\n" in relative or "\r" in relative:
+                        raise OSError("large file path contains a line break")
+                    keep_reason = keep_reasons.get(relative)
+                    classification = (
+                        "WAITING_MERGE"
+                        if pending
+                        else "RETAINED"
+                        if keep_reason is not None
+                        else "CLEAR_CANDIDATE"
+                    )
+                    found.append(
+                        {
+                            "relative_path": relative,
+                            "bytes": metadata.st_size,
+                            "classification": classification,
+                            "keep_reason": keep_reason,
+                        }
+                    )
+        except OSError:
+            raise
+        pending_directories.extend(
+            (child, pending) for child in reversed(child_directories)
+        )
+    found.sort(key=lambda item: str(item["relative_path"]))
+    return found
+
+
+def _write_large_file_metadata(marker: Path, initial_text: str, record: dict[str, object]) -> None:
+    """Atomically update the new DONE field if the completion record is unchanged."""
+    if marker.is_symlink() or marker.read_text(encoding="utf-8") != initial_text:
+        raise OSError("DONE changed while the large-file scan was running")
+    mode = stat.S_IMODE(marker.stat(follow_symlinks=False).st_mode)
+    descriptor, temporary = tempfile.mkstemp(prefix=".DONE-", suffix=".tmp", dir=marker.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(record, stream, ensure_ascii=False, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, marker)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _write_owner_delete_list(output_root: Path, candidates: list[dict[str, object]]) -> Path:
+    list_path = output_root / "owner-delete-list.txt"
+    lines = [str((output_root / str(item["relative_path"])).absolute()) for item in candidates]
+    with list_path.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n".join(lines) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return list_path
+
+
+def _print_owner_delete_commands(list_path: Path) -> None:
+    repository = REPOSITORY_ROOT.resolve()
+    python = repository / ".venv" / "bin" / "python"
+    tool = repository / "tools" / "msa_delete.py"
+    preview = (
+        f"cd {shlex.quote(os.fspath(repository))} && "
+        + shlex.join(
+            [os.fspath(python), "-B", os.fspath(tool), "--from-list", os.fspath(list_path)]
+        )
+    )
+    execute = (
+        f"cd {shlex.quote(os.fspath(repository))} && "
+        + shlex.join(
+            [
+                os.fspath(python),
+                "-B",
+                os.fspath(tool),
+                "--execute",
+                "--from-list",
+                os.fspath(list_path),
+            ]
+        )
+    )
+    print("OWNER_DELETE_PREVIEW")
+    print(preview)
+    print("OWNER_DELETE_EXECUTE (Owner only)")
+    print(execute)
+
+
 def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     finish_code = args.finish
     if finish_code is None or args.result is None:
@@ -1265,6 +1517,7 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"ALREADY_DONE={path}")
         return 0
     outcome = args.outcome or "COMPLETED"
+    next_by = args.next_by or "agent"
     free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1272,14 +1525,17 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         "result": result,
         "outcome": outcome,
         "reason": args.reason or outcome.lower(),
+        "next_step": args.next,
+        "next_by": next_by,
         "free_bytes_at_finish": free_bytes_at_finish,
+        "large_files": [],
     }
     record = json.loads(json.dumps(record, ensure_ascii=False))
+    initial_text = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
     marker = path / "DONE"
     try:
         with marker.open("x", encoding="utf-8") as done_file:
-            json.dump(record, done_file, ensure_ascii=False, sort_keys=True)
-            done_file.write("\n")
+            done_file.write(initial_text)
     except FileExistsError:
         print(f"ALREADY_DONE={path}")
         return 0
@@ -1287,15 +1543,67 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
         print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
         return 1
     print(f"FINISHED={path}")
+    owner = _read_owner(path)
+    output_root = _output_path_for_owner(owner, scratch_root) or path
+    scan_warning: str | None = None
+    try:
+        large_files = _scan_large_files(
+            output_root,
+            scratch_root=scratch_root,
+            keep_reasons=_keep_reasons(args.keep),
+        )
+    except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        scan_warning = f"large-file scan failed: {detail}"
+    else:
+        record["large_files"] = large_files
+        try:
+            updated_record = json.loads(json.dumps(record, ensure_ascii=False))
+            _write_large_file_metadata(marker, initial_text, updated_record)
+        except (OSError, RuntimeError, ValueError) as exc:
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            scan_warning = f"large-file metadata update failed: {detail}"
+        else:
+            candidates = [
+                item for item in large_files if item.get("classification") == "CLEAR_CANDIDATE"
+            ]
+            if candidates:
+                try:
+                    list_path = _write_owner_delete_list(output_root, candidates)
+                except OSError as exc:
+                    detail = " ".join(str(exc).split()) or type(exc).__name__
+                    scan_warning = f"owner delete list write failed: {detail}"
+                else:
+                    _print_owner_delete_commands(list_path)
     owner_branch = _read_owner(path).get("branch")
-    if (
+    completed_without_pr = (
         isinstance(owner_branch, str)
         and owner_branch
         and outcome == "COMPLETED"
         and not result.isdecimal()
-    ):
-        print("WARN=COMPLETED_WITHOUT_PR")
-    _print_free_space(free_bytes_at_finish)
+    )
+    missing_next_step = outcome != "COMPLETED" and args.next is None
+    if missing_next_step:
+        print(
+            "EXAMPLE=msa_start --finish "
+            f"{shlex.quote(identifier)} --result {shlex.quote(result)} "
+            f"--outcome {outcome} --next '補上明確的下一步' --next-by agent"
+        )
+    if scan_warning is not None:
+        warnings = [scan_warning]
+        if completed_without_pr:
+            warnings.append("COMPLETED_WITHOUT_PR")
+        if missing_next_step:
+            warnings.append("NEXT_STEP_MISSING")
+        if free_bytes_at_finish is not None and free_bytes_at_finish < LOW_SPACE_BYTES:
+            warnings.append("LOW_SPACE")
+        print(f"WARN={'; '.join(warnings)}")
+    else:
+        if completed_without_pr:
+            print("WARN=COMPLETED_WITHOUT_PR")
+        if missing_next_step:
+            print("WARN=NEXT_STEP_MISSING")
+    _print_free_space(free_bytes_at_finish, warn_low_space=scan_warning is None)
     _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
 
@@ -1823,6 +2131,9 @@ def main() -> NoReturn:
         finish=None,
         result=None,
         outcome=None,
+        next=None,
+        next_by=None,
+        keep=None,
         attempt_summary=False,
         days=7,
         check_only=False,
@@ -1839,8 +2150,16 @@ def main() -> NoReturn:
                 args.output_root,
             )
         ) or bool(args.distinct_from)
+        if args.next is not None and args.finish is None:
+            parser.error("--next can only be used with --finish")
+        if args.next_by is not None and args.finish is None:
+            parser.error("--next-by can only be used with --finish")
+        if args.next_by is not None and args.next is None:
+            parser.error("--next-by requires --next")
         if args.outcome is not None and args.finish is None:
             parser.error("--outcome can only be used with --finish")
+        if args.keep and args.finish is None:
+            parser.error("--keep can only be used with --finish")
         if args.attempt_summary:
             if args.identifier is not None or args.release is not None or args.finish is not None:
                 parser.error("--attempt-summary cannot be combined with task options")
@@ -1892,7 +2211,14 @@ def main() -> NoReturn:
                 args.identifier = argv[0]
             if "--check-only" in argv:
                 args.check_only = True
-            _append_attempt(args, int(exc.code or 2), "", parser.error_message)
+            uses_next_option = any(
+                argument in {"--next", "--next-by"}
+                or argument.startswith("--next=")
+                or argument.startswith("--next-by=")
+                for argument in argv
+            )
+            if not (args.finish is None and uses_next_option):
+                _append_attempt(args, int(exc.code or 2), "", parser.error_message)
         raise
     raise SystemExit(_run(args))
 

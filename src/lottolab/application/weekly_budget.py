@@ -9,7 +9,8 @@ from math import comb, prod
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
 from lottolab.application.other_lottery_forward_variants import join_power_ticket
-from lottolab.application.other_lottery_layout_search import best_known_power, best_known_t539
+from lottolab.application.other_lottery_layout_search import best_known_power
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
 
@@ -47,7 +48,7 @@ def layout(game: Game, k: int) -> Layout:
         if big is not None:
             return Layout(big.tickets, big.probability)
     elif game == DAILY:
-        daily = best_known_t539(k)
+        daily = current_best_t539(k)
         if daily is not None:
             return Layout(daily.tickets, daily.probability)
     else:

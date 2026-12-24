@@ -153,13 +153,13 @@ def percent_text(value: Fraction) -> str:
 def catalog_probability(lottery: str, ticket_count: int) -> Fraction:
     """Best-known exact probability the catalog stores for one ticket count."""
     from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
-    from lottolab.application.other_lottery_layout_search import best_known_t539
     from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
+    from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 
     if lottery == "BIG_LOTTO":
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
     elif lottery == "DAILY_539":
-        choice = best_known_t539(ticket_count)
+        choice = current_best_t539(ticket_count)
     else:
         choice = current_best_power(ticket_count)
     if choice is None:

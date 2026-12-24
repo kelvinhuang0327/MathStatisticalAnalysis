@@ -18,6 +18,7 @@ from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
 
 _TZ = ZoneInfo("Asia/Taipei")
+_BOUNDARY_FILE = Path(__file__).resolve().parents[1] / "config/holdout_boundaries.json"
 
 
 def _canonical(value: object) -> str:
@@ -33,7 +34,7 @@ def _canonical(value: object) -> str:
 def _load_draws(database: Path, allowed: set[str]) -> dict[str, dict[str, object]]:
     """Read only eligible forward draws; reserved identifiers never reach SQL."""
     result: dict[str, dict[str, object]] = {}
-    safe = sorted(number for number in allowed if number not in _RESERVED)
+    safe = sorted(allowed)
     if not safe:
         return result
     connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
@@ -57,9 +58,6 @@ def _load_draws(database: Path, allowed: set[str]) -> dict[str, dict[str, object
     return result
 
 
-_RESERVED: set[str] = set()
-
-
 def _eligible_draw_ids(values: list[str], reserved: set[str], start_draw: str) -> list[str]:
     """Keep reserved IDs out of the draw loader's input."""
     return sorted(number for number in values if number >= start_draw and number not in reserved)
@@ -67,34 +65,51 @@ def _eligible_draw_ids(values: list[str], reserved: set[str], start_draw: str) -
 
 def _validate_pre_draw_prediction(document: dict[str, object]) -> tuple[tuple[int, ...], ...]:
     """Validate cutoff and ticket faces before a prediction can be scored."""
-    created = datetime.fromisoformat(str(document["prediction_created_at"]))
-    cutoff = datetime.combine(date.fromisoformat(str(document["draw_date"])), time(20), _TZ)
+    created_value = document.get("prediction_created_at")
+    draw_date_value = document.get("draw_date")
+    if type(created_value) is not str or not created_value:
+        raise ValueError("缺少預測時間")
+    if type(draw_date_value) is not str or not draw_date_value:
+        raise ValueError("缺少開獎日期")
+    created = datetime.fromisoformat(created_value)
+    if created.tzinfo is None:
+        raise ValueError("預測時間缺少時區")
+    cutoff = datetime.combine(date.fromisoformat(draw_date_value), time(20), _TZ)
     if created >= cutoff:
         raise ValueError("晚於或等於台北時間 20:00 截止")
     if document.get("prediction_temporal_class") != "PRE_DRAW":
         raise ValueError("非 PRE_DRAW")
-    tickets = document.get("tickets")
-    if not isinstance(tickets, list) or not tickets:
+    tickets_value = document.get("tickets")
+    if not isinstance(tickets_value, list) or not tickets_value:
         raise ValueError("沒有票")
-    numbers = tuple(
-        _ticket_numbers(t.get("predicted_numbers")) for t in tickets if isinstance(t, dict)
-    )
-    if len(numbers) != len(tickets):
-        raise ValueError("票資料格式錯誤")
+    numbers_list: list[tuple[int, ...]] = []
+    tickets: list[dict[str, object]] = []
+    for raw_ticket in cast(list[object], tickets_value):
+        if not isinstance(raw_ticket, dict):
+            raise ValueError("票資料格式錯誤")
+        ticket = cast(dict[str, object], raw_ticket)
+        tickets.append(ticket)
+        numbers_list.append(_ticket_numbers(ticket.get("predicted_numbers")))
+    numbers = tuple(numbers_list)
     if len(set(numbers)) != len(numbers):
         raise ValueError("票面重複")
     return numbers
 
 
 def _ticket_numbers(value: object) -> tuple[int, ...]:
-    if (
-        not isinstance(value, list)
-        or len(value) != 6
-        or any(type(x) is not int or not 1 <= x <= 49 for x in value)
-        or len(set(value)) != 6
-    ):
+    if not isinstance(value, list):
         raise ValueError("invalid six-number ticket")
-    return tuple(value)
+    raw_numbers = cast(list[object], value)
+    if len(raw_numbers) != 6:
+        raise ValueError("invalid six-number ticket")
+    numbers: list[int] = []
+    for raw_number in raw_numbers:
+        if type(raw_number) is not int or not 1 <= raw_number <= 49:
+            raise ValueError("invalid six-number ticket")
+        numbers.append(raw_number)
+    if len(set(numbers)) != 6:
+        raise ValueError("invalid six-number ticket")
+    return tuple(numbers)
 
 
 def _scored_record(
@@ -139,12 +154,11 @@ def _scored_record(
 def export(loop_root: Path, draw_db: Path, output: Path, start_draw: str) -> dict[str, object]:
     # Read the scheduler config as part of the source contract, even when metadata is advisory.
     json.loads((loop_root / "config.json").read_text(encoding="utf-8"))
-    boundary = json.loads(
-        (Path(__file__).resolve().parents[1] / "config/holdout_boundaries.json").read_text(
-            encoding="utf-8"
-        )
-    )["BIG_LOTTO"]
-    reserved = set(boundary["holdout_draw_ids"]) | set(boundary["deferred_selection_draw_ids"])
+    boundary_value: object = json.loads(_BOUNDARY_FILE.read_text(encoding="utf-8"))
+    boundary = cast(dict[str, object], cast(dict[str, object], boundary_value)["BIG_LOTTO"])
+    reserved = set(cast(list[str], boundary["holdout_draw_ids"])) | set(
+        cast(list[str], boundary["deferred_selection_draw_ids"])
+    )
     available = [p.name for p in (loop_root / "predictions").iterdir() if p.is_dir()]
     candidates = _eligible_draw_ids(available, reserved, start_draw)
     # Check the boundary before loading any outcome rows.
@@ -156,33 +170,45 @@ def export(loop_root: Path, draw_db: Path, output: Path, start_draw: str) -> dic
     for number in candidates:
         folder = loop_root / "predictions" / number
         files = sorted(folder.rglob("*.json"))
-        by_stream: dict[str, list[tuple[Path, dict[str, object]]]] = {}
+        by_stream: dict[str, list[tuple[datetime, Path, dict[str, object]]]] = {}
         for path in files:
             try:
-                d = json.loads(path.read_text(encoding="utf-8"))
-                stream = str(d["strategy_id"])
+                raw: object = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("預測內容不是物件")
+                d = cast(dict[str, object], raw)
+                stream_value = d.get("strategy_id")
+                if type(stream_value) is not str or not stream_value:
+                    raise ValueError("缺少策略識別碼")
+                stream = stream_value
                 _validate_pre_draw_prediction(d)
-                by_stream.setdefault(stream, []).append((path, d))
+                created_at = datetime.fromisoformat(cast(str, d["prediction_created_at"]))
+                by_stream.setdefault(stream, []).append((created_at, path, d))
             except Exception as exc:
                 excluded.append({"draw": number, "file": str(path), "reason": str(exc)})
         for stream, versions in sorted(by_stream.items()):
+            versions.sort(key=lambda item: (item[0], str(item[1])))
             if len(versions) > 1:
-                excluded.append({"draw": number, "stream": stream, "reason": "同期多份預測"})
-                continue
+                for _, duplicate_path, _ in versions[1:]:
+                    excluded.append({"draw": number, "stream": stream,
+                                     "file": str(duplicate_path),
+                                     "reason": "multiple valid predictions; earliest selected"})
             if number not in draws:
                 missing.append({"draw": number, "stream": stream, "reason": "沒有開獎資料"})
                 continue
-            d = versions[0][1]
+            d = versions[0][2]
             stream_ids.add(stream)
-            ts = [
+            ts: list[dict[str, object]] = [
                 {
                     "strategy_id": stream,
                     "strategy_version": str(d.get("strategy_version", "")),
                     "main_numbers": list(_ticket_numbers(t["predicted_numbers"])),
                 }
-                for t in d["tickets"]
+                    for t in cast(list[dict[str, object]], d["tickets"])
             ]
-            probability = exact_portfolio_probability(tuple(tuple(t["main_numbers"]) for t in ts))
+            probability = exact_portfolio_probability(
+                tuple(_ticket_numbers(t["main_numbers"]) for t in ts)
+            )
             records.append(_scored_record(number, draws[number], stream, 1, ts, probability))
         if not files:
             missing.append({"draw": number, "stream": "*", "reason": "整期缺預測"})
@@ -195,23 +221,24 @@ def export(loop_root: Path, draw_db: Path, output: Path, start_draw: str) -> dic
             / "final_portfolio_payload.json"
         )
         if pf.exists():
-            p = json.loads(pf.read_text(encoding="utf-8"))
+            p = cast(dict[str, object], json.loads(pf.read_text(encoding="utf-8")))
             if number in draws:
                 for k in (5, 10, 20):
-                    ts = [
+                    raw_tickets = cast(list[dict[str, object]], p[f"k{k}"])
+                    ts: list[dict[str, object]] = [
                         {
                             "strategy_id": f"sealed_geometry_k{k}",
                             "strategy_version": "5.0.0",
                             "main_numbers": list(_ticket_numbers(t["predicted_numbers"])),
                         }
-                        for t in p[f"k{k}"]
+                        for t in raw_tickets
                     ]
                     computed = exact_portfolio_probability(
-                        tuple(tuple(t["main_numbers"]) for t in ts)
+                        tuple(_ticket_numbers(t["main_numbers"]) for t in ts)
                     )
-                    recorded = Fraction(
-                        str(p["geometry_provenance"][f"k{k}"]["official_any_prize_probability"])
-                    )
+                    provenance = cast(dict[str, object], p["geometry_provenance"])
+                    details = cast(dict[str, object], provenance[f"k{k}"])
+                    recorded = Fraction(str(details["official_any_prize_probability"]))
                     if computed != recorded:
                         raise ValueError(
                             f"{number} k{k} probability mismatch: {computed} != {recorded}"
@@ -234,7 +261,7 @@ def export(loop_root: Path, draw_db: Path, output: Path, start_draw: str) -> dic
     (output / "records" / "forecasts.jsonl").write_text(
         "".join(_canonical(r) + "\n" for r in records), encoding="utf-8"
     )
-    report = {
+    report: dict[str, object] = {
         "start_draw": start_draw,
         "reserved_excluded_without_draw_read": sorted(reserved),
         "records": len(records),

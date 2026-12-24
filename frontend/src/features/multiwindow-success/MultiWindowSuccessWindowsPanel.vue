@@ -212,7 +212,7 @@ onBeforeUnmount(() => {
         evidence {{ result.evidence_status }} · run status {{ result.status }}
       </p>
       <p class="panel__note" data-testid="multi-window-selection-end">
-        Statistics include draws through {{ result.selection_end_draw_id }}.
+        統計僅計算至挑選期終點 {{ result.selection_end_draw_id }}。
       </p>
       <dl class="source-facts" aria-label="Multi-window source identity">
         <div><dt>Event</dt><dd>{{ sourceValue(result.event) }}</dd></div>

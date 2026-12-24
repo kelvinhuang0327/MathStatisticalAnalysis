@@ -2429,13 +2429,26 @@ def _as_old_record(record: dict[str, Any]) -> None:
     del record["writer_lock_birthtime"]
 
 
-@pytest.mark.parametrize("old_record", [False, True], ids=["current", "old"])
-def test_release_removes_a_clone_whose_device_number_changed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_record: bool
+@pytest.mark.parametrize(
+    ("old_record", "device_changed"),
+    [(False, False), (False, True), (True, False), (True, True)],
+    ids=[
+        "current-same-device",
+        "current-rebooted",
+        "old-same-device-valid-time",
+        "old-rebooted-valid-time",
+    ],
+)
+def test_release_removes_a_clone_with_a_valid_writer_lock_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_record: bool,
+    device_changed: bool,
 ) -> None:
     _fake_birth_times(monkeypatch)
     case = _release_case(tmp_path, monkeypatch)
-    _edit_record(case, _renumber_device)
+    if device_changed:
+        _edit_record(case, _renumber_device)
     if old_record:
         _edit_record(case, _as_old_record)
 
@@ -2471,8 +2484,6 @@ def test_release_keeps_a_clone_whose_writer_lock_is_another_file(
     [
         (False, False, 1.0),
         (False, True, 1.0),
-        (True, False, 1.0),
-        (True, True, 1.0),
         (True, False, 3600.0),
         (True, True, 3600.0),
         (True, False, -3600.0),

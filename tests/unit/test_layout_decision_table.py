@@ -1,4 +1,4 @@
-"""The 1-20 ticket decision table, its pinned Big Lotto values and new ceilings."""
+"""Decision table rows, pinned Big Lotto values and certified ceilings."""
 
 from __future__ import annotations
 

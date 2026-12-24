@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -2515,3 +2516,104 @@ def test_disk_usage_read_failure_returns_unknown(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(module.shutil, "disk_usage", fail_disk_usage)
 
     assert module._read_free_bytes() is None
+
+
+def _age_git_activity(worktree: Path, epoch: float) -> None:
+    gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+    for path in (gitdir / "HEAD", gitdir / "logs" / "HEAD", gitdir / "index"):
+        _set_mtime(path, epoch)
+
+
+def test_deleted_worktree_file_older_than_idle_threshold_does_not_block(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    # A test cannot backdate ctime, so "now" moves ahead of the real deletion instead.
+    now = int(_fixture_epoch()) + 2 * 3600
+    old = now - 31 * 60
+    _age_git_activity(worktree, old)
+    (worktree / "base.txt").unlink()
+    _set_mtime(worktree, old)
+
+    block = module._parent_idle_block(
+        owner_path, isolate_guard_root, datetime.fromtimestamp(now, tz=TAIPEI)
+    )
+
+    assert block is None
+
+
+@pytest.mark.parametrize("change", ["deleted", "directory", "staged_deleted", "renamed", "moved"])
+def test_recent_worktree_delete_and_rename_activity_blocks_idle_takeover(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    old = _fixture_epoch() - 31 * 60
+    nested = worktree / "nested"
+    if change == "directory":
+        nested.mkdir()
+        (nested / "tracked.txt").write_text("tracked", encoding="utf-8")
+        _git(worktree, "add", "nested/tracked.txt")
+        _git_commit(worktree, "nested file", "2026-12-01T00:01:00+00:00")
+    _set_mtime(worktree / "base.txt", old)
+    _set_mtime(worktree, old)
+    _age_git_activity(worktree, old)
+    if change == "directory":
+        shutil.rmtree(nested)
+    elif change == "renamed":
+        _git(worktree, "mv", "base.txt", "renamed.txt")
+    elif change == "moved":
+        (worktree / "base.txt").rename(worktree / "renamed.txt")
+    else:
+        (worktree / "base.txt").unlink()
+        if change == "staged_deleted":
+            _git(worktree, "add", "base.txt")
+    now_datetime = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+
+    block = module._parent_idle_block(owner_path, isolate_guard_root, now_datetime)
+
+    assert block is not None and block.startswith("PARENT_ACTIVE=")
+
+
+def test_recent_deletion_blocks_when_the_directory_mtime_was_set_back(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    old = _fixture_epoch() - 24 * 3600
+    _age_git_activity(worktree, old)
+    (worktree / "base.txt").unlink()
+    # `rsync -a --delete` leaves the directory with its source mtime like this.
+    _set_mtime(worktree, old)
+    now_datetime = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+
+    block = module._parent_idle_block(owner_path, isolate_guard_root, now_datetime)
+
+    assert block is not None and block.startswith("PARENT_ACTIVE=")
+
+
+@pytest.mark.parametrize(("age_seconds", "blocked"), [(1799, True), (1800, False)])
+def test_deleted_file_idle_threshold_boundary(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age_seconds: int,
+    blocked: bool,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    now = int(_fixture_epoch()) + 2 * 3600
+    old = now - age_seconds
+    _age_git_activity(worktree, old - 60)
+    (worktree / "base.txt").unlink()
+    _set_mtime(worktree, old)
+
+    result = module._parent_idle_block(
+        owner_path, isolate_guard_root, datetime.fromtimestamp(now, tz=TAIPEI)
+    )
+
+    assert (result is not None) is blocked

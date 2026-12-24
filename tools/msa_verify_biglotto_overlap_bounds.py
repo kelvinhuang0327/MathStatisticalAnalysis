@@ -1,4 +1,4 @@
-"""Independent recheck of the Big Lotto 11-20 ticket upper bounds.
+"""Independent recheck of Big Lotto overlap LP upper-bound certificates.
 
 Reads the certificate of ``biglotto_overlap_lp_upper_bounds_r1`` and recomputes
 every bound from the stored multipliers. It deliberately imports nothing from
@@ -230,10 +230,12 @@ class Problem:
 
 def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
     """``(ticket count, bound in outcomes)`` for every row, plus any problems."""
-    previous = K10_OPTIMUM_OUTCOMES // DRAWN
+    is_r2 = payload.get("task_id") == "BIGLOTTO_OVERLAP_LP_UPPER_BOUNDS_R2"
+    first, last = (21, 38) if is_r2 else (11, 20)
+    previous = 315_186_781 // DRAWN if is_r2 else K10_OPTIMUM_OUTCOMES // DRAWN
     bounds: list[tuple[int, int]] = []
     problems: list[str] = []
-    for expected, row in zip(range(11, 21), payload["rows"], strict=True):
+    for expected, row in zip(range(first, last + 1), payload["rows"], strict=True):
         k = row["ticket_count"]
         if k != expected:
             return bounds, [f"expected K={expected}, found K={k}"]
@@ -246,6 +248,9 @@ def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
             for box, leaf in zip(boxes, row["leaves"], strict=True)
         )
         previous = worst.numerator // worst.denominator
+        if is_r2:
+            prior_bound = bounds[-1][1] // DRAWN if bounds else 315_186_781 // DRAWN
+            previous = min(previous, prior_bound + SINGLE, comb(POOL, DRAWN))
         bounds.append((k, previous * DRAWN))
         if row["upper_bound_outcomes"] != previous * DRAWN:
             problems.append(f"K={k}: recomputed {previous * DRAWN} differs from the stored bound")

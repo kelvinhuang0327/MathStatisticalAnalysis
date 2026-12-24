@@ -1,4 +1,4 @@
-"""Which layout to buy for 1-20 tickets in each lottery, with exact win chances.
+"""Which layout to buy for the available ticket counts in each lottery.
 
 One row per ticket count puts the numbers needed for a decision side by side:
 
@@ -21,6 +21,7 @@ from typing import Final
 
 from lottolab.application.biglotto_layout_catalog import (
     OFFICIAL_ANY_PRIZE,
+    best_known_layout,
     layout_candidates,
 )
 from lottolab.application.biglotto_layout_catalog import (
@@ -40,6 +41,7 @@ from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
 DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
+BIG_LOTTO_DECISION_TICKET_COUNTS: Final = tuple(range(1, 39))
 
 # Source and winning outcomes of the best catalog layout, so the table does not
 # have to re-enumerate every candidate (about 17 seconds). Tests recompute every
@@ -103,14 +105,21 @@ class LayoutDecisionRow:
 
 
 def _big_lotto_best(ticket_count: int) -> tuple[Fraction, str, tuple[DecisionTicket, ...]]:
-    source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
-    tickets = next(
-        candidate.tickets
-        for candidate in layout_candidates(ticket_count)
-        if candidate.source == source
-    )
+    if ticket_count in BIG_LOTTO_BEST_OUTCOMES:
+        source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
+        tickets = next(
+            candidate.tickets
+            for candidate in layout_candidates(ticket_count)
+            if candidate.source == source
+        )
+        probability = Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+    else:
+        best = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+        if best is None:
+            raise LookupError(f"no Big Lotto layout for {ticket_count} tickets")
+        source, tickets, probability = best.source, best.tickets, best.probability
     return (
-        Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR),
+        probability,
         source,
         tuple(DecisionTicket(tuple(ticket)) for ticket in tickets),
     )
@@ -141,11 +150,14 @@ def _best(
 
 
 def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ...]:
-    """Rows for 1-20 tickets: random chance, best-known layout, ceiling and tickets."""
+    """Rows with random chance, best-known layout, ceiling and tickets."""
     if lottery not in LOTTERIES:
         raise ValueError(f"unsupported lottery: {lottery}")
     rows: list[LayoutDecisionRow] = []
-    for ticket_count in DECISION_TICKET_COUNTS:
+    ticket_counts = (
+        BIG_LOTTO_DECISION_TICKET_COUNTS if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
+    )
+    for ticket_count in ticket_counts:
         probability, source, tickets = _best(lottery, ticket_count)
         ceiling, kind = layout_ceiling(lottery, ticket_count)
         rows.append(

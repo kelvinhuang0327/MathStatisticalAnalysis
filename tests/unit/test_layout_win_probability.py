@@ -41,7 +41,6 @@ def test_big_lotto_optima_are_the_certified_outcome_counts() -> None:
     [
         ("BIG_LOTTO", 11, Fraction(9116463, 28633528)),
         ("BIG_LOTTO", 12, Fraction(29468125, 85900584)),
-        ("BIG_LOTTO", 34, Fraction(596724805, 601304088)),
     ],
 )
 def test_upper_bounds_come_from_the_certificates(

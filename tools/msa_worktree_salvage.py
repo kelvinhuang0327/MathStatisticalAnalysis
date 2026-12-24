@@ -341,6 +341,37 @@ class ReviewManager(msa_delete.DeleteManager):
         )
 
 
+class CachedDeleteManager(msa_delete.DeleteManager):
+    """Keep one worktree-list result for a salvage verification round."""
+
+    def __init__(self, runtime: msa_delete.Runtime) -> None:
+        super().__init__(runtime)
+        self._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+
+    def registration_snapshot(self) -> tuple[list[Path], dict[Path, str]]:
+        raw = git(
+            self.runtime.repo,
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        )
+        records = parse_worktree_records(raw)
+        self._batch_worktree_entries = _worktree_entries_from_porcelain(
+            raw
+        )  # pyright: ignore[reportPrivateUsage]
+        trees = [path for path, _reason in records]
+        locked = {path: reason for path, reason in records if reason is not None}
+        if not trees:
+            raise RuntimeError("no worktrees")
+        return trees, locked
+
+    def refresh_registration(self) -> tuple[list[Path], dict[Path, str]]:
+        self._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+        self._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+        return self.registration_snapshot()
+
+
 class ProtectionDiscovery(msa_delete.DeleteManager):
     """Load shared protections without inspecting any actual worktree contents."""
 
@@ -379,6 +410,29 @@ def parse_worktree_records(data: bytes) -> list[tuple[Path, str | None]]:
     return records
 
 
+def _worktree_entries_from_porcelain(data: bytes) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+
+    def finish() -> None:
+        nonlocal current
+        if current:
+            entries.append(current)
+        current = {}
+
+    for item in data.split(b"\0"):
+        if not item:
+            finish()
+            continue
+        key, separator, value = item.partition(b" ")
+        if key == b"locked" and not separator:
+            current["locked"] = ""
+        elif separator:
+            current[os.fsdecode(key)] = os.fsdecode(value)
+    finish()
+    return entries
+
+
 def worktree_locks(repo: Path) -> dict[Path, str]:
     return {
         path: lock_reason
@@ -396,6 +450,81 @@ def worktrees(repo: Path) -> list[Path]:
             git(repo, "worktree", "list", "--porcelain", "-z")
         )
     ]
+
+
+class ReviewRound:
+    """Share recent-conversation and worktree-list scans across one assessment round."""
+
+    def __init__(
+        self,
+        runtime: msa_delete.Runtime,
+        conversation_targets: Collection[str | Path] | None = None,
+    ) -> None:
+        self.runtime = runtime
+        self.source = runtime.main_checkout or runtime.repo
+        self.original = CachedDeleteManager(runtime)
+        self.trees, self.locked = self.original.registration_snapshot()
+        self.aliases = self._aliases()
+        self.roots = candidate_roots(runtime)
+        first = next((tree for tree in self.trees if tree != self.source), None)
+        if first is None:
+            raise RuntimeError("no secondary worktrees to inspect")
+        self.protections = ProtectionDiscovery(runtime)._collect_protections(  # pyright: ignore[reportPrivateUsage]
+            first
+        )
+        if self.protections.errors or self.protections.gh_error:
+            raise RuntimeError(
+                f"protection checks failed: {self.protections.errors} {self.protections.gh_error}"
+            )
+        self.protected_paths = msa_delete.prepare_protected_paths(self.protections)
+        self.reviewer = ReviewManager(runtime, self.protections)
+        self.busy = busy_branches(self.source / ".task-data/_scratch")
+        targets = conversation_targets
+        self.conversation_targets = {
+            str(Path(path).expanduser()) for path in (targets or self.trees)
+        }
+        self.conversation_scanned_at = 0.0
+        self.refresh_conversations()
+
+    def _aliases(self) -> dict[Path, set[Path]]:
+        return {
+            tree: msa_delete._path_aliases(tree)  # pyright: ignore[reportPrivateUsage]
+            for tree in self.trees
+            if tree != self.source
+        }
+
+    def refresh_conversations(self) -> None:
+        self.reviewer.prepare_recent_conversation_paths(
+            self.conversation_targets,
+            now_ns=time.time_ns(),
+            refresh=True,
+        )
+        if self.reviewer.recent_conversation_error:
+            raise RuntimeError(
+                "recent conversation scan failed: " + self.reviewer.recent_conversation_error
+            )
+        self.conversation_scanned_at = time.monotonic()
+
+    def ensure_recent_conversations(self, targets: Collection[str | Path]) -> None:
+        target_paths = {str(Path(path).expanduser()) for path in targets}
+        new_targets = target_paths - self.conversation_targets
+        self.conversation_targets.update(target_paths)
+        if new_targets or time.monotonic() - self.conversation_scanned_at >= (
+            msa_delete.PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+        ):
+            self.refresh_conversations()
+
+    def refresh_registration(self) -> None:
+        self.trees, self.locked = self.original.refresh_registration()
+        self.aliases = self._aliases()
+
+
+class PreviewResult(dict[str, Any]):
+    """Public preview data with its internal verification round attached."""
+
+    def __init__(self, value: dict[str, Any], review_round: ReviewRound) -> None:
+        super().__init__(value)
+        self.review_round = review_round
 
 
 def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
@@ -467,6 +596,8 @@ def assess_worktree(
         reasons.extend(ignored_reasons)
     decision = reviewer.evaluate(str(tree))
     if not decision.allowed:
+        if "無法" in decision.reason:
+            raise RuntimeError(f"worktree safety scan failed for {tree}: {decision.reason}")
         reasons.append(f"msa_delete: {decision.reason}")
     if state.branch in busy:
         reasons.append("recent run guard")
@@ -514,15 +645,14 @@ def assess_worktree(
 def preview(
     runtime: msa_delete.Runtime,
     only_paths: Collection[str | Path] | None = None,
+    *,
+    review_round: ReviewRound | None = None,
 ) -> dict[str, Any]:
     """Assess every candidate worktree, or only explicitly requested paths."""
     source = runtime.main_checkout or runtime.repo
     requested = (
         None if only_paths is None else list(dict.fromkeys(Path(path) for path in only_paths))
     )
-    original = msa_delete.DeleteManager(runtime)
-    trees = worktrees(source)
-    locked = worktree_locks(source)
     if requested == []:
         return {
             "observed_at": dt.datetime.now(TAIPEI).isoformat(),
@@ -533,27 +663,29 @@ def preview(
                 for root in candidate_roots(runtime)
             ],
         }
-    if not trees:
-        raise RuntimeError("no worktrees")
-    # This established check obtains protected paths, open PRs and errors.
-    first = next((tree for tree in trees if tree != source), None)
-    if first is None:
-        raise RuntimeError("no secondary worktrees to inspect")
-    protections = ProtectionDiscovery(runtime)._collect_protections(first)  # pyright: ignore[reportPrivateUsage]
-    if protections.errors or protections.gh_error:
-        raise RuntimeError(f"protection checks failed: {protections.errors} {protections.gh_error}")
-    protected_paths = msa_delete.prepare_protected_paths(protections)
-    reviewer = ReviewManager(runtime, protections)
-    busy = busy_branches((runtime.main_checkout or runtime.repo) / ".task-data/_scratch")
+    round_context = review_round or ReviewRound(runtime, requested)
+    trees = round_context.trees
+    locked = round_context.locked
+    original = round_context.original
+    protections = round_context.protections
+    protected_paths = round_context.protected_paths
+    reviewer = round_context.reviewer
+    busy = round_context.busy
     kept: dict[str, list[str]] = {}
     candidates: list[dict[str, Any]] = []
-    secondary = [tree for tree in trees if tree != source]
-    aliases = {tree: msa_delete._path_aliases(tree) for tree in secondary}  # pyright: ignore[reportPrivateUsage]
-    roots = candidate_roots(runtime)
+    aliases = round_context.aliases
+    roots = round_context.roots
     targets = trees if requested is None else requested
+    scan_started_at = time.perf_counter()
     for index, tree in enumerate(targets, start=1):
-        if index == 1 or index % 5 == 0:
-            print(f"preview progress {index}/{len(targets)}", file=sys.stderr, flush=True)
+        round_context.ensure_recent_conversations(targets[index - 1 :])
+        remaining = _estimated_remaining_seconds(scan_started_at, index - 1, len(targets))
+        eta = "待首項完成" if remaining is None else _duration_text(remaining)
+        print(
+            f"重新核對 {index}/{len(targets)} 開始; 預估剩餘 {eta}",
+            file=sys.stderr,
+            flush=True,
+        )
         if requested is not None and (
             tree == source
             or tree not in trees
@@ -583,7 +715,15 @@ def preview(
             if candidate is not None:
                 candidates.append(candidate)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            kept[str(tree)] = [f"check failed: {exc}"]
+            raise RuntimeError(f"worktree assessment failed for {tree}: {exc}") from exc
+        completed = index
+        remaining = _estimated_remaining_seconds(scan_started_at, completed, len(targets))
+        eta = "待首項完成" if remaining is None else _duration_text(remaining)
+        print(
+            f"重新核對 {index}/{len(targets)} 完成; 預估剩餘 {eta}",
+            file=sys.stderr,
+            flush=True,
+        )
     root_summary: list[dict[str, Any]] = []
     for root in roots:
         candidate_count = sum(
@@ -598,12 +738,15 @@ def preview(
                 "kept": kept_count,
             }
         )
-    return {
-        "observed_at": dt.datetime.now(TAIPEI).isoformat(),
-        "candidates": candidates,
-        "kept": kept,
-        "root_summary": root_summary,
-    }
+    return PreviewResult(
+        {
+            "observed_at": dt.datetime.now(TAIPEI).isoformat(),
+            "candidates": candidates,
+            "kept": kept,
+            "root_summary": root_summary,
+        },
+        round_context,
+    )
 
 
 class Budget:
@@ -910,6 +1053,7 @@ class BatchAssessment:
     new_candidate_bytes: int
     # True means unlisted worktrees were not scanned for new_candidates.
     manifest_scoped: bool = False
+    review_round: ReviewRound | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 def _safe_saved_directory(root: Path, row: dict[str, Any]) -> Path | None:
@@ -983,8 +1127,11 @@ def assess_batch(
         raise RuntimeError("duplicate candidate path in manifest")
 
     assessed = (
-        preview(runtime, only_paths=prepared_paths) if scope_to_manifest else preview(runtime)
+        preview(runtime, only_paths=prepared_paths)
+        if scope_to_manifest
+        else preview(runtime)
     )
+    round_context = assessed.review_round if isinstance(assessed, PreviewResult) else None
     current: dict[str, dict[str, Any]] = {}
     current_rows = cast(list[dict[str, Any]], assessed["candidates"])
     for item in current_rows:
@@ -1010,7 +1157,12 @@ def assess_batch(
         directory = _safe_saved_directory(root, row)
         item = current.get(path)
         if item is None:
-            reason = "不再是候選"
+            is_unregistered_removed = (
+                round_context is not None
+                and Path(path) not in round_context.trees
+                and not os.path.lexists(path)
+            )
+            reason = "先前已移除" if is_unregistered_removed else "不再是候選"
             kept_value: object = assessed.get("kept")
             if isinstance(kept_value, dict):
                 kept_mapping = cast(dict[str, object], kept_value)
@@ -1135,6 +1287,7 @@ def assess_batch(
         skipped_unknown_sizes=skipped_unknown_sizes,
         new_candidate_bytes=new_candidate_bytes,
         manifest_scoped=scope_to_manifest,
+        review_round=round_context,
     )
 
 
@@ -1168,6 +1321,19 @@ def print_batch_assessment(assessment: BatchAssessment, phase: str) -> None:
         size = row.get("size")
         size_text = "大小未知" if not isinstance(size, int) else f"{size / GIB:.3f} GiB"
         print(f"需重新 prepare: {row['path']}; {size_text}")
+
+
+def _estimated_remaining_seconds(started_at: float, completed: int, total: int) -> float | None:
+    if completed <= 0:
+        return None
+    average = max(0.0, time.perf_counter() - started_at) / completed
+    return average * max(0, total - completed)
+
+
+def _duration_text(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.0f} 秒"
+    return f"{seconds / 60:.1f} 分"
 
 
 def append_salvage_record(record: dict[str, Any]) -> None:
@@ -1328,6 +1494,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
         if answer is None or answer.strip() != "y" or dt.datetime.now(TAIPEI) > deadline:
             print("未確認, 未移除")
             return 1
+        print(f"重新核對 0/{len(prepared)}; 預估剩餘待首項完成", flush=True)
         main_is_current(source)
         after = assess_batch(runtime, manifest_path, scope_to_manifest=True)
         print_batch_assessment(after, "確認後核對")
@@ -1342,20 +1509,51 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             print("確認後沒有仍可執行的交集, 未移除")
             return 1
         # Recheck each source and artifact immediately before removal; fail closed.
-        for row in verified:
+        final_started_at = time.perf_counter()
+        round_context = after.review_round
+        for index, row in enumerate(verified, start=1):
             failed_path = cast(str, row["path"])
             directory = Path(row["directory"])
+            remaining = _estimated_remaining_seconds(final_started_at, index - 1, len(verified))
+            eta = "待首項完成" if remaining is None else _duration_text(remaining)
+            print(
+                f"重新核對 {index}/{len(verified)}: {failed_path}; 預估剩餘 {eta}",
+                flush=True,
+            )
             if sha(directory / "meta.json") != row["meta_sha256"]:
                 raise RuntimeError("metadata changed")
             meta = read_meta(directory)
             tree = Path(row["path"])
             if snapshot(tree) != meta["snapshot"]:
                 raise RuntimeError("worktree changed before removal")
-            trees = worktrees(source)
-            locked = worktree_locks(source)
+            if round_context is not None:
+                round_context.ensure_recent_conversations(
+                    [cast(str, candidate_row["path"]) for candidate_row in verified[index - 1 :]]
+                )
+                trees = round_context.trees
+                locked = round_context.locked
+                aliases = round_context.aliases
+                original = round_context.original
+                reviewer = round_context.reviewer
+                roots = round_context.roots
+            else:
+                trees = worktrees(source)
+                locked = worktree_locks(source)
+                aliases = {
+                    item: msa_delete._path_aliases(item)  # pyright: ignore[reportPrivateUsage]
+                    for item in trees
+                    if item != source
+                }
+                original = msa_delete.DeleteManager(runtime)
+                reviewer = ReviewManager(runtime, msa_delete.ProtectionSnapshot())
+                roots = candidate_roots(runtime)
             if tree in locked:
                 log_locked_skip(str(tree), locked[tree])
-                print(f"跳過 Git 鎖定工作樹: {tree}; {locked[tree]}")
+                print(
+                    f"重新核對 {index}/{len(verified)} 結果: "
+                    f"保留 Git 鎖定工作樹 {tree}; {locked[tree]}",
+                    flush=True,
+                )
                 failed_path = None
                 continue
             first = next((item for item in trees if item != source), None)
@@ -1368,12 +1566,7 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
                 )
             protected_paths = msa_delete.prepare_protected_paths(protections)
             busy = busy_branches(source / ".task-data/_scratch")
-            secondary = [item for item in trees if item != source]
-            aliases = {
-                item: msa_delete._path_aliases(item)  # pyright: ignore[reportPrivateUsage]
-                for item in secondary
-            }
-            reviewer = ReviewManager(runtime, protections)
+            reviewer.protections = protections
             try:
                 candidate, _reasons = assess_worktree(
                     runtime,
@@ -1384,13 +1577,18 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
                     protections=protections,
                     protected_paths=protected_paths,
                     busy=busy,
-                    roots=candidate_roots(runtime),
-                    original=msa_delete.DeleteManager(runtime),
+                    roots=roots,
+                    original=original,
                     reviewer=reviewer,
                 )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 raise RuntimeError("worktree protection changed before removal") from exc
             if candidate is None:
+                print(
+                    f"重新核對 {index}/{len(verified)} 結果: 保留 {tree}; "
+                    "核對條件已改變",
+                    flush=True,
+                )
                 raise RuntimeError("worktree protection changed before removal")
             if _json_roundtrip(candidate.get("ignored_files") or []) != _json_roundtrip(
                 meta.get("ignored_files") or []
@@ -1407,6 +1605,14 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
             }
             append_salvage_record(record)
             failed_path = None
+            remaining = _estimated_remaining_seconds(final_started_at, index, len(verified))
+            eta = "完成" if remaining is None else _duration_text(remaining)
+            print(
+                f"重新核對 {index}/{len(verified)} 結果: 已移除 {tree}; 預估剩餘 {eta}",
+                flush=True,
+            )
+            if round_context is not None:
+                round_context.refresh_registration()
         if removed_count:
             git(source, "worktree", "prune")
         return 0

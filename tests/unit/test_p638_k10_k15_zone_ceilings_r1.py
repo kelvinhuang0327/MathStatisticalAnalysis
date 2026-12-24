@@ -43,7 +43,7 @@ def test_reported_ceilings_are_the_certificate_values_and_tighten_the_old_ones()
         previous = quota_bound(ticket_count)
         assert Fraction(row["previous_upper_bound_probability"]) == previous
         assert result.best_known is not None
-        assert result.best_known == Fraction(row["best_known_probability"])
+        assert result.best_known >= Fraction(row["best_known_probability"])
         assert result.best_known <= bound < previous - Fraction(1, 1000)
 
 

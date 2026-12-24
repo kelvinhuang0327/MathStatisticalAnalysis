@@ -1,31 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-
-import DataOperationsPage from './features/data-operations/DataOperationsPage.vue'
-import HistoryPage from './features/history/HistoryPage.vue'
-import BestReplayPage from './features/best-replay/BestReplayPage.vue'
-import ReplayOverviewPage from './features/replay-overview/ReplayOverviewPage.vue'
-import StrategyIntelligencePage from './features/strategy-intelligence/StrategyIntelligencePage.vue'
-import B649ReplayPage from './features/b649-replay/B649ReplayPage.vue'
-import B649CurrentForecastPage from './features/b649-current-forecast/B649CurrentForecastPage.vue'
-import StrategyForecastResearchPage from './features/strategy-forecast-research/StrategyForecastResearchPage.vue'
-import P638ReplayPage from './features/p638-replay/P638ReplayPage.vue'
-import T539ReplayPage from './features/t539-replay/T539ReplayPage.vue'
-import FutureModulesPage from './features/future-modules/FutureModulesPage.vue'
-
-// Direct sub-page components for full backwards compatibility
-import StrategyCatalogPage from './features/strategy-catalog/StrategyCatalogPage.vue'
-import HistoricalSuccessWindowsPage from './features/historical-success-windows/HistoricalSuccessWindowsPage.vue'
-import HistoricalBaseDataPage from './features/historical-base-data/HistoricalBaseDataPage.vue'
-import B649MultiTicketRecordsPage from './features/b649-multi-ticket-records/B649MultiTicketRecordsPage.vue'
-import B649OwnerRankingPage from './features/b649-owner-ranking/B649OwnerRankingPage.vue'
-import StrategyEvidencePage from './features/strategy-evidence/StrategyEvidencePage.vue'
-import LiveZoneSplitBetsPage from './features/live-zone-split-bets/LiveZoneSplitBetsPage.vue'
-import P638HistoricalReplayPage from './features/p638-historical-replay/P638HistoricalReplayPage.vue'
-import P638StrategyAnalysisPage from './features/p638-strategy-analysis/P638StrategyAnalysisPage.vue'
-import T539StrategyAnalysisPage from './features/t539-strategy-analysis/T539StrategyAnalysisPage.vue'
-import ReplayHistoryPage from './features/replay-history/ReplayHistoryPage.vue'
-import RankingMatrixPage from './features/ranking-matrix/RankingMatrixPage.vue'
+import {
+  computed,
+  defineAsyncComponent,
+  defineComponent,
+  h,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type Component,
+} from 'vue'
 
 type Page =
   | 'data-operations'
@@ -55,7 +39,159 @@ type Page =
   | 'replay-history'
   | 'ranking-matrix'
 
+type NavGroupId = 'history' | 'forecast' | 'draw-data' | 'strategy-research'
+type NavLink = { label: string; href: string; routes: Page[] }
+type NavGroup = { id: NavGroupId; label: string; links: NavLink[] }
+
+function lazyPage(loader: () => Promise<{ default: Component }>): () => Promise<Component> {
+  return () => loader().then((module) => module.default)
+}
+
+const pageLoaders = {
+  'data-operations': lazyPage(() => import('./features/data-operations/DataOperationsPage.vue')),
+  'data-center': lazyPage(() => import('./features/data-operations/DataOperationsPage.vue')),
+  history: lazyPage(() => import('./features/history/HistoryPage.vue')),
+  'draw-history': lazyPage(() => import('./features/history/HistoryPage.vue')),
+  'best-replay': lazyPage(() => import('./features/best-replay/BestReplayPage.vue')),
+  'replay-overview': lazyPage(() => import('./features/replay-overview/ReplayOverviewPage.vue')),
+  'all-strategy-replay': lazyPage(() => import('./features/replay-overview/ReplayOverviewPage.vue')),
+  'strategy-intelligence': lazyPage(() => import('./features/strategy-intelligence/StrategyIntelligencePage.vue')),
+  strategies: lazyPage(() => import('./features/strategy-catalog/StrategyCatalogPage.vue')),
+  'strategy-evidence': lazyPage(() => import('./features/strategy-evidence/StrategyEvidencePage.vue')),
+  'historical-success-windows': lazyPage(() => import('./features/historical-success-windows/HistoricalSuccessWindowsPage.vue')),
+  'b649-replay': lazyPage(() => import('./features/b649-replay/B649ReplayPage.vue')),
+  'b649-current-forecast': lazyPage(() => import('./features/b649-current-forecast/B649CurrentForecastPage.vue')),
+  'strategy-forecast-research': lazyPage(() => import('./features/strategy-forecast-research/StrategyForecastResearchPage.vue')),
+  'b649-multi-ticket-records': lazyPage(() => import('./features/b649-multi-ticket-records/B649MultiTicketRecordsPage.vue')),
+  'b649-owner-ranking': lazyPage(() => import('./features/b649-owner-ranking/B649OwnerRankingPage.vue')),
+  'p638-replay': lazyPage(() => import('./features/p638-replay/P638ReplayPage.vue')),
+  'p638-historical-replay': lazyPage(() => import('./features/p638-historical-replay/P638HistoricalReplayPage.vue')),
+  'p638-strategy-analysis': lazyPage(() => import('./features/p638-strategy-analysis/P638StrategyAnalysisPage.vue')),
+  't539-replay': lazyPage(() => import('./features/t539-replay/T539ReplayPage.vue')),
+  't539-strategy-analysis': lazyPage(() => import('./features/t539-strategy-analysis/T539StrategyAnalysisPage.vue')),
+  'future-modules': lazyPage(() => import('./features/future-modules/FutureModulesPage.vue')),
+  'historical-base-data': lazyPage(() => import('./features/historical-base-data/HistoricalBaseDataPage.vue')),
+  'live-zone-split-bets': lazyPage(() => import('./features/live-zone-split-bets/LiveZoneSplitBetsPage.vue')),
+  'replay-history': lazyPage(() => import('./features/replay-history/ReplayHistoryPage.vue')),
+  'ranking-matrix': lazyPage(() => import('./features/ranking-matrix/RankingMatrixPage.vue')),
+} satisfies Record<Page, () => Promise<Component>>
+
+const navGroups: NavGroup[] = [
+  {
+    id: 'draw-data',
+    label: '開獎資料',
+    links: [
+      { label: '資料作業', href: '#/data-operations', routes: ['data-operations', 'data-center'] },
+      { label: '開獎歷史', href: '#/history', routes: ['history', 'draw-history'] },
+      { label: '歷史開獎資料', href: '#/historical-base-data', routes: ['historical-base-data'] },
+      { label: '區域拆分投注', href: '#/live-zone-split-bets', routes: ['live-zone-split-bets'] },
+    ],
+  },
+  {
+    id: 'history',
+    label: '歷史回放',
+    links: [
+      { label: '最佳回放', href: '#/best-replay', routes: ['best-replay'] },
+      { label: '回放總覽', href: '#/replay-overview', routes: ['replay-overview', 'all-strategy-replay'] },
+      { label: '回放紀錄', href: '#/replay-history', routes: ['replay-history'] },
+      { label: '歷史成功視窗', href: '#/historical-success-windows', routes: ['historical-success-windows'] },
+      { label: 'B649 歷史回放', href: '#/b649-replay', routes: ['b649-replay'] },
+      { label: 'B649 多注紀錄', href: '#/b649-multi-ticket-records', routes: ['b649-multi-ticket-records'] },
+      { label: 'B649 盤主排行', href: '#/b649-owner-ranking', routes: ['b649-owner-ranking'] },
+      { label: 'P638 歷史回放', href: '#/p638-replay', routes: ['p638-replay'] },
+      { label: 'P638 歷史重播', href: '#/p638-historical-replay', routes: ['p638-historical-replay'] },
+      { label: 'P638 策略分析', href: '#/p638-strategy-analysis', routes: ['p638-strategy-analysis'] },
+      { label: 'T539 歷史回放', href: '#/t539-replay', routes: ['t539-replay'] },
+      { label: 'T539 策略分析', href: '#/t539-strategy-analysis', routes: ['t539-strategy-analysis'] },
+    ],
+  },
+  {
+    id: 'forecast',
+    label: '目前預測',
+    links: [
+      { label: 'B649 目前預測', href: '#/b649-current-forecast', routes: ['b649-current-forecast'] },
+      { label: '預測研究', href: '#/strategy-forecast-research', routes: ['strategy-forecast-research'] },
+    ],
+  },
+  {
+    id: 'strategy-research',
+    label: '策略研究',
+    links: [
+      { label: '策略智庫', href: '#/strategy-intelligence', routes: ['strategy-intelligence'] },
+      { label: '策略型錄', href: '#/strategies', routes: ['strategies'] },
+      { label: '策略證據', href: '#/strategy-evidence', routes: ['strategy-evidence'] },
+      { label: '研究模組', href: '#/future-modules', routes: ['future-modules'] },
+    ],
+  },
+]
+
+const pageNavGroup: Record<Page, NavGroupId | 'ranking'> = {
+  'data-operations': 'draw-data',
+  'data-center': 'draw-data',
+  history: 'draw-data',
+  'draw-history': 'draw-data',
+  'best-replay': 'history',
+  'replay-overview': 'history',
+  'all-strategy-replay': 'history',
+  'strategy-intelligence': 'strategy-research',
+  strategies: 'strategy-research',
+  'strategy-evidence': 'strategy-research',
+  'historical-success-windows': 'history',
+  'b649-replay': 'history',
+  'b649-current-forecast': 'forecast',
+  'strategy-forecast-research': 'forecast',
+  'b649-multi-ticket-records': 'history',
+  'b649-owner-ranking': 'history',
+  'p638-replay': 'history',
+  'p638-historical-replay': 'history',
+  'p638-strategy-analysis': 'history',
+  't539-replay': 'history',
+  't539-strategy-analysis': 'history',
+  'future-modules': 'strategy-research',
+  'historical-base-data': 'draw-data',
+  'live-zone-split-bets': 'draw-data',
+  'replay-history': 'history',
+  'ranking-matrix': 'ranking',
+}
+
 const currentPage = ref<Page>(pageFromHash())
+const pageLoadRetry = ref(0)
+const initialNavGroup = pageNavGroup[currentPage.value]
+const openNavGroup = ref<NavGroupId | null>(initialNavGroup === 'ranking' ? null : initialNavGroup)
+
+const PageLoadMessage = defineComponent({
+  name: 'PageLoadMessage',
+  setup() {
+    return () => h('p', { class: 'page-load-message', role: 'status', 'aria-live': 'polite' }, '頁面載入中…')
+  },
+})
+
+const PageLoadError = defineComponent({
+  name: 'PageLoadError',
+  props: { error: { type: Error, required: false } },
+  setup(props) {
+    return () => h('section', { class: 'page-load-error', role: 'alert' }, [
+      h('p', `頁面載入失敗：${props.error?.message ?? '發生未知錯誤。'}`),
+      h('button', { type: 'button', onClick: () => { pageLoadRetry.value += 1 } }, '重新載入'),
+    ])
+  },
+})
+
+const pageComponentCache = new Map<string, Component>()
+const selectedPageComponent = computed(() => {
+  const page = currentPage.value
+  const cacheKey = `${page}-${pageLoadRetry.value}`
+  const cached = pageComponentCache.get(cacheKey)
+  if (cached) return cached
+  const component = defineAsyncComponent({
+    loader: pageLoaders[page],
+    loadingComponent: PageLoadMessage,
+    errorComponent: PageLoadError,
+    delay: 0,
+  })
+  pageComponentCache.set(cacheKey, component)
+  return component
+})
 
 function pageFromHash(): Page {
   const route = window.location.hash.replace(/^#\/?/, '')
@@ -102,9 +238,23 @@ const activeNavSection = computed(() => {
   return 'data-operations'
 })
 
+function handleNavGroupToggle(groupId: NavGroupId, event: Event): void {
+  const details = event.currentTarget as HTMLDetailsElement
+  if (details.open) {
+    openNavGroup.value = groupId
+  } else if (openNavGroup.value === groupId) {
+    openNavGroup.value = null
+  }
+}
+
 function synchronizePage(): void {
   currentPage.value = pageFromHash()
 }
+
+watch(currentPage, (page) => {
+  const group = pageNavGroup[page]
+  openNavGroup.value = group === 'ranking' ? null : group
+})
 
 onMounted(() => window.addEventListener('hashchange', synchronizePage))
 onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
@@ -127,111 +277,39 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
           <small>Statistical Analysis</small>
         </span>
       </a>
-      <nav class="primary-nav" aria-label="Primary navigation">
+      <nav class="primary-nav primary-nav--grouped" aria-label="主要導覽">
         <a
-          href="#/data-operations"
-          :aria-current="activeNavSection === 'data-operations' ? 'page' : undefined"
+          class="primary-nav__ranking"
+          href="#/ranking-matrix"
+          :aria-current="pageNavGroup[currentPage] === 'ranking' ? 'page' : undefined"
         >
-          Data Operations
+          排行
         </a>
-        <a
-          href="#/history"
-          :aria-current="activeNavSection === 'history' ? 'page' : undefined"
+        <details
+          v-for="group in navGroups"
+          :key="group.id"
+          class="primary-nav__group"
+          :open="openNavGroup === group.id"
+          @toggle="handleNavGroupToggle(group.id, $event)"
         >
-          History
-        </a>
-        <a
-          href="#/best-replay"
-          :aria-current="activeNavSection === 'best-replay' ? 'page' : undefined"
-        >
-          Best Replay
-        </a>
-        <a
-          href="#/replay-overview"
-          :aria-current="activeNavSection === 'replay-overview' ? 'page' : undefined"
-        >
-          Replay Overview
-        </a>
-        <a
-          href="#/replay-history"
-          :aria-current="activeNavSection === 'replay-history' ? 'page' : undefined"
-        >
-          Replay History
-        </a>
-        <a
-          href="#/strategy-intelligence"
-          :aria-current="activeNavSection === 'strategy-intelligence' ? 'page' : undefined"
-        >
-          Strategy Intelligence
-        </a>
-        <a
-          href="#/b649-replay"
-          :aria-current="activeNavSection === 'b649-replay' ? 'page' : undefined"
-        >
-          B649 Replay
-        </a>
-        <a
-          href="#/b649-current-forecast"
-          :aria-current="activeNavSection === 'b649-current-forecast' ? 'page' : undefined"
-        >
-          B649 Current Forecast
-        </a>
-        <a
-          href="#/strategy-forecast-research"
-          :aria-current="activeNavSection === 'strategy-forecast-research' ? 'page' : undefined"
-        >
-          Strategy Forecast Research
-        </a>
-        <a
-          href="#/p638-replay"
-          :aria-current="activeNavSection === 'p638-replay' ? 'page' : undefined"
-        >
-          P638 Replay
-        </a>
-        <a
-          href="#/t539-replay"
-          :aria-current="activeNavSection === 't539-replay' ? 'page' : undefined"
-        >
-          T539 Replay
-        </a>
-        <a
-          href="#/future-modules"
-          :aria-current="activeNavSection === 'future-modules' ? 'page' : undefined"
-        >
-          Future Modules
-        </a>
+          <summary>{{ group.label }}</summary>
+          <div class="primary-nav__links">
+            <a
+              v-for="link in group.links"
+              :key="link.href"
+              :href="link.href"
+              :aria-current="link.routes.includes(currentPage) ? 'page' : undefined"
+            >
+              {{ link.label }}
+            </a>
+          </div>
+        </details>
       </nav>
       <span class="environment-badge">Audited Research</span>
     </header>
 
     <main>
-      <!-- Canonical Pages -->
-      <DataOperationsPage v-if="currentPage === 'data-operations' || currentPage === 'data-center'" />
-      <HistoryPage v-else-if="currentPage === 'history' || currentPage === 'draw-history'" />
-      <BestReplayPage v-else-if="currentPage === 'best-replay'" />
-      <ReplayOverviewPage v-else-if="currentPage === 'replay-overview' || currentPage === 'all-strategy-replay'" />
-      <StrategyIntelligencePage v-else-if="currentPage === 'strategy-intelligence'" />
-      <B649ReplayPage v-else-if="currentPage === 'b649-replay'" />
-      <B649CurrentForecastPage v-else-if="currentPage === 'b649-current-forecast'" />
-      <StrategyForecastResearchPage v-else-if="currentPage === 'strategy-forecast-research'" />
-      <P638ReplayPage v-else-if="currentPage === 'p638-replay'" />
-      <T539ReplayPage v-else-if="currentPage === 't539-replay'" />
-      <FutureModulesPage v-else-if="currentPage === 'future-modules'" />
-
-      <!-- Deep Link / Legacy Route Direct Support -->
-      <RankingMatrixPage v-else-if="currentPage === 'ranking-matrix'" />
-      <StrategyCatalogPage v-else-if="currentPage === 'strategies'" />
-      <HistoricalSuccessWindowsPage v-else-if="currentPage === 'historical-success-windows'" />
-      <HistoricalBaseDataPage v-else-if="currentPage === 'historical-base-data'" />
-      <B649MultiTicketRecordsPage v-else-if="currentPage === 'b649-multi-ticket-records'" />
-      <B649OwnerRankingPage v-else-if="currentPage === 'b649-owner-ranking'" />
-      <StrategyEvidencePage v-else-if="currentPage === 'strategy-evidence'" />
-      <LiveZoneSplitBetsPage v-else-if="currentPage === 'live-zone-split-bets'" />
-      <P638HistoricalReplayPage v-else-if="currentPage === 'p638-historical-replay'" />
-      <P638StrategyAnalysisPage v-else-if="currentPage === 'p638-strategy-analysis'" />
-      <T539StrategyAnalysisPage v-else-if="currentPage === 't539-strategy-analysis'" />
-      <ReplayHistoryPage v-else-if="currentPage === 'replay-history'" />
-      <DataOperationsPage v-else />
+      <component :is="selectedPageComponent" :key="`${currentPage}-${pageLoadRetry}`" />
     </main>
 
     <footer class="app-footer">
@@ -279,3 +357,125 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
     </footer>
   </div>
 </template>
+
+<style scoped>
+.primary-nav.primary-nav--grouped {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+.primary-nav__ranking,
+.primary-nav__group > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  list-style: none;
+}
+
+.primary-nav__group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.primary-nav__group > summary::after {
+  content: '⌄';
+  margin-left: 6px;
+  color: var(--text-tertiary);
+}
+
+.primary-nav__group[open] > summary::after {
+  content: '⌃';
+}
+
+.primary-nav__ranking:hover,
+.primary-nav__group > summary:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.primary-nav__ranking[aria-current='page'] {
+  color: #fff;
+  background: var(--gradient-primary);
+  box-shadow: 0 2px 10px rgba(124, 58, 237, 0.35);
+}
+
+.primary-nav__links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: rgba(14, 19, 32, 0.96);
+}
+
+.primary-nav__links a {
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.primary-nav__links a:hover,
+.primary-nav__links a[aria-current='page'] {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.page-load-message,
+.page-load-error {
+  margin: 24px 0;
+  padding: 18px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  color: var(--text-primary);
+}
+
+.page-load-error button {
+  padding: 8px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .app-header {
+    position: static;
+    align-items: center;
+  }
+
+  .primary-nav.primary-nav--grouped {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 2px;
+    box-sizing: border-box;
+    width: 100%;
+    overflow: visible;
+  }
+
+  .primary-nav__ranking,
+  .primary-nav__group > summary {
+    justify-content: space-between;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .primary-nav__links {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

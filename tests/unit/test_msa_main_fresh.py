@@ -253,6 +253,89 @@ def test_source_preflight_only_keeps_explicit_overlap_option(
     assert "--execute" not in overlap_args
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--source", "/tmp/stage.sqlite3", "--check"],
+        ["--check", "--source=/tmp/stage.sqlite3"],
+        ["--source", "/tmp/stage.sqlite3", "--take-over-lineage", "--check"],
+        ["--allow-identical-overlap", "--source=/tmp/stage.sqlite3", "--check"],
+        ["--source", "/tmp/stage.sqlite3", "--accept-activated-holds", "--check"],
+    ],
+)
+def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    (primary / "tools" / "msa_merge.py").write_text(
+        "from tools.helper import check\n", encoding="utf-8"
+    )
+    (primary / "tools" / "helper.py").write_text("def check(): ...\n", encoding="utf-8")
+    git("add", ".", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "merge tool",
+        cwd=primary,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=primary)
+    git("fetch", "origin", cwd=primary)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness("msa_merge", args, repo_path=primary)
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "readonly check: origin/main ahead by 1 commit(s)" in captured.out
+    assert "msa_merge dependency files: 沒變" in captured.out
+    assert "cannot be used as an intake basis" not in captured.out
+    assert "refusing write" not in captured.err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--source", "/tmp/stage.sqlite3"],
+        ["--source", "/tmp/stage.sqlite3", "--and-activate-single-version-cohorts"],
+        ["--source", "/tmp/stage.sqlite3", "--and-activate-single-version-cohorts", "--check"],
+        ["--activate-run", "run-1", "--lottery-type", "BIG_LOTTO"],
+        ["--install-lineage-schema"],
+        ["--clear-stale-lease", "--execute"],
+        ["--clean-stale-previews", "--execute"],
+        ["--source", "/tmp/stage.sqlite3", "--check", "--and-activate-single-version-cohorts"],
+    ],
+)
+def test_stale_merge_write_combinations_are_rejected_before_database_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str]
+) -> None:
+    primary, origin = init_repo(tmp_path)
+    advance_origin(tmp_path, origin)
+    git("fetch", "origin", cwd=primary)
+    opened: list[str] = []
+
+    def record_database_open(*_args: object, **_kwargs: object) -> None:
+        opened.append("opened")
+
+    from tools import msa_merge
+
+    original_connect = msa_merge.sqlite3.connect
+    msa_merge.sqlite3.connect = record_database_open  # type: ignore[assignment]
+    try:
+        result = msa_main_freshness.check_main_freshness("msa_merge", args, repo_path=primary)
+    finally:
+        msa_merge.sqlite3.connect = original_connect
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "refusing write because the main checkout is outdated" in captured.err
+    assert opened == []
+
+
 @pytest.mark.parametrize("extra_args", [["--unknown-option"], ["--clone-target"]])
 def test_stale_source_merge_with_unhandled_arguments_keeps_original_hint_only(
     tmp_path: Path,

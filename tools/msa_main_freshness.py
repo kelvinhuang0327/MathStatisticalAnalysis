@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import TextIO
 
@@ -13,6 +15,12 @@ MAIN_CHECKOUT = "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis"
 MAIN_PYTHON = f"{MAIN_CHECKOUT}/.venv/bin/python"
 MAIN_CHECKOUT_COMMAND = f"cd {MAIN_CHECKOUT} && {MAIN_PYTHON} tools/msa_update_main.py"
 ORIGIN_MAIN = "refs/remotes/origin/main"
+MERGE_PREFLIGHT_OPTIONS = {
+    "--check",
+    "--take-over-lineage",
+    "--allow-identical-overlap",
+    "--accept-activated-holds",
+}
 
 
 def _git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -52,7 +60,10 @@ def _primary_worktree(repo_path: Path) -> tuple[Path, Path]:
 
 def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
     if tool_name == "msa_merge":
-        return not ("--install-lineage-schema" in args and "--check" in args)
+        return not (
+            _source_check_command(args) is not None
+            or set(args) == {"--install-lineage-schema", "--check"}
+        )
     if tool_name in {"msa_delete", "msa_backup_retention"}:
         return "--execute" in args
     # Every valid promotion run can append a holdout check to the ledger.
@@ -62,7 +73,7 @@ def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
 def _source_check_command(args: Sequence[str]) -> str | None:
     """Build a read-only source preflight command only for known arguments."""
     source: str | None = None
-    allow_identical_overlap = False
+    enabled_options: set[str] = set()
     index = 0
     while index < len(args):
         argument = args[index]
@@ -78,10 +89,10 @@ def _source_check_command(args: Sequence[str]) -> str | None:
             source = argument.partition("=")[2]
             index += 1
             continue
-        if argument == "--allow-identical-overlap":
-            if allow_identical_overlap:
+        if argument in MERGE_PREFLIGHT_OPTIONS:
+            if argument in enabled_options:
                 return None
-            allow_identical_overlap = True
+            enabled_options.add(argument)
             index += 1
             continue
         if argument == "--check":
@@ -89,6 +100,8 @@ def _source_check_command(args: Sequence[str]) -> str | None:
             continue
         return None
 
+    if "--check" not in enabled_options:
+        return None
     if source is None or not source or any(not character.isprintable() for character in source):
         return None
     source_path = Path(source)
@@ -101,9 +114,66 @@ def _source_check_command(args: Sequence[str]) -> str | None:
         f"--source={source}",
         "--check",
     ]
-    if allow_identical_overlap:
-        command.append("--allow-identical-overlap")
+    command.extend(
+        option
+        for option in (
+            "--take-over-lineage",
+            "--allow-identical-overlap",
+            "--accept-activated-holds",
+        )
+        if option in enabled_options
+    )
     return f"{shlex.join(['cd', MAIN_CHECKOUT])} && {shlex.join(command)}"
+
+
+@lru_cache(maxsize=8)
+def _merge_dependency_paths(repo_root: str) -> frozenset[str]:
+    """Resolve msa_merge's local Python import closure for change checks."""
+    root = Path(repo_root)
+    roots = (root, root / "src")
+    pending = [root / "tools" / "msa_merge.py", root / "tools" / "msa_main_freshness.py"]
+    found: set[Path] = set()
+    while pending:
+        path = pending.pop().resolve()
+        if path in found or not path.is_file():
+            continue
+        found.add(path)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules.append(node.module)
+            for module in modules:
+                if not (module.startswith("tools.") or module.startswith("lottolab.")):
+                    continue
+                relative = Path(*module.split("."))
+                for base in roots:
+                    candidate = base / (str(relative) + ".py")
+                    package = base / relative / "__init__.py"
+                    if candidate.is_file():
+                        pending.append(candidate)
+                        break
+                    if package.is_file():
+                        pending.append(package)
+                        break
+    return frozenset(path.relative_to(root).as_posix() for path in found)
+
+
+def _merge_dependency_change_status(repo_path: Path) -> str:
+    dependencies = sorted(_merge_dependency_paths(str(repo_path.resolve())))
+    if not dependencies:
+        return "無法判斷"
+    result = _git(
+        ["diff", "--name-only", "HEAD", ORIGIN_MAIN, "--", *dependencies], repo_path
+    )
+    if result.returncode != 0:
+        return "無法判斷"
+    return "有變" if result.stdout.strip() else "沒變"
 
 
 def _ref_timestamp(repo_path: Path) -> str:
@@ -188,8 +258,24 @@ def check_main_freshness(
         f"(origin/main ahead by {behind} commit(s); local ahead by {ahead}). "
         f"Run: {MAIN_CHECKOUT_COMMAND}"
     )
+    source_check = _source_check_command(action_args) if tool_name == "msa_merge" else None
+    if source_check is not None and not writes:
+        dependency_status = _merge_dependency_change_status(current_worktree)
+        print(message, file=output)
+        print(
+            f"msa_merge readonly check: origin/main ahead by {behind} commit(s); "
+            f"msa_merge dependency files: {dependency_status}.",
+            file=output,
+        )
+        if dependency_status != "沒變":
+            print(
+                "This result cannot be used as an intake basis; sync the main checkout "
+                "and rerun the check.",
+                file=output,
+            )
+        return 0
     if writes and tool_name == "msa_merge":
-        source_check = _source_check_command(action_args)
+        source_check = _source_check_command([*action_args, "--check"])
         if source_check is not None:
             message += (
                 "\nAfter the update completes, rerun the read-only source preflight with: "

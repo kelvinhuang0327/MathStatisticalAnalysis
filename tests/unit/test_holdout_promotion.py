@@ -75,6 +75,22 @@ def load_cli() -> ModuleType:
     return cli
 
 
+def run_cli_without_live_version_check(
+    arguments: Sequence[str],
+) -> subprocess.CompletedProcess[str]:
+    command = (
+        "from tools import msa_promote; "
+        "msa_promote.check_official_tool_version = lambda *_args, **_kwargs: 0; "
+        "raise SystemExit(msa_promote.main())"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", command, *arguments],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
 def fresh_checkout(_tool_name: str, _args: Sequence[str] | None = None) -> int:
     """Stand in for the live origin/main check so CI merges cannot change results."""
     return 0
@@ -288,10 +304,8 @@ def test_ledger_counts_per_holdout_and_detects_tampering() -> None:
 
 
 def test_noninteractive_rejected() -> None:
-    run = subprocess.run(
+    run = run_cli_without_live_version_check(
         [
-            sys.executable,
-            str(ROOT / "tools/msa_promote.py"),
             "--strategy",
             "new",
             "--registration-date",
@@ -300,19 +314,15 @@ def test_noninteractive_rejected() -> None:
             "none",
             "--tickets",
             "none",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
     assert run.returncode == 2 and "需要互動終端" in run.stderr
 
 
 @pytest.mark.parametrize("option", ["--log", "--draws"])
 def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
-    run = subprocess.run(
+    run = run_cli_without_live_version_check(
         [
-            sys.executable,
-            str(ROOT / "tools/msa_promote.py"),
             "--strategy",
             "new",
             "--registration-date",
@@ -323,9 +333,7 @@ def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
             "none",
             option,
             "anything.jsonl",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
     assert run.returncode == 2 and "unrecognized arguments" in run.stderr
 

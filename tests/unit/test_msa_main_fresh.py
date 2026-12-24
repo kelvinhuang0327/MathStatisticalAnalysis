@@ -1001,6 +1001,8 @@ def test_new_official_write_entrypoints_fail_closed_when_version_is_unavailable(
             ["--output-json", "reference.json", "--database", "stage.sqlite3"],
             ["--help"],
         ),
+        ("msa_sync_draws", ["--official", "--execute"], ["--official"]),
+        ("msa_weekly_cycle", ["--write"], []),
         ("msa_worktree_salvage", ["prepare"], ["preview"]),
         ("msa_worktree_salvage", ["--execute", "--salvage", "manifest.json"], ["preview"]),
         (
@@ -1060,6 +1062,8 @@ def test_added_tool_entrypoints_check_before_writing_or_preparing_runtime(
     from tools import (
         msa_independent_recount,
         msa_independent_recount_reference,
+        msa_sync_draws,
+        msa_weekly_cycle,
         msa_worktree_salvage,
         msa_worktree_share_blocks,
     )
@@ -1067,6 +1071,7 @@ def test_added_tool_entrypoints_check_before_writing_or_preparing_runtime(
     modules = (
         msa_independent_recount,
         msa_independent_recount_reference,
+        msa_weekly_cycle,
         msa_worktree_salvage,
         msa_worktree_share_blocks,
     )
@@ -1111,6 +1116,11 @@ def test_added_tool_entrypoints_check_before_writing_or_preparing_runtime(
         == 2
     )
     assert msa_worktree_share_blocks._main(["--execute"]) == 2  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(msa_sync_draws, "check_official_tool_version", refuse_cli_call)
+    monkeypatch.setattr(sys, "argv", ["msa_sync_draws.py", "--official", "--execute"])
+    assert msa_sync_draws.main() == 2
+    assert msa_weekly_cycle.main(["--write"]) == 2
 
 
 def test_merge_check_blocks_before_source_preflight_and_old_behavior_reaches_it(

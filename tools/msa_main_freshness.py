@@ -80,6 +80,20 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
         "tools/msa_worktree_new.py",
         "tools/msa_main_freshness.py",
     ),
+    "msa_sync_draws": (
+        "tools/msa_sync_draws.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_weekly_cycle": (
+        "tools/msa_weekly_cycle.py",
+        "tools/msa_sync_draws.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_fetch_official_draws.py",
+        "tools/msa_forward_settle.py",
+        "tools/msa_weekly_purchase_plan.py",
+        "tools/msa_forward_weekly_report.py",
+        "tools/msa_main_freshness.py",
+    ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 
@@ -142,6 +156,10 @@ def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         return "--execute" in args or any(arg in {"prepare", "restore"} for arg in args)
     if tool_name == "msa_worktree_share_blocks":
         return "--execute" in args
+    if tool_name == "msa_sync_draws":
+        return "--execute" in args or "--apply" in args
+    if tool_name == "msa_weekly_cycle":
+        return "--write" in args
     return False
 
 

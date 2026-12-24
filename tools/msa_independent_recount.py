@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Independently recount staged replay rankings from raw tickets and draws.
 
-This module uses only the Python standard library. It reads its input database
-through SQLite's immutable read-only URI and never imports project scoring or
-ranking code. When requested, official reference rows are produced by a
-separate ``msa_independent_recount_reference.py`` process.
+The recount uses the Python standard library and reads its input database
+through SQLite's immutable read-only URI. It imports only the shared official
+tool version guard from project code, never project scoring or ranking code.
+When requested, official reference rows are produced by a separate
+``msa_independent_recount_reference.py`` process.
 """
 
 from __future__ import annotations

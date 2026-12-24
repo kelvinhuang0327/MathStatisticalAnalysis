@@ -467,9 +467,8 @@ def test_research_draw_events_stop_at_the_selection_end(case: str) -> None:
         )
     )
 
-    payload = (
-        TestClient(app).get(research_backtest_events.API_PATH + "?K=5&strategy_id=s").json()
-    )
+    client = cast(Any, TestClient(app))
+    payload = client.get(research_backtest_events.API_PATH + "?K=5&strategy_id=s").json()
 
     assert [item["target_draw"] for item in payload["draw_events"]] == visible
     assert payload["count"] == len(visible)

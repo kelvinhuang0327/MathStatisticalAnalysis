@@ -6,13 +6,19 @@ import argparse
 import json
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Generator
+from contextlib import contextmanager
 from fractions import Fraction
+from itertools import groupby
 from pathlib import Path
 from typing import Any, cast
 
 from lottolab.application import replay_official_ranking as ranking
 from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.infrastructure.persistence.project_database_paths import (
+    project_database_environment,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_official_ranking_reads import official_ranking_data
 
@@ -22,6 +28,24 @@ _WINDOW_LIMITS = {"FULL": None, "RECENT_750": 750, "RECENT_300": 300, "RECENT_50
 _DEFAULT_FIXED_EXPECTATION = ranking.BigLottoExpectations(Fraction(1, 100), Fraction(1, 50))
 
 StrategyKey = tuple[str, str]
+# (lottery type, strategy id, strategy version): the unit a take-over replaces.
+CohortKey = tuple[str, str, str]
+_OFFICIAL_DATABASE_VARIABLE = "LOTTOLAB_REPLAY_BACKFILL_DB"
+_VERDICT_LABELS = {
+    "ADDED": "新增",
+    "KEPT": "維持",
+    "LOST": "會失去",
+    "UNDETERMINED": "無法判定",
+}
+_REASON_LABELS = {
+    "TICKET_COUNT_MISMATCH": "票數不一致",
+    "MIDDLE_GAP": "中間缺期",
+    "DUPLICATE_VERSION": "版本重複",
+    "OPENING_GAP": "開頭有非暖身缺期",
+    "OFFICIAL_RANKING_EXCLUSION": "官方排行排除",
+    "NOT_READABLE": "挑選期內讀不到",
+    "WINDOW_UNDETERMINED": "窗口無法判定",
+}
 
 
 def _clear_geometry_cache() -> None:
@@ -167,12 +191,8 @@ def _gap_summary(rows: list[dict[str, Any]], cells: list[dict[str, Any]]) -> lis
     ]
 
 
-def preview_database_with_expectation(
-    database: Path,
-    fixed_expectation: ranking.BigLottoExpectations,
-    *,
-    include_recount_reference: bool = False,
-) -> dict[str, Any]:
+@contextmanager
+def _fixed_geometry(fixed_expectation: ranking.BigLottoExpectations) -> Generator[None]:
     # Exact geometry values do not affect official rank presence. Keeping this
     # fixed avoids an expensive portfolio enumeration during a preview.
     ranking.configure_exact_expectation_cache(None)
@@ -187,6 +207,20 @@ def preview_database_with_expectation(
     ranking.compute_geometry_expectations = fixed_compute
     _clear_geometry_cache()
     try:
+        yield
+    finally:
+        ranking.compute_geometry_expectations = original_compute
+        _clear_geometry_cache()
+
+
+def preview_database_with_expectation(
+    database: Path,
+    fixed_expectation: ranking.BigLottoExpectations,
+    *,
+    include_recount_reference: bool = False,
+    stage_details: dict[CohortKey, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    with _fixed_geometry(fixed_expectation):
         store = SQLiteBackfillStore(
             database,
             read_only=True,
@@ -263,6 +297,10 @@ def preview_database_with_expectation(
                     if reason is not None:
                         gaps = [{"type": reason, "position": "unknown", "count": 0, "draw_ids": []}]
                     window_summaries[window] = {"has_rank": has_rank, "gaps": gaps}
+                if stage_details is not None:
+                    stage_details[(lottery, strategy_id, strategy_version)] = _stage_detail(
+                        (strategy_id, strategy_version), targets, full_cells, window_rows
+                    )
                 strategies.append(
                     {
                         "strategy_id": strategy_id,
@@ -275,9 +313,6 @@ def preview_database_with_expectation(
         if include_recount_reference:
             result["recount_reference_rows"] = full_reference_rows
         return result
-    finally:
-        ranking.compute_geometry_expectations = original_compute
-        _clear_geometry_cache()
 
 
 def preview_database(
@@ -288,6 +323,291 @@ def preview_database(
         _DEFAULT_FIXED_EXPECTATION,
         include_recount_reference=include_recount_reference,
     )
+
+
+def _standing(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collapse one strategy version's official rows for one window."""
+    manifest = [row for row in rows if row.get("scope_status") == "MANIFEST"]
+    ranked = [row for row in manifest if type(row.get("rank")) is int and row["rank"] > 0]
+    best = max(ranked or manifest, key=lambda row: int(row.get("evaluated") or 0), default=None)
+    return {
+        "ranked": bool(ranked),
+        "rank": best["rank"] if ranked and best is not None else None,
+        "evaluated": 0 if best is None else int(best.get("evaluated") or 0),
+    }
+
+
+def _stage_reasons(
+    targets: list[dict[str, Any]], cells: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Explain from one strategy version's stored cells why it cannot be ranked."""
+    reasons: list[dict[str, Any]] = []
+    versions = {str(cell.get("execution_version")) for cell in cells}
+    run_ids = {str(cell.get("run_id")) for cell in cells}
+    if len(versions) > 1 or len(run_ids) > 1:
+        seen = Counter(str(cell.get("target_draw_id")) for cell in cells)
+        reasons.append(
+            {
+                "type": "DUPLICATE_VERSION",
+                "periods": sum(1 for count in seen.values() if count > 1),
+                "detail": f"{len(versions)} 個執行版本, {len(run_ids)} 個 run",
+            }
+        )
+    ticket_counts = Counter(
+        len(cell.get("tickets") or [])
+        for cell in cells
+        if cell.get("execution_status") == "COMPLETE"
+    )
+    if len(ticket_counts) > 1:
+        reasons.append(
+            {
+                "type": "TICKET_COUNT_MISMATCH",
+                "periods": sum(ticket_counts.values()) - max(ticket_counts.values()),
+                "detail": ", ".join(
+                    f"{size} 注 {periods} 期" for size, periods in sorted(ticket_counts.items())
+                ),
+            }
+        )
+    middle: list[str] = []
+    opening: list[str] = []
+    for run_id in sorted(run_ids):
+        by_draw = {
+            str(cell["target_draw_id"]): cell
+            for cell in cells
+            if str(cell.get("run_id")) == run_id
+        }
+        ordered = sorted(
+            (target for target in targets if str(target.get("run_id")) == run_id),
+            key=lambda target: ranking.ranking_target_sort_key(
+                str(target["target_draw_date"]), str(target["target_draw_id"])
+            ),
+        )
+        evaluating = False
+        for target in ordered:
+            draw_id = str(target["target_draw_id"])
+            gap_type = _cell_gap_type(by_draw.get(draw_id))
+            if gap_type is None:
+                evaluating = True
+            elif evaluating:
+                middle.append(draw_id)
+            elif gap_type != "NOT_ELIGIBLE":
+                opening.append(draw_id)
+    for kind, draw_ids in (("MIDDLE_GAP", middle), ("OPENING_GAP", opening)):
+        if draw_ids:
+            reasons.append(
+                {"type": kind, "periods": len(draw_ids), "detail": ",".join(draw_ids[:5])}
+            )
+    return reasons
+
+
+def _stage_detail(
+    identity: StrategyKey,
+    targets: list[dict[str, Any]],
+    cells: list[dict[str, Any]],
+    window_rows: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    strategy_cells = [
+        cell
+        for cell in cells
+        if (cell.get("strategy_id"), cell.get("strategy_version") or "") == identity
+        and cell.get("manifest_expected") is not True
+        and cell.get("scope_status") not in ("UNLINKED", "OUTSIDE_MANIFEST")
+    ]
+    matching = {
+        window: [
+            row
+            for row in window_rows[window]
+            if (row.get("strategy_id"), row.get("strategy_version") or "") == identity
+        ]
+        for window in WINDOWS
+    }
+    standings = {window: _standing(matching[window]) for window in WINDOWS}
+    reasons = _stage_reasons(targets, strategy_cells)
+    if not standings["FULL"]["ranked"] and not reasons:
+        explanations = sorted(
+            {str(row["unknown_reason"]) for row in matching["FULL"] if row.get("unknown_reason")}
+        )
+        reasons.append(
+            {
+                "type": "OFFICIAL_RANKING_EXCLUSION",
+                "periods": 0,
+                "detail": "; ".join(explanations),
+            }
+        )
+    undetermined = any(reason["type"] == "DUPLICATE_VERSION" for reason in reasons)
+    if not standings["FULL"]["ranked"] and any(
+        row.get("scope_status") == "WINDOW_UNDETERMINED" for row in matching["FULL"]
+    ):
+        undetermined = True
+        reasons.append({"type": "WINDOW_UNDETERMINED", "periods": 0, "detail": ""})
+    return {"windows": standings, "reasons": reasons, "undetermined": undetermined}
+
+
+def _stage_identities(database: Path) -> set[CohortKey]:
+    """Every strategy version the stage claims to hold; reads identities only."""
+    store = SQLiteBackfillStore(database, read_only=True)
+    with store.read_connection() as connection:
+        return {
+            (str(lottery), str(strategy_id), str(version))
+            for lottery, strategy_id, version in connection.execute(
+                "SELECT lottery_type,strategy_id,strategy_version "
+                "FROM replay_backfill_strategy_inventory"
+            )
+        }
+
+
+def _official_standings(
+    database: Path, wanted: set[CohortKey]
+) -> dict[CohortKey, dict[str, dict[str, Any]]]:
+    """What the official ranking shows today, read-only and through lineage."""
+    store = SQLiteBackfillStore(database, read_only=True, ranking_read_mode=DrawReadMode.EXPERIMENT)
+    rows_by_key: dict[CohortKey, dict[str, list[dict[str, Any]]]] = {}
+    with _fixed_geometry(_DEFAULT_FIXED_EXPECTATION):
+        for lottery in sorted({key[0] for key in wanted}):
+            names = {key[1:] for key in wanted if key[0] == lottery}
+            with store.official_ranking_snapshot(lottery, "FULL") as (targets, cells, lineage):
+                targets_by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for target in targets:
+                    targets_by_run[str(target["run_id"])].append(target)
+                # One run at a time: the official database does not fit in memory.
+                for run_id, group in groupby(cells, key=lambda cell: str(cell["run_id"])):
+                    run_cells = list(group)
+                    if not any(
+                        (cell.get("strategy_id"), cell.get("strategy_version")) in names
+                        for cell in run_cells
+                    ):
+                        continue
+                    for window in WINDOWS:
+                        selected, _ = _window_input(window, targets_by_run.get(run_id, []), [])
+                        for row in ranking.aggregate_ranking(
+                            lottery,
+                            window,
+                            selected,
+                            iter(run_cells),
+                            {},
+                            lineage_resolutions=lineage,
+                        ):
+                            key = (
+                                lottery,
+                                str(row["strategy_id"]),
+                                str(row.get("strategy_version") or ""),
+                            )
+                            if key in wanted:
+                                windows = rows_by_key.setdefault(
+                                    key, {name: [] for name in WINDOWS}
+                                )
+                                windows[window].append(
+                                    {
+                                        field: row.get(field)
+                                        for field in ("scope_status", "rank", "evaluated")
+                                    }
+                                )
+    return {
+        key: {window: _standing(rows[window]) for window in WINDOWS}
+        for key, rows in rows_by_key.items()
+    }
+
+
+def _compare_strategy(
+    key: CohortKey,
+    detail: dict[str, Any] | None,
+    official: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any]:
+    empty = {"ranked": False, "rank": None, "evaluated": 0}
+    current = official or {window: dict(empty) for window in WINDOWS}
+    if detail is None:
+        after = {window: dict(empty) for window in WINDOWS}
+        reasons: list[dict[str, Any]] = [{"type": "NOT_READABLE", "periods": 0, "detail": ""}]
+        undetermined = True
+    else:
+        after = detail["windows"]
+        reasons = detail["reasons"]
+        undetermined = detail["undetermined"]
+    lost = [
+        window
+        for window in WINDOWS
+        if current[window]["ranked"] and not after[window]["ranked"]
+    ]
+    if undetermined:
+        verdict = "UNDETERMINED"
+    elif lost:
+        verdict = "LOST"
+    elif after["FULL"]["ranked"] and not current["FULL"]["ranked"]:
+        verdict = "ADDED"
+    else:
+        verdict = "KEPT"
+    return {
+        "lottery_type": key[0],
+        "strategy_id": key[1],
+        "strategy_version": key[2],
+        "verdict": verdict,
+        "reasons": reasons,
+        "current": current["FULL"],
+        "after": after["FULL"],
+        "lost_windows": lost,
+        "in_official_database": official is not None,
+    }
+
+
+def compare_with_official(
+    databases: list[Path],
+    details: list[dict[CohortKey, dict[str, Any]]],
+    official_database: Path,
+) -> dict[str, Any]:
+    identities = [
+        _stage_identities(database) | set(detail)
+        for database, detail in zip(databases, details, strict=True)
+    ]
+    official = _official_standings(official_database, set[CohortKey]().union(*identities))
+    counts = dict.fromkeys(_VERDICT_LABELS, 0)
+    compared: list[dict[str, Any]] = []
+    for database, keys, detail in zip(databases, identities, details, strict=True):
+        strategies = [
+            _compare_strategy(key, detail.get(key), official.get(key)) for key in sorted(keys)
+        ]
+        for strategy in strategies:
+            counts[strategy["verdict"]] += 1
+        compared.append(
+            {"database": database.name, "path": str(database), "strategies": strategies}
+        )
+    return {
+        "official_database": str(official_database),
+        "counts": counts,
+        "databases": compared,
+    }
+
+
+def _render_comparison(comparison: dict[str, Any]) -> str:
+    totals = ", ".join(
+        f"{label} {comparison['counts'][verdict]}" for verdict, label in _VERDICT_LABELS.items()
+    )
+    lines = [f"和正式庫比較: {totals}"]
+    for database in comparison["databases"]:
+        lines.append(f"資料庫: {database['path']}")
+        for strategy in database["strategies"]:
+            standings = " -> ".join(
+                (f"第 {item['rank']} 名" if item["ranked"] else "無名次")
+                + f" ({item['evaluated']} 期)"
+                for item in (strategy["current"], strategy["after"])
+            )
+            reason_text = "; ".join(
+                f"{_REASON_LABELS[reason['type']]} {reason['periods']} 期"
+                + (f" [{reason['detail']}]" if reason["detail"] else "")
+                for reason in strategy["reasons"]
+            )
+            lost = (
+                f"; 失去窗口 {','.join(strategy['lost_windows'])}"
+                if strategy["lost_windows"]
+                else ""
+            )
+            identity = json.dumps(
+                [strategy["strategy_id"], strategy["strategy_version"]], ensure_ascii=False
+            )
+            lines.append(
+                f"{_VERDICT_LABELS[strategy['verdict']]} {strategy['lottery_type']} {identity}: "
+                f"{standings}" + lost + (f"; {reason_text}" if reason_text else "")
+            )
+    return "\n".join(lines)
 
 
 def _summary(results: list[dict[str, Any]]) -> tuple[int, int]:
@@ -338,24 +658,66 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="include official FULL ranking totals for independent recounts",
     )
+    parser.add_argument(
+        "--compare-official",
+        action="store_true",
+        help="compare with the registered official database (read-only); "
+        "exit 1 if any strategy would lose its rank or cannot be determined",
+    )
+    parser.add_argument(
+        "--official-database",
+        type=Path,
+        help="compare with this database instead of the registered one",
+    )
     args = parser.parse_args(argv)
     if args.expect_full_ranked is not None and args.expect_full_ranked < 0:
         parser.error("--expect-full-ranked must be non-negative")
     if args.include_recount_reference and not args.json:
         parser.error("--include-recount-reference requires --json")
 
+    comparing = args.compare_official or args.official_database is not None
     results: list[dict[str, Any]] = []
+    databases: list[Path] = []
+    details: list[dict[CohortKey, dict[str, Any]]] = []
     for raw_database in args.databases:
         database = raw_database.expanduser().resolve()
+        databases.append(database)
         try:
-            results.append(
-                preview_database(
-                    database,
-                    include_recount_reference=args.include_recount_reference,
+            if comparing:
+                detail: dict[CohortKey, dict[str, Any]] = {}
+                details.append(detail)
+                results.append(
+                    preview_database_with_expectation(
+                        database,
+                        _DEFAULT_FIXED_EXPECTATION,
+                        include_recount_reference=args.include_recount_reference,
+                        stage_details=detail,
+                    )
                 )
-            )
+            else:
+                results.append(
+                    preview_database(
+                        database,
+                        include_recount_reference=args.include_recount_reference,
+                    )
+                )
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             print(f"讀取失敗: {database.name} ({type(exc).__name__})", file=sys.stderr)
+            return 2
+    comparison: dict[str, Any] | None = None
+    if comparing:
+        try:
+            official_database: Path | None = args.official_database
+            if official_database is None:
+                registered = project_database_environment({}).get(_OFFICIAL_DATABASE_VARIABLE)
+                if not registered:
+                    raise ValueError("no official database is registered")
+                official_database = Path(registered)
+            comparison = compare_with_official(
+                databases, details, official_database.expanduser().resolve()
+            )
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            print(f"無法和正式庫比較 ({type(exc).__name__}): 無法判定", file=sys.stderr)
             return 2
     ranked, total = _summary(results)
     assertion_passed = args.expect_full_ranked is None or ranked == args.expect_full_ranked
@@ -365,10 +727,17 @@ def main(argv: list[str] | None = None) -> int:
             "databases": results,
             "assertion_passed": assertion_passed,
         }
+        if comparison is not None:
+            payload["comparison"] = comparison
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     else:
         print(_render_text(results, ranked, total))
-    return 0 if assertion_passed else 1
+        if comparison is not None:
+            print(_render_comparison(comparison))
+    unsafe = comparison is not None and (
+        comparison["counts"]["LOST"] + comparison["counts"]["UNDETERMINED"] > 0
+    )
+    return 0 if assertion_passed and not unsafe else 1
 
 
 if __name__ == "__main__":

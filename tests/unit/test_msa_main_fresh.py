@@ -270,6 +270,7 @@ def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
     (primary / "tools" / "msa_merge.py").write_text(
         "from tools.helper import check\n", encoding="utf-8"
     )
+    (primary / "tools" / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
     (primary / "tools" / "helper.py").write_text("def check(): ...\n", encoding="utf-8")
     git("add", ".", cwd=primary)
     git(
@@ -295,6 +296,43 @@ def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
     assert "msa_merge dependency files: 沒變" in captured.out
     assert "cannot be used as an intake basis" not in captured.out
     assert "refusing write" not in captured.err
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "syntax"])
+def test_dependency_scan_failure_is_reported_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    (tmp_path / "tools").mkdir()
+    merge_path = tmp_path / "tools" / "msa_merge.py"
+    (tmp_path / "tools" / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
+    merge_path.write_text("pass\n", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def read_text(path: Path, *args: object, **kwargs: object) -> str:
+        if path == merge_path:
+            if failure == "unreadable":
+                raise OSError("unreadable test dependency")
+            return "def broken(:\n"
+        return original_read_text(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert msa_main_freshness.merge_dependency_change_status(tmp_path) == "無法判斷"
+
+
+def test_dependency_git_failure_is_reported_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "msa_merge.py").write_text("pass\n", encoding="utf-8")
+    (tools / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
+    def failed_git(
+        _args: Sequence[str], _cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 1, "", "git failed")
+
+    monkeypatch.setattr(msa_main_freshness, "_git", failed_git)
+    assert msa_main_freshness.merge_dependency_change_status(tmp_path) == "無法判斷"
 
 
 @pytest.mark.parametrize(

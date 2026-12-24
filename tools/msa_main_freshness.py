@@ -127,21 +127,27 @@ def _source_check_command(args: Sequence[str]) -> str | None:
 
 
 @lru_cache(maxsize=8)
-def _merge_dependency_paths(repo_root: str) -> frozenset[str]:
+def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
     """Resolve msa_merge's local Python import closure for change checks."""
     root = Path(repo_root)
     roots = (root, root / "src")
     pending = [root / "tools" / "msa_merge.py", root / "tools" / "msa_main_freshness.py"]
     found: set[Path] = set()
     while pending:
-        path = pending.pop().resolve()
-        if path in found or not path.is_file():
+        unresolved = pending.pop()
+        try:
+            path = unresolved.resolve(strict=True)
+            if not path.is_file():
+                return None
+        except OSError:
+            return None
+        if path in found:
             continue
         found.add(path)
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError):
-            continue
+            return None
         for node in ast.walk(tree):
             modules: list[str] = []
             if isinstance(node, ast.Import):
@@ -152,22 +158,44 @@ def _merge_dependency_paths(repo_root: str) -> frozenset[str]:
                 if not (module.startswith("tools.") or module.startswith("lottolab.")):
                     continue
                 relative = Path(*module.split("."))
+                resolved = False
                 for base in roots:
                     candidate = base / (str(relative) + ".py")
                     package = base / relative / "__init__.py"
-                    if candidate.is_file():
-                        pending.append(candidate)
-                        break
-                    if package.is_file():
-                        pending.append(package)
-                        break
+                    try:
+                        if candidate.is_file():
+                            pending.append(candidate)
+                            resolved = True
+                            break
+                        if package.is_file():
+                            pending.append(package)
+                            resolved = True
+                            break
+                        if (base / relative).is_dir() and isinstance(node, ast.ImportFrom):
+                            submodules = [
+                                base / relative / f"{alias.name}.py"
+                                for alias in node.names
+                                if alias.name != "*"
+                            ]
+                            existing = [
+                                module_path for module_path in submodules if module_path.is_file()
+                            ]
+                            if existing:
+                                pending.extend(existing)
+                                resolved = True
+                                break
+                    except OSError:
+                        return None
+                if not resolved:
+                    return None
     return frozenset(path.relative_to(root).as_posix() for path in found)
 
 
-def _merge_dependency_change_status(repo_path: Path) -> str:
-    dependencies = sorted(_merge_dependency_paths(str(repo_path.resolve())))
-    if not dependencies:
+def merge_dependency_change_status(repo_path: Path) -> str:
+    dependency_paths = _merge_dependency_paths(str(repo_path.resolve()))
+    if not dependency_paths:
         return "無法判斷"
+    dependencies = sorted(dependency_paths)
     result = _git(
         ["diff", "--name-only", "HEAD", ORIGIN_MAIN, "--", *dependencies], repo_path
     )
@@ -260,7 +288,7 @@ def check_main_freshness(
     )
     source_check = _source_check_command(action_args) if tool_name == "msa_merge" else None
     if source_check is not None and not writes:
-        dependency_status = _merge_dependency_change_status(current_worktree)
+        dependency_status = merge_dependency_change_status(current_worktree)
         print(message, file=output)
         print(
             f"msa_merge readonly check: origin/main ahead by {behind} commit(s); "

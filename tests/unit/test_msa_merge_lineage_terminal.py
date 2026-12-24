@@ -1079,7 +1079,9 @@ def test_mismatched_retirement_edge_is_refused() -> None:
         connection.close()
 
 
-def _seed_existing_ab_chain(connection: sqlite3.Connection, evidence: Path) -> None:
+def _seed_existing_ab_chain(
+    connection: sqlite3.Connection, evidence: Path, *, tip_draw: str = "115000001"
+) -> None:
     _seed_run(
         connection,
         run_id="run-a",
@@ -1091,6 +1093,7 @@ def _seed_existing_ab_chain(connection: sqlite3.Connection, evidence: Path) -> N
         run_id="run-b",
         created_at="2026-02-01T00:00:00Z",
         execution_version="exec-b",
+        targets=(tip_draw,),
     )
     connection.commit()
     connection.execute("BEGIN IMMEDIATE")
@@ -1111,7 +1114,8 @@ def test_leading_warmup_version_requires_opt_in_and_advances_when_enabled(
         _seed_existing_ab_chain(connection, evidence)
         total = warmup_count + complete_count
         statuses = ("NOT_ELIGIBLE",) * warmup_count + ("COMPLETE",) * complete_count
-        targets = tuple(str(110000001 + i) for i in range(total))
+        # The last target is the draw the chain tip evaluates.
+        targets = (*(str(110000001 + i) for i in range(total - 1)), "115000001")
         _seed_run(
             connection,
             run_id="run-c",
@@ -1526,7 +1530,8 @@ def test_terminal_joint_warmup_independent_roster_p5wx1_matrix(
     connection = _connection()
     evidence = tmp_path / f"p5wx1-{case}-{allow_leading_warmup}-{use_full_roster}"
     try:
-        _seed_existing_ab_chain(connection, evidence)
+        # The tip evaluates a draw that survives a one-draw warm-up in the new run.
+        _seed_existing_ab_chain(connection, evidence, tip_draw="115000002")
         before_resolution = next(
             item
             for item in resolve_execution_lineage_groups(connection)
@@ -1844,5 +1849,133 @@ def test_terminal_joint_warmup_independent_roster_p5wx1_invalid_contracts(
             COHORT,
         ).fetchall()
         assert after_lineage_rows == before_lineage_rows
+    finally:
+        connection.close()
+
+
+def _seed_window(
+    connection: sqlite3.Connection,
+    execution_version: str,
+    created_at: str,
+    draws: Sequence[int],
+    *,
+    strategy_id: str = "multi",
+    warmup: int = 0,
+) -> None:
+    run_id = f"run-{execution_version}-{strategy_id}"
+    _seed_run(
+        connection,
+        run_id=run_id,
+        created_at=created_at,
+        execution_version=execution_version,
+        strategy_id=strategy_id,
+        statuses=["NOT_ELIGIBLE"] * warmup + ["COMPLETE"] * (len(draws) - warmup),
+        targets=[str(115000000 + draw) for draw in draws],
+    )
+    if warmup:
+        _seed_trusted_warmup_reason(connection, run_id)
+
+
+def _activate(connection: sqlite3.Connection, execution_version: str, strategy_id: str) -> None:
+    connection.commit()
+    connection.execute("BEGIN IMMEDIATE")
+    record_execution_lineage_decision(
+        connection,
+        ExecutionLineageDecision(
+            decision_id=f"activate-{execution_version}-{strategy_id}",
+            decision_type="ACTIVATE",
+            lottery_type="DAILY_539",
+            strategy_id=strategy_id,
+            strategy_version="v1",
+            execution_version=execution_version,
+            replacement_execution_version=None,
+            decision_actor="test-owner",
+            decision_basis="test chain root",
+            source_locator="test",
+            source_sha256="0" * 64,
+            source_timestamp="2026-01-01T00:00:00Z",
+        ),
+    )
+    connection.commit()
+
+
+@pytest.mark.parametrize(
+    ("draws", "warmup", "blocked"),
+    [
+        ((2,), 0, "current=2,new=1,missing=1"),
+        ((1, 3), 0, "current=2,new=2,missing=1"),
+        ((2, 3), 0, None),
+        ((1, 2, 3, 4), 1, None),
+        ((1, 2, 3), 0, None),
+    ],
+    ids=["shorter", "same-count-other-draws", "same-draws", "longer", "other-warmup"],
+)
+def test_existing_chain_advances_only_when_every_evaluated_draw_is_kept(
+    tmp_path: Path, draws: tuple[int, ...], warmup: int, blocked: str | None
+) -> None:
+    connection = _connection()
+    try:
+        # The chain tip names draws 1 to 3 and evaluates 2 and 3 after one warm-up draw.
+        _seed_window(connection, "tip", "2026-01-01T00:00:00Z", (1, 2, 3), warmup=1)
+        _activate(connection, "tip", "multi")
+        _seed_window(connection, "later", "2026-02-01T00:00:00Z", draws, warmup=warmup)
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection, tmp_path / "evidence", allow_leading_warmup=True
+        )
+
+        if blocked is None:
+            assert not plan.skipped
+            assert [item.superseded_terminal for item in plan.candidates] == ["tip"]
+        else:
+            assert not plan.candidates
+            assert [item.reason for item in plan.skipped] == [
+                f"SHORTER_EVALUATION_WINDOW({blocked})"
+            ]
+    finally:
+        connection.close()
+
+
+def test_blocked_cohort_writes_nothing_while_others_advance(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        for strategy_id, later in (("blocked", (1,)), ("grown", (1, 2, 3))):
+            _seed_window(connection, "tip", "2026-01-01T00:00:00Z", (1, 2), strategy_id=strategy_id)
+            _activate(connection, "tip", strategy_id)
+            _seed_window(
+                connection, "later", "2026-02-01T00:00:00Z", later, strategy_id=strategy_id
+            )
+        connection.commit()
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_terminal_evidence_chains(
+            connection, tmp_path / "evidence", decision_actor="test-owner"
+        )
+        connection.commit()
+
+        assert [item.cohort_key[1] for item in recorded.candidates] == ["grown"]
+        assert [(item.cohort_key[1], item.reason) for item in recorded.skipped] == [
+            ("blocked", "SHORTER_EVALUATION_WINDOW(current=2,new=1,missing=1)")
+        ]
+        assert connection.execute(
+            "SELECT COUNT(*) FROM replay_backfill_execution_lineage WHERE strategy_id='blocked'"
+        ).fetchone() == (1,)
+    finally:
+        connection.close()
+
+
+def test_undecided_cohort_still_activates_a_shorter_newest_version(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_window(connection, "full", "2026-01-01T00:00:00Z", (1, 2, 3))
+        _seed_window(connection, "short", "2026-02-01T00:00:00Z", (3,))
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(connection, tmp_path / "evidence")
+
+        assert not plan.skipped
+        assert [
+            (item.activate_terminal, item.effective_execution_version) for item in plan.candidates
+        ] == [(True, "short")]
     finally:
         connection.close()

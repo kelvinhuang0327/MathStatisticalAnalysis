@@ -146,11 +146,14 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
     assert layout_win_probability("BIG_LOTTO", 55).best_known is None
     assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
-    no_bound = layout_win_probability("DAILY_539", 21)
-    assert no_bound.best_known is None
-    assert no_bound.ceiling is None
-    assert no_bound.ceiling_kind is None
-    assert no_bound.gap is None
+    for ticket_count in range(21, 25):
+        for lottery in ("DAILY_539", "POWER_LOTTO"):
+            available = layout_win_probability(lottery, ticket_count)
+            assert available.best_known is not None
+            assert available.best_known_source is not None
+            assert available.ceiling is None
+            assert available.ceiling_kind is None
+            assert available.gap is None
 
     neither = layout_win_probability("POWER_LOTTO", 100)
     assert (neither.best_known, neither.ceiling, neither.gap) == (None, None, None)

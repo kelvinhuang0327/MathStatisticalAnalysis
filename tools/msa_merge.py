@@ -34,10 +34,10 @@ from typing import Any, Literal, NamedTuple, cast
 from fastapi.routing import APIRoute
 
 if __package__:
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -3403,6 +3403,9 @@ def _merge_and_activate_single_version_cohorts(
 
 
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")

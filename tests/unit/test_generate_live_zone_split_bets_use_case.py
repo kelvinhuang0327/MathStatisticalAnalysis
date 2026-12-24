@@ -520,4 +520,7 @@ def test_production_catalog_has_exact_online_strategies_in_append_order() -> Non
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
     ]

@@ -31,6 +31,7 @@ from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 
 POWER_SPECS = (
     *WAVE1_STRATEGIES,
@@ -39,6 +40,7 @@ POWER_SPECS = (
     *WAVE4_STRATEGIES,
     *WAVE5_STRATEGIES,
     *WAVE6_STRATEGIES,
+    *GSV2_POWER_STRATEGIES,
 )
 
 

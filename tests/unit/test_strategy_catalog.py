@@ -180,9 +180,9 @@ def test_production_catalog_invariants() -> None:
 def test_catalog_preserves_approved_strategy_append_order() -> None:
     catalog = production_catalog()
     ids = [descriptor.strategy_id for descriptor in catalog]
-    assert len(catalog) == 143
-    assert len(ids) == 143
-    assert len(set(ids)) == 143
+    assert len(catalog) == 146
+    assert len(ids) == 146
+    assert len(set(ids)) == 146
     assert ids == [
         "biglotto_social_wisdom_anti_popularity",
         "biglotto_zone_split_3bet_bet1",
@@ -327,6 +327,9 @@ def test_catalog_preserves_approved_strategy_append_order() -> None:
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
     ]
     online_ids = {
         descriptor.strategy_id

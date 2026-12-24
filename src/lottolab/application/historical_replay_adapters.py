@@ -460,11 +460,11 @@ def t539_replay_bindings(
     """Return bindings for the existing sealed T539 adapter families.
 
     The list is assembled from the target-native DAILY_539 adapters already in
-    the repository: fifteen direct identities, nine Batch15 identities,
-    38 portable BIG_LOTTO families, and separately identified source-parity
-    successors. No strategy is synthesized when an identity is absent.
-    Seeded families retain their explicit stochastic classification; callers
-    may provide an audited behavior map for a pinned source configuration.
+    the repository: fifteen direct identities, nine Batch15 identities, and
+    the 38 portable BIG_LOTTO families.  No strategy is synthesized when an
+    identity is absent.  Seeded families retain their explicit stochastic
+    classification; callers may provide an audited behavior map for a pinned
+    source configuration.
     """
 
     from lottolab.strategies.adapters.daily539_acb_markov_midfreq import (
@@ -499,10 +499,6 @@ def t539_replay_bindings(
         Daily539Markov1BetAdapter,
         Daily539Orthogonal3BetAdapter,
     )
-    from lottolab.strategies.adapters.daily539_source_parity_zone import (
-        Daily539SourceParityAutoAdapter,
-        Daily539SourceParityZoneAdapter,
-    )
     from lottolab.strategies.adapters.daily539_wave1 import Daily539MarkovColdAdapter
     from lottolab.strategies.adapters.daily539_zone_gap import Daily539ZoneGap3BetAdapter
 
@@ -522,8 +518,6 @@ def t539_replay_bindings(
         Daily539P0bFourierColdFmidAdapter(),
         Daily539P0cFourierColdX2Adapter(),
         Daily539ZoneGap3BetAdapter(),
-        Daily539SourceParityAutoAdapter(),
-        Daily539SourceParityZoneAdapter(),
         *(adapter() for adapter in DAILY539_BATCH15_ADAPTERS),
         *(Daily539BigLottoPortableAdapter(spec) for spec in DAILY539_BIGLOTTO_PORTABLE_SPECS),
     ]

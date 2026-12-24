@@ -6,8 +6,10 @@ import random
 
 import pytest
 
-from lottolab.application.historical_replay_adapters import t539_replay_bindings
-from lottolab.application.other_lottery_layout_replay import t539_layout_bindings
+from lottolab.application.t539_source_parity_registration import (
+    t539_source_parity_bindings,
+    t539_source_parity_layout_bindings,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import CausalDrawRow
 from lottolab.strategies.adapters.daily539_biglotto_portable import (
@@ -24,7 +26,7 @@ from lottolab.strategies.adapters.daily539_source_parity_zone import (
 
 def _history(seed: int, *, cross_era: bool, count: int = 120) -> tuple[CausalDrawRow, ...]:
     rng = random.Random(seed)
-    rows = []
+    rows: list[CausalDrawRow] = []
     for index in range(count):
         if cross_era:
             draw = f"99{index + 1:06d}" if index < 60 else f"100{index - 59:06d}"
@@ -86,8 +88,11 @@ def test_repair_has_distinct_identity_and_registered_layout() -> None:
     assert fixed.get_bets(history, LotteryType.DAILY_539) != old.get_bets(
         history, LotteryType.DAILY_539
     )
-    assert t539_replay_bindings(strategy_ids=[STRATEGY_ID])[0].strategy.native_ticket_count == 5
-    layouts = {binding.strategy.strategy_id: binding for binding in t539_layout_bindings()}
+    parents = {binding.strategy.strategy_id: binding for binding in t539_source_parity_bindings()}
+    assert parents[STRATEGY_ID].strategy.native_ticket_count == 5
+    layouts = {
+        binding.strategy.strategy_id: binding for binding in t539_source_parity_layout_bindings()
+    }
     assert layouts[f"{STRATEGY_ID}_layout"].strategy.native_ticket_count == 5
     assert layouts[f"{AUTO_STRATEGY_ID}_layout"].strategy.native_ticket_count == 25
 
@@ -124,5 +129,8 @@ def test_auto_optimizer_source_portfolio_with_equal_dates() -> None:
     )
     history = _history(23, cross_era=False, count=250)
     assert Daily539SourceParityAutoAdapter().get_bets(history, LotteryType.DAILY_539) == expected
-    auto_binding = t539_replay_bindings(strategy_ids=[AUTO_STRATEGY_ID])[0]
+    auto_binding = next(
+        binding for binding in t539_source_parity_bindings()
+        if binding.strategy.strategy_id == AUTO_STRATEGY_ID
+    )
     assert auto_binding.strategy.native_ticket_count == 25

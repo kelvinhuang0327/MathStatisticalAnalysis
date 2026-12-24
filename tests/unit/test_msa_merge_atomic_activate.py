@@ -397,6 +397,7 @@ def test_atomic_preview_uses_apfs_clone_path_without_memory_database(
     target.chmod(0o444)
     clone_paths: list[Path] = []
     memory_connections: list[object] = []
+    preview_journal_modes: list[str] = []
     original_clone = merge_module._clonefile
     original_connect = sqlite3.connect
 
@@ -404,9 +405,18 @@ def test_atomic_preview_uses_apfs_clone_path_without_memory_database(
         clone_paths.append(destination)
         original_clone(source_path, destination)
 
+    class TrackingConnection(sqlite3.Connection):
+        def execute(self, sql: str, *execute_args: Any) -> sqlite3.Cursor:
+            result = super().execute(sql, *execute_args)
+            if sql.strip().upper() == "PRAGMA JOURNAL_MODE=OFF":
+                preview_journal_modes.append(str(result.fetchone()[0]))
+            return result
+
     def track_connect(database: str | Path, *args: Any, **kwargs: Any) -> sqlite3.Connection:
         if database == ":memory:":
             memory_connections.append(database)
+        if ".atomic-preview-" in str(database):
+            kwargs["factory"] = TrackingConnection
         return original_connect(database, *args, **kwargs)
 
     monkeypatch.setattr(merge_module, "_clonefile", track_clone)
@@ -415,6 +425,7 @@ def test_atomic_preview_uses_apfs_clone_path_without_memory_database(
     assert merge_module.main(["--source", str(source), FLAG, "--clone-target", str(target)]) == 0
 
     assert not memory_connections
+    assert preview_journal_modes == ["off"]
     assert len(clone_paths) == 1
     assert clone_paths[0].parent == target.parent
     assert not clone_paths[0].exists()

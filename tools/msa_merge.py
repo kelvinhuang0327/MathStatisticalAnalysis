@@ -3062,6 +3062,10 @@ def _preview_atomic_import(
             closing(_readonly(source)) as stage,
             closing(sqlite3.connect(preview_path)) as preview,
         ):
+            # This clone is disposable and is always removed in the finally
+            # block. A rollback journal would duplicate changed pages during
+            # the simulation without protecting any durable data.
+            preview.execute("PRAGMA journal_mode=OFF")
             preview.execute("PRAGMA foreign_keys=ON")
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")

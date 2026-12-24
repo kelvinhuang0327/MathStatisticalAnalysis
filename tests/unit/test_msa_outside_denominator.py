@@ -249,4 +249,4 @@ def test_only_classified_random_controls_skip_the_period_lookup(
     monkeypatch.setattr(report, "_database_periods", fake_periods)
     result, _ = report.build([], database=tmp_path / "unused.sqlite3")
     assert queried == ["method_random_split"]
-    assert result["scope"]["random_control_period_lookup"] == "對照組，未查 1 個"
+    assert result["scope"]["random_control_period_lookup"] == "對照組，未查 1 個"  # noqa: RUF001

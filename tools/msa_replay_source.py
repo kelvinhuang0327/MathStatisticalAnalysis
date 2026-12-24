@@ -27,6 +27,7 @@ from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_has
 from lottolab.infrastructure.persistence.draw_schema import (
     LocalDataError,
     LocalDataPaths,
+    SchemaMigrationError,
     initialize_schema,
     open_database,
 )
@@ -281,7 +282,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "make":
             return make(args.source, args.output_root, tuple(args.lottery or LOTTERIES))
         return verify(args.database)
-    except (OSError, sqlite3.Error, LocalDataError, ReplaySourceError, ValueError) as exc:
+    except (
+        OSError, sqlite3.Error, LocalDataError, SchemaMigrationError, ReplaySourceError, ValueError
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

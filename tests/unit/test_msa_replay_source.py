@@ -202,3 +202,13 @@ def test_make_reuses_identical_output_and_verify_tracks_the_manifest(
         connection.execute("UPDATE draws SET source_reference='edited'")
     with pytest.raises(replay_source.ReplaySourceError, match="changed since make"):
         replay_source.verify(output)
+
+
+def test_cli_reports_incompatible_schema_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _database(tmp_path / "source")
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP INDEX idx_draws_history")
+    assert replay_source.main(["verify", str(path)]) == 2
+    assert capsys.readouterr().err.startswith("error: database schema")

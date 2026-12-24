@@ -988,6 +988,131 @@ def test_new_official_write_entrypoints_fail_closed_when_version_is_unavailable(
     )
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "write_args", "readonly_args"),
+    [
+        (
+            "msa_independent_recount",
+            ["--output-dir", "report", "--reference-snapshot", "reference.json"],
+            ["--help"],
+        ),
+        (
+            "msa_independent_recount_reference",
+            ["--output-json", "reference.json", "--database", "stage.sqlite3"],
+            ["--help"],
+        ),
+        ("msa_worktree_salvage", ["prepare"], ["preview"]),
+        ("msa_worktree_salvage", ["--execute", "--salvage", "manifest.json"], ["preview"]),
+        (
+            "msa_worktree_salvage",
+            ["restore", "--salvage", "manifest", "--to", "target"],
+            ["preview"],
+        ),
+        ("msa_worktree_share_blocks", ["--execute"], []),
+    ],
+)
+@pytest.mark.parametrize("failure", ["git", "timeout"])
+def test_added_tool_writes_fail_closed_and_readonly_actions_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tool_name: str,
+    write_args: list[str],
+    readonly_args: list[str],
+    failure: str,
+) -> None:
+    def fail_git(
+        args: Sequence[str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(["git", *args], 0.35)
+        raise OSError("synthetic git failure")
+
+    monkeypatch.setattr(msa_main_freshness, "_version_git", fail_git)
+    tool_path = tmp_path / "linked" / "tools" / f"{tool_name}.py"
+    main_checkout = tmp_path / "main-checkout"
+
+    write_result = msa_main_freshness.check_official_tool_version(
+        tool_name,
+        write_args,
+        tool_path=tool_path,
+        main_checkout=main_checkout,
+    )
+    write_output = capsys.readouterr()
+    readonly_result = msa_main_freshness.check_official_tool_version(
+        tool_name,
+        readonly_args,
+        tool_path=tool_path,
+        main_checkout=main_checkout,
+    )
+    readonly_output = capsys.readouterr()
+
+    assert write_result == 2
+    assert "Refusing write" in write_output.err
+    assert readonly_result == 0
+    assert "Continuing read-only action" in readonly_output.out
+    assert readonly_output.err == ""
+
+
+def test_added_tool_entrypoints_check_before_writing_or_preparing_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import (
+        msa_independent_recount,
+        msa_independent_recount_reference,
+        msa_worktree_salvage,
+        msa_worktree_share_blocks,
+    )
+
+    modules = (
+        msa_independent_recount,
+        msa_independent_recount_reference,
+        msa_worktree_salvage,
+        msa_worktree_share_blocks,
+    )
+    for module in modules:
+        monkeypatch.setattr(
+            module.msa_main_freshness,
+            "check_official_tool_version",
+            refuse_cli_call,
+        )
+
+    output_dir = tmp_path / "recount-output"
+    assert (
+        msa_independent_recount.main(
+            [
+                "--database",
+                str(tmp_path / "stage.sqlite3"),
+                "--output-dir",
+                str(output_dir),
+                "--reference-snapshot",
+                str(tmp_path / "reference.json"),
+            ]
+        )
+        == 2
+    )
+    assert not output_dir.exists()
+    assert (
+        msa_independent_recount_reference.main(
+            [
+                "--database",
+                str(tmp_path / "stage.sqlite3"),
+                "--output-json",
+                str(tmp_path / "reference.json"),
+            ]
+        )
+        == 2
+    )
+    assert not (tmp_path / "reference.json").exists()
+    assert (
+        msa_worktree_salvage.main(
+            ["--execute", "--salvage", str(tmp_path / "manifest.json")]
+        )
+        == 2
+    )
+    assert msa_worktree_share_blocks._main(["--execute"]) == 2  # pyright: ignore[reportPrivateUsage]
+
+
 def test_merge_check_blocks_before_source_preflight_and_old_behavior_reaches_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

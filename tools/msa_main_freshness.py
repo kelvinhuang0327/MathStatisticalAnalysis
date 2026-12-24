@@ -57,6 +57,29 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
         "tools/msa_main_freshness.py",
         "tools/msa_space_snapshot.py",
     ),
+    "msa_independent_recount": (
+        "tools/msa_independent_recount.py",
+        "tools/msa_independent_recount_reference.py",
+        "tools/msa_stage_rank_preview.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_independent_recount_reference": (
+        "tools/msa_independent_recount_reference.py",
+        "tools/msa_stage_rank_preview.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_worktree_salvage": (
+        "tools/msa_worktree_salvage.py",
+        "tools/msa_delete.py",
+        "tools/msa_stale_clones.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_worktree_share_blocks": (
+        "tools/msa_worktree_share_blocks.py",
+        "tools/msa_delete.py",
+        "tools/msa_worktree_new.py",
+        "tools/msa_main_freshness.py",
+    ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 
@@ -111,6 +134,14 @@ def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         return "--print-outcome-hash" not in args and all(
             _has_option(args, option) for option in required
         )
+    if tool_name == "msa_independent_recount":
+        return _has_option(args, "--output-dir")
+    if tool_name == "msa_independent_recount_reference":
+        return _has_option(args, "--output-json")
+    if tool_name == "msa_worktree_salvage":
+        return "--execute" in args or any(arg in {"prepare", "restore"} for arg in args)
+    if tool_name == "msa_worktree_share_blocks":
+        return "--execute" in args
     return False
 
 

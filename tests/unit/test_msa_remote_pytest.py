@@ -245,6 +245,12 @@ def test_aggregates_launcher_counts_and_requires_exact_total() -> None:
     }
 
 
+def test_successful_workflow_requires_complete_collected_counts() -> None:
+    assert remote.workflow_exit_code(0, {"counts_complete": False}) == remote.EXIT_WORKFLOW
+    assert remote.workflow_exit_code(0, {"counts_complete": True}) == 0
+    assert remote.workflow_exit_code(1, {"counts_complete": False}) == 1
+
+
 def test_failure_probe_is_not_defined_in_normal_test_collection() -> None:
     assert os.environ.get("MSA_REMOTE_FAILURE_PROBE") != "1"
     assert "test_remote_failure_probe" not in globals()

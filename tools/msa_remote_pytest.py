@@ -763,6 +763,14 @@ def aggregate_counts(output: str) -> dict[str, Any]:
     }
 
 
+def workflow_exit_code(pytest_exit_code: int, counts: Mapping[str, Any]) -> int:
+    """Fail a successful pytest run when its collected outcome counts are incomplete."""
+
+    if pytest_exit_code != 0:
+        return pytest_exit_code
+    return 0 if counts.get("counts_complete") is True else EXIT_WORKFLOW
+
+
 def _summary_markdown(summary: Mapping[str, Any], commit: str, total_seconds: float) -> str:
     return (
         "### Remote focused pytest\n\n"
@@ -846,7 +854,7 @@ def workflow_main() -> int:
                 stream.write(_summary_markdown(summary, commit, total_seconds))
         except OSError as exc:
             print(f"warning: could not write GitHub step summary: {exc}", file=sys.stderr)
-    return result.returncode
+    return workflow_exit_code(result.returncode, counts)
 
 
 def main(arguments: Sequence[str] | None = None) -> int:

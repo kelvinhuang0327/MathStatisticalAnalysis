@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -50,55 +51,209 @@ def database_identity(database: Path) -> DatabaseIdentity:
     )
 
 
-def ranking_program_digest(project_root: Path, *, manifest_path: Path | None = None) -> str:
-    """Hash ranking, strategy, registry, and configuration inputs on every request."""
-    explicit = (
-        "src/lottolab/interfaces/api/replay_backfill.py",
-        "src/lottolab/infrastructure/persistence/official_ranking_result_cache.py",
-        "src/lottolab/infrastructure/persistence/replay_backfill_store.py",
-        "src/lottolab/infrastructure/persistence/replay_official_ranking_reads.py",
-        "src/lottolab/infrastructure/persistence/project_database_paths.py",
-        "src/lottolab/application/replay_official_ranking.py",
-        "src/lottolab/application/ranking_family_verdict.py",
-        "src/lottolab/application/win_rate_multiple_comparison.py",
-        "src/lottolab/application/replay_strategy_inventory.py",
-        "src/lottolab/domain/draws.py",
-        "src/lottolab/domain/historical_replay.py",
-        "src/lottolab/domain/replay_strategy_inventory.py",
-        "src/lottolab/strategies/catalog.py",
+class _ImportExpansionError(RuntimeError):
+    pass
+
+
+def _files_under(directory: Path) -> tuple[Path, ...]:
+    if not directory.exists():
+        return ()
+    if directory.is_symlink():
+        raise _ImportExpansionError(f"source data directory is a symlink: {directory}")
+    files: list[Path] = []
+    for path in directory.rglob("*"):
+        if path.is_symlink() and path.is_dir():
+            raise _ImportExpansionError(f"source data directory contains a symlink: {path}")
+        if path.is_file():
+            files.append(path)
+    return tuple(files)
+
+
+def _module_paths(package_root: Path, module_name: str) -> tuple[Path, ...]:
+    if module_name != "lottolab" and not module_name.startswith("lottolab."):
+        return ()
+    parts = module_name.split(".")[1:]
+    base = package_root.joinpath(*parts)
+    if parts:
+        candidates = (base.with_suffix(".py"), base / "__init__.py")
+    else:
+        candidates = (base / "__init__.py",)
+    return tuple(path for path in candidates if path.is_file())
+
+
+def _module_name_for_path(package_root: Path, path: Path) -> str:
+    relative = path.relative_to(package_root)
+    if relative.name == "__init__.py":
+        parts = relative.parent.parts
+    else:
+        parts = (*relative.parent.parts, relative.stem)
+    return ".".join(("lottolab", *parts))
+
+
+def _queue_module(package_root: Path, module_name: str, pending: list[tuple[str, Path]]) -> None:
+    if not module_name or (module_name != "lottolab" and not module_name.startswith("lottolab.")):
+        return
+    parts = module_name.split(".")
+    for length in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:length])
+        candidates = _module_paths(package_root, prefix)
+        if length == len(parts) and not candidates:
+            raise _ImportExpansionError(f"cannot resolve imported module {module_name}")
+        pending.extend((prefix, path) for path in candidates)
+
+
+def _imported_lottolab_modules(
+    tree: ast.Module, module_name: str, source_path: Path, package_root: Path
+) -> tuple[str, ...]:
+    imported: list[str] = []
+    if source_path.name == "__init__.py":
+        current_package = module_name.split(".")
+    else:
+        current_package = module_name.split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(
+                alias.name
+                for alias in node.names
+                if alias.name == "lottolab" or alias.name.startswith("lottolab.")
+            )
+            continue
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        base = node.module or ""
+        if node.level:
+            if node.level > len(current_package):
+                raise _ImportExpansionError(f"invalid relative import in {source_path}")
+            prefix = current_package[: len(current_package) - node.level + 1]
+            base_parts = [*prefix, *([*base.split(".")] if base else [])]
+            base = ".".join(base_parts)
+        if base != "lottolab" and not base.startswith("lottolab."):
+            continue
+        imported.append(base)
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            child = f"{base}.{alias.name}"
+            if _module_paths(package_root, child):
+                imported.append(child)
+    return tuple(imported)
+
+
+def _expanded_ranking_sources(project_root: Path, strategy_files: tuple[Path, ...]) -> set[Path]:
+    package_root = project_root / "src" / "lottolab"
+    entry = package_root / "interfaces" / "api" / "replay_backfill.py"
+    if not package_root.is_dir() or not entry.is_file():
+        raise _ImportExpansionError("ranking entry point is unavailable")
+    pending = [(_module_name_for_path(package_root, entry), entry)]
+    pending.extend(
+        (_module_name_for_path(package_root, path), path)
+        for path in strategy_files
+        if path.suffix == ".py"
     )
-    selected = {project_root / relative for relative in explicit}
-    strategies = project_root / "src/lottolab/strategies"
-    if strategies.is_dir():
-        selected.update(
-            path
-            for path in strategies.rglob("*")
-            if path.is_file() and not path.is_symlink() and path.suffix.lower() in {".py", ".json"}
-        )
-    config = project_root / "config"
-    if config.is_dir():
-        selected.update(
-            path
-            for path in config.rglob("*")
-            if path.is_file() and path.suffix.lower() in {".json", ".yaml", ".yml", ".toml"}
-        )
-    previous: dict[str, object] = {}
-    if manifest_path is not None:
+    selected: set[Path] = set()
+    while pending:
+        module_name, path = pending.pop()
+        if path in selected:
+            continue
         try:
-            parsed: object = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                manifest = cast(dict[str, object], parsed)
-                files = manifest.get("files")
-                if isinstance(files, dict):
-                    previous = cast(dict[str, object], files)
-        except (OSError, ValueError):
+            source = path.read_bytes()
+            tree = ast.parse(source, filename=str(path))
+        except (OSError, SyntaxError, UnicodeError) as error:
+            raise _ImportExpansionError(f"cannot parse imported source {path}") from error
+        selected.add(path)
+        for imported_module in _imported_lottolab_modules(tree, module_name, path, package_root):
+            _queue_module(package_root, imported_module, pending)
+    return selected
+
+
+def _compute_program_files(root: Path) -> tuple[tuple[Path, ...], bool]:
+    package_root = root / "src" / "lottolab"
+    strategy_root = package_root / "strategies"
+    config_root = root / "config"
+    strategy_files = _files_under(strategy_root)
+    config_files = _files_under(config_root)
+    try:
+        selected = _expanded_ranking_sources(root, strategy_files)
+        fallback = False
+    except (OSError, SyntaxError, UnicodeError, ValueError, _ImportExpansionError):
+        selected = set(_files_under(package_root))
+        fallback = True
+    selected.update(strategy_files)
+    selected.update(config_files)
+    files = tuple(sorted(selected, key=lambda path: path.relative_to(root).as_posix()))
+    return files, fallback
+
+
+def _program_input_inventory(root: Path, *, include_package: bool) -> dict[str, list[int]]:
+    package_root = root / "src" / "lottolab"
+    if include_package:
+        inputs = set(_files_under(package_root))
+    else:
+        inputs = {path for path in package_root.rglob("*.py") if path.is_file()}
+    inputs.update(_files_under(package_root / "strategies"))
+    inputs.update(_files_under(root / "config"))
+    inventory: dict[str, list[int]] = {}
+    for path in sorted(inputs, key=lambda item: item.relative_to(root).as_posix()):
+        metadata = path.stat()
+        inventory[path.relative_to(root).as_posix()] = [
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        ]
+    return cast(dict[str, list[int]], json.loads(json.dumps(inventory)))
+
+
+def _read_manifest(manifest_path: Path | None) -> dict[str, object]:
+    if manifest_path is None:
+        return {}
+    try:
+        parsed: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
+
+
+def _program_file_selection(
+    root: Path, previous_manifest: dict[str, object]
+) -> tuple[tuple[Path, ...], bool, dict[str, list[int]]]:
+    previous_fallback = previous_manifest.get("fallback") is True
+    inventory = _program_input_inventory(root, include_package=previous_fallback)
+    cached_inventory = previous_manifest.get("inventory")
+    cached_paths = previous_manifest.get("paths")
+    if cached_inventory == inventory and isinstance(cached_paths, list):
+        try:
+            files = tuple(root / str(relative) for relative in cached_paths)
+            if all(path.is_file() for path in files):
+                return files, previous_fallback, inventory
+        except (OSError, TypeError, ValueError):
             pass
+    files, fallback = _compute_program_files(root)
+    inventory = _program_input_inventory(root, include_package=fallback)
+    return files, fallback, inventory
+
+
+def ranking_program_files(
+    project_root: Path, *, manifest_path: Path | None = None
+) -> tuple[Path, ...]:
+    """Return the static ranking import closure and its strategy/config inputs."""
+    root = project_root.resolve()
+    files, _fallback, _inventory = _program_file_selection(root, _read_manifest(manifest_path))
+    return files
+
+
+def ranking_program_digest(project_root: Path, *, manifest_path: Path | None = None) -> str:
+    """Hash the ranking import closure, strategy data, and configuration contents."""
+    root = project_root.resolve()
+    previous_manifest = _read_manifest(manifest_path)
+    selected, fallback, inventory = _program_file_selection(root, previous_manifest)
+    previous_value = previous_manifest.get("files")
+    previous = cast(dict[str, object], previous_value) if isinstance(previous_value, dict) else {}
     current: dict[str, dict[str, object]] = {}
     hasher = hashlib.sha256()
     for path in sorted(selected):
-        if not path.is_file() or path.is_symlink():
-            continue
-        relative_text = path.relative_to(project_root).as_posix()
+        relative_text = path.relative_to(root).as_posix()
         relative = relative_text.encode()
         metadata = path.stat()
         identity = [
@@ -118,12 +273,19 @@ def ranking_program_digest(project_root: Path, *, manifest_path: Path | None = N
         hasher.update(len(relative).to_bytes(4, "big"))
         hasher.update(relative)
         hasher.update(content_digest.encode())
-    if manifest_path is not None and current != previous:
+    manifest_value: dict[str, object] = {
+        "files": current,
+        "fallback": fallback,
+        "inventory": inventory,
+        "paths": [path.relative_to(root).as_posix() for path in selected],
+    }
+    manifest_value = cast(dict[str, object], json.loads(json.dumps(manifest_value)))
+    if manifest_path is not None and manifest_value != previous_manifest:
         temporary = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
         try:
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             temporary.write_text(
-                json.dumps({"files": current}, sort_keys=True, separators=(",", ":")),
+                json.dumps(manifest_value, sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
             os.replace(temporary, manifest_path)
@@ -261,7 +423,7 @@ class OfficialRankingResultCache:
         temporary: Path | None = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            payload = json.loads(json.dumps(result, sort_keys=True, ensure_ascii=False))
+            payload = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
             canonical = json.dumps(
                 payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
             )
@@ -274,9 +436,7 @@ class OfficialRankingResultCache:
                 / f".rsc1-{database_group}-{key}-{os.getpid()}-{threading.get_ident()}.tmp"
             )
             target = self.directory / f"rsc1-{database_group}-{key}.json"
-            temporary.write_text(
-                json.dumps(envelope, sort_keys=True, ensure_ascii=False), encoding="utf-8"
-            )
+            temporary.write_text(json.dumps(envelope, ensure_ascii=False), encoding="utf-8")
             os.replace(temporary, target)
             self._remove_stale(database_group, key)
         except OSError:
@@ -307,4 +467,5 @@ __all__ = [
     "OfficialRankingResultCache",
     "database_identity",
     "ranking_program_digest",
+    "ranking_program_files",
 ]

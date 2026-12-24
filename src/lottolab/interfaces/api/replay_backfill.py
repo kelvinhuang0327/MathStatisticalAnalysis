@@ -11,9 +11,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import marshal
 import os
 import stat
+import threading
 from collections.abc import Callable
 from datetime import date
 from fractions import Fraction
@@ -76,6 +76,7 @@ ReplayWindowDrawReader = Callable[[LotteryType, date, date], tuple[tuple[str, st
 READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
 _READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
 _official_ranking_cache: OfficialRankingResultCache | None = None
+_official_ranking_cache_lock = threading.Lock()
 
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
@@ -961,29 +962,29 @@ def create_replay_backfill_router(
                 return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
             require_project_database_write_ready(store.database.resolve())
             global _official_ranking_cache
-            if _official_ranking_cache is None:
-                source_root = Path(__file__).resolve().parents[4]
-                project_root = canonical_project_root()
-                cache_directory = (
-                    project_root / ".task-data" / "_scratch" / "official-ranking-result-cache"
-                )
-
-                def ranking_digest() -> str:
-                    from lottolab.application import replay_official_ranking as ranking_module
-
-                    source_digest = ranking_program_digest(
-                        source_root,
-                        manifest_path=cache_directory / ".program-inputs.json",
-                    )
-                    ranking_code = marshal.dumps(ranking_module.ranking_target_sort_key.__code__)
-                    return hashlib.sha256(source_digest.encode() + ranking_code).hexdigest()
-
-                _official_ranking_cache = OfficialRankingResultCache(
-                    cache_directory,
-                    program_digest=ranking_digest,
-                )
+            selected_cache = _official_ranking_cache
+            if selected_cache is None:
+                with _official_ranking_cache_lock:
+                    selected_cache = _official_ranking_cache
+                    if selected_cache is None:
+                        source_root = Path(__file__).resolve().parents[4]
+                        project_root = canonical_project_root()
+                        cache_directory = (
+                            project_root
+                            / ".task-data"
+                            / "_scratch"
+                            / "official-ranking-result-cache"
+                        )
+                        selected_cache = OfficialRankingResultCache(
+                            cache_directory,
+                            program_digest=lambda: ranking_program_digest(
+                                source_root,
+                                manifest_path=cache_directory / ".program-inputs.json",
+                            ),
+                        )
+                        _official_ranking_cache = selected_cache
             selected_store = store
-            return _official_ranking_cache.get_or_compute(
+            return selected_cache.get_or_compute(
                 store.database.resolve(),
                 lottery_type.value,
                 window,

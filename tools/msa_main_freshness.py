@@ -125,6 +125,11 @@ def _has_option(args: Sequence[str], option: str) -> bool:
 def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
     """Classify actions before their parsers or databases are entered."""
     if tool_name == "msa_merge":
+        # This mode imports stage data and records activation decisions. The
+        # parser accepts --check alongside it, but that flag does not make the
+        # combined action read-only.
+        if "--and-activate-single-version-cohorts" in args:
+            return True
         if "--check" in args or "--recover-check" in args:
             return False
         if "--clean-stale-previews" in args:

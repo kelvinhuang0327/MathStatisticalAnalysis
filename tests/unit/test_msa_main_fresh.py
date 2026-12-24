@@ -1174,6 +1174,56 @@ def test_merge_check_blocks_before_source_preflight_and_old_behavior_reaches_it(
     assert preflight_calls == ["database preflight"]
 
 
+def test_merge_check_with_activation_is_still_a_write_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools import msa_merge
+
+    monkeypatch.setattr(msa_main_freshness, "TOOL_VERSION_GIT_TIMEOUT_SECONDS", 5.0)
+    primary, old_worktree = init_tool_version_repo(
+        tmp_path,
+        changed_files={
+            "tools/msa_merge.py": "from .msa_main_freshness import VERSION\n# fixed\n"
+        },
+    )
+    preflight_calls: list[str] = []
+
+    def synthetic_worktree_check(
+        tool_name: str, args: Sequence[str] | None = None, **kwargs: object
+    ) -> int:
+        del kwargs
+        return msa_main_freshness.check_official_tool_version(
+            tool_name,
+            args,
+            tool_path=old_worktree / "tools" / "msa_merge.py",
+            main_checkout=primary,
+        )
+
+    def record_source_preflight(*_args: object, **_kwargs: object) -> int:
+        preflight_calls.append("database preflight")
+        return 0
+
+    monkeypatch.setattr(msa_merge, "check_official_tool_version", synthetic_worktree_check)
+    monkeypatch.setattr(msa_merge, "check_main_freshness", allow_cli_call)
+    monkeypatch.setattr(msa_merge, "_run_source_preflight", record_source_preflight)
+    args = [
+        "--source",
+        str(tmp_path / "stage.sqlite3"),
+        "--check",
+        "--and-activate-single-version-cohorts",
+    ]
+
+    result = msa_merge.main(args)
+    output = capsys.readouterr()
+
+    assert result == 2
+    assert preflight_calls == []
+    assert "msa tool version refusal" in output.err
+    assert f"cd {primary}" in output.err
+
+
 def test_cleanup_preview_is_version_checked_before_scanning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -24,8 +24,14 @@ from lottolab.application.b649_sealed_geometry_portfolio import (
     SEALED_GEOMETRY_METHOD_VERSION,
     SEALED_GEOMETRY_PORTFOLIOS,
 )
+from lottolab.application.b649_sealed_geometry_portfolio_v5 import (
+    PORTFOLIO_METHOD_VERSION_V5,
+    PORTFOLIO_V5_K20_ANY_PRIZE_PROBABILITY,
+    PORTFOLIO_V5_K20_TICKETS,
+)
+from lottolab.application.local_runtime import B649_GOALC_HEALTH_PATH_ENV
 
-HEALTH_PATH_ENV: Final = "LOTTOLAB_B649_GOALC_HEALTH_PATH"
+HEALTH_PATH_ENV: Final = B649_GOALC_HEALTH_PATH_ENV
 HEALTH_SCHEMA_VERSION: Final = "b649-goalc-local-scheduler-health-v1"
 FORECAST_SCHEMA_VERSION: Final = "b649-canonical-forecast-v1"
 FORECAST_METHOD_ID: Final = "B649_11_STREAM_EQUAL_WEIGHT_NUMBER_CONSENSUS"
@@ -33,6 +39,21 @@ FORECAST_METHOD_VERSION: Final = "1.0.0"
 PORTFOLIO_SCHEMA_VERSION: Final = "b649-operational-portfolio-v2"
 PORTFOLIO_METHOD_ID: Final = SEALED_GEOMETRY_METHOD_ID
 PORTFOLIO_METHOD_VERSION: Final = SEALED_GEOMETRY_METHOD_VERSION
+PORTFOLIO_METHOD_VERSIONS: Final = frozenset(
+    {PORTFOLIO_METHOD_VERSION_V5, PORTFOLIO_METHOD_VERSION}
+)
+PORTFOLIO_TICKETS_BY_VERSION: Final = {
+    PORTFOLIO_METHOD_VERSION_V5: {
+        5: SEALED_GEOMETRY_PORTFOLIOS[5].tickets,
+        10: SEALED_GEOMETRY_PORTFOLIOS[10].tickets,
+        20: PORTFOLIO_V5_K20_TICKETS,
+    },
+    PORTFOLIO_METHOD_VERSION: {
+        5: SEALED_GEOMETRY_PORTFOLIOS[5].tickets,
+        10: SEALED_GEOMETRY_PORTFOLIOS[10].tickets,
+        20: SEALED_GEOMETRY_PORTFOLIOS[20].tickets,
+    },
+}
 EXPECTED_STREAM_COUNT: Final = 11
 _SHA256 = re.compile(r"[0-9a-f]{64}", flags=re.ASCII)
 _DRAW_NUMBER = re.compile(r"[0-9]+", flags=re.ASCII)
@@ -76,6 +97,9 @@ class B649CanonicalForecastCurrentResponse(BaseModel):
     portfolio_actual_sha256: str
     portfolio_method_id: str
     portfolio_method_version: str
+    k5_official_any_prize_probability: str
+    k10_official_any_prize_probability: str
+    k20_official_any_prize_probability: str
 
 
 class B649CanonicalForecastApiErrorResponse(BaseModel):
@@ -107,6 +131,7 @@ class _HealthAuthority:
     forecast_path: Path
     forecast_sha256: str
     portfolio_path: Path
+    portfolio_method_version: str
 
 
 def create_b649_canonical_forecast_router() -> APIRouter:
@@ -201,14 +226,14 @@ def _health_authority(
     portfolio_status = portfolio_health.get("status")
     if portfolio_status not in {"COMPLETE", "CREATED", "ALREADY_PRESENT"}:
         raise _UnavailableError("portfolio authority is unavailable")
-    _require_method(
-        portfolio_health,
-        "method_id",
-        "method_version",
-        PORTFOLIO_METHOD_ID,
-        PORTFOLIO_METHOD_VERSION,
-        "portfolio health",
-    )
+    if portfolio_health.get("method_id") != PORTFOLIO_METHOD_ID:
+        raise _UnavailableError("portfolio health method provenance is invalid")
+    portfolio_method_version = portfolio_health.get("method_version")
+    if (
+        not isinstance(portfolio_method_version, str)
+        or portfolio_method_version not in PORTFOLIO_METHOD_VERSIONS
+    ):
+        raise _UnavailableError("portfolio health method provenance is invalid")
     portfolio_path = _absolute_path(
         portfolio_health.get("portfolio_authority_locator"),
         "portfolio authority",
@@ -221,6 +246,7 @@ def _health_authority(
         forecast_path=forecast_path,
         forecast_sha256=forecast_sha256,
         portfolio_path=portfolio_path,
+        portfolio_method_version=portfolio_method_version,
     )
 
 
@@ -269,12 +295,10 @@ def _build_response(
     portfolio_method_id = _exact_method_value(
         portfolio, "portfolio_method_id", PORTFOLIO_METHOD_ID, "portfolio artifact"
     )
-    portfolio_method_version = _exact_method_value(
-        portfolio,
-        "portfolio_method_version",
-        PORTFOLIO_METHOD_VERSION,
-        "portfolio artifact",
-    )
+    portfolio_method_version = _portfolio_method_version(portfolio)
+    if portfolio_method_version != authority.portfolio_method_version:
+        raise _UnavailableError("portfolio artifact version differs from scheduler health")
+    probabilities = _portfolio_probabilities(portfolio_method_version)
     return B649CanonicalForecastCurrentResponse(
         status="AVAILABLE",
         authority="SCHEDULER_ARTIFACT",
@@ -294,6 +318,9 @@ def _build_response(
         portfolio_actual_sha256=portfolio_sha256,
         portfolio_method_id=portfolio_method_id,
         portfolio_method_version=portfolio_method_version,
+        k5_official_any_prize_probability=probabilities[5],
+        k10_official_any_prize_probability=probabilities[10],
+        k20_official_any_prize_probability=probabilities[20],
     )
 
 
@@ -331,14 +358,9 @@ def _validate_portfolio(target: _Target, portfolio: Mapping[str, object]) -> Non
         raise _UnavailableError("portfolio schema is invalid")
     if portfolio.get("lottery_type") not in {None, "BIG_LOTTO"}:
         raise _UnavailableError("portfolio lottery type is invalid")
-    _require_method(
-        portfolio,
-        "portfolio_method_id",
-        "portfolio_method_version",
-        PORTFOLIO_METHOD_ID,
-        PORTFOLIO_METHOD_VERSION,
-        "portfolio artifact",
-    )
+    if portfolio.get("portfolio_method_id") != PORTFOLIO_METHOD_ID:
+        raise _UnavailableError("portfolio artifact method provenance is invalid")
+    version = _portfolio_method_version(portfolio)
     _target_matches(
         portfolio.get("target_draw"),
         portfolio.get("scheduled_at"),
@@ -352,9 +374,26 @@ def _validate_portfolio(target: _Target, portfolio: Mapping[str, object]) -> Non
     # they are exactly the sealed geometry the method id promises.
     for size in (5, 10, 20):
         served = _tickets(portfolio.get(f"k{size}"), size, f"portfolio k{size}")
-        sealed = SEALED_GEOMETRY_PORTFOLIOS[size].tickets
+        sealed = PORTFOLIO_TICKETS_BY_VERSION[version][size]
         if [tuple(ticket.predicted_numbers) for ticket in served] != list(sealed):
             raise _UnavailableError(f"portfolio k{size} is not the sealed geometry")
+
+
+def _portfolio_method_version(portfolio: Mapping[str, object]) -> str:
+    version = portfolio.get("portfolio_method_version")
+    if not isinstance(version, str) or version not in PORTFOLIO_METHOD_VERSIONS:
+        raise _UnavailableError("portfolio artifact method provenance is invalid")
+    return version
+
+
+def _portfolio_probabilities(version: str) -> dict[int, str]:
+    probabilities = {
+        size: str(entry.official_any_prize_probability)
+        for size, entry in SEALED_GEOMETRY_PORTFOLIOS.items()
+    }
+    if version == PORTFOLIO_METHOD_VERSION_V5:
+        probabilities[20] = PORTFOLIO_V5_K20_ANY_PRIZE_PROBABILITY
+    return probabilities
 
 
 def _target(value: object, label: str) -> _Target:

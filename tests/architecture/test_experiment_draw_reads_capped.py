@@ -80,6 +80,9 @@ _OTHER_CONTRACTS = (
     "tools/b649_prospective_campaign_seal.py:is_outcome_present:draws",
     "tools/b649_prospective_campaign_seal.py:query_causal_history_rows:draws",
     "tools/b649_prospective_campaign_seal.py:query_causal_history_rows:draws",
+    # This fixed-commit forward tracker reads outcomes for descriptive scoring;
+    # ticket generation still receives only the prefix before each target.
+    "tools/msa_frozen_candidates_forward.py:_read_draws:draws",
 )
 
 _TABLE = re.compile(

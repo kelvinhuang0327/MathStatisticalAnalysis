@@ -13,8 +13,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from lottolab.application.holdout.promotion import load_selection_ends
+from lottolab.application.multiwindow_success_windows import ExactRational
 from lottolab.application.p638_historical import (
     P638HistoricalResultsUnavailableError,
     P638ReplayQuery,
@@ -43,7 +46,8 @@ from lottolab.infrastructure.persistence.p638_current_ranking_repositories impor
 from lottolab.infrastructure.persistence.t539_historical_repositories import (
     SQLiteT539HistoricalQueryRepository,
 )
-from lottolab.interfaces.api import research_backtests
+from lottolab.interfaces.api import research_backtest_events, research_backtests
+from lottolab.interfaces.api.multiwindow_success_windows import ExactRationalView
 
 # Offsets from the selection end. Draws at offsets <= 0 are visible.
 CASES = {
@@ -425,3 +429,58 @@ def test_research_aggregates_past_the_selection_end_are_withheld(
             assert payload[key][0]["historical_success_count"] == (7 if shown else None)
         else:
             assert payload["count"] == len(payload[key]) == (1 if shown else 0)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_research_draw_events_stop_at_the_selection_end(case: str) -> None:
+    numbers, visible, _end = _draws("BIG_LOTTO", case)
+    records = tuple(
+        research_backtest_events.DrawEvent(
+            identity=(number,),
+            source_id="base",
+            prediction={
+                "lottery_type": "BIG_LOTTO",
+                "K": 5,
+                "target_draw": number,
+                "strategy_id": "s",
+                "strategy_version": "v1",
+                "policy_version": "p",
+                "algorithm_version": "a",
+                "run_identity": "r",
+                "history_cutoff": "0",
+                "ordered_tickets": [[1, 2, 3, 4, 5, 6]],
+            },
+            official_result={
+                "winning_result": {"main_numbers": [1, 2, 3, 4, 5, 6]},
+                "candidate_any_prize": True,
+                "ticket_prize_tiers": ["FIRST"],
+            },
+        )
+        for number in numbers
+    )
+    app = FastAPI()
+    app.include_router(
+        research_backtest_events.create_research_backtest_events_router(
+            research_backtest_events.EventIndex(
+                records=records, data_version="v", source_manifest={}
+            )
+        )
+    )
+
+    payload = (
+        TestClient(app).get(research_backtest_events.API_PATH + "?K=5&strategy_id=s").json()
+    )
+
+    assert [item["target_draw"] for item in payload["draw_events"]] == visible
+    assert payload["count"] == len(visible)
+    assert payload["hidden_draw_count"] == len(numbers) - len(visible)
+
+
+def test_long_window_p_values_can_be_served() -> None:
+    denominator = 39**3000  # more than 4,300 digits
+
+    view = ExactRationalView.from_value(ExactRational(1, denominator))
+
+    assert view.numerator == "1"
+    assert len(view.denominator) > 4300
+    assert view.denominator.endswith(str(denominator % 10**9).zfill(9))

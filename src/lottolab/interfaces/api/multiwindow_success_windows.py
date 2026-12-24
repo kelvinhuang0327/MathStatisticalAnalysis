@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Path
@@ -37,6 +38,12 @@ CanonicalPositiveInteger = Annotated[
 RunId = Annotated[str, Path(min_length=1, max_length=128)]
 
 
+def _integer_text(value: int | str) -> str:
+    """Exact p-values over long windows pass Python's 4,300-digit int-to-str limit."""
+
+    return str(Decimal(value))
+
+
 class ExactRationalView(BaseModel):
     model_config = _FROZEN_RESPONSE
 
@@ -48,8 +55,8 @@ class ExactRationalView(BaseModel):
     def from_value(cls, value: ExactRational) -> ExactRationalView:
         canonical = value.canonical_dict()
         return cls(
-            numerator=str(canonical["numerator"]),
-            denominator=str(canonical["denominator"]),
+            numerator=_integer_text(canonical["numerator"]),
+            denominator=_integer_text(canonical["denominator"]),
             decimal_18=str(canonical["decimal_18"]),
         )
 

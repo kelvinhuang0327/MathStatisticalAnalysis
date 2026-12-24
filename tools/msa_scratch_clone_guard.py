@@ -2317,7 +2317,10 @@ def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | No
         return replaced
     birth_time = _birth_time(lock)
     if "writer_lock_birthtime" in record:
-        return None if birth_time == record["writer_lock_birthtime"] else replaced
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if birth_time is None or not isinstance(recorded_birth_time, float):
+            return replaced
+        return None if birth_time == recorded_birth_time else replaced
     created_at = _aware_datetime(record["created_at"])
     if (
         birth_time is None

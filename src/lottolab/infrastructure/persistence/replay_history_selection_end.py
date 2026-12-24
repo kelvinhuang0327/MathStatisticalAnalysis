@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from typing import cast
+import json
+from datetime import date
+from typing import Any, cast
 
 from lottolab.application.holdout.promotion import selection_upper_bound
+from lottolab.domain.historical_replay import (
+    SourceHistoryProvenanceStatus,
+    parse_source_history_provenance_status,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     JsonObject,
     SQLiteBackfillStore,
@@ -76,56 +82,78 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
         limit: int = 50,
         offset: int = 0,
     ) -> JsonObject:
-        """Filter the legacy unscoped result query before exposing its page."""
-        raw_total = super().query(
-            run_id=run_id,
-            lottery_type=lottery_type,
-            strategy_id=strategy_id,
-            start_date=start_date,
-            end_date=end_date,
-            target_draw_id=target_draw_id,
-            execution_status=execution_status,
-            limit=1,
-            offset=0,
-        )["total_count"]
-        visible_count = 0
-        selected: list[JsonObject] = []
-        hidden_count = 0
-        for start in range(0, int(raw_total), 200):
-            page = super().query(
-                run_id=run_id,
-                lottery_type=lottery_type,
-                strategy_id=strategy_id,
-                start_date=start_date,
-                end_date=end_date,
-                target_draw_id=target_draw_id,
-                execution_status=execution_status,
-                limit=200,
-                offset=start,
+        """Exclude post-selection targets inside SQL before counting and paging."""
+        if not 1 <= limit <= 200 or offset < 0:
+            raise ValueError("invalid pagination")
+        if start_date is not None:
+            date.fromisoformat(start_date)
+        if end_date is not None:
+            date.fromisoformat(end_date)
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("invalid date range")
+        clauses = ["1=1"]
+        params: list[Any] = []
+        for column, value, op in (
+            ("lottery_type", lottery_type, "="),
+            ("strategy_id", strategy_id, "="),
+            ("target_draw_date", start_date, ">="),
+            ("target_draw_date", end_date, "<="),
+            ("target_draw_id", target_draw_id, "="),
+            ("execution_status", execution_status, "="),
+        ):
+            if value is not None:
+                clauses.append(f"c.{column}{op}?")
+                params.append(value)
+        if run_id is not None:
+            clauses.append(
+                "EXISTS(SELECT 1 FROM replay_backfill_run_cells r "
+                "WHERE r.cell_identity=c.cell_identity AND r.run_id=?)"
             )
-            for payload in page["items"]:
-                item = payload
-                item_lottery = str(item.get("lottery_type", lottery_type or ""))
-                draw_id = item.get("target_draw_id", item.get("target_draw_number"))
-                parsed = _draw_number(draw_id)
-                if (
-                    parsed is not None
-                    and item_lottery
-                    and parsed > selection_upper_bound(item_lottery)
-                ):
-                    hidden_count += 1
-                    continue
-                if offset <= visible_count < offset + limit:
-                    selected.append(item)
-                visible_count += 1
-        bound = selection_upper_bound(lottery_type) if lottery_type else None
+            params.append(run_id)
+        where = " AND ".join(clauses)
+        lotteries = (lottery_type,) if lottery_type else ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+        after_end = " OR ".join(
+            "(c.lottery_type=? AND CAST(c.target_draw_id AS INTEGER)>?)" for _ in lotteries
+        )
+        end_params = [
+            value for lottery in lotteries for value in (lottery, selection_upper_bound(lottery))
+        ]
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            matched, hidden = connection.execute(
+                f"SELECT COUNT(*),COALESCE(SUM({after_end}),0) "
+                f"FROM replay_backfill_cells c WHERE {where}",
+                (*end_params, *params),
+            ).fetchone()
+            rows = connection.execute(
+                f"SELECT c.payload_json FROM replay_backfill_cells c WHERE {where} "
+                f"AND NOT ({after_end}) "
+                "ORDER BY c.target_draw_date,CAST(c.target_draw_id AS INTEGER),c.strategy_id,"
+                "c.strategy_version,c.cell_identity LIMIT ? OFFSET ?",
+                (*params, *end_params, limit, offset),
+            ).fetchall()
+        items: list[JsonObject] = []
+        for row in rows:
+            decoded: object = json.loads(row[0])
+            if not isinstance(decoded, dict):
+                raise ValueError("persisted replay result payload is invalid")
+            payload = cast(JsonObject, decoded)
+            payload["source_history_provenance_status"] = parse_source_history_provenance_status(
+                payload.get(
+                    "source_history_provenance_status",
+                    SourceHistoryProvenanceStatus.UNKNOWN.value,
+                )
+            ).value
+            items.append(payload)
         return {
-            "items": selected,
-            "total_count": visible_count,
+            "items": items,
+            "total_count": matched - hidden,
             "limit": limit,
             "offset": offset,
-            "selection_end_draw_id": bound,
-            "hidden_after_selection_count": hidden_count,
+            "selection_end_draw_id": (
+                selection_upper_bound(lottery_type) if lottery_type else None
+            ),
+            "hidden_after_selection_count": hidden,
         }
 
     def k3_comparison_payloads(
@@ -138,11 +166,7 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
         bound = selection_upper_bound("BIG_LOTTO")
 
         def visible(rows: list[JsonObject]) -> list[JsonObject]:
-            return [
-                row
-                for row in rows
-                if int(row.get("target_draw_id", row.get("target_draw_number", 0))) <= bound
-            ]
+            return [row for row in rows if int(row["identity"]["target_draw_id"]) <= bound]
 
         return visible(candidates), visible(originals)
 

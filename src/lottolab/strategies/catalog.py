@@ -3790,7 +3790,7 @@ _PRODUCTION_DESCRIPTORS = (
         strategy_id=(
             "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1"
         ),
-        strategy_name="大樂透 覆蓋策略科學研究組合（原始亂數序）",
+        strategy_name="大樂透 覆蓋策略科學研究組合 (原始亂數序)",
         version="v1.0",
         lottery_types=(LotteryType.BIG_LOTTO,),
         lifecycle_status=LifecycleStatus.ONLINE,
@@ -3813,7 +3813,7 @@ _PRODUCTION_DESCRIPTORS = (
         strategy_id=(
             "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1"
         ),
-        strategy_name="大樂透 總和回歸約束三注（原始排序序）",
+        strategy_name="大樂透 總和回歸約束三注 (原始排序序)",
         version="v1.0",
         lottery_types=(LotteryType.BIG_LOTTO,),
         lifecycle_status=LifecycleStatus.ONLINE,

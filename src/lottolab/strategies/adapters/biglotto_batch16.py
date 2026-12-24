@@ -69,8 +69,10 @@ from typing import Any, cast
 
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import CausalDrawRow, PortfolioBetAdapter
-from lottolab.strategies.adapters.biglotto_anti_consensus import (
-    _LegacyNumpyRandomState as _CoveringLegacyNumpyRandomState,
+from lottolab.strategies.adapters import biglotto_anti_consensus as _anti_consensus_module
+
+_CoveringLegacyNumpyRandomState = getattr(
+    _anti_consensus_module, "_LegacyNumpyRandomState"
 )
 
 _MIN_NUM = 1
@@ -957,7 +959,10 @@ def _covering_source_order_zero_overlap(n_bets: int, *, seed: int) -> list[list[
         if start + 6 <= len(numbers):
             bets.append(sorted(numbers[start : start + 6]))
         else:
-            remaining = [number for number in range(1, _MAX_NUM + 1) if number not in set(numbers[:start])]
+            already_used = set(numbers[:start])
+            remaining = [
+                number for number in range(1, _MAX_NUM + 1) if number not in already_used
+            ]
             remaining[:] = rng.permutation(remaining)
             bets.append(sorted(remaining[:6]))
     return bets
@@ -1051,7 +1056,7 @@ class BigLottoCoveringStrategyResearchSourceOrderV1Adapter(PortfolioBetAdapter):
     """Versioned port that retains the donor's NumPy RNG call sequence."""
 
     strategy_id = _COVERING_SOURCE_ORDER_ID
-    strategy_name = "大樂透 覆蓋策略科學研究組合（原始亂數序）"
+    strategy_name = "大樂透 覆蓋策略科學研究組合 (原始亂數序)"
     strategy_version = "v1.0"
     min_history = _COVERING_MIN_HISTORY
     supported_lottery_types = (LotteryType.BIG_LOTTO,)

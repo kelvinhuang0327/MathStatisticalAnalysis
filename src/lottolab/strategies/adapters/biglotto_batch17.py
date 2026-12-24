@@ -601,7 +601,7 @@ class BigLottoBacktestSumConstraintSourceOrderV1Adapter(PortfolioBetAdapter):
     """Versioned sum-constraint port with source-compatible Fourier ties."""
 
     strategy_id = _SUMC_SOURCE_ORDER_ID
-    strategy_name = "大樂透 總和回歸約束三注（原始排序序）"
+    strategy_name = "大樂透 總和回歸約束三注 (原始排序序)"
     strategy_version = "v1.0"
     min_history = _SUMC_MIN_HISTORY
     supported_lottery_types = (LotteryType.BIG_LOTTO,)

@@ -14,18 +14,20 @@
 
 ## 工作方式
 
+- 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。
 - 純資料任務（回放、建暫存庫、入庫準備）不開 PR、不推空提交；交付物是 .task-data/_scratch 下的暫存 DB、驗收結果，以及給 Owner 執行的 tools/msa_merge.py 指令。
 - 新 worktree 一律建在主 checkout 外的 `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/<名稱>`。主 checkout 內已有 102 個（`.task-worktrees` 47、`.task-data` 35、`.worktrees` 11、`.claude` 5、`.fable` 2、`build` 2），不得增加；既有 worktree 只能用 `tools/msa_delete.py` 處理。
 - 建新 worktree 使用 `tools/msa_worktree_new.py <名稱> --branch <分支>`（需要 detached 時用 `--detach`）；工具失敗時可改用 `git worktree add`。
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
+- 官方工具一律用主 checkout 的版本執行。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；主 checkout 落後時，官方指令會拒絕寫入。
 - main 更新後先用 `tools/msa_stage_rerun_check.py` 檢查暫存庫；只重跑判定「要重跑」的策略，「無法判斷」先釐清原因。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。
-- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`，退出碼 5 就停下、release，並回報做到哪裡；acquire 退出 4 就回報 BLOCKED。
+- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`，並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。

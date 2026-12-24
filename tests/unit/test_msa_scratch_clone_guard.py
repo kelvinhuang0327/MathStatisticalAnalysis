@@ -2543,6 +2543,20 @@ def test_release_without_creation_times_keeps_a_clone_after_a_device_change(
     _assert_kept(case, capsys.readouterr().out, "writer lock was replaced")
 
 
+def test_release_without_creation_times_removes_a_clone_with_matching_device_and_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_birth_time(_metadata: os.stat_result) -> float | None:
+        return None
+
+    monkeypatch.setattr(guard, "_birth_time", no_birth_time)
+    case = _release_case(tmp_path, monkeypatch)
+
+    assert _release(case) == 0
+
+    assert not any(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
+
+
 def test_release_keeps_a_clone_when_record_and_filesystem_lack_birth_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

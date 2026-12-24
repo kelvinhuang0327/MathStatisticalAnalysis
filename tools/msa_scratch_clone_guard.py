@@ -2302,9 +2302,9 @@ def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | No
     """Why the writer lock cannot be shown to be the one made with the clone.
 
     st_dev is renumbered by a reboot, so a changed device alone is not a replaced
-    lock. The inode must still match, and so must the creation time: exactly when
-    the holder record has it, otherwise (older records) it must fall right after
-    the record's created_at.
+    lock. The inode must still match. When device and inode both match, compare
+    creation times if both sides expose one. A changed device needs creation-time
+    proof; older records use their created_at window for that proof.
     """
     recorded = record.get("writer_lock_identity")
     if recorded is None:
@@ -2316,6 +2316,15 @@ def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | No
     if set(identity) != {"device", "inode"} or identity["inode"] != lock.st_ino:
         return replaced
     birth_time = _birth_time(lock)
+    if identity["device"] == lock.st_dev and "writer_lock_birthtime" in record:
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if (
+            birth_time is not None
+            and isinstance(recorded_birth_time, float)
+            and birth_time != recorded_birth_time
+        ):
+            return replaced
+        return None
     if "writer_lock_birthtime" in record:
         recorded_birth_time = record["writer_lock_birthtime"]
         if birth_time is None or not isinstance(recorded_birth_time, float):

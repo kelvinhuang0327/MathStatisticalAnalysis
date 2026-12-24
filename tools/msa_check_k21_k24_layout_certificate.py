@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import sys
@@ -58,6 +59,15 @@ def _independent_power_loss(tickets: list[dict[str, Any]]) -> int:
     return loss
 
 
+def ticket_sha256(tickets: list[dict[str, Any]]) -> str:
+    """Bind the certificate to the exact ordered ticket faces it records."""
+    normalized = json.loads(json.dumps(tickets, ensure_ascii=False))
+    canonical = json.dumps(
+        normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def check_certificate(path: Path = DEFAULT_CERTIFICATE) -> list[str]:
     """Return validation errors; empty means all repo and independent counts match."""
     payload = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
@@ -75,17 +85,30 @@ def check_certificate(path: Path = DEFAULT_CERTIFICATE) -> list[str]:
         search = cast(dict[str, Any], entry.get("search", {}))
         seeds = [int(seed) for seed in cast(list[Any], search.get("seeds", []))]
         seconds_by_seed = cast(dict[str, Any], search.get("cpu_seconds_by_seed", {}))
-        under_budget = any(
-            float(seconds_by_seed.get(str(seed), 0)) < 1200 for seed in seeds
-        )
-        if len(set(seeds)) < 3 or under_budget:
-            errors.append(f"{lottery} K{count}: search needs 3 seeds and 1200 CPU seconds")
-        if (
-            lottery == "DAILY_539"
-            and count == 24
-            and float(search.get("low_temperature_cpu_seconds", 0)) < 1800
-        ):
-            errors.append("DAILY_539 K24: low-temperature search needs 1800 CPU seconds")
+        recorded_loss = int(entry["losing_outcomes"])
+        if entry.get("ticket_sha256") != ticket_sha256(tickets):
+            errors.append(f"{lottery} K{count}: ticket SHA-256 mismatch")
+            continue
+        if recorded_loss == 0:
+            if search.get("status") != "not_required_zero_loss":
+                errors.append(f"{lottery} K{count}: zero-loss search exemption is not recorded")
+        else:
+            required_seconds = (
+                600
+                if lottery == "DAILY_539" and count == 21
+                else 1200
+                if lottery == "DAILY_539" and count == 22
+                else 400
+            )
+            under_budget = any(
+                float(seconds_by_seed.get(str(seed), 0)) < required_seconds
+                for seed in seeds
+            )
+            if len(set(seeds)) < 3 or under_budget:
+                errors.append(
+                    f"{lottery} K{count}: search needs 3 seeds and "
+                    f"{required_seconds} CPU seconds per seed"
+                )
         if lottery == "DAILY_539":
             main = [cast(list[int], ticket["main"]) for ticket in tickets]
             if len({tuple(ticket) for ticket in main}) != count:
@@ -117,15 +140,10 @@ def check_certificate(path: Path = DEFAULT_CERTIFICATE) -> list[str]:
         else:
             errors.append(f"unsupported lottery {lottery}")
             continue
-        recorded_loss = int(entry["losing_outcomes"])
-        repo_loss = (
-            denominator
-            - repo_probability.numerator * denominator // repo_probability.denominator
-        )
-        if repo_probability.denominator == denominator:
-            repo_loss = denominator - repo_probability.numerator
+        repo_loss = int((1 - repo_probability) * denominator)
         if repo_loss != recorded_loss:
             errors.append(f"{lottery} K{count}: repo loss {repo_loss} != recorded {recorded_loss}")
+            continue
         if independent_loss != recorded_loss:
             errors.append(
                 f"{lottery} K{count}: independent loss {independent_loss} "

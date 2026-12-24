@@ -56,6 +56,7 @@ def _report(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize("lottery", LOTTERIES)
 def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
     rows = layout_decision_table(lottery)  # type: ignore[arg-type]
+    assert list(DECISION_TICKET_COUNTS) == list(range(1, 21))
     expected_counts = range(1, 55) if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
     assert [row.ticket_count for row in rows] == list(expected_counts)
     size, highest, special_max = SHAPES[lottery]
@@ -118,10 +119,18 @@ def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
 
 def test_big_lotto_extended_rows_use_current_best_layouts() -> None:
     rows = {row.ticket_count: row for row in layout_decision_table("BIG_LOTTO")}
+    comparisons = _report("../certificates/biglotto-k21-k54-anneal-layouts.json")["comparisons"]
     assert set(BIG_LOTTO_BEST_OUTCOMES) == set(range(1, 55))
+    assert set(comparisons) == {str(k) for k in range(21, 55)}
     for ticket_count in range(21, 55):
+        baseline = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+        comparison = comparisons[str(ticket_count)]
+        assert baseline is not None
+        assert baseline.probability == Fraction(comparison["baseline_probability"])
         current = current_best_big_lotto(ticket_count)
         assert current is not None
+        assert current.probability == Fraction(comparison["new_probability"])
+        assert current.probability >= baseline.probability
         row = rows[ticket_count]
         source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
         assert current.source == source
@@ -138,6 +147,7 @@ def test_big_lotto_r3_layouts_match_their_exact_certificates() -> None:
         / "docs/certificates/biglotto-k21-k54-anneal-layouts.json"
     )
     certificate = json.loads(certificate_path.read_text(encoding="utf-8"))
+    assert set(certificate["layouts"]) == {str(k) for k in BIG_LOTTO_LAYOUTS_R3}
     for ticket_count, (tickets, probability) in BIG_LOTTO_LAYOUTS_R3.items():
         report = certificate["layouts"][str(ticket_count)]
         assert tickets == tuple(tuple(ticket) for ticket in report["tickets"])

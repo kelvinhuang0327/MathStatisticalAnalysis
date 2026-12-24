@@ -5,20 +5,87 @@ line. It never opens draw data or a database. The C engine anneals on a seeded
 uniform sample of 2**22 seven-number outcomes and exactly scores the final
 portfolio over C(49, 7).
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import subprocess
 import tempfile
+from functools import cache
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, exact_win_probability
 
 TOTAL = 85_900_584
 OFFICIAL_TOTAL = 601_304_088
 C_SOURCE = Path(__file__).with_suffix(".c")
+_BUILD_LOCK = Lock()
+
+
+@cache
+def _build_worker() -> tempfile.TemporaryDirectory[str]:
+    """Keep one private build alive across all seeds in this process."""
+    build = tempfile.TemporaryDirectory(prefix="bgs2-")
+    executable = Path(build.name) / "big_k21_k54"
+    subprocess.run(
+        ["cc", "-O3", "-mcpu=native", str(C_SOURCE), "-lm", "-o", str(executable)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return build
+
+
+def _parse_tickets(text: str, count: int) -> list[list[int]]:
+    numbers = [int(number) for number in text.split()]
+    tickets = [numbers[i : i + 6] for i in range(0, len(numbers), 6)]
+    if len(numbers) != 6 * count or any(
+        len(set(ticket)) != 6 or min(ticket) < 1 or max(ticket) > 49 for ticket in tickets
+    ):
+        raise ValueError("invalid ticket data from search worker")
+    return tickets
+
+
+def capture_search(command: list[str], count: int, checkpoint: Path | None) -> str:
+    if checkpoint is not None:
+        command = [*command, "--progress"]
+    result = ""
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as worker:
+        assert worker.stdout is not None
+        try:
+            for line in worker.stdout:
+                if line.startswith("best ") and checkpoint is not None:
+                    _, elapsed, data = line.split(maxsplit=2)
+                    tickets = _parse_tickets(data, count)
+                    # Persist a complete snapshot before replacing the last good one.
+                    payload = {"cpu_seconds": float(elapsed), "tickets": tickets}
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", dir=checkpoint.parent, delete=False, encoding="utf-8"
+                    ) as output:
+                        json.dump(payload, output, separators=(",", ":"))
+                        output.write("\n")
+                    Path(output.name).replace(checkpoint)
+                elif line.startswith("K="):
+                    result = line.strip()
+                else:
+                    raise ValueError(f"unexpected output from search worker: {line[:200]!r}")
+        except BaseException:
+            worker.terminate()
+            raise
+        if worker.wait():
+            raise subprocess.CalledProcessError(worker.returncode, command)
+    if not result:
+        raise ValueError("search worker did not report a result")
+    return result
 
 
 def _run_c(
@@ -34,36 +101,18 @@ def _run_c(
         for ticket in tickets
     ):
         raise ValueError("each ticket must contain six distinct numbers in 1..49")
-    with tempfile.TemporaryDirectory(prefix="bgs2-") as temporary:
-        executable = Path(temporary) / "big_k21_k54"
-        subprocess.run(
-            ["cc", "-O3", "-mcpu=native", str(C_SOURCE), "-lm", "-o", str(executable)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        command = [str(executable), str(len(tickets)), str(seconds), str(seed), "0", "25", "2"]
-        command.extend(str(number) for ticket in tickets for number in ticket)
-        environment = None
-        if checkpoint is not None:
-            import os
-
-            environment = os.environ.copy()
-            environment["BGS2_CHECKPOINT"] = str(checkpoint)
-        completed = subprocess.run(
-            command, check=True, capture_output=True, text=True, env=environment
-        )
-    line = completed.stdout.strip()
+    with _BUILD_LOCK:
+        executable = Path(_build_worker().name) / "big_k21_k54"
+    command = [str(executable), str(len(tickets)), str(seconds), str(seed), "0", "25", "2"]
+    command.extend(str(number) for ticket in tickets for number in ticket)
+    line = capture_search(command, len(tickets), checkpoint)
     prefix, ticket_text = line.split(" tickets=", 1)
     fields: dict[str, Any] = {}
     for item in prefix.split():
         if "=" in item:
             key, value = item.split("=", 1)
             fields[key] = value
-    values = ticket_text.split()
-    fields["tickets"] = [
-        list(map(int, values[index : index + 6])) for index in range(0, len(values), 6)
-    ]
+    fields["tickets"] = _parse_tickets(ticket_text, len(tickets))
     fields["cpu_seconds"] = float(fields.pop("cpu"))
     fields["seed"] = int(fields["seed"])
     fields["old_losing"] = int(fields["old_losing"])
@@ -104,6 +153,8 @@ def main() -> int:
     if not args.run or args.tickets is None:
         parser.error("use --check CERTIFICATE or --run --tickets JSON")
     raw_tickets = json.loads(args.tickets.read_text(encoding="utf-8"))
+    if isinstance(raw_tickets, dict):
+        raw_tickets = cast(dict[str, Any], raw_tickets)["tickets"]
     tickets = tuple(tuple(ticket) for ticket in raw_tickets)
     result = _run_c(tickets, args.seconds, args.seed, args.checkpoint)
     print(json.dumps(result, separators=(",", ":")))

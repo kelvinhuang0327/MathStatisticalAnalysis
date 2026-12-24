@@ -14,7 +14,15 @@ static double ru(){return (rn()>>11)*(1.0/9007199254740992.0);}
 #define PC __builtin_popcountll
 static u64 D[N];static uint8_t cv[N];static int *L[49],Ln[49];static u64 T[64];static int K;
 static double now(){struct timespec t;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);return t.tv_sec+t.tv_nsec*1e-9;}
-static void save_best(const u64 *layout){const char *path=getenv("BGS2_CHECKPOINT");if(!path)return;char tmp[4096];if(snprintf(tmp,sizeof tmp,"%s.tmp",path)>=(int)sizeof tmp)return;FILE *f=fopen(tmp,"w");if(!f)return;fputc('[',f);for(int k=0;k<K;k++){if(k)fputc(',',f);fputc('[',f);int first=1;for(int n=0;n<49;n++)if(layout[k]>>n&1){if(!first)fputc(',',f);fprintf(f,"%d",n+1);first=0;}fputc(']',f);}fputs("]\n",f);fclose(f);rename(tmp,path);}
+// The worker only computes. The parent owns checkpoint paths and persistence.
+static void report_best(const u64 *layout, double cpu) {
+    printf("best %.6f", cpu);
+    for (int k = 0; k < K; ++k)
+        for (int n = 0; n < 49; ++n)
+            if ((layout[k] >> n) & 1) printf(" %d", n + 1);
+    putchar('\n');
+    fflush(stdout);
+}
 static long exact(){long lose=0;int c[5];
  for(c[0]=0;c[0]<43;c[0]++)for(c[1]=c[0]+1;c[1]<44;c[1]++)for(c[2]=c[1]+1;c[2]<45;c[2]++){u64 m3=(1ULL<<c[0])|(1ULL<<c[1])|(1ULL<<c[2]);
   int h=0;for(int k=0;k<K;k++)if((T[k]&m3)==m3){h=1;break;} if(h)continue;
@@ -25,7 +33,12 @@ static long exact(){long lose=0;int c[5];
    u64 q=(~kill)&((1ULL<<49)-1)&~((2ULL<<c[4])-1);
    while(q){u64 x=q&-q;q^=x;u64 kk=0;for(int k=0;k<n1;k++)if(one[k]&x)kk|=one[k];lose+=PC(q&~kk);}}}}
  return lose;}
-int main(int ac,char**av){K=atoi(av[1]);double lim=atof(av[2]);u64 seed=atoll(av[3]);int rnd=atoi(av[4]);double Th=atof(av[5]),Tl=atof(av[6]);
+int main(int ac,char**av){
+ if(ac<7)return 2;
+ K=atoi(av[1]);
+ if(K<21 || K>54 || ac<7+6*K)return 2;
+ int report=ac==8+6*K && strcmp(av[7+6*K],"--progress")==0;
+ double lim=atof(av[2]);u64 seed=atoll(av[3]);int rnd=atoi(av[4]);double Th=atof(av[5]),Tl=atof(av[6]);
  s[0]=seed*0x9E3779B97F4A7C15ULL+1;s[1]=seed^0xD1B54A32D192ED03ULL;for(int i=0;i<20;i++)rn();
  for(int k=0;k<K;k++){T[k]=0;for(int j=0;j<6;j++)T[k]|=1ULL<<(atoi(av[7+6*k+j])-1);}
  long e0=exact();if(rnd)for(int k=0;k<K;k++){T[k]=0;while(PC(T[k])<6)T[k]|=1ULL<<(rn()%49);}
@@ -42,7 +55,7 @@ int main(int ac,char**av){K=atoi(av[1]);double lim=atof(av[2]);u64 seed=atoll(av
    if(d<=0||ru()<exp(-d/temp)){
     for(int j=0;j<Ln[a];j++){int i=L[a][j];if(!(D[i]&bb)&&PC(base&D[i])==2)cv[i]--;}
     for(int j=0;j<Ln[b];j++){int i=L[b][j];if(!(D[i]&ab)&&PC(base&D[i])==2)cv[i]++;}
-    T[k]=base|bb;cur+=d;if(cur<best){best=cur;memcpy(B,T,sizeof B);save_best(B);}}}}
+    T[k]=base|bb;cur+=d;if(cur<best){best=cur;memcpy(B,T,sizeof B);if(report)report_best(B,now()-t0);}}}}
  memcpy(T,B,sizeof B);long e1=exact();double tot=85900584.0;
  printf("K=%d start=%s seed=%s old_losing=%ld (%.4f%%) new_losing=%ld (%.4f%%) diff=%+.4fpp evals=%ld cpu=%.0f tickets=",K,rnd?"random":"current",av[3],e0,100*(1-e0/tot),e1,100*(1-e1/tot),100*(e0-e1)/tot,ev,now()-t0);
  for(int k=0;k<K;k++){for(int n=0;n<49;n++)if(T[k]>>n&1)printf("%d ",n+1);}puts("");}

@@ -10,6 +10,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -256,13 +257,15 @@ def test_project_scratch_database_boundary_does_not_cache_git_failures(
     real_check = locations._git_reports_path_ignored  # pyright: ignore[reportPrivateUsage]
     failures = [0]
 
-    def missing_git(_root: Path, _path: Path) -> bool:
+    def missing_git(*_args: object, **_kwargs: object) -> NoReturn:
         failures[0] += 1
         raise FileNotFoundError("git")
 
-    monkeypatch.setattr(locations, "_git_reports_path_ignored", missing_git)
-    assert not locations.is_project_scratch_database_boundary(path, repo)
-    assert failures == [1]
+    with monkeypatch.context() as failure_patch:
+        failure_patch.setattr(subprocess, "run", missing_git)
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+    assert failures == [2]
 
     calls = [0]
 

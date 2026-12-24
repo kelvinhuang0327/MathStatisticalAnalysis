@@ -7,7 +7,7 @@ import json
 import sqlite3
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -278,7 +278,7 @@ class SQLiteMultiWindowSuccessSourceReader:
             )
             for meta in strategy_metadata
         )
-        return source_with_default_null_contract(
+        source = source_with_default_null_contract(
             lottery_type="DAILY_539",
             run_id=run_id,
             schema_version=schema_version,
@@ -293,6 +293,7 @@ class SQLiteMultiWindowSuccessSourceReader:
                 "official-any-prize-target-event"
             ),
         )
+        return replace(source, selection_end_draw_id=str(self.selection_end))
 
     def _read_t539_strategy_metadata(
         self, connection: sqlite3.Connection, run_id: str
@@ -617,7 +618,7 @@ class SQLiteMultiWindowSuccessSourceReader:
         identities = tuple(
             _identity(item.strategy_id, item.strategy_version) for item in strategies
         )
-        return source_with_default_null_contract(
+        source = source_with_default_null_contract(
             lottery_type="POWER_LOTTO",
             run_id=run_id,
             schema_version=schema_version,
@@ -632,6 +633,7 @@ class SQLiteMultiWindowSuccessSourceReader:
                 "official-any-prize-target-event"
             ),
         )
+        return replace(source, selection_end_draw_id=str(self.selection_end))
 
     def _read_p638_strategy_metadata(
         self, connection: sqlite3.Connection, run_id: str

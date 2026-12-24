@@ -10,7 +10,6 @@ from fastapi import APIRouter, Path
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowAnalysis,
@@ -228,7 +227,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     strategy_set_fingerprint: str
     status: str
     draw_count: int
-    selection_end_draw_id: str = ""
+    selection_end_draw_id: str
     event: str
     evidence_status: str
     research_only: bool
@@ -242,7 +241,9 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     source_authority: str
 
     @classmethod
-    def from_value(cls, value: MultiWindowAnalysis) -> MultiWindowSuccessWindowsResponse:
+    def from_value(
+        cls, value: MultiWindowAnalysis, *, selection_end_draw_id: str
+    ) -> MultiWindowSuccessWindowsResponse:
         return cls(
             lottery_type=value.lottery_type,
             run_id=value.run_id,
@@ -252,6 +253,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
             strategy_set_fingerprint=value.strategy_set_fingerprint,
             status=value.status,
             draw_count=value.draw_count,
+            selection_end_draw_id=selection_end_draw_id,
             event=value.event,
             evidence_status=value.evidence_status,
             research_only=value.research_only,
@@ -335,12 +337,12 @@ def _query(
         source = source_reader_factory().load_source(run_id)
         if source is None:
             return _json_error(404, not_found_code, "The requested replay run was not found.")
-        selection_key = "DAILY_539" if source.lottery_type == "DAILY_539" else "POWER_LOTTO"
-        selection_end = load_selection_ends()[selection_key]
-        response = MultiWindowSuccessWindowsResponse.from_value(
-            analyze_multiwindow_success_windows(source)
+        if not source.selection_end_draw_id:
+            return _json_error(503, unavailable_code, unavailable_message)
+        return MultiWindowSuccessWindowsResponse.from_value(
+            analyze_multiwindow_success_windows(source),
+            selection_end_draw_id=source.selection_end_draw_id,
         )
-        return response.model_copy(update={"selection_end_draw_id": selection_end})
     except (MultiWindowSuccessQueryError, ValueError):
         return _json_error(503, unavailable_code, unavailable_message)
 

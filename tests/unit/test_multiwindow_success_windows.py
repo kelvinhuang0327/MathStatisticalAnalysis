@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -67,7 +68,7 @@ def _source(
         min_history=0,
         observations=observations,
     )
-    return source_with_default_null_contract(
+    source = source_with_default_null_contract(
         lottery_type=lottery_type,
         run_id="TEST_RUN",
         schema_version="test-schema",
@@ -79,6 +80,8 @@ def _source(
         strategies=(strategy,),
         source_authority="TEST_READ_ONLY_SOURCE",
     )
+    selection_end = "115000102" if lottery_type == "DAILY_539" else "114000065"
+    return replace(source, selection_end_draw_id=selection_end)
 
 
 def test_null_oracles_match_exact_game_combinatorics() -> None:

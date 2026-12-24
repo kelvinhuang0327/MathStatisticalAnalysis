@@ -18319,6 +18319,11 @@
             "type": "integer",
             "title": "Draw Count"
           },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id",
+            "default": ""
+          },
           "event": {
             "type": "string",
             "title": "Event"

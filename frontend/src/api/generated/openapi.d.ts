@@ -4496,6 +4496,7 @@ export interface components {
           "strategy_set_fingerprint": string
           "status": string
           "draw_count": number
+          "selection_end_draw_id"?: string
           "event": string
           "evidence_status": string
           "research_only": boolean

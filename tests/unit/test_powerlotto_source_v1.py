@@ -1,5 +1,6 @@
 """Regression checks for source-engine history ordering."""
 
+from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.powerlotto_biglotto_core import markov_ticket
 from lottolab.strategies.adapters.powerlotto_source_v1 import (
     source_engine_history,
@@ -29,3 +30,25 @@ def test_source_order_handles_descending_equal_and_short_histories() -> None:
     assert source_engine_history((old, old)) == (old, old)
     assert source_engine_history((old,)) == (old,)
     assert source_engine_history(()) == ()
+
+
+def test_tme_source_spec_corrects_markov_and_preserves_other_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import TME_OPTIMIZER_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            str(99000032 + index) if index < 35 else str(104000001 + index - 35),
+            "2010-01-01" if index < 35 else "2015-01-01",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(70)
+    )
+    original = WAVE4_STRATEGY_BY_ID["power_biglotto_tme_optimizer_4bet"]
+    before = original.predict_tickets(history, LotteryType.POWER_LOTTO)
+    after = TME_OPTIMIZER_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert TME_OPTIMIZER_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert (after[0], after[1], after[3]) == (before[0], before[1], before[3])
+    assert after[2][0] == source_markov_ticket(history)
+    assert len(after) == 4

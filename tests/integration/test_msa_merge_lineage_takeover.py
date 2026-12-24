@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
 from tools.msa_ranking_acceptance import ranking_items
 
@@ -54,6 +55,11 @@ from lottolab.interfaces.cli.replay_backfill import (
 from lottolab.strategies.adapters.base import CausalDrawRow
 
 pytestmark = pytest.mark.synthetic
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 FLAG = "--take-over-lineage"
 # Warm-ups of three and one draws, as the two Big Lotto K=10 candidates have 300 and 1.

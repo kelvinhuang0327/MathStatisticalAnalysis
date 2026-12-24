@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from lottolab.strategies.adapters.biglotto_covering_source_order_v1 import (
+from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.domain.draws import LotteryType
+from lottolab.strategies.adapters.biglotto_batch16 import (
     _covering_source_order_anchor_k,
     _covering_source_order_random_baseline,
     _covering_source_order_zero_overlap,
 )
-from lottolab.strategies.adapters.biglotto_sum_constraint_source_order_v1 import (
-    _sumc_legacy_numpy_argsort,
-)
+from lottolab.strategies.adapters.biglotto_batch17 import _sumc_legacy_numpy_argsort
 from lottolab.strategies.catalog import production_catalog
 
 
@@ -76,3 +76,17 @@ def test_source_order_versions_are_additive_catalog_entries() -> None:
     assert sum_new.version == "v1.0"
     assert sum_old.native_ticket_count == sum_new.native_ticket_count == 3
 
+
+
+def test_source_order_successors_preserve_parent_identity_fingerprints() -> None:
+    bindings, _ = native_strategy_inventory(LotteryType.BIG_LOTTO)
+    by_id = {binding.strategy.strategy_id: binding.strategy for binding in bindings}
+
+    assert (
+        by_id["legacy_biglotto__covering_strategy_research__214ecc206fc9"].fingerprint
+        == "01462efe88f6c8f874466ef307f968016b6717610f66ad21ffd82fc66ab3b5fd"
+    )
+    assert (
+        by_id["legacy_biglotto__backtest_sum_constraint__acb3b118300d"].fingerprint
+        == "ed9464715f8b435fae18643985f6cd9862a70fa07f1ccf092201a17dfaee3ee5"
+    )

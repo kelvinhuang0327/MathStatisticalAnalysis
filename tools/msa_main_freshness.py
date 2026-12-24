@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import sys
@@ -191,6 +192,17 @@ def check_official_tool_version(
     imports. It reads local Git metadata only; it never fetches or scans a tree.
     """
     if tool_name not in OFFICIAL_TOOL_PATHS:
+        return 0
+    # Unit tests set this via tests/unit/conftest.py without importing the
+    # official tools (importing them pollutes certificate source-closure
+    # checks). Only honored inside pytest and only on the production CLI
+    # path (main_checkout unset); direct guard tests pass main_checkout
+    # explicitly and still exercise the real check.
+    if (
+        main_checkout is None
+        and os.environ.get("MSA_OFFICIAL_TOOL_VERSION_CHECK") == "off"
+        and "PYTEST_CURRENT_TEST" in os.environ
+    ):
         return 0
 
     output = stdout or sys.stdout

@@ -15,6 +15,7 @@ from lottolab.application import replay_official_ranking as ranking
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_official_ranking_reads import official_ranking_data
+from lottolab.interfaces.cli.heavy_slot_dispatch import maybe_exec_under_slot
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
@@ -343,6 +344,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expect-full-ranked must be non-negative")
     if args.include_recount_reference and not args.json:
         parser.error("--include-recount-reference requires --json")
+    if argv is None:
+        queued = maybe_exec_under_slot(
+            "stage-rank-preview",
+            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+        )
+        if queued is not None:
+            return queued
 
     results: list[dict[str, Any]] = []
     for raw_database in args.databases:

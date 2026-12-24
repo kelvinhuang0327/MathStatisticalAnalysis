@@ -65,10 +65,22 @@ def _run_cli(
     )
 
 
-def _worker_code(state_path: Path) -> str:
+def _worker_code(state_path: Path, *, atomic: bool = True) -> str:
     return (
-        "import fcntl, json, os, sys\n"
+        "import fcntl, json, os, sys, time\n"
         f"state_path = {str(state_path)!r}\n"
+        f"atomic = {atomic!r}\n"
+        "def write_state(state):\n"
+        "    temporary_path = state_path + f'.{os.getpid()}.tmp'\n"
+        "    destination = temporary_path if atomic else state_path\n"
+        "    with open(destination, 'w', encoding='utf-8') as temporary_file:\n"
+        "        pause_ready = os.environ.pop('MSA_TEST_STATE_PAUSE_READY', None)\n"
+        "        pause_release = os.environ.pop('MSA_TEST_STATE_PAUSE_RELEASE', None)\n"
+        "        if pause_ready and pause_release:\n"
+        "            open(pause_ready, 'w').close()\n"
+        "            while not os.path.exists(pause_release): time.sleep(0.001)\n"
+        "        json.dump(state, temporary_file)\n"
+        "    if atomic: os.replace(temporary_path, state_path)\n"
         "lock = open(state_path + '.lock', 'a+', encoding='utf-8')\n"
         "fcntl.lockf(lock.fileno(), fcntl.LOCK_EX)\n"
         "try:\n"
@@ -79,7 +91,7 @@ def _worker_code(state_path: Path) -> str:
         "    state['active'] += 1\n"
         "    state['max_active'] = max(state['max_active'], state['active'])\n"
         "    state['started'].append(sys.argv[1])\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    write_state(state)\n"
         "finally:\n"
         "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
         "print('READY ' + sys.argv[1], flush=True)\n"
@@ -89,7 +101,7 @@ def _worker_code(state_path: Path) -> str:
         "    state = json.loads(open(state_path, encoding='utf-8').read())\n"
         "    state['active'] -= 1\n"
         "    state['completed'] += 1\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    write_state(state)\n"
         "finally:\n"
         "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
     )
@@ -155,6 +167,52 @@ def _wait_for_next_started(state_path: Path, current_count: int) -> list[str]:
             return started
         time.sleep(0.01)
     raise AssertionError(f"no worker started after {current_count} workers")
+
+
+def test_state_json_writer_never_exposes_a_truncated_file(tmp_path: Path) -> None:
+    observations: dict[bool, object] = {}
+    for atomic in (False, True):
+        state_path = tmp_path / f"state-{atomic}.json"
+        state_path.write_text(
+            '{"active": 0, "max_active": 0, "started": [], "completed": 0}',
+            encoding="utf-8",
+        )
+        ready_path = tmp_path / f"writer-ready-{atomic}"
+        release_path = tmp_path / f"writer-release-{atomic}"
+        environment = os.environ.copy()
+        environment["MSA_TEST_STATE_PAUSE_READY"] = str(ready_path)
+        environment["MSA_TEST_STATE_PAUSE_RELEASE"] = str(release_path)
+        writer = subprocess.Popen(
+            [sys.executable, "-B", "-c", _worker_code(state_path, atomic=atomic), "paused"],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ready_path.exists(), "writer did not pause between open and write"
+            if atomic:
+                observations[atomic] = json.loads(state_path.read_text(encoding="utf-8"))
+            else:
+                with pytest.raises(json.JSONDecodeError):
+                    json.loads(state_path.read_text(encoding="utf-8"))
+                observations[atomic] = "JSONDecodeError"
+        finally:
+            release_path.touch()
+            assert writer.wait(timeout=5) == 0, (
+                writer.stderr.read() if writer.stderr is not None else "writer failed"
+            )
+    assert observations[False] == "JSONDecodeError"
+    assert observations[True] == {
+        "active": 0,
+        "max_active": 0,
+        "started": [],
+        "completed": 0,
+    }
 
 
 def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:

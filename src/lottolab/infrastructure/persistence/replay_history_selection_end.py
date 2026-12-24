@@ -88,7 +88,8 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
             limit=1,
             offset=0,
         )["total_count"]
-        visible: list[JsonObject] = []
+        visible_count = 0
+        selected: list[JsonObject] = []
         hidden_count = 0
         for start in range(0, int(raw_total), 200):
             page = super().query(
@@ -114,12 +115,13 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                 ):
                     hidden_count += 1
                     continue
-                visible.append(item)
-        selected = visible[offset : offset + limit]
+                if offset <= visible_count < offset + limit:
+                    selected.append(item)
+                visible_count += 1
         bound = selection_upper_bound(lottery_type) if lottery_type else None
         return {
             "items": selected,
-            "total_count": len(visible),
+            "total_count": visible_count,
             "limit": limit,
             "offset": offset,
             "selection_end_draw_id": bound,

@@ -55,6 +55,24 @@ def _clone_shared(source: Path, destination: Path) -> None:
     )
 
 
+def _copy_clone(source: Path, destination: Path) -> None:
+    shutil.copyfile(source, destination)
+
+
+def _portable_exchange(left: Path, right: Path) -> None:
+    intermediate = left.with_name(f"{left.name}.test-exchange")
+    if intermediate.exists():
+        raise FileExistsError(intermediate)
+    os.replace(left, intermediate)
+    os.replace(right, left)
+    os.replace(intermediate, right)
+
+
+def _enable_portable_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(share.msa_worktree_new, "_clonefile", _copy_clone)
+    monkeypatch.setattr(share, "_rename_swap", _portable_exchange)
+
+
 def _plan(
     repo: Path,
     worktrees: list[Path],
@@ -210,6 +228,7 @@ def test_target_change_before_exchange_is_preserved_and_temp_is_removed(tmp_path
         repo / "large.bin",
         tmp_path / "recovery.jsonl",
         share.object_format(repo),
+        clone_file=_copy_clone,
         phase_hook=mutate,
     )
     assert not ok
@@ -262,7 +281,10 @@ def test_protected_and_process_cwd_worktrees_are_skipped(tmp_path: Path) -> None
     assert reasons["有程序工作目錄位於工作樹"] == 1
 
 
-def test_salvage_snapshot_is_unchanged_after_share(tmp_path: Path) -> None:
+def test_salvage_snapshot_is_unchanged_after_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_portable_replacement(monkeypatch)
     repo, worktree = _make_repo(tmp_path)
     before = msa_worktree_salvage.snapshot(worktree)
     plan = _plan(repo, [worktree])
@@ -270,6 +292,7 @@ def test_salvage_snapshot_is_unchanged_after_share(tmp_path: Path) -> None:
         plan,
         log=tmp_path / "share.jsonl",
         object_format=share.object_format(repo),
+        private_size=lambda path: path.stat().st_size,
     )
     after = msa_worktree_salvage.snapshot(worktree)
     assert outcome.replaced == 1
@@ -287,16 +310,24 @@ def _kill_worker(
         if path.name == target_name and phase == kill_phase:
             os.kill(os.getpid(), signal.SIGKILL)
 
-    share.execute_plan(plan, log=log, object_format=object_format, phase_hook=stop)
+    share.execute_plan(
+        plan,
+        log=log,
+        object_format=object_format,
+        private_size=lambda path: path.stat().st_size,
+        phase_hook=stop,
+    )
 
 
 @pytest.mark.parametrize("target_index", [0, 1, 2], ids=["first", "middle", "last"])
 @pytest.mark.parametrize("phase", ["before_exchange", "after_exchange"])
 def test_sigkill_recovery_at_each_exchange_boundary(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     target_index: int,
     phase: str,
 ) -> None:
+    _enable_portable_replacement(monkeypatch)
     repo, _unused = _make_repo(
         tmp_path,
         {f"file-{index}.bin": bytes([65 + index]) * (512 * 1024) for index in range(3)},
@@ -323,7 +354,12 @@ def test_sigkill_recovery_at_each_exchange_boundary(
     assert errors == []
     assert not list(clone.glob(f"{share.TEMP_PREFIX}*.tmp"))
     rerun = _plan(repo, [clone])
-    share.execute_plan(rerun, log=log, object_format=share.object_format(repo))
+    share.execute_plan(
+        rerun,
+        log=log,
+        object_format=share.object_format(repo),
+        private_size=lambda path: path.stat().st_size,
+    )
     assert _git(clone, "status", "--porcelain") == ""
     for index in range(3):
         name = f"file-{index}.bin"

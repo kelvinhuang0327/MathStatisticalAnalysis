@@ -18,38 +18,37 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tools"))
 
 import msa_inventory_ranking_coverage as coverage  # noqa: E402
+from lottolab.application.holdout.promotion import load_selection_ends  # noqa: E402
 from lottolab.application.replay_strategy_inventory import (  # noqa: E402
     load_replay_strategy_inventory,
+)
+from lottolab.domain.draws import LotteryType  # noqa: E402
+from lottolab.infrastructure.persistence.repositories import (  # noqa: E402
+    SQLiteDrawRepository,
 )
 
 SCHEMA = "msa-outside-ranking-denominator/1"
 CONFIG = ROOT / "config" / "outside_denominator_classification.json"
-BOUNDARIES = ROOT / "config" / "holdout_boundaries.json"
 
 
-def _selection_limits() -> dict[str, int]:
-    values = json.loads(BOUNDARIES.read_text(encoding="utf-8"))
-    return {lottery: int(value["selection_end"]) for lottery, value in values.items()}
-
-
-LIMITS = _selection_limits()
+LIMITS = {lottery: int(draw_id) for lottery, draw_id in load_selection_ends().items()}
 
 
 def _selection_end_dates(draw_database: Path) -> dict[str, str]:
     uri = f"file:{draw_database.resolve().as_posix()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     try:
+        # The guarded repository reads in experiment mode, so nothing after
+        # the selection end can be returned.
+        repository = SQLiteDrawRepository(connection)
         result: dict[str, str] = {}
         for lottery, draw_id in LIMITS.items():
-            row = connection.execute(
-                "SELECT draw_date FROM draws WHERE lottery_type=? AND draw_number=?",
-                (lottery, str(draw_id)),
-            ).fetchone()
-            if row is None:
+            record = repository.find(LotteryType(lottery), str(draw_id))
+            if record is None:
                 raise ValueError(
                     f"selection-end draw missing from draw database: {lottery}/{draw_id}"
                 )
-            result[lottery] = str(row[0])
+            result[lottery] = record.draw_date.isoformat()
         return result
     finally:
         connection.close()

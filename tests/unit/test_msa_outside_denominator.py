@@ -183,3 +183,27 @@ def test_database_periods_keeps_execution_versions_separate(tmp_path: Path) -> N
     assert periods[("BIG_LOTTO", "split-run", "v1")] == 400
 
 
+
+
+def test_selection_end_dates_come_from_the_guarded_repository(tmp_path: Path) -> None:
+    database = tmp_path / "draws.sqlite3"
+    connection = report.sqlite3.connect(database)
+    connection.execute(
+        "CREATE TABLE draws (id INTEGER, lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
+        "main_numbers_json TEXT, special_numbers_json TEXT, normalized_record_hash TEXT, "
+        "source_name TEXT, source_reference TEXT, ingestion_run_id TEXT, created_at TEXT, "
+        "updated_at TEXT)"
+    )
+    connection.executemany(
+        "INSERT INTO draws VALUES (?, ?, ?, '2000-01-02', '[1,2,3,4,5,6]', '[7]', 'h', 's', "
+        "'r', 'run', '2000-01-02T00:00:00Z', '2000-01-02T00:00:00Z')",
+        [
+            (index, lottery, str(draw))
+            for index, (lottery, draw) in enumerate(report.LIMITS.items(), 1)
+        ],
+    )
+    connection.commit()
+    connection.close()
+    assert report._selection_end_dates(database) == {  # pyright: ignore[reportPrivateUsage]
+        lottery: "2000-01-02" for lottery in report.LIMITS
+    }

@@ -2505,6 +2505,169 @@ def test_finish_unknown_space_and_legacy_start_field_remain_nonblocking(
     assert "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN" in finished.stdout
 
 
+def _create_sparse_file(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as stream:
+        stream.truncate(size)
+
+
+def test_large_file_scan_classifies_boundary_merge_symlink_and_keep(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_guard_module()
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.0)
+    output_root = tmp_path / "scratch" / "task-output"
+    output_root.mkdir(parents=True)
+    large_bytes = 100 * 1024**2
+    _create_sparse_file(output_root / "under-limit.bin", large_bytes - 1)
+    _create_sparse_file(output_root / "clear.bin", large_bytes)
+    _create_sparse_file(output_root / "keep.bin", large_bytes)
+    _create_sparse_file(output_root / "pending" / "merge.bin", large_bytes)
+    (output_root / "pending" / "MERGE_PENDING.json").write_text("{}\n", encoding="utf-8")
+    outside = tmp_path / "outside.bin"
+    _create_sparse_file(outside, large_bytes)
+    (output_root / "linked.bin").symlink_to(outside)
+
+    found = module._scan_large_files(
+        output_root,
+        scratch_root=output_root.parent,
+        keep_reasons={"keep.bin": "needed for owner comparison"},
+    )
+
+    assert found == [
+        {
+            "relative_path": "clear.bin",
+            "bytes": large_bytes,
+            "classification": "CLEAR_CANDIDATE",
+            "keep_reason": None,
+        },
+        {
+            "relative_path": "keep.bin",
+            "bytes": large_bytes,
+            "classification": "RETAINED",
+            "keep_reason": "needed for owner comparison",
+        },
+        {
+            "relative_path": "pending/merge.bin",
+            "bytes": large_bytes,
+            "classification": "WAITING_MERGE",
+            "keep_reason": None,
+        },
+    ]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing", "permission"])
+def test_finish_scan_failures_keep_done_readable_and_exit_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    module = _load_guard_module()
+    run_guard_root = tmp_path / "run-guard-20261221"
+    task_path = run_guard_root / f"finish-{failure}"
+    task_path.mkdir(parents=True)
+    output_root = tmp_path / "missing-output" if failure == "missing" else tmp_path / "output"
+    if failure != "missing":
+        output_root.mkdir()
+    (task_path / "owner.json").write_text(
+        json.dumps({"code": f"finish-{failure}", "output_root_path": str(output_root)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(module.ROOT_OVERRIDE_ENV, str(run_guard_root))
+    monkeypatch.setenv(module.TEST_FREE_BYTES_OVERRIDE_ENV, str(4 * 1024**3))
+    if failure == "timeout":
+        clock_values = iter((0.0, module.LARGE_FILE_SCAN_TIMEOUT_SECONDS))
+        monkeypatch.setattr(module.time, "monotonic", lambda: next(clock_values))
+    elif failure == "permission":
+        original_scandir = module.os.scandir
+
+        def deny_output_root(directory: str | os.PathLike[str]) -> Any:
+            if Path(directory) == output_root:
+                raise PermissionError("injected scan denial")
+            return original_scandir(directory)
+
+        monkeypatch.setattr(module.os, "scandir", deny_output_root)
+
+    args = type(
+        "FinishArgs",
+        (),
+        {
+            "finish": f"finish-{failure}",
+            "result": "987",
+            "outcome": "COMPLETED",
+            "reason": None,
+            "next": None,
+            "next_by": None,
+            "keep": None,
+        },
+    )()
+    exit_code = module._finish(args, [run_guard_root], FIXED_NOW)
+    output = capsys.readouterr().out
+    done = json.loads((task_path / "DONE").read_text(encoding="utf-8"))
+
+    assert exit_code == 0
+    assert done["code"] == f"finish-{failure}"
+    assert done["outcome"] == "COMPLETED"
+    assert done["large_files"] == []
+    assert sum(line.startswith("WARN=large-file scan failed:") for line in output.splitlines()) == 1
+
+
+def test_finish_keep_argument_is_repeatable_and_lists_only_clear_candidates(
+    isolate_guard_root: Path,
+) -> None:
+    output_root = isolate_guard_root.parent / "large-output"
+    claimed = _run_guard(
+        "finish-large-output",
+        "--goal",
+        "scan large output files",
+        "--output-root",
+        str(output_root),
+    )
+    output_root.mkdir()
+    large_bytes = 100 * 1024**2
+    _create_sparse_file(output_root / "clear.bin", large_bytes)
+    _create_sparse_file(output_root / "keep.bin", large_bytes)
+    finished = _run_guard(
+        "--finish",
+        "finish-large-output",
+        "--result",
+        "988",
+        "--keep",
+        "keep.bin=owner needs this file",
+        "--keep",
+        "not-present.bin=second keep reason",
+    )
+    done = json.loads((isolate_guard_root / "finish-large-output" / "DONE").read_text())
+
+    assert claimed.returncode == 0
+    assert finished.returncode == 0
+    assert done["large_files"] == [
+        {
+            "relative_path": "clear.bin",
+            "bytes": large_bytes,
+            "classification": "CLEAR_CANDIDATE",
+            "keep_reason": None,
+        },
+        {
+            "relative_path": "keep.bin",
+            "bytes": large_bytes,
+            "classification": "RETAINED",
+            "keep_reason": "owner needs this file",
+        },
+    ]
+    assert (output_root / "owner-delete-list.txt").read_text(encoding="utf-8") == (
+        f"{output_root / 'clear.bin'}\n"
+    )
+    lines = finished.stdout.splitlines()
+    preview_index = lines.index("OWNER_DELETE_PREVIEW")
+    execute_index = lines.index("OWNER_DELETE_EXECUTE (Owner only)")
+    assert lines[preview_index + 1].startswith("cd ")
+    assert " && " in lines[preview_index + 1]
+    assert "--from-list" in lines[preview_index + 1]
+    assert "--execute --from-list" in lines[execute_index + 1]
+
+
 def test_disk_usage_read_failure_returns_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_guard_module()
     monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)

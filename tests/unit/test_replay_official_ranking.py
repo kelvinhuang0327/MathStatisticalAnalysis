@@ -260,6 +260,8 @@ def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
 
     json_safe_row = json.loads(json.dumps(row))
     assert json_safe_row.pop("warmup_excluded_count") == 0
+    json_safe_row.pop("ticket_sequence_fingerprint")
+    json_safe_row.pop("same_tickets_as")
     comparison = {key: json_safe_row.pop(key) for key in ranking.COMPARISON_FIELDS}
     assert comparison == {
         **dict.fromkeys(ranking.COMPARISON_FIELDS),

@@ -107,6 +107,10 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
@@ -616,7 +620,14 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native DAILY_539 strategy id: {layout_id}")
             bindings[layout_id] = binding
     elif lottery_type is LotteryType.POWER_LOTTO:
-        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES):
+        for spec in (
+            *WAVE1_STRATEGIES,
+            *WAVE2_STRATEGIES,
+            *WAVE3_STRATEGIES,
+            *WAVE4_STRATEGIES,
+            *WAVE5_STRATEGIES,
+            *WAVE6_STRATEGIES,
+        ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
         for binding in power_layout_bindings():

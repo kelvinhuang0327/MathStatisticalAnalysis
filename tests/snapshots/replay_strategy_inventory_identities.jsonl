@@ -1703,6 +1703,8 @@
 {"fingerprint":"37198f4e694b386958badc37fa8e28d9c6dad357cb51be3de0deb8abbd65e67c","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_backtest_10bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cag_3bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"afe18443bb197b588972949fdb1237e74da700d89a80be5acef2247d338a657c","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cag_3bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
+{"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cag_3bet_sourcefix","strategy_version":"v1-source-parity"}
+{"fingerprint":"be511a84a4647aefdbca7894707dd99d97d4d495cb4795f69213ed38555c3e02","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cag_3bet_sourcefix_layout","strategy_version":"v1-source-parity+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cold_hunter_1bet","strategy_version":"v0.1-t539-batch15"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_core_satellite_12bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"d0404a0a6df6e1cc17f390a341d3054d4f35bca602ab541ea29301ed4c4e5f7f","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_core_satellite_12bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}

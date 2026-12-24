@@ -56,6 +56,7 @@ def test_all_known_fixes_have_distinct_parent_and_layout_identities() -> None:
         "two_bet_elite_2bet",
         "two_bet_final_2bet",
         "asm_3bet",
+        "cag_3bet",
     }
     expected_parents = {f"t539_biglotto_{name}_sourcefix" for name in expected}
     assert parents == expected_parents

@@ -243,6 +243,25 @@ def source_asm(history: tuple[P638HistoryRow, ...]) -> tuple[tuple[int, ...], ..
     )
 
 
+def source_cag(history: tuple[P638HistoryRow, ...]) -> tuple[tuple[int, ...], ...]:
+    candidates = core.weighted_candidates(
+        (
+            (core.deviation_ticket(history), 2.0),
+            (source_markov_ticket(history), 1.5),
+            (core.statistical_ticket(history), 1.0),
+        ),
+        limit=15,
+        excluded=core.kill_numbers(history, 10),
+    )
+    matrix = wave5._cooccurrence_matrix(history)
+    rows: list[tuple[int, ...]] = []
+    for anchor in candidates[:3]:
+        companions = [(n, matrix[anchor][n]) for n in set(candidates) if n != anchor]
+        companions.sort(key=lambda pair: (pair[1], -candidates.index(pair[0])), reverse=True)
+        rows.append(core.ticket([anchor, *(number for number, _ in companions[:4])]))
+    return tuple(rows)
+
+
 def source_batch_dms(
     history: tuple[P638HistoryRow, ...], solo: bool
 ) -> tuple[tuple[int, ...], ...]:
@@ -299,6 +318,7 @@ def source_parity_extra_adapters() -> tuple[Daily539BigLottoPortableAdapter, ...
         "t539_biglotto_dms_3bet": source_dms,
         "t539_biglotto_hpsb_1bet": source_hpsb,
         "t539_biglotto_asm_3bet": source_asm,
+        "t539_biglotto_cag_3bet": source_cag,
     }
     specs = {spec.strategy_id: spec for spec in DAILY539_BIGLOTTO_PORTABLE_SPECS}
     extras = tuple(

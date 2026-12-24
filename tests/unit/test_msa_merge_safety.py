@@ -306,3 +306,14 @@ def test_clone_mode_retains_backup_when_space_check_fails(tmp_path: Path) -> Non
             preserve_failed=True,
         )
     assert backup.read_bytes() == target.read_bytes()
+
+
+def test_integrity_check_rejects_a_database_that_reports_problems(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE sample (value INTEGER CHECK (value > 0))")
+        connection.execute("PRAGMA ignore_check_constraints=ON")
+        connection.execute("INSERT INTO sample VALUES (-1)")
+
+    with pytest.raises(ValueError, match="quick_check failed"):
+        msa_merge_safety.verify_database_integrity(target)

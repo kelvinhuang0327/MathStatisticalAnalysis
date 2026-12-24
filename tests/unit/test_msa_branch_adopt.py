@@ -343,13 +343,16 @@ def test_foreign_merge_head_is_left_alone(
     assert (world.work / ".git" / "MERGE_HEAD").read_bytes() == heads
 
 
-def _arm(world: World, tmp: Path, *, hook: bool) -> Path:
-    """Make git kill its whole process group once, mid-checkout or before commit."""
+def _arm(world: World, tmp: Path, *, hook: str = "", tool_too: bool = True) -> Path:
+    """Make git be SIGKILLed once, mid-checkout or before commit, with or without the tool."""
     flag = tmp / "armed"
     flag.write_text("x", encoding="ascii")
-    boom = f"if [ -e {shlex.quote(str(flag))} ]; then rm {shlex.quote(str(flag))}; kill -9 0; fi"
+    # $PPID of the filter shell and of the hook is git; its parent is the tool.
+    victims = "$(ps -o ppid= -p $PPID) $PPID" if tool_too else "$PPID"
+    quoted = shlex.quote(str(flag))
+    boom = f"if [ -e {quoted} ]; then rm {quoted}; kill -9 {victims}; fi"
     if hook:
-        path = world.work / ".git" / "hooks" / "pre-merge-commit"
+        path = world.work / ".git" / "hooks" / hook
         path.write_text(f"#!/bin/sh\n{boom}\n", encoding="utf-8")
         path.chmod(0o755)
     else:
@@ -358,16 +361,15 @@ def _arm(world: World, tmp: Path, *, hook: bool) -> Path:
     return flag
 
 
-def _killed_apply(world: World) -> None:
+def _killed_apply(world: World, expected: int = -9) -> None:
     result = subprocess.run(
         [sys.executable, "-B", SCRIPT, "--apply"],
         cwd=world.work,
         capture_output=True,
         env=os.environ.copy(),
-        start_new_session=True,
         check=False,
     )
-    assert result.returncode == -9, result.stdout
+    assert result.returncode == expected, result.stdout
 
 
 def _prepare(world: World, *, local_commit: bool) -> tuple[str, str]:
@@ -383,15 +385,15 @@ def _prepare(world: World, *, local_commit: bool) -> tuple[str, str]:
 
 @pytest.mark.parametrize(
     ("local_commit", "hook"),
-    [(False, False), (True, False), (True, True)],
-    ids=["mid-fast-forward", "mid-merge-checkout", "mid-merge-before-commit"],
+    [(False, ""), (True, ""), (True, "pre-merge-commit"), (True, "commit-msg")],
+    ids=["mid-fast-forward", "mid-merge-checkout", "mid-merge-index", "mid-merge-commit"],
 )
 def test_forced_termination_recovers_on_next_run(
     world: World,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     local_commit: bool,
-    hook: bool,
+    hook: str,
 ) -> None:
     local, remote = _prepare(world, local_commit=local_commit)
     flag = _arm(world, tmp_path, hook=hook)
@@ -399,6 +401,7 @@ def test_forced_termination_recovers_on_next_run(
     assert not flag.exists()
     assert world.head() == local
     assert (world.work / "a-new.txt").exists()
+    assert (world.work / ".git" / "MERGE_HEAD").exists() == (hook == "commit-msg")
     code, out = run(capsys)
     assert code == adopt.INTERRUPTED, out
     code, out = run(capsys, "--apply")
@@ -407,11 +410,22 @@ def test_forced_termination_recovers_on_next_run(
     assert_adopted(world, local, remote)
 
 
+def test_killed_git_alone_is_reported_and_recovered(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    local, remote = _prepare(world, local_commit=False)
+    _arm(world, tmp_path, tool_too=False)
+    _killed_apply(world, adopt.INTERRUPTED)
+    code, out = run(capsys, "--apply")
+    assert code == adopt.ADOPTED, out
+    assert_adopted(world, local, remote)
+
+
 def test_recovery_keeps_an_edit_made_after_the_interruption(
     world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _prepare(world, local_commit=False)
-    _arm(world, tmp_path, hook=False)
+    _arm(world, tmp_path)
     _killed_apply(world)
     (world.work / "shared.txt").write_text("edited by hand\n", encoding="utf-8")
     code, out = run(capsys, "--apply")

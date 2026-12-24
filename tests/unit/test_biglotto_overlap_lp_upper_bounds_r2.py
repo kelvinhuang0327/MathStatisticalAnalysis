@@ -64,7 +64,14 @@ def test_big_lotto_api_returns_each_new_bound_without_changing_table_rows() -> N
     big_lotto = cast(
         dict[str, Any], api.get(table_path, params={"lottery": "BIG_LOTTO"}).json()
     )
-    assert [row["ticket_count"] for row in big_lotto["rows"]] == list(range(1, 21))
+    rows = cast(list[dict[str, Any]], big_lotto["rows"])
+    assert [row["ticket_count"] for row in rows[:20]] == list(range(1, 21))
+    assert [row["ticket_count"] for row in rows[20:]] == list(range(21, 55))
+    for row in rows[20:38]:
+        ceiling = Fraction(r2.CERTIFIED_BOUND_OUTCOMES[row["ticket_count"]], TOTAL)
+        assert row["ceiling_probability"] == str(ceiling)
+        assert row["ceiling_kind"] == "UPPER_BOUND"
+        assert Fraction(row["best_known_probability"]) <= ceiling
     for lottery in ("DAILY_539", "POWER_LOTTO"):
         other = cast(
             dict[str, Any],

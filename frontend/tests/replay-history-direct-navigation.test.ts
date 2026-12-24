@@ -35,12 +35,14 @@ describe('Replay History direct navigation', () => {
   it('opens the existing page from primary navigation and marks only it current', async () => {
     const wrapper = mount(App)
     unmountApp = () => wrapper.unmount()
+    await vi.dynamicImportSettled()
+    await flushPromises()
 
-    const navigation = wrapper.get('nav[aria-label="Primary navigation"]')
+    const navigation = wrapper.get('nav[aria-label="主要導覽"]')
     const replayHistoryLink = navigation.get('a[href="#/replay-history"]')
     const futureModulesLink = navigation.get('a[href="#/future-modules"]')
 
-    expect(replayHistoryLink.text()).toBe('Replay History')
+    expect(replayHistoryLink.text()).toBe('回放紀錄')
     expect(replayHistoryLink.attributes('href')).toBe('#/replay-history')
     expect(futureModulesLink.attributes('aria-current')).toBe('page')
 
@@ -50,11 +52,18 @@ describe('Replay History direct navigation', () => {
       ),
     ).toBe(true)
 
+    const replayHistoryGroup = replayHistoryLink.element.closest('details')
+    if (replayHistoryGroup && !replayHistoryGroup.open) {
+      const summary = replayHistoryGroup.querySelector('summary')
+      const groupToggle = navigation.findAll('summary').find((candidate) => candidate.element === summary)
+      await groupToggle?.trigger('click')
+    }
     const routeChanged = new Promise<void>((resolve) => {
       window.addEventListener('hashchange', () => resolve(), { once: true })
     })
     await replayHistoryLink.trigger('click')
     await routeChanged
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     expect(window.location.hash).toBe('#/replay-history')

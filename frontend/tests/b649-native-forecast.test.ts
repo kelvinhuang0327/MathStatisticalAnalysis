@@ -249,6 +249,9 @@ function canonicalForecast() {
     portfolio_actual_sha256: 'b'.repeat(64),
     portfolio_method_id: 'B649_SEALED_GEOMETRY_PORTFOLIO',
     portfolio_method_version: '8.0.0',
+    k5_official_any_prize_probability: '547495/3579191',
+    k10_official_any_prize_probability: '536005/1827672',
+    k20_official_any_prize_probability: '1864666/3579191',
   }
 }
 

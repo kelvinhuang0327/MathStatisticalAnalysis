@@ -20,8 +20,10 @@ from tools.msa_merge_lineage_extend import (
 
 from lottolab.application.holdout import promotion
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionLineageDecision,
     install_cell_lineage_schema,
     install_execution_lineage_schema,
+    record_execution_lineage_decision,
     resolve_execution_lineage_groups,
     retired_execution_marker,
 )
@@ -554,7 +556,8 @@ def test_leading_warmup_version_requires_opt_in_and_advances_when_enabled(
         _seed_chain(connection, evidence)
         total = warmup_count + complete_count
         statuses = ("NOT_ELIGIBLE",) * warmup_count + ("COMPLETE",) * complete_count
-        targets = tuple(str(110000001 + i) for i in range(total))
+        # The last target is the draw the chain tip evaluates.
+        targets = (*(str(110000001 + i) for i in range(total - 1)), "115000001")
         _seed_multi_cell_run(
             connection,
             run_id="run-c",
@@ -700,8 +703,9 @@ def test_leading_warmup_numeric_draw_order_and_chain_tip_ordering(tmp_path: Path
             run_id="run-c",
             created_at="2026-03-01T00:00:00Z",
             execution_version="C",
-            statuses=("NOT_ELIGIBLE", "COMPLETE"),
-            targets=("99000001", "100000001"),
+            statuses=("NOT_ELIGIBLE", "COMPLETE", "COMPLETE"),
+            # 115000001 is the draw the chain tip evaluates.
+            targets=("99000001", "100000001", "115000001"),
         )
         connection.commit()
 
@@ -720,5 +724,143 @@ def test_leading_warmup_numeric_draw_order_and_chain_tip_ordering(tmp_path: Path
         decision = plan.candidates[0].decisions[0]
         assert decision.action == "RETIRE"
         assert decision.reason == "NOT_NEWER_THAN_CHAIN_TIP"
+    finally:
+        connection.close()
+
+
+def _activate(connection: sqlite3.Connection, execution_version: str) -> None:
+    connection.commit()
+    connection.execute("BEGIN IMMEDIATE")
+    record_execution_lineage_decision(
+        connection,
+        ExecutionLineageDecision(
+            decision_id=f"activate-{execution_version}",
+            decision_type="ACTIVATE",
+            lottery_type=COHORT[0],
+            strategy_id=COHORT[1],
+            strategy_version=COHORT[2],
+            execution_version=execution_version,
+            replacement_execution_version=None,
+            decision_actor="test-owner",
+            decision_basis="test chain root",
+            source_locator="test",
+            source_sha256="0" * 64,
+            source_timestamp="2026-01-01T00:00:00Z",
+        ),
+    )
+    connection.commit()
+
+
+def _seed_window(
+    connection: sqlite3.Connection,
+    execution_version: str,
+    created_at: str,
+    draws: Sequence[int],
+    warmup: int = 0,
+) -> None:
+    _seed_multi_cell_run(
+        connection,
+        run_id=f"run-{execution_version}",
+        created_at=created_at,
+        execution_version=execution_version,
+        statuses=["NOT_ELIGIBLE"] * warmup + ["COMPLETE"] * (len(draws) - warmup),
+        targets=[str(115000000 + draw) for draw in draws],
+    )
+
+
+def _lineage_rows(connection: sqlite3.Connection) -> list[tuple[object, ...]]:
+    return connection.execute(
+        "SELECT * FROM replay_backfill_execution_lineage ORDER BY decision_id"
+    ).fetchall()
+
+
+@pytest.mark.parametrize(
+    ("draws", "blocked"),
+    [
+        ((1, 2), "current=3,new=2,missing=1"),
+        ((2, 3, 4), "current=3,new=3,missing=1"),
+        ((1, 2, 3), None),
+        ((1, 2, 3, 4), None),
+    ],
+    ids=["shorter", "same-count-other-draws", "same-draws", "longer"],
+)
+def test_chain_advances_only_when_new_version_keeps_every_evaluated_draw(
+    tmp_path: Path, draws: tuple[int, ...], blocked: str | None
+) -> None:
+    connection = _connection()
+    try:
+        _seed_window(connection, "A", "2026-01-01T00:00:00Z", (1, 2, 3))
+        _activate(connection, "A")
+        _seed_window(connection, "B", "2026-02-01T00:00:00Z", draws)
+        connection.commit()
+        before = _lineage_rows(connection)
+
+        plan = plan_existing_chain_extensions(connection, tmp_path / "evidence")
+        _record_plan(connection, tmp_path / "evidence")
+
+        if blocked is None:
+            assert not plan.skipped
+            assert _resolution(connection).effective_execution_version == "B"
+        else:
+            assert not plan.candidates
+            assert [(item.cohort_key, item.reason) for item in plan.skipped] == [
+                (COHORT, f"SHORTER_EVALUATION_WINDOW({blocked})")
+            ]
+            assert _lineage_rows(connection) == before
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("warmup", "blocked"),
+    [(1, None), (3, "current=2,new=1,missing=1")],
+    ids=["shorter-warmup-keeps-all", "longer-warmup-drops-one"],
+)
+def test_warmup_may_differ_while_evaluated_draws_are_kept(
+    tmp_path: Path, warmup: int, blocked: str | None
+) -> None:
+    connection = _connection()
+    try:
+        # The tip evaluates draws 3 and 4; both versions name draws 1 to 4.
+        _seed_window(connection, "A", "2026-01-01T00:00:00Z", (1, 2, 3, 4), warmup=2)
+        _activate(connection, "A")
+        _seed_window(connection, "B", "2026-02-01T00:00:00Z", (1, 2, 3, 4), warmup=warmup)
+        connection.commit()
+
+        plan = plan_existing_chain_extensions(
+            connection, tmp_path / "evidence", allow_leading_warmup=True
+        )
+
+        if blocked is None:
+            assert not plan.skipped
+            assert [item.action for item in plan.candidates[0].decisions] == ["SUPERSEDE"]
+        else:
+            assert not plan.candidates
+            assert [item.reason for item in plan.skipped] == [
+                f"SHORTER_EVALUATION_WINDOW({blocked})"
+            ]
+    finally:
+        connection.close()
+
+
+def test_blocked_cohort_retires_nothing_and_stays_withheld(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_window(connection, "A", "2026-01-01T00:00:00Z", (1, 2, 3))
+        _activate(connection, "A")
+        _seed_window(connection, "LONG", "2026-02-01T00:00:00Z", (1, 2, 3, 4))
+        _seed_window(connection, "SHORT", "2026-03-01T00:00:00Z", (1,))
+        connection.commit()
+        before = _lineage_rows(connection)
+
+        plan = plan_existing_chain_extensions(connection, tmp_path / "evidence")
+        _record_plan(connection, tmp_path / "evidence")
+
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == [
+            "SHORTER_EVALUATION_WINDOW(current=3,new=1,missing=2)"
+        ]
+        assert _lineage_rows(connection) == before
+        assert _resolution(connection).reason == "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
     finally:
         connection.close()

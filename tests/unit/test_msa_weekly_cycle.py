@@ -7,6 +7,7 @@ import io
 import json
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 from datetime import date, datetime, timedelta
@@ -156,8 +157,8 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
             tool_name = "clone"
             calls[-1] = tool_name
             clone = Path(command[command.index("--dest") + 1])
-            clone.parent.mkdir(parents=True, exist_ok=True)
             clone.write_bytes(b"private clone")
+            clone.chmod(0o444)
         elif tool_name == "msa_fetch_official_draws.py":
             stage = Path(command[command.index("--output-dir") + 1])
             stage.mkdir(parents=True, exist_ok=True)
@@ -474,10 +475,13 @@ class _Tools:
             stage.mkdir(parents=True, exist_ok=True)
             (stage / "staged_draws.sqlite3").write_bytes(b"official stage")
         elif name == "clone":
+            # Like the real clone guard: never create the folder, leave the clone read-only.
             clone = Path(command[command.index("--dest") + 1])
-            clone.parent.mkdir(parents=True, exist_ok=True)
             clone.write_bytes(b"private clone")
+            clone.chmod(0o444)
         elif name == "msa_forward_settle.py":
+            draw_db = Path(command[command.index("--draw-db") + 1])
+            assert stat.S_IMODE(draw_db.stat().st_mode) == 0o600  # the draw loader requires it
             settled = Path(command[command.index("--output") + 1])
             settled.write_text(json.dumps(SETTLED) + "\n", encoding="utf-8")
         elif name == "msa_weekly_purchase_plan.py":
@@ -551,6 +555,7 @@ def _run(
     local: bool = True,
     write: bool = False,
     loader: msa_forward_next.DrawLoader | None = None,
+    local_through: date | None = None,
 ) -> str:
     output_root, records, database = paths
     return msa_weekly_cycle.run_cycle(
@@ -565,6 +570,7 @@ def _run(
         local_draws_if_unreachable=local,
         draw_loader=loader or _loader(),
         now=NOON,
+        local_through=local_through,
     ).read_text(encoding="utf-8")
 
 
@@ -735,7 +741,7 @@ def test_one_missing_local_draw_stops_before_settlement(
     assert raised.value.step == "local-draw-completeness"
     assert f"{lottery.value} 缺期號 {number}" in raised.value.reason
     assert f"例行開獎日 {missing}" in raised.value.reason
-    assert "--as-of" not in raised.value.reason
+    assert "--local-through" not in raised.value.reason
     assert "msa_forward_settle.py" not in tools.calls
     assert tools.calls[-1] == "release"
 
@@ -758,7 +764,38 @@ def test_missing_latest_draw_names_the_day_and_the_complete_date(
         _run(paths, tools, loader=_loader((lottery, latest)))
 
     assert f"{lottery.value} {latest}：本機沒有這一期" in raised.value.reason
-    assert f"--as-of {latest - timedelta(days=1)}" in raised.value.reason
+    assert f"--local-through {latest - timedelta(days=1)}" in raised.value.reason
+
+
+def test_local_through_narrows_the_check_but_not_the_official_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, preview_error=CERTIFICATE_BLOCKED)
+    commands: list[list[str]] = []
+
+    def record(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return tools(command, **kwargs)
+
+    output_root, records, database = paths
+    summary = msa_weekly_cycle.run_cycle(
+        output_root=output_root,
+        records_path=records,
+        database_path=database,
+        week=date(2026, 12, 28),
+        budgets=(100,),
+        as_of=NOON.date(),
+        write=False,
+        runner=record,
+        local_draws_if_unreachable=True,
+        draw_loader=_loader((LotteryType.DAILY_539, date(2026, 12, 22))),
+        now=NOON,
+        local_through=date(2026, 12, 21),
+    ).read_text(encoding="utf-8")
+
+    assert "本機到 2026-12-21 為止沒有缺期" in summary
+    assert commands[0][commands[0].index("--as-of") + 1] == "2026-12-23"
 
 
 def _gaps(
@@ -883,3 +920,17 @@ def test_command_line_flag_is_off_by_default() -> None:
     parser = msa_weekly_cycle._parser()  # pyright: ignore[reportPrivateUsage]
     assert parser.parse_args([]).local_draws_if_unreachable is False
     assert parser.parse_args([LOCAL_FLAG]).local_draws_if_unreachable is True
+
+
+def test_local_through_needs_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_main_root(_root: Path) -> Path:
+        return tmp_path
+
+    def never(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"no tool may run: {command}")
+
+    monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
+    assert msa_weekly_cycle.main(["--local-through", "2026-12-22"], runner=never) == 2
+    assert "needs --local-draws-if-unreachable" in capsys.readouterr().err

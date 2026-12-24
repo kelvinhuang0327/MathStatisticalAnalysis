@@ -261,7 +261,7 @@ def require_complete_local_draws(
     if len(uncovered) == len(gaps):
         complete = min(uncovered) - timedelta(days=1)
         reason += (
-            f"\n本機完整到 {complete}；若只要結算到那一天，可加 --as-of {complete}"
+            f"\n本機完整到 {complete}；若只要結算到那一天，可加 --local-through {complete}"
             "（之後的期別保持待開獎）。"
         )
     raise CycleError("local-draw-completeness", reason)
@@ -619,6 +619,7 @@ def run_cycle(
     local_draws_if_unreachable: bool = False,
     draw_loader: msa_forward_next.DrawLoader | None = None,
     now: datetime | None = None,
+    local_through: date | None = None,
 ) -> Path:
     worktree_root = Path(__file__).resolve().parents[1]
     main_root = main_checkout_root(worktree_root)
@@ -630,7 +631,9 @@ def run_cycle(
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     started = datetime.now(TAIPEI)
     observed = started if now is None else now.astimezone(TAIPEI)
-    check_date = min(as_of, observed.date())
+    # Only for the fallback; the official tools keep --as-of, which they reject when it
+    # is older than the latest draw on the official page.
+    check_date = min(local_through or as_of, observed.date())
     run_name = f"run-{started:%Y%m%dT%H%M%S}-{os.getpid()}-{started.microsecond:06d}"
     run_root = output_root / run_name
     run_root.mkdir(mode=0o700)
@@ -671,6 +674,7 @@ def run_cycle(
         sync_preview = error.stderr
 
     clone_database = run_root / "private" / "lottolab.db"
+    clone_database.parent.mkdir(mode=0o700)  # the clone guard needs an existing folder
     clone_holder = f"wfc1-weekly-forward-cycle-{run_name.removeprefix('run-')}"
     clone_tool = worktree_root / "tools" / "msa_scratch_clone_guard.py"
     clone_command = [
@@ -696,6 +700,11 @@ def run_cycle(
     )
 
     try:
+        # The guard leaves the clone 0444; the draw loader and the private sync need 0600.
+        try:
+            os.chmod(clone_database, 0o600)
+        except OSError as error:
+            raise CycleError("private-draw-clone", str(error)) from error
         recheck_lines: list[str] = []
         if unchecked is None:
             stage_root = run_root / "fetch" / ".task-data" / "_scratch" / "official-draws-stage"
@@ -930,6 +939,14 @@ def _parser() -> argparse.ArgumentParser:
             "certificate): go on with the local draw database after proving no draw is missing"
         ),
     )
+    parser.add_argument(
+        "--local-through",
+        type=_date,
+        help=(
+            "with --local-draws-if-unreachable: require local draws only up to this date "
+            "(default: --as-of); later draws stay waiting"
+        ),
+    )
     return parser
 
 
@@ -953,6 +970,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             raise CycleError("arguments", "--week must be a Monday")
         if any(budget < 1 for budget in args.budget):
             raise CycleError("arguments", "--budget values must be positive")
+        if args.local_through is not None and not args.local_draws_if_unreachable:
+            raise CycleError("arguments", "--local-through needs --local-draws-if-unreachable")
         summary_path = run_cycle(
             output_root=output_root,
             records_path=records_path,
@@ -963,6 +982,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             write=args.write,
             runner=runner,
             local_draws_if_unreachable=args.local_draws_if_unreachable,
+            local_through=args.local_through,
         )
     except CycleError as error:
         print(f"STOP at {error.step}: {error.reason}", file=sys.stderr)

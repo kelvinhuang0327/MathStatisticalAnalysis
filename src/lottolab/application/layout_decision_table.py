@@ -29,7 +29,9 @@ from lottolab.application.biglotto_layout_catalog import (
 from lottolab.application.biglotto_layout_catalog import (
     random_win_probability as big_lotto_random_probability,
 )
-from lottolab.application.biglotto_searched_layouts_r3 import current_best_big_lotto
+from lottolab.application.biglotto_searched_layouts_r3 import (
+    BIG_LOTTO_LAYOUTS_R3,
+)
 from lottolab.application.layout_win_probability import (
     LOTTERIES,
     LayoutCeilingKind,
@@ -45,9 +47,9 @@ from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DE
 
 DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
 
-# Source and winning outcomes of the best catalog layout, so the table does not
-# have to re-enumerate every candidate (about 17 seconds). Tests recompute every
-# entry from ``best_known_layout`` and fail when the catalog changes.
+# Source and official winning outcomes for every Big Lotto row. Keeping these
+# values fixed avoids exact re-enumeration on the first table call; tests
+# recompute the selected layout and fail if a value or source becomes stale.
 BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType(
     {
         1: ("disjoint", 18_611_432),
@@ -70,6 +72,40 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         18: ("searched_exchange", 289_215_563),
         19: ("searched_exchange", 301_279_097),
         20: ("sealed_geometry", 313_263_888),
+        21: ("searched_exchange_r2", 325_256_477),
+        22: ("search-r3", 336_318_976),
+        23: ("searched_exchange_r2", 347_832_373),
+        24: ("searched_exchange_r2", 359_165_184),
+        25: ("searched_exchange_r2", 369_461_057),
+        26: ("searched_exchange_r2", 378_804_531),
+        27: ("searched_exchange_r2", 387_843_337),
+        28: ("searched_exchange_r2", 397_297_586),
+        29: ("searched_exchange_r2", 406_290_185),
+        30: ("searched_exchange_r2", 415_226_448),
+        31: ("searched_removal_chain", 421_399_013),
+        32: ("search-r3", 431_366_817),
+        33: ("searched_removal_chain", 437_817_765),
+        34: ("searched_removal_chain", 445_377_121),
+        35: ("searched_removal_chain", 452_858_532),
+        36: ("searched_removal_chain", 460_071_941),
+        37: ("searched_removal_chain", 466_976_559),
+        38: ("searched_removal_chain", 473_772_852),
+        39: ("searched_removal_chain", 480_484_158),
+        40: ("biglotto_best_layout", 487_123_175),
+        41: ("searched_removal_chain", 491_972_019),
+        42: ("searched_removal_chain", 497_630_231),
+        43: ("searched_removal_chain", 503_060_733),
+        44: ("searched_removal_chain", 508_424_343),
+        45: ("searched_removal_chain", 513_717_610),
+        46: ("searched_removal_chain", 518_944_020),
+        47: ("searched_removal_chain", 523_913_915),
+        48: ("searched_removal_chain", 528_804_143),
+        49: ("searched_removal_chain", 533_271_529),
+        50: ("searched_removal_chain", 537_261_949),
+        51: ("searched_removal_chain", 541_153_004),
+        52: ("searched_removal_chain", 544_845_000),
+        53: ("searched_removal_chain", 548_481_395),
+        54: ("biglotto_best_layout", 552_056_414),
     }
 )
 
@@ -107,21 +143,18 @@ class LayoutDecisionRow:
 
 
 def _big_lotto_best(ticket_count: int) -> tuple[Fraction, str, tuple[DecisionTicket, ...]]:
-    if ticket_count > 20:
-        current = current_best_big_lotto(ticket_count)
-        if current is None:
-            raise LookupError(f"no Big Lotto layout for {ticket_count} tickets")
-        return (
-            current.probability,
-            current.source,
-            tuple(DecisionTicket(tuple(ticket)) for ticket in current.tickets),
-        )
     source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
-    tickets = next(
-        candidate.tickets
-        for candidate in layout_candidates(ticket_count)
-        if candidate.source == source
-    )
+    if source == "search-r3":
+        candidate = BIG_LOTTO_LAYOUTS_R3.get(ticket_count)
+        if candidate is None:
+            raise LookupError(f"no R3 Big Lotto layout for {ticket_count} tickets")
+        tickets = candidate[0]
+    else:
+        tickets = next(
+            candidate.tickets
+            for candidate in layout_candidates(ticket_count)
+            if candidate.source == source
+        )
     return (
         Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR),
         source,

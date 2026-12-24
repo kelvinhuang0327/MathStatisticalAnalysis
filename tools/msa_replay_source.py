@@ -186,6 +186,8 @@ def make(source: Path, output_root: Path, lotteries: tuple[str, ...]) -> int:
 
 def verify(database: Path) -> int:
     db = database.expanduser().absolute()
+    if db.name != "lottolab.db":
+        raise ReplaySourceError("database filename must be lottolab.db")
     if db.is_symlink():
         raise ReplaySourceError("database is a symbolic link; use a regular private file")
     if not db.is_file():

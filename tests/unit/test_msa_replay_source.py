@@ -77,6 +77,16 @@ def test_verify_rejects_database_mode_0444(tmp_path: Path) -> None:
         replay_source.verify(path)
 
 
+def test_verify_rejects_wrong_database_filename(tmp_path: Path) -> None:
+    path = _database(tmp_path / "source")
+    renamed = path.with_name("draws.db")
+    path.rename(renamed)
+    with pytest.raises(
+        replay_source.ReplaySourceError, match=r"filename must be lottolab\.db"
+    ):
+        replay_source.verify(renamed)
+
+
 def test_verify_rejects_hard_link(tmp_path: Path) -> None:
     path = _database(tmp_path / "source")
     os.link(path, tmp_path / "alias.db")
@@ -86,7 +96,7 @@ def test_verify_rejects_hard_link(tmp_path: Path) -> None:
 
 def test_verify_rejects_symbolic_link(tmp_path: Path) -> None:
     path = _database(tmp_path / "source")
-    link = tmp_path / "linked.db"
+    link = tmp_path / "lottolab.db"
     link.symlink_to(path)
     with pytest.raises(replay_source.ReplaySourceError, match="symbolic link"):
         replay_source.verify(link)

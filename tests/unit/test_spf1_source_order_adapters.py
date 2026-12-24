@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from lottolab.strategies.adapters.biglotto_batch16 import (
+from lottolab.strategies.adapters.biglotto_covering_source_order_v1 import (
     _covering_source_order_anchor_k,
     _covering_source_order_random_baseline,
     _covering_source_order_zero_overlap,
 )
-from lottolab.strategies.adapters.biglotto_batch17 import _sumc_legacy_numpy_argsort
+from lottolab.strategies.adapters.biglotto_sum_constraint_source_order_v1 import (
+    _sumc_legacy_numpy_argsort,
+)
 from lottolab.strategies.catalog import production_catalog
 
 

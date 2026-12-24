@@ -3796,7 +3796,7 @@ _PRODUCTION_DESCRIPTORS = (
         lifecycle_status=LifecycleStatus.ONLINE,
         executable=True,
         adapter_path=(
-            "lottolab.strategies.adapters.biglotto_batch16:"
+            "lottolab.strategies.adapters.biglotto_covering_source_order_v1:"
             "BigLottoCoveringStrategyResearchSourceOrderV1Adapter"
         ),
         min_history=200,
@@ -3819,7 +3819,7 @@ _PRODUCTION_DESCRIPTORS = (
         lifecycle_status=LifecycleStatus.ONLINE,
         executable=True,
         adapter_path=(
-            "lottolab.strategies.adapters.biglotto_batch17:"
+            "lottolab.strategies.adapters.biglotto_sum_constraint_source_order_v1:"
             "BigLottoBacktestSumConstraintSourceOrderV1Adapter"
         ),
         min_history=150,

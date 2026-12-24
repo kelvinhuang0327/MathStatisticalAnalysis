@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from collections.abc import Mapping
 from datetime import date, timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import pytest
 from tools import msa_stage_rank_preview as preview
 
 from lottolab.application.replay_official_ranking import BigLottoExpectations
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    ExecutionLineageDecision,
+    install_cell_lineage_schema,
+    install_execution_lineage_schema,
+    record_execution_lineage_decision,
+)
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
     SCHEMA_SQL,
@@ -41,6 +50,7 @@ def _add_run(
     draw_ids: list[str],
     statuses: dict[str, str | None],
     execution_version: str = "execution-v1",
+    ticket_counts: dict[str, int] | None = None,
 ) -> None:
     main, ticket_main, special, ticket_special = LOTTERY_DATA[lottery]
     rule_boundary = "103000081" if lottery == "BIG_LOTTO" else "114000001"
@@ -110,12 +120,19 @@ def _add_run(
             continue
         cell_id = f"{run_id}:{strategy_id}:{draw_id}"
         payload: dict[str, Any] = {"source_history_provenance_status": "VERIFIED"}
+        ticket_count = (ticket_counts or {}).get(draw_id, 1)
+        saved_mains = [
+            [number + position for number in ticket_main] for position in range(ticket_count)
+        ]
         if status == "COMPLETE":
-            predicted: dict[str, Any] = {"ticket_position": 1, "main_numbers": ticket_main}
-            if lottery == "POWER_LOTTO" and ticket_special is not None:
-                predicted["special_number"] = ticket_special
-            else:
-                predicted["special_number"] = None
+            predicted: list[dict[str, Any]] = [
+                {
+                    "ticket_position": position,
+                    "main_numbers": numbers,
+                    "special_number": ticket_special if lottery == "POWER_LOTTO" else None,
+                }
+                for position, numbers in enumerate(saved_mains, 1)
+            ]
             winning: dict[str, Any] = {"main_numbers": main}
             if lottery in ("BIG_LOTTO", "POWER_LOTTO"):
                 winning["special_number"] = special[0]
@@ -123,8 +140,8 @@ def _add_run(
                 winning["special_number"] = None
             payload.update(
                 {
-                    "expected_native_ticket_count": 1,
-                    "predicted_tickets": [predicted],
+                    "expected_native_ticket_count": ticket_count,
+                    "predicted_tickets": predicted,
                     "winning_numbers": winning,
                 }
             )
@@ -150,17 +167,20 @@ def _add_run(
             "INSERT INTO replay_backfill_run_cells VALUES (?,?)", (run_id, cell_id)
         )
         if status == "COMPLETE":
-            connection.execute(
+            connection.executemany(
                 "INSERT INTO replay_backfill_tickets VALUES (?,?,?,?,?,?,?)",
-                (
-                    cell_id,
-                    1,
-                    json.dumps(ticket_main),
-                    json.dumps([] if ticket_special is None else [ticket_special]),
-                    None,
-                    None,
-                    None,
-                ),
+                [
+                    (
+                        cell_id,
+                        position,
+                        json.dumps(numbers),
+                        json.dumps([] if ticket_special is None else [ticket_special]),
+                        None,
+                        None,
+                        None,
+                    )
+                    for position, numbers in enumerate(saved_mains, 1)
+                ],
             )
 
 
@@ -346,3 +366,236 @@ def test_fixed_geometry_expectation_does_not_change_rank_presence(tmp_path: Path
     assert {window: item["has_rank"] for window, item in first_status.items()} == {
         window: item["has_rank"] for window, item in second_status.items()
     }
+
+
+def _activate_lineage(database: Path) -> None:
+    """Give every single-execution cohort an explicit root, as the official database has."""
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("BEGIN IMMEDIATE")
+        install_cell_lineage_schema(connection)
+        install_execution_lineage_schema(connection)
+        cohorts = connection.execute(
+            "SELECT lottery_type,strategy_id,strategy_version,MIN(execution_version) "
+            "FROM replay_backfill_cells GROUP BY 1,2,3 "
+            "HAVING COUNT(DISTINCT execution_version)=1"
+        ).fetchall()
+        for index, (lottery, strategy, version, execution) in enumerate(cohorts):
+            record_execution_lineage_decision(
+                connection,
+                ExecutionLineageDecision(
+                    decision_id=f"activate-{index}",
+                    decision_type="ACTIVATE",
+                    lottery_type=lottery,
+                    strategy_id=strategy,
+                    strategy_version=version,
+                    execution_version=execution,
+                    replacement_execution_version=None,
+                    decision_actor="synthetic-test-fixture",
+                    decision_basis="explicit synthetic lineage",
+                    source_locator="synthetic://stage-rank-preview-test",
+                    source_sha256="a" * 64,
+                ),
+            )
+        connection.commit()
+
+
+def _comparison_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    """An official database holding short versions, and a stage with longer ones."""
+    official = tmp_path / "official.sqlite3"
+    stage = tmp_path / "stage.sqlite3"
+    _create_stage(official)
+    _create_stage(stage)
+    full = _draw_ids(500, 5)
+    recent = full[-3:]
+    complete: dict[str, str | None] = dict.fromkeys(full, "COMPLETE")
+    short: dict[str, str | None] = dict.fromkeys(recent, "COMPLETE")
+    with sqlite3.connect(official) as connection:
+        for strategy in ("mixed-tickets", "middle-gap", "warmup-only", "two-versions"):
+            _add_run(
+                connection,
+                run_id=f"old-{strategy}",
+                lottery="BIG_LOTTO",
+                strategy_id=strategy,
+                draw_ids=recent,
+                statuses=short,
+                execution_version="execution-old",
+            )
+        _add_run(
+            connection,
+            run_id="old-never-ranked",
+            lottery="BIG_LOTTO",
+            strategy_id="never-ranked",
+            draw_ids=recent,
+            statuses={**short, recent[1]: "FAILED"},
+            execution_version="execution-old",
+        )
+        for execution in ("execution-old", "execution-older"):
+            _add_run(
+                connection,
+                run_id=f"unresolved-{execution}",
+                lottery="BIG_LOTTO",
+                strategy_id="unresolved-lineage",
+                draw_ids=recent,
+                statuses=short,
+                execution_version=execution,
+            )
+    _activate_lineage(official)
+    with sqlite3.connect(stage) as connection:
+        _add_run(
+            connection,
+            run_id="mixed-tickets",
+            lottery="BIG_LOTTO",
+            strategy_id="mixed-tickets",
+            draw_ids=full,
+            statuses=complete,
+            ticket_counts={draw: 2 for draw in full} | {full[1]: 1},
+        )
+        for strategy, statuses in (
+            ("middle-gap", {**complete, full[2]: None}),
+            ("warmup-only", {**complete, full[0]: "NOT_ELIGIBLE", full[1]: "NOT_ELIGIBLE"}),
+            ("never-ranked", {**complete, full[2]: "FAILED"}),
+            ("unresolved-lineage", {**complete, full[2]: "FAILED"}),
+            ("not-in-official", complete),
+        ):
+            _add_run(
+                connection,
+                run_id=strategy,
+                lottery="BIG_LOTTO",
+                strategy_id=strategy,
+                draw_ids=full,
+                statuses=statuses,
+            )
+        for execution in ("execution-a", "execution-b"):
+            _add_run(
+                connection,
+                run_id=f"two-{execution}",
+                lottery="BIG_LOTTO",
+                strategy_id="two-versions",
+                draw_ids=full,
+                statuses=complete,
+                execution_version=execution,
+            )
+    return official, stage
+
+
+def _register_official(monkeypatch: pytest.MonkeyPatch, bindings: dict[str, str]) -> None:
+    def fake_environment(_environment: Mapping[str, str]) -> dict[str, str]:
+        return bindings
+
+    monkeypatch.setattr(preview, "project_database_environment", fake_environment)
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_compare_reports_lost_kept_added_and_undetermined(tmp_path: Path, capsys: Any) -> None:
+    official, stage = _comparison_fixture(tmp_path)
+    before = (_digest(official), _digest(stage))
+
+    # Without the option there is no warning at all.
+    assert preview.main([str(stage), "--json"]) == 0
+    plain = json.loads(capsys.readouterr().out)
+    assert set(plain) == {"summary", "databases", "assertion_passed"}
+
+    assert preview.main([str(stage), "--official-database", str(official), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert {key: payload[key] for key in plain} == plain
+    comparison = payload["comparison"]
+    assert comparison["counts"] == {"ADDED": 1, "KEPT": 3, "LOST": 2, "UNDETERMINED": 1}
+    strategies = {
+        item["strategy_id"]: item for item in comparison["databases"][0]["strategies"]
+    }
+    assert {name: item["verdict"] for name, item in strategies.items()} == {
+        "mixed-tickets": "LOST",
+        "middle-gap": "LOST",
+        "warmup-only": "KEPT",
+        "never-ranked": "KEPT",
+        "unresolved-lineage": "KEPT",
+        "not-in-official": "ADDED",
+        "two-versions": "UNDETERMINED",
+    }
+    reasons = {
+        name: [(reason["type"], reason["periods"]) for reason in item["reasons"]]
+        for name, item in strategies.items()
+    }
+    assert reasons["mixed-tickets"] == [("TICKET_COUNT_MISMATCH", 1)]
+    assert reasons["middle-gap"] == [("MIDDLE_GAP", 1)]
+    assert reasons["warmup-only"] == []
+    assert reasons["two-versions"] == [("DUPLICATE_VERSION", 5)]
+    assert strategies["warmup-only"]["current"] == {"ranked": True, "rank": 1, "evaluated": 3}
+    assert strategies["warmup-only"]["after"] == {"ranked": True, "rank": 1, "evaluated": 3}
+    assert strategies["mixed-tickets"]["lost_windows"] == list(preview.WINDOWS)
+    # Only a strategy that really is ranked today can be said to lose its rank.
+    for name in ("never-ranked", "unresolved-lineage"):
+        assert strategies[name]["current"]["ranked"] is False
+        assert strategies[name]["after"]["ranked"] is False
+        assert strategies[name]["in_official_database"] is True
+    assert strategies["not-in-official"]["in_official_database"] is False
+    assert (_digest(official), _digest(stage)) == before
+
+
+def test_compare_exit_code_and_text_output(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    official, stage = _comparison_fixture(tmp_path)
+    safe = tmp_path / "safe.sqlite3"
+    _create_stage(safe)
+    full = _draw_ids(500, 5)
+    with sqlite3.connect(safe) as connection:
+        _add_run(
+            connection,
+            run_id="warmup-only",
+            lottery="BIG_LOTTO",
+            strategy_id="warmup-only",
+            draw_ids=full,
+            statuses=dict.fromkeys(full, "COMPLETE"),
+        )
+    _register_official(monkeypatch, {"LOTTOLAB_REPLAY_BACKFILL_DB": str(official)})
+    assert preview.main([str(safe), "--compare-official"]) == 0
+    output = capsys.readouterr().out
+    assert "和正式庫比較: 新增 0, 維持 1, 會失去 0, 無法判定 0" in output
+
+    assert preview.main([str(stage), "--compare-official"]) == 1
+    output = capsys.readouterr().out
+    assert "和正式庫比較: 新增 1, 維持 3, 會失去 2, 無法判定 1" in output
+    assert "票數不一致 1 期 [1 注 1 期, 2 注 4 期]" in output
+    assert f"中間缺期 1 期 [{full[2]}]" in output
+    assert "版本重複 5 期" in output
+
+
+def test_compare_reports_stage_strategy_it_cannot_read_as_undetermined(
+    tmp_path: Path, capsys: Any
+) -> None:
+    official = tmp_path / "official.sqlite3"
+    stage = tmp_path / "stage.sqlite3"
+    _create_stage(official)
+    _create_stage(stage)
+    _activate_lineage(official)
+    with sqlite3.connect(stage) as connection:
+        _add_run(
+            connection,
+            run_id="beyond",
+            lottery="BIG_LOTTO",
+            strategy_id="beyond-selection-end",
+            draw_ids=["115000012"],
+            statuses={"115000012": "COMPLETE"},
+        )
+    assert preview.main([str(stage), "--official-database", str(official), "--json"]) == 1
+    [strategy] = json.loads(capsys.readouterr().out)["comparison"]["databases"][0]["strategies"]
+    assert strategy["verdict"] == "UNDETERMINED"
+    assert [reason["type"] for reason in strategy["reasons"]] == ["NOT_READABLE"]
+
+
+def test_compare_fails_closed_when_official_database_cannot_be_read(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _official, stage = _comparison_fixture(tmp_path)
+    missing = tmp_path / "missing.sqlite3"
+    assert preview.main([str(stage), "--official-database", str(missing)]) == 2
+    assert "無法判定" in capsys.readouterr().err
+    assert not missing.exists()
+    _register_official(monkeypatch, {})
+    assert preview.main([str(stage), "--compare-official"]) == 2
+    assert "無法判定" in capsys.readouterr().err

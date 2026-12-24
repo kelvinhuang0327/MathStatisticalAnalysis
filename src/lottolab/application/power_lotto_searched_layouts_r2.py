@@ -19,7 +19,6 @@ from types import MappingProxyType
 from lottolab.application.other_lottery_layout_search import (
     BestKnown,
     PowerTicket,
-    best_known_power,
 )
 from lottolab.application.other_lottery_searched_layouts_r1 import PowerLayout
 
@@ -235,9 +234,7 @@ POWER_LAYOUTS_R2: Mapping[int, tuple[PowerLayout, Fraction]] = MappingProxyType(
 
 
 def current_best_power(ticket_count: int) -> BestKnown[PowerTicket] | None:
-    """Highest exact probability among the registered catalog and the R2 search."""
-    known = best_known_power(ticket_count)
-    searched = POWER_LAYOUTS_R2.get(ticket_count)
-    if searched is None or (known is not None and known.probability >= searched[1]):
-        return known
-    return BestKnown(searched[0], searched[1], "search")
+    """Highest exact probability among registered and searched layouts through R3."""
+    from lottolab.application.power_lotto_searched_layouts_r3 import current_best_power as r3_best
+
+    return r3_best(ticket_count)

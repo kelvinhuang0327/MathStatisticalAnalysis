@@ -72,8 +72,8 @@ _EXHAUSTIVE_OPTIMA: Final[Mapping[tuple[Game, int], Fraction]] = {
 _LAYOUT_LOTTERY: Final[Mapping[Game, LayoutLottery]] = {DAILY: "DAILY_539", POWER: "POWER_LOTTO"}
 
 STRATEGY_ID: Final = "weekly_any_prize_budget"
-# v2: 539 K11-K20 enter the optimizer and the R3 searched catalog applies.
-STRATEGY_VERSION: Final = "weekly-budget-539k20-r3-catalog-v2"
+# v3: 539 K11-K20 use the current R4 searched catalog.
+STRATEGY_VERSION: Final = "weekly-budget-539k20-r4-catalog-v3"
 FORECAST_STREAM_ID: Final = "weekly_any_prize_budget"
 RECORD_STATUS: Final = "OUTCOME_UNAVAILABLE"
 TAIPEI: Final = ZoneInfo("Asia/Taipei")

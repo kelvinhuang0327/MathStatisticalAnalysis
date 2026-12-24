@@ -168,7 +168,10 @@ def _gap_summary(rows: list[dict[str, Any]], cells: list[dict[str, Any]]) -> lis
 
 
 def preview_database_with_expectation(
-    database: Path, fixed_expectation: ranking.BigLottoExpectations
+    database: Path,
+    fixed_expectation: ranking.BigLottoExpectations,
+    *,
+    include_recount_reference: bool = False,
 ) -> dict[str, Any]:
     # Exact geometry values do not affect official rank presence. Keeping this
     # fixed avoids an expensive portfolio enumeration during a preview.
@@ -190,6 +193,7 @@ def preview_database_with_expectation(
             ranking_read_mode=DrawReadMode.EXPERIMENT,
         )
         lottery_results: list[dict[str, Any]] = []
+        full_reference_rows: list[dict[str, Any]] = []
         for lottery in LOTTERIES:
             window_rows: dict[str, list[dict[str, Any]]] = {}
             window_cells: dict[str, list[dict[str, Any]]] = {}
@@ -201,6 +205,8 @@ def preview_database_with_expectation(
                     lottery, window, selected_targets, iter(selected_cells), {}
                 )
                 window_rows[window] = rows
+                if window == "FULL":
+                    full_reference_rows.extend({"lottery": lottery, **row} for row in rows)
                 window_cells[window] = selected_cells
                 strategy_keys.update(
                     (str(row["strategy_id"]), str(row.get("strategy_version") or ""))
@@ -265,14 +271,23 @@ def preview_database_with_expectation(
                     }
                 )
             lottery_results.append({"lottery_type": lottery, "strategies": strategies})
-        return {"database": database.name, "lotteries": lottery_results}
+        result: dict[str, Any] = {"database": database.name, "lotteries": lottery_results}
+        if include_recount_reference:
+            result["recount_reference_rows"] = full_reference_rows
+        return result
     finally:
         ranking.compute_geometry_expectations = original_compute
         _clear_geometry_cache()
 
 
-def preview_database(database: Path) -> dict[str, Any]:
-    return preview_database_with_expectation(database, _DEFAULT_FIXED_EXPECTATION)
+def preview_database(
+    database: Path, *, include_recount_reference: bool = False
+) -> dict[str, Any]:
+    return preview_database_with_expectation(
+        database,
+        _DEFAULT_FIXED_EXPECTATION,
+        include_recount_reference=include_recount_reference,
+    )
 
 
 def _summary(results: list[dict[str, Any]]) -> tuple[int, int]:
@@ -318,15 +333,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("databases", nargs="+", type=Path, help="staged replay database paths")
     parser.add_argument("--expect-full-ranked", type=int)
     parser.add_argument("--json", action="store_true", help="emit JSON without outcome data")
+    parser.add_argument(
+        "--include-recount-reference",
+        action="store_true",
+        help="include official FULL ranking totals for independent recounts",
+    )
     args = parser.parse_args(argv)
     if args.expect_full_ranked is not None and args.expect_full_ranked < 0:
         parser.error("--expect-full-ranked must be non-negative")
+    if args.include_recount_reference and not args.json:
+        parser.error("--include-recount-reference requires --json")
 
     results: list[dict[str, Any]] = []
     for raw_database in args.databases:
         database = raw_database.expanduser().resolve()
         try:
-            results.append(preview_database(database))
+            results.append(
+                preview_database(
+                    database,
+                    include_recount_reference=args.include_recount_reference,
+                )
+            )
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             print(f"讀取失敗: {database.name} ({type(exc).__name__})", file=sys.stderr)
             return 2

@@ -157,6 +157,7 @@ def execution_source_files() -> tuple[Path, ...]:
         package / "application/strategy_preserving_20_ticket.py",
         *(package / "strategies/data").glob("l8a1_selection_*.json"),
         *(package / "strategies/data").glob("l8a1_selection_*.json.gz"),
+        *(package / "strategies/data").glob("l8a10_selection_*.json.gz"),
         package / "application/use_cases/historical_replay_controller.py",
         package / "application/use_cases/replay_backfill.py",
         package / "infrastructure/persistence/replay_backfill_store.py",

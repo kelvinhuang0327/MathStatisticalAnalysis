@@ -628,9 +628,10 @@ def run_cycle(
     if any(part.lower() == "lotterynew" for part in records_path.resolve().parts):
         raise CycleError("paths", "--records must not contain a LotteryNew directory")
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    observed = datetime.now(TAIPEI) if now is None else now.astimezone(TAIPEI)
+    started = datetime.now(TAIPEI)
+    observed = started if now is None else now.astimezone(TAIPEI)
     check_date = min(as_of, observed.date())
-    run_name = f"run-{observed:%Y%m%dT%H%M%S}-{os.getpid()}-{observed.microsecond:06d}"
+    run_name = f"run-{started:%Y%m%dT%H%M%S}-{os.getpid()}-{started.microsecond:06d}"
     run_root = output_root / run_name
     run_root.mkdir(mode=0o700)
     python = sys.executable

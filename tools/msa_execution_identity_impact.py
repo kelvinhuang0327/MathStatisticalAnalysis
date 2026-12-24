@@ -190,8 +190,13 @@ def _source_spec(node: ast.AST, module_path: str, module: ast.Module) -> SourceS
         ):
             directory = _package_relative_expression(call.func.value)
             pattern = call.args[0].value
-            if directory is not None and pattern and "/" not in pattern and "\\" not in pattern:
-                return SourceSpec("python_file_glob", f"{PACKAGE_ROOT}/{directory}/{pattern}")
+            if (
+                directory is not None
+                and pattern
+                and "/" not in pattern
+                and "\\" not in pattern
+            ):
+                return SourceSpec("file_glob", f"{PACKAGE_ROOT}/{directory}/{pattern}")
         if (
             isinstance(call.func, ast.Attribute)
             and call.func.attr == "rglob"
@@ -505,6 +510,36 @@ def _expand_source_specs(
                 entry = tree.get(path)
                 if entry is None:
                     raise UnknownAnalysis(f"missing_identity_source:{path}")
+                if entry.mode == b"120000":
+                    raise UnknownAnalysis(f"symlink_identity_source:{path}")
+                if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
+                    raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
+                selected.add(path)
+            continue
+        if spec.kind == "file_glob":
+            parent = str(PurePosixPath(spec.path).parent)
+            pattern = PurePosixPath(spec.path).name
+            prefix = f"{parent}/"
+            matches: list[str] = []
+            matching_directories: set[str] = set()
+            for path in tree:
+                if not path.startswith(prefix):
+                    continue
+                relative = path[len(prefix) :]
+                first_child, separator, _remainder = relative.partition("/")
+                if not fnmatch.fnmatchcase(first_child, pattern):
+                    continue
+                if separator:
+                    matching_directories.add(first_child)
+                else:
+                    matches.append(path)
+            if matching_directories:
+                name = sorted(matching_directories)[0]
+                raise UnknownAnalysis(f"file_glob_contains_directory:{parent}/{name}")
+            if not matches:
+                raise UnknownAnalysis(f"empty_identity_file_glob:{spec.path}")
+            for path in matches:
+                entry = tree[path]
                 if entry.mode == b"120000":
                     raise UnknownAnalysis(f"symlink_identity_source:{path}")
                 if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:

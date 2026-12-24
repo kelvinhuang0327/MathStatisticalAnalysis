@@ -33,6 +33,7 @@ from lottolab.research.exact_coverage_baseline import exact_random_portfolio_cov
 from tools import (
     msa_forward_next,
     msa_forward_structural_log,
+    msa_main_freshness,
     msa_sync_draws,
     msa_weekly_purchase_plan,
 )
@@ -952,6 +953,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subprocess.run) -> int:
     invocation_args = list(sys.argv[1:] if argv is None else argv)
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_weekly_cycle", invocation_args, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     args = _parser().parse_args(argv)
     worktree_root = Path(__file__).resolve().parents[1]
     try:

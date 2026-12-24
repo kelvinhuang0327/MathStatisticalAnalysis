@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 RUN_GUARD = re.compile(r"^run-guard-(\d{8})$")
 INDEX_PREFIXES = ("branch-", "goal-", "output-root-", "continued-", "pr-")
 GIB = 1024**3
+LARGE_FILE_BYTES = 100 * 1024**2
 FULL_SCAN_AGE = timedelta(hours=20)
 STALE_SCAN_AGE = timedelta(hours=36)
 ALERT_RESET_BYTES = 12 * GIB
@@ -352,30 +354,128 @@ def build_chains(records: list[JsonObject]) -> list[JsonObject]:
             and result.isdecimal()
         ):
             pr_number = int(result)
-        chains.append(
-            {
-                "code": code,
-                "target": owner.get("goal"),
-                "status": _status(latest),
-                "next_by": done.get("next_by"),
-                "next_step": _next_step(latest),
-                "pr": pr_number
-                if isinstance(pr_number, int) and not isinstance(pr_number, bool)
-                else None,
-                "branch": branch if isinstance(branch, str) else None,
-                "result": result if isinstance(result, str) else None,
-                "last_activity": _stamp(_activity(latest))
-                if _activity(latest) != datetime.min.replace(tzinfo=UTC)
-                else None,
-                "chain_size": len(members),
-                "collapsed_rows": len(members) - 1,
-            }
-        )
+        chain: JsonObject = {
+            "code": code,
+            "target": owner.get("goal"),
+            "status": _status(latest),
+            "next_by": done.get("next_by"),
+            "next_step": _next_step(latest),
+            "pr": pr_number
+            if isinstance(pr_number, int) and not isinstance(pr_number, bool)
+            else None,
+            "branch": branch if isinstance(branch, str) else None,
+            "result": result if isinstance(result, str) else None,
+            "last_activity": _stamp(_activity(latest))
+            if _activity(latest) != datetime.min.replace(tzinfo=UTC)
+            else None,
+            "chain_size": len(members),
+            "collapsed_rows": len(members) - 1,
+        }
+        large_file_items = _large_file_clear_items(members)
+        if large_file_items:
+            chain["large_file_items"] = large_file_items
+        chains.append(chain)
     chains.sort(
         key=lambda item: _parse_time(item.get("last_activity")) or datetime.min.replace(tzinfo=UTC),
         reverse=True,
     )
     return chains
+
+
+def _large_file_clear_items(members: list[JsonObject]) -> list[JsonObject]:
+    """Return recorded clear candidates that still exist as regular files."""
+    items: dict[str, JsonObject] = {}
+    for member in members:
+        owner = _as_object(member.get("owner"))
+        done = _as_object(member.get("done"))
+        raw_root = owner.get("output_root_path") if owner is not None else None
+        raw_files = done.get("large_files") if done is not None else None
+        if not isinstance(raw_root, str) or not Path(raw_root).is_absolute():
+            continue
+        output_root = Path(raw_root)
+        scratch_root = next(
+            (
+                parent
+                for parent in output_root.parents
+                if parent.name == "_scratch" and parent.parent.name == ".task-data"
+            ),
+            None,
+        )
+        if (
+            scratch_root is None
+            or ".." in output_root.parts
+            or output_root.is_symlink()
+            or not output_root.is_dir()
+        ):
+            continue
+        current_root = output_root
+        safe_root = True
+        while True:
+            if current_root.is_symlink():
+                safe_root = False
+                break
+            if current_root == scratch_root:
+                break
+            if current_root.parent == current_root:
+                safe_root = False
+                break
+            current_root = current_root.parent
+        if not safe_root:
+            continue
+        for raw_item in _object_list(raw_files):
+            if (
+                raw_item.get("classification") != "CLEAR_CANDIDATE"
+                or isinstance(raw_item.get("keep_reason"), str)
+            ):
+                continue
+            relative = raw_item.get("relative_path")
+            if (
+                not isinstance(relative, str)
+                or not relative
+                or relative.startswith("/")
+                or "\\" in relative
+                or any(part in {"", ".", ".."} for part in relative.split("/"))
+            ):
+                continue
+            candidate = output_root / relative
+            if output_root not in candidate.parents:
+                continue
+            try:
+                current = candidate
+                safe = True
+                while current != output_root:
+                    if current.is_symlink():
+                        safe = False
+                        break
+                    current = current.parent
+                if not safe:
+                    continue
+                metadata = candidate.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size < LARGE_FILE_BYTES:
+                continue
+            absolute = str(candidate.absolute())
+            code = member.get("code")
+            items[absolute] = {
+                "path": absolute,
+                "category": "SCRATCH_DELETE_NOW",
+                "reason": (
+                    f"任務 {code} 的大檔候選；實際釋放量以 msa_delete 預覽為準"
+                    if isinstance(code, str)
+                    else "任務大檔候選；實際釋放量以 msa_delete 預覽為準"
+                ),
+                "logical_bytes": metadata.st_size,
+                "private_bytes": None,
+            }
+    return sorted(
+        items.values(),
+        key=lambda item: (
+            cast(int, item["logical_bytes"]),
+            str(item["path"]),
+        ),
+        reverse=True,
+    )
 
 
 def is_mergeable_pr(pr: JsonObject) -> bool:
@@ -770,8 +870,23 @@ def render_page(
         lines.append("- 可合併 PR：0 筆；需 PR 可合併且所有已列檢查成功。")
 
     clear_group = _as_object(cleanup_groups.get("clear")) if cleanup_groups is not None else None
-    clear_list = _object_list(clear_group.get("items")) if clear_group is not None else []
-    clear_count = clear_group.get("count") if clear_group is not None else None
+    plan_clear_list = _object_list(clear_group.get("items")) if clear_group is not None else []
+    large_file_items: dict[str, JsonObject] = {}
+    for row in records:
+        for item in _object_list(row.get("large_file_items")):
+            path = item.get("path")
+            if isinstance(path, str):
+                large_file_items[path] = item
+    large_clear_list = list(large_file_items.values())
+    clear_list = [*large_clear_list, *plan_clear_list]
+    plan_clear_count = clear_group.get("count") if clear_group is not None else None
+    clear_count = (
+        plan_clear_count + len(large_clear_list)
+        if isinstance(plan_clear_count, int) and not isinstance(plan_clear_count, bool)
+        else len(large_clear_list)
+        if large_clear_list
+        else plan_clear_count
+    )
     clear_extra = max(0, clear_count - len(clear_list)) if isinstance(clear_count, int) else 0
     lines.append("**可清理清單**（[msa_delete 預覽工具](../../../tools/msa_delete.py)）")
     if isinstance(clear_count, int) and clear_count == 0:

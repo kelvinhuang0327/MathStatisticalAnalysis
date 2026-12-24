@@ -20,7 +20,7 @@ _TARGET = "docs/research/p638-k10-k20-layout-search-r1.json"
 # Pin the triage inventory and the names of the other reviewed research files.
 # Adding a file requires registering it or deliberately reviewing this pin.
 _INVENTORY_SHA256 = "f4937fb1c131dc017894a64f639e855efadd56d5ad1df0308611f8d6a5aa6675"
-_OTHER_NAMES_SHA256 = "85e3a8c85315483eb2cf20209501dab0afcc79b661c73386296a970b5f881771"
+_OTHER_NAMES_SHA256 = "097c9eb94d7585071b26e08d9c3155f2618f08792ccf7341638d8212ce30f1fc"
 # The first file names an output. The other two extract only layout and
 # provenance fields; the latter also hashes the complete source for provenance.
 _REVIEWED_SOURCES = {

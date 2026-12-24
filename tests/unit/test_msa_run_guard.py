@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -65,6 +66,207 @@ def _load_guard_module() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("valid", "wake"),
+        ("zero", None),
+        ("future", None),
+        ("read-failure", None),
+        ("timeout", None),
+        ("non-macos", None),
+    ],
+)
+def test_recent_wake_time_handles_platform_and_sysctl_results(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected: str | None,
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=TAIPEI)
+    monkeypatch.setattr(module.sys, "platform", "linux" if scenario == "non-macos" else "darwin")
+    wake_epoch = int(now.timestamp()) - 133
+    stdout = {
+        "valid": f"sec = {wake_epoch}, usec = 0\n",
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert args == (["/usr/sbin/sysctl", "-n", "kern.waketime"],)
+        assert kwargs["timeout"] == 2
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    result = module._recent_wake_time(now)
+
+    if expected == "wake":
+        assert result == datetime.fromtimestamp(wake_epoch, tz=TAIPEI)
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize(
+    "scenario", ["zero", "future", "read-failure", "timeout", "non-macos"]
+)
+def test_unavailable_wake_time_preserves_continue_output_and_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    scenario: str,
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+    parent_path.mkdir()
+    monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(tmp_path / "guard"))
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
+
+    def active_identifier_paths(_code: str, _roots: list[Path]) -> list[Path]:
+        return [parent_path]
+
+    def entry_is_done(_path: Path, _roots: list[Path]) -> bool:
+        return False
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return now.timestamp() - 10 * 60, False
+
+    def parent_stopped_basis(
+        _parent_path: Path, _parent_code: str, _current_root: Path, _now: datetime
+    ) -> str | None:
+        return None
+
+    monkeypatch.setattr(module, "_active_identifier_paths", active_identifier_paths)
+    monkeypatch.setattr(module, "_entry_is_done", entry_is_done)
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+    monkeypatch.setattr(module, "_parent_stopped_basis", parent_stopped_basis)
+    monkeypatch.setattr(module.sys, "platform", "linux" if scenario == "non-macos" else "darwin")
+    stdout = {
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        module.sys,
+        "argv",
+        [
+            "msa_run_guard.py",
+            "child",
+            "--continue-of",
+            "parent",
+            "--goal",
+            "child target",
+            "--check-only",
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        module.main()
+    return_code = exit_info.value.code
+
+    captured = capsys.readouterr()
+    assert return_code == 3
+    assert captured.out == f"PARENT_ACTIVE={parent_path} idle_minutes=10\n"
+    assert captured.err == ""
+
+
+def test_recent_wake_time_delays_parent_takeover_until_idle_window_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_guard_module()
+    wake_time = datetime(2026, 12, 23, 19, 37, 47, tzinfo=TAIPEI)
+    last_activity = datetime(2026, 12, 23, 18, 39, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return last_activity.timestamp(), False
+
+    def no_wake_time(_now: datetime) -> datetime | None:
+        return None
+
+    def recent_wake_time(_now: datetime) -> datetime:
+        return wake_time
+
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+
+    before = datetime(2026, 12, 23, 19, 40, tzinfo=TAIPEI)
+    after = datetime(2026, 12, 23, 20, 8, tzinfo=TAIPEI)
+    monkeypatch.setattr(module, "_recent_wake_time", no_wake_time)
+    old_version_allows_takeover = module._parent_idle_block(parent_path, tmp_path, before) is None
+    monkeypatch.setattr(module, "_recent_wake_time", recent_wake_time)
+    blocked = module._parent_idle_block(parent_path, tmp_path, before)
+    allowed = module._parent_idle_block(parent_path, tmp_path, after)
+
+    assert old_version_allows_takeover is True
+    assert blocked == (
+        f"PARENT_ACTIVE={parent_path} idle_minutes=2\n"
+        "PARENT_WAKE_ACTIVITY=last_activity_at=2026-12-23T18:39:00+08:00 "
+        "wake_time=2026-12-23T19:37:47+08:00"
+    )
+    assert allowed is None
+
+
+def test_parent_activity_after_wake_keeps_existing_block_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 12, 23, 19, 40, tzinfo=TAIPEI)
+    latest = datetime(2026, 12, 23, 19, 39, tzinfo=TAIPEI)
+    wake = datetime(2026, 12, 23, 19, 37, 47, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return latest.timestamp(), False
+
+    def recent_wake_time(_current: datetime) -> datetime:
+        return wake
+
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+    monkeypatch.setattr(module, "_recent_wake_time", recent_wake_time)
+
+    assert module._parent_idle_block(parent_path, tmp_path, now) == (
+        f"PARENT_ACTIVE={parent_path} idle_minutes=1"
+    )
 
 
 def _git(repo: Path, *arguments: str, env: dict[str, str] | None = None) -> str:
@@ -2301,6 +2503,29 @@ def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedPr
     )
 
 
+def test_check_only_from_stdin_works_in_a_synthetic_repository(tmp_path: Path) -> None:
+    repo = _launcher_repository(tmp_path / "primary")
+    environment = os.environ.copy()
+    environment.pop("MSA_RUN_GUARD_ROOT", None)
+    environment.pop("MSA_RUN_GUARD_NOW", None)
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    script = SCRIPT.read_text(encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-IB", "-", "stdin-check", "--goal", "stdin check target", "--check-only"],
+        input=script,
+        cwd=repo / "tools",
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "CHECK_ONLY=" in result.stdout
+
+
 @pytest.mark.parametrize(
     "form", ["number", "hash", "url", "url_slash", "absolute_path", "relative_path"]
 )
@@ -2505,6 +2730,169 @@ def test_finish_unknown_space_and_legacy_start_field_remain_nonblocking(
     assert "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN" in finished.stdout
 
 
+def _create_sparse_file(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as stream:
+        stream.truncate(size)
+
+
+def test_large_file_scan_classifies_boundary_merge_symlink_and_keep(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_guard_module()
+    monkeypatch.setattr(module.time, "monotonic", lambda: 0.0)
+    output_root = tmp_path / "scratch" / "task-output"
+    output_root.mkdir(parents=True)
+    large_bytes = 100 * 1024**2
+    _create_sparse_file(output_root / "under-limit.bin", large_bytes - 1)
+    _create_sparse_file(output_root / "clear.bin", large_bytes)
+    _create_sparse_file(output_root / "keep.bin", large_bytes)
+    _create_sparse_file(output_root / "pending" / "merge.bin", large_bytes)
+    (output_root / "pending" / "MERGE_PENDING.json").write_text("{}\n", encoding="utf-8")
+    outside = tmp_path / "outside.bin"
+    _create_sparse_file(outside, large_bytes)
+    (output_root / "linked.bin").symlink_to(outside)
+
+    found = module._scan_large_files(
+        output_root,
+        scratch_root=output_root.parent,
+        keep_reasons={"keep.bin": "needed for owner comparison"},
+    )
+
+    assert found == [
+        {
+            "relative_path": "clear.bin",
+            "bytes": large_bytes,
+            "classification": "CLEAR_CANDIDATE",
+            "keep_reason": None,
+        },
+        {
+            "relative_path": "keep.bin",
+            "bytes": large_bytes,
+            "classification": "RETAINED",
+            "keep_reason": "needed for owner comparison",
+        },
+        {
+            "relative_path": "pending/merge.bin",
+            "bytes": large_bytes,
+            "classification": "WAITING_MERGE",
+            "keep_reason": None,
+        },
+    ]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing", "permission"])
+def test_finish_scan_failures_keep_done_readable_and_exit_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    module = _load_guard_module()
+    run_guard_root = tmp_path / "run-guard-20261221"
+    task_path = run_guard_root / f"finish-{failure}"
+    task_path.mkdir(parents=True)
+    output_root = tmp_path / "missing-output" if failure == "missing" else tmp_path / "output"
+    if failure != "missing":
+        output_root.mkdir()
+    (task_path / "owner.json").write_text(
+        json.dumps({"code": f"finish-{failure}", "output_root_path": str(output_root)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(module.ROOT_OVERRIDE_ENV, str(run_guard_root))
+    monkeypatch.setenv(module.TEST_FREE_BYTES_OVERRIDE_ENV, str(4 * 1024**3))
+    if failure == "timeout":
+        clock_values = iter((0.0, module.LARGE_FILE_SCAN_TIMEOUT_SECONDS))
+        monkeypatch.setattr(module.time, "monotonic", lambda: next(clock_values))
+    elif failure == "permission":
+        original_scandir = module.os.scandir
+
+        def deny_output_root(directory: str | os.PathLike[str]) -> Any:
+            if Path(directory) == output_root:
+                raise PermissionError("injected scan denial")
+            return original_scandir(directory)
+
+        monkeypatch.setattr(module.os, "scandir", deny_output_root)
+
+    args = type(
+        "FinishArgs",
+        (),
+        {
+            "finish": f"finish-{failure}",
+            "result": "987",
+            "outcome": "COMPLETED",
+            "reason": None,
+            "next": None,
+            "next_by": None,
+            "keep": None,
+        },
+    )()
+    exit_code = module._finish(args, [run_guard_root], FIXED_NOW)
+    output = capsys.readouterr().out
+    done = json.loads((task_path / "DONE").read_text(encoding="utf-8"))
+
+    assert exit_code == 0
+    assert done["code"] == f"finish-{failure}"
+    assert done["outcome"] == "COMPLETED"
+    assert done["large_files"] == []
+    assert sum(line.startswith("WARN=large-file scan failed:") for line in output.splitlines()) == 1
+
+
+def test_finish_keep_argument_is_repeatable_and_lists_only_clear_candidates(
+    isolate_guard_root: Path,
+) -> None:
+    output_root = isolate_guard_root.parent / "large-output"
+    claimed = _run_guard(
+        "finish-large-output",
+        "--goal",
+        "scan large output files",
+        "--output-root",
+        str(output_root),
+    )
+    output_root.mkdir()
+    large_bytes = 100 * 1024**2
+    _create_sparse_file(output_root / "clear.bin", large_bytes)
+    _create_sparse_file(output_root / "keep.bin", large_bytes)
+    finished = _run_guard(
+        "--finish",
+        "finish-large-output",
+        "--result",
+        "988",
+        "--keep",
+        "keep.bin=owner needs this file",
+        "--keep",
+        "not-present.bin=second keep reason",
+    )
+    done = json.loads((isolate_guard_root / "finish-large-output" / "DONE").read_text())
+
+    assert claimed.returncode == 0
+    assert finished.returncode == 0
+    assert done["large_files"] == [
+        {
+            "relative_path": "clear.bin",
+            "bytes": large_bytes,
+            "classification": "CLEAR_CANDIDATE",
+            "keep_reason": None,
+        },
+        {
+            "relative_path": "keep.bin",
+            "bytes": large_bytes,
+            "classification": "RETAINED",
+            "keep_reason": "owner needs this file",
+        },
+    ]
+    assert (output_root / "owner-delete-list.txt").read_text(encoding="utf-8") == (
+        f"{output_root / 'clear.bin'}\n"
+    )
+    lines = finished.stdout.splitlines()
+    preview_index = lines.index("OWNER_DELETE_PREVIEW")
+    execute_index = lines.index("OWNER_DELETE_EXECUTE (Owner only)")
+    assert lines[preview_index + 1].startswith("cd ")
+    assert " && " in lines[preview_index + 1]
+    assert "--from-list" in lines[preview_index + 1]
+    assert "--execute --from-list" in lines[execute_index + 1]
+
+
 def test_disk_usage_read_failure_returns_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_guard_module()
     monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
@@ -2515,3 +2903,104 @@ def test_disk_usage_read_failure_returns_unknown(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(module.shutil, "disk_usage", fail_disk_usage)
 
     assert module._read_free_bytes() is None
+
+
+def _age_git_activity(worktree: Path, epoch: float) -> None:
+    gitdir = Path(_git(worktree, "rev-parse", "--absolute-git-dir"))
+    for path in (gitdir / "HEAD", gitdir / "logs" / "HEAD", gitdir / "index"):
+        _set_mtime(path, epoch)
+
+
+def test_deleted_worktree_file_older_than_idle_threshold_does_not_block(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    # A test cannot backdate ctime, so "now" moves ahead of the real deletion instead.
+    now = int(_fixture_epoch()) + 2 * 3600
+    old = now - 31 * 60
+    _age_git_activity(worktree, old)
+    (worktree / "base.txt").unlink()
+    _set_mtime(worktree, old)
+
+    block = module._parent_idle_block(
+        owner_path, isolate_guard_root, datetime.fromtimestamp(now, tz=TAIPEI)
+    )
+
+    assert block is None
+
+
+@pytest.mark.parametrize("change", ["deleted", "directory", "staged_deleted", "renamed", "moved"])
+def test_recent_worktree_delete_and_rename_activity_blocks_idle_takeover(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    old = _fixture_epoch() - 31 * 60
+    nested = worktree / "nested"
+    if change == "directory":
+        nested.mkdir()
+        (nested / "tracked.txt").write_text("tracked", encoding="utf-8")
+        _git(worktree, "add", "nested/tracked.txt")
+        _git_commit(worktree, "nested file", "2026-12-01T00:01:00+00:00")
+    _set_mtime(worktree / "base.txt", old)
+    _set_mtime(worktree, old)
+    _age_git_activity(worktree, old)
+    if change == "directory":
+        shutil.rmtree(nested)
+    elif change == "renamed":
+        _git(worktree, "mv", "base.txt", "renamed.txt")
+    elif change == "moved":
+        (worktree / "base.txt").rename(worktree / "renamed.txt")
+    else:
+        (worktree / "base.txt").unlink()
+        if change == "staged_deleted":
+            _git(worktree, "add", "base.txt")
+    now_datetime = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+
+    block = module._parent_idle_block(owner_path, isolate_guard_root, now_datetime)
+
+    assert block is not None and block.startswith("PARENT_ACTIVE=")
+
+
+def test_recent_deletion_blocks_when_the_directory_mtime_was_set_back(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    old = _fixture_epoch() - 24 * 3600
+    _age_git_activity(worktree, old)
+    (worktree / "base.txt").unlink()
+    # `rsync -a --delete` leaves the directory with its source mtime like this.
+    _set_mtime(worktree, old)
+    now_datetime = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+
+    block = module._parent_idle_block(owner_path, isolate_guard_root, now_datetime)
+
+    assert block is not None and block.startswith("PARENT_ACTIVE=")
+
+
+@pytest.mark.parametrize(("age_seconds", "blocked"), [(1799, True), (1800, False)])
+def test_deleted_file_idle_threshold_boundary(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age_seconds: int,
+    blocked: bool,
+) -> None:
+    module, worktree, _, owner_path = _worktree_parent(tmp_path, monkeypatch)
+    now = int(_fixture_epoch()) + 2 * 3600
+    old = now - age_seconds
+    _age_git_activity(worktree, old - 60)
+    (worktree / "base.txt").unlink()
+    _set_mtime(worktree, old)
+
+    result = module._parent_idle_block(
+        owner_path, isolate_guard_root, datetime.fromtimestamp(now, tz=TAIPEI)
+    )
+
+    assert (result is not None) is blocked

@@ -1442,6 +1442,7 @@ def test_done_and_continued_task_leases_stop_counting_immediately(
         [lease._read_lease(done_path), lease._read_lease(continued_path)],  # pyright: ignore[reportPrivateUsage]
         now,
         tmp_path,
+        now - dt.timedelta(minutes=2),
     )
 
     assert [participation.basis for _, participation in states] == ["DONE", "CONTINUED"]
@@ -1468,6 +1469,126 @@ def test_idle_timeout_boundary_uses_injected_clock(
 
     assert before.counted is True and before.basis == "RECENT_RUN_ACTIVITY"
     assert after.counted is False and after.basis == "IDLE_TIMEOUT_30M"
+
+
+def test_recent_wake_keeps_old_task_reservation_until_idle_window_passes(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    created = dt.datetime(2025, 12, 31, 23, 39, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 1, 1, 0, 37, 47, tzinfo=lease.TAIPEI)
+    before_wake_window = dt.datetime(2026, 1, 1, 0, 40, tzinfo=lease.TAIPEI)
+    after_wake_window = dt.datetime(2026, 1, 1, 1, 8, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-reservation")
+    write_guard_claim(guard_root, "sleep-reservation", created)
+    record = [lease._read_lease(lease_path)]  # pyright: ignore[reportPrivateUsage]
+
+    old_version = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, before_wake_window, tmp_path
+    )[0][1]
+    after_wake = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, before_wake_window, tmp_path, wake_time
+    )[0][1]
+    after_idle_window = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, after_wake_window, tmp_path, wake_time
+    )[0][1]
+
+    assert old_version.counted is False and old_version.basis == "IDLE_TIMEOUT_30M"
+    assert after_wake.counted is True and after_wake.basis == "RECENT_RUN_ACTIVITY"
+    assert after_idle_window.counted is False and after_idle_window.basis == "IDLE_TIMEOUT_30M"
+
+
+def test_recent_wake_applies_to_old_check_activity(tmp_path: Path, guard_root: Path) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 1, 1, 0, 27, 47, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-check")
+    write_guard_claim(guard_root, "sleep-check", now - dt.timedelta(hours=1))
+    lease._write_check_activity(  # pyright: ignore[reportPrivateUsage]
+        tmp_path, "sleep-check", now - dt.timedelta(hours=1)
+    )
+
+    state = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(lease_path)], now, tmp_path, wake_time  # pyright: ignore[reportPrivateUsage]
+    )[0][1]
+
+    assert state.counted is True and state.basis == "RECENT_CHECK"
+
+
+@pytest.mark.parametrize(
+    "scenario", ["zero", "future", "read-failure", "timeout", "non-macos"]
+)
+def test_unavailable_wake_keeps_lease_status_output_and_exit_code(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    scenario: str,
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-no-wake")
+    claim_path = write_guard_claim(
+        guard_root, "sleep-no-wake", now - dt.timedelta(minutes=61)
+    )
+    monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+    monkeypatch.setattr(
+        lease.msa_run_guard.sys,
+        "platform",
+        "linux" if scenario == "non-macos" else "darwin",
+    )
+    stdout = {
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(lease.msa_run_guard.subprocess, "run", fake_run)
+    result = lease.main(["status"])
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert captured.out == (
+        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        f"IGNORED sleep-no-wake basis=IDLE_TIMEOUT_30M evidence={claim_path}\n"
+    )
+    assert captured.err == ""
+    assert lease_path.exists()
+
+
+def test_check_reads_wake_time_once_even_when_it_rechecks_leases(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = dt.datetime(2026, 12, 23, 19, 40, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 12, 23, 19, 37, 47, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "single-wake-read")
+    write_guard_claim(guard_root, "single-wake-read", now - dt.timedelta(hours=1))
+    monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+    calls: list[dt.datetime] = []
+
+    def read_wake_time(current: dt.datetime) -> dt.datetime:
+        calls.append(current)
+        return wake_time
+
+    monkeypatch.setattr(lease.msa_run_guard, "_recent_wake_time", read_wake_time)
+
+    result = check("single-wake-read")
+
+    assert result == 0
+    assert calls == [now]
+    assert lease_path.exists()
 
 
 @pytest.mark.parametrize(

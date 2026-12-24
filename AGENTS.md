@@ -85,6 +85,7 @@ msa_start() (
 - 只讀 Git 狀態時用 `git --no-optional-locks -c core.fsmonitor=false status`。
 - 比較或雜湊會寫成 JSON 的資料前，先做一次 `json.loads(json.dumps(x))` 往返。
 - `~/.gemini/GEMINI.md` 的方法論不適用本專案。
+- 查 `.task-data` 裡的研究輸出，用 `tools/msa_bounded_read.py`，不要直接 `rg` 或 `cat`。
 - 在 worktree 裡要設 `PYTHONPATH=<worktree>/src`，並確認 `lottolab.__file__` 指向這個 worktree。
 - 測試用 `tools/run_focused_pytest.sh <路徑或 node id>`，整套就傳 `tests`。
   - 只能加 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k`、`-m` 這幾個選項。

@@ -33,6 +33,7 @@ MANIFEST = (
     Path(__file__).resolve().parents[1] / "docs/research/fwd1-near-significant-candidates-v1.json"
 )
 DISCLAIMER = "只供追蹤，不能據此宣稱策略有效"  # noqa: RUF001
+PENDING_TEXT = "等開獎"
 
 
 def unique_candidates(manifest: dict[str, Any]) -> tuple[dict[str, Any], ...]:
@@ -97,6 +98,7 @@ def score_candidate(
             "evaluated": 0,
             "missing": missing,
             "evaluation_text": "尚無資料",
+            "pending_text": PENDING_TEXT,
             "rate": None,
             "random_baseline": random_baseline,
             "exact_expectation": None,
@@ -110,6 +112,7 @@ def score_candidate(
         "evaluated": evaluated,
         "missing": missing,
         "evaluation_text": "已評估",
+        "pending_text": PENDING_TEXT,
         "rate": rate,
         "random_baseline": random_baseline,
         "exact_expectation": expected,

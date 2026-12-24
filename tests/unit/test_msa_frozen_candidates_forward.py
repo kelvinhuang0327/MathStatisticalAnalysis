@@ -64,4 +64,5 @@ def test_score_counts_wins_losses_missing_and_zero_periods_for_both_lotteries() 
         assert empty["evaluated"] == 0
         assert empty["missing"] == 0
         assert empty["evaluation_text"] == "尚無資料"
+        assert empty["pending_text"] == "等開獎"
         assert empty["rate"] is None

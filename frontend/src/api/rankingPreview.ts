@@ -69,6 +69,13 @@ function hasValidComparison(row: Record<string, unknown>): boolean {
 function isOfficialRankingRow(value: unknown): value is RankingRow {
   if (!isRecord(value)) return false
   const row = value
+  if (!['RULES_OR_MATH', 'BACKTEST_SELECTED', 'PORTED_ONLY', 'SOURCE_UNKNOWN', 'PENDING_AUDIT']
+    .includes(String(row.parameter_source_category))) return false
+  if (!['CONFIRMED_NO_FUTURE', 'CONFIRMED_FUTURE', 'UNDETERMINED', 'NOT_AUDITED']
+    .includes(String(row.parameter_lookahead_status))) return false
+  if (typeof row.parameter_source_text !== 'string' || !row.parameter_source_text
+      || !(row.parameter_source_reason === null || typeof row.parameter_source_reason === 'string')
+      || !(row.parameter_source_group_id === null || typeof row.parameter_source_group_id === 'string')) return false
   if (!['strategy_id', 'strategy_name', 'strategy_version', 'execution_version', 'dataset_identity', 'run_id']
     .every(key => typeof row[key] === 'string')) return false
   if (typeof row.registered !== 'boolean' || typeof row.scope_status !== 'string' || !SCOPE_STATUSES.has(row.scope_status)) return false
@@ -189,9 +196,74 @@ export function isValidOfficialRankingResponse(
   const reasonCounts = summary.excluded_by_reason
   if (!isRecord(reasonCounts)
       || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))) return false
+  if (!isRecord(value.parameter_source_summary)) return false
+  const sourceSummary = value.parameter_source_summary
+  if (!isCount(sourceSummary.items_total)
+      || (sourceSummary.registry_status !== 'READY' && sourceSummary.registry_status !== 'FALLBACK')
+      || !(sourceSummary.failure_reason === null || typeof sourceSummary.failure_reason === 'string')) return false
+  const countsByCategory = sourceSummary.counts_by_category
+  if (!isRecord(countsByCategory)
+      || !['RULES_OR_MATH', 'BACKTEST_SELECTED', 'PORTED_ONLY', 'SOURCE_UNKNOWN', 'PENDING_AUDIT']
+        .every(key => isCount(countsByCategory[key]))) return false
+  const countsByLookaheadStatus = sourceSummary.counts_by_lookahead_status
+  if (!isRecord(countsByLookaheadStatus)
+      || !['CONFIRMED_NO_FUTURE', 'CONFIRMED_FUTURE', 'UNDETERMINED', 'NOT_AUDITED']
+        .every(key => isCount(countsByLookaheadStatus[key]))) return false
+  if (sourceSummary.items_total !== value.items.length) return false
   if (value.run_diagnostics !== undefined
       && (!Array.isArray(value.run_diagnostics) || !value.run_diagnostics.every(isRunDiagnostic))) return false
   return value.family_verdict === undefined || isFamilyVerdict(value.family_verdict)
+}
+
+function addPendingParameterSourceFallback(payload: unknown): unknown {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return payload
+  const everyRowOmitsSource = (rows: unknown[]): boolean => rows.every((row) =>
+    isRecord(row)
+    && !('parameter_source_category' in row)
+    && !('parameter_lookahead_status' in row)
+    && !('parameter_source_text' in row)
+    && !('parameter_source_reason' in row)
+    && !('parameter_source_group_id' in row))
+  const items = payload.items
+  const excluded = Array.isArray(payload.excluded_items) ? payload.excluded_items : []
+  if ('parameter_source_summary' in payload || !everyRowOmitsSource(items) || !everyRowOmitsSource(excluded)) {
+    return payload
+  }
+
+  const pendingFields = {
+    parameter_source_category: 'PENDING_AUDIT',
+    parameter_lookahead_status: 'NOT_AUDITED',
+    parameter_source_text: '參數：尚未稽核',
+    parameter_source_reason: 'SOURCE_FIELDS_NOT_PROVIDED',
+    parameter_source_group_id: null,
+  }
+  const countsByCategory = {
+    RULES_OR_MATH: 0,
+    BACKTEST_SELECTED: 0,
+    PORTED_ONLY: 0,
+    SOURCE_UNKNOWN: 0,
+    PENDING_AUDIT: items.length,
+  }
+  const countsByLookahead = {
+    CONFIRMED_NO_FUTURE: 0,
+    CONFIRMED_FUTURE: 0,
+    UNDETERMINED: 0,
+    NOT_AUDITED: items.length,
+  }
+  return {
+    ...payload,
+    items: items.map((row) => ({ ...row as Record<string, unknown>, ...pendingFields })),
+    ...(Array.isArray(payload.excluded_items)
+      ? { excluded_items: excluded.map((row) => ({ ...row as Record<string, unknown>, ...pendingFields })) }
+      : {}),
+    parameter_source_summary: {
+      items_total: items.length,
+      counts_by_category: countsByCategory,
+      counts_by_lookahead_status: countsByLookahead,
+      registry_status: 'FALLBACK',
+      failure_reason: 'SOURCE_FIELDS_NOT_PROVIDED',
+    },
+  }
 }
 
 export type RankingPreviewErrorKind = 'NETWORK' | 'HTTP_ERROR' | 'MALFORMED_RESPONSE'
@@ -238,6 +310,7 @@ export async function fetchOfficialRankingReadOnlyPreview(
   } catch {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應不是有效 JSON')
   }
+  payload = addPendingParameterSourceFallback(payload)
   if (!isValidOfficialRankingResponse(payload, lottery, window)) {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應缺少必要資料或與請求不符')
   }

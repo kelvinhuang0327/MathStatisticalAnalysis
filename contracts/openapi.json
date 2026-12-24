@@ -18693,6 +18693,57 @@
         "title": "OfficialRankingFamilyVerdict",
         "description": "Does any ranked strategy beat random tickets? Display only; ranks are unchanged."
       },
+      "OfficialRankingParameterSourceSummary": {
+        "properties": {
+          "items_total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Items Total"
+          },
+          "counts_by_category": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts By Category"
+          },
+          "counts_by_lookahead_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts By Lookahead Status"
+          },
+          "registry_status": {
+            "type": "string",
+            "enum": [
+              "READY",
+              "FALLBACK"
+            ],
+            "title": "Registry Status"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items_total",
+          "counts_by_category",
+          "counts_by_lookahead_status",
+          "registry_status",
+          "failure_reason"
+        ],
+        "title": "OfficialRankingParameterSourceSummary"
+      },
       "OfficialRankingResponse": {
         "properties": {
           "lottery_type": {
@@ -18722,6 +18773,9 @@
           },
           "eligibility_summary": {
             "$ref": "#/components/schemas/OfficialRankingEligibilitySummary"
+          },
+          "parameter_source_summary": {
+            "$ref": "#/components/schemas/OfficialRankingParameterSourceSummary"
           },
           "excluded_items": {
             "anyOf": [
@@ -18761,7 +18815,8 @@
           "window",
           "baseline_policy",
           "items",
-          "eligibility_summary"
+          "eligibility_summary",
+          "parameter_source_summary"
         ],
         "title": "OfficialRankingResponse"
       },
@@ -18782,6 +18837,53 @@
           "strategy_version": {
             "type": "string",
             "title": "Strategy Version"
+          },
+          "parameter_source_category": {
+            "type": "string",
+            "enum": [
+              "RULES_OR_MATH",
+              "BACKTEST_SELECTED",
+              "PORTED_ONLY",
+              "SOURCE_UNKNOWN",
+              "PENDING_AUDIT"
+            ],
+            "title": "Parameter Source Category"
+          },
+          "parameter_lookahead_status": {
+            "type": "string",
+            "enum": [
+              "CONFIRMED_NO_FUTURE",
+              "CONFIRMED_FUTURE",
+              "UNDETERMINED",
+              "NOT_AUDITED"
+            ],
+            "title": "Parameter Lookahead Status"
+          },
+          "parameter_source_text": {
+            "type": "string",
+            "title": "Parameter Source Text"
+          },
+          "parameter_source_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Source Reason"
+          },
+          "parameter_source_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Source Group Id"
           },
           "execution_version": {
             "type": "string",
@@ -19204,6 +19306,11 @@
           "strategy_name",
           "registered",
           "strategy_version",
+          "parameter_source_category",
+          "parameter_lookahead_status",
+          "parameter_source_text",
+          "parameter_source_reason",
+          "parameter_source_group_id",
           "execution_version",
           "dataset_identity",
           "run_id",

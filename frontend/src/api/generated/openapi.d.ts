@@ -2943,6 +2943,9 @@ export interface components {
           "portfolio_actual_sha256": string
           "portfolio_method_id": string
           "portfolio_method_version": string
+          "k5_official_any_prize_probability": string
+          "k10_official_any_prize_probability": string
+          "k20_official_any_prize_probability": string
         }
     "B649CanonicalForecastTarget": {
           "draw_number": string

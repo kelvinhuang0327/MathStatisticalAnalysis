@@ -19,6 +19,7 @@ FRONTEND_PORT = 5173
 HEALTH_PATH = "/api/health"
 STRATEGY_CATALOG_PATH = "/api/v1/strategies"
 OPENAPI_PATH = "/openapi.json"
+B649_GOALC_HEALTH_PATH_ENV = "LOTTOLAB_B649_GOALC_HEALTH_PATH"
 STATE_VERSION = 2
 _TOKEN_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _GIT_OBJECT_ID_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -188,6 +189,20 @@ _ALLOWED_OPENAPI_OPERATIONS = {
     "/api/v1/replay-backfill/strategy-runs": frozenset({"get"}),
     "/api/v1/replay-strategy-inventory": frozenset({"get"}),
 }
+
+
+def default_b649_goalc_health_path(repository_root: Path) -> Path:
+    """Return the scheduler health path from the repository location."""
+
+    workspace_root = repository_root.parent
+    if workspace_root.name == ".task-worktrees":
+        workspace_root = workspace_root.parent
+    return (
+        workspace_root / ".task-data"
+        / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+        / "scheduler"
+        / "health.json"
+    )
 _FORBIDDEN_ROUTE_WORD_EXCEPTION_PATHS = frozenset(
     {
         "/api/v1/generate-bet",
@@ -499,6 +514,11 @@ class LocalRuntimePolicy:
 
     def log_path(self, role: ServiceRole) -> Path:
         return self.runtime_dir / f"{role.value}.log"
+
+    def b649_goalc_health_path(self) -> Path:
+        """Resolve the default scheduler health file when the service starts."""
+
+        return default_b649_goalc_health_path(self.repository_root)
 
     def initial_state(
         self, token: str, source_commit: str, identity: ProcessIdentity

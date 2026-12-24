@@ -6,6 +6,7 @@ import pytest
 from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
+from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
@@ -180,6 +181,7 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
         for binding in (
             *fixed_best_known_layout_reference_bindings(lottery),
+            *fixed_layout_flr2_bindings(lottery),
             *fixed_layout_reference_bindings(lottery),
         )
     }

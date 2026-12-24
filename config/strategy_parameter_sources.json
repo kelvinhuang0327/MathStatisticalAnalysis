@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 668,
+    "current_executable_versions": 676,
     "cau1_active_versions": 462,
-    "added_after_cau1": 207,
+    "added_after_cau1": 215,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -25,7 +25,7 @@
   },
   "category_counts": {
     "SOURCE_UNKNOWN": 429,
-    "PENDING_AUDIT": 206,
+    "PENDING_AUDIT": 214,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 8,
     "RULES_OR_MATH": 10
@@ -33,7 +33,7 @@
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
       "SOURCE_UNKNOWN": 300,
-      "PENDING_AUDIT": 88,
+      "PENDING_AUDIT": 96,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 8
     },
@@ -102261,6 +102261,154 @@
         "inventory_status": "not present in CAU1 baseline"
       },
       "evidence": []
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_bocpd_conditional_portfolio_k2",
+      "strategy_version": "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "VERSION_ADDED_AFTER_CAU1",
+      "group_id": null,
+      "strategy_name": "大樂透 BOCPD 條件投組 K2 候選",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline"
+      },
+      "evidence": []
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_bocpd_conditional_portfolio_k2_layout",
+      "strategy_version": "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "LAYOUT_INHERITS_PARENT_SOURCE",
+      "group_id": null,
+      "strategy_name": "大樂透 BOCPD 條件投組 K2 候選 — 結構版",
+      "audit": {
+        "inventory_status": "added after CAU1; provenance inherited from unchanged parent parameters",
+        "parent_key": [
+          "BIG_LOTTO",
+          "research_bocpd_conditional_portfolio_k2",
+          "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0"
+        ]
+      },
+      "evidence": [],
+      "layout_of": "research_bocpd_conditional_portfolio_k2",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_bocpd_conditional_portfolio_k3",
+      "strategy_version": "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "VERSION_ADDED_AFTER_CAU1",
+      "group_id": null,
+      "strategy_name": "大樂透 BOCPD 條件投組 K3 候選",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline"
+      },
+      "evidence": []
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_bocpd_conditional_portfolio_k3_layout",
+      "strategy_version": "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "LAYOUT_INHERITS_PARENT_SOURCE",
+      "group_id": null,
+      "strategy_name": "大樂透 BOCPD 條件投組 K3 候選 — 結構版",
+      "audit": {
+        "inventory_status": "added after CAU1; provenance inherited from unchanged parent parameters",
+        "parent_key": [
+          "BIG_LOTTO",
+          "research_bocpd_conditional_portfolio_k3",
+          "BOCPD_CONDITIONAL_PORTFOLIO_V1_2.0.0"
+        ]
+      },
+      "evidence": [],
+      "layout_of": "research_bocpd_conditional_portfolio_k3",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_hypergeometric_transition_k2",
+      "strategy_version": "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "VERSION_ADDED_AFTER_CAU1",
+      "group_id": null,
+      "strategy_name": "大樂透 Hypergeometric Transition K2",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline"
+      },
+      "evidence": []
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_hypergeometric_transition_k2_layout",
+      "strategy_version": "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "LAYOUT_INHERITS_PARENT_SOURCE",
+      "group_id": null,
+      "strategy_name": "大樂透 Hypergeometric Transition K2 — 結構版",
+      "audit": {
+        "inventory_status": "added after CAU1; provenance inherited from unchanged parent parameters",
+        "parent_key": [
+          "BIG_LOTTO",
+          "research_causal_hypergeometric_transition_k2",
+          "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING"
+        ]
+      },
+      "evidence": [],
+      "layout_of": "research_causal_hypergeometric_transition_k2",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_hypergeometric_transition_k3",
+      "strategy_version": "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "VERSION_ADDED_AFTER_CAU1",
+      "group_id": null,
+      "strategy_name": "大樂透 Hypergeometric Transition K3",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline"
+      },
+      "evidence": []
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_causal_hypergeometric_transition_k3_layout",
+      "strategy_version": "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "LAYOUT_INHERITS_PARENT_SOURCE",
+      "group_id": null,
+      "strategy_name": "大樂透 Hypergeometric Transition K3 — 結構版",
+      "audit": {
+        "inventory_status": "added after CAU1; provenance inherited from unchanged parent parameters",
+        "parent_key": [
+          "BIG_LOTTO",
+          "research_causal_hypergeometric_transition_k3",
+          "CAUSAL_HYPERGEOMETRIC_TRANSITION_V2_EXPANDING"
+        ]
+      },
+      "evidence": [],
+      "layout_of": "research_causal_hypergeometric_transition_k3",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "BIG_LOTTO",

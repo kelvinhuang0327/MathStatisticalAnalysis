@@ -838,6 +838,11 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "midfreq_fourier_2bet__source_fft_v1",
+        "midfreq_fourier_mk_3bet__source_fft_v1",
+        "fourier_rhythm_3bet__source_fft_v1",
+        "power_precision_3bet__source_fft_v1",
+        "pp3_freqort_4bet__source_fft_v1",
     }
 
 

@@ -2026,104 +2026,6 @@ _PRODUCTION_DESCRIPTORS = (
         native_ticket_count=2,
     ),
     StrategyDescriptor(
-        strategy_id="midfreq_fourier_2bet__source_fft_v1",
-        strategy_name="威力彩 MidFreq Fourier Source FFT 2注",
-        version="v1-p638-source-fft",
-        lottery_types=(LotteryType.POWER_LOTTO,),
-        lifecycle_status=LifecycleStatus.ONLINE,
-        executable=True,
-        adapter_path=(
-            "lottolab.strategies.adapters.powerlotto_source_fft:"
-            "PowerLottoMidFreqFourier2BetSourceFftAdapter"
-        ),
-        min_history=10,
-        provenance=(
-            "source_fft_successor_of:midfreq_fourier_2bet",
-            "donor_p128_commit:00e2e91c",
-            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        ),
-        response_shape=ResponseShape.PORTFOLIO,
-        native_ticket_count=2,
-    ),
-    StrategyDescriptor(
-        strategy_id="midfreq_fourier_mk_3bet__source_fft_v1",
-        strategy_name="威力彩 MidFreq Fourier Markov Source FFT 3注",
-        version="v1-p638-source-fft",
-        lottery_types=(LotteryType.POWER_LOTTO,),
-        lifecycle_status=LifecycleStatus.ONLINE,
-        executable=True,
-        adapter_path=(
-            "lottolab.strategies.adapters.powerlotto_source_fft:"
-            "PowerLottoMidFreqFourierMarkov3BetSourceFftAdapter"
-        ),
-        min_history=30,
-        provenance=(
-            "source_fft_successor_of:midfreq_fourier_mk_3bet",
-            "donor_p128_commit:00e2e91c",
-            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        ),
-        response_shape=ResponseShape.PORTFOLIO,
-        native_ticket_count=3,
-    ),
-    StrategyDescriptor(
-        strategy_id="fourier_rhythm_3bet__source_fft_v1",
-        strategy_name="威力彩 Fourier Rhythm Source FFT 3注",
-        version="v1-p638-source-fft",
-        lottery_types=(LotteryType.POWER_LOTTO,),
-        lifecycle_status=LifecycleStatus.ONLINE,
-        executable=True,
-        adapter_path=(
-            "lottolab.strategies.adapters.powerlotto_source_fft:"
-            "PowerLottoFourierRhythm3BetSourceFftAdapter"
-        ),
-        min_history=10,
-        provenance=(
-            "source_fft_successor_of:fourier_rhythm_3bet",
-            "donor_p128_commit:00e2e91c",
-        ),
-        response_shape=ResponseShape.PORTFOLIO,
-        native_ticket_count=3,
-    ),
-    StrategyDescriptor(
-        strategy_id="power_precision_3bet__source_fft_v1",
-        strategy_name="威力彩 Power Precision Source FFT 3注",
-        version="v1-p638-source-fft",
-        lottery_types=(LotteryType.POWER_LOTTO,),
-        lifecycle_status=LifecycleStatus.ONLINE,
-        executable=True,
-        adapter_path=(
-            "lottolab.strategies.adapters.powerlotto_source_fft:"
-            "PowerLottoPowerPrecision3BetSourceFftAdapter"
-        ),
-        min_history=30,
-        provenance=(
-            "source_fft_successor_of:power_precision_3bet",
-            "donor_p128_commit:00e2e91c",
-        ),
-        response_shape=ResponseShape.PORTFOLIO,
-        native_ticket_count=3,
-    ),
-    StrategyDescriptor(
-        strategy_id="pp3_freqort_4bet__source_fft_v1",
-        strategy_name="威力彩 PP3 Frequency Orthogonal Source FFT 4注",
-        version="v1-p638-source-fft",
-        lottery_types=(LotteryType.POWER_LOTTO,),
-        lifecycle_status=LifecycleStatus.ONLINE,
-        executable=True,
-        adapter_path=(
-            "lottolab.strategies.adapters.powerlotto_source_fft:"
-            "PowerLottoPp3Freqort4BetSourceFftAdapter"
-        ),
-        min_history=30,
-        provenance=(
-            "source_fft_successor_of:pp3_freqort_4bet",
-            "donor_p128_commit:00e2e91c",
-            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        ),
-        response_shape=ResponseShape.PORTFOLIO,
-        native_ticket_count=4,
-    ),
-    StrategyDescriptor(
         strategy_id="power_apriori_2bet",
         strategy_name="威力彩 Apriori 配對關聯 2注",
         version="v0.1-p638-wave2",
@@ -3880,6 +3782,104 @@ _PRODUCTION_DESCRIPTORS = (
             "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
             "migration_task:BIGLOTTO_DCB_RANK_SUCCESSOR_20261222_R1",
             "predictive_advantage_claimed:NO",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=4,
+    ),
+    StrategyDescriptor(
+        strategy_id="midfreq_fourier_2bet__source_fft_v1",
+        strategy_name="威力彩 MidFreq Fourier Source FFT 2注",
+        version="v1-p638-source-fft",
+        lottery_types=(LotteryType.POWER_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.powerlotto_source_fft:"
+            "PowerLottoMidFreqFourier2BetSourceFftAdapter"
+        ),
+        min_history=10,
+        provenance=(
+            "source_fft_successor_of:midfreq_fourier_2bet",
+            "donor_p128_commit:00e2e91c",
+            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=2,
+    ),
+    StrategyDescriptor(
+        strategy_id="midfreq_fourier_mk_3bet__source_fft_v1",
+        strategy_name="威力彩 MidFreq Fourier Markov Source FFT 3注",
+        version="v1-p638-source-fft",
+        lottery_types=(LotteryType.POWER_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.powerlotto_source_fft:"
+            "PowerLottoMidFreqFourierMarkov3BetSourceFftAdapter"
+        ),
+        min_history=30,
+        provenance=(
+            "source_fft_successor_of:midfreq_fourier_mk_3bet",
+            "donor_p128_commit:00e2e91c",
+            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="fourier_rhythm_3bet__source_fft_v1",
+        strategy_name="威力彩 Fourier Rhythm Source FFT 3注",
+        version="v1-p638-source-fft",
+        lottery_types=(LotteryType.POWER_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.powerlotto_source_fft:"
+            "PowerLottoFourierRhythm3BetSourceFftAdapter"
+        ),
+        min_history=10,
+        provenance=(
+            "source_fft_successor_of:fourier_rhythm_3bet",
+            "donor_p128_commit:00e2e91c",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="power_precision_3bet__source_fft_v1",
+        strategy_name="威力彩 Power Precision Source FFT 3注",
+        version="v1-p638-source-fft",
+        lottery_types=(LotteryType.POWER_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.powerlotto_source_fft:"
+            "PowerLottoPowerPrecision3BetSourceFftAdapter"
+        ),
+        min_history=30,
+        provenance=(
+            "source_fft_successor_of:power_precision_3bet",
+            "donor_p128_commit:00e2e91c",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
+        strategy_id="pp3_freqort_4bet__source_fft_v1",
+        strategy_name="威力彩 PP3 Frequency Orthogonal Source FFT 4注",
+        version="v1-p638-source-fft",
+        lottery_types=(LotteryType.POWER_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.powerlotto_source_fft:"
+            "PowerLottoPp3Freqort4BetSourceFftAdapter"
+        ),
+        min_history=30,
+        provenance=(
+            "source_fft_successor_of:pp3_freqort_4bet",
+            "donor_p128_commit:00e2e91c",
+            "donor_powerlotto_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
         ),
         response_shape=ResponseShape.PORTFOLIO,
         native_ticket_count=4,

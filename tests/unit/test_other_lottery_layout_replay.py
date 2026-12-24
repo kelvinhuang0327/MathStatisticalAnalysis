@@ -25,6 +25,7 @@ from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
+from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 
@@ -83,7 +84,10 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
 
 
 def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
-    specs = {spec.strategy_id: spec for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)}
+    specs = {
+        spec.strategy_id: spec
+        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES, *SOURCE_FFT_STRATEGIES)
+    }
     expected = {
         strategy_id + "_layout"
         for strategy_id, spec in specs.items()

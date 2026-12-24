@@ -4392,6 +4392,8 @@ export interface components {
           "fair_delta": number | null
           "observed_minus_fair": number | null
           "rows": Array<components['schemas']["K3ComparisonRowView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "K3ComparisonRowView": {
           "target_draw_number": string
@@ -4848,6 +4850,8 @@ export interface components {
           "complete_coverage_percent": number
           "missing_strategy_ids": Array<string>
           "run_id": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillErrorResponse": {
           "error_code": string
@@ -4922,6 +4926,8 @@ export interface components {
           "total_count": number
           "items": Array<components['schemas']["ReplayBackfillPredictionItemView"]>
           "next_cursor": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillResearchPortfolioDuplicateGroupView": {
           "main_numbers": Array<number>
@@ -5094,6 +5100,8 @@ export interface components {
           "metric_id": string
           "unrelated_cells": number
           "groups": Array<components['schemas']["ReplayMainThreeAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayOverallAggregateResponse": {
           "run_payload_sha256": string
@@ -5325,6 +5333,8 @@ export interface components {
           "strategy_id": string
           "metric_id": string
           "groups": Array<components['schemas']["ReplayUniformEightAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReproductionStatus": "BACKTESTED" | "CLOSED_UNEXECUTABLE" | "DUPLICATE_ALIAS" | "OWNER_DECISION_REQUIRED"
     "RequestValidationIssueView": {

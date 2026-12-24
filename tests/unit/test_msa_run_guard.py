@@ -30,6 +30,7 @@ REAL_CLOCK_TESTS = {
     "test_recent_worktree_delete_and_rename_activity_blocks_idle_takeover",
     "test_recent_deletion_blocks_when_the_directory_mtime_was_set_back",
     "test_deleted_file_idle_threshold_boundary",
+    "test_deleted_worktree_file_older_than_idle_threshold_does_not_block",
 }
 
 

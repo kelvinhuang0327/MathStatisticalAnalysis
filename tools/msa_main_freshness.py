@@ -57,6 +57,60 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
         "tools/msa_promote.py",
         "tools/msa_main_freshness.py",
     ),
+    "msa_backfill_resume": (
+        "tools/msa_backfill_resume.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_merge_marker_retire": (
+        "tools/msa_merge_marker_retire.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_space_snapshot.py",
+    ),
+    "msa_space_lease": (
+        "tools/msa_space_lease.py",
+        "tools/msa_main_freshness.py",
+        "tools/msa_run_guard.py",
+        "tools/msa_space_snapshot.py",
+    ),
+    "msa_independent_recount": (
+        "tools/msa_independent_recount.py",
+        "tools/msa_independent_recount_reference.py",
+        "tools/msa_stage_rank_preview.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_independent_recount_reference": (
+        "tools/msa_independent_recount_reference.py",
+        "tools/msa_stage_rank_preview.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_worktree_salvage": (
+        "tools/msa_worktree_salvage.py",
+        "tools/msa_delete.py",
+        "tools/msa_stale_clones.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_worktree_share_blocks": (
+        "tools/msa_worktree_share_blocks.py",
+        "tools/msa_delete.py",
+        "tools/msa_worktree_new.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_sync_draws": (
+        "tools/msa_sync_draws.py",
+        "tools/msa_main_freshness.py",
+    ),
+    "msa_weekly_cycle": (
+        "tools/msa_weekly_cycle.py",
+        "tools/msa_forward_next.py",
+        "tools/msa_forward_structural_log.py",
+        "tools/msa_sync_draws.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_fetch_official_draws.py",
+        "tools/msa_forward_settle.py",
+        "tools/msa_weekly_purchase_plan.py",
+        "tools/msa_forward_weekly_report.py",
+        "tools/msa_main_freshness.py",
+    ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 
@@ -86,6 +140,11 @@ def _has_option(args: Sequence[str], option: str) -> bool:
 def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
     """Classify actions before their parsers or databases are entered."""
     if tool_name == "msa_merge":
+        # This mode imports stage data and records activation decisions. The
+        # parser accepts --check alongside it, but that flag does not make the
+        # combined action read-only.
+        if "--and-activate-single-version-cohorts" in args:
+            return True
         if "--check" in args or "--recover-check" in args:
             return False
         if "--clean-stale-previews" in args:
@@ -102,13 +161,29 @@ def _version_check_is_write_action(tool_name: str, args: Sequence[str]) -> bool:
         )
     if tool_name == "msa_delete":
         return "--execute" in args and "--files-only-preview" not in args
-    if tool_name == "msa_backup_retention":
+    if tool_name == "msa_space_lease":
+        return bool(args) and args[0] in {"acquire", "check", "release", "wait"}
+    if tool_name in {"msa_backup_retention", "msa_merge_marker_retire"}:
         return "--execute" in args
+    if tool_name == "msa_backfill_resume":
+        return "--run" in args
     if tool_name == "msa_promote":
         required = ("--strategy", "--registration-date", "--source", "--tickets")
         return "--print-outcome-hash" not in args and all(
             _has_option(args, option) for option in required
         )
+    if tool_name == "msa_independent_recount":
+        return _has_option(args, "--output-dir")
+    if tool_name == "msa_independent_recount_reference":
+        return _has_option(args, "--output-json")
+    if tool_name == "msa_worktree_salvage":
+        return "--execute" in args or any(arg in {"prepare", "restore"} for arg in args)
+    if tool_name == "msa_worktree_share_blocks":
+        return "--execute" in args
+    if tool_name == "msa_sync_draws":
+        return "--execute" in args or "--apply" in args
+    if tool_name == "msa_weekly_cycle":
+        return "--write" in args
     return False
 
 
@@ -159,25 +234,24 @@ def check_official_tool_version(
     if tool_checkout == official_checkout:
         return 0
 
-    try:
-        incorporated = _version_git(
-            ["merge-base", "--is-ancestor", ORIGIN_MAIN, "HEAD"], tool_checkout
-        )
-        if incorporated.returncode == 0:
-            return 0
-        if incorporated.returncode != 1:
-            detail = incorporated.stderr.strip() or f"git exited {incorporated.returncode}"
-            raise ValueError(detail)
+    official_paths = OFFICIAL_TOOL_PATHS[tool_name]
+    if tool_name == "msa_merge" and "--clean-stale-previews" in action_args and not writes:
+        # This read-only mode only inspects preview files. Keep its freshness check
+        # to the CLI and checker it actually runs so unrelated merge dependencies
+        # do not block or slow down a preview.
+        official_paths = ("tools/msa_merge.py", "tools/msa_main_freshness.py")
 
+    try:
         compared = _version_git(
             [
                 "diff",
                 "--quiet",
+                "--merge-base",
                 "--no-ext-diff",
                 "HEAD",
                 ORIGIN_MAIN,
                 "--",
-                *OFFICIAL_TOOL_PATHS[tool_name],
+                *official_paths,
             ],
             tool_checkout,
         )
@@ -193,6 +267,11 @@ def check_official_tool_version(
         return 0
 
     if compared.returncode == 0:
+        return 0
+
+    if tool_name == "msa_merge" and "--clean-stale-previews" in action_args and not writes:
+        # Listing stale preview files has no write path. It may run with an older
+        # merge dependency so the operator can inspect leftovers before updating.
         return 0
 
     command = _tool_version_command(official_checkout, tool_name, action_args)

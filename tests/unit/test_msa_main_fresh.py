@@ -857,6 +857,14 @@ def test_old_tool_worktree_is_refused_with_full_main_checkout_command(
     changed_files: dict[str, str],
 ) -> None:
     monkeypatch.setattr(msa_main_freshness, "TOOL_VERSION_GIT_TIMEOUT_SECONDS", 5.0)
+    git_calls: list[tuple[tuple[str, ...], Path]] = []
+    real_version_git = msa_main_freshness._version_git  # pyright: ignore[reportPrivateUsage]
+
+    def record_version_git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        git_calls.append((tuple(args), cwd))
+        return real_version_git(args, cwd)
+
+    monkeypatch.setattr(msa_main_freshness, "_version_git", record_version_git)
     primary, old_worktree = init_tool_version_repo(tmp_path, changed_files=changed_files)
     args = ["--source", str(tmp_path / "stage data.sqlite3"), "--check"]
 
@@ -884,6 +892,21 @@ def test_old_tool_worktree_is_refused_with_full_main_checkout_command(
         str(tmp_path / "stage data.sqlite3"),
         "--check",
     ]
+    assert git_calls == [
+        (
+            (
+                "diff",
+                "--quiet",
+                "--merge-base",
+                "--no-ext-diff",
+                "HEAD",
+                msa_main_freshness.ORIGIN_MAIN,
+                "--",
+                *msa_main_freshness.OFFICIAL_TOOL_PATHS["msa_merge"],
+            ),
+            old_worktree,
+        )
+    ]
 
 
 def test_unrelated_msa_tool_change_does_not_block_merge(
@@ -907,17 +930,85 @@ def test_unrelated_msa_tool_change_does_not_block_merge(
     assert captured.err == ""
 
 
+def test_clean_stale_preview_checks_only_its_direct_tool_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, worktree = init_tool_version_repo(tmp_path, changed_files={})
+    calls: list[tuple[tuple[str, ...], Path]] = []
+    real_version_git = msa_main_freshness._version_git  # pyright: ignore[reportPrivateUsage]
+
+    def record_version_git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        calls.append((tuple(args), cwd))
+        return real_version_git(args, cwd)
+
+    monkeypatch.setattr(msa_main_freshness, "_version_git", record_version_git)
+    result = msa_main_freshness.check_official_tool_version(
+        "msa_merge",
+        ["--clean-stale-previews"],
+        tool_path=worktree / "tools" / "msa_merge.py",
+        main_checkout=primary,
+    )
+
+    assert result == 0
+    assert calls == [
+        (
+            (
+                "diff",
+                "--quiet",
+                "--merge-base",
+                "--no-ext-diff",
+                "HEAD",
+                msa_main_freshness.ORIGIN_MAIN,
+                "--",
+                "tools/msa_merge.py",
+                "tools/msa_main_freshness.py",
+            ),
+            worktree,
+        )
+    ]
+
+
+def test_stale_clean_stale_preview_continues_without_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, worktree = init_tool_version_repo(
+        tmp_path,
+        changed_files={"tools/msa_merge.py": "from .msa_main_freshness import VERSION\n# newer\n"},
+    )
+
+    result = msa_main_freshness.check_official_tool_version(
+        "msa_merge",
+        ["--clean-stale-previews"],
+        tool_path=worktree / "tools" / "msa_merge.py",
+        main_checkout=primary,
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert captured.out == ""
+    assert captured.err == ""
+
+
 def test_main_and_updated_worktree_allow_local_tool_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(msa_main_freshness, "TOOL_VERSION_GIT_TIMEOUT_SECONDS", 5.0)
-    primary, updated_worktree = init_tool_version_repo(tmp_path, changed_files={})
+    primary, updated_worktree = init_tool_version_repo(
+        tmp_path,
+        changed_files={
+            "tools/msa_merge.py": (
+                "from .msa_main_freshness import VERSION\n"
+                "# updated\n"
+            )
+        },
+    )
     main_result = msa_main_freshness.check_official_tool_version(
         "msa_merge",
         ["--clean-stale-previews"],
         tool_path=primary / "tools" / "msa_merge.py",
         main_checkout=primary,
     )
+    git("merge", "--ff-only", git("rev-parse", "HEAD", cwd=primary), cwd=updated_worktree)
     (updated_worktree / "tools" / "msa_merge.py").write_text(
         "from .msa_main_freshness import VERSION\n# local worktree edit\n", encoding="utf-8"
     )
@@ -981,6 +1072,178 @@ def test_tool_version_check_fails_closed_for_writes_and_warns_for_previews(
     assert preview_stderr.getvalue() == ""
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "action"),
+    [
+        ("msa_backfill_resume", ["--run"]),
+        ("msa_merge_marker_retire", ["--execute"]),
+    ],
+)
+def test_new_official_write_entrypoints_fail_closed_when_version_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tool_name: str,
+    action: list[str],
+) -> None:
+    def fail_git(
+        args: Sequence[str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        raise OSError("synthetic git failure")
+
+    monkeypatch.setattr(msa_main_freshness, "_version_git", fail_git)
+    linked_tool = tmp_path / "linked" / "tools" / f"{tool_name}.py"
+    result = msa_main_freshness.check_official_tool_version(
+        tool_name,
+        action,
+        tool_path=linked_tool,
+        main_checkout=tmp_path / "main",
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "Refusing write" in captured.err
+    assert any(
+        path.endswith("msa_main_freshness.py")
+        for path in msa_main_freshness.OFFICIAL_TOOL_PATHS[tool_name]
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "write_args", "readonly_args"),
+    [
+        (
+            "msa_independent_recount",
+            ["--output-dir", "report", "--reference-snapshot", "reference.json"],
+            ["--help"],
+        ),
+        (
+            "msa_independent_recount_reference",
+            ["--output-json", "reference.json", "--database", "stage.sqlite3"],
+            ["--help"],
+        ),
+        ("msa_sync_draws", ["--official", "--execute"], ["--official"]),
+        ("msa_weekly_cycle", ["--write"], []),
+        ("msa_worktree_salvage", ["prepare"], ["preview"]),
+        ("msa_worktree_salvage", ["--execute", "--salvage", "manifest.json"], ["preview"]),
+        (
+            "msa_worktree_salvage",
+            ["restore", "--salvage", "manifest", "--to", "target"],
+            ["preview"],
+        ),
+        ("msa_worktree_share_blocks", ["--execute"], []),
+    ],
+)
+@pytest.mark.parametrize("failure", ["git", "timeout"])
+def test_added_tool_writes_fail_closed_and_readonly_actions_warn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tool_name: str,
+    write_args: list[str],
+    readonly_args: list[str],
+    failure: str,
+) -> None:
+    def fail_git(
+        args: Sequence[str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(["git", *args], 0.35)
+        raise OSError("synthetic git failure")
+
+    monkeypatch.setattr(msa_main_freshness, "_version_git", fail_git)
+    tool_path = tmp_path / "linked" / "tools" / f"{tool_name}.py"
+    main_checkout = tmp_path / "main-checkout"
+
+    write_result = msa_main_freshness.check_official_tool_version(
+        tool_name,
+        write_args,
+        tool_path=tool_path,
+        main_checkout=main_checkout,
+    )
+    write_output = capsys.readouterr()
+    readonly_result = msa_main_freshness.check_official_tool_version(
+        tool_name,
+        readonly_args,
+        tool_path=tool_path,
+        main_checkout=main_checkout,
+    )
+    readonly_output = capsys.readouterr()
+
+    assert write_result == 2
+    assert "Refusing write" in write_output.err
+    assert readonly_result == 0
+    assert "Continuing read-only action" in readonly_output.out
+    assert readonly_output.err == ""
+
+
+def test_added_tool_entrypoints_check_before_writing_or_preparing_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import (
+        msa_independent_recount,
+        msa_independent_recount_reference,
+        msa_sync_draws,
+        msa_weekly_cycle,
+        msa_worktree_salvage,
+        msa_worktree_share_blocks,
+    )
+
+    modules = (
+        msa_independent_recount,
+        msa_independent_recount_reference,
+        msa_weekly_cycle,
+        msa_worktree_salvage,
+        msa_worktree_share_blocks,
+    )
+    for module in modules:
+        monkeypatch.setattr(
+            module.msa_main_freshness,
+            "check_official_tool_version",
+            refuse_cli_call,
+        )
+
+    output_dir = tmp_path / "recount-output"
+    assert (
+        msa_independent_recount.main(
+            [
+                "--database",
+                str(tmp_path / "stage.sqlite3"),
+                "--output-dir",
+                str(output_dir),
+                "--reference-snapshot",
+                str(tmp_path / "reference.json"),
+            ]
+        )
+        == 2
+    )
+    assert not output_dir.exists()
+    assert (
+        msa_independent_recount_reference.main(
+            [
+                "--database",
+                str(tmp_path / "stage.sqlite3"),
+                "--output-json",
+                str(tmp_path / "reference.json"),
+            ]
+        )
+        == 2
+    )
+    assert not (tmp_path / "reference.json").exists()
+    assert (
+        msa_worktree_salvage.main(
+            ["--execute", "--salvage", str(tmp_path / "manifest.json")]
+        )
+        == 2
+    )
+    assert msa_worktree_share_blocks._main(["--execute"]) == 2  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(msa_sync_draws, "check_official_tool_version", refuse_cli_call)
+    monkeypatch.setattr(sys, "argv", ["msa_sync_draws.py", "--official", "--execute"])
+    assert msa_sync_draws.main() == 2
+    assert msa_weekly_cycle.main(["--write"]) == 2
+
+
 def test_merge_check_blocks_before_source_preflight_and_old_behavior_reaches_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1032,6 +1295,56 @@ def test_merge_check_blocks_before_source_preflight_and_old_behavior_reaches_it(
     assert preflight_calls == ["database preflight"]
 
 
+def test_merge_check_with_activation_is_still_a_write_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools import msa_merge
+
+    monkeypatch.setattr(msa_main_freshness, "TOOL_VERSION_GIT_TIMEOUT_SECONDS", 5.0)
+    primary, old_worktree = init_tool_version_repo(
+        tmp_path,
+        changed_files={
+            "tools/msa_merge.py": "from .msa_main_freshness import VERSION\n# fixed\n"
+        },
+    )
+    preflight_calls: list[str] = []
+
+    def synthetic_worktree_check(
+        tool_name: str, args: Sequence[str] | None = None, **kwargs: object
+    ) -> int:
+        del kwargs
+        return msa_main_freshness.check_official_tool_version(
+            tool_name,
+            args,
+            tool_path=old_worktree / "tools" / "msa_merge.py",
+            main_checkout=primary,
+        )
+
+    def record_source_preflight(*_args: object, **_kwargs: object) -> int:
+        preflight_calls.append("database preflight")
+        return 0
+
+    monkeypatch.setattr(msa_merge, "check_official_tool_version", synthetic_worktree_check)
+    monkeypatch.setattr(msa_merge, "check_main_freshness", allow_cli_call)
+    monkeypatch.setattr(msa_merge, "_run_source_preflight", record_source_preflight)
+    args = [
+        "--source",
+        str(tmp_path / "stage.sqlite3"),
+        "--check",
+        "--and-activate-single-version-cohorts",
+    ]
+
+    result = msa_merge.main(args)
+    output = capsys.readouterr()
+
+    assert result == 2
+    assert preflight_calls == []
+    assert "msa tool version refusal" in output.err
+    assert f"cd {primary}" in output.err
+
+
 def test_cleanup_preview_is_version_checked_before_scanning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1068,3 +1381,15 @@ def test_other_official_tools_check_version_before_runtime_setup(
     assert msa_delete.main(["--execute", "/unused/target"]) == 2
     assert msa_backup_retention.main([]) == 2
     assert msa_promote.main() == 2
+
+
+def test_space_lease_write_actions_are_classified_before_read_only_actions() -> None:
+    assert msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["release", "--code", "task"]
+    )
+    assert msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["acquire", "--code", "task", "--need-gib", "1"]
+    )
+    assert not msa_main_freshness._version_check_is_write_action(  # pyright: ignore[reportPrivateUsage]
+        "msa_space_lease", ["preview", "--code", "task", "--need-gib", "1"]
+    )

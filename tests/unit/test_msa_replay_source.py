@@ -87,6 +87,20 @@ def test_verify_rejects_wrong_database_filename(tmp_path: Path) -> None:
         replay_source.verify(renamed)
 
 
+def test_safe_root_rejects_symlinked_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _database(tmp_path / "source", ("115000011",))
+    scratch = tmp_path / "scratch"
+    outside = tmp_path / "outside"
+    scratch.mkdir()
+    outside.mkdir()
+    (scratch / "alias").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(replay_source, "SCRATCH", scratch)
+    with pytest.raises(replay_source.ReplaySourceError, match="traverse a symbolic link"):
+        replay_source.make(source, scratch / "alias" / "source", ("BIG_LOTTO",))
+
+
 def test_verify_rejects_hard_link(tmp_path: Path) -> None:
     path = _database(tmp_path / "source")
     os.link(path, tmp_path / "alias.db")

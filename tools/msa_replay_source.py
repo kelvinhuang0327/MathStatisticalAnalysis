@@ -54,12 +54,13 @@ def _sha256(path: Path) -> str:
 
 def _safe_root(path: Path) -> Path:
     resolved = path.expanduser().absolute()
+    scratch = SCRATCH.resolve()
     if not resolved.is_relative_to(SCRATCH) or resolved == SCRATCH:
         raise ReplaySourceError(f"output root must be under {SCRATCH}")
     if any(part.casefold() == "lotterynew" for part in resolved.parts):
         raise ReplaySourceError("LotteryNew output paths are forbidden")
-    if resolved.exists() and resolved.is_symlink():
-        raise ReplaySourceError("output root must not be a symbolic link")
+    if not resolved.resolve().is_relative_to(scratch):
+        raise ReplaySourceError("output root must not traverse a symbolic link outside scratch")
     return resolved
 
 

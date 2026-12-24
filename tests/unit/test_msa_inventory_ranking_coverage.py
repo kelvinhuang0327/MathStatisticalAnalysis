@@ -716,11 +716,14 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     excluded_ids = {item.strategy_id for item in exclusions}
     parents = {strategy_id for strategy_id in excluded_ids if not strategy_id.endswith("_layout")}
 
-    assert len(exclusions) == 18
+    assert len(exclusions) == 21
     # Their ticket count depends on how much future data the source was given.
     assert parents >= {
         "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7",
         "legacy_biglotto__test_5bet_optimization__987f6c374c09",
+        "legacy_biglotto__research_cluster_enhancements__7b28a7881270",
+        "legacy_biglotto__predict_consensus_ensemble__3ceb975a355c",
+        "legacy_biglotto__historical_audit_rigorous__bfb679104f60",
     }
 
     report = coverage._lottery_report(
@@ -744,8 +747,8 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     # The two non-causal ledgers are no longer bound, so they are already outside the
     # denominator; the policy still names them and must keep matching them.
     assert report["already_non_executable_account_count"] == 2
-    assert report["policy_excluded_count"] == 16
-    assert report["policy_denominator"] == len(dispositions) - 16
+    assert report["policy_excluded_count"] == 19
+    assert report["policy_denominator"] == len(dispositions) - 19
     assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == (
         excluded_ids - CAUSALITY_REJECTED.keys()
     )

@@ -823,6 +823,40 @@ def test_forward_source_failure_keeps_weekly_preview_and_writes_reason(
     assert database.read_bytes() == database_before
 
 
+def test_forward_source_failure_after_write_does_not_repeat_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_root, records, database = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, forward_failure="frozen-error")
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        msa_weekly_cycle.run_cycle(
+            output_root=output_root,
+            records_path=records,
+            database_path=database,
+            week=date(2026, 12, 28),
+            budgets=(100,),
+            as_of=NOON.date(),
+            write=True,
+            runner=tools,
+            local_draws_if_unreachable=True,
+            draw_loader=_loader(),
+            now=NOON,
+        )
+
+    assert raised.value.summary_path is not None
+    summary = raised.value.summary_path.read_text(encoding="utf-8")
+    assert "已追加 1 筆" in summary
+    assert "登記已完成，不用重登" in summary.splitlines()[0]
+    assert summary.splitlines()[1] == "下一次最晚登記：2027-01-04（週一 20:00，台北時間）"
+    registered_rows = [
+        json.loads(line)
+        for line in records.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(registered_rows) == 1
+
+
 @pytest.mark.parametrize(
     ("kind", "error"),
     [

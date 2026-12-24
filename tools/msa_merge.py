@@ -4023,7 +4023,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                     f"Lineage takeover recorded: {takeover.cohort_count} cohorts across "
                     f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
                 )
-            print(completion_note(estimate, backup))
+        print(completion_note(estimate, backup))
         _post_merge_reclaim_hint(root)
         return 0
     except Exception as exc:

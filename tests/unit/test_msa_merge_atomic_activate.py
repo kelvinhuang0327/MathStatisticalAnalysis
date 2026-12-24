@@ -5,16 +5,20 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
+import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TextIO
 
 import pytest
 import tools.msa_merge as merge_module
+from tools import msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence import replay_backfill_store
@@ -656,3 +660,85 @@ def test_activation_failure_restores_the_original_clone(
         ).fetchone() == (0,)
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
     assert len(list(target.parent.glob("*.sqlite3"))) == 2
+
+
+@pytest.mark.parametrize(
+    "moment",
+    ["before-preview", "before-prompt", "after-prompt", "after-lock", "after-locked-preview"],
+)
+def test_atomic_import_refuses_reserved_space_at_every_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    moment: str,
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    free = 10 * 1024**3
+    monkeypatch.setattr(merge_module.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
+    leases = tmp_path / ".task-data" / "_scratch" / "space-leases"
+    before = target.read_bytes()
+    previews: list[str] = []
+    prompts: list[str] = []
+    original_preview = merge_module._preview_atomic_import
+    original_lock = merge_module._acquire_writer_lock
+
+    def reserve() -> None:
+        leases.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(UTC)
+        (leases / "other-task.json").write_text(
+            json.dumps(
+                {
+                    "code": "other-task",
+                    "need_gib": 9.5,
+                    "pid": os.getpid(),
+                    "created_at": now.isoformat(),
+                    "expires_at": (now + timedelta(hours=1)).isoformat(),
+                }
+            )
+        )
+
+    def preview(*args: Any, **kwargs: Any) -> Any:
+        result = original_preview(*args, **kwargs)
+        previews.append("done")
+        if (moment, len(previews)) in {("before-prompt", 1), ("after-locked-preview", 2)}:
+            reserve()
+        return result
+
+    def answer(prompt: str = "") -> str:
+        prompts.append(prompt)
+        if moment == "after-prompt":
+            reserve()
+        return "y"
+
+    @contextmanager
+    def lock_then_reserve(path: Path) -> Generator[None]:
+        with original_lock(path):
+            if moment == "after-lock":
+                reserve()
+            yield
+
+    monkeypatch.setattr(merge_module, "_preview_atomic_import", preview)
+    monkeypatch.setattr(merge_module, "_acquire_writer_lock", lock_then_reserve)
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    if moment == "before-preview":
+        reserve()
+
+    status = merge_module.main(
+        ["--source", str(source), FLAG, "--clone-target", str(target), "--execute"]
+    )
+
+    assert status == 1
+    assert "other-task" in capsys.readouterr().err
+    assert len(previews) == {
+        "before-preview": 0,
+        "before-prompt": 1,
+        "after-prompt": 1,
+        "after-lock": 1,
+        "after-locked-preview": 2,
+    }[moment]
+    assert bool(prompts) is (moment not in {"before-preview", "before-prompt"})
+    assert target.read_bytes() == before
+    assert not list(leases.glob("msa-merge-import-*.json"))
+    assert not list(target.parent.glob(f"{target.name}.2*.sqlite3"))

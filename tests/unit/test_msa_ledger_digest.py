@@ -130,7 +130,7 @@ def test_ambiguous_branch_and_skipped_checks_are_not_success() -> None:
             },
         ],
         [],
-        now=datetime.now(UTC),
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
         previous={"initialized": True},
         pr_stale=False,
     )

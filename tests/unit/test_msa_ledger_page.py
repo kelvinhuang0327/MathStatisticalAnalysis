@@ -64,8 +64,8 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
     def refresh(at: datetime) -> dict[str, object]:
         return ledger.summarize_reclaim_plan(plan, observed_at=at, plan_path=directory)
 
-    def run(at: datetime) -> tuple[set[str], list[str]]:
-        _, alerts, _ = ledger.update_page(
+    def run(at: datetime) -> tuple[bool, set[str], list[str]]:
+        changed, alerts, _ = ledger.update_page(
             repo_root=tmp_path,
             scratch_root=scratch,
             ledger_dir=ledger_dir,
@@ -74,23 +74,27 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
             cleanup_refresh=refresh,
             pr_fetcher=lambda _: ([], None),
             free_bytes_reader=lambda _: 20 * ledger.GIB,
+            boot_time_reader=lambda: now - timedelta(minutes=10),
         )
         state = json.loads((ledger_dir / "state.json").read_text())
         assert state["digest"]["tasks"][0]["formal_data"] == "UNKNOWN"
-        return {row["status"] for row in state["digest"]["resources"]}, alerts
+        return changed, {row["status"] for row in state["digest"]["resources"]}, alerts
 
-    assert run(now)[0] == {"PREVIEW_ONLY", "CODE_REVIEW"}
-    assert run(now + timedelta(minutes=1))[1] == []
+    changed, statuses, _alerts = run(now)
+    assert changed and statuses == {"PREVIEW_ONLY", "CODE_REVIEW"}
+    changed, _statuses, alerts = run(now + timedelta(minutes=1))
+    assert not changed and alerts == []
     revision = "b" * 40
-    assert run(now + timedelta(hours=1))[0] == {"HOLD", "CODE_REVIEW"}
+    _changed, statuses, _alerts = run(now + timedelta(hours=1))
+    assert statuses == {"HOLD", "CODE_REVIEW"}
     assert "owner_commands.md" not in (ledger_dir / "README.md").read_text()
     (directory / "plan.json").write_text(json.dumps({**plan, "status": "PARTIAL"}))
-    statuses, alerts = run(now + timedelta(hours=2))
+    _changed, statuses, alerts = run(now + timedelta(hours=2))
     assert "PREVIEW_ONLY" not in statuses
     assert "盤點不完整" in alerts
-    assert run(now + timedelta(hours=3))[1] == []
+    assert run(now + timedelta(hours=3))[2] == []
     (directory / "plan.json").write_text(json.dumps(plan))
-    assert run(now + timedelta(hours=37))[0] == {"HOLD", "CODE_REVIEW"}
+    assert run(now + timedelta(hours=37))[1] == {"HOLD", "CODE_REVIEW"}
 
 
 def test_no_reclaim_plan_lookup_through_external_link(tmp_path: Path) -> None:
@@ -100,7 +104,10 @@ def test_no_reclaim_plan_lookup_through_external_link(tmp_path: Path) -> None:
     redirect.symlink_to(tmp_path, target_is_directory=True)
     (tmp_path / "plan.json").write_text(json.dumps({"items": [{"path": "wrong"}]}))
     rows, issue = ledger.load_plan_items(
-        {"plan_path": str(redirect)}, tmp_path, scratch, datetime.now(UTC)
+        {"plan_path": str(redirect)},
+        tmp_path,
+        scratch,
+        datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
     )
     assert rows == [] and issue
 
@@ -196,6 +203,340 @@ def test_scan_uses_helper_owner_as_alias_without_counting_index_name(tmp_path: P
     assert legacy_count == 1
     assert len(chains) == 3
     assert not issues
+
+
+def test_live_status_uses_injected_clock_and_boot_time() -> None:
+    now = datetime(2026, 12, 24, 12, 2, tzinfo=UTC)
+    boot = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    task: dict[str, object] = {"code": "live", "owner": {}, "done": None}
+
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=boot - timedelta(minutes=1),
+            activity_unknown=False,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "已停"
+    )
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=boot + timedelta(minutes=1),
+            activity_unknown=False,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "進行中"
+    )
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=now - timedelta(minutes=61),
+            activity_unknown=False,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "已停"
+    )
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=None,
+            activity_unknown=True,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "查不到"
+    )
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=None,
+            activity_unknown=False,
+            has_followup=True,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "已由後續代號接手"
+    )
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=boot,
+            last_write=None,
+            activity_unknown=False,
+            has_followup=False,
+            merged_pr=True,
+            pr_unknown=False,
+        )
+        == "PR 已合併但沒結案"
+    )
+
+
+def test_task_activity_missing_folder_and_read_failure_are_unknown(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    scratch = tmp_path / "_scratch"
+    missing = scratch / "run-guard-20261224" / "missing"
+    task: dict[str, object] = {
+        "code": "missing",
+        "task_path": str(missing),
+        "owner": {},
+        "done": None,
+    }
+
+    last, unknown = ledger.read_task_activity(
+        task,
+        scratch_root=scratch,
+        now=now,
+        boot_time=now - timedelta(minutes=10),
+        activity_reader=ledger.guard_output_activity,
+        worktree_reader=ledger.guard_worktree_activity,
+    )
+    assert last is None and not unknown
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=now - timedelta(minutes=10),
+            last_write=last,
+            activity_unknown=unknown,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "查不到"
+    )
+
+    def fail_read(_path: Path) -> tuple[float | None, bool]:
+        raise OSError("synthetic read failure")
+
+    last, unknown = ledger.read_task_activity(
+        task,
+        scratch_root=scratch,
+        now=now,
+        boot_time=now - timedelta(minutes=10),
+        activity_reader=fail_read,
+        worktree_reader=ledger.guard_worktree_activity,
+    )
+    assert last is None and unknown
+    assert (
+        ledger.classify_task_status(
+            task,
+            now=now,
+            boot_time=now - timedelta(minutes=10),
+            last_write=last,
+            activity_unknown=unknown,
+            has_followup=False,
+            merged_pr=False,
+            pr_unknown=False,
+        )
+        == "查不到"
+    )
+
+
+def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    scratch = tmp_path / "_scratch"
+    codes = ("stopped", "followed", "merged")
+    chains: list[dict[str, object]] = []
+    for index, code in enumerate(codes):
+        owner: dict[str, object] = {
+            "code": code,
+            "created_at": (now - timedelta(hours=2)).isoformat(),
+            "goal": f"goal {code}",
+        }
+        if code == "merged":
+            owner["pr"] = 123
+        task: dict[str, object] = {
+            "code": code,
+            "task_path": str(scratch / f"run-guard-{index}" / code),
+            "owner": owner,
+            "done": None,
+            "root_day": now.isoformat(),
+        }
+        chains.append({"code": code, "members": [task], "status": "進行中"})
+    chains.append(
+        {
+            "code": "followed-child",
+            "members": [
+                {
+                    "code": "followed-child",
+                    "task_path": str(scratch / "child"),
+                    "owner": {"code": "followed-child", "continued_from": "followed"},
+                    "done": None,
+                }
+            ],
+            "status": "進行中",
+        }
+    )
+    old_write = (now - timedelta(minutes=61)).timestamp()
+    result = ledger.apply_live_statuses(
+        chains,
+        now=now,
+        boot_time=now - timedelta(minutes=5),
+        scratch_root=scratch,
+        prs=[{"number": 123, "state": "MERGED", "mergedAt": now.isoformat()}],
+        pr_stale=False,
+        activity_reader=lambda _path: (old_write, False),
+        worktree_reader=lambda _branch, _epoch: None,
+    )
+    by_code = {str(row["code"]): row for row in result}
+
+    assert by_code["stopped"]["live_status"] == "已停"
+    assert by_code["stopped"]["interrupted_unclaimed"] is True
+    assert by_code["followed"]["live_status"] == "已由後續代號接手"
+    assert by_code["followed"]["interrupted_unclaimed"] is False
+    handoffs = cast(list[dict[str, object]], by_code["followed"]["handed_off"])
+    assert handoffs == [{"from": "followed", "to": ["followed-child"]}]
+    assert by_code["merged"]["live_status"] == "PR 已合併但沒結案"
+    assert by_code["merged"]["interrupted_unclaimed"] is False
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=result,
+        task_count=len(result),
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[{"number": 123, "state": "MERGED", "mergedAt": now.isoformat()}],
+        pr_snapshot_at=now,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "ledger",
+    )
+    assert "## PR 已合併但沒結案" in page
+    assert "`merged`" in page and "PR #123 已合併" in page
+
+
+def test_light_output_root_keeps_the_formal_ledger_untouched(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    scratch = tmp_path / ".task-data" / "_scratch"
+    output = scratch / "verification-output"
+    formal = scratch / "ledger"
+
+    ledger.update_page(
+        repo_root=tmp_path,
+        scratch_root=scratch,
+        ledger_dir=formal,
+        output_root=output,
+        now=now,
+        pr_fetcher=lambda _root: ([], None),
+        free_bytes_reader=lambda _root: 20 * ledger.GIB,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
+    )
+
+    assert (output / "README.md").is_file()
+    assert (output / "state.json").is_file()
+    assert not formal.exists()
+
+
+def test_low_space_page_lists_only_the_supplied_stale_previews(tmp_path: Path) -> None:
+    preview = tmp_path / "data" / "databases" / ".import-preview.sqlite3"
+    content = ledger.render_page(
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+        free_bytes=6 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "output",
+        stale_previews=[
+            {"path": str(preview), "size": 2 * ledger.GIB, "reason": "creator pid is gone"}
+        ],
+    )
+
+    assert "## 現在就能清的空間" in content
+    assert str(preview) in content
+    assert "--clean-stale-previews" in content
+    assert "Owner 確認清理指令" in content
+    assert "本頁不執行" in content
+    no_stales = ledger.render_page(
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+        free_bytes=4 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "output",
+        stale_previews=[],
+    )
+    assert "## 現在就能清的空間" not in no_stales
+    assert "已死的匯入預覽" not in no_stales
+
+
+def test_stale_preview_scan_uses_the_merge_tool_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_merge
+
+    database_dir = tmp_path / "data" / "databases"
+    database_dir.mkdir(parents=True)
+    preview = database_dir / (
+        ".lottolab.atomic-preview-pid12345-start67890-"
+        "0123456789abcdef0123456789abcdef.sqlite3"
+    )
+    preview.write_bytes(b"synthetic preview")
+
+    def no_open_files() -> frozenset[str]:
+        return frozenset()
+
+    def creator_is_gone(_pid: int, _start: int) -> None:
+        return None
+
+    monkeypatch.setattr(msa_merge, "_open_file_names", no_open_files)
+    monkeypatch.setattr(msa_merge, "_creator_blocker", creator_is_gone)
+    inspected = msa_merge._inspect_previews(database_dir)  # pyright: ignore[reportPrivateUsage]
+    stale = [item for item in inspected if item.stale]
+    stdout = "\n".join(
+        [
+            f"STALE {item.path} ({item.size} bytes): {item.reason}" for item in stale
+        ]
+        + [f"Stale preview files: {len(stale)}, {sum(item.size for item in stale)} bytes"]
+    )
+
+    def official_preview(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[-1] == "--clean-stale-previews"
+        assert kwargs.get("cwd") == tmp_path
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", official_preview)
+
+    rows = ledger.scan_stale_previews(tmp_path)
+
+    assert rows == [
+        {
+            "path": str(stale[0].path),
+            "size": stale[0].size,
+            "reason": stale[0].reason,
+        }
+    ]
 
 
 def test_pr_readiness_handles_merged_closed_and_incomplete_checks() -> None:
@@ -379,6 +720,7 @@ def test_no_gh_uses_prior_pr_snapshot_and_page_updates_in_place(tmp_path: Path) 
         now=now,
         pr_fetcher=live,
         free_bytes_reader=lambda _path: 13 * ledger.GIB,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
     )
     assert changed
     first_page = (ledger_dir / "README.md").read_text(encoding="utf-8")
@@ -394,6 +736,7 @@ def test_no_gh_uses_prior_pr_snapshot_and_page_updates_in_place(tmp_path: Path) 
         now=now + timedelta(seconds=4),
         pr_fetcher=live,
         free_bytes_reader=lambda _path: 13 * ledger.GIB,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
     )
     assert not changed
 
@@ -404,6 +747,7 @@ def test_no_gh_uses_prior_pr_snapshot_and_page_updates_in_place(tmp_path: Path) 
         now=now + timedelta(seconds=8),
         pr_fetcher=lambda _repo: (None, "gh missing"),
         free_bytes_reader=lambda _path: 13 * ledger.GIB,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
     )
     assert changed
     page = (ledger_dir / "README.md").read_text(encoding="utf-8")
@@ -430,6 +774,7 @@ def test_page_space_sample_is_stable_within_five_minute_bucket(tmp_path: Path) -
             now=at,
             pr_fetcher=empty_prs,
             free_bytes_reader=lambda _path: free,
+            boot_time_reader=lambda: now - timedelta(minutes=10),
         )
 
     changed, _alerts, _elapsed = run(now, 12 * ledger.GIB)
@@ -474,8 +819,10 @@ def test_concurrent_later_process_exits_without_touching_page(tmp_path: Path) ->
             repo_root=repo,
             scratch_root=scratch,
             ledger_dir=ledger_dir,
+            now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
             pr_fetcher=forbidden,
             free_bytes_reader=lambda _path: 20 * ledger.GIB,
+            boot_time_reader=lambda: datetime(2026, 12, 24, 11, 50, tzinfo=UTC),
         )
         assert not changed
         assert alerts == []
@@ -549,6 +896,7 @@ def test_auto_refreshes_cleanup_after_twenty_hours_and_then_reuses_snapshot(
             free_bytes_reader=free_space,
             cleanup_refresh=refresh,
             auto=True,
+            boot_time_reader=lambda: now - timedelta(minutes=10),
         )
 
     run(now)

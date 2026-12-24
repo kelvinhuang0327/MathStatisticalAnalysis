@@ -889,8 +889,15 @@ def _dirty_path_activity(
         return _changed_at(directory.stat(), for_record)
 
 
-def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
-    worktree = _matching_worktree(branch)
+def _worktree_activity(
+    branch: str,
+    now_epoch: float,
+    *,
+    for_record: bool = False,
+    worktree_path: Path | None = None,
+    path_resolved: bool = False,
+) -> float | None:
+    worktree = worktree_path if path_resolved else _matching_worktree(branch)
     if worktree is None:
         return None
     if not worktree.is_dir():

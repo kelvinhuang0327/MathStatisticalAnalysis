@@ -101,6 +101,21 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         ),
         (
             LotteryType.BIG_LOTTO,
+            "research_cwmc_consensus_borda10_ascending_k5_r6",
+            "CWMC_CONSENSUS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_consensus_borda10_ranked_k5_r6",
+            "CWMC_CONSENSUS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_rank30_interleaved_tail_k5_r6",
+            "CWMC_RANK30_INTERLEAVED_TAIL_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
             "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
             "v1.0",
         ),

@@ -44,7 +44,7 @@ def test_expired_claim_is_reclaimable_and_corrupt_json_ignored(tmp_path: Path) -
     run(root, "claim", "--claimant", "A", "OLD|P1|A distinct task")
     path = next(root.glob("*.json"))
     data = json.loads(path.read_text())
-    data["events"][0]["time"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    data["events"][0]["time"] = (datetime(2025, 1, 1, tzinfo=UTC) - timedelta(hours=25)).isoformat()
     path.write_text(json.dumps(data))
     (root / "partial.json").write_text('{"events": [')
     new = run(root, "claim", "--claimant", "B", "OLD|P1|A distinct task")

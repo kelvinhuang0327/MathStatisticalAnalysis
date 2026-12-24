@@ -504,6 +504,44 @@ def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path
     assert "`interrupted-23`" in page
 
 
+def test_live_status_snapshot_keeps_complete_recent_lists() -> None:
+    handoffs = [
+        {"from": f"handoff-{index}", "to": [f"successor-{index}"]}
+        for index in range(78)
+    ]
+    snapshot = ledger.live_status_snapshot(
+        [
+            {"code": "handoff-root", "handed_off": handoffs},
+            {
+                "code": "merged",
+                "live_status": "PR 已合併但沒結案",
+                "merged_pr_number": 983,
+            },
+            {
+                "code": "interrupted",
+                "live_status": "已停",
+                "interrupted_unclaimed": True,
+                "last_write": "2026-12-24T10:00:00+08:00",
+                "progress_last_line": "synthetic progress",
+                "handoff_method": "新代號加 --continue-of interrupted",
+            },
+        ]
+    )
+
+    assert len(cast(list[dict[str, object]], snapshot["handed_off"])) == 78
+    assert cast(list[dict[str, object]], snapshot["merged_prs"]) == [
+        {"code": "merged", "pr": 983}
+    ]
+    assert cast(list[dict[str, object]], snapshot["interrupted_unclaimed"]) == [
+        {
+            "code": "interrupted",
+            "last_write": "2026-12-24T10:00:00+08:00",
+            "progress_last_line": "synthetic progress",
+            "handoff_method": "新代號加 --continue-of interrupted",
+        }
+    ]
+
+
 def test_light_output_root_keeps_the_formal_ledger_untouched(tmp_path: Path) -> None:
     now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
     scratch = tmp_path / ".task-data" / "_scratch"

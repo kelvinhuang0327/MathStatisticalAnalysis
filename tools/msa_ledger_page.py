@@ -1793,6 +1793,46 @@ def _collapsed_count(records: list[JsonObject]) -> int:
     return total
 
 
+def live_status_snapshot(records: list[JsonObject]) -> JsonObject:
+    """Persist complete recent handoff and exceptional live-status rows."""
+    handoffs: list[JsonObject] = []
+    merged_prs: list[JsonObject] = []
+    interrupted: list[JsonObject] = []
+    for row in records:
+        chain_code = row.get("code")
+        for handoff in _object_list(row.get("handed_off")):
+            source = handoff.get("from")
+            targets = handoff.get("to")
+            if isinstance(source, str) and isinstance(targets, list):
+                handoffs.append(
+                    {
+                        "chain_code": chain_code,
+                        "from": source,
+                        "to": [
+                            value for value in cast(list[object], targets) if isinstance(value, str)
+                        ],
+                    }
+                )
+        if row.get("live_status") == "PR 已合併但沒結案":
+            merged_prs.append(
+                {"code": chain_code, "pr": row.get("merged_pr_number")}
+            )
+        if row.get("interrupted_unclaimed") is True:
+            interrupted.append(
+                {
+                    "code": chain_code,
+                    "last_write": row.get("last_write"),
+                    "progress_last_line": row.get("progress_last_line"),
+                    "handoff_method": row.get("handoff_method"),
+                }
+            )
+    return {
+        "handed_off": handoffs,
+        "merged_prs": merged_prs,
+        "interrupted_unclaimed": interrupted,
+    }
+
+
 def _display_bucket(now: datetime) -> datetime:
     local = now.astimezone(TAIPEI)
     return local.replace(minute=(local.minute // 5) * 5, second=0, microsecond=0)
@@ -2016,6 +2056,7 @@ def update_page(
         next_state: JsonObject = {
             "version": 2,
             "digest": digest,
+            "live_status": live_status_snapshot(chains),
             "plan_issue": plan_issue,
             "refresh_failed": refresh_failed,
             "pr_stale": pr_stale,

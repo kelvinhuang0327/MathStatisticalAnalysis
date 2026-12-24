@@ -11,10 +11,11 @@ from tools.msa_frozen_candidates_forward import (
 )
 
 
-def test_manifest_duplicate_rows_are_one_candidate_with_source_indices() -> None:
+@pytest.mark.parametrize("lottery", ("DAILY_539", "POWER_LOTTO"))
+def test_manifest_duplicate_rows_are_one_candidate_with_source_indices(lottery: str) -> None:
     rows = [
-        {"lottery_type": "DAILY_539", "strategy_id": "a", "strategy_version": "v1"},
-        {"lottery_type": "DAILY_539", "strategy_id": "a", "strategy_version": "v1"},
+        {"lottery_type": lottery, "strategy_id": "a", "strategy_version": "v1"},
+        {"lottery_type": lottery, "strategy_id": "a", "strategy_version": "v1"},
     ]
     assert unique_candidates({"candidates": rows})[0]["manifest_rows"] == [1, 2]
 
@@ -57,10 +58,18 @@ def test_score_counts_wins_losses_missing_and_zero_periods_for_both_lotteries() 
     assert result["rate"] == 0.5
     assert result["structural_gain"] + result["predictive_gain"] == pytest.approx(0.3)
 
-    power = {"1": (((1, 2, 3, 4, 5, 6),), (1,)), "2": (((1, 2, 3, 4, 5, 6),), (1,))}
-    power_outcomes = {"1": ((1, 2, 3, 4, 5, 6), 1), "2": ((7, 8, 9, 10, 11, 12), 2)}
+    power = {
+        "1": (((1, 2, 3, 4, 5, 6),), (1,)),
+        "2": (((1, 2, 3, 4, 5, 6),), (1,)),
+        "3": (((1, 2, 3, 4, 5, 6),), (1,)),
+    }
+    power_outcomes = {
+        "1": ((1, 2, 3, 4, 5, 6), 1),
+        "2": ((7, 8, 9, 10, 11, 12), 2),
+        "3": None,
+    }
     result = score_candidate("POWER_LOTTO", power, power_outcomes, 0.2)
-    assert (result["successes"], result["evaluated"], result["missing"]) == (1, 2, 0)
+    assert (result["successes"], result["evaluated"], result["missing"]) == (1, 2, 1)
     assert result["structural_gain"] + result["predictive_gain"] == pytest.approx(0.3)
 
     for lottery in ("DAILY_539", "POWER_LOTTO"):

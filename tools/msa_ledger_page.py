@@ -1450,6 +1450,7 @@ def render_page(
     cleanup: object,
     repo_root: Path,
     ledger_dir: Path,
+    current_free_bytes: int | None = None,
     resources: list[JsonObject] | None = None,
     plan_issue: str = "盤點未核對",
     weekly: object = None,
@@ -1487,7 +1488,12 @@ def render_page(
         "",
     ]
 
-    low_space = isinstance(free_bytes, int) and free_bytes < 5 * GIB
+    space_for_preview_trigger = current_free_bytes if current_free_bytes is not None else free_bytes
+    low_space = (
+        isinstance(space_for_preview_trigger, int)
+        and not isinstance(space_for_preview_trigger, bool)
+        and space_for_preview_trigger < 5 * GIB
+    )
     if preview_scan_failed or (low_space and stale_previews is None) or stale_previews:
         lines.extend(
             ["", "## 現在就能清的空間", "只列工具判定為已死的匯入預覽；總表不會執行清理。"]
@@ -2046,6 +2052,7 @@ def update_page(
             cleanup=cleanup,
             repo_root=repo_root,
             ledger_dir=ledger_dir,
+            current_free_bytes=free_bytes,
             resources=resources,
             plan_issue=plan_issue,
             weekly=digest.get("handoff_7d"),

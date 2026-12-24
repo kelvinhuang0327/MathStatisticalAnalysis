@@ -1,9 +1,9 @@
 """Read-only HTTP view of the best-known layout win probability and its ceiling.
 
-Answers one lottery and ticket count at a time, or one lottery's whole 1-20
-ticket decision table, with exact fractions (as strings) and their float
-values. Pure arithmetic over committed layouts and certificates: no database,
-no draw history, no generated numbers.
+Answers one lottery and ticket count at a time, or one lottery's full decision
+table, with exact fractions (as strings) and their float values. Pure
+arithmetic over committed layouts and certificates: no database, no draw
+history, no generated numbers.
 """
 
 # pyright: reportUnusedFunction=false

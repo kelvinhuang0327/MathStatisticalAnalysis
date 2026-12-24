@@ -59,6 +59,9 @@ from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
 )
+from lottolab.application.powerlotto_source_fft_layout import (
+    powerlotto_source_fft_layout_bindings,
+)
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
@@ -105,6 +108,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
     BigLottoQuickMlCorrectedSuccessorV2Adapter,
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
+from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
@@ -163,6 +167,10 @@ _LAYOUT_SOURCES = (
     "src/lottolab/application/b649_sealed_geometry_portfolio.py",
 )
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
+    "bhy1": (
+        "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
+        "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
+    ),
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
     "marginal_coverage": (
@@ -358,6 +366,7 @@ def _native_implementation_fingerprint(
         "k5_consensus",
         "rank30_interleaved_tail",
         "layout",
+        "bhy1",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -627,10 +636,16 @@ def native_strategy_inventory(
             *WAVE4_STRATEGIES,
             *WAVE5_STRATEGIES,
             *WAVE6_STRATEGIES,
+            *SOURCE_FFT_STRATEGIES,
         ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
         for binding in power_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for binding in powerlotto_source_fft_layout_bindings():
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")

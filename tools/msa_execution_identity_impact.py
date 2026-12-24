@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
+from typing import NoReturn, cast
 
 IDENTITY_MODULE = "src/lottolab/interfaces/cli/replay_backfill.py"
 PACKAGE_ROOT = "src/lottolab"
@@ -158,6 +159,19 @@ def _source_spec(node: ast.AST, module_path: str) -> SourceSpec:
         call = node.value
         if (
             isinstance(call.func, ast.Attribute)
+            and call.func.attr == "glob"
+            and len(call.args) == 1
+            and not call.keywords
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value in {"l8a1_selection_*.json", "l8a1_selection_*.json.gz"}
+            and _package_relative_expression(call.func.value) == "strategies/data"
+        ):
+            return SourceSpec(
+                "file_glob",
+                f"{PACKAGE_ROOT}/strategies/data/{call.args[0].value}",
+            )
+        if (
+            isinstance(call.func, ast.Attribute)
             and call.func.attr == "rglob"
             and len(call.args) == 1
             and not call.keywords
@@ -175,7 +189,28 @@ def _source_specs(expression: ast.expr, module_path: str) -> tuple[SourceSpec, .
         raise UnknownAnalysis("unsupported_source_collection")
     if not expression.elts:
         raise UnknownAnalysis("empty_source_collection")
-    return tuple(_source_spec(element, module_path) for element in expression.elts)
+    specs: list[SourceSpec] = []
+    for element in expression.elts:
+        if isinstance(element, ast.Starred) and isinstance(element.value, ast.GeneratorExp):
+            generator = element.value
+            if (
+                _is_expression(generator.elt, 'package / "application" / f"{spec.module}.py"')
+                and len(generator.generators) == 1
+                and isinstance(generator.generators[0].target, ast.Name)
+                and generator.generators[0].target.id == "spec"
+                and _is_expression(generator.generators[0].iter, "native_source_specs()")
+                and not generator.generators[0].ifs
+                and generator.generators[0].is_async == 0
+            ):
+                specs.append(
+                    SourceSpec(
+                        "native_source_manifest",
+                        "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
+                    )
+                )
+                continue
+        specs.append(_source_spec(element, module_path))
+    return tuple(specs)
 
 
 def _has_expected_imports(module: ast.Module) -> bool:
@@ -344,10 +379,40 @@ def _identity_specs(source: bytes) -> tuple[SourceSpec, ...]:
 
 
 def _expand_source_specs(
-    specs: tuple[SourceSpec, ...], tree: dict[str, TreeEntry]
+    repo: Path, specs: tuple[SourceSpec, ...], tree: dict[str, TreeEntry]
 ) -> tuple[str, ...]:
     selected: set[str] = set()
     for spec in specs:
+        if spec.kind == "native_source_manifest":
+            manifest_entry = tree.get(spec.path)
+            if (
+                manifest_entry is None
+                or manifest_entry.kind != b"blob"
+                or manifest_entry.mode not in {b"100644", b"100755"}
+            ):
+                raise UnknownAnalysis(f"missing_native_source_manifest:{spec.path}")
+            try:
+                manifest = cast(
+                    object,
+                    json.loads(
+                        _git(repo, "cat-file", "blob", manifest_entry.object_id.decode("ascii"))
+                    ),
+                )
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise UnknownAnalysis("invalid_native_source_manifest") from exc
+            if not isinstance(manifest, list) or not manifest:
+                raise UnknownAnalysis("invalid_native_source_manifest_rows")
+            for row_value in cast(list[object], manifest):
+                if not isinstance(row_value, dict):
+                    raise UnknownAnalysis("invalid_native_source_manifest_module")
+                row = cast(dict[str, object], row_value)
+                module_name = row.get("module")
+                if not isinstance(module_name, str):
+                    raise UnknownAnalysis("invalid_native_source_manifest_module")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module_name) is None:
+                    raise UnknownAnalysis("invalid_native_source_module_name")
+                selected.add(f"{PACKAGE_ROOT}/application/{module_name}.py")
+            continue
         if spec.kind == "file":
             entry = tree.get(spec.path)
             if entry is None:
@@ -357,6 +422,26 @@ def _expand_source_specs(
             if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
                 raise UnknownAnalysis(f"unsupported_identity_source_type:{spec.path}")
             selected.add(spec.path)
+            continue
+
+        if spec.kind == "file_glob":
+            prefix, pattern = spec.path.rsplit("/", maxsplit=1)
+            matches = [
+                path
+                for path in tree
+                if path.startswith(f"{prefix}/")
+                and "/" not in path[len(prefix) + 1 :]
+                and fnmatch.fnmatchcase(path.rsplit("/", maxsplit=1)[-1], pattern)
+            ]
+            if not matches:
+                raise UnknownAnalysis(f"empty_identity_file_glob:{spec.path}")
+            for path in matches:
+                entry = tree[path]
+                if entry.mode == b"120000":
+                    raise UnknownAnalysis(f"symlink_identity_source:{path}")
+                if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
+                    raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
+                selected.add(path)
             continue
 
         if spec.kind != "python_glob":
@@ -397,7 +482,7 @@ def _identity_digest(
         raise UnknownAnalysis("identity_module_missing_or_not_regular")
     module_source = _git(repo, "cat-file", "blob", module_entry.object_id.decode("ascii"))
     specs = _identity_specs(module_source)
-    paths = _expand_source_specs(specs, tree)
+    paths = _expand_source_specs(repo, specs, tree)
     digest = hashlib.sha256()
     for relative_path in paths:
         try:

@@ -26,6 +26,7 @@ from lottolab.application.power_lotto_searched_layouts_r2 import (
     POWER_LAYOUTS_R2,
     current_best_power,
 )
+from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_searched_layouts_r4 import (
     SEARCHED_T539_LAYOUTS_R4,
@@ -115,6 +116,23 @@ def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:
         recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
         assert tickets == recorded
         assert probability == Fraction(row["p_layout"]) == exact_power_success(tickets)
+        best = layout_win_probability("POWER_LOTTO", ticket_count).best_known
+        current = current_best_power(ticket_count)
+        assert best is not None and current is not None
+        assert best == current.probability >= probability
+
+
+def test_power_r3_layouts_match_the_anneal_certificate() -> None:
+    report = _report("matrix-native-results/p638-k10-k20-anneal-search-r3.json")
+    rows = {row["K"]: row for row in report["results"]}
+    assert set(POWER_LAYOUTS_R3) == set(report["improved_k"])
+    for ticket_count, (tickets, probability) in POWER_LAYOUTS_R3.items():
+        row = rows[ticket_count]
+        assert row["status"] == "IMPROVED"
+        assert row["proven_optimal"] is False
+        recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
+        assert tickets == recorded
+        assert probability == Fraction(row["probability"]) == exact_power_success(tickets)
         assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
 
 

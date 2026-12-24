@@ -1969,10 +1969,11 @@ def create_replay_backfill_router(
                         "after": selected[-1]["key"],
                     }
                 )
-            selection_end, hidden_after_end = (
-                store.selection_scope(lottery_type.value, run_id)
+            selection_end = selection_upper_bound(lottery_type.value)
+            hidden_after_end = (
+                store.selection_scope(lottery_type.value, run_id)[1]
                 if isinstance(store, ReplayHistoryPageStore) and run_id is not None
-                else (None, 0)
+                else 0
             )
             return {
                 "run_id": run_id,
@@ -2038,13 +2039,16 @@ def create_replay_backfill_router(
                     "selection_end_draw_id": selection_upper_bound(lottery_type.value),
                     "hidden_after_selection_count": 0,
                 }
-            if isinstance(store, ReplayHistoryPageStore):
-                selected_run = result.get("run_id")
-                _, hidden_after_end = store.selection_scope(
+            selected_run = result.get("run_id")
+            hidden_after_end = (
+                store.selection_scope(
                     lottery_type.value, selected_run if isinstance(selected_run, str) else None
-                )
-                result["selection_end_draw_id"] = selection_upper_bound(lottery_type.value)
-                result["hidden_after_selection_count"] = hidden_after_end
+                )[1]
+                if isinstance(store, ReplayHistoryPageStore)
+                else 0
+            )
+            result["selection_end_draw_id"] = selection_upper_bound(lottery_type.value)
+            result["hidden_after_selection_count"] = hidden_after_end
             return result
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")

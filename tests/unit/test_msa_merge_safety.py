@@ -62,6 +62,41 @@ def test_backup_uses_clone_path_and_verifies_sha_and_quick_check(tmp_path: Path)
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
 
 
+@pytest.mark.parametrize("evidence_mode", ["valid", "damaged", "mismatch"])
+def test_backup_reuses_only_valid_hash_bound_integrity_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence_mode: str
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+    evidence = msa_merge_safety.verify_database_integrity(target)
+    if evidence_mode == "damaged":
+        evidence = msa_merge_safety.IntegrityEvidence(
+            evidence.database_sha256, evidence.check, evidence.result, "bad"
+        )
+    elif evidence_mode == "mismatch":
+        evidence = msa_merge_safety.IntegrityEvidence(
+            "0" * 64, evidence.check, evidence.result, evidence.evidence_sha256
+        )
+    quick_checks: list[bool] = []
+
+    def quick_check(_path: Path) -> None:
+        quick_checks.append(True)
+
+    monkeypatch.setattr(msa_merge_safety, "_quick_check", quick_check)
+    result = msa_merge_safety.create_backup(
+        target,
+        backup,
+        workload_bytes=4096,
+        disk_usage=disk_space(4 * msa_merge_safety.GIB),
+        clonefile=lambda source, destination: shutil.copyfile(source, destination) and None,
+        integrity_evidence=evidence,
+    )
+
+    assert result.original_sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert quick_checks == ([] if evidence_mode == "valid" else [True])
+
+
 def test_backup_falls_back_to_one_full_copy_when_clonefile_is_unavailable(
     tmp_path: Path,
 ) -> None:

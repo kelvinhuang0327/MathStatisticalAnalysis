@@ -25,6 +25,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -74,12 +75,12 @@ from lottolab.interfaces.api.replay_backfill import create_replay_backfill_route
 from lottolab.interfaces.cli.replay_backfill import (
     _CELL_KEY_COLUMNS,
     _MERGE_TABLES,
+    SCHEMA_VERSION,
     _copy_stage_rows,
     _registered_backfill_database,
     _resolve_stage_source,
     _table_count,
     _verify_stage_schema,
-    import_stage_database,
     source_database_hash,
 )
 from tools.msa_merge_lineage_chain import (
@@ -144,11 +145,13 @@ if __package__:
     )
     from .msa_merge_safety import (
         BackupArtifact,
+        IntegrityEvidence,
         _clonefile,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
         restore_backup,
+        verify_database_integrity,
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -163,11 +166,13 @@ else:
     )
     from tools.msa_merge_safety import (
         BackupArtifact,
+        IntegrityEvidence,
         _clonefile,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
         restore_backup,
+        verify_database_integrity,
     )
 
 
@@ -742,7 +747,9 @@ def _import_and_take_over(
     store: SQLiteBackfillStore,
     source: Path,
     target: Path,
-    manifest_path: Path,
+    manifest: dict[str, Any],
+    stage_hash: str,
+    target_before_rows: dict[str, int],
     takeover: TakeoverBatchPlan,
 ) -> dict[str, Any]:
     """Import a stage and record every run's take-over in one transaction."""
@@ -751,16 +758,14 @@ def _import_and_take_over(
     }
     try:
         with store._open_connection(target, write=True) as connection:
-
-            @contextmanager
-            def reuse_transaction() -> Generator[sqlite3.Connection]:
-                yield connection
-
-            result = import_stage_database(
+            result = _import_stage_from_snapshot(
                 source,
                 target,
-                manifest_path=manifest_path,
-                _locked_transaction=reuse_transaction,
+                manifest,
+                stage_hash,
+                target_before_rows,
+                connection,
+                allow_identical_overlap=False,
             )
             for plan in takeover.runs:
                 recorded = record_run_takeover(
@@ -1061,6 +1066,7 @@ def _backup(
     workload_bytes: int = 0,
     preserve_failed: bool = False,
     require_clone: bool = False,
+    integrity_evidence: IntegrityEvidence | None = None,
 ) -> BackupArtifact:
     if require_clone:
         if preserve_failed:
@@ -1070,20 +1076,139 @@ def _backup(
                 workload_bytes=workload_bytes,
                 preserve_failed=True,
                 require_clone=True,
+                integrity_evidence=integrity_evidence,
             )
         return create_backup(
             target,
             backup,
             workload_bytes=workload_bytes,
             require_clone=True,
+            integrity_evidence=integrity_evidence,
         )
     if preserve_failed:
-        return create_backup(target, backup, workload_bytes=workload_bytes, preserve_failed=True)
-    return create_backup(target, backup, workload_bytes=workload_bytes)
+        return create_backup(
+            target,
+            backup,
+            workload_bytes=workload_bytes,
+            preserve_failed=True,
+            integrity_evidence=integrity_evidence,
+        )
+    return create_backup(
+        target, backup, workload_bytes=workload_bytes, integrity_evidence=integrity_evidence
+    )
+
+
+@dataclass(frozen=True)
+class _ImportTargetSnapshot:
+    sha256: str
+    rows: dict[str, int]
+    integrity: IntegrityEvidence
+
+
+def _prepare_import_target(target: Path) -> _ImportTargetSnapshot:
+    """Do full integrity and exact row counts before the owner confirms a write."""
+    if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("target has SQLite sidecars; refusing a hash-bound integrity snapshot")
+    integrity = verify_database_integrity(target, check="integrity_check")
+    with closing(_readonly(target)) as connection:
+        connection.execute("BEGIN")
+        rows = {table: _table_count(connection, table) for table in _MERGE_TABLES}
+    if _sha256(target) != integrity.database_sha256:
+        raise ValueError("target changed while preparing the import snapshot")
+    return _ImportTargetSnapshot(integrity.database_sha256, rows, integrity)
+
+
+def _import_stage_from_snapshot(
+    source: Path,
+    target: Path,
+    manifest: dict[str, Any],
+    stage_hash: str,
+    target_before_rows: dict[str, int],
+    target_connection: sqlite3.Connection,
+    *,
+    allow_identical_overlap: bool,
+) -> dict[str, Any]:
+    """Import with manifest-bound source counts and write deltas instead of target recounts."""
+    source_connection = _readonly(source)
+    trigger_names: list[str] = []
+    try:
+        source_connection.execute("BEGIN")
+        _verify_stage_schema(source_connection)
+        if source_database_hash(source) != stage_hash:
+            raise ValueError("stage changed before import")
+        raw_source_rows_value = manifest.get("table_rows")
+        if not isinstance(raw_source_rows_value, dict):
+            raise ValueError("validated stage manifest has no table row counts")
+        raw_source_rows = cast(dict[str, Any], raw_source_rows_value)
+        source_rows: dict[str, int] = {}
+        for table in _MERGE_TABLES:
+            value = raw_source_rows.get(table)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"validated stage manifest has invalid row count: {table}")
+            source_rows[table] = value
+
+        # Guard all pre-existing rows. The importer only appends, so an unexpected
+        # update or delete must abort the same transaction and trigger rollback.
+        for index, table in enumerate(_MERGE_TABLES):
+            for action in ("DELETE", "UPDATE"):
+                name = f"_msa_merge_immutable_{index}_{action.lower()}"
+                target_connection.execute(
+                    f'CREATE TEMP TRIGGER "{name}" BEFORE {action} ON main."{table}" '
+                    "BEGIN SELECT RAISE(ABORT, 'merge cannot change existing rows'); END"
+                )
+                trigger_names.append(name)
+
+        additions: dict[str, int] = {}
+        skips: dict[str, int] = {}
+        cell_identity_map: dict[str, str] = {}
+        total_changes_before = target_connection.total_changes
+        for table in _MERGE_TABLES:
+            changes_before = target_connection.total_changes
+            additions[table], skips[table] = _copy_stage_rows(
+                source_connection, target_connection, table, cell_identity_map
+            )
+            if target_connection.total_changes - changes_before != additions[table]:
+                raise ValueError(f"unreported target changes during import: {table}")
+            if additions[table] + skips[table] != source_rows[table]:
+                raise ValueError(f"source row coverage mismatch during import: {table}")
+        expected_changes = sum(additions.values())
+        if target_connection.total_changes - total_changes_before != expected_changes:
+            raise ValueError("unreported target row changes during import")
+        if source_database_hash(source) != stage_hash:
+            raise ValueError("stage changed during import")
+        if not allow_identical_overlap and any(skips.values()):
+            raise ValueError("identical overlap is not allowed for this import")
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "validated_stage_manifest_version": manifest.get("manifest_version"),
+            "source_rows": source_rows,
+            "target_before_rows": dict(target_before_rows),
+            "target_after_rows": {
+                table: target_before_rows[table] + additions[table] for table in _MERGE_TABLES
+            },
+            "added_rows": additions,
+            "skipped_rows": skips,
+            "added_total": sum(additions.values()),
+            "skipped_total": sum(skips.values()),
+        }
+    finally:
+        for name in reversed(trigger_names):
+            target_connection.execute(f'DROP TRIGGER IF EXISTS temp."{name}"')
+        source_connection.close()
 
 
 def _restore(backup: Path, target: Path, original_hash: str) -> None:
     restore_backup(backup, target, original_hash)
+
+
+def _verify_target_integrity(target: Path) -> None:
+    """Keep both post-write checks used by activation merges."""
+    with closing(_readonly(target)) as connection:
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError("merged target has foreign-key violations")
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if integrity is None or integrity[0] != "ok":
+            raise ValueError("merged target integrity_check failed")
 
 
 def _post_merge_reclaim_hint(root: Path) -> None:
@@ -1878,6 +2003,7 @@ def _activate_single_version_cohorts(
             f"insufficient clone-backup space: available {available_space}, "
             f"required {required_space} bytes"
         )
+    target_snapshot = _prepare_import_target(target)
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
@@ -1929,8 +2055,14 @@ def _activate_single_version_cohorts(
 
         with _timed_step("backup (hashes, clone, quick_check)"):
             backup_artifact = _backup(
-                target, backup, workload_bytes=0, preserve_failed=clone_target is not None
+                target,
+                backup,
+                workload_bytes=0,
+                preserve_failed=clone_target is not None,
+                integrity_evidence=target_snapshot.integrity,
             )
+        if backup_artifact.original_sha256 != target_snapshot.sha256:
+            raise ValueError("target changed after integrity check; repeat the activation preview")
         try:
             store = SQLiteBackfillStore(target)
             with (
@@ -3052,6 +3184,7 @@ def _preview_atomic_import(
     *,
     selection_bounds: dict[str, int],
     stage_run_ids: set[str],
+    target_before_rows: dict[str, int],
 ) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
     """Simulate the staged import on a temporary APFS clone and plan stage activations."""
     preview_path = target.parent / _atomic_preview_name(target.name)
@@ -3066,7 +3199,6 @@ def _preview_atomic_import(
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")
             try:
-                before_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
                 source_rows = {table: _table_count(stage, table) for table in _MERGE_TABLES}
                 additions: dict[str, int] = {}
                 skips: dict[str, int] = {}
@@ -3075,7 +3207,6 @@ def _preview_atomic_import(
                     additions[table], skips[table] = _copy_stage_rows(
                         stage, preview, table, cell_identity_map
                     )
-                after_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
                 all_candidates = plan_single_version_activations(
                     preview, evidence_directory, selection_bounds=selection_bounds
                 )
@@ -3094,8 +3225,11 @@ def _preview_atomic_import(
                 )
                 result = {
                     "source_rows": source_rows,
-                    "target_before_rows": before_rows,
-                    "target_after_rows": after_rows,
+                    "target_before_rows": dict(target_before_rows),
+                    "target_after_rows": {
+                        table: target_before_rows[table] + additions[table]
+                        for table in _MERGE_TABLES
+                    },
                     "added_rows": additions,
                     "skipped_rows": skips,
                     "added_total": sum(additions.values()),
@@ -3114,15 +3248,6 @@ def _preview_atomic_import(
                     artifact.unlink()
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-
-
-def _verify_target_integrity(target: Path) -> None:
-    with closing(_readonly(target)) as connection:
-        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise ValueError("merged target has foreign-key violations")
-        integrity = connection.execute("PRAGMA integrity_check").fetchone()
-        if integrity is None or integrity[0] != "ok":
-            raise ValueError("merged target integrity_check failed")
 
 
 def _merge_and_activate_single_version_cohorts(
@@ -3181,6 +3306,15 @@ def _merge_and_activate_single_version_cohorts(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    prepared_target_snapshot = _prepare_import_target(target) if execute else None
+    if prepared_target_snapshot is None:
+        with closing(_readonly(target)) as connection:
+            connection.execute("BEGIN")
+            target_before_rows = {
+                table: _table_count(connection, table) for table in _MERGE_TABLES
+            }
+    else:
+        target_before_rows = prepared_target_snapshot.rows
     with _interrupt_to_exception():
         predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
             source,
@@ -3188,8 +3322,8 @@ def _merge_and_activate_single_version_cohorts(
             evidence_directory,
             selection_bounds=bounds,
             stage_run_ids=stage_run_ids,
+            target_before_rows=target_before_rows,
         )
-    prepared_target_hash = _sha256(target)
 
     print(f"Target: {target}")
     print(f"Stage: {source}")
@@ -3263,6 +3397,7 @@ def _merge_and_activate_single_version_cohorts(
             evidence_directory,
             selection_bounds=bounds,
             stage_run_ids=stage_run_ids,
+            target_before_rows=target_before_rows,
         )
         if (
             _activation_plan_identity(locked_plan) != _activation_plan_identity(predicted_plan)
@@ -3270,7 +3405,7 @@ def _merge_and_activate_single_version_cohorts(
             or locked_pending != predicted_pending
         ):
             raise ValueError("import or activation plan changed after confirmation")
-        if _sha256(target) != prepared_target_hash:
+        if prepared_target_snapshot is None or _sha256(target) != prepared_target_snapshot.sha256:
             raise ValueError("target changed after confirmation")
         locked_available = shutil.disk_usage(target.parent).free
         locked_required = clone_space_requirement(source.stat().st_size)
@@ -3286,9 +3421,10 @@ def _merge_and_activate_single_version_cohorts(
             workload_bytes=source.stat().st_size,
             preserve_failed=clone_target is not None,
             require_clone=True,
+            integrity_evidence=prepared_target_snapshot.integrity,
         )
         original_hash = backup_artifact.original_sha256
-        if original_hash != prepared_target_hash:
+        if original_hash != prepared_target_snapshot.sha256:
             raise ValueError("backup does not match the approved target snapshot")
         evidence_directory_existed = evidence_directory.exists()
         preexisting_evidence = {
@@ -3299,16 +3435,14 @@ def _merge_and_activate_single_version_cohorts(
         try:
             store = SQLiteBackfillStore(target)
             with store._open_connection(target, write=True) as connection:
-
-                @contextmanager
-                def reuse_transaction() -> Generator[sqlite3.Connection]:
-                    yield connection
-
-                result = import_stage_database(
+                result = _import_stage_from_snapshot(
                     source,
                     target,
-                    manifest_path=manifest_path,
-                    _locked_transaction=reuse_transaction,
+                    manifest,
+                    stage_hash,
+                    target_before_rows,
+                    connection,
+                    allow_identical_overlap=allow_identical_overlap,
                 )
                 recorded = record_single_version_activations(
                     connection,
@@ -3824,6 +3958,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
                 "from the official ranking until their lineage chain covers the new versions"
             )
+        target_snapshot = _prepare_import_target(target)
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")
             return 1
@@ -3874,19 +4009,34 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 backup,
                 workload_bytes=source.stat().st_size,
                 preserve_failed=args.clone_target is not None,
+                integrity_evidence=target_snapshot.integrity,
             )
             original_hash = backup_artifact.original_sha256
+            if original_hash != target_snapshot.sha256:
+                raise ValueError("target changed after integrity check; repeat the merge preview")
             store = SQLiteBackfillStore(target)
             try:
                 if takeover is None:
-                    result = import_stage_database(
+                    with store._open_connection(target, write=True) as connection:
+                        result = _import_stage_from_snapshot(
+                            source,
+                            target,
+                            manifest,
+                            stage_hash,
+                            target_snapshot.rows,
+                            connection,
+                            allow_identical_overlap=args.allow_identical_overlap,
+                        )
+                else:
+                    result = _import_and_take_over(
+                        store,
                         source,
                         target,
-                        manifest_path=manifest_path,
-                        _locked_transaction=lambda: store._open_connection(target, write=True),
+                        manifest,
+                        stage_hash,
+                        target_snapshot.rows,
+                        takeover,
                     )
-                else:
-                    result = _import_and_take_over(store, source, target, manifest_path, takeover)
                 _readback(
                     source,
                     target,

@@ -143,7 +143,9 @@ def _big_lotto_upper_bounds() -> dict[int, Fraction]:
     for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
         outcomes[ticket_count] = min(outcomes[ticket_count], bound)
     for ticket_count, bound in BIG_LOTTO_OVERLAP_K21_K38_BOUND_OUTCOMES.items():
-        outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+        outcomes[ticket_count] = min(
+            outcomes.get(ticket_count, OFFICIAL_ANY_PRIZE_DENOMINATOR), bound
+        )
     return {
         ticket_count: Fraction(bound, OFFICIAL_ANY_PRIZE_DENOMINATOR)
         for ticket_count, bound in outcomes.items()

@@ -1,10 +1,9 @@
 """Independent recheck of Big Lotto overlap LP upper-bound certificates.
 
-Reads the certificate of ``biglotto_overlap_lp_upper_bounds_r1`` and recomputes
-every bound from the stored multipliers. It deliberately imports nothing from
-``lottolab``: outcome counts come from a number-by-number dynamic program, and
-the linear program is evaluated column by column from the lemmas in
-``docs/research/biglotto-overlap-lp-upper-bounds-r1.md``.
+Reads the r1 and r2 certificates and recomputes every bound from the stored
+multipliers. It deliberately imports nothing from ``lottolab``: outcome counts
+come from a number-by-number dynamic program, and the linear program is
+evaluated column by column from the corresponding overlap lemmas.
 
 Exit code 0 means every recomputed bound equals the stored one.
 """
@@ -12,6 +11,7 @@ Exit code 0 means every recomputed bound equals the stored one.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import sys
@@ -20,7 +20,7 @@ from fractions import Fraction
 from functools import cache
 from math import comb
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 POOL = 49
 SIZE = 6
@@ -235,6 +235,9 @@ def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
     previous = 315_186_781 // DRAWN if is_r2 else K10_OPTIMUM_OUTCOMES // DRAWN
     bounds: list[tuple[int, int]] = []
     problems: list[str] = []
+    expected_counts = last - first + 1
+    if len(payload["rows"]) != expected_counts:
+        return bounds, ["rows do not list every ticket count"]
     for expected, row in zip(range(first, last + 1), payload["rows"], strict=True):
         k = row["ticket_count"]
         if k != expected:
@@ -257,12 +260,28 @@ def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
     return bounds, problems
 
 
+def verify_certificate(stored: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
+    """Check the payload digest and independently recompute every stored bound."""
+    payload = stored.get("payload")
+    if not isinstance(payload, dict):
+        return [], ["certificate has no payload"]
+    payload_dict = cast(dict[str, Any], payload)
+    normalized = cast(dict[str, Any], json.loads(json.dumps(payload_dict)))
+    digest = hashlib.sha256(
+        json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+    if stored.get("payload_sha256") != digest:
+        return [], ["payload_sha256 does not match the payload"]
+    bounds, found = recheck(payload_dict)
+    return bounds, found
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("certificate", nargs="?", type=Path, default=CERTIFICATE)
     args = parser.parse_args(argv)
-    payload = json.loads(args.certificate.read_text(encoding="utf-8"))["payload"]
-    bounds, problems = recheck(payload)
+    stored = json.loads(args.certificate.read_text(encoding="utf-8"))
+    bounds, problems = verify_certificate(stored)
     total = comb(POOL, DRAWN) * DRAWN
     for k, outcomes in bounds:
         print(f"K={k} bound {Fraction(outcomes, total)} = {outcomes / total:.4%}")

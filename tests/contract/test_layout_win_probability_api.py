@@ -116,8 +116,7 @@ def test_table_has_twenty_complete_rows(lottery: str) -> None:
     body = cast(dict[str, Any], response.json())
     assert body["lottery"] == lottery
     assert body["win_definition"] == "ANY_PRIZE"
-    last = 38 if lottery == "BIG_LOTTO" else 20
-    assert [row["ticket_count"] for row in body["rows"]] == list(range(1, last + 1))
+    assert [row["ticket_count"] for row in body["rows"]] == list(range(1, 21))
     for row in body["rows"]:
         best = Fraction(row["best_known_probability"])
         random = Fraction(row["random_probability"])

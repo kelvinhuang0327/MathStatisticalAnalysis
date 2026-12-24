@@ -188,7 +188,7 @@ def empty_box(instance: Instance, ticket_count: int, box: Box) -> bool:
 
 
 def build_model(instance: Instance, ticket_count: int, box: Box, overlap_cap: int) -> Model:
-    """The program for full-support portfolios whose largest degrees lie in ``box``."""
+    """The program for portfolios whose largest degrees lie inside ``box``."""
     k, size, pool = ticket_count, instance.ticket_size, instance.pool
     top = box[0][1]
     degrees = range(1, top + 1)
@@ -226,7 +226,9 @@ def build_model(instance: Instance, ticket_count: int, box: Box, overlap_cap: in
         return {variable: -value for variable, value in values.items()}
 
     # Counting identities.
-    add("numbers", True, per_degree(lambda d: 1), pool)
+    # K=8 has only 48 ticket slots, so portfolios cannot use all 49 numbers.
+    # Keep that small-count LP feasible with the valid support upper bound.
+    add("numbers", k * size >= pool, per_degree(lambda d: 1), pool)
     add("slots", True, per_degree(lambda d: d), k * size)
     add("triples", True, per_type(lambda key: 1), comb(k, 3))
     for t in overlaps:
@@ -503,6 +505,11 @@ def search_leaves(
             # The parent's certificate still covers both children and remains valid.
             done.append(leaf)
             continue
+        if not children:
+            # Empty children contribute no feasible degree vectors; keep the
+            # parent certificate so the returned leaves still cover its box.
+            done.append(leaf)
+            continue
         for solved in children:
             heapq.heappush(heap, (-solved.value, pushed, solved))
             pushed += 1
@@ -547,7 +554,8 @@ def bound_sets(leaves: Sequence[Leaf]) -> int:
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:
-    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    normalized = json.loads(json.dumps(payload))
+    text = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -683,20 +691,18 @@ def recompute_bounds(payload: dict[str, Any]) -> tuple[dict[int, int], list[str]
 
 
 def check_certificate(path: Path = CERTIFICATE_PATH) -> list[str]:
-    """Recompute the certificate and list every difference (empty means it checks)."""
+    """Check the payload digest, then recompute the certificate when it matches."""
     stored = json.loads(path.read_text(encoding="utf-8"))
     payload = stored.get("payload")
     if not isinstance(payload, dict):
         return ["certificate has no payload"]
-    problems: list[str] = []
     if stored.get("payload_sha256") != _canonical_sha256(payload):  # pyright: ignore[reportUnknownArgumentType]
-        problems.append("payload_sha256 does not match the payload")
+        return ["payload_sha256 does not match the payload"]
     bounds, found = recompute_bounds(payload)  # pyright: ignore[reportUnknownArgumentType]
-    problems += found
     complete = len(bounds) == LAST_TICKET_COUNT - FIRST_TICKET_COUNT + 1
     if complete and bounds != CERTIFIED_BOUND_OUTCOMES:
-        problems.append("CERTIFIED_BOUND_OUTCOMES differs from the certificate")
-    return problems
+        found.append("CERTIFIED_BOUND_OUTCOMES differs from the certificate")
+    return found
 
 
 def main(argv: Sequence[str] | None = None) -> int:

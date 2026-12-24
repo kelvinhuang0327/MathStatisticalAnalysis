@@ -6,6 +6,7 @@ from typing import Any, cast
 from pytest import MonkeyPatch
 
 from lottolab.infrastructure.persistence import replay_history_selection_end
+from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_history_selection_end import (
     ReplayHistoryPageStore,
 )
@@ -27,6 +28,15 @@ def test_recent_period_is_selected_after_excluding_post_selection_targets(
         ]
     }
 
+    original_store = SQLiteBackfillStore.__new__(SQLiteBackfillStore)
+    original_selected = original_store._scope_target_ids(  # pyright: ignore[reportPrivateUsage]
+        "run",
+        "BIG_LOTTO",
+        manifest,
+        from_date=None,
+        to_date=None,
+        period=2,
+    )
     selected = store._scope_target_ids(  # pyright: ignore[reportPrivateUsage]
         "run",
         "BIG_LOTTO",
@@ -36,6 +46,7 @@ def test_recent_period_is_selected_after_excluding_post_selection_targets(
         period=2,
     )
 
+    assert original_selected == ["104", "103"]
     assert selected == ["102", "101"]
 
 
@@ -76,7 +87,6 @@ def test_coverage_scan_drops_source_targets_after_selection_end(
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
     from lottolab.interfaces.api import replay_backfill
 
     monkeypatch.setattr(replay_backfill, "selection_upper_bound", _test_bound)

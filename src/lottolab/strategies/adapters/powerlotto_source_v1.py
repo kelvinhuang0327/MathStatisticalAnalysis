@@ -257,3 +257,23 @@ ENHANCED_DUAL_SOURCE_V1 = P638StrategySpec(
     ),
     _predictor=_enhanced_dual_source_v1,
 )
+
+
+def _zone_balance_five_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    return tuple(
+        source_zone_balance_ticket(history[-window:]) for window in (500, 100, 200, 300, 500)
+    )
+
+
+ZONE_BALANCE_FIVE_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_zone_balance_5bet__source_v1",
+    strategy_version="v1-source-order-zones-p638",
+    native_ticket_count=5,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source history order and range-dependent zone-count correction "
+        "for zone balance five; not registered for replay pending source-parity acceptance."
+    ),
+    _predictor=_zone_balance_five_source_v1,
+)

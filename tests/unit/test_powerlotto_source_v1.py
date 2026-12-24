@@ -112,3 +112,24 @@ def test_enhanced_dual_source_spec_preserves_complete_ticket_boundary() -> None:
     assert ENHANCED_DUAL_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
     assert len(after) == 2
     assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_zone_balance_five_source_spec_preserves_native_ticket_order() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import ZONE_BALANCE_FIVE_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    original = WAVE3_STRATEGY_BY_ID["power_biglotto_zone_balance_5bet"]
+    after = ZONE_BALANCE_FIVE_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert ZONE_BALANCE_FIVE_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert len(after) == 5
+    assert after[0] == after[4]
+    assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)

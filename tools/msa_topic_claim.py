@@ -254,10 +254,6 @@ def preview(args: argparse.Namespace) -> int:
     found = 0
     for match in section.finditer(text):
         body = match.group(0)
-        header = body.splitlines()[0]
-        stamp = re.search(r"2026-\d\d-\d\d \d\d:\d\d", header)
-        if stamp and not ("12-24 16:11" <= stamp.group()[5:] <= "12-24 16:16"):
-            continue
         for line in body.splitlines()[1:]:
             m = re.match(r"\s*\|\s*([A-Za-z][A-Za-z0-9_-]+)\s*\|\s*([^|]+)\|\s*([^|]+)", line)
             if m:

@@ -50,15 +50,23 @@ def _history(count: int) -> tuple[wave1.P638HistoryRow, ...]:
     return tuple(rows)
 
 
-def _exact_fusion(history: tuple[wave1.P638HistoryRow, ...]) -> tuple[int, ...]:
+def _exact_fusion(
+    history: tuple[wave1.P638HistoryRow, ...],
+    *,
+    rank_by_combined_score: bool,
+) -> tuple[int, ...]:
     midfreq = wave1._midfreq_scores(history)
     fourier = wave1._fourier_scores_exact(history, wave1._FOURIER_LONG_WINDOW)
     midfreq_ranked = sorted(range(1, 39), key=lambda number: (-midfreq[number], number))
     fourier_ranked = sorted(range(1, 39), key=lambda number: (-fourier[number], number))
-    intersection = sorted(
-        set(midfreq_ranked[:20]) & set(fourier_ranked[:20]),
-        key=lambda number: (-midfreq[number], number),
-    )
+    candidates = set(midfreq_ranked[:20]) & set(fourier_ranked[:20])
+    if rank_by_combined_score:
+        intersection = sorted(
+            candidates,
+            key=lambda number: -(midfreq[number] + fourier[number]),
+        )
+    else:
+        intersection = sorted(candidates, key=lambda number: (-midfreq[number], number))
     if len(intersection) < 6:
         intersection.extend(number for number in midfreq_ranked if number not in intersection)
     return tuple(sorted(intersection[:6]))
@@ -83,7 +91,7 @@ def test_source_fft_successors_use_exact_periodogram_compositions() -> None:
     by_id = {spec.strategy_id: spec for spec in SOURCE_FFT_STRATEGIES}
     expected = {
         "midfreq_fourier_2bet__source_fft_v1": (
-            _exact_fusion(history),
+            _exact_fusion(history, rank_by_combined_score=True),
             wave1._ranked_ticket(wave1._fourier_scores_exact(history, 500)),
         ),
         "midfreq_fourier_mk_3bet__source_fft_v1": (
@@ -97,7 +105,7 @@ def test_source_fft_successors_use_exact_periodogram_compositions() -> None:
             wave1._ranked_ticket(wave1._acb_scores(history)),
         ),
         "power_precision_3bet__source_fft_v1": (
-            _exact_fusion(history),
+            _exact_fusion(history, rank_by_combined_score=False),
             wave1._cold_ticket(history, 100),
             wave1._markov_ticket(history, 30),
         ),

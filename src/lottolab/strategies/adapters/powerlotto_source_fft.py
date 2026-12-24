@@ -24,15 +24,24 @@ P638FirstZoneTicketSet = wave1.P638FirstZoneTicketSet
 @lru_cache(maxsize=4096)
 def _midfreq_fourier_fusion_source_fft(
     history: tuple[P638HistoryRow, ...],
+    *,
+    rank_by_combined_score: bool,
 ) -> tuple[int, ...]:
     midfreq = wave1._midfreq_scores(history)
     fourier = wave1._fourier_scores_exact(history, wave1._FOURIER_LONG_WINDOW)
     midfreq_ranked = sorted(range(1, 39), key=lambda number: (-midfreq[number], number))
     fourier_ranked = sorted(range(1, 39), key=lambda number: (-fourier[number], number))
-    intersection = sorted(
-        set(midfreq_ranked[:20]) & set(fourier_ranked[:20]),
-        key=lambda number: (-midfreq[number], number),
-    )
+    intersection_candidates = set(midfreq_ranked[:20]) & set(fourier_ranked[:20])
+    if rank_by_combined_score:
+        intersection = sorted(
+            intersection_candidates,
+            key=lambda number: -(midfreq[number] + fourier[number]),
+        )
+    else:
+        intersection = sorted(
+            intersection_candidates,
+            key=lambda number: (-midfreq[number], number),
+        )
     if len(intersection) < 6:
         intersection.extend(number for number in midfreq_ranked if number not in intersection)
     return tuple(sorted(intersection[:6]))
@@ -43,7 +52,7 @@ def _midfreq_fourier_source_fft_tickets(
     history: tuple[P638HistoryRow, ...],
 ) -> P638FirstZoneTicketSet:
     return (
-        _midfreq_fourier_fusion_source_fft(history),
+        _midfreq_fourier_fusion_source_fft(history, rank_by_combined_score=True),
         wave1._ranked_ticket(wave1._fourier_scores_exact(history, wave1._FOURIER_LONG_WINDOW)),
     )
 
@@ -75,7 +84,7 @@ def _power_precision_source_fft_tickets(
     history: tuple[P638HistoryRow, ...],
 ) -> P638FirstZoneTicketSet:
     return (
-        _midfreq_fourier_fusion_source_fft(history),
+        _midfreq_fourier_fusion_source_fft(history, rank_by_combined_score=False),
         wave1._cold_ticket(history, wave1._COLD_WINDOW),
         wave1._markov_ticket(history, wave1._MARKOV_WINDOW),
     )

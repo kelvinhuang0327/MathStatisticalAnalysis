@@ -265,7 +265,6 @@ def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
     )
     assert json_safe_row["same_tickets_as"] is None
     json_safe_row.pop("ticket_sequence_fingerprint")
-    json_safe_row.pop("same_tickets_as")
     comparison = {key: json_safe_row.pop(key) for key in ranking.COMPARISON_FIELDS}
     assert comparison == {
         **dict.fromkeys(ranking.COMPARISON_FIELDS),

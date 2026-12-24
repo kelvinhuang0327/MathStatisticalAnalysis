@@ -41,7 +41,6 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
     )
     assert row["same_tickets_as"] is None
     row.pop("ticket_sequence_fingerprint")
-    row.pop("same_tickets_as")
     for key in (
         *gain_keys,
         *ranking.RELIABILITY_FIELDS,

@@ -2325,6 +2325,8 @@ def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | No
         ):
             return replaced
         return None
+    if identity["device"] == lock.st_dev and birth_time is None:
+        return None
     if "writer_lock_birthtime" in record:
         recorded_birth_time = record["writer_lock_birthtime"]
         if birth_time is None or not isinstance(recorded_birth_time, float):

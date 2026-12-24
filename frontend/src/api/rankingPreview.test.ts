@@ -316,17 +316,30 @@ describe('explicit read-only ranking preview', () => {
     expect(network).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the existing exclusion-recording behavior distinct and reports a failed POST', async () => {
+  it('returns the ranking without waiting for a failed exclusion POST and reports the failure', async () => {
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(response(payload({
         excluded_items: [excludedRow('CUTOFF_UNKNOWN')],
       })))
       .mockResolvedValueOnce(response({}, 503))
-    await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request))
-      .rejects.toMatchObject({ kind: 'HTTP_ERROR', status: 503 })
+    const report = vi.fn<(message: string) => void>()
+    const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)
+    expect(result.excluded_items).toHaveLength(1)
+    await Promise.resolve()
+    expect(report).toHaveBeenCalledWith('HTTP 503')
     expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
     expect(request.mock.calls[1]?.[0]).toBe('/api/experiment-results/ranking-exclusions')
     expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a network failure from the exclusion POST without rejecting the ranking', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(payload({ excluded_items: [excludedRow('NO_MANIFEST')] })))
+      .mockRejectedValueOnce(new TypeError('network down'))
+    const report = vi.fn<(message: string) => void>()
+    await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)).resolves.toBeDefined()
+    await Promise.resolve()
+    expect(report).toHaveBeenCalledWith('network down')
   })
 
   it('keeps excluded rows visible when the legacy route records them', async () => {

@@ -34,10 +34,10 @@ from typing import Any, Literal, NamedTuple, cast
 from fastapi.routing import APIRoute
 
 if __package__:
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -115,6 +115,7 @@ from tools.msa_merge_lineage_terminal import (
     record_terminal_evidence_chains,
 )
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
+from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
 if __package__:
     from .msa_repair_delta import (
@@ -698,6 +699,7 @@ def _verify_takeover_selection_bounds(source: Path) -> None:
 
 def _plan_takeover(target: Path, source: Path, evidence_directory: Path) -> TakeoverBatchPlan:
     """Plan every stage run and require an exact match with the holds being removed."""
+    check_takeover_rank_loss(target, source)
     holds = tuple(sorted(_activated_holds(target, source)))
     with closing(_readonly(source)) as run_database, closing(_readonly(target)) as chains:
         run_database.execute("BEGIN")
@@ -3403,6 +3405,9 @@ def _merge_and_activate_single_version_cohorts(
 
 
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")

@@ -86,6 +86,7 @@ msa_start() (
 - 測試用 `tools/run_focused_pytest.sh <路徑或 node id>`，整套就傳 `tests`。
   - 只能加 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k`、`-m` 這幾個選項。
   - 它印出的 `MSA_PYTEST_BASETEMP` 要寫進 PR 說明。
+  - 本機空間不足或忙碌時可用 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B tools/msa_remote_pytest.py --records-dir <絕對路徑> [允許選項] tests/...` 在 GitHub 跑聚焦測試；必須是乾淨且已推送的目前 HEAD，並用 `--resume <執行編號>` 接續，遠端結果不取代真實資料驗收。
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。
 - Ruff 用 `.venv/bin/ruff check --no-cache`。
 - push 之前，對改動過的 `.py` 檔跑 Pyright。CI 用 strict 模式，涵蓋 `src`、`tests`、`tools`；worktree 裡沒有 `.venv`，所以要加 `--pythonpath`：`/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/pyright --pythonpath /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python <改動的檔案>`。結果必須是 0 errors 才能 push。

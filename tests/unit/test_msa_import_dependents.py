@@ -6,8 +6,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import tools.msa_import_dependents as analyzer
-from tools.msa_import_dependents import ImportGraphError, affected_files
+import tools.msa_import_dependents as analyzer  # pyright: ignore[reportMissingTypeStubs]
+from tools.msa_import_dependents import (  # pyright: ignore[reportMissingTypeStubs]
+    ImportGraphError,
+    affected_files,
+)
 
 
 def _git(repository: Path, *arguments: str) -> str:
@@ -141,7 +144,7 @@ def test_cache_is_keyed_by_blob_and_parses_each_new_blob_once(
     _write(repository, "src/client.py", "from library import VALUE\n")
     _commit(repository)
     cache = tmp_path / "cache"
-    parse = analyzer._parse_import_records
+    parse = analyzer._parse_import_records  # pyright: ignore[reportPrivateUsage]
     parsed: list[str] = []
 
     def counted(source: bytes, filename: str) -> list[analyzer.ImportRecord]:
@@ -190,7 +193,7 @@ def test_invalid_cache_is_reparsed_and_replaced(
             ),
             encoding="utf-8",
         )
-    parse = analyzer._parse_import_records
+    parse = analyzer._parse_import_records  # pyright: ignore[reportPrivateUsage]
     parsed: list[str] = []
 
     def counted(source: bytes, filename: str) -> list[analyzer.ImportRecord]:

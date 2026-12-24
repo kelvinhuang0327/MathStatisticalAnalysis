@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
+from typing import cast
 
 SEARCH_ROOTS = ("src", "tests", "tools")
 CACHE_FORMAT_VERSION = 1
@@ -184,10 +185,14 @@ def _decode_records(value: object) -> list[ImportRecord] | None:
     if not isinstance(value, list):
         return None
     records: list[ImportRecord] = []
-    for raw_record in value:
-        if not isinstance(raw_record, list) or len(raw_record) != 4:
+    raw_records = cast(list[object], value)
+    for raw_record in raw_records:
+        if not isinstance(raw_record, list):
             return None
-        kind, module, level, raw_names = raw_record
+        record_values = cast(list[object], raw_record)
+        if len(record_values) != 4:
+            return None
+        kind, module, level, raw_names = record_values
         if (
             not isinstance(kind, str)
             or kind not in {"from", "import"}
@@ -196,12 +201,15 @@ def _decode_records(value: object) -> list[ImportRecord] | None:
             or isinstance(level, bool)
             or level < 0
             or not isinstance(raw_names, list)
-            or not all(isinstance(name, str) for name in raw_names)
         ):
             return None
-        if kind == "import" and (module is None or level != 0 or raw_names):
+        names = cast(list[object], raw_names)
+        string_names = [name for name in names if isinstance(name, str)]
+        if len(string_names) != len(names):
             return None
-        records.append((kind, module, level, tuple(raw_names)))
+        if kind == "import" and (module is None or level != 0 or names):
+            return None
+        records.append((kind, module, level, tuple(string_names)))
     return records
 
 
@@ -210,15 +218,20 @@ def _read_cache(cache_path: Path) -> dict[str, list[ImportRecord]]:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
+    if not isinstance(payload, dict):
+        return {}
+    cache_payload = cast(dict[object, object], payload)
+    version = cache_payload.get("version")
+    raw_blobs = cache_payload.get("blobs")
     if (
-        not isinstance(payload, dict)
-        or type(payload.get("version")) is not int
-        or payload.get("version") != CACHE_FORMAT_VERSION
-        or not isinstance(payload.get("blobs"), dict)
+        type(version) is not int
+        or version != CACHE_FORMAT_VERSION
+        or not isinstance(raw_blobs, dict)
     ):
         return {}
+    blobs = cast(dict[object, object], raw_blobs)
     records_by_blob: dict[str, list[ImportRecord]] = {}
-    for object_id, raw_records in payload["blobs"].items():
+    for object_id, raw_records in blobs.items():
         if not isinstance(object_id, str) or len(object_id) not in {40, 64}:
             continue
         if not all(character in "0123456789abcdef" for character in object_id):

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import EmptyState from '../../components/EmptyState.vue'
 import ErrorState from '../../components/ErrorState.vue'
@@ -46,8 +46,9 @@ const selectedLottery = ref<LotteryType>('BIG_LOTTO')
 const selectedTicketCount = ref<TicketCount>(5)
 const selectedWindow = ref<RankingWindow>('RECENT_300')
 const activeViewMode = ref<ViewMode>('table')
-const officialView = ref(false)
+const officialView = ref(true)
 const experimentView = ref(false)
+let legacyDataRequested = false
 
 // Sorting States
 const sortField = ref<SortField>('officialRank')
@@ -393,15 +394,23 @@ function clearFilters(): void {
 
 // Watch selection changes
 watch([selectedLottery, selectedTicketCount, selectedWindow], () => {
-  loadData()
+  if (!officialView.value && !experimentView.value) void loadData()
 })
 
-watch([selectedLottery, selectedTicketCount], loadStructuralData)
-
-onMounted(() => {
-  loadData()
-  loadStructuralData()
+watch([selectedLottery, selectedTicketCount], () => {
+  if (!officialView.value && !experimentView.value) void loadStructuralData()
 })
+
+function showLegacyView(mode: 'table' | 'matrix'): void {
+  officialView.value = false
+  experimentView.value = false
+  activeViewMode.value = mode
+  if (!legacyDataRequested) {
+    legacyDataRequested = true
+    void loadData()
+    void loadStructuralData()
+  }
+}
 
 onBeforeUnmount(() => {
   ++structuralGeneration
@@ -426,7 +435,7 @@ onBeforeUnmount(() => {
             class="toggle-btn"
             :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'table' }"
             data-testid="view-table-btn"
-            @click="officialView = false; experimentView = false; activeViewMode = 'table'"
+            @click="showLegacyView('table')"
           >
             📋 排名表 (Ranking Table)
           </button>
@@ -435,7 +444,7 @@ onBeforeUnmount(() => {
             class="toggle-btn"
             :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'matrix' }"
             data-testid="view-matrix-btn"
-            @click="officialView = false; experimentView = false; activeViewMode = 'matrix'"
+            @click="showLegacyView('matrix')"
           >
             ⊞ 多注數矩陣 (Multi-Ticket Matrix)
           </button>

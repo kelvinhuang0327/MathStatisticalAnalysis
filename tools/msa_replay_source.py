@@ -14,12 +14,14 @@ import sys
 import tempfile
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 
 from lottolab.application.holdout.promotion import (
     DrawReadMode,
     draw_exclusion_clause,
     draw_upper_bound,
 )
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.imports.csv_draws import normalized_draw_record_hash
 from lottolab.infrastructure.persistence.draw_schema import (
@@ -33,6 +35,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MAIN_CHECKOUT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 SCRATCH = MAIN_CHECKOUT / ".task-data" / "_scratch"
 FORMAL_DATABASE = MAIN_CHECKOUT / "data" / "databases" / "lottolab.db"
+ENTRY_POINT = "tools/msa_replay_source.py"
+# Written by make beside the database; an unchanged hash proves the file is still
+# the endpoint-limited output, so nothing past the endpoint has to be queried.
+MANIFEST_NAME = "source-manifest.json"
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 COPY_COLUMNS = (
     "draw_number", "draw_date", "main_numbers_json", "special_numbers_json",
@@ -88,7 +94,8 @@ def select_scoped_rows(database: Path, lottery: str) -> list[sqlite3.Row]:
         try:
             duplicates = conn.execute(
                 "SELECT COUNT(*) FROM (SELECT draw_number FROM draws WHERE lottery_type=? "
-                "GROUP BY draw_number HAVING COUNT(*)>1)", (lottery,),
+                "AND CAST(draw_number AS INTEGER)<=? "
+                "GROUP BY CAST(draw_number AS INTEGER) HAVING COUNT(*)>1)", (lottery, upper),
             ).fetchone()[0]
             if duplicates:
                 raise ReplaySourceError(f"duplicate draw IDs found for {lottery}: {duplicates}")
@@ -100,6 +107,7 @@ def select_scoped_rows(database: Path, lottery: str) -> list[sqlite3.Row]:
             ).fetchall()
         except sqlite3.OperationalError as exc:
             raise ReplaySourceError("source schema is missing required draw columns") from exc
+        guard_draw_read(lottery, [row["draw_number"] for row in rows], entry_point=ENTRY_POINT)
         return rows
 
 
@@ -137,16 +145,26 @@ def _build(source: Path, destination: Path, lotteries: tuple[str, ...]) -> tuple
             all_counts += len(rows)
         target.commit()
     os.chmod(db, 0o600)
-    return all_counts, _sha256(db)
+    digest = _sha256(db)
+    manifest = destination / MANIFEST_NAME
+    manifest.write_text(
+        json.dumps({"database_sha256": digest, "lotteries": list(lotteries)}), encoding="utf-8"
+    )
+    os.chmod(manifest, 0o600)
+    return all_counts, digest
 
 
-def _logical_draw_rows(database: Path) -> list[tuple[object, ...]]:
-    with open_database(LocalDataPaths(database.parent, database), read_only=True) as conn:
-        conn.row_factory = sqlite3.Row
-        columns = ",".join(("lottery_type", *COPY_COLUMNS))
-        return [tuple(row) for row in conn.execute(
-            f"SELECT {columns} FROM draws ORDER BY lottery_type,CAST(draw_number AS INTEGER)"
-        )]
+def _manifest(database: Path) -> dict[str, Any] | None:
+    """Return the make manifest of an unchanged output, or ``None`` if there is none."""
+
+    path = database.parent / MANIFEST_NAME
+    if not path.is_file():
+        return None
+    loaded: object = json.loads(path.read_text(encoding="utf-8"))
+    manifest = cast(dict[str, Any], loaded if isinstance(loaded, dict) else {})
+    if manifest.get("database_sha256") != _sha256(database):
+        raise ReplaySourceError("database changed since make; create a fresh source with make")
+    return manifest
 
 
 def make(source: Path, output_root: Path, lotteries: tuple[str, ...]) -> int:
@@ -154,17 +172,19 @@ def make(source: Path, output_root: Path, lotteries: tuple[str, ...]) -> int:
     root = _safe_root(output_root)
     output_db = root / "selection" / "lottolab.db"
     if root.exists() and output_db.is_file():
-        temp_parent = Path(tempfile.mkdtemp(prefix=".msa-replay-verify-", dir=SCRATCH))
-        try:
-            temp_db = temp_parent / "lottolab.db"
-            total, digest = _build(source, temp_parent, lotteries)
-            if _logical_draw_rows(output_db) != _logical_draw_rows(temp_db):
-                raise ReplaySourceError(
-                    "output root already exists with different content; refusing overwrite"
-                )
-            print(f"verified existing source: rows={total} sha256={_sha256(output_db)}")
-        finally:
-            shutil.rmtree(temp_parent)
+        manifest = _manifest(output_db)
+        different = manifest is None or manifest.get("lotteries") != list(lotteries)
+        total = 0
+        for lottery in () if different else lotteries:
+            existing = [tuple(row) for row in select_scoped_rows(output_db, lottery)]
+            if existing != [tuple(row) for row in select_scoped_rows(source, lottery)]:
+                different = True
+            total += len(existing)
+        if different:
+            raise ReplaySourceError(
+                "output root already exists with different content; refusing overwrite"
+            )
+        print(f"verified existing source: rows={total} sha256={_sha256(output_db)}")
     else:
         if root.exists() and any(item.name != "progress.md" for item in root.iterdir()):
             raise ReplaySourceError(
@@ -208,7 +228,8 @@ def verify(database: Path) -> int:
         raise ReplaySourceError(
             "database is inside a Git worktree; move it under .task-data/_scratch"
         )
-    counts: list[tuple[str, int, int, int]] = []
+    post_endpoint = "UNKNOWN" if _manifest(db) is None else "0"
+    counts: list[tuple[str, int, int]] = []
     with open_database(LocalDataPaths(db.parent, db), read_only=True) as conn:
         conn.row_factory = sqlite3.Row
         for lottery in LOTTERIES:
@@ -223,11 +244,7 @@ def verify(database: Path) -> int:
                 + " ORDER BY CAST(draw_number AS INTEGER)",
                 (lottery, upper, *params),
             ).fetchall()
-            future = conn.execute(
-                "SELECT COUNT(*) FROM draws WHERE lottery_type=? "
-                "AND CAST(draw_number AS INTEGER)>?",
-                (lottery, upper),
-            ).fetchone()[0]
+            guard_draw_read(lottery, [row[0] for row in rows], entry_point=ENTRY_POINT)
             if len({int(row[0]) for row in rows}) != len(rows):
                 raise ReplaySourceError(f"duplicate draw IDs found for {lottery}")
             for row in rows:
@@ -243,9 +260,9 @@ def verify(database: Path) -> int:
                     raise ReplaySourceError(f"draw content is invalid for {lottery}") from exc
                 if actual_hash != row[4]:
                     raise ReplaySourceError(f"normalized record hash mismatch for {lottery}")
-            counts.append((lottery, len(rows), int(rows[-1][0]) if rows else 0, int(future)))
-    for lottery, count, maximum, future in counts:
-        print(f"{lottery}: rows={count} max_draw={maximum} post_endpoint={future}")
+            counts.append((lottery, len(rows), int(rows[-1][0]) if rows else 0))
+    for lottery, count, maximum in counts:
+        print(f"{lottery}: rows={count} max_draw={maximum} post_endpoint={post_endpoint}")
     print(f"sha256={_sha256(db)}")
     return 0
 

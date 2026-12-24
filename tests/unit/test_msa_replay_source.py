@@ -172,3 +172,33 @@ def test_rows_reject_duplicate_ids_from_nonconforming_source(
     monkeypatch.setattr(replay_source, "open_database", fake_open_database)
     with pytest.raises(replay_source.ReplaySourceError, match="duplicate draw IDs"):
         replay_source.select_scoped_rows(tmp_path / "anything.db", "BIG_LOTTO")
+
+
+def test_make_reuses_identical_output_and_verify_tracks_the_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _database(tmp_path / "source", ("96000001", "115000011", "115000012"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(replay_source, "SCRATCH", scratch)
+    root = scratch / "out"
+    output = root / "selection" / "lottolab.db"
+
+    assert replay_source.make(source, root, ("BIG_LOTTO",)) == 0
+    assert replay_source.make(source, root, ("BIG_LOTTO",)) == 0
+    assert "verified existing source: rows=2 " in capsys.readouterr().out
+    replay_source.verify(output)
+    assert "rows=2 max_draw=115000011 post_endpoint=0" in capsys.readouterr().out
+    replay_source.verify(source)
+    assert "post_endpoint=UNKNOWN" in capsys.readouterr().out
+
+    changed = _database(tmp_path / "changed", ("115000011",))
+    before = output.read_bytes()
+    with pytest.raises(replay_source.ReplaySourceError, match="refusing overwrite"):
+        replay_source.make(changed, root, ("BIG_LOTTO",))
+    assert output.read_bytes() == before
+
+    with sqlite3.connect(output) as connection:
+        connection.execute("UPDATE draws SET source_reference='edited'")
+    with pytest.raises(replay_source.ReplaySourceError, match="changed since make"):
+        replay_source.verify(output)

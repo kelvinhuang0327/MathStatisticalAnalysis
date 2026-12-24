@@ -150,6 +150,7 @@ _ALLOWED_LOADERS: dict[str, str] = {
 _GUARDED_ENTRIES: dict[str, str] = {
     "tools/msa_biglotto_selection_evidence.py": "test_selection_evidence_holdout_read_fails",
     "tools/msa_forward_scoreboard.py": "test_forward_scoreboard_holdout_read_fails",
+    "tools/msa_replay_source.py": "test_replay_source_holdout_read_fails",
     "tools/forward_weekly_report_sources.py": "test_weekly_forward_report_holdout_read_fails",
     "tools/run_t539_p638_multiwindow_null_benchmark.py": (
         "test_multiwindow_benchmark_holdout_read_fails"

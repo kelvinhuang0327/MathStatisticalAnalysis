@@ -15,6 +15,7 @@ from tools import msa_regen_snapshots as regen
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.biglotto_selection_layout import MAX_LAYOUT_TICKETS
 from lottolab.application.biglotto_source_order_v1 import SOURCE_ORDER_V1_PARENT_IDS
+from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
@@ -170,11 +171,16 @@ _STR4_FIXED_REFERENCE_IDENTITIES = {
     for lottery in LotteryType
     for binding in fixed_layout_reference_bindings(lottery)
 }
+_FLR2_FIXED_REFERENCE_IDENTITIES = {
+    (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
+    for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
+    for binding in fixed_layout_flr2_bindings(lottery)
+}
 _FIXED_REFERENCE_IDENTITIES = {
     (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
     for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
     for binding in fixed_best_known_layout_reference_bindings(lottery)
-} | _STR4_FIXED_REFERENCE_IDENTITIES
+} | _STR4_FIXED_REFERENCE_IDENTITIES | _FLR2_FIXED_REFERENCE_IDENTITIES
 
 # LGV1: best-layout variants of fourteen listed parents above ten tickets. The
 # last three parents are catalog adapters; the first eleven are ledger extracts.

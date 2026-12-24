@@ -965,20 +965,18 @@ def _matching_worktree(branch: str) -> Path | None:
 
 
 def _dirty_path_activity(
-    file_path: Path, worktree: Path, now_epoch: float, for_record: bool
+    file_path: Path, worktree: Path, for_record: bool
 ) -> float:
     try:
         return _changed_at(file_path.stat(follow_symlinks=False), for_record)
     except FileNotFoundError:
-        # A dirty deletion has no remaining file mtime. For the idle rule, treat
-        # it as current activity to avoid allowing a live takeover. Against a
-        # stop record, the nearest surviving directory shows when it happened.
-        if not for_record:
-            return now_epoch
+        # A deleted path has no mtime left, so its nearest surviving directory
+        # dates the deletion. Tools such as `rsync -a` set a directory's mtime
+        # back afterwards, so its ctime counts under both rules.
         directory = file_path.parent
         while directory != worktree and not directory.is_dir():
             directory = directory.parent
-        return _changed_at(directory.stat(), for_record)
+        return _changed_at(directory.stat(), for_record=True)
 
 
 def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
@@ -1031,13 +1029,13 @@ def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = Fals
             raise OSError(f"malformed git status output in {worktree}")
         staged = staged or record[:1] not in (b" ", b"?", b"!")
         file_path = worktree / os.fsdecode(record[3:])
-        times.append(_dirty_path_activity(file_path, worktree, now_epoch, for_record))
+        times.append(_dirty_path_activity(file_path, worktree, for_record))
         if b"R" in record[:2] or b"C" in record[:2]:
             if index >= len(records):
                 raise OSError(f"incomplete rename status in {worktree}")
             renamed_path = worktree / os.fsdecode(records[index])
             index += 1
-            times.append(_dirty_path_activity(renamed_path, worktree, now_epoch, for_record))
+            times.append(_dirty_path_activity(renamed_path, worktree, for_record))
     # A plain git status elsewhere can rewrite the index of a clean tree, so its
     # mtime only says something while the index holds staged changes.
     if staged:

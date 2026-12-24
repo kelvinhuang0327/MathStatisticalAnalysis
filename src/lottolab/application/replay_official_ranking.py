@@ -1299,10 +1299,11 @@ def _aggregate_ranking_materialized(
         )
         if reliability is not None:
             reliability_by_row[id(rows[-1])] = reliability
-        if draw_evidence_by_row is not None and rate is not None:
-            draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
-                summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
-            )
+        if rate is not None:
+            if draw_evidence_by_row is not None:
+                draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
+                    summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
+                )
             evaluated_ids = summary["target_ids"][warmup_excluded_count:]
             evidence = ticket_evidence.get((*base_key, count), {})
             if evaluated_ids and all(draw_id in evidence for draw_id in evaluated_ids):

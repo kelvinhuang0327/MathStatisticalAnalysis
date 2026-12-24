@@ -2563,6 +2563,7 @@ def test_release_keeps_a_clone_when_record_and_filesystem_lack_birth_time(
     _fake_birth_times(monkeypatch)
     case = _release_case(tmp_path, monkeypatch)
     _edit_record(case, lambda record: record.__setitem__("writer_lock_birthtime", None))
+    _edit_record(case, _renumber_device)
 
     def no_birth_time(_metadata: os.stat_result) -> float | None:
         return None

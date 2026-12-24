@@ -23,7 +23,8 @@ const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
 const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
 const COMPARISON_NOTES = new Set([
-  'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DRAW_EVIDENCE_MISMATCH', 'DRAW_EVIDENCE_UNVERIFIED',
+  'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DUPLICATE_STRATEGY', 'DRAW_EVIDENCE_MISMATCH',
+  'DRAW_EVIDENCE_UNVERIFIED', 'TICKET_EVIDENCE_UNVERIFIED',
 ])
 const DERIVED_GAIN_TOLERANCE = 1e-9
 
@@ -53,14 +54,16 @@ function matchesDifference(derived: number | null, minuend: number | null, subtr
   return derived !== null && Math.abs(derived - (minuend - subtrahend)) <= DERIVED_GAIN_TOLERANCE
 }
 
-/** A comparison rank needs a group of at least two that contains it. */
+/** A single unique portfolio can have several identical displayed rows. */
 function hasValidComparison(row: Record<string, unknown>): boolean {
   const { comparison_rank: rank, comparison_group_size: size, comparison_group_id: group,
     comparison_p_holm: pHolm, comparison_note: note } = row
   if (rank !== undefined && !isNullableInteger(rank)) return false
   if (size !== undefined && !isNullableInteger(size)) return false
   if (size === 0) return false
-  if (typeof rank === 'number' && (rank < 1 || typeof size !== 'number' || size < 2 || rank > size)) return false
+  if (typeof rank === 'number' && (rank < 1 || typeof size !== 'number' || rank > size)) return false
+  if (typeof rank === 'number' && size === 1 &&
+      !(typeof group === 'string' && group.length > 0 && typeof row.ticket_sequence_fingerprint === 'string')) return false
   if (group !== undefined && group !== null && typeof group !== 'string') return false
   if (pHolm !== undefined && !isProbability(pHolm)) return false
   return note === undefined || note === null || (typeof note === 'string' && COMPARISON_NOTES.has(note))

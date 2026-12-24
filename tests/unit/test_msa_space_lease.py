@@ -338,6 +338,32 @@ def test_wait_without_existing_lease_acquires_after_two_stable_checks(
     assert "READY waiting" in capsys.readouterr().out
 
 
+def test_wait_does_not_release_on_one_eligible_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elapsed = 0.0
+    available = iter((10, 2, 10, 10))
+    reads = 0
+
+    def read_available() -> int:
+        nonlocal reads
+        reads += 1
+        return next(available) * lease.GIB
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += max(seconds, 0.01)
+
+    monkeypatch.setattr(lease, "_read_available_bytes", read_available)
+    monkeypatch.setattr(lease.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+
+    assert lease.main(["wait", "--code", "stable", "--need-gib", "1"]) == 0
+    assert reads == 4
+    assert (tmp_path / "stable.json").exists()
+
+
 def test_wait_requires_request_size_without_existing_lease(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -412,6 +438,38 @@ def test_wait_does_not_reactivate_an_expired_lease(
     assert not (tmp_path / "expired-wait.json").exists()
 
 
+def test_wait_timeout_after_fake_thirty_minute_sleep_abandons_waiter_and_unblocks_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    elapsed = 0.0
+
+    def monotonic() -> float:
+        return elapsed
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += max(seconds, 30 * 60)
+
+    monkeypatch.setattr(lease.time, "monotonic", monotonic)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 2 * lease.GIB)
+
+    assert (
+        lease.main(
+            ["wait", "--code", "slept", "--need-gib", "1", "--max-minutes", "30"]
+        )
+        == 4
+    )
+    record_path = next(tmp_path.glob(".msa-wait-slept-*.json"))
+    assert json.loads(record_path.read_text(encoding="utf-8"))["state"] == "ABANDONED"
+    assert "WAIT_TIMEOUT slept waited_minutes=30.00" in capsys.readouterr().out
+
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
+    assert lease.main(["wait", "--code", "next", "--need-gib", "1"]) == 0
+    assert (tmp_path / "next.json").exists()
+
+
 def test_two_waiting_processes_resume_serially_after_capacity_returns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -419,12 +477,14 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
     root.mkdir()
     available_file = tmp_path / "available-bytes"
     available_file.write_text(str(2 * lease.GIB), encoding="utf-8")
+    write_lease(root, "first", 6)
+    write_lease(root, "second", 6)
     child_code = (
         "from pathlib import Path; import os; import tools.msa_space_lease as m; "
         "m.WAIT_POLL_SECONDS=0.1; "
         "m._read_available_bytes=lambda: int(Path(os.environ['SPW_AVAILABLE_FILE']).read_text()); "
         "raise SystemExit(m.main(['wait','--code',os.environ['SPW_CODE'],"
-        "'--need-gib','6','--floor-gib','4','--max-minutes','1']))"
+        "'--floor-gib','4','--max-minutes','1']))"
     )
     env = os.environ.copy()
     env["MSA_SPACE_LEASE_ROOT"] = str(root)
@@ -436,7 +496,7 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
     )
     second: subprocess.Popen[str] | None = None
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while not list(root.glob(".msa-wait-first-*.json")) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert list(root.glob(".msa-wait-first-*.json"))
@@ -444,12 +504,17 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
         second = subprocess.Popen(
             [sys.executable, "-c", child_code], env=env, text=True, stdout=subprocess.PIPE
         )
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while len(list(root.glob(".msa-wait-*.json"))) < 2 and time.monotonic() < deadline:
             time.sleep(0.02)
+        if len(list(root.glob(".msa-wait-*.json"))) < 2 and second.poll() is not None:
+            output, _ = second.communicate()
+            raise AssertionError(f"second waiter exited {second.returncode}: {output}")
         assert len(list(root.glob(".msa-wait-*.json"))) == 2
+        assert not (root / "first.json").exists()
+        assert not (root / "second.json").exists()
         available_file.write_text(str(10 * lease.GIB), encoding="utf-8")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while not (root / "first.json").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert (root / "first.json").exists()

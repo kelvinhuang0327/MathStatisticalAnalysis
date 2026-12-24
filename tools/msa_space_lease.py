@@ -412,7 +412,11 @@ def _read_lease(entry: Path, *, allow_invalid_pid: bool = False) -> Lease:
 
 
 def _read_leases(root: Path) -> list[Lease]:
-    return [_read_lease(entry) for entry in sorted(root.glob("*.json"))]
+    return [
+        _read_lease(entry)
+        for entry in sorted(root.glob("*.json"))
+        if not entry.name.startswith(".msa-wait-")
+    ]
 
 
 def _audit_pid(pid: object) -> str:
@@ -558,7 +562,9 @@ def _audit(root: Path, *, expired_only: bool, as_json: bool) -> int:
         root_info = root.stat()
         if not stat.S_ISDIR(root_info.st_mode):
             raise NotADirectoryError(root)
-        entries = sorted(root.glob("*.json"))
+        entries = sorted(
+            entry for entry in root.glob("*.json") if not entry.name.startswith(".msa-wait-")
+        )
     except FileNotFoundError:
         entries = []
     except OSError as exc:

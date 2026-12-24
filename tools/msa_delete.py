@@ -44,12 +44,12 @@ from typing import TextIO, TypeGuard, cast
 
 if __package__:
     from . import msa_scratch_clone_guard
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools import msa_scratch_clone_guard
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
     from tools.msa_space_snapshot import private_size_for_path
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
@@ -4063,6 +4063,11 @@ def main(
     stdout: TextIO | None = None,
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
+    version_status = check_official_tool_version(
+        "msa_delete", action_args, tool_path=Path(__file__), stdout=stdout, stderr=stdout
+    )
+    if version_status:
+        return version_status
     if "--execute" not in action_args or "--files-only-preview" in action_args:
         return _main(action_args, runtime=runtime, stdin=stdin, stdout=stdout)
     output = stdout or sys.stdout

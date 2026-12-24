@@ -49,7 +49,8 @@ export const ALL_TICKET_COUNTS = [
   1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ] as const
 
-export type TicketCount = (typeof ALL_TICKET_COUNTS)[number]
+// 25 ticket source strategies exist outside the current 1–20 selector.
+export type TicketCount = (typeof ALL_TICKET_COUNTS)[number] | 25
 
 export const B649_AVAILABLE_TICKET_COUNTS: readonly TicketCount[] = [5, 10, 15, 20]
 export const P638_AVAILABLE_TICKET_COUNTS: readonly TicketCount[] = [1]
@@ -79,6 +80,7 @@ export type EvidenceStatusLabel =
 export interface BestReplayItem {
   id: string
   rank: number | null
+  sourceRank?: number | null
   strategyId: string
   strategyVersion: string | null
   legacyMethodId?: string
@@ -87,7 +89,7 @@ export interface BestReplayItem {
   sourceAsOfDate?: string | null
   methodFamily: string
   game: GameCode
-  ticketCount: TicketCount
+  ticketCount: TicketCount | null
   horizon: HorizonKey
   horizonLabel: string
   evaluatedTargets: number | null

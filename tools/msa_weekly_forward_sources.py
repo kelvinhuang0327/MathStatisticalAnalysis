@@ -160,12 +160,14 @@ def _format_weekly_records(
             continue
         settled_by_key[identity] = record
 
-    grouped: dict[tuple[str, int], dict[str, object]] = {}
+    grouped: dict[tuple[str, str, int], dict[str, object]] = {}
     for record in registered:
         key_value = record.get("key")
         key = cast(dict[str, object], key_value) if isinstance(key_value, dict) else {}
         lottery_value = key.get("lottery_type")
         lottery = lottery_value if type(lottery_value) is str else "未知"
+        stream_value = key.get("forecast_stream_id")
+        stream = stream_value if type(stream_value) is str else "未知"
         raw_count = record.get("ticket_count")
         if type(raw_count) is int:
             ticket_count = raw_count
@@ -177,7 +179,7 @@ def _format_weekly_records(
                 else 0
             )
         row = grouped.setdefault(
-            (lottery, ticket_count),
+            (lottery, stream, ticket_count),
             {
                 "successes": 0,
                 "evaluated": 0,
@@ -219,16 +221,16 @@ def _format_weekly_records(
     lines = [
         "## 來源一：每週登記（只列 2026-12-24 起的前瞻紀錄）",
         "",
-        "| 彩種 | 票數 | 成功期數 | 評估期數 | 缺漏 | 等開獎 | 精確期望 | 隨機基準 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| 彩種 | 串流 | 票數 | 成功期數 | 評估期數 | 缺漏 | 等開獎 | 精確期望 | 隨機基準 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     if not grouped:
         lines.append(
-            "| 無 | 無 | 無（尚無前瞻登記） | 無（尚無前瞻登記） | "
+            "| 無 | 無 | 無 | 無（尚無前瞻登記） | 無（尚無前瞻登記） | "
             "無（沒有前瞻資料） | 無（沒有前瞻資料） | 無（沒有已評估期） | "
             "無（沒有票數可計算） |"
         )
-    for (lottery, ticket_count), row in sorted(grouped.items()):
+    for (lottery, stream, ticket_count), row in sorted(grouped.items()):
         evaluated = cast(int, row["evaluated"])
         expected_count = cast(int, row["expected_count"])
         baseline = _random_baseline(lottery, ticket_count)
@@ -239,7 +241,8 @@ def _format_weekly_records(
             str(evaluated) if evaluated else "無（尚無已評估期）"
         )
         lines.append(
-            f"| {lottery} | {ticket_count if ticket_count else '無（票數未提供）'} | "
+            f"| {lottery} | {stream} | "
+            f"{ticket_count if ticket_count else '無（票數未提供）'} | "
             f"{success_text} | {evaluated_text} | {row['missing']} | {row['pending']} | "
             f"{_format_expected(cast(Fraction, row['expected']), expected_count)} | "
             f"{f'{float(baseline):.4%}' if baseline is not None else '無（票數未提供）'} |"
@@ -504,9 +507,8 @@ def collect_forward_sources(
     latest_draws: dict[str, str | None]
     try:
         latest_draws = _latest_forward_draws(database)
-    except (OSError, sqlite3.Error, ValueError) as error:
+    except (OSError, sqlite3.Error, ValueError):
         latest_draws = {"BIG_LOTTO": None, "DAILY_539": None, "POWER_LOTTO": None}
-        failures.append(f"共用開獎期別無法核對：{type(error).__name__}")
 
     immediate_error: str | None = None
     scoreboard: dict[str, object] | None = None

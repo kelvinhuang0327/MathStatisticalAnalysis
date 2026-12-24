@@ -538,9 +538,12 @@ def render_summary(
             + "；".join(source_failures)
             + "；登記已完成，不用重登。"
         )
-    lines.append(f"Owner 要做的事：{action}")
+    else:
+        lines.append(f"Owner 要做的事：{action}")
     if next_registration_line is not None:
         lines.append(next_registration_line)
+    if source_failures:
+        lines.append(f"Owner 要做的事：{action}")
     lines += [
         "",
         "# 每週前瞻一頁摘要",

@@ -7,12 +7,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from fractions import Fraction
@@ -20,7 +19,6 @@ from pathlib import Path
 from typing import cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, random_win_probability
-from lottolab.application.holdout.promotion import reserved_draw_ids
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_win_probability,
 )
@@ -37,7 +35,6 @@ class ForwardSourceSummary:
 
     sections: str
     failures: tuple[str, ...]
-    latest_forward_draws: Mapping[str, str | None]
 
 
 class ForwardSourceError(ValueError):
@@ -438,48 +435,6 @@ def _frozen_lines(frozen: dict[str, object]) -> list[str]:
     return lines
 
 
-def _latest_forward_draws(database: Path) -> dict[str, str | None]:
-    result: dict[str, str | None] = {}
-    resolved = database.resolve(strict=True)
-    uri = f"{resolved.as_uri()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as connection:
-        connection.execute("PRAGMA query_only = ON")
-        for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"):
-            holdout, deferred = reserved_draw_ids(lottery)
-            reserved = sorted(holdout | deferred)
-            placeholders = ",".join("?" for _ in reserved)
-            exclude = (
-                f"AND CAST(draw_number AS INTEGER) NOT IN ({placeholders})" if reserved else ""
-            )
-            query = (
-                "SELECT draw_number FROM draws WHERE lottery_type = ? AND draw_date >= ? "
-                f"{exclude} ORDER BY draw_date DESC, CAST(draw_number AS INTEGER) DESC LIMIT 1"
-            )
-            values: tuple[object, ...] = (
-                lottery,
-                TAIPEI_FORWARD_START.isoformat(),
-                *reserved,
-            )
-            row = connection.execute(query, values).fetchone()
-            result[lottery] = str(row[0]) if row is not None else None
-    return result
-
-
-def _draw_line(draws: Mapping[str, str | None]) -> str:
-    labels = {
-        "BIG_LOTTO": "大樂透",
-        "DAILY_539": "今彩 539",
-        "POWER_LOTTO": "威力彩",
-    }
-    values = [
-        f"{labels[lottery]}：{draws[lottery]}"
-        if draws.get(lottery) is not None
-        else f"{labels[lottery]}：無（尚無 2026-12-24 起的可用開獎期）"
-        for lottery in labels
-    ]
-    return "- 共用開獎資料（受控私有複本；前瞻起點起各彩種最新可用期）：" + "；".join(values)
-
-
 def collect_forward_sources(
     *,
     database: Path,
@@ -498,11 +453,6 @@ def collect_forward_sources(
     environment["PYTHONPATH"] = str(worktree_root / "src")
     python = sys.executable
     failures: list[str] = []
-    latest_draws: dict[str, str | None]
-    try:
-        latest_draws = _latest_forward_draws(database)
-    except (OSError, sqlite3.Error, ValueError):
-        latest_draws = {"BIG_LOTTO": None, "DAILY_539": None, "POWER_LOTTO": None}
 
     immediate_error: str | None = None
     scoreboard: dict[str, object] | None = None
@@ -623,7 +573,5 @@ def collect_forward_sources(
         *immediate_lines,
         "",
         *frozen_lines,
-        "",
-        _draw_line(latest_draws),
     ]
-    return ForwardSourceSummary("\n".join(sections).rstrip(), tuple(failures), latest_draws)
+    return ForwardSourceSummary("\n".join(sections).rstrip(), tuple(failures))

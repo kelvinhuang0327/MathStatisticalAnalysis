@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -15,10 +14,7 @@ def test_collect_forward_sources_uses_one_database_and_keeps_sources_separate(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "draws.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
-        )
+    database.touch()
     loop_root = tmp_path / "loop"
     loop_root.mkdir()
     run_root = tmp_path / "run"
@@ -138,4 +134,3 @@ def test_collect_forward_sources_uses_one_database_and_keeps_sources_separate(
     assert "| DAILY_539 | candidate-a | 無（尚無已評估期） |" in result.sections
     assert "以上三個區塊各自統計，不可加總" in result.sections
     assert "同一期不同串流的票面可能重疊" in result.sections
-    assert "大樂透：無（尚無 2026-12-24 起的可用開獎期）" in result.sections

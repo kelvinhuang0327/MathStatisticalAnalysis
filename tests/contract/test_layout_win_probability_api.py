@@ -129,6 +129,19 @@ def test_table_has_twenty_complete_rows(lottery: str) -> None:
         )
 
 
+@pytest.mark.parametrize("lottery", ["DAILY_539", "POWER_LOTTO"])
+@pytest.mark.parametrize("ticket_count", range(21, 25))
+def test_individual_endpoint_reports_new_k21_k24_layouts(lottery: str, ticket_count: int) -> None:
+    response = client().get(PATH, params={"lottery": lottery, "ticket_count": ticket_count})
+    assert response.status_code == 200
+    body = cast(dict[str, Any], response.json())
+    assert body["best_known_probability"] is not None
+    assert body["best_known_value"] is not None
+    assert body["best_known_source"] in {"search-r5", "search-r4"}
+    assert body["ceiling_probability"] is None
+    assert body["ceiling_kind"] is None
+
+
 def test_daily_539_table_reports_r4_probability_and_ceiling() -> None:
     response = client().get(TABLE_PATH, params={"lottery": "DAILY_539"})
     assert response.status_code == 200

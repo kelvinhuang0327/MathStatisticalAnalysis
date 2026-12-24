@@ -115,6 +115,7 @@ from tools.msa_merge_lineage_terminal import (
     record_terminal_evidence_chains,
 )
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
+from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
 if __package__:
     from .msa_repair_delta import (
@@ -716,6 +717,7 @@ def _verify_takeover_selection_bounds(source: Path) -> None:
 
 def _plan_takeover(target: Path, source: Path, evidence_directory: Path) -> TakeoverBatchPlan:
     """Plan every stage run and require an exact match with the holds being removed."""
+    check_takeover_rank_loss(target, source)
     holds = tuple(sorted(_activated_holds(target, source)))
     with closing(_readonly(source)) as run_database, closing(_readonly(target)) as chains:
         run_database.execute("BEGIN")

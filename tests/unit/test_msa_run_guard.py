@@ -909,7 +909,7 @@ def test_output_root_blocks_child_when_parent_claim_already_started(
     assert not child_root.exists()
 
 
-def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_invalid(
+def test_output_root_parent_owner_blocks_existing_parent_and_nested_child(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
@@ -925,8 +925,7 @@ def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_inva
     assert parent.returncode == 0
     parent_root.mkdir()
 
-    # A is now a valid parent for A/B and is held by parent-owner. A new
-    # request for A itself is invalid because output roots must not exist.
+    # The existing parent path and a nested child both overlap the active claim.
     barrier = Barrier(3)
 
     def run_after_barrier(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -954,7 +953,8 @@ def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_inva
         parent_attempt = parent_future.result()
         child_attempt = child_future.result()
 
-    assert parent_attempt.returncode == 2
+    assert parent_attempt.returncode == 3
+    assert "DUPLICATE_RUN=" in parent_attempt.stdout
     assert child_attempt.returncode == 3
     assert not (isolate_guard_root / "parent-contender").exists()
     assert not (isolate_guard_root / "child-contender").exists()
@@ -2192,6 +2192,253 @@ def test_finish_scratch_result_requires_outcome_and_can_be_retried(
     assert json.loads(done_path.read_text(encoding="utf-8"))["outcome"] == "PARTIAL"
 
 
+def test_same_registered_identifier_wins_before_created_output_path_validation(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    output_parent = isolate_guard_root.parent / "outputs"
+    output_parent.mkdir()
+    output_root = output_parent / "claimed-output"
+    claimed = _run_guard(
+        "output-root-duplicate",
+        "--goal",
+        "output root duplicate target",
+        "--output-root",
+        str(output_root),
+        extra_env={"CODEX_THREAD_ID": "claimant", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    output_root.mkdir()
+    duplicate = _run_guard(
+        "output-root-duplicate",
+        "--goal",
+        "output root duplicate target",
+        "--output-root",
+        str(output_root),
+        "--check-only",
+        extra_env={"CODEX_THREAD_ID": "pasted-prompt", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert "不要執行 --finish" in duplicate.stdout
+    assert "must name a new, non-existent directory" not in duplicate.stderr
+    assert not (isolate_guard_root / "output-root-duplicate" / "DONE").exists()
+
+
+def test_registered_identifier_wins_before_argparse_reports_other_bad_arguments(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard("parse-priority", "--goal", "parse priority target")
+    duplicate = _run_guard(
+        "parse-priority",
+        "--goal",
+        "parse priority target",
+        "--unexpected-option",
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert "不要執行 --finish" in duplicate.stdout
+    assert "unrecognized arguments" not in duplicate.stderr
+    assert not (isolate_guard_root / "parse-priority" / "DONE").exists()
+
+
+@pytest.mark.parametrize(
+    ("owner_env", "other_env"),
+    [
+        (
+            {"CODEX_THREAD_ID": "codex-owner", "CLAUDE_CODE_SESSION_ID": ""},
+            {"CODEX_THREAD_ID": "codex-other", "CLAUDE_CODE_SESSION_ID": ""},
+        ),
+        (
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-owner"},
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-other"},
+        ),
+        (
+            {"CODEX_THREAD_ID": "codex-owner", "CLAUDE_CODE_SESSION_ID": ""},
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-other"},
+        ),
+    ],
+    ids=("codex-to-codex", "claude-to-claude", "codex-to-claude"),
+)
+def test_finish_rejects_a_different_conversation(
+    isolate_guard_root: Path,
+    owner_env: dict[str, str],
+    other_env: dict[str, str],
+) -> None:
+    claimed = _run_guard(
+        "conversation-owned", "--goal", "conversation finish authorization", extra_env=owner_env
+    )
+    rejected = _run_guard(
+        "--finish",
+        "conversation-owned",
+        "--result",
+        "947",
+        extra_env=other_env,
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 3
+    assert "DUPLICATE_RUN=" in rejected.stdout
+    assert "REGISTERED_AT=" in rejected.stdout
+    assert "OUTPUT_ROOT=UNSPECIFIED" in rejected.stdout
+    assert "不要執行 --finish" in rejected.stdout
+    assert not (isolate_guard_root / "conversation-owned" / "DONE").exists()
+
+
+def test_registration_without_conversation_id_keeps_legacy_finish_behavior(
+    isolate_guard_root: Path,
+) -> None:
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-owner", "--goal", "legacy owner finish", extra_env=no_id)
+    finished = _run_guard(
+        "--finish", "legacy-owner", "--result", "948", extra_env=no_id
+    )
+    owner = json.loads((isolate_guard_root / "legacy-owner" / "owner.json").read_text())
+    done = json.loads((isolate_guard_root / "legacy-owner" / "DONE").read_text())
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert "conversation_id" not in owner
+    assert finished.returncode == 0, finished.stderr
+    assert "LEGACY_OWNER_CONVERSATION_ID_MISSING" in finished.stdout
+    assert done["result"] == "948"
+
+
+def test_finish_without_conversation_id_cannot_close_new_registration(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard(
+        "no-id-finisher",
+        "--goal",
+        "finish identity required",
+        extra_env={"CODEX_THREAD_ID": "known-owner", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    rejected = _run_guard(
+        "--finish",
+        "no-id-finisher",
+        "--result",
+        "949",
+        extra_env={"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 3
+    assert "REGISTERED_AT=" in rejected.stdout
+    assert not (isolate_guard_root / "no-id-finisher" / "DONE").exists()
+
+
+def test_finish_for_other_requires_reason(isolate_guard_root: Path) -> None:
+    claimed = _run_guard(
+        "other-finisher",
+        "--goal",
+        "explicit other finisher",
+        extra_env={"CODEX_THREAD_ID": "owner", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    rejected = _run_guard(
+        "--finish",
+        "other-finisher",
+        "--result",
+        "950",
+        "--finish-for-other",
+        extra_env={"CODEX_THREAD_ID": "delegate", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 2
+    assert "--finish-for-other requires --reason" in rejected.stderr
+    assert not (isolate_guard_root / "other-finisher" / "DONE").exists()
+
+
+def test_claiming_conversation_finishes_and_records_one_conversation_id(
+    isolate_guard_root: Path,
+) -> None:
+    owner_env = {"CODEX_THREAD_ID": "same-conversation", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard(
+        "same-conversation", "--goal", "same conversation finish", extra_env=owner_env
+    )
+    finished = _run_guard(
+        "--finish", "same-conversation", "--result", "951", extra_env=owner_env
+    )
+    owner = json.loads((isolate_guard_root / "same-conversation" / "owner.json").read_text())
+    done = json.loads((isolate_guard_root / "same-conversation" / "DONE").read_text())
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert finished.returncode == 0, finished.stderr
+    assert owner["conversation_id"] == "codex:same-conversation"
+    assert done["conversation_id"] == "codex:same-conversation"
+    assert set(owner).isdisjoint({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"})
+
+
+def test_original_conversation_amends_wrong_done_and_preserves_previous_bytes(
+    isolate_guard_root: Path,
+) -> None:
+    owner_env = {"CODEX_THREAD_ID": "original-owner", "CLAUDE_CODE_SESSION_ID": ""}
+    other_env = {"CODEX_THREAD_ID": "other-finisher", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("amend-wrong-done", "--goal", "amend wrong done", extra_env=owner_env)
+    other_finished = _run_guard(
+        "--finish",
+        "amend-wrong-done",
+        "--result",
+        "952",
+        "--finish-for-other",
+        "--reason",
+        "confirmed cover",
+        extra_env=other_env,
+    )
+    marker = isolate_guard_root / "amend-wrong-done" / "DONE"
+    previous_bytes = marker.read_bytes()
+    owner_finished = _run_guard(
+        "--finish", "amend-wrong-done", "--result", "953", extra_env=owner_env
+    )
+    current = json.loads(marker.read_text())
+    previous_paths = list(marker.parent.glob("DONE.previous-*.json"))
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert other_finished.returncode == 0, other_finished.stderr
+    assert owner_finished.returncode == 0, owner_finished.stderr
+    assert len(previous_paths) == 1
+    assert previous_paths[0].read_bytes() == previous_bytes
+    assert current["result"] == "953"
+    assert current["conversation_id"] == "codex:original-owner"
+    assert f"AMENDED_PREVIOUS_DONE={previous_paths[0]}" in owner_finished.stdout
+
+
+def test_legacy_done_requires_amend_reason_and_archives_previous_marker(
+    isolate_guard_root: Path,
+) -> None:
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-amend", "--goal", "legacy amend target", extra_env=no_id)
+    wrong_finish = _run_guard(
+        "--finish", "legacy-amend", "--result", "954", extra_env=no_id
+    )
+    marker = isolate_guard_root / "legacy-amend" / "DONE"
+    previous_bytes = marker.read_bytes()
+    blocked_rewrite = _run_guard(
+        "--finish", "legacy-amend", "--result", "955", extra_env=no_id
+    )
+    amended = _run_guard(
+        "--finish",
+        "legacy-amend",
+        "--result",
+        "955",
+        "--amend",
+        "--reason",
+        "correct mistaken result",
+        extra_env=no_id,
+    )
+    archived = list(marker.parent.glob("DONE.previous-*.json"))
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert wrong_finish.returncode == 0, wrong_finish.stderr
+    assert "ALREADY_DONE=" in blocked_rewrite.stdout
+    assert amended.returncode == 0, amended.stderr
+    assert len(archived) == 1
+    assert archived[0].read_bytes() == previous_bytes
+    assert json.loads(marker.read_text())["result"] == "955"
+
+
 @pytest.mark.parametrize(
     ("result_target", "outcome"),
     [
@@ -2668,22 +2915,23 @@ def test_attempt_detail_keeps_the_original_failure_text(
 
     details = [record["detail"] for record in _attempt_records(tmp_path)]
     assert claimed.returncode == 0
-    assert missing_result.returncode == unknown.returncode == oversized.returncode == 2
+    assert missing_result.returncode == unknown.returncode == 2
+    assert oversized.returncode == 3
     assert duplicate.returncode == 3
     assert "--finish requires --result" in missing_result.stderr
     assert details[0] is None
     assert details[1] == "--finish requires --result"
     assert details[2] == "NOT_FOUND=nobody"
     assert details[3] == f"EXISTS={isolate_guard_root / 'detail-task'}"
-    assert isinstance(details[4], str) and len(details[4]) == 300
-    assert details[4].startswith("unrecognized arguments: --xxx")
+    assert details[4] == f"EXISTS={isolate_guard_root / 'detail-task'}"
 
 
 def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
-    claimed = _run_guard("legacy-parent", "--goal", "legacy target")
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-parent", "--goal", "legacy target", extra_env=no_id)
     legacy_done = {
         "code": "legacy-parent",
         "finished_at": os.environ["MSA_RUN_GUARD_NOW"],
@@ -2697,9 +2945,9 @@ def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
     log = tmp_path / "msa-guard-attempts" / f"{day:%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"mode": "claim", "reason": "CLAIMED"}) + "\n")
-    again = _run_guard("--finish", "legacy-parent", "--result", "916")
+    again = _run_guard("--finish", "legacy-parent", "--result", "916", extra_env=no_id)
     taken = _take_over("legacy-parent")
-    summary = _run_guard("--attempt-summary", "--days", "1")
+    summary = _run_guard("--attempt-summary", "--days", "1", extra_env=no_id)
 
     assert claimed.returncode == 0
     assert again.returncode == 0 and "ALREADY_DONE=" in again.stdout
@@ -2891,6 +3139,8 @@ def test_finish_scan_failures_keep_done_readable_and_exit_zero(
             "finish": f"finish-{failure}",
             "result": "987",
             "outcome": "COMPLETED",
+            "finish_for_other": False,
+            "amend": False,
             "reason": None,
             "next": None,
             "next_by": None,

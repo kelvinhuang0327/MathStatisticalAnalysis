@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lottolab.application.historical_success_random_baseline import (
@@ -15,6 +17,7 @@ from lottolab.application.historical_success_random_baseline import (
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowSource,
+    MultiWindowSuccessResultsUnavailableError,
     StrategySource,
     TargetOutcome,
     WindowKind,
@@ -22,6 +25,9 @@ from lottolab.application.multiwindow_success_windows import (
     analyze_multiwindow_success_windows,
     exact_binomial_upper_tail,
     source_with_default_null_contract,
+)
+from lottolab.infrastructure.persistence.multiwindow_success_windows_repositories import (
+    SQLiteMultiWindowSuccessSourceReader,
 )
 from lottolab.interfaces.api.app import create_app
 
@@ -182,3 +188,14 @@ def test_openapi_declares_both_success_window_paths_without_calling_factories() 
     paths = app.openapi()["paths"]
     assert "/api/v1/t539-historical/runs/{run_id}/success-windows" in paths
     assert "/api/v1/p638-historical/current-runs/{run_id}/success-windows" in paths
+
+
+def test_reader_fails_closed_when_selection_boundary_is_missing(tmp_path: Path) -> None:
+    reader = SQLiteMultiWindowSuccessSourceReader(
+        tmp_path / "unused.sqlite",
+        "DAILY_539",
+        selection_ends_path=tmp_path / "missing-boundaries.json",
+    )
+
+    with pytest.raises(MultiWindowSuccessResultsUnavailableError):
+        reader.load_source("TEST_RUN")

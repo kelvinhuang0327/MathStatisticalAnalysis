@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.multiwindow_success_windows import (
     MultiWindowSource,
     MultiWindowSuccessResultsUnavailableError,
@@ -19,7 +20,6 @@ from lottolab.application.multiwindow_success_windows import (
     source_with_default_null_contract,
 )
 from lottolab.application.t539_historical import t539_strategy_set_fingerprint
-from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.domain.prize_evaluation import (
     evaluate_daily_539_ticket,
     evaluate_power_lotto_ticket,
@@ -168,14 +168,29 @@ class _TargetAccumulator:
 class SQLiteMultiWindowSuccessSourceReader:
     """Read one exact T539 or P638 replay bundle without opening a write handle."""
 
-    def __init__(self, database: Path, lottery_type: str) -> None:
+    def __init__(
+        self,
+        database: Path,
+        lottery_type: str,
+        *,
+        selection_ends_path: Path | None = None,
+    ) -> None:
         if lottery_type not in {"DAILY_539", "POWER_LOTTO"}:
             raise ValueError("multi-window reader lottery_type is unsupported")
         self.database = database
         self.lottery_type = lottery_type
-        selection_key = "DAILY_539" if lottery_type == "DAILY_539" else "POWER_LOTTO"
+        self.selection_ends_path = selection_ends_path
+        self.selection_end = 0
+
+    def _load_selection_end(self) -> int:
+        selection_key = "DAILY_539" if self.lottery_type == "DAILY_539" else "POWER_LOTTO"
         try:
-            self.selection_end = int(load_selection_ends()[selection_key])
+            ends = (
+                load_selection_ends()
+                if self.selection_ends_path is None
+                else load_selection_ends(self.selection_ends_path)
+            )
+            return int(ends[selection_key])
         except (OSError, ValueError, KeyError) as exc:
             raise MultiWindowSuccessResultsUnavailableError(
                 "selection-end boundary is unavailable"
@@ -185,6 +200,7 @@ class SQLiteMultiWindowSuccessSourceReader:
         if type(run_id) is not str or not run_id:
             raise ValueError("run_id must be a non-empty string")
         try:
+            self.selection_end = self._load_selection_end()
             with _read_only_connection(self.database) as connection:
                 if self.lottery_type == "DAILY_539":
                     return self._read_t539(connection, run_id)

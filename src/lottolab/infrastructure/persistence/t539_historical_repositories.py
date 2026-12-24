@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.t539_historical import (
     T539CoverageBlockedEntry,
     T539CoverageExecutedEntry,
@@ -909,6 +910,12 @@ class SQLiteT539HistoricalQueryRepository:
         )
 
     def list_rankings(self, run_id: str) -> T539RankingPage | None:
+        try:
+            selection_end = int(load_selection_ends()["DAILY_539"])
+        except (OSError, ValueError, KeyError) as exc:
+            raise T539HistoricalResultsUnavailableError(
+                "selection-end boundary is unavailable"
+            ) from exc
         with _read_only_connection(self._database) as connection:
             if (
                 connection.execute(
@@ -923,7 +930,10 @@ class SQLiteT539HistoricalQueryRepository:
                 "ORDER BY strategy_id ASC",
                 (run_id,),
             ).fetchall()
-            candidates = [self._ranking_candidate(connection, run_id, row) for row in strategy_rows]
+            candidates = [
+                self._ranking_candidate(connection, run_id, row, selection_end)
+                for row in strategy_rows
+            ]
 
         def sort_key(candidate: _RankingCandidate) -> tuple[object, ...]:
             tier_vector = tuple(-count for _, count in candidate.prize_tier_counts)
@@ -964,20 +974,26 @@ class SQLiteT539HistoricalQueryRepository:
         return T539RankingPage(run_id=run_id, items=items)
 
     def _ranking_candidate(
-        self, connection: sqlite3.Connection, run_id: str, row: Sequence[object]
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        row: Sequence[object],
+        selection_end: int,
     ) -> _RankingCandidate:
-        strategy_id, strategy_version, native_ticket_count, eligible_target_count = row
+        strategy_id, strategy_version, native_ticket_count, _eligible_target_count = row
         ticket_count = _scalar(
             connection,
             "SELECT COUNT(*) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ?",
-            (run_id, strategy_id, strategy_version),
+            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+            "AND CAST(target_draw_id AS INTEGER) <= ?",
+            (run_id, strategy_id, strategy_version, selection_end),
         )
         hit_rows = connection.execute(
             "SELECT hits, COUNT(*) FROM prediction_scores "
             "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+            "AND CAST(target_draw_id AS INTEGER) <= ? "
             "GROUP BY hits ORDER BY hits",
-            (run_id, strategy_id, strategy_version),
+            (run_id, strategy_id, strategy_version, selection_end),
         ).fetchall()
         hit_distribution = tuple((_db_int(hits), _db_int(count)) for hits, count in hit_rows)
         winning_ticket_count = sum(
@@ -988,14 +1004,22 @@ class SQLiteT539HistoricalQueryRepository:
             connection,
             "SELECT COUNT(DISTINCT target_draw_id) FROM prediction_scores "
             f"WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            f"AND hits IN ({placeholders})",
-            (run_id, strategy_id, strategy_version, *_WINNING_HIT_VALUES),
+            f"AND CAST(target_draw_id AS INTEGER) <= ? AND hits IN ({placeholders})",
+            (run_id, strategy_id, strategy_version, selection_end, *_WINNING_HIT_VALUES),
+        )
+        eligible_target_count = _scalar(
+            connection,
+            "SELECT COUNT(*) FROM target_completion WHERE run_id = ? "
+            "AND strategy_id = ? AND strategy_version = ? AND status = 'SUCCESS' "
+            "AND CAST(target_draw_id AS INTEGER) <= ?",
+            (run_id, strategy_id, strategy_version, selection_end),
         )
         prize_tier_counts = _prize_tier_counts(hit_distribution)
         dates = connection.execute(
             "SELECT MIN(target_draw_date), MAX(target_draw_date) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ?",
-            (run_id, strategy_id, strategy_version),
+            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+            "AND CAST(target_draw_id AS INTEGER) <= ?",
+            (run_id, strategy_id, strategy_version, selection_end),
         ).fetchone()
         eligible_target_count_int = _db_int(eligible_target_count)
         winning_target_rate = (

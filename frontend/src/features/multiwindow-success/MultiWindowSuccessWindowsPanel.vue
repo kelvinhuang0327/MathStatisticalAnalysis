@@ -211,6 +211,9 @@ onBeforeUnmount(() => {
         API query: SUCCESS_WITH_DATA · {{ result.lottery_type }} · {{ result.rows.length }} rows ·
         evidence {{ result.evidence_status }} · run status {{ result.status }}
       </p>
+      <p class="panel__note" data-testid="multi-window-selection-end">
+        Statistics include draws through {{ result.selection_end_draw_id }}.
+      </p>
       <dl class="source-facts" aria-label="Multi-window source identity">
         <div><dt>Event</dt><dd>{{ sourceValue(result.event) }}</dd></div>
         <div><dt>Source SHA-256</dt><dd><code>{{ sourceValue(result.source_sha256) }}</code></dd></div>

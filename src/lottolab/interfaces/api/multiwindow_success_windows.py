@@ -10,6 +10,7 @@ from fastapi import APIRouter, Path
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowAnalysis,
@@ -227,6 +228,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     strategy_set_fingerprint: str
     status: str
     draw_count: int
+    selection_end_draw_id: str = ""
     event: str
     evidence_status: str
     research_only: bool
@@ -333,9 +335,12 @@ def _query(
         source = source_reader_factory().load_source(run_id)
         if source is None:
             return _json_error(404, not_found_code, "The requested replay run was not found.")
-        return MultiWindowSuccessWindowsResponse.from_value(
+        selection_key = "DAILY_539" if source.lottery_type == "DAILY_539" else "POWER_LOTTO"
+        selection_end = load_selection_ends()[selection_key]
+        response = MultiWindowSuccessWindowsResponse.from_value(
             analyze_multiwindow_success_windows(source)
         )
+        return response.model_copy(update={"selection_end_draw_id": selection_end})
     except (MultiWindowSuccessQueryError, ValueError):
         return _json_error(503, unavailable_code, unavailable_message)
 

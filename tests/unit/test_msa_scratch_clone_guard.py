@@ -2530,8 +2530,10 @@ def test_release_after_a_device_change_uses_the_real_creation_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = _release_case(tmp_path, monkeypatch)
+    birth_time = guard._birth_time(case.lock.stat())  # pyright: ignore[reportPrivateUsage]
+    assert birth_time is not None
     record = json.loads(case.holder.read_text(encoding="utf-8"))
-    assert record["writer_lock_birthtime"] == case.lock.stat().st_birthtime
+    assert record["writer_lock_birthtime"] == birth_time
     _edit_record(case, _renumber_device)
     _edit_record(case, _as_old_record)
 

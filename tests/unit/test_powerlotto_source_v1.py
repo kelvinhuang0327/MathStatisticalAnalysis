@@ -133,3 +133,47 @@ def test_zone_balance_five_source_spec_preserves_native_ticket_order() -> None:
     assert len(after) == 5
     assert after[0] == after[4]
     assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_asm_source_spec_retains_three_valid_power_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import ASM_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    original = WAVE5_STRATEGY_BY_ID["power_biglotto_asm_3bet"]
+    after = ASM_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert ASM_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert len(after) == 3
+    assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_two_bet_source_specs_preserve_complete_ticket_boundaries() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import (
+        TWO_BET_OPTIMIZER_SOURCE_V1,
+    )
+    from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    for spec, original_id in (
+        (TWO_BET_OPTIMIZER_SOURCE_V1, "power_biglotto_two_bet_optimizer_2bet"),
+    ):
+        original = WAVE4_STRATEGY_BY_ID[original_id]
+        after = spec.predict_tickets(history, LotteryType.POWER_LOTTO)
+        assert spec.strategy_id == original.strategy_id + "__source_v1"
+        assert len(after) == 2
+        assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)

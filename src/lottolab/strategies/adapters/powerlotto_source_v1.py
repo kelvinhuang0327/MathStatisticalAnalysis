@@ -15,9 +15,11 @@ from lottolab.strategies.adapters.powerlotto_biglotto_core import (
     deviation_ticket,
     frequency_ticket,
     hot_cold_mix_ticket,
+    kill_numbers,
     markov_ticket,
     statistical_ticket,
     ticket,
+    weighted_candidates,
 )
 from lottolab.strategies.adapters.powerlotto_wave1 import (
     P638FirstZoneTicketSet,
@@ -277,3 +279,60 @@ ZONE_BALANCE_FIVE_SOURCE_V1 = P638StrategySpec(
     ),
     _predictor=_zone_balance_five_source_v1,
 )
+
+
+def _asm_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(history), 2.0),
+            (source_markov_ticket(history), 1.5),
+            (statistical_ticket(history), 1.0),
+        ),
+        limit=18,
+        excluded=kill_numbers(history, 10),
+    )
+    return tuple(
+        ticket([candidates[index] for index in indices])
+        for indices in ((0, 1, 2, 3, 4, 5), (0, 1, 6, 7, 8, 9), (2, 3, 4, 10, 11, 12))
+    )
+
+
+ASM_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_asm_3bet__source_v1",
+    strategy_version="v1-source-order-p638",
+    native_ticket_count=3,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source-order correction for ASM; existing product statistical settings "
+        "are retained and can differ from the donor. Not registered pending acceptance."
+    ),
+    _predictor=_asm_source_v1,
+)
+
+
+def _two_bet_optimizer_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    source_history = tuple(reversed(history))
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(source_history), 2.0),
+            (source_markov_ticket(source_history), 1.5),
+            (statistical_ticket(source_history), 1.0),
+        ),
+        limit=12,
+    )
+    return (ticket(candidates[:PICK_COUNT]), ticket(candidates[3 : 3 + PICK_COUNT]))
+
+
+TWO_BET_OPTIMIZER_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_two_bet_optimizer_2bet__source_v1",
+    strategy_version="v1-source-order-p638", native_ticket_count=2, min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source prediction-call history-order correction; the donor backtest "
+        "uses a different order. Existing statistical settings retained. "
+        "Not registered pending acceptance."
+    ),
+    _predictor=_two_bet_optimizer_source_v1,
+)
+

@@ -52,3 +52,43 @@ def test_tme_source_spec_corrects_markov_and_preserves_other_tickets() -> None:
     assert (after[0], after[1], after[3]) == (before[0], before[1], before[3])
     assert after[2][0] == source_markov_ticket(history)
     assert len(after) == 4
+
+
+def test_source_zone_balance_uses_three_zones_for_38_number_pool() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import source_zone_balance_ticket
+
+    history = tuple(
+        _row(
+            str(99000032 + index) if index < 35 else str(104000001 + index - 35),
+            "2010-01-01" if index < 35 else "2015-01-01",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(70)
+    )
+
+    # Fixture from the donor's original zone_balance_predict at 1..38.
+    assert source_zone_balance_ticket(history) == (24, 26, 27, 28, 29, 30)
+
+
+def test_variant_source_spec_preserves_tickets_and_corrects_zone() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import (
+        VARIANT_HISTORY_SOURCE_V1,
+        source_zone_balance_ticket,
+    )
+    from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            str(99000032 + index) if index < 35 else str(104000001 + index - 35),
+            "2010-01-01" if index < 35 else "2015-01-01",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(70)
+    )
+    original = WAVE4_STRATEGY_BY_ID["power_biglotto_variant_history_11bet"]
+    before = original.predict_tickets(history, LotteryType.POWER_LOTTO)
+    after = VARIANT_HISTORY_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert VARIANT_HISTORY_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert after[:10] == before[:10]
+    assert after[10][0] == source_zone_balance_ticket(history[-100:])

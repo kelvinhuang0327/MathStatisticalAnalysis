@@ -33,7 +33,7 @@ function getCellTitle(row: BestReplayMatrixRow, count: TicketCount): string {
       : cell.sourceAsOfDate
         ? ` · as of ${cell.sourceAsOfDate}`
         : ''
-    return `${row.strategyLabel} · ${row.game} · ${dimension} ${count} · ${cell.horizon} · ${source} · ${sourceIdentity}${sourceTime} · source rank ${cell.rank ?? 'unavailable'} · rate ${rateStatus} (Delta: ${cell.baselineDeltaFormatted})`
+    return `${row.strategyLabel} · ${row.game} · ${dimension} ${count} · ${cell.horizon} · ${source} · ${sourceIdentity}${sourceTime} · same-count rank ${cell.rank ?? 'unavailable'} · rate ${rateStatus} (Delta: ${cell.baselineDeltaFormatted})`
   }
   return `${row.strategyLabel} · ${row.game} · ${dimension} ${count}: no source record`
 }
@@ -51,7 +51,7 @@ function getCellTitle(row: BestReplayMatrixRow, count: TicketCount): string {
         <span>Evidence Unavailable (Explicitly Distinct from Zero)</span>
       </div>
       <p class="matrix-scope-note">
-        Each game and ticket or prefix count is a separate source-defined scope. Source rank and rate are shown per cell; shading does not compare rates across columns.
+        Each game and ticket or prefix count is a separate scope. Same-count rank and rate are shown per cell; shading does not compare rates across columns.
       </p>
     </div>
 
@@ -104,7 +104,7 @@ function getCellTitle(row: BestReplayMatrixRow, count: TicketCount): string {
             >
               <template v-if="row.cells[count]?.isAvailable">
                 <span class="cell-rate">{{ row.cells[count]?.hitRateFormatted }}</span>
-                <small class="cell-rank">Source #{{ row.cells[count]?.rank ?? 'Unavailable' }}</small>
+                <small class="cell-rank">Same-count #{{ row.cells[count]?.rank ?? 'Unavailable' }}</small>
                 <small
                   v-if="row.cells[count]?.baselineDeltaFormatted !== 'Unavailable'"
                   class="cell-delta"
@@ -119,7 +119,7 @@ function getCellTitle(row: BestReplayMatrixRow, count: TicketCount): string {
               <template v-else>
                 <span class="cell-unavailable" aria-label="Evidence Unavailable">—</span>
                 <small v-if="row.cells[count]?.rank !== null && row.cells[count]?.rank !== undefined" class="cell-rank">
-                  Source #{{ row.cells[count]?.rank }} · Rate unavailable
+                  Same-count #{{ row.cells[count]?.rank }} · Rate unavailable
                 </small>
               </template>
             </td>

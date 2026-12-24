@@ -47,6 +47,7 @@ m._registered_backfill_database = lambda: target
 m.verify_registry = lambda _: SimpleNamespace(status="OK", registry_sha256="same")
 m.require_project_database_write_ready = lambda _: None
 m._resolve_stage_source = lambda source: source
+m._MERGE_TABLES = ("sample",)
 m._stage_info = lambda *args: (
     {"task_id":"test", "store_commit":"x", "table_rows":{}, "strategies":[]},
     m.source_database_hash(source), m._sha256(root / "MERGE_PENDING.json"))
@@ -54,14 +55,13 @@ m._verify_store_commit = lambda _: None
 m._check_target = lambda *args, **kwargs: None
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
-    with sqlite3.connect(target) as connection:
-        connection.execute("PRAGMA cache_size=10")
-        connection.execute("BEGIN IMMEDIATE")
-        for _ in range(200):
-            connection.execute("INSERT INTO sample VALUES (?)", ("x" * 4096,))
-        (root / "writing").write_text("ready")
-        while True: time.sleep(1)
-m.import_stage_database = interrupted_write
+    connection = args[5]
+    connection.execute("PRAGMA cache_size=10")
+    for _ in range(200):
+        connection.execute("INSERT INTO sample VALUES (?)", ("x" * 4096,))
+    (root / "writing").write_text("ready")
+    while True: time.sleep(1)
+m._import_stage_from_snapshot = interrupted_write
 raise SystemExit(m.main(["--source", str(source)]))
 '''
     process = subprocess.Popen(

@@ -178,7 +178,9 @@ def test_post_merge_integrity_rejects_foreign_key_violation(tmp_path: Path) -> N
         msa_merge._verify_target_integrity(target)
 
 
-def test_post_merge_integrity_runs_integrity_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_post_merge_integrity_runs_integrity_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target = tmp_path / "target.sqlite3"
     _db(target, ((1, "ok"),))
     executed: list[str] = []
@@ -195,11 +197,10 @@ def test_post_merge_integrity_runs_integrity_check(tmp_path: Path, monkeypatch: 
         def close(self) -> None:
             self.connection.close()
 
-    monkeypatch.setattr(
-        msa_merge,
-        "_readonly",
-        lambda path: RecordingConnection(original_readonly(path)),
-    )
+    def recording_readonly(path: Path) -> RecordingConnection:
+        return RecordingConnection(original_readonly(path))
+
+    monkeypatch.setattr(msa_merge, "_readonly", recording_readonly)
 
     msa_merge._verify_target_integrity(target)
 

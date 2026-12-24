@@ -19,6 +19,7 @@ from lottolab.application.multiwindow_success_windows import (
     source_with_default_null_contract,
 )
 from lottolab.application.t539_historical import t539_strategy_set_fingerprint
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.domain.prize_evaluation import (
     evaluate_daily_539_ticket,
     evaluate_power_lotto_ticket,
@@ -172,6 +173,13 @@ class SQLiteMultiWindowSuccessSourceReader:
             raise ValueError("multi-window reader lottery_type is unsupported")
         self.database = database
         self.lottery_type = lottery_type
+        selection_key = "DAILY_539" if lottery_type == "DAILY_539" else "POWER_LOTTO"
+        try:
+            self.selection_end = int(load_selection_ends()[selection_key])
+        except (OSError, ValueError, KeyError) as exc:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "selection-end boundary is unavailable"
+            ) from exc
 
     def load_source(self, run_id: str) -> MultiWindowSource | None:
         if type(run_id) is not str or not run_id:
@@ -237,9 +245,11 @@ class SQLiteMultiWindowSuccessSourceReader:
         as_of_date = _text(metadata[6], "T539 as_of_date")
         draw_count = _count(
             connection,
-            "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
+            "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ? "
+            "AND CAST(draw_id AS INTEGER) <= ?",
             as_of_date,
             t539_run_draw_boundary(connection, run_id),
+            self.selection_end,
         )
         observations = self._read_t539_observations(connection, run_id, strategy_metadata)
         strategies = tuple(
@@ -385,9 +395,10 @@ class SQLiteMultiWindowSuccessSourceReader:
             JOIN source_draws sd ON sd.draw_id = pt.target_draw_id
             LEFT JOIN source_draws cd ON cd.draw_id = pt.cutoff_draw_id
             WHERE pt.run_id = ? AND tc.status = 'SUCCESS'
+              AND CAST(pt.target_draw_id AS INTEGER) <= ?
             ORDER BY pt.strategy_id, pt.strategy_version, sd.draw_order, pt.ticket_position
             """,
-            (run_id,),
+            (run_id, self.selection_end),
         )
         for row in rows:
             identity = (_text(row[0], "T539 strategy_id"), _text(row[1], "T539 strategy_version"))
@@ -477,7 +488,17 @@ class SQLiteMultiWindowSuccessSourceReader:
         finish_target()
         for meta in strategy_metadata:
             key = (meta.strategy_id, meta.strategy_version)
-            if len(result[key]) != meta.processed_target_count:
+            expected = _count(
+                connection,
+                "SELECT COUNT(*) FROM target_completion WHERE run_id = ? "
+                "AND strategy_id = ? AND strategy_version = ? AND status = 'SUCCESS' "
+                "AND CAST(target_draw_id AS INTEGER) <= ?",
+                run_id,
+                meta.strategy_id,
+                meta.strategy_version,
+                self.selection_end,
+            )
+            if len(result[key]) != expected:
                 raise MultiWindowSuccessResultsUnavailableError(
                     "T539 replay target count disagrees with the coverage ledger"
                 )
@@ -638,10 +659,10 @@ class SQLiteMultiWindowSuccessSourceReader:
         rows = connection.execute(
             """
             SELECT draw_number, draw_date, main_numbers_json, second_number
-            FROM draws WHERE run_id = ?
+            FROM draws WHERE run_id = ? AND CAST(draw_number AS INTEGER) <= ?
             ORDER BY draw_date, CAST(draw_number AS INTEGER)
             """,
-            (run_id,),
+            (run_id, self.selection_end),
         ).fetchall()
         draws: dict[str, tuple[str, int, tuple[int, ...], int]] = {}
         for order, row in enumerate(rows):
@@ -732,10 +753,11 @@ class SQLiteMultiWindowSuccessSourceReader:
              AND s.ticket_position = t.ticket_position
             JOIN draws d ON d.run_id = st.run_id AND d.draw_number = st.target_draw_number
             WHERE st.run_id = ? AND st.status = 'COMPLETE'
+              AND CAST(st.target_draw_number AS INTEGER) <= ?
             ORDER BY st.strategy_id, st.strategy_version, d.draw_date,
                      CAST(st.target_draw_number AS INTEGER), t.ticket_position
             """,
-            (run_id,),
+            (run_id, self.selection_end),
         )
         for row in rows:
             identity = (_text(row[0], "P638 strategy_id"), _text(row[1], "P638 strategy_version"))
@@ -835,9 +857,10 @@ class SQLiteMultiWindowSuccessSourceReader:
                 SELECT strategy_id, strategy_version, COUNT(*)
                 FROM strategy_targets
                 WHERE run_id = ? AND status = 'COMPLETE'
+                  AND CAST(target_draw_number AS INTEGER) <= ?
                 GROUP BY strategy_id, strategy_version
                 """,
-                (run_id,),
+                (run_id, self.selection_end),
             ).fetchall()
         }
         for key in metadata_by_identity:

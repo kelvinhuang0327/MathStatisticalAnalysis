@@ -551,6 +551,10 @@
     {
       "path": "docs/research/t539-k11-k20-certificate.json",
       "category": "NEEDS_MANUAL_REVIEW"
+    },
+    {
+      "path": "docs/research/t539-k11-k20-layout-search-r4.json",
+      "category": "NEEDS_MANUAL_REVIEW"
     }
   ]
 }

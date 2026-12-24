@@ -323,6 +323,16 @@ def test_local_runtime_policy_does_not_import_infrastructure() -> None:
     assert not any(module.startswith("lottolab.infrastructure") for module in imports)
 
 
+def test_v5_forecast_portfolio_is_not_imported_by_native_replay_sources() -> None:
+    protected_sources = (
+        SRC / "application" / "native_replay_inventory.py",
+        SRC / "application" / "biglotto_ledger_layout_variants.py",
+    )
+    for path in protected_sources:
+        imports = imported_modules(path)
+        assert "lottolab.application.b649_sealed_geometry_portfolio_v5" not in imports
+
+
 def test_domain_has_no_database_api_or_frontend_dependency() -> None:
     forbidden = {"sqlite3", "fastapi", "pydantic"}
     for path in (SRC / "domain").rglob("*.py"):

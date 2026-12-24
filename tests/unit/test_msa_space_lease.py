@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
@@ -20,6 +21,10 @@ def isolated_root(
     request: pytest.FixtureRequest,
 ) -> None:
     monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(tmp_path))
+    guard_scratch = tmp_path.parent / f"{tmp_path.name}-guard-scratch"
+    guard_scratch.mkdir()
+    monkeypatch.setattr(lease, "DEFAULT_ROOT", guard_scratch / "space-leases")
+    request.addfinalizer(lambda: shutil.rmtree(guard_scratch, ignore_errors=True))
     allowed_root = tmp_path.parent / f"{tmp_path.name}-allowed-paths"
     scratch_root = allowed_root / "scratch"
     worktree_root = allowed_root / "worktrees"
@@ -81,6 +86,35 @@ def write_lease(
         encoding="utf-8",
     )
     return path
+
+
+@pytest.fixture
+def guard_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    scratch_root = tmp_path / "run-guard-scratch"
+    scratch_root.mkdir()
+    monkeypatch.setattr(lease, "DEFAULT_ROOT", scratch_root / "space-leases")
+    root = scratch_root / "run-guard-20260101"
+    root.mkdir()
+    return root
+
+
+def write_guard_claim(
+    root: Path,
+    code: str,
+    created_at: dt.datetime,
+    *,
+    output_root: Path | None = None,
+    branch: str | None = None,
+) -> Path:
+    claim = root / code
+    claim.mkdir()
+    owner: dict[str, object] = {"code": code, "created_at": created_at.isoformat()}
+    if output_root is not None:
+        owner["output_root_path"] = str(output_root)
+    if branch is not None:
+        owner["branch"] = branch
+    (claim / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    return claim
 
 
 def file_snapshot(root: Path) -> dict[str, bytes]:
@@ -1324,3 +1358,309 @@ def test_audit_expired_only_json_roundtrip_is_read_only(
     assert records[0]["paths_status"] == "PATHS_UNSPECIFIED"
     assert records[0]["verdict"] == "EXPIRED_NO_TRACKED_PATHS_MANUAL_CHECK"
     assert file_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "recent-output",
+        "recent-check",
+        "worktree-only",
+        "long-compute",
+        "bad-claim",
+        "missing-claim",
+    ],
+)
+def test_uncertain_or_recent_task_activity_stays_counted(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    evidence: str,
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    code = "task"
+    lease_pid = os.getpid() if evidence == "long-compute" else None
+    lease_path = write_lease(tmp_path, code, pid=lease_pid)
+    lease_bytes = lease_path.read_bytes()
+
+    if evidence == "recent-output":
+        output_root = guard_root.parent / "outputs"
+        output_root.mkdir()
+        output = output_root / "result.bin"
+        output.write_bytes(b"output")
+        os.utime(output, (now.timestamp() - 60, now.timestamp() - 60))
+        write_guard_claim(
+            guard_root,
+            code,
+            now - dt.timedelta(hours=1),
+            output_root=output_root,
+        )
+    elif evidence == "recent-check":
+        write_guard_claim(guard_root, code, now - dt.timedelta(hours=1))
+        monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+        assert check(code) == 0
+        capsys.readouterr()
+    elif evidence == "worktree-only":
+        write_guard_claim(guard_root, code, now - dt.timedelta(hours=1), branch="feature")
+
+        def recent_worktree(branch: str, now_epoch: float, *, for_record: bool = False) -> float:
+            assert branch == "feature" and now_epoch == now.timestamp() and not for_record
+            return now.timestamp() - 60
+
+        monkeypatch.setattr(lease.msa_run_guard, "_worktree_activity", recent_worktree)
+    elif evidence == "bad-claim":
+        claim = write_guard_claim(guard_root, code, now - dt.timedelta(hours=1))
+        (claim / "owner.json").write_text("{", encoding="utf-8")
+    elif evidence != "missing-claim":
+        write_guard_claim(guard_root, code, now - dt.timedelta(hours=1))
+
+    states = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(lease_path)], now, tmp_path  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert states[0][1].counted is True
+    assert lease_path.read_bytes() == lease_bytes
+
+
+def test_done_and_continued_task_leases_stop_counting_immediately(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    done_path = write_lease(tmp_path, "done")
+    continued_path = write_lease(tmp_path, "continued")
+    done_claim = write_guard_claim(guard_root, "done", now - dt.timedelta(hours=1))
+    (done_claim / "DONE").write_text("{}\n", encoding="utf-8")
+    write_guard_claim(guard_root, "continued", now - dt.timedelta(hours=1))
+    continuation = guard_root / "continued-task"
+    continuation.mkdir()
+    (continuation / "owner.json").write_text(
+        json.dumps({"code": "new-task", "continued_from": "continued"}), encoding="utf-8"
+    )
+
+    states = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(done_path), lease._read_lease(continued_path)],  # pyright: ignore[reportPrivateUsage]
+        now,
+        tmp_path,
+        now - dt.timedelta(minutes=2),
+    )
+
+    assert [participation.basis for _, participation in states] == ["DONE", "CONTINUED"]
+    assert all(not participation.counted for _, participation in states)
+
+
+def test_idle_timeout_boundary_uses_injected_clock(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    created = dt.datetime(2026, 1, 1, 0, 0, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "idle-boundary")
+    write_guard_claim(guard_root, "idle-boundary", created)
+
+    before = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(lease_path)],  # pyright: ignore[reportPrivateUsage]
+        created + dt.timedelta(minutes=29, seconds=59),
+        tmp_path,
+    )[0][1]
+    after = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(lease_path)],  # pyright: ignore[reportPrivateUsage]
+        created + dt.timedelta(minutes=30, seconds=1),
+        tmp_path,
+    )[0][1]
+
+    assert before.counted is True and before.basis == "RECENT_RUN_ACTIVITY"
+    assert after.counted is False and after.basis == "IDLE_TIMEOUT_30M"
+
+
+def test_recent_wake_keeps_old_task_reservation_until_idle_window_passes(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    created = dt.datetime(2025, 12, 31, 23, 39, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 1, 1, 0, 37, 47, tzinfo=lease.TAIPEI)
+    before_wake_window = dt.datetime(2026, 1, 1, 0, 40, tzinfo=lease.TAIPEI)
+    after_wake_window = dt.datetime(2026, 1, 1, 1, 8, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-reservation")
+    write_guard_claim(guard_root, "sleep-reservation", created)
+    record = [lease._read_lease(lease_path)]  # pyright: ignore[reportPrivateUsage]
+
+    old_version = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, before_wake_window, tmp_path
+    )[0][1]
+    after_wake = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, before_wake_window, tmp_path, wake_time
+    )[0][1]
+    after_idle_window = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        record, after_wake_window, tmp_path, wake_time
+    )[0][1]
+
+    assert old_version.counted is False and old_version.basis == "IDLE_TIMEOUT_30M"
+    assert after_wake.counted is True and after_wake.basis == "RECENT_RUN_ACTIVITY"
+    assert after_idle_window.counted is False and after_idle_window.basis == "IDLE_TIMEOUT_30M"
+
+
+def test_recent_wake_applies_to_old_check_activity(tmp_path: Path, guard_root: Path) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 1, 1, 0, 27, 47, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-check")
+    write_guard_claim(guard_root, "sleep-check", now - dt.timedelta(hours=1))
+    lease._write_check_activity(  # pyright: ignore[reportPrivateUsage]
+        tmp_path, "sleep-check", now - dt.timedelta(hours=1)
+    )
+
+    state = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        [lease._read_lease(lease_path)], now, tmp_path, wake_time  # pyright: ignore[reportPrivateUsage]
+    )[0][1]
+
+    assert state.counted is True and state.basis == "RECENT_CHECK"
+
+
+@pytest.mark.parametrize(
+    "scenario", ["zero", "future", "read-failure", "timeout", "non-macos"]
+)
+def test_unavailable_wake_keeps_lease_status_output_and_exit_code(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    scenario: str,
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "sleep-no-wake")
+    claim_path = write_guard_claim(
+        guard_root, "sleep-no-wake", now - dt.timedelta(minutes=61)
+    )
+    monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+    monkeypatch.setattr(
+        lease.msa_run_guard.sys,
+        "platform",
+        "linux" if scenario == "non-macos" else "darwin",
+    )
+    stdout = {
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(lease.msa_run_guard.subprocess, "run", fake_run)
+    result = lease.main(["status"])
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert captured.out == (
+        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        f"IGNORED sleep-no-wake basis=IDLE_TIMEOUT_30M evidence={claim_path}\n"
+    )
+    assert captured.err == ""
+    assert lease_path.exists()
+
+
+def test_check_reads_wake_time_once_even_when_it_rechecks_leases(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = dt.datetime(2026, 12, 23, 19, 40, tzinfo=lease.TAIPEI)
+    wake_time = dt.datetime(2026, 12, 23, 19, 37, 47, tzinfo=lease.TAIPEI)
+    lease_path = write_lease(tmp_path, "single-wake-read")
+    write_guard_claim(guard_root, "single-wake-read", now - dt.timedelta(hours=1))
+    monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+    calls: list[dt.datetime] = []
+
+    def read_wake_time(current: dt.datetime) -> dt.datetime:
+        calls.append(current)
+        return wake_time
+
+    monkeypatch.setattr(lease.msa_run_guard, "_recent_wake_time", read_wake_time)
+
+    result = check("single-wake-read")
+
+    assert result == 0
+    assert calls == [now]
+    assert lease_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("available_gib", "other_need", "expected_rc"), [(10, None, 0), (10, 6, 5)]
+)
+def test_idle_lease_check_reactivates_and_checks_capacity(
+    tmp_path: Path,
+    guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    available_gib: int,
+    other_need: int | None,
+    expected_rc: int,
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    monkeypatch.setattr(lease, "_now_taipei", lambda: now)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: available_gib * lease.GIB)
+    target_path = write_lease(tmp_path, "returned", 6 if other_need is not None else 3)
+    original_lease_bytes = target_path.read_bytes()
+    write_guard_claim(guard_root, "returned", now - dt.timedelta(hours=1))
+    if other_need is not None:
+        write_lease(tmp_path, "other-heavy", other_need)
+
+    assert check("returned") == expected_rc
+    output = capsys.readouterr().out
+    assert "REACTIVATED returned basis=RECENT_CHECK" in output
+    if expected_rc == 0:
+        assert "REACTIVATION_BLOCKED" not in output
+    else:
+        assert "REACTIVATION_BLOCKED code=returned reason=INSUFFICIENT_SPACE" in output
+
+    assert target_path.exists()
+    assert target_path.read_bytes() == original_lease_bytes
+    states = lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+        lease._read_leases(tmp_path), now, tmp_path  # pyright: ignore[reportPrivateUsage]
+    )
+    returned = next(participation for item, participation in states if item["code"] == "returned")
+    assert returned.counted and returned.basis == "RECENT_CHECK"
+
+
+def test_two_process_acquisitions_contend_for_last_heavy_slot_twenty_times(
+    tmp_path: Path,
+) -> None:
+    child_code = (
+        "import os; from pathlib import Path; from tools import msa_space_lease as lease; "
+        "lease.DEFAULT_ROOT = Path(os.environ['MSA_SPACE_LEASE_ROOT']) / 'guard' / 'space-leases'; "
+        "lease._read_available_bytes = lambda: 10 * lease.GIB; "
+        "raise SystemExit(lease.main(['acquire', '--code', CODE, '--need-gib', '3']))"
+    )
+    for attempt in range(20):
+        root = tmp_path / f"race-{attempt}"
+        root.mkdir()
+        write_lease(root, "existing-heavy", 3)
+        environment = os.environ.copy()
+        environment["MSA_SPACE_LEASE_ROOT"] = str(root)
+
+        def acquire_process(
+            index: int,
+            attempt: int = attempt,
+            environment: dict[str, str] = environment,
+        ) -> subprocess.CompletedProcess[str]:
+            code = f"race-{attempt}-{index}"
+            source = child_code.replace("CODE", repr(code))
+            return subprocess.run(
+                [sys.executable, "-B", "-c", source],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(acquire_process, (1, 2)))
+
+        assert sorted(result.returncode for result in results) == [0, 4]

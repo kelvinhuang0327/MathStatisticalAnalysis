@@ -8,8 +8,9 @@ For each lottery and ticket count this reports two exact numbers:
   upper bound from the research certificates.
 
 The gap between them is the most a better layout could still add. Big Lotto
-optima are proven for 1-10 tickets and bounded for 11-34; 539 optima are
-proven for 1-10 and bounded for 11-17; Power Lotto optima are proven for 1-9
+optima are proven for 1-10 tickets and bounded for 11-34 (11-20 by the
+overlap linear program, the rest by the chained bounds); 539 optima are
+proven for 1-10 and bounded for 11-18; Power Lotto optima are proven for 1-9
 and bounded for 10-15. Outside those ranges no bound below 100% is known, so
 there is no ceiling. Nothing here reads draw history or predicts numbers.
 """
@@ -23,8 +24,8 @@ from math import comb
 from typing import Final, Literal
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
-from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
+from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_chained_upper_bounds_r1 import (
     chained_bounds as big_lotto_chained_bounds,
 )
@@ -34,6 +35,9 @@ from lottolab.research.b649_k1_k8_global_optimality import (
     OFFICIAL_ANY_PRIZE_SINGLE_OUTCOMES,
 )
 from lottolab.research.b649_k11_upper_bound_r1 import K10_OPTIMUM_OUTCOMES
+from lottolab.research.biglotto_overlap_lp_upper_bounds_r1 import (
+    CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_BOUND_OUTCOMES,
+)
 from lottolab.research.other_lottery_bounds_r1 import (
     POWER,
     T539,
@@ -70,14 +74,17 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 9): (POWER_K9_OPTIMUM, "PROVEN_OPTIMUM"),
-    # t539-k11-k20-certificate.json; K18-K20 only have the trivial bound of 1.
-    ("DAILY_539", 11): (Fraction(514799, 575757), "UPPER_BOUND"),
-    ("DAILY_539", 12): (Fraction(186572, 191919), "UPPER_BOUND"),
-    ("DAILY_539", 13): (Fraction(572710, 575757), "UPPER_BOUND"),
-    ("DAILY_539", 14): (Fraction(14738, 14763), "UPPER_BOUND"),
-    ("DAILY_539", 15): (Fraction(44272, 44289), "UPPER_BOUND"),
-    ("DAILY_539", 16): (Fraction(575711, 575757), "UPPER_BOUND"),
-    ("DAILY_539", 17): (Fraction(575756, 575757), "UPPER_BOUND"),
+    # K19-K20 only have the trivial bound of 1; see the 539 ceiling certificate.
+    ("DAILY_539", 11): (Fraction(501379, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 12): (Fraction(74245, 82251), "UPPER_BOUND"),
+    ("DAILY_539", 13): (Fraction(41234, 44289), "UPPER_BOUND"),
+    ("DAILY_539", 14): (Fraction(61059, 63973), "UPPER_BOUND"),
+    ("DAILY_539", 15): (Fraction(558305, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 16): (Fraction(62926, 63973), "UPPER_BOUND"),
+    ("DAILY_539", 17): (Fraction(573635, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 18): (Fraction(575756, 575757), "UPPER_BOUND"),
+    ("DAILY_539", 19): (Fraction(1), "UPPER_BOUND"),
+    ("DAILY_539", 20): (Fraction(1), "UPPER_BOUND"),
     # p638-k10-k15-zone-ceilings-r1.json; K16-K20 only have the trivial bound of 1.
     ("POWER_LOTTO", 10): (Fraction(169545, 193732), "UPPER_BOUND"),
     ("POWER_LOTTO", 11): (Fraction(6665117, 7361816), "UPPER_BOUND"),
@@ -125,9 +132,16 @@ def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
 
 @cache
 def _big_lotto_upper_bounds() -> dict[int, Fraction]:
-    return {
-        step.ticket_count: Fraction(step.bound_outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+    """The chained bounds, lowered for 11-20 tickets by the overlap LP certificate."""
+    outcomes = {
+        step.ticket_count: step.bound_outcomes
         for step in big_lotto_chained_bounds(last_useful_ticket_count())
+    }
+    for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
+        outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+    return {
+        ticket_count: Fraction(bound, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+        for ticket_count, bound in outcomes.items()
     }
 
 
@@ -163,7 +177,7 @@ def _best_known(lottery: LayoutLottery, ticket_count: int) -> tuple[Fraction | N
     if lottery == "BIG_LOTTO":
         choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
         return (None, None) if choice is None else (choice.probability, choice.source)
-    finder = best_known_t539 if lottery == "DAILY_539" else current_best_power
+    finder = current_best_t539 if lottery == "DAILY_539" else current_best_power
     found = finder(ticket_count)
     return (None, None) if found is None else (found.probability, found.source)
 

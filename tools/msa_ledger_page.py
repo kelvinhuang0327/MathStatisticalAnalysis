@@ -438,21 +438,68 @@ def _linked_pr(
     task: JsonObject,
     *,
     prs: list[JsonObject] | None,
-) -> tuple[JsonObject | None, bool]:
+    scratch_root: Path,
+) -> tuple[JsonObject | None, bool, bool]:
     owner = _as_object(task.get("owner")) or {}
     number = owner.get("pr")
     branch = owner.get("branch")
-    if prs is None:
-        return None, bool(number or branch)
-    by_number, by_branch = pr_lookup(prs)
     if isinstance(number, int) and not isinstance(number, bool):
-        return by_number.get(number), False
+        if prs is None:
+            return None, True, True
+        by_number, _by_branch = pr_lookup(prs)
+        return by_number.get(number), number not in by_number, True
     if isinstance(branch, str) and branch:
+        if prs is None:
+            return None, True, True
+        _by_number, by_branch = pr_lookup(prs)
         matches = [pr for pr in prs if pr.get("headRefName") == branch]
         if len(matches) > 1:
+            return None, True, True
+        return by_branch.get(branch), False, True
+
+    task_pr, reference_unknown = _progress_pr_reference(task, scratch_root=scratch_root)
+    if reference_unknown:
+        return None, True, True
+    if task_pr is None:
+        return None, False, False
+    if prs is None:
+        return None, True, True
+    by_number, _by_branch = pr_lookup(prs)
+    return by_number.get(task_pr), task_pr not in by_number, True
+
+
+def _progress_pr_reference(
+    task: JsonObject, *, scratch_root: Path
+) -> tuple[int | None, bool]:
+    owner = _as_object(task.get("owner")) or {}
+    directories = [
+        _safe_task_directory(owner.get("output_root_path"), scratch_root),
+        _safe_task_directory(task.get("task_path"), scratch_root),
+    ]
+    seen: set[Path] = set()
+    numbers: set[int] = set()
+    for directory in directories:
+        if directory is None or directory in seen:
+            continue
+        seen.add(directory)
+        path = directory / "progress.md"
+        if path.is_symlink():
             return None, True
-        return by_branch.get(branch), False
-    return None, False
+        try:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > 4 * 1024 * 1024:
+                return None, True
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None, True
+        numbers.update(
+            int(match.group(1))
+            for match in re.finditer(r"(?i)\bPR\s+#([1-9][0-9]*)\b", content)
+        )
+        if len(numbers) > 1:
+            return None, True
+    return (next(iter(numbers)), False) if numbers else (None, False)
 
 
 def classify_task_status(
@@ -619,8 +666,9 @@ def apply_live_statuses(
         code = task.get("code")
         owner = _as_object(task.get("owner")) or {}
         branch = owner.get("branch")
-        pr, pr_ambiguous = _linked_pr(task, prs=prs)
-        linked = bool(owner.get("pr") or owner.get("branch"))
+        pr, pr_ambiguous, linked = _linked_pr(
+            task, prs=prs, scratch_root=scratch_root
+        )
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
             not pr_unknown
@@ -679,9 +727,10 @@ def apply_live_statuses(
         if task is None:
             chain["live_status"] = "查不到"
             continue
-        pr, pr_ambiguous = _linked_pr(task, prs=prs)
+        pr, pr_ambiguous, linked = _linked_pr(
+            task, prs=prs, scratch_root=scratch_root
+        )
         owner = _as_object(task.get("owner")) or {}
-        linked = bool(owner.get("pr") or owner.get("branch"))
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
             not pr_unknown

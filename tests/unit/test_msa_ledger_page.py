@@ -386,13 +386,33 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
             "status": "進行中",
         }
     )
+    clr_directory = scratch / "run-guard-5" / "clr2"
+    clr_directory.mkdir(parents=True)
+    (clr_directory / "progress.md").write_text(
+        "PR #983 is merged; main checkout update is pending.\n", encoding="utf-8"
+    )
+    clr_task: dict[str, object] = {
+        "code": "clr2",
+        "task_path": str(clr_directory),
+        "owner": {
+            "code": "clr2",
+            "created_at": (now - timedelta(hours=2)).isoformat(),
+            "output_root_path": str(clr_directory),
+        },
+        "done": None,
+        "root_day": now.isoformat(),
+    }
+    chains.append({"code": "clr2", "members": [clr_task], "status": "進行中"})
     old_write = (now - timedelta(minutes=61)).timestamp()
     result = ledger.apply_live_statuses(
         chains,
         now=now,
         boot_time=now - timedelta(minutes=5),
         scratch_root=scratch,
-        prs=[{"number": 123, "state": "MERGED", "mergedAt": now.isoformat()}],
+        prs=[
+            {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
+        ],
         pr_stale=False,
         activity_reader=lambda _path: (old_write, False),
         worktree_reader=lambda _branch, _epoch: None,
@@ -407,6 +427,9 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert handoffs == [{"from": "followed", "to": ["followed-child"]}]
     assert by_code["merged"]["live_status"] == "PR 已合併但沒結案"
     assert by_code["merged"]["interrupted_unclaimed"] is False
+    assert by_code["clr2"]["live_status"] == "PR 已合併但沒結案"
+    assert by_code["clr2"]["merged_pr_number"] == 983
+    assert by_code["clr2"]["interrupted_unclaimed"] is False
     page = ledger.render_page(
         now=now,
         free_bytes=20 * ledger.GIB,
@@ -414,7 +437,10 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
         task_count=len(result),
         legacy_no_done_count=0,
         scan_issues=[],
-        prs=[{"number": 123, "state": "MERGED", "mergedAt": now.isoformat()}],
+        prs=[
+            {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
+        ],
         pr_snapshot_at=now,
         pr_stale=False,
         cleanup=None,
@@ -423,6 +449,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     )
     assert "## PR 已合併但沒結案" in page
     assert "`merged`" in page and "PR #123 已合併" in page
+    assert "`clr2`" in page and "PR #983 已合併" in page
 
 
 def test_light_output_root_keeps_the_formal_ledger_untouched(tmp_path: Path) -> None:

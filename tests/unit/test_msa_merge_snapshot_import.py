@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,13 @@ def _run_import(
         return None
 
     monkeypatch.setattr(msa_merge, "_verify_stage_schema", verify_stage_schema)
+
+    def validate_manifest(
+        _connection: sqlite3.Connection, _manifest: object, *, db_sha256: str
+    ) -> None:
+        return None
+
+    monkeypatch.setattr(msa_merge, "validate_stage_merge_manifest", validate_manifest)
     if copier is not None:
         monkeypatch.setattr(msa_merge, "_copy_stage_rows", copier)
     manifest: dict[str, object] = {
@@ -42,7 +50,7 @@ def _run_import(
             manifest,
             msa_merge.source_database_hash(source),
             {"sample": 1},
-            connection,
+            transaction=lambda: nullcontext(connection),
             allow_identical_overlap=False,
         )
     return source, target, result
@@ -122,7 +130,7 @@ def test_snapshot_import_blocks_deleting_existing_rows_and_rolls_back(
                 {"table_rows": {"sample": 1}},
                 msa_merge.source_database_hash(source),
                 {"sample": 2},
-                connection,
+                transaction=lambda: nullcontext(connection),
                 allow_identical_overlap=True,
             )
         connection.rollback()
@@ -154,7 +162,7 @@ def test_snapshot_import_blocks_updating_existing_rows_and_rolls_back(
                 {"table_rows": {"sample": 1}},
                 msa_merge.source_database_hash(source),
                 {"sample": 2},
-                connection,
+                transaction=lambda: nullcontext(connection),
                 allow_identical_overlap=True,
             )
         connection.rollback()

@@ -1148,13 +1148,14 @@ def test_readback_failure_restores_exact_bytes(
         shutil.copyfile(source, destination)
 
     def force_clone(
-        target: Path, backup: Path, *, workload_bytes: int
+        target: Path, backup: Path, *, workload_bytes: int, integrity_evidence: Any = None
     ) -> msa_merge_safety.BackupArtifact:
         artifact = original_create_backup(
             target,
             backup,
             workload_bytes=workload_bytes,
             clonefile=copy_clone,
+            integrity_evidence=integrity_evidence,
         )
         backup_artifacts.append(artifact)
         return artifact
@@ -1233,7 +1234,7 @@ def test_source_preflight_prints_quoted_owner_command_only_after_all_gates(
 
     monkeypatch.setattr(merge, "create_backup", unexpected_write)
     monkeypatch.setattr(merge, "_acquire_writer_lock", unexpected_write)
-    monkeypatch.setattr(merge, "import_stage_database", unexpected_write)
+    monkeypatch.setattr(merge, "_import_stage_from_snapshot", unexpected_write)
 
     assert merge.main(["--source", str(quoted_source), "--check"]) == 0
 
@@ -1603,3 +1604,47 @@ def test_source_preflight_overlap_rejects_missing_or_extra_child_rows(
     assert "Owner command" not in output
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
+
+
+@pytest.mark.parametrize("change", ["content", "same_size_same_mtime", "corrupt_page"])
+def test_target_tampered_around_confirmation_is_never_merged_into(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    original_prepare = merge._prepare_import_target
+    tampered: list[bytes] = []
+
+    def tamper(path: Path) -> None:
+        before = path.stat()
+        if change == "corrupt_page":
+            with path.open("r+b") as stream:
+                stream.seek(4096)
+                stream.write(bytes([0xAA]) * 4096)
+        else:
+            with sqlite3.connect(path) as connection:
+                connection.execute("PRAGMA user_version=7")
+        if change == "same_size_same_mtime":
+            assert path.stat().st_size == before.st_size
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        tampered.append(path.read_bytes())
+
+    def prepare(path: Path) -> Any:
+        if change == "corrupt_page":
+            tamper(path)
+            return original_prepare(path)
+        snapshot = original_prepare(path)
+        tamper(path)
+        return snapshot
+
+    monkeypatch.setattr(merge, "_prepare_import_target", prepare)
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    error = capsys.readouterr().err
+    if change != "corrupt_page":
+        assert "target changed after integrity check" in error
+    assert case.target.read_bytes() == tampered[0]
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()

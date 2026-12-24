@@ -24,8 +24,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import closing, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -768,7 +767,7 @@ def _import_and_take_over(
                 manifest,
                 stage_hash,
                 target_before_rows,
-                connection,
+                transaction=lambda: nullcontext(connection),
                 allow_identical_overlap=False,
             )
             for plan in takeover.runs:
@@ -1102,18 +1101,18 @@ def _backup(
     )
 
 
-@dataclass(frozen=True)
-class _ImportTargetSnapshot:
+class _ImportTargetSnapshot(NamedTuple):
+    # Not a dataclass: tests load this file without registering it in sys.modules.
     sha256: str
     rows: dict[str, int]
     integrity: IntegrityEvidence
 
 
 def _prepare_import_target(target: Path) -> _ImportTargetSnapshot:
-    """Do full integrity and exact row counts before the owner confirms a write."""
+    """Run the backup's quick_check and count rows before the owner confirms a write."""
     if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing a hash-bound integrity snapshot")
-    integrity = verify_database_integrity(target, check="integrity_check")
+    integrity = verify_database_integrity(target)
     with closing(_readonly(target)) as connection:
         connection.execute("BEGIN")
         rows = {table: _table_count(connection, table) for table in _MERGE_TABLES}
@@ -1128,11 +1127,15 @@ def _import_stage_from_snapshot(
     manifest: dict[str, Any],
     stage_hash: str,
     target_before_rows: dict[str, int],
-    target_connection: sqlite3.Connection,
     *,
+    transaction: Callable[[], AbstractContextManager[sqlite3.Connection]],
     allow_identical_overlap: bool,
 ) -> dict[str, Any]:
-    """Import with manifest-bound source counts and write deltas instead of target recounts."""
+    """``import_stage_database`` with write deltas in place of the two target recounts."""
+    source = validate_database_path(source)
+    target = validate_database_path(target)
+    if source == target:
+        raise ValueError("stage source and target database must differ")
     source_connection = _readonly(source)
     trigger_names: list[str] = []
     try:
@@ -1140,48 +1143,47 @@ def _import_stage_from_snapshot(
         _verify_stage_schema(source_connection)
         if source_database_hash(source) != stage_hash:
             raise ValueError("stage changed before import")
-        raw_source_rows_value = manifest.get("table_rows")
-        if not isinstance(raw_source_rows_value, dict):
-            raise ValueError("validated stage manifest has no table row counts")
-        raw_source_rows = cast(dict[str, Any], raw_source_rows_value)
-        source_rows: dict[str, int] = {}
-        for table in _MERGE_TABLES:
-            value = raw_source_rows.get(table)
-            if type(value) is not int or value < 0:
-                raise ValueError(f"validated stage manifest has invalid row count: {table}")
-            source_rows[table] = value
-
-        # Guard all pre-existing rows. The importer only appends, so an unexpected
-        # update or delete must abort the same transaction and trigger rollback.
-        for index, table in enumerate(_MERGE_TABLES):
-            for action in ("DELETE", "UPDATE"):
-                name = f"_msa_merge_immutable_{index}_{action.lower()}"
-                target_connection.execute(
-                    f'CREATE TEMP TRIGGER "{name}" BEFORE {action} ON main."{table}" '
-                    "BEGIN SELECT RAISE(ABORT, 'merge cannot change existing rows'); END"
-                )
-                trigger_names.append(name)
-
-        additions: dict[str, int] = {}
-        skips: dict[str, int] = {}
-        cell_identity_map: dict[str, str] = {}
-        total_changes_before = target_connection.total_changes
-        for table in _MERGE_TABLES:
-            changes_before = target_connection.total_changes
-            additions[table], skips[table] = _copy_stage_rows(
-                source_connection, target_connection, table, cell_identity_map
-            )
-            if target_connection.total_changes - changes_before != additions[table]:
-                raise ValueError(f"unreported target changes during import: {table}")
-            if additions[table] + skips[table] != source_rows[table]:
-                raise ValueError(f"source row coverage mismatch during import: {table}")
-        expected_changes = sum(additions.values())
-        if target_connection.total_changes - total_changes_before != expected_changes:
-            raise ValueError("unreported target row changes during import")
+        validate_stage_merge_manifest(source_connection, manifest, db_sha256=stage_hash)
         if source_database_hash(source) != stage_hash:
-            raise ValueError("stage changed during import")
-        if not allow_identical_overlap and any(skips.values()):
-            raise ValueError("identical overlap is not allowed for this import")
+            raise ValueError("stage database changed during manifest validation")
+        source_rows = {table: _table_count(source_connection, table) for table in _MERGE_TABLES}
+
+        with transaction() as target_connection:
+            try:
+                # Guard all pre-existing rows. The importer only appends, so an unexpected
+                # update or delete must abort the same transaction and trigger rollback.
+                for index, table in enumerate(_MERGE_TABLES):
+                    for action in ("DELETE", "UPDATE"):
+                        name = f"_msa_merge_immutable_{index}_{action.lower()}"
+                        target_connection.execute(
+                            f'CREATE TEMP TRIGGER "{name}" BEFORE {action} ON main."{table}" '
+                            "BEGIN SELECT RAISE(ABORT, 'merge cannot change existing rows'); END"
+                        )
+                        trigger_names.append(name)
+
+                additions: dict[str, int] = {}
+                skips: dict[str, int] = {}
+                cell_identity_map: dict[str, str] = {}
+                total_changes_before = target_connection.total_changes
+                for table in _MERGE_TABLES:
+                    changes_before = target_connection.total_changes
+                    additions[table], skips[table] = _copy_stage_rows(
+                        source_connection, target_connection, table, cell_identity_map
+                    )
+                    if target_connection.total_changes - changes_before != additions[table]:
+                        raise ValueError(f"unreported target changes during import: {table}")
+                    if additions[table] + skips[table] != source_rows[table]:
+                        raise ValueError(f"source row coverage mismatch during import: {table}")
+                expected_changes = sum(additions.values())
+                if target_connection.total_changes - total_changes_before != expected_changes:
+                    raise ValueError("unreported target row changes during import")
+                if source_database_hash(source) != stage_hash:
+                    raise ValueError("stage changed during import")
+                if not allow_identical_overlap and any(skips.values()):
+                    raise ValueError("identical overlap is not allowed for this import")
+            finally:
+                for name in reversed(trigger_names):
+                    target_connection.execute(f'DROP TRIGGER IF EXISTS temp."{name}"')
         return {
             "schema_version": SCHEMA_VERSION,
             "validated_stage_manifest_version": manifest.get("manifest_version"),
@@ -1196,8 +1198,6 @@ def _import_stage_from_snapshot(
             "skipped_total": sum(skips.values()),
         }
     finally:
-        for name in reversed(trigger_names):
-            target_connection.execute(f'DROP TRIGGER IF EXISTS temp."{name}"')
         source_connection.close()
 
 
@@ -2007,7 +2007,8 @@ def _activate_single_version_cohorts(
             f"insufficient clone-backup space: available {available_space}, "
             f"required {required_space} bytes"
         )
-    target_snapshot = _prepare_import_target(target)
+    with _timed_step("pre-confirmation quick_check"):
+        integrity_evidence = verify_database_integrity(target)
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
@@ -2063,9 +2064,9 @@ def _activate_single_version_cohorts(
                 backup,
                 workload_bytes=0,
                 preserve_failed=clone_target is not None,
-                integrity_evidence=target_snapshot.integrity,
+                integrity_evidence=integrity_evidence,
             )
-        if backup_artifact.original_sha256 != target_snapshot.sha256:
+        if backup_artifact.original_sha256 != integrity_evidence.database_sha256:
             raise ValueError("target changed after integrity check; repeat the activation preview")
         try:
             store = SQLiteBackfillStore(target)
@@ -3188,7 +3189,7 @@ def _preview_atomic_import(
     *,
     selection_bounds: dict[str, int],
     stage_run_ids: set[str],
-    target_before_rows: dict[str, int],
+    target_before_rows: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
     """Simulate the staged import on a temporary APFS clone and plan stage activations."""
     preview_path = target.parent / _atomic_preview_name(target.name)
@@ -3203,6 +3204,10 @@ def _preview_atomic_import(
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")
             try:
+                if target_before_rows is None:
+                    target_before_rows = {
+                        table: _table_count(preview, table) for table in _MERGE_TABLES
+                    }
                 source_rows = {table: _table_count(stage, table) for table in _MERGE_TABLES}
                 additions: dict[str, int] = {}
                 skips: dict[str, int] = {}
@@ -3445,7 +3450,7 @@ def _merge_and_activate_single_version_cohorts(
                     manifest,
                     stage_hash,
                     target_before_rows,
-                    connection,
+                    transaction=lambda: nullcontext(connection),
                     allow_identical_overlap=allow_identical_overlap,
                 )
                 recorded = record_single_version_activations(
@@ -4031,16 +4036,15 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             store = SQLiteBackfillStore(target)
             try:
                 if takeover is None:
-                    with store._open_connection(target, write=True) as connection:
-                        result = _import_stage_from_snapshot(
-                            source,
-                            target,
-                            manifest,
-                            stage_hash,
-                            target_snapshot.rows,
-                            connection,
-                            allow_identical_overlap=args.allow_identical_overlap,
-                        )
+                    result = _import_stage_from_snapshot(
+                        source,
+                        target,
+                        manifest,
+                        stage_hash,
+                        target_snapshot.rows,
+                        transaction=lambda: store._open_connection(target, write=True),
+                        allow_identical_overlap=args.allow_identical_overlap,
+                    )
                 else:
                     result = _import_and_take_over(
                         store,

@@ -169,6 +169,8 @@ def test_integrity_check_rejects_corrupted_database_page(tmp_path: Path) -> None
 
     with pytest.raises(sqlite3.DatabaseError):
         msa_merge_safety.verify_database_integrity(target, check="integrity_check")
+    with pytest.raises(sqlite3.DatabaseError):
+        msa_merge_safety.verify_database_integrity(target)
 
 
 def test_backup_falls_back_to_one_full_copy_when_clonefile_is_unavailable(

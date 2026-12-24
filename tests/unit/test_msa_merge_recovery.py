@@ -55,12 +55,13 @@ m._verify_store_commit = lambda _: None
 m._check_target = lambda *args, **kwargs: None
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
-    connection = args[5]
-    connection.execute("PRAGMA cache_size=10")
-    for _ in range(200):
-        connection.execute("INSERT INTO sample VALUES (?)", ("x" * 4096,))
-    (root / "writing").write_text("ready")
-    while True: time.sleep(1)
+    with sqlite3.connect(target) as connection:
+        connection.execute("PRAGMA cache_size=10")
+        connection.execute("BEGIN IMMEDIATE")
+        for _ in range(200):
+            connection.execute("INSERT INTO sample VALUES (?)", ("x" * 4096,))
+        (root / "writing").write_text("ready")
+        while True: time.sleep(1)
 m._import_stage_from_snapshot = interrupted_write
 raise SystemExit(m.main(["--source", str(source)]))
 '''

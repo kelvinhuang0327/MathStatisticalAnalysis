@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import json
@@ -7,7 +9,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from tools.msa_execution_identity_impact import analyze_commits
+from tools.msa_execution_identity_impact import _identity_specs, analyze_commits
 
 IDENTITY_PATH = "src/lottolab/interfaces/cli/replay_backfill.py"
 
@@ -213,6 +215,20 @@ def test_execution_source_files_helper_is_recognized(tmp_path: Path) -> None:
 
     assert report["status"] == "CHANGED"
     assert "src/lottolab/domain/core.py" in _identity_paths(report)
+
+
+def test_native_source_manifest_generator_is_recognized() -> None:
+    source = _identity_source(helper=True).decode("utf-8")
+    source = source.replace(
+        '        *(package / "strategies").rglob("*.py"),\n',
+        '        *(package / "strategies").rglob("*.py"),\n'
+        '        *(package / "application" / f"{spec.module}.py" for spec in '\
+        'native_source_specs()),\n',
+    )
+
+    specs = _identity_specs(source.encode("utf-8"))
+
+    assert any(spec.kind == "native_source_manifest" for spec in specs)
 
 
 def test_unsupported_dynamic_source_rule_is_unknown(tmp_path: Path) -> None:

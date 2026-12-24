@@ -61,6 +61,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
@@ -86,10 +87,12 @@ msa_start() (
 - 只讀 Git 狀態時用 `git --no-optional-locks -c core.fsmonitor=false status`。
 - 比較或雜湊會寫成 JSON 的資料前，先做一次 `json.loads(json.dumps(x))` 往返。
 - `~/.gemini/GEMINI.md` 的方法論不適用本專案。
+- 查 `.task-data` 裡的研究輸出，用 `tools/msa_bounded_read.py`，不要直接 `rg` 或 `cat`。
 - 在 worktree 裡要設 `PYTHONPATH=<worktree>/src`，並確認 `lottolab.__file__` 指向這個 worktree。
 - 測試用 `tools/run_focused_pytest.sh <路徑或 node id>`，整套就傳 `tests`。
   - 只能加 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k`、`-m` 這幾個選項。
   - 它印出的 `MSA_PYTEST_BASETEMP` 要寫進 PR 說明。
+  - 本機空間不足或忙碌時，可在主 checkout 用 `.venv/bin/python -B tools/msa_remote_pytest.py --records-dir <絕對路徑> [允許選項] tests/...` 在 GitHub 跑聚焦測試；必須是乾淨且已推送的目前 HEAD，並用 `--resume <執行編號>` 接續，遠端結果不取代真實資料驗收。
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。
 - Ruff 用 `.venv/bin/ruff check --no-cache`。
 - push 之前，對改動過的 `.py` 檔跑 Pyright。CI 用 strict 模式，涵蓋 `src`、`tests`、`tools`；worktree 裡沒有 `.venv`，所以要加 `--pythonpath`：`/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/pyright --pythonpath /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python <改動的檔案>`。結果必須是 0 errors 才能 push。

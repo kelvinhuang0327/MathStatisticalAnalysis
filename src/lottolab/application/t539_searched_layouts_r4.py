@@ -392,9 +392,14 @@ SEARCHED_T539_LAYOUTS_R4: Mapping[int, tuple[T539Layout, Fraction]] = MappingPro
 
 
 def current_best_t539(ticket_count: int) -> BestKnown[tuple[int, ...]] | None:
-    """Return the strongest exact 539 layout in the frozen catalog or R4 search."""
+    """Return the strongest exact 539 layout in the frozen catalog or R4/R5 search."""
     known = best_known_t539(ticket_count)
     searched = SEARCHED_T539_LAYOUTS_R4.get(ticket_count)
-    if searched is None or (known is not None and known.probability >= searched[1]):
+    if searched is not None and (known is None or searched[1] > known.probability):
+        known = BestKnown(searched[0], searched[1], "search")
+    from lottolab.application.t539_searched_layouts_r5 import SEARCHED_T539_LAYOUTS_R5
+
+    newest = SEARCHED_T539_LAYOUTS_R5.get(ticket_count)
+    if newest is None or (known is not None and known.probability >= newest[1]):
         return known
-    return BestKnown(searched[0], searched[1], "search")
+    return BestKnown(newest[0], newest[1], "search-r5")

@@ -63,7 +63,11 @@ function nonNegativeCount(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
-export async function fetchOfficialRanking(lottery: LotteryType, window: RankingWindow): Promise<OfficialRankingResponse> {
+export async function fetchOfficialRanking(
+  lottery: LotteryType,
+  window: RankingWindow,
+  onExclusionRecordError?: (message: string) => void,
+): Promise<OfficialRankingResponse> {
   if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') {
     const preview = await fetchOfficialRankingReadOnlyPreview(lottery, window)
     if (!isValidOfficialRankingResponse(preview, lottery, window)) throw new Error('唯讀排行預覽回應欄位無效')
@@ -82,14 +86,18 @@ export async function fetchOfficialRanking(lottery: LotteryType, window: Ranking
       : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
   })
   if (exclusions.length > 0) {
-    const saved = await fetch('/api/experiment-results/ranking-exclusions', {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10_000)
+    void fetch('/api/experiment-results/ranking-exclusions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: exclusions }),
-    })
-    if (!saved.ok) {
-      throw new Error(`排行排除紀錄寫入實驗結果區失敗（${saved.status}）`)
-    }
+      signal: controller.signal,
+    }).then((saved) => {
+      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
+    }).catch((cause: unknown) => {
+      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => clearTimeout(timeout))
   }
   return {
     ...payload,

@@ -367,6 +367,7 @@ describe('B649 current forecast', () => {
   it('opens as a dedicated B649 current forecast page from navigation', async () => {
     window.location.hash = '#/b649-current-forecast'
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     expect(wrapper.get('h1').text()).toBe('B649 目前預測')

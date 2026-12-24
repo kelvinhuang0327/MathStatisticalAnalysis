@@ -69,11 +69,9 @@ from typing import Any, cast
 
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import CausalDrawRow, PortfolioBetAdapter
-from lottolab.strategies.adapters import biglotto_anti_consensus as _anti_consensus_module
+from lottolab.strategies.adapters.biglotto_anti_consensus import LegacyNumpyRandomState
 
-_CoveringLegacyNumpyRandomState = getattr(
-    _anti_consensus_module, "_LegacyNumpyRandomState"
-)
+_CoveringLegacyNumpyRandomState = LegacyNumpyRandomState
 
 _MIN_NUM = 1
 _MAX_NUM = 49

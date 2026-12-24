@@ -15,15 +15,17 @@ from lottolab.strategies.adapters.daily539_biglotto_portable import (
     Daily539BigLottoPortableAdapter,
 )
 from lottolab.strategies.adapters.daily539_source_parity_zone import (
+    AUTO_STRATEGY_ID,
     STRATEGY_ID,
+    Daily539SourceParityAutoAdapter,
     Daily539SourceParityZoneAdapter,
 )
 
 
-def _history(seed: int, *, cross_era: bool) -> tuple[CausalDrawRow, ...]:
+def _history(seed: int, *, cross_era: bool, count: int = 120) -> tuple[CausalDrawRow, ...]:
     rng = random.Random(seed)
     rows = []
-    for index in range(120):
+    for index in range(count):
         if cross_era:
             draw = f"99{index + 1:06d}" if index < 60 else f"100{index - 59:06d}"
         else:
@@ -87,3 +89,40 @@ def test_repair_has_distinct_identity_and_registered_layout() -> None:
     assert t539_replay_bindings(strategy_ids=[STRATEGY_ID])[0].strategy.native_ticket_count == 5
     layouts = {binding.strategy.strategy_id: binding for binding in t539_layout_bindings()}
     assert layouts[f"{STRATEGY_ID}_layout"].strategy.native_ticket_count == 5
+    assert layouts[f"{AUTO_STRATEGY_ID}_layout"].strategy.native_ticket_count == 25
+
+
+def test_auto_optimizer_source_portfolio_with_equal_dates() -> None:
+    # Original source treats equal endpoint dates as descending, including for
+    # trend and frequency.  This tests the complete 25-ticket source output.
+    expected = (
+        (11, 18, 21, 33, 35),
+        (11, 15, 21, 23, 35),
+        (8, 11, 15, 35, 38),
+        (6, 11, 27, 35, 38),
+        (6, 11, 27, 35, 38),
+        (1, 11, 21, 35, 38),
+        (1, 8, 11, 35, 38),
+        (1, 8, 11, 35, 38),
+        (1, 6, 11, 35, 38),
+        (1, 6, 11, 35, 38),
+        (11, 18, 21, 33, 35),
+        (8, 15, 21, 22, 23),
+        (3, 14, 28, 35, 38),
+        (2, 3, 6, 27, 35),
+        (2, 3, 6, 27, 35),
+        (6, 8, 11, 24, 31),
+        (1, 14, 17, 31, 38),
+        (8, 10, 18, 22, 34),
+        (5, 10, 26, 36, 39),
+        (5, 10, 26, 36, 39),
+        (6, 32, 33, 34, 36),
+        (1, 7, 34, 36, 38),
+        (17, 33, 34, 36, 38),
+        (31, 34, 36, 38, 39),
+        (31, 34, 36, 38, 39),
+    )
+    history = _history(23, cross_era=False, count=250)
+    assert Daily539SourceParityAutoAdapter().get_bets(history, LotteryType.DAILY_539) == expected
+    auto_binding = t539_replay_bindings(strategy_ids=[AUTO_STRATEGY_ID])[0]
+    assert auto_binding.strategy.native_ticket_count == 25

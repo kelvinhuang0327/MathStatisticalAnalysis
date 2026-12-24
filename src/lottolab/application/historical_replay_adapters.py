@@ -500,6 +500,7 @@ def t539_replay_bindings(
         Daily539Orthogonal3BetAdapter,
     )
     from lottolab.strategies.adapters.daily539_source_parity_zone import (
+        Daily539SourceParityAutoAdapter,
         Daily539SourceParityZoneAdapter,
     )
     from lottolab.strategies.adapters.daily539_wave1 import Daily539MarkovColdAdapter
@@ -521,6 +522,7 @@ def t539_replay_bindings(
         Daily539P0bFourierColdFmidAdapter(),
         Daily539P0cFourierColdX2Adapter(),
         Daily539ZoneGap3BetAdapter(),
+        Daily539SourceParityAutoAdapter(),
         Daily539SourceParityZoneAdapter(),
         *(adapter() for adapter in DAILY539_BATCH15_ADAPTERS),
         *(Daily539BigLottoPortableAdapter(spec) for spec in DAILY539_BIGLOTTO_PORTABLE_SPECS),

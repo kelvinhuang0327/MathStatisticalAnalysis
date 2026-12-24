@@ -897,7 +897,7 @@ it('omits the family verdict when an older server sends none', async () => {
 })
 
 it('keeps identical ticket rows visible and labels the representative', async () => {
-  const group = { comparison_group_id: 'g', comparison_group_size: 2 }
+  const group = { comparison_group_id: 'g', comparison_group_size: 2, target_ids: ['114000081'] }
   const wrapper = await mountRows([
     comparisonRow('original', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'layout' }),
     comparisonRow('layout', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'original' }),
@@ -907,4 +907,5 @@ it('keeps identical ticket rows visible and labels the representative', async ()
   expect(wrapper.findAll('[data-testid="same-tickets"]').map(node => node.text()))
     .toEqual(['與 original 同票', '與 layout 同票'])
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 1 名／共 2 個', '第 2 名／共 2 個'])
+  expect(wrapper.get('[data-testid="luck-line"]').text()).toContain('（2 個獨立')
 })

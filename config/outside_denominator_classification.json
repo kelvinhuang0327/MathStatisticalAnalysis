@@ -599,7 +599,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：117/692=16.91%，分段精確期望 18.16%，預測增益 -1.25 個百分點，精確 Poisson-binomial 單尾 p=0.8162；未達顯著門檻。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -607,7 +607,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：145/692=20.95%，分段精確期望 20.97%，預測增益 -0.02 個百分點，精確 Poisson-binomial 單尾 p=0.5189；未達顯著門檻。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -615,7 +615,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：166/692=23.99%，分段精確期望 23.68%，預測增益 +0.31 個百分點，精確 Poisson-binomial 單尾 p=0.439；未達顯著門檻。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -623,7 +623,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：199/692=28.76%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -631,7 +631,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：218/692=31.50%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -639,7 +639,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：236/692=34.10%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -647,7 +647,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：399/692=57.66%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -655,7 +655,7 @@
       "strategy_version": "feature-sqrt-native-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：569/692=82.23%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -663,7 +663,7 @@
       "strategy_version": "prize-event-coverage-greedy-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：114/692=16.47%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     },
     {
       "lottery_type": "BIG_LOTTO",
@@ -671,7 +671,7 @@
       "strategy_version": "prize-event-coverage-greedy-v1",
       "category": "匯入歷史結果",
       "reason": "NO_CURRENT_NATIVE_BINDING",
-      "disposition": "不補：僅692期，未達750期完整門檻；成功數、分段精確期望與單尾 p 未驗算。"
+      "disposition": "不補：131/692=18.93%；已取回成功數，但 10 注以上逐期精確期望與單尾 p 未算，不能判定有增益。"
     }
   ]
 }

@@ -34,7 +34,7 @@ function ticketsInApiOrder(count: number) {
   )
 }
 
-function currentForecast() {
+function currentForecast(portfolioVersion: '5.0.0' | '8.0.0' = '8.0.0') {
   return {
     status: 'AVAILABLE',
     authority: 'SCHEDULER_ARTIFACT',
@@ -53,7 +53,11 @@ function currentForecast() {
     forecast_method_version: '1.0.0',
     portfolio_actual_sha256: 'b'.repeat(64),
     portfolio_method_id: 'B649_SEALED_GEOMETRY_PORTFOLIO',
-    portfolio_method_version: '8.0.0',
+    portfolio_method_version: portfolioVersion,
+    k5_official_any_prize_probability: '547495/3579191',
+    k10_official_any_prize_probability: '536005/1827672',
+    k20_official_any_prize_probability:
+      portfolioVersion === '5.0.0' ? '1863012/3579191' : '1864666/3579191',
   }
 }
 
@@ -162,6 +166,12 @@ const malformedContractMutations: Array<{ name: string; mutate: ForecastMutation
       payload.portfolio_method_version = '7.0.0'
     },
   },
+  {
+    name: 'probability inconsistent with the portfolio version',
+    mutate: (payload) => {
+      payload.k20_official_any_prize_probability = '1863012/3579191'
+    },
+  },
 ]
 
 async function expectMalformedResponse(payload: unknown) {
@@ -229,6 +239,10 @@ describe('B649 current forecast', () => {
     expect(wrapper.text()).toContain('B649_SEALED_GEOMETRY_PORTFOLIO')
     expect(wrapper.text()).toContain('版本 1.0.0')
     expect(wrapper.text()).toContain('版本 8.0.0')
+    expect(wrapper.text()).toContain('任一獎精確機率：547495/3579191')
+    expect(wrapper.text()).toContain('任一獎精確機率：536005/1827672')
+    expect(wrapper.text()).toContain('任一獎精確機率：1864666/3579191')
+    expect(wrapper.text()).toContain('以下為固定排法的機率，不是預測優勢。')
     expect(wrapper.text()).toContain('這些票券組合來自目前排程器權威')
     expect(wrapper.text()).toContain('已驗證的預測樣本外（OOS）提升')
     expect(wrapper.text()).not.toMatch(/較會中|最佳|高信心/)
@@ -267,6 +281,19 @@ describe('B649 current forecast', () => {
     )
     expect(payload.k5_tickets[0].predicted_numbers).toEqual([49, 1, 11, 21, 31, 41])
     expect(payload.k5_tickets[1].predicted_numbers).toContain(21)
+  })
+
+  it('accepts portfolio version 5.0.0 and shows its exact K20 probability', async () => {
+    const payload = currentForecast('5.0.0')
+    fetchMock.mockResolvedValueOnce(apiResponse(payload))
+
+    await expect(fetchB649CanonicalForecast()).resolves.toBe(payload)
+
+    fetchMock.mockResolvedValueOnce(apiResponse(payload))
+    const wrapper = mount(B649CurrentForecastPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('版本 5.0.0')
+    expect(wrapper.text()).toContain('任一獎精確機率：1863012/3579191')
   })
 
   it('propagates AbortError without translating it to a network error', async () => {

@@ -67,6 +67,9 @@ _SCHEMA_ONLY = frozenset(
 )
 
 _GUARDED_LOADERS: dict[str, str] = {
+    "lottolab.application.holdout.forward_export_draws": (
+        "test_forward_export_draw_loader_refuses_reserved_ids_before_sql"
+    ),
     "lottolab.application.live_forecast_settlement": (
         "test_live_forecast_settlement_refuses_reserved_targets"
     ),

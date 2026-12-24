@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge_safety
 from tools.msa_repair_delta import (
     READ_SCOPE_TABLES,
@@ -62,6 +63,11 @@ merge = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(merge)
 SCRATCH = canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"
 pytestmark = pytest.mark.synthetic
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge)
 
 
 @dataclass(frozen=True)
@@ -576,7 +582,16 @@ def basic_rows(target: Path) -> dict[str, int]:
 def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     before = case.target.read_bytes()
     completed = subprocess.run(
-        [sys.executable, str(TOOL), "--source", str(case.source)],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "from tools import msa_merge; "
+            "msa_merge.check_official_tool_version = lambda *args, **kwargs: 0; "
+            "raise SystemExit(msa_merge.main())",
+            "--source",
+            str(case.source),
+        ],
         input="y\n",
         text=True,
         capture_output=True,
@@ -1179,7 +1194,17 @@ def test_readback_failure_restores_exact_bytes(
 
 def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
     completed = subprocess.run(
-        [sys.executable, str(TOOL), "--source", str(case.source), "--yes"],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "from tools import msa_merge; "
+            "msa_merge.check_official_tool_version = lambda *args, **kwargs: 0; "
+            "raise SystemExit(msa_merge.main())",
+            "--source",
+            str(case.source),
+            "--yes",
+        ],
         input="y\n",
         text=True,
         capture_output=True,

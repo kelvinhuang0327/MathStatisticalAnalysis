@@ -279,7 +279,16 @@ def test_predictions_filter_exact_strategy_version_and_preserve_all_versions(
 
     all_versions = client.get(PREDICTIONS_PATH, params=_params())
     assert all_versions.status_code == 200
-    assert set(all_versions.json()) == {"run_id", "total_count", "items", "next_cursor"}
+    assert set(all_versions.json()) == {
+        "run_id",
+        "total_count",
+        "items",
+        "next_cursor",
+        "selection_end_draw_id",
+        "hidden_after_selection_count",
+    }
+    assert all_versions.json()["selection_end_draw_id"] == 115000011
+    assert all_versions.json()["hidden_after_selection_count"] == 0
     assert all_versions.json()["total_count"] == 5
     assert [item["strategy_version"] for item in all_versions.json()["items"]] == [
         "v1",

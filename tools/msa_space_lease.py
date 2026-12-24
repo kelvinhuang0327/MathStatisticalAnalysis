@@ -23,12 +23,14 @@ from typing import NotRequired, TextIO, TypedDict, cast
 
 if __package__:
     from . import msa_run_guard  # pyright: ignore[reportPrivateUsage]
+    from .msa_main_freshness import check_official_tool_version
     from .msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
     )
 else:
     import msa_run_guard  # type: ignore[no-redef]  # pyright: ignore[reportPrivateUsage]
+    from msa_main_freshness import check_official_tool_version
     from msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
@@ -1171,7 +1173,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    action_args = sys.argv[1:] if argv is None else argv
+    version_status = check_official_tool_version("msa_space_lease", action_args)
+    if version_status != 0:
+        return version_status
+    args = _parser().parse_args(action_args)
     root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(DEFAULT_ROOT)))
     try:
         if args.command == "wait":

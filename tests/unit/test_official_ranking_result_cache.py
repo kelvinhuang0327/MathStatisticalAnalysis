@@ -199,7 +199,7 @@ def test_identical_concurrent_requests_compute_once(tmp_path: Path) -> None:
     leader.start()
     compute_started.wait()
     key = cache.key(database, "BIG_LOTTO", "FULL", False)
-    flight = cache._flights[key]
+    flight = cache._flights[key]  # pyright: ignore[reportPrivateUsage]
     observed = _ObservedWaitEvent(flight["event"])
     flight["event"] = observed
     waiter = threading.Thread(target=request)
@@ -239,7 +239,7 @@ def test_identical_concurrent_failure_is_shared(tmp_path: Path) -> None:
     leader.start()
     compute_started.wait()
     key = cache.key(database, "BIG_LOTTO", "FULL", False)
-    flight = cache._flights[key]
+    flight = cache._flights[key]  # pyright: ignore[reportPrivateUsage]
     observed = _ObservedWaitEvent(flight["event"])
     flight["event"] = observed
     waiter = threading.Thread(target=request)

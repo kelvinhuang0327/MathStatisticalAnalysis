@@ -224,7 +224,8 @@ def _program_file_selection(
     cached_paths = previous_manifest.get("paths")
     if cached_inventory == inventory and isinstance(cached_paths, list):
         try:
-            files = tuple(root / str(relative) for relative in cached_paths)
+            path_values = cast(list[object], cached_paths)
+            files = tuple(root / str(relative) for relative in path_values)
             if all(path.is_file() for path in files):
                 return files, previous_fallback, inventory
         except (OSError, TypeError, ValueError):

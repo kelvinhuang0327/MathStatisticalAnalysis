@@ -274,10 +274,15 @@ def _percent(value: Fraction) -> str:
 
 
 def result_row(ticket_count: int) -> dict[str, Any]:
-    from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
+    from lottolab.application.other_lottery_layout_search import BestKnown, best_known_power
+    from lottolab.application.power_lotto_searched_layouts_r2 import POWER_LAYOUTS_R2
     from lottolab.research.p638_k10_k20_layout_search_r2 import quota_bound
 
-    best = current_best_power(ticket_count)
+    # Recompute against the R2 baseline that was current when the R1 certificate was frozen.
+    best = best_known_power(ticket_count)
+    r2 = POWER_LAYOUTS_R2.get(ticket_count)
+    if r2 is not None and (best is None or r2[1] > best.probability):
+        best = BestKnown(r2[0], r2[1], "search")
     if best is None:
         raise ValueError(f"no catalog layout at K={ticket_count}")
     lost, zones = lost_floor(POWER, ticket_count)

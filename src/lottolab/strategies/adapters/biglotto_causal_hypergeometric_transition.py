@@ -129,21 +129,7 @@ class BigLottoHypergeometricTransitionK3Adapter(_HypergeometricTransitionAdapter
     native_ticket_count = 3
 
 
-class BigLottoHypergeometricStructureK2Adapter(BigLottoHypergeometricTransitionK2Adapter):
-    strategy_id = "research_causal_hypergeometric_transition_structure_k2"
-    strategy_name = "大樂透 Hypergeometric 結構版 K2"
-    structure_control = True
-
-
-class BigLottoHypergeometricStructureK3Adapter(BigLottoHypergeometricTransitionK3Adapter):
-    strategy_id = "research_causal_hypergeometric_transition_structure_k3"
-    strategy_name = "大樂透 Hypergeometric 結構版 K3"
-    structure_control = True
-
-
 __all__ = [
-    "BigLottoHypergeometricStructureK2Adapter",
-    "BigLottoHypergeometricStructureK3Adapter",
     "BigLottoHypergeometricTransitionK2Adapter",
     "BigLottoHypergeometricTransitionK3Adapter",
 ]

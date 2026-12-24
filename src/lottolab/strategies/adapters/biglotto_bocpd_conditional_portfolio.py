@@ -14,8 +14,9 @@ import math
 from collections.abc import Sequence
 from contextvars import ContextVar
 from fractions import Fraction
+from functools import lru_cache
 from itertools import combinations_with_replacement
-from typing import ClassVar
+from typing import ClassVar, cast
 
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import (
@@ -846,6 +847,9 @@ CONDITIONAL_EVENT_PROBABILITY = {
 }
 if len(CONDITIONAL_EVENT_PROBABILITY) != 784:
     raise RuntimeError("embedded conditional-event table must contain exactly 784 values")
+_CONDITIONAL_EVENT_TABLE = cast(
+    dict[tuple[int, tuple[int, ...], int], Fraction], CONDITIONAL_EVENT_PROBABILITY
+)
 
 _TARGET_DRAW_ID: ContextVar[str | None] = ContextVar("bocpd_target_draw_id", default=None)
 
@@ -930,6 +934,7 @@ def _validate_causal_cutoff(history: tuple[CausalDrawRow, ...], target_draw_id: 
         raise InvalidOutput("target draw id must follow the history cutoff")
 
 
+@lru_cache(maxsize=4096)
 def _posterior_predictive(history: tuple[CausalDrawRow, ...]) -> tuple[float, ...]:
     model = _RunLengthPosterior()
     for row in history:
@@ -962,7 +967,7 @@ def normalize_distribution(distribution: Sequence[object]) -> tuple[Fraction, ..
 def choose_composition(
     k: int,
     distribution: Sequence[object],
-    table: dict[tuple[int, tuple[int, ...], int], Fraction] = CONDITIONAL_EVENT_PROBABILITY,
+    table: dict[tuple[int, tuple[int, ...], int], Fraction] = _CONDITIONAL_EVENT_TABLE,
 ) -> tuple[int, ...]:
     if k not in (2, 3):
         raise ValueError("only the fixed K2 and K3 strategy identities are supported")

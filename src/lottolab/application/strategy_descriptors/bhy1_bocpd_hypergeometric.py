@@ -7,8 +7,6 @@ from lottolab.strategies.adapters.biglotto_bocpd_conditional_portfolio import (
     BigLottoBocpdConditionalPortfolioK3Adapter,
 )
 from lottolab.strategies.adapters.biglotto_causal_hypergeometric_transition import (
-    BigLottoHypergeometricStructureK2Adapter,
-    BigLottoHypergeometricStructureK3Adapter,
     BigLottoHypergeometricTransitionK2Adapter,
     BigLottoHypergeometricTransitionK3Adapter,
 )
@@ -18,8 +16,6 @@ _ADAPTERS = (
     BigLottoBocpdConditionalPortfolioK3Adapter,
     BigLottoHypergeometricTransitionK2Adapter,
     BigLottoHypergeometricTransitionK3Adapter,
-    BigLottoHypergeometricStructureK2Adapter,
-    BigLottoHypergeometricStructureK3Adapter,
 )
 
 DESCRIPTORS = tuple(

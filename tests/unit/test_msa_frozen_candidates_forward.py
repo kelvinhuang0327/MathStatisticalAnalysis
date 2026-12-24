@@ -46,7 +46,11 @@ def test_exact_expectation_is_probability(
 
 
 def test_score_counts_wins_losses_missing_and_zero_periods_for_both_lotteries() -> None:
-    daily = {"1": (((1, 2, 3, 4, 5),), ()), "2": (((1, 2, 3, 4, 5),), ())}
+    daily = {
+        "1": (((1, 2, 3, 4, 5),), ()),
+        "2": (((1, 2, 3, 4, 5),), ()),
+        "3": (((1, 2, 3, 4, 5),), ()),
+    }
     daily_outcomes = {"1": ((1, 2, 3, 4, 5), None), "2": ((6, 7, 8, 9, 10), None), "3": None}
     result = score_candidate("DAILY_539", daily, daily_outcomes, 0.2)
     assert (result["successes"], result["evaluated"], result["missing"]) == (1, 2, 1)

@@ -2687,7 +2687,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
             策略清單分頁或補充資料載入失敗：{{ strategyCatalogError }}
           </p>
           <p class="replay-backfill-reason" data-testid="backfill-catalog-scope">
-            策略清單請求範圍：{{ queryScopeRunLabel }}。
+            策略清單請求範圍：{{ requestedRunId || '不限定 Run（各策略版本用自己的預設 Run）' }}。
             <template v-if="confirmedStrategyCatalogRun">歷史欄位的 API 確認 Run：<code>{{ confirmedStrategyCatalogRun }}</code></template>
             <template v-else>策略清單 API未提供已確認Run欄位。</template>
           </p>

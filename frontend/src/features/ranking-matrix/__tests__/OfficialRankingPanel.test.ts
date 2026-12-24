@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
+import rankingFixtures from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
 import type { FamilyVerdict } from '../familyVerdictText'
 
@@ -72,7 +73,9 @@ vi.mock('../../../api/layoutWinProbability', () => ({ queryLayoutDecisionTable: 
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   vi.mocked(queryLayoutDecisionTable).mockReset()
+  window.history.replaceState(null, '', '/')
 })
 
 it('resets the ticket filter when lottery or window changes', async () => {
@@ -232,6 +235,18 @@ it('imports excluded ranking records into the separate experiment results store'
     evaluation_window: 'RECENT_300',
     exclusion_reason: 'SOURCE_UNKNOWN',
   })
+})
+
+it('keeps the ranking visible and reports an exclusion POST failure', async () => {
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
+    .mockResolvedValueOnce({ ok: false, status: 500 } as Response)
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').text()).toContain('HTTP 500')
+  expect(wrapper.find('table').exists()).toBe(true)
 })
 
 it('switches lottery and window and displays Power Lotto success-rate results', async () => {

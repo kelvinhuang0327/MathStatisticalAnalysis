@@ -151,6 +151,10 @@ _LAYOUT_SOURCES = (
     "src/lottolab/application/b649_sealed_geometry_portfolio.py",
 )
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
+    "bhy1": (
+        "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
+        "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
+    ),
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
     "marginal_coverage": (
@@ -328,6 +332,7 @@ def _native_implementation_fingerprint(
         "k5_cross",
         "k5_front12",
         "layout",
+        "bhy1",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""

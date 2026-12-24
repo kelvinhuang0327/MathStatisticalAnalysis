@@ -27,6 +27,11 @@ from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
     BigLottoSelectionLayout,
 )
+from lottolab.application.biglotto_source_order_v1 import (
+    SOURCE_ORDER_V1_PARENT_IDS,
+    source_order_v1_adapter,
+    source_order_v1_native_replay,
+)
 from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
 from lottolab.application.biglotto_swap_k5 import (
     ExchangeUniformPool14K5,
@@ -44,6 +49,7 @@ from lottolab.application.fixed_layout_reference_replay import (
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
+    ReplayStrategyImplementation,
     binding_from_implementation,
     binding_from_p638_spec,
     t539_replay_bindings,
@@ -69,7 +75,7 @@ from lottolab.application.use_cases.replay_backfill import JsonObject, identity
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayStrategy
 from lottolab.domain.strategies import ResponseShape
-from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.adapters.base import BetAdapter, CausalDrawRow, PortfolioBetAdapter
 from lottolab.strategies.adapters.biglotto_batch16 import _EvolutionEngine
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     BigLottoCausalWeightedSubsetOddsK2Adapter,
@@ -803,6 +809,16 @@ def native_strategy_inventory(
     # LGV1: fourteen listed parents only; runs after every parent above is bound.
     if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         add_ledger_layout_variants(bindings, accounts)
+    if lottery_type is LotteryType.BIG_LOTTO:
+        _add_source_order_v1_variants(bindings, accounts)
+        # Only parents that already have a layout variant get one for the sibling.
+        source_order_bindings = {
+            f"{parent_id}__source_order_v1": bindings[f"{parent_id}__source_order_v1"]
+            for parent_id in SOURCE_ORDER_V1_PARENT_IDS
+            if parent_id in bindings and f"{parent_id}{STRUCTURAL_SUFFIX}" in bindings
+        }
+        _add_selection_layouts(source_order_bindings, accounts)
+        bindings.update(source_order_bindings)
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)
@@ -824,6 +840,82 @@ def native_strategy_inventory(
             account["training_status"] = "NOT_TRAINABLE"
         account["source_identity"] = account.get("source_sha256") or binding.strategy.fingerprint
     return tuple(bindings[k] for k in sorted(bindings)), accounts
+
+
+def _add_source_order_v1_variants(
+    bindings: dict[str, ReplayStrategyBinding], accounts: JsonObject
+) -> None:
+    """Register source-order siblings without changing their frozen parents."""
+
+    builder = "src/lottolab/application/biglotto_source_order_v1.py"
+    builder_sha = hashlib.sha256(
+        (Path(__file__).resolve().parents[3] / builder).read_bytes()
+    ).hexdigest()
+    pairs: list[tuple[str, str]] = []
+    for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
+        pairs.append((parent_id, f"{parent_id}__source_order_v1"))
+        parent = bindings.get(parent_id)
+        layout_id = f"{parent_id}{STRUCTURAL_SUFFIX}"
+        layout = bindings.get(layout_id)
+        if (
+            parent is not None
+            and parent.strategy.native_ticket_count > MAX_LAYOUT_TICKETS
+            and layout is not None
+            and isinstance(layout.implementation, BigLottoLayoutAdapter)
+        ):
+            pairs.append((layout_id, f"{parent_id}__source_order_v1{STRUCTURAL_SUFFIX}"))
+    for parent_id, strategy_id in pairs:
+        parent = bindings.get(parent_id)
+        if parent is None:
+            continue
+        if strategy_id in bindings:
+            raise ValueError(f"duplicate source-order strategy id: {strategy_id}")
+        implementation: ReplayStrategyImplementation
+        if isinstance(parent.implementation, NativeSourceReplay):
+            implementation = cast(
+                NativeReplayStrategyImplementation,
+                source_order_v1_native_replay(
+                    parent.implementation,
+                    strategy_id=strategy_id,
+                    strategy_version=f"{parent.strategy.strategy_version}+source_order_v1",
+                ),
+            )
+        elif isinstance(parent.implementation, (BetAdapter, PortfolioBetAdapter)):
+            implementation = source_order_v1_adapter(
+                parent.implementation, strategy_id=strategy_id
+            )
+        else:
+            raise ValueError(f"source-order parent has no supported runtime: {parent_id}")
+        fingerprint = identity(
+            {
+                "contract": "BIG_LOTTO_SOURCE_ORDER_V1",
+                "parent": asdict(parent.strategy),
+                "source_sha256": {builder: builder_sha},
+            }
+        )
+        binding = binding_from_implementation(
+            implementation,
+            behavior=parent.strategy.behavior,
+            fingerprint=fingerprint,
+            seed_contract=parent.strategy.seed_contract,
+        )
+        bindings[strategy_id] = binding
+        accounts[strategy_id] = {
+            "status": "EXECUTABLE",
+            "strategy_version": binding.strategy.strategy_version,
+            "source": builder,
+            "source_sha256": builder_sha,
+            "parent_strategy_id": parent_id,
+            "parent_strategy_version": parent.strategy.strategy_version,
+            "parent_fingerprint": parent.strategy.fingerprint,
+            "fingerprint": fingerprint,
+            "behavior": parent.strategy.behavior.value,
+            "seed_contract": parent.strategy.seed_contract,
+            "catalog_provenance": [
+                f"source_order_parent:{parent_id}",
+                "source_order_variant:source_order_v1",
+            ],
+        }
 
 
 def _add_selection_layouts(

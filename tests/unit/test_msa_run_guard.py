@@ -49,6 +49,7 @@ def isolate_guard_root(
         hour, minute, second = (int(part) for part in test_time.split(":"))
         now = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
     monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
+    monkeypatch.setenv("CODEX_SESSIONS_ROOT", str(tmp_path / "codex-sessions"))
     monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
     return root
 
@@ -2288,22 +2289,27 @@ def test_finish_rejects_a_different_conversation(
     assert not (isolate_guard_root / "conversation-owned" / "DONE").exists()
 
 
-def _resume_fixture_env(tmp_path: Path, trigger: str, minutes_ago: int) -> dict[str, str]:
-    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
-    log_time = (now - timedelta(minutes=minutes_ago)).isoformat()
-    sessions_root = tmp_path / "sessions"
-    session_path = sessions_root / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
-    session_path.mkdir(parents=True)
+def _turn_line(trigger: str, started_at: datetime) -> str:
     event = {
+        "timestamp": started_at.isoformat(),
         "type": "event_msg",
-        "timestamp": log_time,
         "payload": {
             "type": "task_started",
             "turn_attribution": {"turn_trigger": trigger},
         },
     }
+    return json.dumps(event) + "\n"
+
+
+def _resume_fixture_env(
+    tmp_path: Path, trigger: str, minutes_ago: int, *, suffix: str = ""
+) -> dict[str, str]:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    sessions_root = tmp_path / "sessions"
+    session_path = sessions_root / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+    session_path.mkdir(parents=True)
     (session_path / "rollout-2026-12-24T00-00-00-resume-test.jsonl").write_text(
-        json.dumps(event) + "\n"
+        _turn_line(trigger, now - timedelta(minutes=minutes_ago)) + suffix
     )
     return {
         "CODEX_THREAD_ID": "resume-test",
@@ -2312,58 +2318,103 @@ def _resume_fixture_env(tmp_path: Path, trigger: str, minutes_ago: int) -> dict[
     }
 
 
-def test_recent_automatic_resume_blocks_incomplete_finish(
-    isolate_guard_root: Path, tmp_path: Path
-) -> None:
-    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 6)
-    claimed = _run_guard("resume-blocked", "--goal", "resume guard", extra_env=owner_env)
-    assert claimed.returncode == 0
-
-    rejected = _run_guard(
-        "--finish", "resume-blocked", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+def _claim_and_finish(
+    code: str, owner_env: dict[str, str], *extra: str, outcome: str = "PARTIAL"
+) -> subprocess.CompletedProcess[str]:
+    assert _run_guard(code, "--goal", code, extra_env=owner_env).returncode == 0
+    return _run_guard(
+        "--finish", code, "--result", "1", "--outcome", outcome, *extra, extra_env=owner_env
     )
+
+
+@pytest.mark.parametrize("trigger", ["resume_interrupted_task", "app_update_resume"])
+def test_recent_automatic_resume_blocks_incomplete_finish(
+    isolate_guard_root: Path, tmp_path: Path, trigger: str
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, trigger, 6)
+
+    rejected = _claim_and_finish("resume-blocked", owner_env)
 
     assert rejected.returncode == 4
     assert "INCOMPLETE_FINISH_BLOCKED=" in rejected.stdout
-    assert "RESUME_TRIGGER=resume_interrupted_task" in rejected.stdout
+    assert f"RESUME_TRIGGER={trigger}" in rejected.stdout
     assert "PROGRESS_PATH=" in rejected.stdout
     assert "NEXT=接著做" in rejected.stdout
     assert not (isolate_guard_root / "resume-blocked" / "DONE").exists()
 
 
-@pytest.mark.parametrize("reason", ["Owner 要求停止本任務", "需要 Owner 才能執行簽署"])
-def test_recent_resume_allows_explicit_owner_stop_reason(
-    isolate_guard_root: Path, tmp_path: Path, reason: str
+@pytest.mark.parametrize("outcome", ["BLOCKED", "FAILED"])
+def test_recent_resume_blocks_every_incomplete_outcome(tmp_path: Path, outcome: str) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 6)
+    assert _claim_and_finish("outcome", owner_env, outcome=outcome).returncode == 4
+
+
+def test_recent_resume_keeps_completed_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 1)
+    finished = _claim_and_finish("completed", owner_env, outcome="COMPLETED")
+    assert finished.returncode == 0
+    assert "INCOMPLETE_FINISH_BLOCKED" not in finished.stdout
+
+
+def test_recent_resume_allows_owner_stop_request(
+    isolate_guard_root: Path, tmp_path: Path
 ) -> None:
     owner_env = _resume_fixture_env(tmp_path, "app_update_resume", 3)
-    assert _run_guard("owner-stop", "--goal", "owner exit", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "owner-stop", "--result", "1", "--outcome", "BLOCKED",
-        "--reason", reason, extra_env=owner_env,
-    )
+    finished = _claim_and_finish("owner-stop", owner_env, "--reason", "Owner 要求停止本任務")
     assert finished.returncode == 0
     done = json.loads((isolate_guard_root / "owner-stop" / "DONE").read_text())
-    assert done["reason"] == reason
+    assert done["reason"] == "Owner 要求停止本任務"
 
 
-def test_user_started_turn_does_not_block_incomplete_finish(
-    tmp_path: Path,
-) -> None:
-    owner_env = _resume_fixture_env(tmp_path, "composer", 2)
-    assert _run_guard("composer-turn", "--goal", "composer", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "composer-turn", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
+@pytest.mark.parametrize(
+    "next_step",
+    ["在終端機執行 msa_merge 並輸入 y", "合併 PR #12", "接上電源後重開任務"],
+)
+def test_recent_resume_allows_owner_only_next_step(tmp_path: Path, next_step: str) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 3)
+    finished = _claim_and_finish(
+        "owner-step",
+        owner_env,
+        "--reason",
+        "剩下的步驟只有 Owner 能做",
+        "--next",
+        next_step,
+        "--next-by",
+        "owner",
     )
     assert finished.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--reason", "需要 Owner 看結果"),
+        ("--reason", "需要 Owner 看結果", "--next", "看結果", "--next-by", "owner"),
+        ("--reason", "Owner 沒有要求停止, 需要 Owner 看結果"),
+        ("--reason", "Owner interrupted the active turn"),
+        ("--reason", "尚未完成", "--next", "合併最新 main 後推送", "--next-by", "owner"),
+        ("--reason", "等待合併", "--next", "合併 PR #12", "--next-by", "agent"),
+        ("--next", "合併 PR #12", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "清出空間後續跑", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "rerun the authorized check", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "提供完整比對表", "--next-by", "owner"),
+    ],
+)
+def test_recent_resume_rejects_vague_or_incomplete_owner_exit(
+    tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 3)
+    assert _claim_and_finish("vague", owner_env, *extra).returncode == 4
+
+
+def test_user_started_turn_does_not_block_incomplete_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "composer", 2)
+    assert _claim_and_finish("composer-turn", owner_env).returncode == 0
 
 
 def test_resume_older_than_30_minutes_does_not_block_incomplete_finish(tmp_path: Path) -> None:
     owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 31)
-    assert _run_guard("old-resume", "--goal", "old resume", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "old-resume", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
-    )
-    assert finished.returncode == 0
+    assert _claim_and_finish("old-resume", owner_env).returncode == 0
 
 
 def test_missing_codex_record_fails_open_with_warning(tmp_path: Path) -> None:
@@ -2372,38 +2423,45 @@ def test_missing_codex_record_fails_open_with_warning(tmp_path: Path) -> None:
         "CLAUDE_CODE_SESSION_ID": "",
         "CODEX_SESSIONS_ROOT": str(tmp_path / "missing-sessions"),
     }
-    assert _run_guard("missing-log", "--goal", "missing log", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "missing-log", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
-    )
+    finished = _claim_and_finish("missing-log", owner_env)
     assert finished.returncode == 0
     assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
 
 
-def test_truncated_codex_record_fails_open_with_warning(
-    tmp_path: Path,
+@pytest.mark.parametrize("filler_mib", [1, 3, 7])
+def test_turn_start_further_back_than_one_mib_is_still_found(
+    tmp_path: Path, filler_mib: int
 ) -> None:
-    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2)
-    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
-    path = (
-        tmp_path / "sessions" / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
-        / "rollout-2026-12-24T00-00-00-resume-test.jsonl"
-    )
-    path.write_bytes(b"{" + b"x" * (300 * 1024))
-    assert _run_guard("truncated-log", "--goal", "truncated", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "truncated-log", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
-    )
+    filler = '{"type":"response_item"}\n' * (filler_mib * 1024 * 1024 // 25 + 1000)
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=filler)
+    assert _claim_and_finish("deep-turn", owner_env).returncode == 4
+
+
+def test_turn_start_beyond_eight_mib_fails_open_with_warning(tmp_path: Path) -> None:
+    filler = '{"type":"response_item"}\n' * (9 * 1024 * 1024 // 25)
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=filler)
+    finished = _claim_and_finish("too-deep", owner_env)
     assert finished.returncode == 0
     assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+def test_half_written_last_line_is_ignored(tmp_path: Path) -> None:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    half = _turn_line("composer", now)[:-4]
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=half)
+    assert _claim_and_finish("half-line", owner_env).returncode == 4
+
+
+def test_continued_conversation_log_name_is_still_found(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2)
+    log = next(Path(owner_env["CODEX_SESSIONS_ROOT"]).glob("*/*/*/*.jsonl"))
+    log.rename(log.with_name(f"{log.stem}_segment.jsonl"))
+    assert _claim_and_finish("continued-log", owner_env).returncode == 4
 
 
 def test_claude_incomplete_finish_keeps_legacy_behavior_with_warning() -> None:
     owner_env = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
-    assert _run_guard("claude-finish", "--goal", "claude", extra_env=owner_env).returncode == 0
-    finished = _run_guard(
-        "--finish", "claude-finish", "--result", "1", "--outcome", "PARTIAL", extra_env=owner_env
-    )
+    finished = _claim_and_finish("claude-finish", owner_env)
     assert finished.returncode == 0
     assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
 

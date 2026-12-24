@@ -35,10 +35,10 @@ from typing import Any, Literal, NamedTuple, cast
 from fastapi.routing import APIRoute
 
 if __package__:
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -72,6 +72,10 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
     validate_stage_merge_manifest,
 )
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
+from lottolab.interfaces.cli.heavy_slot_dispatch import (
+    maybe_exec_under_slot,
+)
+from lottolab.interfaces.cli.power_status import owner_confirmation_power_reminder
 from lottolab.interfaces.cli.replay_backfill import (
     _CELL_KEY_COLUMNS,
     _MERGE_TABLES,
@@ -3533,6 +3537,9 @@ def _merge_and_activate_single_version_cohorts(
 
 
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
@@ -3718,6 +3725,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    if argv is None and args.check:
+        queued = maybe_exec_under_slot(
+            "msa-merge-check",
+            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+        )
+        if queued is not None:
+            return queued
     if args.clean_stale_previews:
         if args.check:
             parser.error("--clean-stale-previews cannot be combined with --check")
@@ -4123,4 +4137,5 @@ _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(warn_stale_previews=True))
+    with owner_confirmation_power_reminder():
+        raise SystemExit(main(warn_stale_previews=True))

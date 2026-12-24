@@ -98,16 +98,13 @@ def _print_free_space(free_bytes: int | None, *, warn_low_space: bool = True) ->
 
 def _print_free_space_delta(start_bytes: object, finish_bytes: int | None) -> None:
     if not isinstance(start_bytes, int) or finish_bytes is None:
-        print(
-            "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN "
-            "(全機差值\uFF0C不等於本任務用量)"
-        )
+        print("FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN (全機差值\uff0c不等於本任務用量)")
         return
     delta_bytes = finish_bytes - start_bytes
     print(
         f"FREE_GIB_DELTA={delta_bytes / GIB_BYTES:+.2f} "
         f"FREE_BYTES_DELTA={delta_bytes:+d} "
-        "(全機差值\uFF0C不等於本任務用量)"
+        "(全機差值\uff0c不等於本任務用量)"
     )
 
 
@@ -147,6 +144,7 @@ class _GuardArguments(argparse.Namespace):
     reason: str | None
     finish: str | None
     result: str | None
+    review_path: list[str] | None
     outcome: str | None
     finish_for_other: bool
     amend: bool
@@ -289,9 +287,7 @@ def _build_parser() -> _GuardParser:
         "--reason",
         help="reason recorded with --release or --finish",
     )
-    parser.add_argument(
-        "--finish", metavar="CODE", help="record the outcome of an active task"
-    )
+    parser.add_argument("--finish", metavar="CODE", help="record the outcome of an active task")
     parser.add_argument(
         "--finish-for-other",
         action="store_true",
@@ -307,6 +303,15 @@ def _build_parser() -> _GuardParser:
         help=(
             "PR number (123 or '#123'), this repository's PR URL, or an existing path "
             "under .task-data/_scratch (with --finish)"
+        ),
+    )
+    parser.add_argument(
+        "--review-path",
+        action="append",
+        metavar="PATH",
+        help=(
+            "record one exact source filename or one absolute path under the main "
+            ".task-data/_scratch tree for later review; this never authorizes deletion"
         ),
     )
     parser.add_argument(
@@ -1040,8 +1045,15 @@ def _dirty_path_activity(
         return _changed_at(directory.stat(), for_record=True)
 
 
-def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
-    worktree = _matching_worktree(branch)
+def _worktree_activity(
+    branch: str,
+    now_epoch: float,
+    *,
+    for_record: bool = False,
+    worktree_path: Path | None = None,
+    path_resolved: bool = False,
+) -> float | None:
+    worktree = worktree_path if path_resolved else _matching_worktree(branch)
     if worktree is None:
         return None
     if not worktree.is_dir():
@@ -1389,6 +1401,79 @@ def _finish_result(value: str, scratch_root: Path) -> str:
     )
 
 
+_REVIEW_SOURCE_SUFFIXES = frozenset(
+    {
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cs",
+        ".css",
+        ".go",
+        ".h",
+        ".hpp",
+        ".html",
+        ".java",
+        ".js",
+        ".jsx",
+        ".kt",
+        ".lua",
+        ".mjs",
+        ".php",
+        ".pl",
+        ".py",
+        ".pyi",
+        ".rb",
+        ".rs",
+        ".scss",
+        ".sh",
+        ".sql",
+        ".swift",
+        ".ts",
+        ".tsx",
+        ".vue",
+    }
+)
+
+
+def _normalize_review_path(value: str, *, scratch_root: Path) -> str:
+    """Validate a review-only exact source path or an absolute scratch path."""
+    if (
+        not value
+        or value != value.strip()
+        or value.startswith("-")
+        or "\\" in value
+        or re.search(r"[\x00-\x1f\x7f]", value) is not None
+        or any(character in value for character in "*?[]")
+    ):
+        raise ValueError("review path must be a literal path without controls or glob syntax")
+
+    supplied = Path(value)
+    if ".." in supplied.parts or os.path.normpath(value) != value:
+        raise ValueError("review path must not contain parent or redundant path components")
+    if supplied.is_absolute():
+        try:
+            relative = supplied.relative_to(scratch_root.absolute())
+        except ValueError as exc:
+            raise ValueError(
+                "absolute review path must be a strict descendant of main .task-data/_scratch"
+            ) from exc
+        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+            raise ValueError("absolute review path must name one exact scratch item")
+        if relative.parts[0].startswith("run-guard-") or any(
+            part.casefold() == "ledger" for part in relative.parts
+        ):
+            raise ValueError("run-guard and ledger internals cannot be review targets")
+        return os.fspath(supplied)
+
+    if not supplied.parts or any(part in {"", ".", ".."} for part in supplied.parts):
+        raise ValueError("source review path must be a repo-relative exact filename")
+    if any(part.casefold() in {"data", ".git", ".task-data"} for part in supplied.parts):
+        raise ValueError("data, .git, and .task-data paths cannot be review targets")
+    if supplied.suffix.casefold() not in _REVIEW_SOURCE_SUFFIXES:
+        raise ValueError("repo-relative review path must name a source file")
+    return supplied.as_posix()
+
+
 def _result_points_to_run_guard(value: str, scratch_root: Path) -> bool:
     """Return whether a path result names a run-guard directory or its contents."""
     number = value.removeprefix("#")
@@ -1709,6 +1794,12 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
             print(f"ALREADY_DONE={path}")
             return 0
         raise
+    review_values = cast(list[str] | None, getattr(args, "review_path", None))
+    review_paths = [
+        _normalize_review_path(value, scratch_root=scratch_root)
+        for value in review_values or []
+    ]
+    review_paths = list(dict.fromkeys(review_paths))
     if not result.isdecimal() and args.outcome is None:
         _print_outcome_retry_commands(identifier, result)
         return 2
@@ -1753,6 +1844,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         "free_bytes_at_finish": free_bytes_at_finish,
         "large_files": [],
     }
+    if review_paths:
+        record["review_paths"] = review_paths
     if current_conversation is not None:
         record["conversation_id"] = current_conversation
     if args.finish_for_other:
@@ -2411,6 +2504,7 @@ def main() -> NoReturn:
         reason=None,
         finish=None,
         result=None,
+        review_path=None,
         outcome=None,
         finish_for_other=False,
         amend=False,
@@ -2441,6 +2535,8 @@ def main() -> NoReturn:
             parser.error("--next-by requires --next")
         if args.outcome is not None and args.finish is None:
             parser.error("--outcome can only be used with --finish")
+        if args.review_path and args.finish is None:
+            parser.error("--review-path can only be used with --finish")
         if args.finish_for_other and args.finish is None:
             parser.error("--finish-for-other can only be used with --finish")
         if args.amend and args.finish is None:

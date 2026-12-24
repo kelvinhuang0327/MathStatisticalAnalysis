@@ -873,7 +873,7 @@ def _add_source_order_v1_variants(
         implementation: ReplayStrategyImplementation
         if isinstance(parent.implementation, NativeSourceReplay):
             implementation = cast(
-                NativeReplayStrategyImplementation,
+                ReplayStrategyImplementation,
                 source_order_v1_native_replay(
                     parent.implementation,
                     strategy_id=strategy_id,
@@ -881,8 +881,9 @@ def _add_source_order_v1_variants(
                 ),
             )
         elif isinstance(parent.implementation, (BetAdapter, PortfolioBetAdapter)):
-            implementation = source_order_v1_adapter(
-                parent.implementation, strategy_id=strategy_id
+            implementation = cast(
+                ReplayStrategyImplementation,
+                source_order_v1_adapter(parent.implementation, strategy_id=strategy_id),
             )
         else:
             raise ValueError(f"source-order parent has no supported runtime: {parent_id}")

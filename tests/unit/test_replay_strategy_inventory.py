@@ -22,11 +22,11 @@ from lottolab.application.fixed_layout_reference_registration import (
 from lottolab.application.fixed_layout_reference_replay import (
     fixed_best_known_layout_reference_bindings,
 )
-from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,

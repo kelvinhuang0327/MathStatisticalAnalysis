@@ -273,12 +273,18 @@ class _SourceOrderBinder:
 
         if isinstance(value, FunctionType):
             return self.function(value)
-        if type(value) is tuple or type(value) is list:
-            items = cast("tuple[object, ...] | list[object]", value)
-            rebound = [self.value(item) for item in items]
-            if all(new is old for new, old in zip(rebound, items, strict=True)):
-                return value
-            return tuple(rebound) if type(value) is tuple else rebound
+        if isinstance(value, tuple):
+            items = cast("tuple[object, ...]", value)
+            rebound_tuple: tuple[object, ...] = tuple(self.value(item) for item in items)
+            if all(new is old for new, old in zip(rebound_tuple, items, strict=True)):
+                return cast(object, value)
+            return cast(object, rebound_tuple)
+        if isinstance(value, list):
+            items = cast("list[object]", value)
+            rebound_list: list[object] = [self.value(item) for item in items]
+            if all(new is old for new, old in zip(rebound_list, items, strict=True)):
+                return cast(object, value)
+            return cast(object, rebound_list)
         if type(value) is dict:
             mapping = cast("dict[object, object]", value)
             copied = {self.value(key): self.value(item) for key, item in mapping.items()}
@@ -531,7 +537,7 @@ def _source_order_copy(
     attributes["__module__"] = __name__
     attributes["__doc__"] = f"Source-order v1 sibling of {parent_type.__name__}."
     sibling_type = type(f"{parent_type.__name__}SourceOrderV1", (parent_type,), attributes)
-    sibling = cast("BetAdapter | PortfolioBetAdapter", sibling_type.__new__(sibling_type))
+    sibling = cast("BetAdapter | PortfolioBetAdapter", object.__new__(sibling_type))
     for name, value in vars(parent).items():
         if isinstance(value, (BetAdapter, PortfolioBetAdapter)):
             vars(sibling)[name] = _source_order_copy(value, binder, {})

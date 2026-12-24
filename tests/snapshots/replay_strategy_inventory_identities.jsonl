@@ -1695,6 +1695,8 @@
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_attention_replay_1bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_auto_optimizer_alpha_25bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"0e525c286c632932853278856912d825d4da12a7d5ac416517f0dbd6b39f95df","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_auto_optimizer_alpha_25bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
+{"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_auto_optimizer_alpha_25bet_sourcefix","strategy_version":"v1-source-parity"}
+{"fingerprint":"8f4aced189eaa1155d483354afe006dfeb7e92f972acaaa93c59504b6ab25981","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_auto_optimizer_alpha_25bet_sourcefix_layout","strategy_version":"v1-source-parity+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_backtest_10bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"37198f4e694b386958badc37fa8e28d9c6dad357cb51be3de0deb8abbd65e67c","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_backtest_10bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_cag_3bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
@@ -1764,6 +1766,8 @@
 {"fingerprint":"96bd2bef26d679219798c3d1ff665e8e2b039136cac4a6b1c2f36f139c44c8d1","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zdp_3bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_balance_5bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"15aad9f45140698a15e6e6456e4451d9408e4655c60857593cd780dd97c80114","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_balance_5bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
+{"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_balance_5bet_sourcefix","strategy_version":"v1-source-parity"}
+{"fingerprint":"fc9ebe8e491100d8fc9c9a655c55b71f7be4ddebcfd3a58ac1479dd6c61d41f7","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_balance_5bet_sourcefix_layout","strategy_version":"v1-source-parity+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_momentum_1bet","strategy_version":"v0.1-t539-batch15"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_split_3bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"120ec801e7c6ecff850b863bac2bde79287f1c194dc707249b34f7ee10a15837","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_zone_split_3bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}

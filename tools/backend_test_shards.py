@@ -13,7 +13,11 @@ import statistics
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import cache
+from itertools import permutations
 from pathlib import Path
 from typing import Any, cast
 
@@ -43,6 +47,8 @@ CERTIFICATE_FILES = (
     "tests/unit/test_b649_min_s2_bonf5_tied_owners_cert_r1.py",
 )
 DEFAULT_TEST_FILE_SECONDS = 1.0
+BOUNDED_COVERAGE_PARITY_FILE = "tests/unit/test_bounded_coverage_optimizer_fast.py"
+_slow_oracle_cache_patcher: pytest.MonkeyPatch | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,91 @@ class NodeIdCollector:
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self.node_ids = [item.nodeid for item in session.items]
+
+
+def _canonical_portfolio_shape(
+    portfolio: tuple[tuple[int, ...], ...],
+) -> tuple[tuple[int, ...], ...]:
+    """Canonicalize a ticket hypergraph under ticket order and number relabeling."""
+    best_masks: tuple[int, ...] | None = None
+    best_shape: tuple[tuple[int, ...], ...] | None = None
+    for ordered_tickets in permutations(portfolio):
+        masks_by_number: dict[int, int] = {}
+        for ticket_index, ticket in enumerate(ordered_tickets):
+            ticket_bit = 1 << ticket_index
+            for number in ticket:
+                masks_by_number[number] = masks_by_number.get(number, 0) | ticket_bit
+        masks = tuple(sorted(masks_by_number.values()))
+        if best_masks is None or masks < best_masks:
+            best_masks = masks
+            best_shape = tuple(
+                tuple(
+                    number_index + 1
+                    for number_index, mask in enumerate(masks)
+                    if mask & (1 << ticket_index)
+                )
+                for ticket_index in range(len(ordered_tickets))
+            )
+    assert best_shape is not None
+    return best_shape
+
+
+def patch_slow_coverage_oracle_cache() -> pytest.MonkeyPatch:
+    """Memoize exact slow-oracle calls for equivalent ticket and pool-number labels."""
+    from lottolab.research import bounded_coverage_optimizer as slow_optimizer
+
+    original: Callable[
+        [int, int, int, tuple[tuple[int, ...], ...]], Fraction
+    ] = slow_optimizer.exact_portfolio_coverage
+
+    @cache
+    def evaluate(
+        pool_size: int,
+        draw_size: int,
+        minimum_matches: int,
+        canonical_portfolio: tuple[tuple[int, ...], ...],
+    ) -> Fraction:
+        return original(pool_size, draw_size, minimum_matches, canonical_portfolio)
+
+    def cached_exact_coverage(
+        pool_size: int,
+        draw_size: int,
+        minimum_matches: int,
+        portfolio: tuple[tuple[int, ...], ...],
+    ) -> Fraction:
+        return evaluate(
+            pool_size,
+            draw_size,
+            minimum_matches,
+            _canonical_portfolio_shape(portfolio),
+        )
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(slow_optimizer, "exact_portfolio_coverage", cached_exact_coverage)
+    return patcher
+
+
+@pytest.hookimpl
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Install the exact slow-oracle cache only when its parity test file is collected."""
+    global _slow_oracle_cache_patcher
+    if _slow_oracle_cache_patcher is not None:
+        return
+    if any(
+        item.nodeid.partition("::")[0] == BOUNDED_COVERAGE_PARITY_FILE
+        for item in session.items
+    ):
+        _slow_oracle_cache_patcher = patch_slow_coverage_oracle_cache()
+
+
+@pytest.hookimpl
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Restore the slow exact oracle after the pytest process exits."""
+    del config
+    global _slow_oracle_cache_patcher
+    if _slow_oracle_cache_patcher is not None:
+        _slow_oracle_cache_patcher.undo()
+        _slow_oracle_cache_patcher = None
 
 
 def _load_timing_payload() -> dict[str, Any]:
@@ -115,10 +206,27 @@ def _load_defaulted_files(payload: dict[str, Any]) -> set[str]:
     return defaulted
 
 
+def _load_defaulted_file_shard_bias(payload: dict[str, Any]) -> dict[str, int]:
+    raw_bias = payload.get("defaulted_file_shard_bias", {})
+    if not isinstance(raw_bias, dict):
+        raise ValueError("Timing data defaulted_file_shard_bias must be an object")
+    bias: dict[str, int] = {}
+    for shard_value, adjustment in cast(dict[object, object], raw_bias).items():
+        if not isinstance(shard_value, str) or shard_value not in SHARD_IDS:
+            raise ValueError(f"Invalid defaulted-file shard bias key: {shard_value!r}")
+        if isinstance(adjustment, bool) or not isinstance(adjustment, int):
+            raise ValueError(f"Invalid defaulted-file shard bias for {shard_value}: {adjustment!r}")
+        bias[shard_value] = adjustment
+    if sum(bias.values()) != 0:
+        raise ValueError("Defaulted-file shard bias adjustments must sum to zero")
+    return bias
+
+
 def build_assignment_plan(
     timings: dict[str, float],
     test_files: set[str] | list[str] | tuple[str, ...],
     defaulted_files: set[str] | frozenset[str] = frozenset(),
+    defaulted_file_shard_bias: dict[str, int] | None = None,
 ) -> ShardPlan:
     certificate_set = set(CERTIFICATE_FILES)
     current_files = set(test_files)
@@ -155,6 +263,38 @@ def build_assignment_plan(
             )
         assignments[shard_id].append(path)
         loads[shard_id] += duration
+
+    bias = defaulted_file_shard_bias or {}
+    if sum(bias.values()) != 0:
+        raise ValueError("Defaulted-file shard bias adjustments must sum to zero")
+    receivers = {shard_id: amount for shard_id, amount in bias.items() if amount > 0}
+    for donor in SHARD_IDS:
+        move_count = -bias.get(donor, 0)
+        if move_count <= 0:
+            continue
+        candidates = [
+            path
+            for path in assignments[donor]
+            if path in defaulted_files and timings.get(path, default_seconds) == 0
+        ]
+        if move_count > len(candidates):
+            raise ValueError(f"Defaulted-file shard bias exceeds zero-duration files in {donor}")
+        moving_paths = sorted(
+            candidates,
+            key=lambda path: hashlib.sha256(path.encode("utf-8")).hexdigest(),
+        )[:move_count]
+        for path in moving_paths:
+            receiver = next(
+                (shard_id for shard_id in SHARD_IDS if receivers.get(shard_id, 0) > 0),
+                None,
+            )
+            if receiver is None:
+                raise ValueError("Defaulted-file shard bias has no receiving shard")
+            assignments[donor].remove(path)
+            assignments[receiver].append(path)
+            receivers[receiver] -= 1
+    if any(receivers.values()):
+        raise ValueError("Defaulted-file shard bias has no matching donor files")
 
     for paths in assignments.values():
         paths.sort()
@@ -203,10 +343,13 @@ def check_integrity(
         timing_payload = _load_timing_payload()
     timings = _load_timings(timing_payload)
     defaulted_files = _load_defaulted_files(timing_payload)
+    defaulted_file_shard_bias = _load_defaulted_file_shard_bias(timing_payload)
     if node_ids is None:
         node_ids = _collect_node_ids()
     collected_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
-    plan = build_assignment_plan(timings, collected_files, defaulted_files)
+    plan = build_assignment_plan(
+        timings, collected_files, defaulted_files, defaulted_file_shard_bias
+    )
     expected_counts = Counter(node_ids)
     missing_certificates = sorted(
         path
@@ -316,8 +459,9 @@ def run_pytest_files(paths: tuple[str, ...] | list[str], *, shard_id: str | None
         configured_plugins = [
             plugin.strip() for plugin in env.get("PYTEST_PLUGINS", "").split(",") if plugin.strip()
         ]
-        if "tools.backend_test_durations" not in configured_plugins:
-            configured_plugins.append("tools.backend_test_durations")
+        for plugin in ("tools.backend_test_durations", "tools.backend_test_shards"):
+            if plugin not in configured_plugins:
+                configured_plugins.append(plugin)
         env["PYTEST_PLUGINS"] = ",".join(configured_plugins)
         env["MSA_BACKEND_TEST_SHARD"] = shard_id
         env["MSA_PYTEST_GROUP_KEY"] = shard_id
@@ -336,6 +480,7 @@ def _refresh_timings() -> int:
     payload = _load_timing_payload()
     timings = _load_timings(payload)
     defaulted_files = _load_defaulted_files(payload)
+    defaulted_file_shard_bias = _load_defaulted_file_shard_bias(payload)
     node_ids = _collect_node_ids()
     collected_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
     missing_certificates = sorted(
@@ -348,7 +493,9 @@ def _refresh_timings() -> int:
             print(f"::error::Required certificate file is missing: {path}", file=sys.stderr)
         return 1
 
-    plan = build_assignment_plan(timings, collected_files, defaulted_files)
+    plan = build_assignment_plan(
+        timings, collected_files, defaulted_files, defaulted_file_shard_bias
+    )
     new_timings: dict[str, float] = {}
     new_defaulted: dict[str, float] = {}
     certificate_set = set(CERTIFICATE_FILES)
@@ -538,7 +685,12 @@ def _refresh_timings_from_ci(record_paths: list[Path]) -> int:
         json.dumps(normalized_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    plan = build_assignment_plan(new_timings, collected_files, set(new_defaulted))
+    plan = build_assignment_plan(
+        new_timings,
+        collected_files,
+        set(new_defaulted),
+        _load_defaulted_file_shard_bias(payload),
+    )
     print(f"TIMING_CI_RUN_IDS={','.join(str(run_id) for run_id in run_ids)}")
     print(f"TIMING_CI_SHARD_RECORDS={record_count}")
     print(f"TIMING_RECORDED_TEST_FILES={len(set(observed) & collected_files)}")
@@ -603,9 +755,12 @@ def main() -> int:
     timing_payload = _load_timing_payload()
     timings = _load_timings(timing_payload)
     defaulted_files = _load_defaulted_files(timing_payload)
+    defaulted_file_shard_bias = _load_defaulted_file_shard_bias(timing_payload)
     node_ids = _collect_node_ids()
     test_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
-    plan = build_assignment_plan(timings, test_files, defaulted_files)
+    plan = build_assignment_plan(
+        timings, test_files, defaulted_files, defaulted_file_shard_bias
+    )
     _report_timing_differences(plan)
     paths = plan.assignments[args.run_shard]
     print(f"CI_TEST_SHARD={args.run_shard} FILES={len(paths)}", flush=True)

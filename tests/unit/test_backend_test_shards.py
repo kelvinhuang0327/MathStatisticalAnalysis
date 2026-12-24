@@ -10,6 +10,8 @@ import tools.backend_test_durations as shard_durations
 import tools.backend_test_shards as shard_planner
 from tools.backend_test_shards import SHARD_IDS, build_assignment_plan
 
+import lottolab.research.bounded_coverage_optimizer as slow_optimizer
+
 
 def _write_ci_run_records(
     destination: Path,
@@ -175,6 +177,27 @@ def test_identical_inputs_produce_identical_file_assignments() -> None:
     )
 
 
+def test_defaulted_zero_files_apply_balanced_shard_count_bias() -> None:
+    defaulted = {f"tests/unit/test_missing_{index:02d}.py" for index in range(10)}
+    bias = {"shard-2": 1, "shard-4": -1}
+
+    plan = build_assignment_plan(
+        {path: 0.0 for path in defaulted},
+        defaulted,
+        defaulted,
+        bias,
+    )
+    counts = {shard: len(paths) for shard, paths in plan.assignments.items()}
+
+    assert counts == {
+        "shard-1": 2,
+        "shard-2": 3,
+        "shard-3": 2,
+        "shard-4": 1,
+        "shard-5": 2,
+    }
+
+
 def test_duration_summary_aggregates_measured_phases_and_limits_files() -> None:
     events = [
         shard_durations.TimingEvent("tests/unit/test_a.py::test_one", "setup", 1.0),
@@ -277,10 +300,44 @@ def test_run_shard_preserves_environment_and_pytest_exit_code(
     assert captured["check"] is False
     env = captured["env"]
     assert isinstance(env, dict)
-    assert env["PYTEST_PLUGINS"] == "other.plugin,tools.backend_test_durations"
+    assert env["PYTEST_PLUGINS"] == (
+        "other.plugin,tools.backend_test_durations,tools.backend_test_shards"
+    )
     assert env["MSA_BACKEND_TEST_SHARD"] == "shard-3"
     assert env["MSA_PYTEST_GROUP_KEY"] == "shard-3"
     assert env["BTM1_TEST_ENV"] == "preserved"
+
+
+def test_slow_oracle_cache_reuses_equivalent_ticket_and_number_labels() -> None:
+    calls = 0
+    original = slow_optimizer.exact_portfolio_coverage
+
+    def counted_exact_coverage(
+        pool_size: int,
+        draw_size: int,
+        minimum_matches: int,
+        portfolio: tuple[tuple[int, ...], ...],
+    ) -> object:
+        nonlocal calls
+        calls += 1
+        return original(pool_size, draw_size, minimum_matches, portfolio)
+
+    counter_patch = pytest.MonkeyPatch()
+    counter_patch.setattr(slow_optimizer, "exact_portfolio_coverage", counted_exact_coverage)
+    cache_patch = shard_planner.patch_slow_coverage_oracle_cache()
+    try:
+        first = slow_optimizer.exact_portfolio_coverage(
+            10, 3, 2, ((1, 2, 4), (2, 3, 5), (1, 5, 6))
+        )
+        second = slow_optimizer.exact_portfolio_coverage(
+            10, 3, 2, ((9, 25, 31), (15, 21, 31), (8, 21, 25))
+        )
+    finally:
+        cache_patch.undo()
+        counter_patch.undo()
+
+    assert first == second
+    assert calls == 1
 
 
 def test_integrity_check_emits_per_group_node_manifest(

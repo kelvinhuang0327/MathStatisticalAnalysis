@@ -1888,5 +1888,10 @@
     51260165174,
     51265583988
   ],
-  "source_record_count": 15
+  "source_record_count": 15,
+  "defaulted_file_shard_bias": {
+    "shard-2": 45,
+    "shard-4": -45
+  },
+  "defaulted_file_shard_bias_source": "K4 feedback from backend CI run 51285940469: shard-4 was 873s and shard-2 was 502s. Reallocate 45 zero-duration defaulted file slots from shard-4 to shard-2; per-file timing values remain zero."
 }

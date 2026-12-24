@@ -51,6 +51,7 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategySourceCount,
 )
 from lottolab.domain.strategies import ResponseShape, StrategyDescriptor
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
@@ -299,7 +300,8 @@ def _production_binding(
         if not descriptor.executable:
             raise ValueError("catalog marks strategy as not executable")
         if lottery_type is LotteryType.POWER_LOTTO and descriptor.strategy_id not in {
-            spec.strategy_id for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)
+            spec.strategy_id
+            for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES, *GSV2_POWER_STRATEGIES)
         }:
             raise ValueError("no complete native second-zone replay source")
         adapter_class = registry.load_adapter(descriptor.strategy_id)
@@ -13152,6 +13154,23 @@ def load_replay_strategy_inventory(
             implementation_locator=implementation_locator,
         )
 
+    p638_gsv2_bindings = tuple(
+        binding_from_p638_spec(spec) for spec in GSV2_POWER_STRATEGIES
+    )
+    for binding in p638_gsv2_bindings:
+        implementation = binding.implementation
+        implementation_locator = (
+            f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+        )
+        _add_replay_binding_item(
+            items,
+            lottery_type=LotteryType.POWER_LOTTO,
+            binding=binding,
+            source_kind="P638_REPLAY_ADAPTER",
+            source_locator="src/lottolab/strategies/adapters/powerlotto_warmup_successors.py",
+            implementation_locator=implementation_locator,
+        )
+
     code_identities, code_class_row_count = _scan_adapter_code()
     if not any(
         identity.source_path == _POWER_GRAPH_CODE_IDENTITY.source_path
@@ -13221,8 +13240,8 @@ def load_replay_strategy_inventory(
         ReplayStrategySourceCount("T539_REPLAY_ADAPTER", len(t539_bindings), len(t539_bindings)),
         ReplayStrategySourceCount(
             "P638_REPLAY_ADAPTER",
-            len(p638_bindings) + len(p638_wave2_bindings),
-            len(p638_bindings) + len(p638_wave2_bindings),
+            len(p638_bindings) + len(p638_wave2_bindings) + len(p638_gsv2_bindings),
+            len(p638_bindings) + len(p638_wave2_bindings) + len(p638_gsv2_bindings),
         ),
         ReplayStrategySourceCount(
             "STRATEGY_ADAPTER_CODE",

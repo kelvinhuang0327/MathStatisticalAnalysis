@@ -51,6 +51,7 @@ from lottolab.application.historical_replay_adapters import (
 from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
+    power_layout_spec,
     t539_layout_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
@@ -99,6 +100,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
     BigLottoQuickMlCorrectedSuccessorV2Adapter,
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
@@ -579,10 +581,16 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native DAILY_539 strategy id: {layout_id}")
             bindings[layout_id] = binding
     elif lottery_type is LotteryType.POWER_LOTTO:
-        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES):
+        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES, *GSV2_POWER_STRATEGIES):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
         for binding in power_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in GSV2_POWER_STRATEGIES:
+            binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")

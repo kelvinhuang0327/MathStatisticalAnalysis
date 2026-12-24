@@ -43,7 +43,7 @@ export function historyCountsContradiction(
   if (exactTotal === 0 && (counts.persistedCellCount > 0 || counts.savedPredictionCellCount > 0 || status === 'HAS_HISTORY')) {
     conflicts.push('API 總數為 0，但清單有歷史資料')
   }
-  if (exactTotal > 0 && status === 'NO_HISTORY') {
+  if (exactTotal > 0 && (status === 'NO_HISTORY' || status === 'NOT_SELECTED_IN_RUN')) {
     conflicts.push('同一 Run 有資料，但清單標示無歷史資料')
   }
   return conflicts.length ? `狀態矛盾：${conflicts.join('；')}` : null

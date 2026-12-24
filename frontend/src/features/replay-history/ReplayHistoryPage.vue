@@ -783,8 +783,15 @@ function exactRunHistoryContradiction(
   const exactTotal = overlay.totalCount
   const scoped = strategy.replay_history
   const conflict = historyCountsContradiction(scoped?.counts ?? null, exactTotal, scoped?.status ?? null)
-  if (conflict) return `${conflict}（exact Run×版本 predictions API：${exactTotal.toLocaleString('zh-TW')} 期）。`
-  const unlisted = unlistedHistoryCount(scoped?.counts ?? null, exactTotal)
+  return conflict && `${conflict}（exact Run×版本 predictions API：${exactTotal.toLocaleString('zh-TW')} 期）。`
+}
+
+function exactRunUnlistedNote(
+  strategy: ReplayStrategyCatalogRow,
+  overlay: ExactRunHistoryOverlay,
+): string | null {
+  if (overlay.totalCount === null || exactRunHistoryContradiction(strategy, overlay)) return null
+  const unlisted = unlistedHistoryCount(strategy.replay_history?.counts ?? null, overlay.totalCount)
   return unlisted > 0 ? `另有 ${unlisted.toLocaleString('zh-TW')} 期不在清單統計範圍。` : null
 }
 
@@ -2533,6 +2540,13 @@ function predictedNumbers(value: number[] | null | undefined): string {
               >
                 {{ exactRunHistoryContradiction(selectedExactRunCatalogRow, selectedExactRunOverlay) }}
               </p>
+              <p
+                v-if="selectedExactRunCatalogRow && exactRunUnlistedNote(selectedExactRunCatalogRow, selectedExactRunOverlay)"
+                class="replay-backfill-reason"
+                data-testid="strategy-history-unlisted-periods"
+              >
+                {{ exactRunUnlistedNote(selectedExactRunCatalogRow, selectedExactRunOverlay) }}
+              </p>
             </template>
             <p
               v-else-if="selectedExactRunOverlay.state === 'error'"
@@ -2679,6 +2693,13 @@ function predictedNumbers(value: number[] | null | undefined): string {
                           data-testid="strategy-history-contradiction"
                         >
                           {{ exactRunHistoryContradiction(strategy, overlay) }}
+                        </p>
+                        <p
+                          v-if="exactRunUnlistedNote(strategy, overlay)"
+                          class="replay-backfill-reason"
+                          data-testid="strategy-history-unlisted-periods"
+                        >
+                          {{ exactRunUnlistedNote(strategy, overlay) }}
                         </p>
                       </template>
                       <p

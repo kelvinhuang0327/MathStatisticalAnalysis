@@ -1033,3 +1033,90 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     wrapper.unmount()
   })
 })
+
+describe('Replay history status counts on the page', () => {
+  async function openOverlay(options: {
+    historyStatus: string
+    persisted: number | null
+    saved: number | null
+    statusCounts: Record<string, number> | null
+    total: number
+  }) {
+    installDefaultApi({
+      inventory: () => inventoryPage([strategy('strategy-counts', 'HAS_HISTORY')]),
+      strategies: (url) => {
+        const runId = url.searchParams.get('run_id') || 'latest-run'
+        return {
+          ...strategyPage([strategy('strategy-counts', 'HAS_HISTORY', {
+            history_run_id: runId,
+            history_status: options.historyStatus,
+            history_counts: {
+              persisted_cell_count: options.persisted,
+              saved_prediction_cell_count: options.saved,
+              execution_status_counts: options.statusCounts,
+            },
+          })]),
+          history_scope: { runs: { BIG_LOTTO: { run_id: runId } } },
+        }
+      },
+      strategyRuns: () => strategyRunsPage([strategyRun('run-counts', 'strategy-counts', 'v1')]),
+      predictions: () => predictionPage(
+        options.total > 0
+          ? [syntheticReadbackPrediction('strategy-counts', 'v1', 'run-counts', 'VERIFIED')]
+          : [],
+        options.total,
+        options.total > 1 ? 'cursor-1' : null,
+        'run-counts',
+      ),
+    })
+    const wrapper = await openBackfillPage()
+    await wrapper.get('[data-testid="strategy-run-discovery-id"]').setValue('strategy-counts')
+    await wrapper.get('[data-testid="strategy-run-discovery-version"]').setValue('v1')
+    await wrapper.get('[data-testid="strategy-run-discovery-submit"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="strategy-run-discovery-apply-run-counts-v1"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="strategy-history-overlay-query"]').trigger('click')
+    await flushPromises()
+    const row = wrapper.findAll('table')
+      .find((t) => t.find('caption').text().startsWith('Strategy identities'))!
+      .find('tbody tr')
+    return { wrapper, row }
+  }
+
+  it('shows failed and warm-up periods as counts, not as a contradiction', async () => {
+    const { wrapper, row } = await openOverlay({
+      historyStatus: 'HAS_HISTORY',
+      persisted: 2093,
+      saved: 1935,
+      statusCounts: { COMPLETE: 1935, FAILED: 108, NOT_ELIGIBLE: 50 },
+      total: 2192,
+    })
+    expect(row.text()).toContain('執行狀態期數：有票 1,935 期、執行失敗 108 期、未符合執行條件 50 期')
+    expect(row.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
+    expect(row.get('[data-testid="strategy-history-unlisted-periods"]').text()).toBe('另有 99 期不在清單統計範圍。')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['saved count exceeds API total', 'HAS_HISTORY', 5, 5, { COMPLETE: 5 }, 4],
+    ['API total is zero while history exists', 'HAS_HISTORY', 1, 1, { COMPLETE: 1 }, 0],
+    ['list says no history', 'NO_HISTORY', 0, 0, {}, 3],
+    ['list says the version is not in the Run', 'NOT_SELECTED_IN_RUN', 0, 0, {}, 3],
+    ['status counts differ from persisted count', 'HAS_HISTORY', 3, 2, { COMPLETE: 2 }, 3],
+  ])('keeps the banner for a real contradiction: %s', async (_name, historyStatus, persisted, saved, statusCounts, total) => {
+    const { wrapper, row } = await openOverlay({ historyStatus, persisted, saved, statusCounts, total })
+    expect(row.get('[data-testid="strategy-history-contradiction"]').text()).toContain('狀態矛盾')
+    wrapper.unmount()
+  })
+
+  it('shows 尚未計算 and no banner when the counts are missing', async () => {
+    const { wrapper, row } = await openOverlay({
+      historyStatus: 'HAS_HISTORY', persisted: null, saved: null, statusCounts: null, total: 4,
+    })
+    expect(row.text()).toContain('執行狀態期數：尚未計算')
+    expect(row.find('[data-testid="strategy-history-contradiction"]').exists()).toBe(false)
+    expect(row.find('[data-testid="strategy-history-unlisted-periods"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})

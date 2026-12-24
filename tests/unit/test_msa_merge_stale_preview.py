@@ -20,12 +20,18 @@ from typing import Any
 
 import pytest
 import tools.msa_merge as merge
+from tests.msa_tool_version_support import stub_official_tool_version
 from tests.unit.test_msa_merge_atomic_activate import FLAG, _Terminal, _world
 
 from lottolab.infrastructure.persistence import replay_backfill_store
 
 DATABASE = "replay-backfill.sqlite3"
 CLEAN = "--clean-stale-previews"
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge)
 
 
 def _legacy_name(token: str = "a" * 32) -> str:

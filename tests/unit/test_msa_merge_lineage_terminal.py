@@ -16,6 +16,7 @@ from typing import TextIO, cast
 
 import pytest
 import tools.msa_merge as merge_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_chain import record_latest_complete_chains
 from tools.msa_merge_lineage_terminal import (
     plan_terminal_evidence_chains,
@@ -44,6 +45,7 @@ BIG_LOTTO_COHORT = ("BIG_LOTTO", "multi", "v1")
 
 @pytest.fixture(autouse=True)
 def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
     monkeypatch.setattr(
         promotion,
         "load_boundaries",

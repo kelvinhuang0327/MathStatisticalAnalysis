@@ -14,7 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from tools import msa_backup_retention
+from tests.msa_tool_version_support import stub_official_tool_version
+from tools import msa_backup_retention, msa_delete
 from tools.msa_backup_retention import (
     Plan,
     Row,
@@ -24,6 +25,12 @@ from tools.msa_backup_retention import (
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1024**3
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_backup_retention)
+    stub_official_tool_version(monkeypatch, msa_delete)
 
 
 def timed_name(stamp: str, fill: str) -> str:

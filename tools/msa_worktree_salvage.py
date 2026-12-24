@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import msa_delete, msa_stale_clones
+from tools import msa_delete, msa_main_freshness, msa_stale_clones
 
 GIB = 1024**3
 LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
@@ -1639,6 +1639,11 @@ def execute(runtime: msa_delete.Runtime, manifest_path: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_worktree_salvage", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command", choices=["preview", "prepare", "restore"], nargs="?", default="preview"

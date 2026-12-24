@@ -26,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
 
 from lottolab.application.historical_replay_adapters import (
@@ -56,6 +57,11 @@ from lottolab.interfaces.cli.replay_backfill import (
 from lottolab.strategies.adapters.base import CausalDrawRow
 
 pytestmark = pytest.mark.synthetic
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 HELD = ReplayStrategy("held", "held", "v1", ReplayBehavior.DETERMINISTIC, 1, 1)
 FREE = ReplayStrategy("free", "free", "v1", ReplayBehavior.DETERMINISTIC, 1, 1)

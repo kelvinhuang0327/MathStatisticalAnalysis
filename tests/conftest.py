@@ -31,4 +31,6 @@ def isolate_msa_merge_space_lease(
     if lease is None or not name.startswith(("test_msa_merge", "test_msa_clone_merge")):
         return
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: 1 << 50)
+    # msa_space_lease refuses writes from a checkout that differs from origin/main.
+    monkeypatch.setattr(lease, "check_official_tool_version", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(lease, "DEFAULT_ROOT", tmp_path / "scratch" / "space-leases")

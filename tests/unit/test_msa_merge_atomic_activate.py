@@ -18,6 +18,7 @@ from typing import Any, TextIO
 
 import pytest
 import tools.msa_merge as merge_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
@@ -36,6 +37,11 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 from lottolab.infrastructure.persistence.replay_stage_manifest import build_stage_merge_manifest
 
 FLAG = "--and-activate-single-version-cohorts"
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
 
 
 class _Terminal(io.StringIO):

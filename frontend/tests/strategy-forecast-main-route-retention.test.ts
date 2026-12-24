@@ -34,9 +34,11 @@ afterEach(() => {
 describe('Strategy Forecast Research route retention', () => {
   it('mounts the research page and keeps Replay History independently reachable', async () => {
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
+    await flushPromises()
     unmountApp = () => wrapper.unmount()
 
-    const navigation = wrapper.get('nav[aria-label="Primary navigation"]')
+    const navigation = wrapper.get('nav[aria-label="主要導覽"]')
     const researchLink = navigation.get('a[href="#/strategy-forecast-research"]')
     const replayHistoryLink = navigation.get('a[href="#/replay-history"]')
 
@@ -56,11 +58,18 @@ describe('Strategy Forecast Research route retention', () => {
       expect(navigation.find(`a[href="${href}"]`).exists()).toBe(true)
     }
 
+    const replayHistoryGroup = replayHistoryLink.element.closest('details')
+    if (replayHistoryGroup && !replayHistoryGroup.open) {
+      const summary = replayHistoryGroup.querySelector('summary')
+      const groupToggle = navigation.findAll('summary').find((candidate) => candidate.element === summary)
+      await groupToggle?.trigger('click')
+    }
     const routeChanged = new Promise<void>((resolve) => {
       window.addEventListener('hashchange', () => resolve(), { once: true })
     })
     await replayHistoryLink.trigger('click')
     await routeChanged
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     expect(window.location.hash).toBe('#/replay-history')
@@ -71,12 +80,14 @@ describe('Strategy Forecast Research route retention', () => {
     expect(navigation.findAll('a[aria-current="page"]')).toHaveLength(1)
   })
 
-  it('mounts Replay History directly with only its own navigation entry active', () => {
+  it('mounts Replay History directly with only its own navigation entry active', async () => {
     window.history.replaceState(null, '', '#/replay-history')
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
+    await flushPromises()
     unmountApp = () => wrapper.unmount()
 
-    const navigation = wrapper.get('nav[aria-label="Primary navigation"]')
+    const navigation = wrapper.get('nav[aria-label="主要導覽"]')
     expect(wrapper.find('[data-testid="replay-history-page"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="strategy-forecast-research-page"]').exists()).toBe(false)
     expect(navigation.get('a[href="#/replay-history"]').attributes('aria-current')).toBe('page')

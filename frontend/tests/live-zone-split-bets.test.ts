@@ -264,6 +264,7 @@ describe('LiveZoneSplitBetsPage', () => {
     window.location.hash = '#/live-zone-split-bets'
     fetchMock.mockResolvedValue(apiResponse(okResponse()))
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     expect(wrapper.find('#live-zone-split-bets-title').exists()).toBe(true)

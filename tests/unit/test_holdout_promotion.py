@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 
 from lottolab.application.holdout import promotion as h
 from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
@@ -333,6 +334,7 @@ def test_rejections_that_write_nothing_skip_the_freshness_check(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
     monkeypatch.setattr(cli, "check_main_freshness", stale_checkout)
     argv = [
         "msa_promote",
@@ -369,6 +371,7 @@ def test_ledger_is_shared_by_every_checkout() -> None:
 
 def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
 
     class FixedDate(date):
         @classmethod
@@ -445,6 +448,7 @@ def test_cli_refuses_missing_shared_log_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
     tickets, draws = samples()
 
     def fake_read(_ids: Sequence[str]) -> list[dict[str, Any]]:

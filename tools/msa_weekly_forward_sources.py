@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, random_win_probability
-from lottolab.application.holdout.promotion import draw_upper_bound, reserved_draw_ids
+from lottolab.application.holdout.promotion import reserved_draw_ids
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_win_probability,
 )
@@ -445,10 +445,6 @@ def _latest_forward_draws(database: Path) -> dict[str, str | None]:
     with sqlite3.connect(uri, uri=True) as connection:
         connection.execute("PRAGMA query_only = ON")
         for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"):
-            upper = draw_upper_bound(lottery)
-            if upper is None:
-                result[lottery] = None
-                continue
             holdout, deferred = reserved_draw_ids(lottery)
             reserved = sorted(holdout | deferred)
             placeholders = ",".join("?" for _ in reserved)
@@ -457,13 +453,11 @@ def _latest_forward_draws(database: Path) -> dict[str, str | None]:
             )
             query = (
                 "SELECT draw_number FROM draws WHERE lottery_type = ? AND draw_date >= ? "
-                "AND CAST(draw_number AS INTEGER) <= ? "
                 f"{exclude} ORDER BY draw_date DESC, CAST(draw_number AS INTEGER) DESC LIMIT 1"
             )
             values: tuple[object, ...] = (
                 lottery,
                 TAIPEI_FORWARD_START.isoformat(),
-                upper,
                 *reserved,
             )
             row = connection.execute(query, values).fetchone()

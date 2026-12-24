@@ -133,7 +133,7 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
     records.write_text("{}\n", encoding="utf-8")
     original_database = database.read_bytes()
     original_records = records.read_bytes()
-    (main_root / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
+    (main_root.parent / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
         parents=True
     )
 
@@ -278,6 +278,36 @@ def test_summary_starts_with_full_owner_sync_instruction() -> None:
     assert owner_command in summary.splitlines()[0]
     assert "115000308" in summary
     assert "沒有顯著性" in summary
+
+
+def test_forward_additions_preserve_the_existing_summary_bytes() -> None:
+    legacy = msa_weekly_cycle.render_summary(
+        owner_command="/project/tools/msa_sync_draws.py --official --execute",
+        sync_preview="preview\n",
+        settled_records=[],
+        planned_records=[],
+        weekly_report={"summary": []},
+        plan_week=date(2026, 12, 28),
+        draw_source="private clone",
+        write_result="preview",
+    )
+    augmented = msa_weekly_cycle.render_summary(
+        owner_command="/project/tools/msa_sync_draws.py --official --execute",
+        sync_preview="preview\n",
+        settled_records=[],
+        planned_records=[],
+        weekly_report={"summary": []},
+        plan_week=date(2026, 12, 28),
+        draw_source="private clone",
+        write_result="preview",
+        next_registration_line="下一次最晚登記：2026-12-28（週一 20:00，台北時間）",
+        forward_sections="## 新增來源區塊",
+    )
+    first_newline = augmented.index("\n")
+    second_newline = augmented.index("\n", first_newline + 1)
+    without_deadline = augmented[: first_newline + 1] + augmented[second_newline + 1 :]
+
+    assert without_deadline.startswith(legacy)
 
 
 def test_summary_omits_report_cells_without_evaluated_or_missing_draws() -> None:
@@ -593,7 +623,7 @@ def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
 
     monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
     monkeypatch.setattr(msa_weekly_cycle, "apply_private_official_stage", apply_nothing)
-    (main_root / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
+    (main_root.parent / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
         parents=True
     )
     return scratch_root / "weekly-cycle", records, database
@@ -743,7 +773,7 @@ def test_forward_source_failure_keeps_weekly_preview_and_writes_reason(
     output_root, records, database = paths
     records_before = records.read_bytes()
     database_before = database.read_bytes()
-    loop_root = records.parents[2] / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+    loop_root = records.parents[3] / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
     if failure == "missing-loop":
         loop_root.rmdir()
     tools = _Tools(

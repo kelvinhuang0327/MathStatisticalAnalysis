@@ -908,7 +908,7 @@ def run_cycle(
         try:
             source_summary = msa_weekly_forward_sources.collect_forward_sources(
                 database=clone_database,
-                loop_root=main_root
+                loop_root=main_root.parent
                 / ".task-data"
                 / "B649_OPERATIONAL_PREDICTION_LOOP_R1",
                 run_root=run_root,

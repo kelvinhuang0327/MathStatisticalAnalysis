@@ -1268,6 +1268,18 @@ def _pr_text(
     return f"#{value} {_clean_text(state, limit=24)}"
 
 
+def _command_for_item(item: JsonObject, repo_root: Path) -> str:
+    path = item.get("path")
+    if not isinstance(path, str) or not path:
+        return "查不到"
+    python = repo_root / ".venv" / "bin" / "python"
+    if item.get("category") in SAVE_CATEGORIES:
+        tool = repo_root / "tools" / "msa_worktree_salvage.py"
+        return shlex.join([str(python), str(tool), "preview"])
+    tool = repo_root / "tools" / "msa_delete.py"
+    return shlex.join([str(python), str(tool), path])
+
+
 def _worktree_branches(repo_root: Path) -> dict[str, str]:
     """Read Git's registered path/branch mapping without accessing individual worktrees."""
     if not (repo_root / ".git").exists():

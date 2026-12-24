@@ -59,6 +59,8 @@ def _safe_root(path: Path) -> Path:
         raise ReplaySourceError(f"output root must be under {SCRATCH}")
     if any(part.casefold() == "lotterynew" for part in resolved.parts):
         raise ReplaySourceError("LotteryNew output paths are forbidden")
+    if resolved.is_symlink():
+        raise ReplaySourceError("output root must not be a symbolic link")
     if not resolved.resolve().is_relative_to(scratch):
         raise ReplaySourceError("output root must not traverse a symbolic link outside scratch")
     return resolved

@@ -157,7 +157,10 @@ def test_asm_source_spec_retains_three_valid_power_tickets() -> None:
 
 def test_two_bet_source_specs_preserve_complete_ticket_boundaries() -> None:
     from lottolab.strategies.adapters.powerlotto_source_v1 import (
+        GEMINI_V1_SOURCE_V1,
+        TWO_BET_ELITE_SOURCE_V1,
         TWO_BET_OPTIMIZER_SOURCE_V1,
+        TWO_BET_OPTIMIZER_V2_SOURCE_V1,
     )
     from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
 
@@ -170,10 +173,122 @@ def test_two_bet_source_specs_preserve_complete_ticket_boundaries() -> None:
         for index in range(150)
     )
     for spec, original_id in (
+        (GEMINI_V1_SOURCE_V1, "power_biglotto_gemini_v1_2bet"),
+        (TWO_BET_ELITE_SOURCE_V1, "power_biglotto_two_bet_elite_2bet"),
         (TWO_BET_OPTIMIZER_SOURCE_V1, "power_biglotto_two_bet_optimizer_2bet"),
+        (TWO_BET_OPTIMIZER_V2_SOURCE_V1, "power_biglotto_two_bet_optimizer_v2_2bet"),
     ):
         original = WAVE4_STRATEGY_BY_ID[original_id]
         after = spec.predict_tickets(history, LotteryType.POWER_LOTTO)
         assert spec.strategy_id == original.strategy_id + "__source_v1"
         assert len(after) == 2
+        assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_cag_source_spec_retains_three_valid_power_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import CAG_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    original = WAVE5_STRATEGY_BY_ID["power_biglotto_cag_3bet"]
+    after = CAG_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert CAG_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert len(after) == 3
+    assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_dms_and_hpsb_source_specs_return_complete_power_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import DMS_SOURCE_V1, HPSB_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    for spec, original_id, count in (
+        (DMS_SOURCE_V1, "power_biglotto_dms_3bet", 3),
+        (HPSB_SOURCE_V1, "power_biglotto_hpsb_1bet", 1),
+    ):
+        original = WAVE5_STRATEGY_BY_ID[original_id]
+        after = spec.predict_tickets(history, LotteryType.POWER_LOTTO)
+        assert spec.strategy_id == original.strategy_id + "__source_v1"
+        assert len(after) == count
+        assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_auto_optimizer_source_spec_returns_25_complete_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import AUTO_OPTIMIZER_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    original = WAVE4_STRATEGY_BY_ID["power_biglotto_auto_optimizer_alpha_25bet"]
+    after = AUTO_OPTIMIZER_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert AUTO_OPTIMIZER_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert len(after) == 25
+    assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_zdp_source_spec_returns_complete_power_tickets() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import ZDP_SOURCE_V1
+    from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    original = WAVE5_STRATEGY_BY_ID["power_biglotto_zdp_3bet"]
+    after = ZDP_SOURCE_V1.predict_tickets(history, LotteryType.POWER_LOTTO)
+
+    assert ZDP_SOURCE_V1.strategy_id == original.strategy_id + "__source_v1"
+    assert len(after) == 3
+    assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)
+
+
+def test_batch15_source_specs_keep_power_ticket_boundaries() -> None:
+    from lottolab.strategies.adapters.powerlotto_source_v1 import (
+        DM_DMS_SOURCE_V1,
+        DMS_SOLO_SOURCE_V1,
+    )
+    from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGY_BY_ID
+
+    history = tuple(
+        _row(
+            f"114{index + 1:06d}",
+            f"2025-{index // 28 + 1:02d}-{index % 28 + 1:02d}",
+            tuple(sorted(((index + 5 * offset) % 38) + 1 for offset in range(6))),
+        )
+        for index in range(150)
+    )
+    for spec, original_id, count in (
+        (DM_DMS_SOURCE_V1, "power_biglotto_dm_dms_2bet", 2),
+        (DMS_SOLO_SOURCE_V1, "power_biglotto_dms_1bet", 1),
+    ):
+        original = WAVE6_STRATEGY_BY_ID[original_id]
+        after = spec.predict_tickets(history, LotteryType.POWER_LOTTO)
+        assert spec.strategy_id == original.strategy_id + "__source_v1"
+        assert len(after) == count
         assert all(len(first) == 6 and 1 <= second <= 8 for first, second in after)

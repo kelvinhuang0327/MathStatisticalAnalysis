@@ -6,19 +6,26 @@ necessarily chronological.
 """
 
 import math
-from collections import Counter
+import random
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from functools import lru_cache
+from itertools import combinations
 
 from lottolab.strategies.adapters.powerlotto_biglotto_core import (
     MAXIMUM,
     MINIMUM,
     PICK_COUNT,
+    bayesian_ticket,
     deviation_ticket,
     frequency_ticket,
     hot_cold_mix_ticket,
     kill_numbers,
     markov_ticket,
+    repeat_booster_ticket,
     statistical_ticket,
     ticket,
+    trend_ticket,
     weighted_candidates,
 )
 from lottolab.strategies.adapters.powerlotto_wave1 import (
@@ -336,3 +343,461 @@ TWO_BET_OPTIMIZER_SOURCE_V1 = P638StrategySpec(
     _predictor=_two_bet_optimizer_source_v1,
 )
 
+
+
+def _cag_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(history), 2.0),
+            (source_markov_ticket(history), 1.5),
+            (statistical_ticket(history), 1.0),
+        ),
+        limit=18,
+        excluded=kill_numbers(history, 10),
+    )
+    matrix: defaultdict[int, Counter[int]] = defaultdict(Counter)
+    for draw in history[-200:]:
+        for left, right in combinations(draw.numbers, 2):
+            matrix[left][right] += 1
+            matrix[right][left] += 1
+    pool = set(candidates)
+    rows: list[tuple[int, ...]] = []
+    for anchor in candidates[:3]:
+        companions = [
+            (candidate, matrix[anchor][candidate]) for candidate in pool if candidate != anchor
+        ]
+        companions.sort(key=lambda entry: (entry[1], -candidates.index(entry[0])), reverse=True)
+        rows.append(ticket([anchor, *(entry[0] for entry in companions[: PICK_COUNT - 1])]))
+    return tuple(rows)
+
+
+CAG_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_cag_3bet__source_v1",
+    strategy_version="v1-source-order-p638",
+    native_ticket_count=3,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source-order correction for CAG; existing product statistical settings "
+        "are retained and can differ from the donor. Not registered pending acceptance."
+    ),
+    _predictor=_cag_source_v1,
+)
+
+
+_TicketPredictor = Callable[[tuple[P638HistoryRow, ...]], tuple[int, ...]]
+
+
+@lru_cache(maxsize=4096)
+def _source_engine_output(method: str, history: tuple[P638HistoryRow, ...]) -> tuple[int, ...]:
+    methods: dict[str, _TicketPredictor] = {
+        "frequency": frequency_ticket,
+        "bayesian": bayesian_ticket,
+        "markov": source_markov_ticket,
+        "trend": trend_ticket,
+        "deviation": deviation_ticket,
+        "statistical": statistical_ticket,
+        "zone_balance": source_zone_balance_ticket,
+        "hot_cold_mix": hot_cold_mix_ticket,
+    }
+    return methods[method](history)
+
+
+def _dms_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    method_order = (
+        "frequency", "bayesian", "markov", "trend", "deviation", "statistical",
+        "zone_balance", "hot_cold_mix",
+    )
+    performance: Counter[str] = Counter()
+    for index in range(10, 30):
+        offset = 30 - index
+        actual = set(history[-offset].numbers)
+        past = history[:-offset]
+        for method in method_order:
+            try:
+                performance[method] += len(set(_source_engine_output(method, past)) & actual)
+            except Exception:
+                continue
+    selected = [method for method, _score in performance.most_common(3)]
+    rows: list[tuple[int, ...]] = []
+    for method in selected:
+        try:
+            rows.append(_source_engine_output(method, history))
+        except Exception:
+            continue
+    while len(rows) < 3:
+        rows.append(statistical_ticket(history))
+    return tuple(rows)
+
+
+DMS_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_dms_3bet__source_v1",
+    strategy_version="v1-source-order-zones-p638",
+    native_ticket_count=3,
+    min_history=20,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source engine order and zone-count correction for DMS; "
+        "existing product settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_dms_source_v1,
+)
+
+
+def _hpsb_apply_zdp(candidates: list[int]) -> tuple[int, ...]:
+    first_cut = MAXIMUM // 3
+    second_cut = 2 * (MAXIMUM // 3)
+    zones = {
+        "low": (MINIMUM, first_cut),
+        "mid": (first_cut + 1, second_cut),
+        "high": (second_cut + 1, MAXIMUM),
+    }
+    high_maximum = 2 if MAXIMUM - second_cut < 10 else 3
+    selected: list[int] = []
+    counts: Counter[str] = Counter()
+    for number in candidates:
+        if len(selected) >= PICK_COUNT:
+            break
+        target = next(
+            (name for name, (start, end) in zones.items() if start <= number <= end),
+            None,
+        )
+        maximum = high_maximum if target == "high" else 3
+        if target is None or counts[target] < maximum:
+            selected.append(number)
+            if target is not None:
+                counts[target] += 1
+    if len(selected) < PICK_COUNT:
+        selected.extend(number for number in candidates if number not in selected)
+    return ticket(selected[:PICK_COUNT])
+
+
+def _hpsb_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    methods: tuple[tuple[str, _TicketPredictor], ...] = (
+        ("hot_cold_mix", hot_cold_mix_ticket),
+        ("markov", source_markov_ticket),
+        ("deviation", deviation_ticket),
+        ("trend", trend_ticket),
+        ("statistical", statistical_ticket),
+    )
+    if len(history) < 20:
+        votes: defaultdict[int, float] = defaultdict(float)
+        for predictor, weight in (
+            (statistical_ticket, 1.5),
+            (source_markov_ticket, 2.0),
+            (repeat_booster_ticket, 1.2),
+            (bayesian_ticket, 1.5),
+            (hot_cold_mix_ticket, 1.2),
+            (deviation_ticket, 0.8),
+        ):
+            try:
+                for rank, number in enumerate(predictor(history)):
+                    votes[number] += weight * (0.8 + 0.2 * ((PICK_COUNT - rank) / PICK_COUNT))
+            except ValueError:
+                continue
+        candidates = sorted(votes, key=lambda number: votes[number], reverse=True)
+        return (_hpsb_apply_zdp(candidates),)
+    performance: Counter[str] = Counter()
+    for name, predictor in methods:
+        for offset in range(15):
+            index = len(history) - 15 + offset
+            if index <= 0:
+                continue
+            try:
+                if len(set(predictor(history[:index])) & set(history[index].numbers)) >= 3:
+                    performance[name] += 1
+            except ValueError:
+                continue
+    chosen_name = performance.most_common(1)[0][0] if performance else "hot_cold_mix"
+    methods_by_name: dict[str, _TicketPredictor] = dict(methods)
+    chosen = methods_by_name[chosen_name]
+    return (_hpsb_apply_zdp(list(chosen(history))),)
+
+
+
+HPSB_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_hpsb_1bet__source_v1",
+    strategy_version="v1-source-order-p638",
+    native_ticket_count=1,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source Markov-order correction for HPSB; existing product settings "
+        "retained. Not registered pending acceptance."
+    ),
+    _predictor=_hpsb_source_v1,
+)
+
+
+def _auto_optimizer_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    methods = (
+        source_zone_balance_ticket,
+        bayesian_ticket,
+        trend_ticket,
+        frequency_ticket,
+        deviation_ticket,
+    )
+    return tuple(
+        method(history[-window:]) for method in methods for window in (50, 100, 200, 300, 500)
+    )
+
+
+AUTO_OPTIMIZER_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_auto_optimizer_alpha_25bet__source_v1",
+    strategy_version="v1-source-order-zones-p638",
+    native_ticket_count=25,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source order and range-dependent zone correction for auto optimizer; "
+        "existing product settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_auto_optimizer_source_v1,
+)
+
+
+def source_frequency_ticket(history: tuple[P638HistoryRow, ...]) -> tuple[int, ...]:
+    if not history:
+        raise ValueError("FROZEN_FREQUENCY_REQUIRES_HISTORY")
+    basic = Counter(number for draw in history for number in draw.numbers)
+    theoretical = len(history) * PICK_COUNT / (MAXIMUM - MINIMUM + 1)
+    gaps: dict[int, int] = {}
+    for number in range(MINIMUM, MAXIMUM + 1):
+        for index, draw in enumerate(history):
+            if number in draw.numbers:
+                gaps[number] = index
+                break
+        else:
+            gaps[number] = len(history)
+    weighted: defaultdict[int, float] = defaultdict(float)
+    total_weight = 0.0
+    ascending = history[0].date < history[-1].date
+    recent = reversed(history[-200:]) if ascending else iter(history[:200])
+    for age, draw in enumerate(recent):
+        for number in draw.numbers:
+            ratio = basic.get(number, 0) / theoretical if theoretical else 0.0
+            if ratio > 1.3:
+                decay = 0.018
+            elif ratio > 1.1:
+                decay = 0.013
+            elif ratio < 0.7:
+                decay = 0.007
+            elif ratio < 0.9:
+                decay = 0.009
+            else:
+                decay = 0.01
+            weight = math.exp(-decay * age)
+            weighted[number] += weight
+            total_weight += weight
+    maximum_gap = max(gaps.values()) if gaps else 1
+    average_weight = total_weight / (MAXIMUM - MINIMUM + 1)
+    scores = {
+        number: 0.4 * (weighted.get(number, 0.0) / average_weight if total_weight > 0 else 0.0)
+        + 0.6 * (gaps[number] / maximum_gap if maximum_gap > 0 else 0.0)
+        for number in range(MINIMUM, MAXIMUM + 1)
+    }
+    return ticket(sorted(scores, key=lambda number: scores[number], reverse=True)[:PICK_COUNT])
+
+
+def _two_bet_optimizer_v2_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    source_history = tuple(reversed(history))
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(source_history), 1.5),
+            (source_markov_ticket(source_history), 1.5),
+            (statistical_ticket(source_history), 1.2),
+            (bayesian_ticket(source_history), 1.0),
+            (source_frequency_ticket(source_history), 1.0),
+        ),
+        limit=18,
+    )
+    return (ticket(candidates[:PICK_COUNT]), ticket(candidates[4 : 4 + PICK_COUNT]))
+
+
+TWO_BET_OPTIMIZER_V2_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_two_bet_optimizer_v2_2bet__source_v1",
+    strategy_version="v1-source-order-frequency-p638",
+    native_ticket_count=2,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source prediction-call history and frequency-order correction; "
+        "existing product statistical settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_two_bet_optimizer_v2_source_v1,
+)
+
+
+def _two_bet_elite_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    source_history = tuple(reversed(history))
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(source_history), 2.5),
+            (source_markov_ticket(source_history), 2.0),
+            (statistical_ticket(source_history), 1.5),
+            (source_zone_balance_ticket(source_history), 1.5),
+            (source_frequency_ticket(source_history), 1.0),
+        ),
+        limit=20,
+        excluded=kill_numbers(source_history, 8),
+    )
+    second = (
+        candidates[PICK_COUNT : 2 * PICK_COUNT]
+        if len(candidates) >= 2 * PICK_COUNT
+        else candidates[:PICK_COUNT]
+    )
+    return (ticket(candidates[:PICK_COUNT]), ticket(second))
+
+
+TWO_BET_ELITE_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_two_bet_elite_2bet__source_v1",
+    strategy_version="v1-source-order-engines-p638",
+    native_ticket_count=2,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source prediction-call history and engine-order correction; "
+        "existing product statistical settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_two_bet_elite_source_v1,
+)
+
+
+def _gemini_v1_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    source_history = tuple(reversed(history))
+    candidates = weighted_candidates(
+        (
+            (deviation_ticket(source_history), 2.5),
+            (source_markov_ticket(source_history), 1.5),
+            (statistical_ticket(source_history), 1.0),
+        ),
+        limit=12,
+    )
+    return (ticket(candidates[:PICK_COUNT]), ticket(candidates[3 : 3 + PICK_COUNT]))
+
+
+GEMINI_V1_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_gemini_v1_2bet__source_v1",
+    strategy_version="v1-source-causal-order-p638",
+    native_ticket_count=2,
+    min_history=50,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental causal source-order correction for Gemini V1; product method weights and "
+        "statistical settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_gemini_v1_source_v1,
+)
+
+
+def _zdp_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    top_30 = weighted_candidates(
+        (
+            (deviation_ticket(history), 1.5),
+            (source_markov_ticket(history), 1.5),
+            (statistical_ticket(history), 2.0),
+        ),
+        limit=30,
+        excluded=kill_numbers(history, 10),
+    )
+    first_cut = MAXIMUM // 3
+    second_cut = 2 * (MAXIMUM // 3)
+    low = [number for number in top_30 if MINIMUM <= number <= first_cut]
+    middle = [number for number in top_30 if first_cut < number <= second_cut]
+    high = [number for number in top_30 if second_cut < number <= MAXIMUM]
+    rows: list[tuple[int, ...]] = []
+    for heavy, others in ((low, middle + high), (middle, low + high), (high, low + middle)):
+        rng = random.Random(42)
+        row = list(heavy[:4])
+        for number in others:
+            if len(row) >= PICK_COUNT:
+                break
+            if number not in row:
+                row.append(number)
+        while len(row) < PICK_COUNT:
+            row.append(rng.randint(MINIMUM, MAXIMUM))
+        rows.append(ticket(row))
+    return tuple(rows)
+
+
+
+ZDP_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_zdp_3bet__source_v1",
+    strategy_version="v1-source-markov-order-p638",
+    native_ticket_count=3,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source Markov-order correction for ZDP; product zone and statistical "
+        "settings retained. Not registered pending acceptance."
+    ),
+    _predictor=_zdp_source_v1,
+)
+
+
+_BATCH15_METHOD_ORDER = ("hot_cold_mix", "markov", "deviation", "trend", "statistical")
+
+
+def _batch15_audit(history: tuple[P638HistoryRow, ...]) -> list[tuple[str, int]]:
+    performance: list[tuple[str, int]] = []
+    for method in _BATCH15_METHOD_ORDER:
+        hits = 0
+        for offset in range(15):
+            index = len(history) - 15 + offset
+            if index <= 0:
+                continue
+            try:
+                predicted = _source_engine_output(method, history[:index])
+            except ValueError:
+                continue
+            if len(set(predicted) & set(history[index].numbers)) >= 3:
+                hits += 1
+        performance.append((method, hits))
+    return performance
+
+
+def _dm_dms_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    ranked = sorted(_batch15_audit(history), key=lambda row: row[1], reverse=True)
+    rows: list[tuple[int, ...]] = []
+    for method, _hits in ranked[:2]:
+        try:
+            rows.append(_source_engine_output(method, history))
+        except ValueError:
+            continue
+    return tuple(rows)
+
+
+def _dms_solo_source_v1(history: tuple[P638HistoryRow, ...]) -> P638FirstZoneTicketSet:
+    if len(history) <= 50:
+        return (hot_cold_mix_ticket(history),)
+    performance = _batch15_audit(history)
+    best = max(performance, key=lambda row: row[1])[0]
+    return (_source_engine_output(best, history),)
+
+
+DM_DMS_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_dm_dms_2bet__source_v1",
+    strategy_version="v1-source-draw-order-p638",
+    native_ticket_count=2,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source draw-aware engine ordering for DM-DMS; product settings retained. "
+        "Not registered pending acceptance."
+    ),
+    _predictor=_dm_dms_source_v1,
+    source_native_closure_ticket_counts=(0, 1),
+)
+
+DMS_SOLO_SOURCE_V1 = P638StrategySpec(
+    strategy_id="power_biglotto_dms_1bet__source_v1",
+    strategy_version="v1-source-draw-order-p638",
+    native_ticket_count=1,
+    min_history=1,
+    source_paths=("src/lottolab/strategies/adapters/powerlotto_source_v1.py",),
+    provenance=(
+        "Experimental source draw-aware engine ordering for DMS solo; product settings retained. "
+        "Not registered pending acceptance."
+    ),
+    _predictor=_dms_solo_source_v1,
+)

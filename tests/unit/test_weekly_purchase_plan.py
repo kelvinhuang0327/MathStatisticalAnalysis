@@ -38,7 +38,7 @@ ACCEPTANCE = {
     100: Fraction(2034, 9139),
     300: Fraction(115742, 191919),
     500: Fraction(156697, 191919),
-    1000: Fraction(1925295865, 1961515521),
+    1000: Fraction(81293, 82251),
 }
 
 
@@ -235,7 +235,7 @@ def test_forward_records_use_the_scoreboard_settlement_fields(
         seen.add((key["lottery_type"], number, budget))
     numbers = {(_key(r)["lottery_type"], r["target_draw_date"]): _number(r) for r in records}
     assert numbers[("DAILY_539", "2026-12-21")] == "115000301"
-    assert numbers[("DAILY_539", "2026-12-26")] == "115000306"
+    assert numbers[("DAILY_539", "2026-12-25")] == "115000305"
 
 
 def test_forward_records_reset_the_sequence_at_the_roc_year(
@@ -250,7 +250,7 @@ def test_forward_records_reset_the_sequence_at_the_roc_year(
     by_date = {r["target_draw_date"]: _number(r) for r in records}
     assert by_date["2026-12-31"] == "115000304"
     assert by_date["2027-01-01"] == "116000001"
-    assert by_date["2027-01-02"] == "116000002"
+    assert "2027-01-02" not in by_date
 
 
 def test_forward_records_refuse_late_or_stale_inputs(
@@ -278,9 +278,10 @@ def test_text_and_json_show_both_week_probabilities(capsys: pytest.CaptureFixtur
     assert cli.main(["--budget", "1000"], now=now) == 0
     text = capsys.readouterr().out
     assert "2026-12-21 至 2026-12-27" in text
-    assert "逐期合成 1925295865/1961515521" in text
-    assert "#707 理論值 98.1535%（1925295865/1961515521）　相等" in text
-    assert "01 02 03 04 05" in text and "已證明最佳" in text and "已知最佳（未證明）" in text
+    assert "逐期合成 81293/82251" in text
+    assert "#707 理論值 98.8353%（81293/82251）　相等" in text
+    assert "01 02 11 18 30" in text and "已知最佳（未證明）" in text
+    assert "已證明最佳" not in text
     assert cli.main(["--budget", "100", "300", "500", "1000", "--format", "json"], now=now) == 0
     document = json.loads(capsys.readouterr().out)
     for result, (budget, theory) in zip(document["results"], ACCEPTANCE.items(), strict=True):

@@ -19,8 +19,8 @@ _MANUAL = "NEEDS_MANUAL_REVIEW"
 _TARGET = "docs/research/p638-k10-k20-layout-search-r1.json"
 # Pin the triage inventory and the names of the other reviewed research files.
 # Adding a file requires registering it or deliberately reviewing this pin.
-_INVENTORY_SHA256 = "2dde413f2bfc0e5b8c6c29d6c362b3f68b9f258f5acfcd9144d8a8670811a7df"
-_OTHER_NAMES_SHA256 = "51cb3e8a1a9e049fbedc72c3cb35d18911899423beb1fa5d197c0afe42c3b61e"
+_INVENTORY_SHA256 = "f4937fb1c131dc017894a64f639e855efadd56d5ad1df0308611f8d6a5aa6675"
+_OTHER_NAMES_SHA256 = "85e3a8c85315483eb2cf20209501dab0afcc79b661c73386296a970b5f881771"
 # The first file names an output. The other two extract only layout and
 # provenance fields; the latter also hashes the complete source for provenance.
 _REVIEWED_SOURCES = {
@@ -97,14 +97,14 @@ def test_manifest_is_exact_well_formed_and_present() -> None:
     manifest = _manifest()
     assert set(manifest) == {"entries", "structural_extraction"}
     entries = manifest["entries"]
-    assert len(entries) == 135
+    assert len(entries) == 136
     normalized = json.loads(json.dumps(entries))
     encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(encoded).hexdigest() == _INVENTORY_SHA256
     names = [entry["path"] for entry in entries]
     assert names == sorted(set(names))
     assert sum(entry["category"] == _CONFIRMED for entry in entries) == 3
-    assert sum(entry["category"] == _MANUAL for entry in entries) == 132
+    assert sum(entry["category"] == _MANUAL for entry in entries) == 133
     for entry in entries:
         assert set(entry) == {"path", "category"}
         name = entry["path"]

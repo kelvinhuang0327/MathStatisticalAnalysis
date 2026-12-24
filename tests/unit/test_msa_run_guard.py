@@ -1413,9 +1413,27 @@ def test_finish_normal_duplicate_unknown_released_and_result_validation(
     isolate_guard_root: Path,
 ) -> None:
     claimed = _run_guard("finish-normal", "--goal", "finish target")
-    finished = _run_guard("--finish", "finish-normal", "--result", "915", "--reason", "PR is ready")
+    finished = _run_guard(
+        "--finish",
+        "finish-normal",
+        "--result",
+        "915",
+        "--reason",
+        "PR is ready",
+        "--next",
+        "Review the final handoff",
+        "--next-by",
+        "owner",
+    )
     marker = json.loads((isolate_guard_root / "finish-normal" / "DONE").read_text())
-    duplicate = _run_guard("--finish", "finish-normal", "--result", "916")
+    duplicate = _run_guard(
+        "--finish",
+        "finish-normal",
+        "--result",
+        "916",
+        "--next",
+        "Replace the original next step",
+    )
     unknown = _run_guard("--finish", "unknown-finish", "--result", "915")
     released_claim = _run_guard("finish-released", "--goal", "released finish target")
     released = _run_guard("--release", "finish-released")
@@ -1432,10 +1450,105 @@ def test_finish_normal_duplicate_unknown_released_and_result_validation(
     assert marker["code"] == "finish-normal"
     assert marker["result"] == "915"
     assert marker["reason"] == "PR is ready"
+    assert marker["next_step"] == "Review the final handoff"
+    assert marker["next_by"] == "owner"
     assert duplicate.returncode == 0 and "ALREADY_DONE=" in duplicate.stdout
     assert unknown.returncode == 2 and "NOT_FOUND=unknown-finish" in unknown.stdout
     assert rejected_released.returncode == 2 and "RELEASED=" in rejected_released.stdout
     assert bad_result.returncode == 0 and "ALREADY_DONE=" in bad_result.stdout
+
+
+@pytest.mark.parametrize("outcome", ["COMPLETED", "PARTIAL", "BLOCKED", "FAILED"])
+@pytest.mark.parametrize("next_by", ["owner", "agent"])
+def test_finish_records_next_step_and_assignee(
+    isolate_guard_root: Path,
+    outcome: str,
+    next_by: str,
+) -> None:
+    claimed = _run_guard(f"next-{outcome.lower()}-{next_by}", "--goal", "next step target")
+    finished = _run_guard(
+        "--finish",
+        f"next-{outcome.lower()}-{next_by}",
+        "--result",
+        "950",
+        "--outcome",
+        outcome,
+        "--next",
+        "Check the saved completion record",
+        "--next-by",
+        next_by,
+    )
+    marker = json.loads(
+        (isolate_guard_root / f"next-{outcome.lower()}-{next_by}" / "DONE").read_text()
+    )
+
+    assert claimed.returncode == finished.returncode == 0
+    assert marker["outcome"] == outcome
+    assert marker["next_step"] == "Check the saved completion record"
+    assert marker["next_by"] == next_by
+    assert "WARN=NEXT_STEP_MISSING" not in finished.stdout
+
+
+@pytest.mark.parametrize("outcome", ["COMPLETED", "PARTIAL", "BLOCKED", "FAILED"])
+def test_finish_without_next_step_records_null_and_warns_only_when_unfinished(
+    isolate_guard_root: Path,
+    outcome: str,
+) -> None:
+    code = f"missing-next-{outcome.lower()}"
+    claimed = _run_guard(code, "--goal", "missing next target")
+    finished = _run_guard("--finish", code, "--result", "951", "--outcome", outcome)
+    marker = json.loads((isolate_guard_root / code / "DONE").read_text())
+
+    assert claimed.returncode == finished.returncode == 0
+    assert marker["next_step"] is None
+    assert marker["next_by"] == "agent"
+    if outcome == "COMPLETED":
+        assert "WARN=NEXT_STEP_MISSING" not in finished.stdout
+    else:
+        assert "WARN=NEXT_STEP_MISSING" in finished.stdout
+        assert "EXAMPLE=msa_start --finish" in finished.stdout
+        assert "--next '補上明確的下一步' --next-by agent" in finished.stdout
+
+
+@pytest.mark.parametrize(
+    ("next_step", "message"),
+    [
+        ("x" * 201, "at most 200 characters"),
+        ("first line\nsecond line", "single line"),
+    ],
+)
+def test_finish_rejects_invalid_next_step_without_done_marker(
+    isolate_guard_root: Path,
+    next_step: str,
+    message: str,
+) -> None:
+    claimed = _run_guard("invalid-next", "--goal", "invalid next target")
+    rejected = _run_guard(
+        "--finish", "invalid-next", "--result", "952", "--next", next_step
+    )
+
+    assert claimed.returncode == 0
+    assert rejected.returncode == 2
+    assert message in rejected.stderr
+    assert not (isolate_guard_root / "invalid-next" / "DONE").exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("--next", "Inspect the saved report"),
+        ("--next=Inspect the saved report",),
+    ],
+)
+def test_next_without_finish_errors_without_creating_files(
+    tmp_path: Path,
+    arguments: tuple[str, ...],
+) -> None:
+    result = _run_guard(*arguments)
+
+    assert result.returncode == 2
+    assert "--next can only be used with --finish" in result.stderr
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_done_claim_is_skipped_for_similarity_but_exact_goal_reports_done(

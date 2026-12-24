@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -22,13 +22,33 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "msa_run_guard.py"
 TAIPEI = ZoneInfo("Asia/Taipei")
 FIXED_NOW = datetime(2026, 12, 21, 12, 0, tzinfo=TAIPEI)
+REAL_CLOCK_TESTS = {
+    "test_output_written_after_terminal_record_blocks_takeover",
+    "test_terminal_record_releases_a_recently_active_parent",
+    "test_worktree_activity_after_the_terminal_record_blocks",
+    "test_worktree_changes_made_before_the_terminal_record_do_not_block",
+    "test_recent_worktree_delete_and_rename_activity_blocks_idle_takeover",
+    "test_recent_deletion_blocks_when_the_directory_mtime_was_set_back",
+    "test_deleted_file_idle_threshold_boundary",
+    "test_deleted_worktree_file_older_than_idle_threshold_does_not_block",
+}
 
 
 @pytest.fixture(autouse=True)
-def isolate_guard_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def isolate_guard_root(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> Path:
     root = tmp_path / "run-guard-root"
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(root))
-    monkeypatch.setenv("MSA_RUN_GUARD_NOW", datetime.now(TAIPEI).isoformat())
+    now = datetime.now(TAIPEI)
+    test_time = os.environ.get("MSA_RUN_GUARD_TEST_TIME")
+    test_name = str(cast(Any, request).node.name).split("[", 1)[0]
+    if test_time is not None and test_name not in REAL_CLOCK_TESTS:
+        hour, minute, second = (int(part) for part in test_time.split(":"))
+        now = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
     monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
     return root
 
@@ -1520,9 +1540,12 @@ def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal
         )
     )
 
-    attempt_day = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
-    log = isolate_guard_root.parent / "msa-guard-attempts" / f"{attempt_day:%Y%m%d}.jsonl"
-    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    attempt_directory = isolate_guard_root.parent / "msa-guard-attempts"
+    records = [
+        json.loads(line)
+        for log in sorted(attempt_directory.glob("*.jsonl"))
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
     reasons = {record["reason"] for record in records}
     assert {
         "CLAIMED",
@@ -1576,6 +1599,53 @@ def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal
     assert failure.returncode == 0
     assert "WARN=attempt log write failed" in failure.stderr
     assert (broken_root / "attempt-log-failure" / "owner.json").is_file()
+
+
+def test_attempt_log_reasons_are_read_across_midnight_from_2340(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    start = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).replace(
+        hour=23, minute=40, second=0, microsecond=0
+    )
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", start.isoformat())
+
+    parent = _run_guard("midnight-parent", "--goal", "midnight parent")
+    continued = _run_guard(
+        "midnight-child-a",
+        "--continue-of",
+        "midnight-parent",
+        "--goal",
+        "first continuation",
+    )
+    sibling = _run_guard(
+        "midnight-child-b",
+        "--continue-of",
+        "midnight-parent",
+        "--goal",
+        "first continuation",
+    )
+    missing = _run_guard(
+        "midnight-missing-child",
+        "--continue-of",
+        "missing-parent",
+        "--goal",
+        "missing continuation",
+    )
+
+    assert parent.returncode == continued.returncode == 0
+    assert sibling.returncode == 3
+    assert missing.returncode == 2
+    records = _attempt_records(tmp_path)
+    reasons = {record["reason"] for record in records}
+    assert {"CLAIMED", "CONTINUATION_CONFLICT", "CONTINUE_NOT_FOUND"} <= reasons
+    record_dates = {
+        datetime.fromisoformat(timestamp).date()
+        for record in records
+        if isinstance(timestamp := record.get("ts"), str)
+    }
+    assert record_dates == {start.date(), (start + timedelta(minutes=31)).date()}
 
 
 def test_attempt_directory_is_outside_run_guard_namespaces(

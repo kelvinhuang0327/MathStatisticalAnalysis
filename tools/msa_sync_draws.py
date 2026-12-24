@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import ssl
 import subprocess
 import sys
 import uuid
@@ -18,10 +19,12 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from lottolab.application.draw_automation import DrawProviderUnavailableError
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.ingestion import (
     DrawCsvParseResult,
@@ -60,6 +63,7 @@ OFFICIAL_API_SOURCE_NAME = "TAIWAN_LOTTERY_OFFICIAL_API"
 PROJECT_DATABASE_SOURCE_NAME = "project_canonical_database"
 OFFICIAL_STAGE_FILENAME = "taiwan_lottery_official_api"
 OFFICIAL_PAGE_MAX_BYTES = 1_000_000
+UNREACHABLE_MARKER = "OFFICIAL_UNREACHABLE: "
 OFFICIAL_API_FIXTURES = {
     "Lotto649Result": "api_big_lotto.json",
     "SuperLotto638Result": "api_power_lotto.json",
@@ -888,6 +892,40 @@ def _run_official_sync(
     return 0
 
 
+def unreachable_reason(error: BaseException) -> str | None:
+    """Say why the official site could not be reached; ``None`` for any other failure.
+
+    An HTTP status, a bad response, a data conflict or a local file error is not
+    "unreachable".
+    """
+
+    if isinstance(error, DrawProviderTLSVerificationError):
+        return "TLS_VERIFICATION"
+    if isinstance(error, DrawProviderUnavailableError):
+        cause = error.__cause__
+        return None if cause is None else unreachable_reason(cause)
+    if isinstance(error, HTTPError | BrokenPipeError):
+        return None
+    if isinstance(error, URLError):
+        # urlopen wraps every failure to connect (DNS, refused, reset, time-out) this way.
+        reason: object = error.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return "TLS_VERIFICATION"
+        return "NETWORK" if isinstance(reason, OSError) else None
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "TLS_VERIFICATION"
+    if isinstance(error, TimeoutError | ConnectionError | ssl.SSLError):
+        return "NETWORK"
+    return None
+
+
+def _print_failure(error: BaseException) -> None:
+    print(f"ERROR: {error}", file=sys.stderr)
+    reason = unreachable_reason(error)
+    if reason is not None:
+        print(f"{UNREACHABLE_MARKER}{reason}", file=sys.stderr)
+
+
 def confirm_interactively(prompt: str) -> bool:
     return input(prompt) == "y"
 
@@ -1451,10 +1489,10 @@ def main() -> int:
             print(f"Appended {count} draws; backup: {backup}")
         return 0
     except DrawProviderTLSVerificationError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_failure(exc)
         return 1
     except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _print_failure(exc)
         return 1
 
 

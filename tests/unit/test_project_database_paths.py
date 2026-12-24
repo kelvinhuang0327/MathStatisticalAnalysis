@@ -149,7 +149,7 @@ def test_project_scratch_database_boundary_checks_git_once_for_unchanged_inputs(
     assert calls == [1]
 
 
-@pytest.mark.parametrize("changed_input", ["gitignore", "forced_index"])
+@pytest.mark.parametrize("changed_input", ["gitignore", "exclude", "forced_index"])
 def test_project_scratch_database_boundary_rechecks_after_git_inputs_change(
     changed_input: str,
     tmp_path: Path,
@@ -165,14 +165,40 @@ def test_project_scratch_database_boundary_rechecks_after_git_inputs_change(
     assert calls == [1]
     if changed_input == "gitignore":
         (repo / ".gitignore").write_text("ignored-elsewhere/\n", encoding="utf-8")
+    elif changed_input == "exclude":
+        (repo / ".git" / "info" / "exclude").write_text(
+            "# changed local excludes\n", encoding="utf-8"
+        )
     else:
         subprocess.run(
             ("git", "add", "-f", "--", str(path)), cwd=repo, check=True
         )
 
-    assert not locations.is_project_scratch_database_boundary(path, repo)
-    assert not locations.is_project_scratch_database_boundary(path, repo)
-    assert calls == [3]
+    result = locations.is_project_scratch_database_boundary(path, repo)
+    assert result is (changed_input == "exclude")
+    if changed_input == "exclude":
+        assert calls == [2]
+    else:
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+        assert calls == [3]
+
+
+def test_project_scratch_database_boundary_cache_is_project_root_specific(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    nested = repo / ".task-data" / "_scratch" / "nested-checkout"
+    path = nested / ".task-data" / "_scratch" / "database.sqlite3"
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    subprocess.run(("git", "init", "--quiet", str(nested)), check=True)
+    (nested / ".gitignore").write_text(".task-data/\n", encoding="utf-8")
+    monkeypatch.setattr(locations, "PROJECT_ROOT", nested)
+
+    assert locations.is_project_scratch_database_boundary(path, nested)
+    assert calls == [2]
 
 
 @pytest.mark.parametrize("symlink_target", ["directory", "file"])

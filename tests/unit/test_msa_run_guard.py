@@ -67,6 +67,207 @@ def _load_guard_module() -> Any:
     return module
 
 
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("valid", "wake"),
+        ("zero", None),
+        ("future", None),
+        ("read-failure", None),
+        ("timeout", None),
+        ("non-macos", None),
+    ],
+)
+def test_recent_wake_time_handles_platform_and_sysctl_results(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected: str | None,
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=TAIPEI)
+    monkeypatch.setattr(module.sys, "platform", "linux" if scenario == "non-macos" else "darwin")
+    wake_epoch = int(now.timestamp()) - 133
+    stdout = {
+        "valid": f"sec = {wake_epoch}, usec = 0\n",
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert args == (["/usr/sbin/sysctl", "-n", "kern.waketime"],)
+        assert kwargs["timeout"] == 2
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    result = module._recent_wake_time(now)
+
+    if expected == "wake":
+        assert result == datetime.fromtimestamp(wake_epoch, tz=TAIPEI)
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize(
+    "scenario", ["zero", "future", "read-failure", "timeout", "non-macos"]
+)
+def test_unavailable_wake_time_preserves_continue_output_and_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    scenario: str,
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+    parent_path.mkdir()
+    monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(tmp_path / "guard"))
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
+
+    def active_identifier_paths(_code: str, _roots: list[Path]) -> list[Path]:
+        return [parent_path]
+
+    def entry_is_done(_path: Path, _roots: list[Path]) -> bool:
+        return False
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return now.timestamp() - 10 * 60, False
+
+    def parent_stopped_basis(
+        _parent_path: Path, _parent_code: str, _current_root: Path, _now: datetime
+    ) -> str | None:
+        return None
+
+    monkeypatch.setattr(module, "_active_identifier_paths", active_identifier_paths)
+    monkeypatch.setattr(module, "_entry_is_done", entry_is_done)
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+    monkeypatch.setattr(module, "_parent_stopped_basis", parent_stopped_basis)
+    monkeypatch.setattr(module.sys, "platform", "linux" if scenario == "non-macos" else "darwin")
+    stdout = {
+        "zero": "sec = 0, usec = 0\n",
+        "future": f"sec = {int(now.timestamp()) + 60}, usec = 0\n",
+        "read-failure": "",
+        "timeout": "",
+        "non-macos": "",
+    }[scenario]
+    error: BaseException | None = {
+        "read-failure": OSError("sysctl unavailable"),
+        "timeout": subprocess.TimeoutExpired("/usr/sbin/sysctl", 2),
+    }.get(scenario)
+
+    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"], 0, stdout, ""
+        )
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        module.sys,
+        "argv",
+        [
+            "msa_run_guard.py",
+            "child",
+            "--continue-of",
+            "parent",
+            "--goal",
+            "child target",
+            "--check-only",
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        module.main()
+    return_code = exit_info.value.code
+
+    captured = capsys.readouterr()
+    assert return_code == 3
+    assert captured.out == f"PARENT_ACTIVE={parent_path} idle_minutes=10\n"
+    assert captured.err == ""
+
+
+def test_recent_wake_time_delays_parent_takeover_until_idle_window_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_guard_module()
+    wake_time = datetime(2026, 12, 23, 19, 37, 47, tzinfo=TAIPEI)
+    last_activity = datetime(2026, 12, 23, 18, 39, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return last_activity.timestamp(), False
+
+    def no_wake_time(_now: datetime) -> datetime | None:
+        return None
+
+    def recent_wake_time(_now: datetime) -> datetime:
+        return wake_time
+
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+
+    before = datetime(2026, 12, 23, 19, 40, tzinfo=TAIPEI)
+    after = datetime(2026, 12, 23, 20, 8, tzinfo=TAIPEI)
+    monkeypatch.setattr(module, "_recent_wake_time", no_wake_time)
+    old_version_allows_takeover = module._parent_idle_block(parent_path, tmp_path, before) is None
+    monkeypatch.setattr(module, "_recent_wake_time", recent_wake_time)
+    blocked = module._parent_idle_block(parent_path, tmp_path, before)
+    allowed = module._parent_idle_block(parent_path, tmp_path, after)
+
+    assert old_version_allows_takeover is True
+    assert blocked == (
+        f"PARENT_ACTIVE={parent_path} idle_minutes=2\n"
+        "PARENT_WAKE_ACTIVITY=last_activity_at=2026-12-23T18:39:00+08:00 "
+        "wake_time=2026-12-23T19:37:47+08:00"
+    )
+    assert allowed is None
+
+
+def test_parent_activity_after_wake_keeps_existing_block_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 12, 23, 19, 40, tzinfo=TAIPEI)
+    latest = datetime(2026, 12, 23, 19, 39, tzinfo=TAIPEI)
+    wake = datetime(2026, 12, 23, 19, 37, 47, tzinfo=TAIPEI)
+    parent_path = tmp_path / "parent"
+
+    def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
+        return latest.timestamp(), False
+
+    def recent_wake_time(_current: datetime) -> datetime:
+        return wake
+
+    monkeypatch.setattr(
+        module,
+        "_parent_activity",
+        parent_activity,
+    )
+    monkeypatch.setattr(module, "_recent_wake_time", recent_wake_time)
+
+    assert module._parent_idle_block(parent_path, tmp_path, now) == (
+        f"PARENT_ACTIVE={parent_path} idle_minutes=1"
+    )
+
+
 def _git(repo: Path, *arguments: str, env: dict[str, str] | None = None) -> str:
     environment = os.environ.copy()
     environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -2299,6 +2500,29 @@ def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedPr
         capture_output=True,
         text=True,
     )
+
+
+def test_check_only_from_stdin_works_in_a_synthetic_repository(tmp_path: Path) -> None:
+    repo = _launcher_repository(tmp_path / "primary")
+    environment = os.environ.copy()
+    environment.pop("MSA_RUN_GUARD_ROOT", None)
+    environment.pop("MSA_RUN_GUARD_NOW", None)
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    script = SCRIPT.read_text(encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-IB", "-", "stdin-check", "--goal", "stdin check target", "--check-only"],
+        input=script,
+        cwd=repo / "tools",
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "CHECK_ONLY=" in result.stdout
 
 
 @pytest.mark.parametrize(

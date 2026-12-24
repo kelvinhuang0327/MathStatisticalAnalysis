@@ -97,6 +97,30 @@ def _print_free_space_delta(start_bytes: object, finish_bytes: int | None) -> No
     )
 
 
+def _recent_wake_time(now: datetime) -> datetime | None:
+    """Return the latest macOS wake time when it is valid and not in the future."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.waketime"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        match = re.search(r"\bsec\s*=\s*(\d+)\b", result.stdout)
+        if match is None:
+            return None
+        seconds = int(match.group(1))
+        if seconds == 0:
+            return None
+        wake_time = datetime.fromtimestamp(seconds, tz=now.tzinfo)
+    except (OSError, subprocess.SubprocessError, OverflowError, ValueError):
+        return None
+    return wake_time if wake_time <= now else None
+
+
 class _GuardArguments(argparse.Namespace):
     identifier: str | None
     pr: int | None
@@ -973,11 +997,21 @@ def _parent_idle_block(parent_path: Path, current_root: Path, now: datetime) -> 
         latest, overflow = _parent_activity(parent_path, current_root, now.timestamp())
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         return f"PARENT_UNKNOWN={parent_path} detail={exc}"
-    elapsed = now.timestamp() - latest
+    wake_time = _recent_wake_time(now)
+    wake_adjusted = wake_time is not None and wake_time.timestamp() > latest
+    effective_latest = max(latest, wake_time.timestamp()) if wake_time is not None else latest
+    elapsed = now.timestamp() - effective_latest
     idle_minutes = max(0, int(elapsed // 60))
     if overflow or elapsed < PARENT_IDLE_MINUTES * 60:
         suffix = " scan_limit_exceeded=50000" if overflow else ""
-        return f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}"
+        message = f"PARENT_ACTIVE={parent_path} idle_minutes={idle_minutes}{suffix}"
+        if wake_adjusted and wake_time is not None:
+            last_activity = datetime.fromtimestamp(latest, tz=now.tzinfo)
+            message += (
+                "\nPARENT_WAKE_ACTIVITY="
+                f"last_activity_at={last_activity.isoformat()} wake_time={wake_time.isoformat()}"
+            )
+        return message
     return None
 
 

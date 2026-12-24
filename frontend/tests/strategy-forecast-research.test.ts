@@ -702,6 +702,7 @@ describe('StrategyForecastResearchPage', () => {
   it('leaves the existing B649 Current Forecast page behavior and route intact', async () => {
     window.location.hash = '#/b649-current-forecast'
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('B649 目前預測')
     expect(wrapper.get('a[href="#/b649-current-forecast"]').attributes('aria-current')).toBe('page')
@@ -718,6 +719,7 @@ describe('StrategyForecastResearchPage', () => {
   it('opens from App navigation at the requested hash route', async () => {
     window.location.hash = '#/strategy-forecast-research'
     const wrapper = mount(App)
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('策略歷史表現與目前預測')
     expect(wrapper.get('a[href="#/strategy-forecast-research"]').attributes('aria-current')).toBe('page')

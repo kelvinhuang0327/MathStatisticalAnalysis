@@ -8,6 +8,8 @@ from typing import cast
 import pytest
 from tools import msa_loop_forward_export as exporter
 
+from lottolab.application.holdout import forward_export_draws
+
 
 def _prediction(**overrides: object) -> dict[str, object]:
     return {
@@ -21,17 +23,19 @@ def _prediction(**overrides: object) -> dict[str, object]:
     }
 
 
+def _reserved_draws(_lottery: str) -> tuple[frozenset[int], frozenset[int]]:
+    return frozenset({115000012}), frozenset({115000112})
+
+
 def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     loop = tmp_path / "loop"
     (loop / "predictions").mkdir(parents=True)
     (loop / "config.json").write_text("{}", encoding="utf-8")
-    boundaries = tmp_path / "holdout_boundaries.json"
-    boundaries.write_text(
-        json.dumps({"BIG_LOTTO": {"holdout_draw_ids": ["115000012"],
-                                  "deferred_selection_draw_ids": ["115000112"]}}),
-        encoding="utf-8",
+    monkeypatch.setattr(
+        exporter,
+        "reserved_draw_ids",
+        _reserved_draws,
     )
-    monkeypatch.setattr(exporter, "_BOUNDARY_FILE", boundaries)
     db = tmp_path / "unused.db"
     db.touch()
     return loop, db, tmp_path / "output"
@@ -52,7 +56,7 @@ def test_reserved_and_deferred_periods_never_reach_draw_query(
     def fail_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
         raise AssertionError("reserved-only periods must not open the draw database")
 
-    monkeypatch.setattr(exporter.sqlite3, "connect", fail_connect)
+    monkeypatch.setattr(forward_export_draws.sqlite3, "connect", fail_connect)
     manifest = exporter.export(loop, db, output, "115000012")
     assert manifest["reserved_excluded_without_draw_read"] == ["115000012", "115000112"]
 

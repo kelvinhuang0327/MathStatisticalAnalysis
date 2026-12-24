@@ -5,20 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 from datetime import date, datetime, time
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
 
+from lottolab.application.holdout.forward_export_draws import load_forward_export_draws
+from lottolab.application.holdout.promotion import reserved_draw_ids
 from lottolab.application.replay_official_ranking import exact_portfolio_probability
 from lottolab.application.weekly_plan_settlement import record_sha256
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
 
 _TZ = ZoneInfo("Asia/Taipei")
-_BOUNDARY_FILE = Path(__file__).resolve().parents[1] / "config/holdout_boundaries.json"
 
 
 def _canonical(value: object) -> str:
@@ -32,30 +32,8 @@ def _canonical(value: object) -> str:
 
 
 def _load_draws(database: Path, allowed: set[str]) -> dict[str, dict[str, object]]:
-    """Read only eligible forward draws; reserved identifiers never reach SQL."""
-    result: dict[str, dict[str, object]] = {}
-    safe = sorted(allowed)
-    if not safe:
-        return result
-    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        connection.execute("PRAGMA query_only=ON")
-        marks = ",".join("?" for _ in safe)
-        rows = connection.execute(
-            "SELECT draw_number, draw_date, main_numbers_json, special_numbers_json "
-            f"FROM draws WHERE lottery_type='BIG_LOTTO' AND draw_number IN ({marks})",
-            safe,
-        )
-        for number, draw_date, main, special in rows:
-            special_values = json.loads(special) if isinstance(special, str) else list(special)
-            result[str(number)] = {
-                "draw_date": str(draw_date),
-                "main": json.loads(main) if isinstance(main, str) else list(main),
-                "special": special_values[0] if special_values else None,
-            }
-    finally:
-        connection.close()
-    return result
+    """Read only eligible forward draws through the shared guarded loader."""
+    return load_forward_export_draws(database, sorted(allowed))
 
 
 def _eligible_draw_ids(values: list[str], reserved: set[str], start_draw: str) -> list[str]:
@@ -154,11 +132,8 @@ def _scored_record(
 def export(loop_root: Path, draw_db: Path, output: Path, start_draw: str) -> dict[str, object]:
     # Read the scheduler config as part of the source contract, even when metadata is advisory.
     json.loads((loop_root / "config.json").read_text(encoding="utf-8"))
-    boundary_value: object = json.loads(_BOUNDARY_FILE.read_text(encoding="utf-8"))
-    boundary = cast(dict[str, object], cast(dict[str, object], boundary_value)["BIG_LOTTO"])
-    reserved = set(cast(list[str], boundary["holdout_draw_ids"])) | set(
-        cast(list[str], boundary["deferred_selection_draw_ids"])
-    )
+    holdout_ids, deferred_ids = reserved_draw_ids("BIG_LOTTO")
+    reserved = {str(number) for number in holdout_ids | deferred_ids}
     available = [p.name for p in (loop_root / "predictions").iterdir() if p.is_dir()]
     candidates = _eligible_draw_ids(available, reserved, start_draw)
     # Check the boundary before loading any outcome rows.

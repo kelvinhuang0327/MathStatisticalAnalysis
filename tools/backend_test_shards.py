@@ -582,9 +582,33 @@ def read_ci_duration_records(
                 or exit_code != 0
             ):
                 raise ValueError(f"CI duration record at {location} is incomplete or unsuccessful")
-            files_value = record.get("files")
-            if not isinstance(files_value, list):
-                raise ValueError(f"CI duration files at {location} must be an array")
+            all_file_totals_value = record.get("observed_file_totals")
+            if all_file_totals_value is None:
+                files_value = record.get("files")
+                if not isinstance(files_value, list):
+                    raise ValueError(f"CI duration files at {location} must be an array")
+                file_rows: list[tuple[object, object, object]] = [
+                    (
+                        cast(dict[str, Any], file_value).get("test_file"),
+                        cast(dict[str, Any], file_value).get("observed_total_seconds"),
+                        cast(dict[str, Any], file_value).get("complete"),
+                    )
+                    for file_value in cast(list[object], files_value)
+                    if isinstance(file_value, dict)
+                ]
+                if len(file_rows) != len(cast(list[object], files_value)):
+                    raise ValueError(f"Invalid CI file duration at {location}")
+            else:
+                if not isinstance(all_file_totals_value, list):
+                    raise ValueError(
+                        f"CI observed_file_totals at {location} must be an array"
+                    )
+                file_rows = []
+                for file_value in cast(list[object], all_file_totals_value):
+                    if not isinstance(file_value, list) or len(cast(list[object], file_value)) != 2:
+                        raise ValueError(f"Invalid CI file duration at {location}")
+                    file_pair = cast(list[object], file_value)
+                    file_rows.append((file_pair[0], file_pair[1], True))
 
             run_shard = (run_id, shard)
             if run_shard in seen_run_shards:
@@ -593,12 +617,7 @@ def read_ci_duration_records(
             run_shards.setdefault(run_id, set()).add(shard)
             record_count += 1
 
-            for file_value in cast(list[object], files_value):
-                if not isinstance(file_value, dict):
-                    raise ValueError(f"Invalid CI file duration at {location}")
-                file_record = cast(dict[str, Any], file_value)
-                test_file = file_record.get("test_file")
-                duration = file_record.get("observed_total_seconds")
+            for test_file, duration, file_complete in file_rows:
                 if (
                     not isinstance(test_file, str)
                     or not test_file.startswith("tests/")
@@ -606,7 +625,7 @@ def read_ci_duration_records(
                     or any(part in {"", ".", ".."} for part in Path(test_file).parts)
                 ):
                     raise ValueError(f"Invalid CI test file path at {location}: {test_file!r}")
-                if file_record.get("complete") is not True:
+                if file_complete is not True:
                     raise ValueError(f"Incomplete CI file duration for {test_file} at {location}")
                 if isinstance(duration, bool) or not isinstance(duration, (int, float)):
                     raise ValueError(

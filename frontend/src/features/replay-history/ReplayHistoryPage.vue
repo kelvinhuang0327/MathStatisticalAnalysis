@@ -31,6 +31,7 @@ import {
 import type { LotteryType } from '../../api/strategies'
 import {
   getReplayBackfillCoverage,
+  getReplayBackfillStrategyHistoryCounts,
   getMainThreeSummary,
   getUniformEightSummary,
   HEDGE_K3_STRATEGY_ID,
@@ -48,6 +49,7 @@ import {
   type ReplayBackfillPeriod,
   type ReplayBackfillPredictionItem,
   type ReplayBackfillStrategyItem,
+  type ReplayBackfillStrategyHistoryCounts,
   type ReplayBackfillStrategyRunItem,
   type ReplayStrategyInventoryItem,
   type UniformEightSummary,
@@ -96,6 +98,8 @@ const backfillDateError = ref('')
 const strategyCatalogState = ref<LoadState>('idle')
 const strategyCatalogError = ref('')
 const strategyCatalog = ref<ReplayBackfillStrategyItem[]>([])
+const defaultHistoryCounts = ref<ReplayBackfillStrategyHistoryCounts | null>(null)
+const defaultHistoryCountsState = ref<LoadState>('idle')
 const strategyCatalogCursor = ref<string | null>(null)
 const strategyCatalogVisibleCount = ref(100)
 const strategyLookup = ref<ReplayBackfillStrategyItem[]>([])
@@ -450,6 +454,7 @@ function backfillStrategyRow(strategy: ReplayBackfillStrategyItem, runId: string
     typeof status === 'string' && Boolean(status.trim())
   return {
     ...strategy,
+    available_target_count: strategy.available_target_count ?? null,
     execution_capability: strategy.executable ? 'EXECUTABLE' : 'UNAVAILABLE',
     reconstructable: null,
     wrapper_callable: null,
@@ -492,11 +497,11 @@ const strategyRows = computed<ReplayStrategyCatalogRow[]>(() => {
       ...row,
       ...inventoryRow,
       data_status: inventoryRow.data_status === 'HISTORY_UNCONFIRMED' && strategy.strategy_version?.trim()
-        ? (!row.replay_history && strategy.available_target_count > 0 &&
+        ? (!row.replay_history && (strategy.available_target_count ?? 0) > 0 &&
           ['CODE_ONLY', 'NO_HISTORY'].includes(strategy.data_status)
             ? 'REPLAY_PERIODS_AVAILABLE' : strategy.data_status)
         : inventoryRow.data_status,
-      available_target_count: strategy.available_target_count,
+      available_target_count: strategy.available_target_count ?? null,
       training_status: strategy.training_status,
       replay_history: row.replay_history,
     })
@@ -881,6 +886,11 @@ watch(
   { flush: 'sync' },
 )
 
+watch(backfillRunId, () => {
+  defaultHistoryCounts.value = null
+  defaultHistoryCountsState.value = 'idle'
+})
+
 // Inventory is complete but the replay catalog is paginated. Resolve a search or
 // selection separately, retaining the response's run scope for every history row.
 watch([backfillInitialized, backfillLotteryType, backfillRunId, backfillStrategySearch, backfillStrategyId], () => {
@@ -1170,6 +1180,55 @@ function searchBackfillStrategies(): void {
   clearPredictionResults()
   void loadStrategyCatalog(true)
 }
+
+async function applyDefaultStrategyRun(): Promise<void> {
+  const strategyId = backfillStrategyId.value.trim()
+  if (!strategyId || backfillRunId.value.trim()) return
+  const candidates = strategyCatalog.value.filter((item) =>
+    item.lottery_type === backfillLotteryType.value && item.strategy_id === strategyId &&
+    item.default_run_id,
+  )
+  candidates.sort((left, right) => {
+    const activeDifference = Number(right.default_run_rule === 'ACTIVE_EXECUTION_VERSION') -
+      Number(left.default_run_rule === 'ACTIVE_EXECUTION_VERSION')
+    if (activeDifference) return activeDifference
+    return (right.strategy_version ?? '').localeCompare(left.strategy_version ?? '', undefined, {
+      numeric: true,
+    })
+  })
+  const selected = candidates[0]
+  if (!selected?.default_run_id) return
+  backfillRunId.value = selected.default_run_id
+  selectedStrategyRunIdentity.value = {
+    lotteryType: selected.lottery_type,
+    runId: selected.default_run_id,
+    strategyId: selected.strategy_id,
+    strategyVersion: selected.strategy_version ?? '',
+  }
+  defaultHistoryCounts.value = null
+  defaultHistoryCountsState.value = 'loading'
+  clearPredictionResults()
+  try {
+    defaultHistoryCounts.value = await getReplayBackfillStrategyHistoryCounts({
+      lotteryType: selected.lottery_type,
+      runId: selected.default_run_id,
+      strategyId: selected.strategy_id,
+      strategyVersion: selected.strategy_version ?? '',
+    })
+    defaultHistoryCountsState.value = 'ready'
+  } catch (error) {
+    defaultHistoryCountsState.value = 'error'
+    strategyCatalogError.value = requestErrorMessage(error, '無法載入策略 Run 格數')
+  }
+}
+
+const appliedDefaultStrategy = computed(() => {
+  if (!backfillRunId.value.trim() || !backfillStrategyId.value.trim()) return null
+  return strategyCatalog.value.find((item) =>
+    item.lottery_type === backfillLotteryType.value && item.strategy_id === backfillStrategyId.value &&
+    item.default_run_id === backfillRunId.value,
+  ) ?? null
+})
 
 function loadMoreBackfillStrategies(): void {
   if (filteredStrategyRows.value.length > strategyCatalogVisibleCount.value) {
@@ -2452,7 +2511,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
               </select>
             </label>
             <label>
-              <span>Replay run ID（留空使用最新 run）</span>
+              <span>Replay run ID（留空由策略版本決定）</span>
               <input v-model.lazy.trim="backfillRunId" name="replay_run_id" autocomplete="off" placeholder="Latest run" />
             </label>
             <label>
@@ -2466,7 +2525,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
             </label>
             <label>
               <span>Strategy ID</span>
-              <select v-model="backfillStrategyId" name="strategy_id">
+              <select v-model="backfillStrategyId" name="strategy_id" @change="applyDefaultStrategyRun">
                 <option value="">All strategies</option>
                 <option v-if="backfillStrategyOptionMissing" :value="backfillStrategyId">
                   {{ backfillStrategyId }} · 由 Run×版本發現選取
@@ -2497,6 +2556,19 @@ function predictedNumbers(value: number[] | null | undefined): string {
               </select>
             </label>
           </div>
+          <p v-if="appliedDefaultStrategy" class="state-panel" data-testid="strategy-default-run">
+            策略版本 {{ appliedDefaultStrategy.strategy_version ?? '版本未提供' }} 使用 Run
+            <code>{{ appliedDefaultStrategy.default_run_id }}</code>（{{ appliedDefaultStrategy.default_run_rule }}）。
+            <span v-if="defaultHistoryCountsState === 'idle'">狀態格數尚未計算。</span>
+            <span v-if="defaultHistoryCountsState === 'loading'">正在讀取此 Run 的狀態格數。</span>
+            <span v-else-if="defaultHistoryCountsState === 'ready' && defaultHistoryCounts">
+              評估期數 {{ defaultHistoryCounts.evaluated_target_count }}；
+              狀態格數
+              {{ Object.entries(defaultHistoryCounts.execution_status_counts)
+                .map(([status, count]) => `${status} ${count}`).join('、') || '0' }}。
+            </span>
+            <span v-else-if="defaultHistoryCountsState === 'error'">狀態格數讀取失敗。</span>
+          </p>
           <p v-if="backfillDateError" class="state-panel state-panel--error" role="alert">
             {{ backfillDateError }}
           </p>

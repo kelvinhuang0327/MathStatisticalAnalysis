@@ -62,6 +62,10 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     canonical_json,
     validate_database_path,
 )
+from lottolab.infrastructure.persistence.replay_history_default_runs import (
+    default_runs,
+    strategy_history_counts,
+)
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 from lottolab.strategies.catalog import production_catalog
 
@@ -367,7 +371,7 @@ class ReplayBackfillStrategyItemView(BaseModel):
     data_status: str
     source_kind: str
     executable: bool
-    available_target_count: int = Field(ge=0)
+    available_target_count: int | None = Field(default=None, ge=0)
     earliest_target_draw_number: str | None = None
     latest_target_draw_number: str | None = None
     native_ticket_count: int | None = None
@@ -391,6 +395,8 @@ class ReplayBackfillStrategyItemView(BaseModel):
     history_scope: str | None = None
     history_source_identity_status: str | None = None
     history_counts: ReplayBackfillHistoryCountsView | None = None
+    default_run_id: str | None = None
+    default_run_rule: str | None = None
 
 
 class ReplayBackfillRunSourceView(BaseModel):
@@ -469,6 +475,21 @@ class ReplayBackfillStrategyRunsPageResponse(BaseModel):
     has_more: bool
     limit: int = Field(ge=1, le=250)
     offset: int = Field(ge=0, le=9_007_199_254_740_991)
+
+
+class ReplayBackfillStrategyHistoryCountsResponse(BaseModel):
+    """Exact status counts for one strategy version in one Run."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str
+    lottery_type: LotteryType
+    strategy_id: str
+    strategy_version: str
+    evaluated_target_count: int = Field(ge=0)
+    persisted_cell_count: int = Field(ge=0)
+    saved_ticket_count: int = Field(ge=0)
+    execution_status_counts: dict[str, Annotated[int, Field(ge=0)]]
 
 
 class ReplayBackfillTicketIdentityView(BaseModel):
@@ -1076,6 +1097,38 @@ def create_replay_backfill_router(
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
     @router.get(
+        "/strategy-history-counts",
+        response_model=ReplayBackfillStrategyHistoryCountsResponse,
+        responses={
+            422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse},
+            404: {"model": ReplayBackfillErrorResponse},
+        },
+    )
+    def strategy_history_counts_route(
+        lottery_type: LotteryType,
+        run_id: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
+        strategy_id: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
+        strategy_version: Annotated[str, Query(min_length=1, max_length=_MAX_ID_LENGTH)],
+    ) -> JsonObject | JSONResponse:
+        if store is None:
+            return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
+        try:
+            result = strategy_history_counts(
+                store,
+                lottery_type.value,
+                run_id,
+                strategy_id,
+                strategy_version,
+            )
+            if result["persisted_cell_count"] == 0:
+                return _error(404, "REPLAY_BACKFILL_STRATEGY_HISTORY_NOT_FOUND")
+            return cast(JsonObject, result)
+        except ValueError:
+            return _error(422, "INVALID_QUERY")
+        except Exception:
+            return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+
+    @router.get(
         "/strategies",
         response_model=ReplayBackfillStrategyPageResponse,
         responses={422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse}},
@@ -1115,7 +1168,22 @@ def create_replay_backfill_router(
                 getattr(store, "strategy_history_snapshot", None),
             )
             snapshots: dict[str, JsonObject]
-            if callable(snapshot_reader):
+            if run_id is None:
+                # Blank Run queries only need inventory and per-version Run identity.
+                # Defer cell aggregation until a concrete strategy Run is requested.
+                snapshots = {
+                    selected_lottery.value: {
+                        "lottery_type": selected_lottery.value,
+                        "run_id": None,
+                        "selection_rule": "STRATEGY_DEFAULT_RUNS",
+                        "selected_strategies": [],
+                        "strategy_inventory": [],
+                        "cell_status_counts": [],
+                        "run_source": {"identity_status": "UNKNOWN"},
+                    }
+                    for selected_lottery in query_lotteries
+                }
+            elif callable(snapshot_reader):
                 snapshots = {
                     selected_lottery.value: snapshot_reader(
                         selected_lottery.value,
@@ -1490,6 +1558,38 @@ def create_replay_backfill_router(
             }
             if run_id is not None:
                 filters["run_id"] = run_id
+            else:
+                for selected_lottery in query_lotteries:
+                    selected_defaults = default_runs(store, selected_lottery.value)
+                    for row in rows:
+                        if row.get("lottery_type") != selected_lottery.value:
+                            continue
+                        strategy_id_value = row.get("strategy_id")
+                        strategy_version_value = row.get("strategy_version")
+                        selected_default = (
+                            selected_defaults.get((strategy_id_value, strategy_version_value))
+                            if isinstance(strategy_id_value, str)
+                            and isinstance(strategy_version_value, str)
+                            else None
+                        )
+                        row["default_run_id"] = (
+                            selected_default[0] if selected_default is not None else None
+                        )
+                        row["default_run_rule"] = (
+                            selected_default[1] if selected_default is not None else None
+                        )
+                        row["history_run_id"] = (
+                            selected_default[0] if selected_default is not None else None
+                        )
+                        row["history_scope"] = (
+                            selected_default[1] if selected_default is not None else None
+                        )
+                        row["history_status"] = (
+                            "NOT_CALCULATED" if selected_default is not None else "NO_HISTORY"
+                        )
+                        row["available_target_count"] = None
+                        row["history_statuses"] = []
+                        row["history_counts"] = None
             checksum = hashlib.sha256(canonical_json(rows).encode()).hexdigest()
             offset = _read_cursor(cursor, "strategies", checksum, filters)
             page = rows[offset : offset + limit]

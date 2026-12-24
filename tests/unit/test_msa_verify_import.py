@@ -30,6 +30,7 @@ def _db(path: Path, *, after: bool, mutation: str = "") -> None:
         "CREATE TABLE replay_backfill_strategy_inventory(run_id TEXT,strategy_id TEXT);"
         "CREATE TABLE replay_backfill_targets(run_id TEXT,target_draw_id TEXT);"
         "CREATE TABLE replay_backfill_training(cell_identity TEXT);"
+        "CREATE INDEX replay_backfill_status ON replay_backfill_cells(execution_status);"
     )
     db.execute(
         "INSERT INTO replay_backfill_execution_lineage VALUES('ACTIVATE','BIG_LOTTO','alpha','v1','old',NULL,'root')"
@@ -82,13 +83,8 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
         "lineage_takeover": {"runs": [{"superseded": ["BIG_LOTTO|alpha|v1|dataset"]}]},
     }
     log.write_text(json.dumps(entry) + "\n", encoding="utf-8")
-    boundaries = tmp_path / "holdout_boundaries.json"
-    boundaries.write_text(
-        json.dumps({"BIG_LOTTO": {"selection_end": "115000011"}}), encoding="utf-8"
-    )
     monkeypatch.setattr(verify_tool, "LOG", log)
     monkeypatch.setattr(verify_tool, "DB", after)
-    monkeypatch.setattr(verify_tool, "BOUNDARIES", boundaries)
     return before, after
 
 
@@ -111,6 +107,14 @@ def test_synthetic_corruption_fails(
     code, report = verify_tool.verify(Namespace(entry=None, after=None))
     assert code == 1
     assert any(item["status"] == "FAIL" for item in report["checks"])
+    rendered = json.dumps(report, ensure_ascii=False)
+    assert "alpha" in rendered
+    if mutation in {"number", "hit", "missing_cell", "failed", "unconnected"}:
+        assert "96000001" in rendered
+    if mutation == "beyond_end":
+        assert "115000012" in rendered
+    if mutation == "unrelated":
+        assert "beta" in rendered
 
 
 def test_missing_backup_exits_two(

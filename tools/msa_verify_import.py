@@ -12,10 +12,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from lottolab.application.holdout.promotion import selection_upper_bound
+
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "data/databases/replay-backfill.sqlite3"
 LOG = ROOT / "data/databases/MERGE_CHANGELOG.jsonl"
-BOUNDARIES = ROOT / "config/holdout_boundaries.json"
 TABLES = (
     "replay_backfill_cells",
     "replay_backfill_run_cells",
@@ -84,9 +85,6 @@ def verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     formal_db = (
         DB if data_root is None else Path(data_root) / "data/databases/replay-backfill.sqlite3"
     )
-    boundary_file = (
-        BOUNDARIES if data_root is None else Path(data_root) / "config/holdout_boundaries.json"
-    )
     if not log_path.is_file():
         raise Unknown(f"匯入紀錄不存在：{log_path}")
     log = [
@@ -140,10 +138,21 @@ def verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
     if expected_cohorts:
         changed = {key for key in all_changed if key in expected_cohorts}
+        first_expected = sorted(expected_cohorts)[:1]
+        first_expected_draw = None
+        if first_expected:
+            cohort = first_expected[0]
+            source = after if cohort in av else before
+            sample = rows(
+                source,
+                "SELECT target_draw_id FROM replay_backfill_cells WHERE lottery_type=? AND strategy_id=? AND strategy_version=? ORDER BY CAST(target_draw_id AS INTEGER) LIMIT 1",
+                cohort,
+            )
+            first_expected_draw = str(sample[0][0]) if sample else None
         check(
             "策略生效版本",
             changed == expected_cohorts,
-            f"changed={len(changed)} expected={len(expected_cohorts)} first_expected={sorted(expected_cohorts)[:1]}",
+            f"changed={len(changed)} expected={len(expected_cohorts)} first_expected={first_expected} first_draw={first_expected_draw}",
         )
     elif entry.get("operation") == "activate_explicit_run":
         run_id = entry.get("run_id")
@@ -302,9 +311,8 @@ def verify(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     failed: list[tuple[str, str]] = []
     over: list[tuple[str, str]] = []
     if changed:
-        bounds_raw = json.loads(boundary_file.read_text(encoding="utf-8"))
         for key in changed:
-            end = int(bounds_raw[key[0]]["selection_end"])
+            end = selection_upper_bound(key[0])
             ev = av[key]
             failed.extend(
                 (key[1], str(r[0]))

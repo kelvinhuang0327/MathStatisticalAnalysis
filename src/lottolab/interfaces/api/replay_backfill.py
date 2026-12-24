@@ -1120,7 +1120,7 @@ def create_replay_backfill_router(
                 strategy_id,
                 strategy_version,
             )
-            if result["persisted_cell_count"] == 0:
+            if result is None:
                 return _error(404, "REPLAY_BACKFILL_STRATEGY_HISTORY_NOT_FOUND")
             return cast(JsonObject, result)
         except ValueError:

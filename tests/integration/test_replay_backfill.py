@@ -2585,6 +2585,16 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         assert counts["persisted_cell_count"] == 1
         assert counts["saved_ticket_count"] == 1
         assert counts["execution_status_counts"] == {"COMPLETE": 1}
+        unlisted = overlay_client.get(
+            "/api/v1/replay-backfill/strategy-history-counts",
+            params={
+                "lottery_type": "BIG_LOTTO",
+                "run_id": run_id,
+                "strategy_id": sid,
+                "strategy_version": "not-in-this-run",
+            },
+        )
+        assert unlisted.status_code == 404
 
     mismatch_resp = overlay_client.get(
         "/api/v1/replay-backfill/strategies",

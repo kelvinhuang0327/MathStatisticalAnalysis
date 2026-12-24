@@ -14,6 +14,7 @@ from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBack
 
 ACTIVE_RULE = "ACTIVE_EXECUTION_VERSION"
 NEWEST_RULE = "NEWEST_RUN_WITHOUT_DECISION"
+UNRESOLVED_RULE = "UNRESOLVED_EXECUTION_LINEAGE"
 type Identity = tuple[str, str]
 type Candidate = tuple[str, str, str, str, str]
 type Decision = tuple[str, str, str, str, str | None]
@@ -46,12 +47,16 @@ def resolve_default_runs(
             if replacement and not replacement.startswith(RETIRED_EXECUTION_PREFIX)
         }
         current = known - set(retired)
+        # A Run executed by a version that no decision mentions means the formal resolver
+        # cannot name the effective version; the Run is still shown, but labelled as such.
+        decided = key in activated or key in superseded
+        unresolved = decided and any(run[2] and run[2] not in known | set(retired) for run in runs)
         newest = sorted(runs, key=lambda run: run[1])
         newest.sort(key=lambda run: run[0], reverse=True)
         active = [run for run in newest if run[2] in current]
         if active:
-            result[key] = (active[0][1], ACTIVE_RULE)
-        elif key not in activated and key not in superseded:
+            result[key] = (active[0][1], UNRESOLVED_RULE if unresolved else ACTIVE_RULE)
+        elif not decided:
             result[key] = (newest[0][1], NEWEST_RULE)
     return result
 
@@ -101,8 +106,11 @@ def strategy_history_counts(
     run_id: str,
     strategy_id: str,
     strategy_version: str,
-) -> dict[str, object]:
-    """Count one exact strategy version in one Run up to the experiment cutoff."""
+) -> dict[str, object] | None:
+    """Count one exact strategy version in one Run up to the experiment cutoff.
+
+    Zero counts are a real answer for a version the Run lists; None means it lists none.
+    """
     upper_bound = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
     if upper_bound is None:
         raise ValueError("experiment selection end is required")
@@ -134,6 +142,15 @@ def strategy_history_counts(
             (run_id, lottery_type, strategy_id, strategy_version, upper_bound),
         ).fetchone()
     evaluated = int(target_row[0]) if target_row is not None else 0
+    if persisted == 0:
+        with store.read_connection() as connection:
+            listed = connection.execute(
+                "SELECT 1 FROM replay_backfill_strategy_inventory WHERE run_id=? "
+                "AND lottery_type=? AND strategy_id=? AND strategy_version=?",
+                (run_id, lottery_type, strategy_id, strategy_version),
+            ).fetchone()
+        if listed is None:
+            return None
     return {
         "run_id": run_id,
         "lottery_type": lottery_type,

@@ -71,6 +71,10 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
     validate_stage_merge_manifest,
 )
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
+from lottolab.interfaces.cli.heavy_slot_dispatch import (
+    maybe_exec_under_slot,
+)
+from lottolab.interfaces.cli.power_status import owner_confirmation_power_reminder
 from lottolab.interfaces.cli.replay_backfill import (
     _CELL_KEY_COLUMNS,
     _MERGE_TABLES,
@@ -3587,6 +3591,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    if argv is None and args.check:
+        queued = maybe_exec_under_slot(
+            "msa-merge-check",
+            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+        )
+        if queued is not None:
+            return queued
     if args.clean_stale_previews:
         if args.check:
             parser.error("--clean-stale-previews cannot be combined with --check")
@@ -3976,4 +3987,5 @@ _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(warn_stale_previews=True))
+    with owner_confirmation_power_reminder():
+        raise SystemExit(main(warn_stale_previews=True))

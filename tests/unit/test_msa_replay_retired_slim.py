@@ -111,6 +111,7 @@ def test_interrupted_clone_leaves_no_published_output_or_partial_directory(
 
     monkeypatch.setattr(msa_replay_retired_slim, "_require_scratch_output", allow_test_output)
     monkeypatch.setattr(msa_replay_retired_slim, "_clone_apfs", fail_after_partial_clone)
+    monkeypatch.setattr(msa_replay_retired_slim.sys, "platform", "darwin")
 
     with pytest.raises(OSError, match="simulated interruption"):
         msa_replay_retired_slim.slim(source, output, None)

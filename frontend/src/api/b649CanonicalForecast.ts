@@ -14,7 +14,18 @@ const EXPECTED_STREAM_COUNT = 11
 const FORECAST_METHOD_ID = 'B649_11_STREAM_EQUAL_WEIGHT_NUMBER_CONSENSUS'
 const FORECAST_METHOD_VERSION = '1.0.0'
 const PORTFOLIO_METHOD_ID = 'B649_SEALED_GEOMETRY_PORTFOLIO'
-const PORTFOLIO_METHOD_VERSION = '8.0.0'
+const PORTFOLIO_PROBABILITIES_BY_VERSION = {
+  '5.0.0': {
+    k5: '547495/3579191',
+    k10: '536005/1827672',
+    k20: '1863012/3579191',
+  },
+  '8.0.0': {
+    k5: '547495/3579191',
+    k10: '536005/1827672',
+    k20: '1864666/3579191',
+  },
+} as const
 
 export type B649CanonicalForecastErrorKind =
   | 'HTTP'
@@ -82,6 +93,9 @@ export async function fetchB649CanonicalForecast(
 function isCurrentForecast(value: unknown): value is B649CanonicalForecast {
   if (!isRecord(value) || !isRecord(value.current_target)) return false
   const target = value.current_target
+  const portfolioVersion = value.portfolio_method_version
+  if (portfolioVersion !== '5.0.0' && portfolioVersion !== '8.0.0') return false
+  const expectedProbabilities = PORTFOLIO_PROBABILITIES_BY_VERSION[portfolioVersion]
 
   return (
     value.status === 'AVAILABLE' &&
@@ -99,7 +113,9 @@ function isCurrentForecast(value: unknown): value is B649CanonicalForecast {
     value.forecast_method_version === FORECAST_METHOD_VERSION &&
     isSha256(value.portfolio_actual_sha256) &&
     value.portfolio_method_id === PORTFOLIO_METHOD_ID &&
-    value.portfolio_method_version === PORTFOLIO_METHOD_VERSION
+    value.k5_official_any_prize_probability === expectedProbabilities.k5 &&
+    value.k10_official_any_prize_probability === expectedProbabilities.k10 &&
+    value.k20_official_any_prize_probability === expectedProbabilities.k20
   )
 }
 

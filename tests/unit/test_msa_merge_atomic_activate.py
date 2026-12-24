@@ -11,7 +11,6 @@ import sqlite3
 import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TextIO
@@ -695,15 +694,14 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
 
     def reserve() -> None:
         leases.mkdir(parents=True, exist_ok=True)
-        now = datetime.now(UTC)
         (leases / "other-task.json").write_text(
             json.dumps(
                 {
                     "code": "other-task",
                     "need_gib": 9.5,
                     "pid": os.getpid(),
-                    "created_at": now.isoformat(),
-                    "expires_at": (now + timedelta(hours=1)).isoformat(),
+                    "created_at": "2000-01-01T00:00:00+00:00",
+                    "expires_at": "2999-01-01T00:00:00+00:00",
                 }
             )
         )

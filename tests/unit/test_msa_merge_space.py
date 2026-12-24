@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import signal
@@ -20,15 +19,14 @@ GIB = 1024**3
 
 def _other_lease(root: Path, need_gib: float) -> None:
     root.mkdir(parents=True, exist_ok=True)
-    now = dt.datetime.now(dt.UTC)
     (root / "other-task.json").write_text(
         json.dumps(
             {
                 "code": "other-task",
                 "need_gib": need_gib,
                 "pid": os.getpid(),
-                "created_at": now.isoformat(),
-                "expires_at": (now + dt.timedelta(hours=1)).isoformat(),
+                "created_at": "2000-01-01T00:00:00+00:00",
+                "expires_at": "2999-01-01T00:00:00+00:00",
             }
         )
     )

@@ -15,7 +15,6 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
@@ -1647,15 +1646,14 @@ def _space_world(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> Callable[[
 
     def reserve() -> None:
         root.mkdir(parents=True, exist_ok=True)
-        now = datetime.now(UTC)
         (root / "other-task.json").write_text(
             json.dumps(
                 {
                     "code": "other-task",
                     "need_gib": 9,
                     "pid": os.getpid(),
-                    "created_at": now.isoformat(),
-                    "expires_at": (now + timedelta(hours=1)).isoformat(),
+                    "created_at": "2000-01-01T00:00:00+00:00",
+                    "expires_at": "2999-01-01T00:00:00+00:00",
                 }
             )
         )

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 from tools import msa_regen_snapshots as regen
@@ -9,6 +11,11 @@ from lottolab.application.biglotto_structural_variants import structural_strateg
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.domain.draws import LotteryType
+from lottolab.strategies.adapters.base import (
+    CausalDrawRow,
+    InvalidOutput,
+    TargetAwarePortfolioBetAdapter,
+)
 
 pytestmark = pytest.mark.synthetic
 
@@ -36,6 +43,9 @@ K5_STRATEGIES = {
     },
     "research_cwmc_rank30_consecutive_k5_r3": "CWMC_RANK30_V1",
     "research_cwmc_rank30_serpentine_k5_r3": "CWMC_RANK30_V1",
+    "research_cwmc_consensus_borda10_ascending_k5_r6": "CWMC_CONSENSUS_V1",
+    "research_cwmc_consensus_borda10_ranked_k5_r6": "CWMC_CONSENSUS_V1",
+    "research_cwmc_rank30_interleaved_tail_k5_r6": "CWMC_RANK30_INTERLEAVED_TAIL_V1",
     "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
@@ -55,6 +65,9 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             in {
                 "research_cwmc_weighted10_ranked_supplement_k5_r4",
                 "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+                "research_cwmc_consensus_borda10_ascending_k5_r6",
+                "research_cwmc_consensus_borda10_ranked_k5_r6",
+                "research_cwmc_rank30_interleaved_tail_k5_r6",
             }
         )
     }
@@ -85,6 +98,9 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             in {
                 "research_cwmc_weighted10_ranked_supplement_k5_r4",
                 "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+                "research_cwmc_consensus_borda10_ascending_k5_r6",
+                "research_cwmc_consensus_borda10_ranked_k5_r6",
+                "research_cwmc_rank30_interleaved_tail_k5_r6",
             }
         )
     )
@@ -108,16 +124,45 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             "src/lottolab/application/biglotto_wide_marginal_coverage.py",
             "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
         },
+        "research_cwmc_consensus_borda10_ascending_k5_r6": {
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
+        "research_cwmc_consensus_borda10_ranked_k5_r6": {
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
+        "research_cwmc_rank30_interleaved_tail_k5_r6": {
+            "src/lottolab/application/biglotto_tail_blocks_k5.py",
+            "src/lottolab/application/biglotto_rank30_k5.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
     }.items():
         source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
         assert required_sources <= set(source_hashes)
         assert all(len(digest) == 64 for digest in source_hashes.values())
 
 
-def test_repeated_native_inventory_builds_include_both_new_k5_strategies() -> None:
+def test_repeated_native_inventory_builds_include_all_explicit_k5_strategies() -> None:
     expected = {
         "research_cwmc_weighted10_ranked_supplement_k5_r4",
         "research_cwmc_weighted_pool10_front12_partition_k5_r4",
+        "research_cwmc_consensus_borda10_ascending_k5_r6",
+        "research_cwmc_consensus_borda10_ranked_k5_r6",
+        "research_cwmc_rank30_interleaved_tail_k5_r6",
     }
     first, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
@@ -235,3 +280,57 @@ def test_strategy_fingerprints_include_generation_sources_and_numpy_runtime() ->
         assert "src/lottolab/application/biglotto_wide_marginal_coverage.py" in source_hashes
         assert "numpy" in dependencies
         assert by_id[strategy_id].fingerprint == accounts[strategy_id]["fingerprint"]
+
+
+def _causal_history(count: int) -> tuple[CausalDrawRow, ...]:
+    start = date(2000, 1, 1)
+    return tuple(
+        CausalDrawRow(
+            draw=f"{index + 1:09d}",
+            date=(start + timedelta(days=index)).isoformat(),
+            numbers=tuple(((index * 11 + offset * 7) % 49) + 1 for offset in range(6)),
+        )
+        for index in range(count)
+    )
+
+
+def test_round6_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -> None:
+    bindings, _accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO,
+        include_explicit_k5_research=True,
+    )
+    by_id = {
+        binding.strategy.strategy_id: cast(
+            TargetAwarePortfolioBetAdapter, binding.implementation
+        )
+        for binding in bindings
+    }
+    strategy_ids = (
+        "research_cwmc_consensus_borda10_ascending_k5_r6",
+        "research_cwmc_consensus_borda10_ranked_k5_r6",
+        "research_cwmc_rank30_interleaved_tail_k5_r6",
+    )
+    full_history = _causal_history(800)
+    recent_history = full_history[-751:]
+
+    for strategy_id in strategy_ids:
+        strategy = by_id[strategy_id]
+        assert strategy.get_bets_for_target(
+            recent_history, LotteryType.BIG_LOTTO, "000000801"
+        ) == strategy.get_bets_for_target(
+            full_history, LotteryType.BIG_LOTTO, "000000801"
+        )
+
+        for future_draw in (801, 802):
+            history_with_future = (
+                *full_history,
+                CausalDrawRow(
+                    draw=f"{future_draw:09d}",
+                    date=(date(2000, 1, 1) + timedelta(days=future_draw - 1)).isoformat(),
+                    numbers=(1, 2, 3, 4, 5, 6),
+                ),
+            )
+            with pytest.raises(InvalidOutput, match="strictly prior"):
+                strategy.get_bets_for_target(
+                    history_with_future, LotteryType.BIG_LOTTO, "000000801"
+                )

@@ -267,6 +267,12 @@ class SQLiteMultiWindowSuccessSourceReader:
             t539_run_draw_boundary(connection, run_id),
             self.selection_end,
         )
+        run_draw_count = _count(
+            connection,
+            "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
+            as_of_date,
+            t539_run_draw_boundary(connection, run_id),
+        )
         observations = self._read_t539_observations(connection, run_id, strategy_metadata)
         strategies = tuple(
             StrategySource(
@@ -293,7 +299,11 @@ class SQLiteMultiWindowSuccessSourceReader:
                 "official-any-prize-target-event"
             ),
         )
-        return replace(source, selection_end_draw_id=str(self.selection_end))
+        return replace(
+            source,
+            selection_end_draw_id=str(self.selection_end),
+            hidden_draw_count=run_draw_count - draw_count,
+        )
 
     def _read_t539_strategy_metadata(
         self, connection: sqlite3.Connection, run_id: str
@@ -581,7 +591,8 @@ class SQLiteMultiWindowSuccessSourceReader:
                 "P638 replay contains failed normal evidence"
             )
         draws, draw_count = self._read_p638_draws(connection, run_id)
-        if source_count != draw_count:
+        run_draw_count = _count(connection, "SELECT COUNT(*) FROM draws WHERE run_id = ?", run_id)
+        if source_count != run_draw_count:
             raise MultiWindowSuccessResultsUnavailableError(
                 "P638 source count disagrees with draw authority"
             )
@@ -633,7 +644,11 @@ class SQLiteMultiWindowSuccessSourceReader:
                 "official-any-prize-target-event"
             ),
         )
-        return replace(source, selection_end_draw_id=str(self.selection_end))
+        return replace(
+            source,
+            selection_end_draw_id=str(self.selection_end),
+            hidden_draw_count=run_draw_count - draw_count,
+        )
 
     def _read_p638_strategy_metadata(
         self, connection: sqlite3.Connection, run_id: str

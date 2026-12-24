@@ -228,6 +228,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     status: str
     draw_count: int
     selection_end_draw_id: str
+    hidden_draw_count: int
     event: str
     evidence_status: str
     research_only: bool
@@ -242,7 +243,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
 
     @classmethod
     def from_value(
-        cls, value: MultiWindowAnalysis, *, selection_end_draw_id: str
+        cls, value: MultiWindowAnalysis, *, selection_end_draw_id: str, hidden_draw_count: int
     ) -> MultiWindowSuccessWindowsResponse:
         return cls(
             lottery_type=value.lottery_type,
@@ -254,6 +255,7 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
             status=value.status,
             draw_count=value.draw_count,
             selection_end_draw_id=selection_end_draw_id,
+            hidden_draw_count=hidden_draw_count,
             event=value.event,
             evidence_status=value.evidence_status,
             research_only=value.research_only,
@@ -342,6 +344,7 @@ def _query(
         return MultiWindowSuccessWindowsResponse.from_value(
             analyze_multiwindow_success_windows(source),
             selection_end_draw_id=source.selection_end_draw_id,
+            hidden_draw_count=source.hidden_draw_count,
         )
     except (MultiWindowSuccessQueryError, ValueError):
         return _json_error(503, unavailable_code, unavailable_message)

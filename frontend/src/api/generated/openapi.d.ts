@@ -4496,7 +4496,8 @@ export interface components {
           "strategy_set_fingerprint": string
           "status": string
           "draw_count": number
-          "selection_end_draw_id"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
           "event": string
           "evidence_status": string
           "research_only": boolean
@@ -4638,6 +4639,8 @@ export interface components {
           "strategy_set_fingerprint": string
           "items": Array<components['schemas']["P638RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638DrawPageResponse": {
           "run_id": string
@@ -4645,6 +4648,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638DrawView": {
           "draw_number": string
@@ -4671,6 +4676,8 @@ export interface components {
           "first_draw_date": string | null
           "last_draw_number": string | null
           "last_draw_date": string | null
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638PrizeTierCountView": {
           "prize_tier": string
@@ -4680,6 +4687,8 @@ export interface components {
           "run_id": string
           "items": Array<components['schemas']["P638RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638RankingView": {
           "run_id": string
@@ -4707,6 +4716,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638ReplayView": {
           "target_id": string
@@ -4772,6 +4783,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638StrategyView": {
           "strategy_snapshot_id": string
@@ -5496,6 +5509,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539DrawView": {
           "draw_id": string
@@ -5517,6 +5532,8 @@ export interface components {
           "prize_tier_counts": Array<components['schemas']["T539PrizeTierCountView"]>
           "first_target_draw_date": string | null
           "last_target_draw_date": string | null
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539PrizeTierCountView": {
           "prize_tier": string
@@ -5526,6 +5543,8 @@ export interface components {
           "run_id": string
           "items": Array<components['schemas']["T539RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539RankingView": {
           "run_id": string
@@ -5552,6 +5571,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539ReplayView": {
           "target_id": string
@@ -5602,6 +5623,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539StrategyView": {
           "run_id": string

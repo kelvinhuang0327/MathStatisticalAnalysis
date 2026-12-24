@@ -213,6 +213,7 @@ onBeforeUnmount(() => {
       </p>
       <p class="panel__note" data-testid="multi-window-selection-end">
         統計僅計算至挑選期終點 {{ result.selection_end_draw_id }}。
+        <template v-if="result.hidden_draw_count">另有 {{ result.hidden_draw_count }} 期不顯示。</template>
       </p>
       <dl class="source-facts" aria-label="Multi-window source identity">
         <div><dt>Event</dt><dd>{{ sourceValue(result.event) }}</dd></div>

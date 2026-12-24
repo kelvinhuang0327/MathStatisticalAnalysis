@@ -18321,8 +18321,11 @@
           },
           "selection_end_draw_id": {
             "type": "string",
-            "title": "Selection End Draw Id",
-            "default": ""
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           },
           "event": {
             "type": "string",
@@ -18387,6 +18390,8 @@
           "strategy_set_fingerprint",
           "status",
           "draw_count",
+          "selection_end_draw_id",
+          "hidden_draw_count",
           "event",
           "evidence_status",
           "research_only",
@@ -19323,13 +19328,23 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
           "strategy_set_fingerprint",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638CurrentRankingPageResponse"
       },
@@ -19357,6 +19372,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19365,7 +19388,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638DrawPageResponse"
       },
@@ -19516,6 +19541,14 @@
               }
             ],
             "title": "Last Draw Date"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19533,7 +19566,9 @@
           "first_draw_number",
           "first_draw_date",
           "last_draw_number",
-          "last_draw_date"
+          "last_draw_date",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638MetricsResponse"
       },
@@ -19572,12 +19607,22 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638RankingPageResponse"
       },
@@ -19727,6 +19772,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19735,7 +19788,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638ReplayPageResponse"
       },
@@ -20126,6 +20181,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -20134,7 +20197,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638StrategyPageResponse"
       },
@@ -24966,6 +25031,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -24974,7 +25047,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539DrawPageResponse"
       },
@@ -25090,6 +25165,14 @@
               }
             ],
             "title": "Last Target Draw Date"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25103,7 +25186,9 @@
           "hit_distribution",
           "prize_tier_counts",
           "first_target_draw_date",
-          "last_target_draw_date"
+          "last_target_draw_date",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539MetricsResponse"
       },
@@ -25142,12 +25227,22 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning. There is no universal cross-lottery hit threshold."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539RankingPageResponse"
       },
@@ -25292,6 +25387,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25300,7 +25403,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539ReplayPageResponse"
       },
@@ -25620,6 +25725,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25628,7 +25741,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539StrategyPageResponse"
       },

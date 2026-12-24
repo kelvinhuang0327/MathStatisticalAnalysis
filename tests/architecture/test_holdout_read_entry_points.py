@@ -200,6 +200,7 @@ _ALLOWED_ENTRIES: dict[str, str] = {
     "tools/t539_forward_auto_cycle_adapter.py": _FORWARD,
     "tools/auto_cycle.py": _FORWARD,
     "tools/msa_forward_issue.py": _FORWARD,
+    "tools/msa_frozen_candidates_forward.py": _FORWARD,
     "tools/t539_p638_stage_c_prediction_seal.py": _FORWARD,
     "src/lottolab/interfaces/cli/pre_outcome_target.py": _FORWARD,
     "tools/msa_regen_snapshots.py": (

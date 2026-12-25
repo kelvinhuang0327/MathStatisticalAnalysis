@@ -357,15 +357,34 @@ def _version_fingerprints(
 def _update_fingerprint(
     fingerprints: dict[str, Any], key: str, category: str, row: tuple[object, ...]
 ) -> None:
-    digest = fingerprints.get(key)
-    if digest is None:
-        digest = hashlib.sha256()
-        fingerprints[key] = digest
-    normalized = _json_roundtrip(row)
-    encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    digest.update(category.encode("ascii") + b"\x00")
-    digest.update(len(encoded).to_bytes(8, "big"))
-    digest.update(encoded)
+    state = fingerprints.setdefault(key, {})
+    category_state = state.setdefault(category, [0, 0])
+    if any(isinstance(value, (dict, list)) for value in row):
+        normalized_row = cast(tuple[object, ...], _json_roundtrip(row))
+    else:
+        normalized_row = row
+    encoded = repr(normalized_row).encode("utf-8")
+    row_hash = int.from_bytes(
+        hashlib.blake2b(category.encode("ascii") + b"\x00" + encoded, digest_size=8).digest(),
+        "big",
+    )
+    category_state[0] += 1
+    category_state[1] = (category_state[1] + row_hash) & ((1 << 64) - 1)
+
+
+def _finish_partition_fingerprint(value: object) -> str:
+    if hasattr(value, "hexdigest"):
+        return cast(Any, value).hexdigest()
+    if not isinstance(value, dict):
+        raise ValueError("invalid fingerprint accumulator")
+    state = cast(dict[str, list[int]], value)
+    digest = hashlib.sha256()
+    for category in sorted(state):
+        count, total = state[category]
+        digest.update(category.encode("ascii") + b"\x00")
+        digest.update(count.to_bytes(8, "big"))
+        digest.update(total.to_bytes(8, "big"))
+    return digest.hexdigest()
 
 
 def _open_fingerprint_database(database: str) -> sqlite3.Connection:
@@ -428,8 +447,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                 "SELECT c.strategy_id,c.strategy_version,c.cell_identity,c.lottery_type,"
                 "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
                 "c.execution_status,c.result_identity,c.attempts "
-                "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
-                " ORDER BY c.strategy_id,c.strategy_version,c.cell_identity",
+                "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause,
                 (lottery_type, *bound_values),
             ):
                 strategy_id, strategy_version, *cell_values = row
@@ -440,8 +458,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                 "t.main_numbers_json,t.special_numbers_json,t.main_hit_count,t.special_hit,"
                 "t.prize_tier "
                 "FROM replay_backfill_cells c JOIN replay_backfill_tickets t "
-                "ON t.cell_identity=c.cell_identity WHERE c.lottery_type=?" + bound_clause +
-                " ORDER BY c.strategy_id,c.strategy_version,c.cell_identity,t.ticket_position",
+                "ON t.cell_identity=c.cell_identity WHERE c.lottery_type=?" + bound_clause,
                 (lottery_type, *bound_values),
             ):
                 strategy_id, strategy_version, *ticket_values = row
@@ -455,7 +472,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                 "c.execution_status,c.result_identity,c.attempts "
                 "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
                 " AND NOT EXISTS (SELECT 1 FROM replay_backfill_run_cells r "
-                "WHERE r.cell_identity=c.cell_identity) ORDER BY c.rowid",
+                "WHERE r.cell_identity=c.cell_identity)",
                 (lottery_type, *bound_values),
             ):
                 _update_fingerprint(hashers, "__unlinked__", "cell", tuple(row))
@@ -465,8 +482,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                 "FROM replay_backfill_cells c JOIN replay_backfill_tickets t "
                 "ON t.cell_identity=c.cell_identity WHERE c.lottery_type=?" + bound_clause +
                 " AND NOT EXISTS (SELECT 1 FROM replay_backfill_run_cells r "
-                "WHERE r.cell_identity=c.cell_identity) "
-                "ORDER BY c.rowid,t.ticket_position",
+                "WHERE r.cell_identity=c.cell_identity)",
                 (lottery_type, *bound_values),
             ):
                 _update_fingerprint(hashers, "__unlinked__", "ticket", tuple(row))
@@ -474,8 +490,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
             for row in connection.execute(
                 "SELECT c.strategy_id,c.strategy_version,r.run_id,r.cell_identity "
                 "FROM replay_backfill_run_cells r JOIN replay_backfill_cells c "
-                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause +
-                " ORDER BY c.strategy_id,c.strategy_version,r.run_id,r.cell_identity",
+                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause,
                 (lottery_type, *bound_values),
             ):
                 strategy_id, strategy_version, *membership = row
@@ -544,8 +559,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
             membership_query = (
                 "SELECT r.run_id,c.strategy_id,c.strategy_version "
                 "FROM replay_backfill_run_cells r JOIN replay_backfill_cells c "
-                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause +
-                " ORDER BY r.run_id,c.strategy_id,c.strategy_version"
+                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause
             )
             for run_id, strategy_id, strategy_version in connection.execute(
                 membership_query, (lottery_type, *bound_values)
@@ -576,7 +590,6 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                     "AND CAST(target_draw_id AS INTEGER)<=?"
                 )
                 target_parameters += (upper_bound,)
-            target_query += " ORDER BY run_id,target_draw_id"
             for row in connection.execute(target_query, target_parameters):
                 run_id, *target_values = row
                 if str(run_id) not in safe_runs:
@@ -618,7 +631,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                     )
             hashers["__schema__"] = schema_digest
             _update_fingerprint(
-                hashers, "__schema__", "schema", (schema_digest.hexdigest(),)
+                hashers, "__unkeyed__", "schema_ddl", (schema_digest.hexdigest(),)
             )
             lineage_exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -629,8 +642,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                     "SELECT lottery_type,strategy_id,strategy_version,decision_type,"
                     "execution_version,replacement_execution_version,decision_actor,"
                     "decision_basis,source_locator,source_sha256,source_timestamp,recorded_at "
-                    "FROM replay_backfill_execution_lineage WHERE lottery_type=? "
-                    "ORDER BY strategy_id,strategy_version,decision_type,execution_version",
+                    "FROM replay_backfill_execution_lineage WHERE lottery_type=?",
                     (lottery_type,),
                 ):
                     _, strategy_id, strategy_version, *lineage_values = row
@@ -641,11 +653,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                     _update_fingerprint(hashers, key, "execution_lineage", tuple(lineage_values))
         else:
             raise ValueError("unsupported ranking fingerprint partition")
-        return {
-            key: value.hexdigest()
-            for key, value in hashers.items()
-            if hasattr(value, "hexdigest")
-        }
+        return {key: _finish_partition_fingerprint(value) for key, value in hashers.items()}
     finally:
         connection.close()
 

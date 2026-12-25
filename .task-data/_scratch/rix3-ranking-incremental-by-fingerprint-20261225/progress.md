@@ -11,3 +11,4 @@ Power 唯讀基準排隊滿 30 分鐘，heavy_submit 仍回報 queued；同一 j
 Power job 於 2026-12-25 13:59:40 UTC 取得 slot；目前跑 `POWER_LOTTO/FULL` 的無摘要正式庫 clone 快照，仍等待完成輸出。
 Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.73；精確期望快取 ACTIVE。heavy job 正建立 Power FULL 摘要。
 因初版完整指紋掃描已跑 18 分鐘仍未完成，於 2026-12-25 14:28:27 UTC 停止本任務自己的 summary job；Power FULL 無摘要基準保留一次結果，SHA-256 162598b20d50aded8ec7dcca71cd77db74edbd138b20cb4187498576a30c9e7c、5,024,366 bytes、wall 311.953s、CPU 59.703s。接著依 R 參考改 rowid/無序指紋再續跑。
+改為可交換的分組摘要指紋，移除大表排序並保留 schema 失效訊號；摘要測試 23/23（BASE TEMP M23HN9）、Ruff/Pyright 0 errors。基準腳本可重用已保存的 Power FULL 無摘要結果，準備重送 Power FULL/RECENT_750。

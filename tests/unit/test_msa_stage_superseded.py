@@ -365,3 +365,43 @@ def test_withdraw_matches_expected_proof_and_preserves_others(tmp_path: Path) ->
     superseded.withdraw_proof(a, source, audit=audit)
     entries = json.loads(audit.read_text())["entries"]
     assert [entry["stage_db"] for entry in entries] == [str(b)]
+
+
+def test_batch_reuses_hash_when_replacement_is_also_a_marker_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_delete
+
+    scratch = tmp_path / ".task-data/_scratch"
+    a_dir, c_dir, b_dir = (scratch / name for name in ("a", "c", "b"))
+    for directory in (a_dir, c_dir, b_dir):
+        directory.mkdir(parents=True)
+    a, c, b = (directory / "stage.db" for directory in (a_dir, c_dir, b_dir))
+    for db in (a, b, c):
+        make_db(db)
+    make_marker(a)
+    marker_c = c_dir / "MERGE_PENDING.json"
+    marker_c.write_text(json.dumps({"db_path": str(b), "db_sha256": superseded.file_hash(b)}))
+    audit = scratch / "merge_pending_audit/superseded_verified.json"
+    superseded.verify(a, [b], scratch=scratch, audit=audit)
+    superseded.verify(c, [b], scratch=scratch, audit=audit)
+    proof_hash = superseded.file_hash
+    marker_hash = msa_delete._sha256_file  # pyright: ignore[reportPrivateUsage]
+    reads: list[Path] = []
+
+    def count_proof(p: Path) -> str:
+        reads.append(p)
+        return proof_hash(p)
+
+    def count_marker(p: Path) -> str:
+        reads.append(p)
+        return marker_hash(p)
+
+    monkeypatch.setattr(superseded, "file_hash", count_proof)
+    monkeypatch.setattr(msa_delete, "_sha256_file", count_marker)
+    cache: dict[Path, tuple[tuple[int, ...], str]] = {}
+    guard = msa_delete._merge_pending_guard  # pyright: ignore[reportPrivateUsage]
+    legacy = audit.with_name("merged_verified.json")
+    assert guard(a, scratch, legacy, batch=[a, c], hash_cache=cache)[0] is None
+    assert guard(c, scratch, legacy, batch=[a, c], hash_cache=cache)[0] is None
+    assert reads.count(b) == 1

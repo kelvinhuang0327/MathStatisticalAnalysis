@@ -2486,6 +2486,8 @@ def _find_merge_pending_markers(
 
 def _load_merge_pending_stage(
     marker: Path,
+    *,
+    hash_file: Callable[[Path], str] | None = None,
 ) -> tuple[Path | None, str | None, str | None]:
     try:
         raw = json.loads(
@@ -2512,7 +2514,7 @@ def _load_merge_pending_stage(
     if stage_path.is_symlink() or not stage_path.is_file():
         return None, None, "marker 指向的 stage DB 不存在或不是一般檔案。"
     try:
-        if _sha256_file(stage_path) != stage_sha256:
+        if (hash_file or _sha256_file)(stage_path) != stage_sha256:
             return None, None, "marker 的 stage SHA-256 與目前檔案不符。"
     except OSError as exc:
         return None, None, f"無法讀取 marker 指向的 stage DB：{exc}"
@@ -2698,9 +2700,23 @@ def _merge_pending_guard(
             None,
         )
 
+    def cached_marker_hash(p: Path) -> str:
+        snapshot = msa_stage_superseded._snapshot(p)  # pyright: ignore[reportPrivateUsage]
+        cached = hash_cache.get(p) if hash_cache is not None else None
+        if cached is not None and cached[0] == snapshot:
+            return cached[1]
+        digest = _sha256_file(p)
+        if snapshot != msa_stage_superseded._snapshot(p):  # pyright: ignore[reportPrivateUsage]
+            raise OSError("stage changed while hashing")
+        if hash_cache is not None:
+            hash_cache[p] = (snapshot, digest)
+        return digest
+
     stage_records: dict[Path, tuple[Path, str]] = {}
     for marker in markers:
-        stage_db, stage_sha256, marker_error = _load_merge_pending_stage(marker)
+        stage_db, stage_sha256, marker_error = _load_merge_pending_stage(
+            marker, hash_file=cached_marker_hash if hash_cache is not None else None
+        )
         if marker_error or stage_db is None or stage_sha256 is None:
             return f"含待合併暫存庫：{marker}", None
         stage_records[marker] = (stage_db, stage_sha256)

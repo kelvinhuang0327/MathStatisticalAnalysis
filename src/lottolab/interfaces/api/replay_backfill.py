@@ -23,6 +23,7 @@ from fastapi import APIRouter, FastAPI, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from lottolab.application.holdout.promotion import selection_upper_bound
 from lottolab.application.ranking_family_verdict import family_verdict
 from lottolab.application.replay_main_three_reference import (
     MAIN_THREE_EVENT,
@@ -62,6 +63,7 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     canonical_json,
     validate_database_path,
 )
+from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 from lottolab.strategies.catalog import production_catalog
 
@@ -615,6 +617,8 @@ class ReplayBackfillPredictionPageResponse(BaseModel):
     total_count: int = Field(ge=0)
     items: list[ReplayBackfillPredictionItemView]
     next_cursor: str | None
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayUniformEightAggregateView(BaseModel):
@@ -639,6 +643,8 @@ class ReplayUniformEightSummaryView(BaseModel):
     strategy_id: str
     metric_id: Literal["REFERENCE_FIXED_EIGHT_TIER_ANY_PRIZE"]
     groups: list[ReplayUniformEightAggregateView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayMainThreeAggregateView(BaseModel):
@@ -665,6 +671,8 @@ class ReplayMainThreeSummaryView(BaseModel):
     metric_id: Literal["MAIN_HITS_GE_3_ANY_OF_THREE"]
     unrelated_cells: int = Field(ge=0)
     groups: list[ReplayMainThreeAggregateView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class K3ComparisonRowView(BaseModel):
@@ -695,6 +703,8 @@ class K3ComparisonResponse(BaseModel):
     fair_delta: float | None
     observed_minus_fair: float | None
     rows: list[K3ComparisonRowView]
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 class ReplayBackfillCoverageResponse(BaseModel):
@@ -712,6 +722,8 @@ class ReplayBackfillCoverageResponse(BaseModel):
     complete_coverage_percent: float = Field(ge=0.0)
     missing_strategy_ids: list[str]
     run_id: str | None
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
 def _as_json_object(value: object) -> JsonObject | None:
@@ -1647,6 +1659,12 @@ def create_replay_backfill_router(
                 "metric_id": MAIN_THREE_EVENT,
                 "unrelated_cells": unrelated,
                 "groups": ordered,
+                "selection_end_draw_id": selection_upper_bound(LotteryType.BIG_LOTTO.value),
+                "hidden_after_selection_count": (
+                    store.selection_scope(LotteryType.BIG_LOTTO.value, run_id)[1]
+                    if isinstance(store, ReplayHistoryPageStore)
+                    else 0
+                ),
             }
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -1797,6 +1815,12 @@ def create_replay_backfill_router(
                 "strategy_id": strategy_id,
                 "metric_id": "REFERENCE_FIXED_EIGHT_TIER_ANY_PRIZE",
                 "groups": list(groups.values()),
+                "selection_end_draw_id": selection_upper_bound(LotteryType.BIG_LOTTO.value),
+                "hidden_after_selection_count": (
+                    store.selection_scope(LotteryType.BIG_LOTTO.value, selected_run)[1]
+                    if isinstance(store, ReplayHistoryPageStore) and selected_run is not None
+                    else 0
+                ),
             }
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -1818,7 +1842,15 @@ def create_replay_backfill_router(
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
         try:
-            return _build_k3_comparison(store, strategy)
+            result = _build_k3_comparison(store, strategy)
+            selection_end, hidden = (
+                store.selection_scope(LotteryType.BIG_LOTTO.value, result.get("run_id"))
+                if isinstance(store, ReplayHistoryPageStore)
+                else (selection_upper_bound(LotteryType.BIG_LOTTO.value), 0)
+            )
+            result["selection_end_draw_id"] = selection_end
+            result["hidden_after_selection_count"] = hidden
+            return result
         except KeyError:
             return _error(404, "K3_COMPARISON_NOT_AVAILABLE")
         except ValueError:
@@ -1937,9 +1969,17 @@ def create_replay_backfill_router(
                         "after": selected[-1]["key"],
                     }
                 )
+            selection_end = selection_upper_bound(lottery_type.value)
+            hidden_after_end = (
+                store.selection_scope(lottery_type.value, run_id)[1]
+                if isinstance(store, ReplayHistoryPageStore) and run_id is not None
+                else 0
+            )
             return {
                 "run_id": run_id,
                 "total_count": page["total_count"],
+                "selection_end_draw_id": selection_end,
+                "hidden_after_selection_count": hidden_after_end,
                 "items": [
                     _prediction_item(
                         row["payload"],
@@ -1996,7 +2036,19 @@ def create_replay_backfill_router(
                     "complete_coverage_percent": 0.0,
                     "missing_strategy_ids": [],
                     "run_id": None,
+                    "selection_end_draw_id": selection_upper_bound(lottery_type.value),
+                    "hidden_after_selection_count": 0,
                 }
+            selected_run = result.get("run_id")
+            hidden_after_end = (
+                store.selection_scope(
+                    lottery_type.value, selected_run if isinstance(selected_run, str) else None
+                )[1]
+                if isinstance(store, ReplayHistoryPageStore)
+                else 0
+            )
+            result["selection_end_draw_id"] = selection_upper_bound(lottery_type.value)
+            result["hidden_after_selection_count"] = hidden_after_end
             return result
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
@@ -2035,6 +2087,13 @@ def create_replay_backfill_router(
             return _error(422, "EXACTLY_FIVE_DISTINCT_STRATEGY_IDENTITIES_REQUIRED")
         try:
             targets = window_draw_reader(lottery_type, start_date, end_date)
+            selection_end = selection_upper_bound(lottery_type.value)
+            hidden_after_end = sum(int(draw_id) > selection_end for draw_id, _ in targets)
+            targets = tuple(
+                (draw_id, draw_date)
+                for draw_id, draw_date in targets
+                if int(draw_id) <= selection_end
+            )
             if len(targets) > 2500:
                 return _error(422, "WINDOW_EXCEEDS_2500_TARGETS")
             if not targets:
@@ -2063,14 +2122,19 @@ def create_replay_backfill_router(
                     "limit": limit,
                     "offset": offset,
                     "next_offset": None,
+                    "selection_end_draw_id": selection_end,
+                    "hidden_after_selection_count": hidden_after_end,
                 }
-            return store.scan_window_coverage(
+            result = store.scan_window_coverage(
                 lottery_type=lottery_type.value,
                 strategies=tuple(zip(strategy_id, strategy_version, strict=True)),
                 targets=targets,
                 limit=limit,
                 offset=offset,
             )
+            result["selection_end_draw_id"] = selection_end
+            result["hidden_after_selection_count"] = hidden_after_end
+            return result
         except ValueError:
             return _error(422, "INVALID_COVERAGE_SCAN_REQUEST")
         except Exception:
@@ -2098,7 +2162,7 @@ def create_replay_backfill_router(
         if start_date and end_date and start_date > end_date:
             return _error(422, "INVALID_DATE_RANGE")
         try:
-            return store.query(
+            result = store.query(
                 run_id=run_id,
                 lottery_type=lottery_type.value if lottery_type else None,
                 strategy_id=strategy_id,
@@ -2109,6 +2173,7 @@ def create_replay_backfill_router(
                 limit=limit,
                 offset=offset,
             )
+            return result
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
@@ -2739,7 +2804,7 @@ def _error(status: int, code: str) -> JSONResponse:
 def create_app() -> FastAPI:
     """Use only the explicit LOTTOLAB_REPLAY_BACKFILL_DB candidate path."""
     configured = os.environ.get("LOTTOLAB_REPLAY_BACKFILL_DB")
-    store = SQLiteBackfillStore(Path(configured), read_only=True) if configured else None
+    store = ReplayHistoryPageStore(Path(configured), read_only=True) if configured else None
     app = FastAPI(title="LottoLab Replay Backfill Results", version="1")
     app.include_router(
         create_replay_backfill_router(

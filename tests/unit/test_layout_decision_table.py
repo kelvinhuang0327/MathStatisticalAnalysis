@@ -1,4 +1,4 @@
-"""The 1-20 ticket decision table, its pinned Big Lotto values and new ceilings."""
+"""Decision table rows, pinned Big Lotto values and certified ceilings."""
 
 from __future__ import annotations
 
@@ -9,7 +9,15 @@ from typing import Any, cast
 
 import pytest
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.biglotto_layout_catalog import (
+    OFFICIAL_ANY_PRIZE,
+    best_known_layout,
+    exact_win_probability,
+)
+from lottolab.application.biglotto_searched_layouts_r3 import (
+    BIG_LOTTO_LAYOUTS_R3,
+    current_best_big_lotto,
+)
 from lottolab.application.layout_decision_table import (
     BIG_LOTTO_BEST_OUTCOMES,
     DECISION_TICKET_COUNTS,
@@ -48,7 +56,9 @@ def _report(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize("lottery", LOTTERIES)
 def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
     rows = layout_decision_table(lottery)  # type: ignore[arg-type]
-    assert [row.ticket_count for row in rows] == list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    assert list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    expected_counts = range(1, 55) if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
+    assert [row.ticket_count for row in rows] == list(expected_counts)
     size, highest, special_max = SHAPES[lottery]
     previous = Fraction(0)
     for row in rows:
@@ -105,6 +115,50 @@ def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
     assert choice.probability == Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
     row = layout_decision_table("BIG_LOTTO")[ticket_count - 1]
     assert tuple(ticket.main_numbers for ticket in row.tickets) == choice.tickets
+
+
+def test_big_lotto_extended_rows_use_current_best_layouts() -> None:
+    rows = {row.ticket_count: row for row in layout_decision_table("BIG_LOTTO")}
+    comparisons = _report("../certificates/biglotto-k21-k54-anneal-layouts.json")["comparisons"]
+    assert set(BIG_LOTTO_BEST_OUTCOMES) == set(range(1, 55))
+    assert set(comparisons) == {str(k) for k in range(21, 55)}
+    for ticket_count in range(21, 55):
+        baseline = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+        comparison = comparisons[str(ticket_count)]
+        assert baseline is not None
+        assert baseline.probability == Fraction(comparison["baseline_probability"])
+        current = current_best_big_lotto(ticket_count)
+        assert current is not None
+        assert current.probability == Fraction(comparison["new_probability"])
+        assert current.probability >= baseline.probability
+        row = rows[ticket_count]
+        source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
+        assert current.source == source
+        assert current.probability == Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR)
+        assert row.best_known == current.probability
+        assert row.source == current.source
+        assert tuple(ticket.main_numbers for ticket in row.tickets) == current.tickets
+        assert row.ceiling is None or row.best_known <= row.ceiling
+
+
+def test_big_lotto_r3_layouts_match_their_exact_certificates() -> None:
+    certificate_path = (
+        Path(__file__).resolve().parents[2]
+        / "docs/certificates/biglotto-k21-k54-anneal-layouts.json"
+    )
+    certificate = json.loads(certificate_path.read_text(encoding="utf-8"))
+    assert set(certificate["layouts"]) == {str(k) for k in BIG_LOTTO_LAYOUTS_R3}
+    for ticket_count, (tickets, probability) in BIG_LOTTO_LAYOUTS_R3.items():
+        report = certificate["layouts"][str(ticket_count)]
+        assert tickets == tuple(tuple(ticket) for ticket in report["tickets"])
+        assert probability == Fraction(report["probability"])
+        assert probability == exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
+        assert report["seven_set_losing_outcomes"] == 85_900_584 - int(
+            probability * 85_900_584
+        )
+        assert report["losing_outcomes"] == OFFICIAL_ANY_PRIZE_DENOMINATOR - int(
+            probability * OFFICIAL_ANY_PRIZE_DENOMINATOR
+        )
 
 
 def test_power_k11_k20_layouts_are_the_merged_r2_search_results() -> None:

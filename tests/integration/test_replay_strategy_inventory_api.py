@@ -23,6 +23,10 @@ from lottolab.interfaces.api.replay_backfill import create_replay_backfill_route
 from lottolab.interfaces.api.replay_strategy_inventory import (
     create_replay_strategy_inventory_router,
 )
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 
 pytestmark = pytest.mark.synthetic
 
@@ -287,7 +291,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
 
 
 
-def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
+def test_l8d1_history_only_identities_are_visible_and_new_power_specs_execute() -> None:
     response = _client().get("/api/v1/replay-strategy-inventory")
 
     assert response.status_code == 200
@@ -303,7 +307,7 @@ def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
         (row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in rows
     }
     assert rows and len(rows) == len(identities), "duplicate history-only strategy identities"
-    assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO", "POWER_LOTTO"}
+    assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO"}
     assert all(row["lifecycle_status"] == "UNREGISTERED_IDENTIFIED" for row in rows)
     assert all(row["replay_data_status"] == "NO_HISTORY" for row in rows)
     assert all(row["execution_capability"] == "UNAVAILABLE" for row in rows)
@@ -315,6 +319,16 @@ def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
         == row["strategy_id"].startswith("research_")
         for row in rows
     )
+    wave3_to_wave6 = (*WAVE3_STRATEGIES, *WAVE4_STRATEGIES, *WAVE5_STRATEGIES, *WAVE6_STRATEGIES)
+    by_identity = {
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"]): row
+        for row in payload["strategies"]
+    }
+    for spec in wave3_to_wave6:
+        row = by_identity[("POWER_LOTTO", spec.strategy_id, spec.strategy_version)]
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_runnable"] is True
     replaced = {
         row["strategy_id"]: row["display_name"]
         for row in rows

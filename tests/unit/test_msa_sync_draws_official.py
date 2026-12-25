@@ -15,6 +15,7 @@ from urllib.error import URLError
 
 import pytest
 import tools.msa_sync_draws as sync
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_sync_draws import Draw, build_import_result, fixture_transport
 
 import lottolab.infrastructure.taiwan_lottery_draw_provider as provider_module
@@ -35,6 +36,7 @@ from lottolab.infrastructure.persistence.repositories import (
 from lottolab.infrastructure.taiwan_lottery_draw_provider import TaiwanLotteryDrawProvider
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/official_draws/tlcapiweb_2026-12-14"
+ROOT = Path(__file__).resolve().parents[2]
 AS_OF = date(2026, 12, 14)
 NEW_DRAWS = {
     ("BIG_LOTTO", "115000113"),
@@ -53,6 +55,26 @@ def block_network(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("tests must not use the network")
 
     monkeypatch.setattr(provider_module, "urlopen", refuse)
+
+
+@pytest.fixture(autouse=True)
+def stub_local_tool_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, sync)
+
+
+def _run_cli_without_live_version_check(*arguments: str) -> subprocess.CompletedProcess[str]:
+    command = (
+        "from tools import msa_sync_draws; "
+        "msa_sync_draws.check_official_tool_version = lambda *_args, **_kwargs: 0; "
+        "raise SystemExit(msa_sync_draws.main())"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", command, *arguments],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _stored_rows() -> dict[tuple[str, str], Draw]:
@@ -260,12 +282,7 @@ def test_official_options_require_official_mode(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_official_execute_refuses_noninteractive_terminal() -> None:
-    result = subprocess.run(
-        [sys.executable, "tools/msa_sync_draws.py", "--official", "--execute"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _run_cli_without_live_version_check("--official", "--execute")
     assert result.returncode != 0
     assert "requires an interactive terminal" in result.stderr
 

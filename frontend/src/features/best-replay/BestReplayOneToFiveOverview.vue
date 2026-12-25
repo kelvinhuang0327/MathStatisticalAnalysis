@@ -38,7 +38,7 @@ function hasUsableRate(count: PrimaryTicketCount): boolean {
       <div class="overview-title-group">
         <h3 class="overview-title">1–5 Best Strategy Overview</h3>
         <span class="overview-subtitle">
-          Source Rank #1 per {{ dimensionLabel }} for {{ props.game }} · {{ props.horizon }}
+          Rank #1 per {{ dimensionLabel }} for {{ props.game }} · {{ props.horizon }}
         </span>
         <small class="overview-scope-note">
           Each card is a separate scope. {{ successDefinition }}. Rates and ranks are not compared across counts.
@@ -70,7 +70,7 @@ function hasUsableRate(count: PrimaryTicketCount): boolean {
             v-if="props.itemsByTicketCount[count] && props.itemsByTicketCount[count]?.rank !== null"
             class="rank-chip"
           >
-            Source Rank #{{ props.itemsByTicketCount[count]?.rank }}{{ hasUsableRate(count) ? '' : ' · Rate unavailable' }}
+            Same-count Rank #{{ props.itemsByTicketCount[count]?.rank }}{{ hasUsableRate(count) ? '' : ' · Rate unavailable' }}
           </span>
           <span v-else class="unavailable-chip">
             {{ props.itemsByTicketCount[count]?.unavailableReasonCode === 'SOURCE_RANK_ONE_UNAVAILABLE' ? 'No Rank #1' : 'Unavailable' }}

@@ -10,15 +10,23 @@ const sourceIdentity = computed(() => {
   if (props.item.sourceRunId) return `Source run: ${props.item.sourceRunId}`
   return ''
 })
+
+const ticketCountLabel = computed(() => props.item.ticketCount === null
+  ? 'Native ticket count: unknown'
+  : `Native ticket count: ${props.item.ticketCount}`)
 </script>
 
 <template>
+  <small class="source-evidence">{{ ticketCountLabel }}</small>
+  <small v-if="item.sourceRank !== undefined && item.sourceRank !== null" class="source-evidence">
+    Source rank across ticket counts: #{{ item.sourceRank }}
+  </small>
   <small v-if="sourceIdentity" class="source-evidence">{{ sourceIdentity }}</small>
   <small v-if="item.sourceCompletedAt" class="source-evidence">
     Source completed: {{ item.sourceCompletedAt }}
   </small>
-  <small v-if="item.sourceAsOfDate" class="source-evidence">
-    Source as of: {{ item.sourceAsOfDate }}
+  <small class="source-evidence">
+    Source last eligible draw: {{ item.sourceAsOfDate || 'Not provided' }}
   </small>
 </template>
 

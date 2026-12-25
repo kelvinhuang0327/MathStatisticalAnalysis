@@ -13,6 +13,8 @@ from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 from tools import msa_regen_snapshots as regen
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
+from lottolab.application.biglotto_selection_layout import MAX_LAYOUT_TICKETS
+from lottolab.application.biglotto_source_order_v1 import SOURCE_ORDER_V1_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
@@ -25,6 +27,7 @@ from lottolab.application.historical_replay_adapters import (
     PowerLottoReplayAdapter,
     binding_from_implementation,
 )
+from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
     t539_layout_bindings,
@@ -38,6 +41,7 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayExecutionCapability,
     ReplayLifecycleStatus,
     ReplayStrategyIdentityMapping,
+    ReplayStrategyInventory,
     ReplayStrategyInventoryItem,
 )
 
@@ -145,6 +149,44 @@ _DCB_LAYOUT_IDENTITY = (
     f"{_DCB_SUCCESSOR_ID}_layout",
     "v1.0+layout_v1",
 )
+_GSV2_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (LotteryType.POWER_LOTTO, "power_apriori_ext_4bet__warmup_successor_v1", "v1.0"),
+    (
+        LotteryType.POWER_LOTTO,
+        "power_apriori_ext_4bet__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+}
 _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
@@ -193,9 +235,78 @@ _LEDGER_LAYOUT_IDENTITIES = {
     for strategy_id in LEDGER_LAYOUT_PARENT_IDS
 }
 
+_SOURCE_ORDER_LAYOUT_PARENT_IDS = {
+    'biglotto__3bet_optimizer__2835d6cb20c5__rank_successor',
+    'biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor',
+    'biglotto__test_cluster_cover__5b43959e7c55__rank_successor',
+    'biglotto__test_ecp__c9d5ac6decdd__rank_successor',
+    'legacy_biglotto__auto_optimizer_alpha__7eaa9572e384',
+    'legacy_biglotto__backtest_radical_strategy__e54cc0812bc6',
+    'legacy_biglotto__biglotto_2bet_final__7eaedb330a07',
+    'legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876',
+    'legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3',
+    'legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5',
+    'legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad',
+    'legacy_biglotto__hpsb_optimizer__cf5cd7d971e8',
+    'legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511',
+    'legacy_biglotto__test_4bet_dcb__3c7e3e661ad8',
+    'legacy_biglotto__test_asm__d39a233a4c75',
+    'legacy_biglotto__test_cag__7ca5343dfedd',
+    'legacy_biglotto__test_cluster_cover__5b43959e7c55',
+    'legacy_biglotto__test_dcb__c3299c25ca59',
+    'legacy_biglotto__test_dm_dms_biglotto__bad71858012d',
+    'legacy_biglotto__test_dms__b63442289bd5',
+    'legacy_biglotto__test_dms_biglotto__10e39919c3a1',
+    'legacy_biglotto__test_ecp__c9d5ac6decdd',
+    'legacy_biglotto__test_pce__9c0cf22b4217',
+    'legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1',
+    'legacy_biglotto__test_zdp__e80cc7e95453',
+    'legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776',
+}
+
+def _source_order_variant_identities(
+    inventory: ReplayStrategyInventory,
+) -> set[tuple[LotteryType, str, str | None]]:
+    items = inventory.items
+    by_id = {item.strategy_id: item for item in items}
+    native_bindings, _accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+    native_by_id = {binding.strategy.strategy_id: binding for binding in native_bindings}
+    expected_ids = {
+        f"{parent_id}__source_order_v1" for parent_id in SOURCE_ORDER_V1_PARENT_IDS
+    } | {
+        f"{parent_id}__source_order_v1_layout"
+        for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS
+    }
+    actual_ids = {strategy_id for strategy_id in by_id if "__source_order_v1" in strategy_id}
+    assert len(SOURCE_ORDER_V1_PARENT_IDS) == 30
+    assert len(_SOURCE_ORDER_LAYOUT_PARENT_IDS) == 26
+    assert actual_ids == expected_ids
+    for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
+        parent = native_by_id[parent_id].strategy
+        variant = by_id[f"{parent_id}__source_order_v1"]
+        assert variant.strategy_version == f"{parent.strategy_version}+source_order_v1"
+    for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS:
+        parent = native_by_id[parent_id].strategy
+        variant = by_id[f"{parent_id}__source_order_v1"]
+        layout = by_id[f"{parent_id}__source_order_v1_layout"]
+        if parent.native_ticket_count > MAX_LAYOUT_TICKETS:
+            base_layout = native_by_id[f"{parent_id}_layout"].strategy
+            expected_version = f"{base_layout.strategy_version}+source_order_v1"
+        else:
+            expected_version = f"{variant.strategy_version}+layout_v1"
+        assert layout.strategy_version == expected_version
+    return {
+        (item.lottery_type, item.strategy_id, item.strategy_version)
+        for strategy_id, item in by_id.items()
+        if strategy_id in expected_ids
+    }
+
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
     inventory = load_replay_strategy_inventory()
+    source_order_identities = _source_order_variant_identities(inventory)
     seed_identity_set = _seed_identity_tuples()
     actual_identity_set = {
         (item.lottery_type, item.strategy_id, item.strategy_version) for item in inventory.items
@@ -235,6 +346,8 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _LEDGER_LAYOUT_IDENTITIES
         | _DCB_SUCCESSOR_IDENTITIES
         | {_DCB_LAYOUT_IDENTITY}
+        | source_order_identities
+        | _GSV2_IDENTITIES
     )
     added_identities = (
         seed_identity_set

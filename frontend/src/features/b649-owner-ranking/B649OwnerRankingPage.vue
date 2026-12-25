@@ -19,9 +19,10 @@ import type {
 import {
   B649_HISTORY_WINDOWS,
   B649_PREFIX_COUNTS,
+  isB649RecordsWithheld,
 } from '../../api/b649MultiTicketRecords'
 
-type LoadState = 'loading' | 'ready' | 'error' | 'empty'
+type LoadState = 'loading' | 'ready' | 'error' | 'empty' | 'withheld'
 type B649OwnerRecord = Pick<
   B649MultiTicketRecord,
   | 'strategy_id'
@@ -141,7 +142,8 @@ async function load(): Promise<void> {
     loadState.value = result.records.length > 0 ? 'ready' : 'empty'
   } catch (error: unknown) {
     if (isAbortError(error) || currentGeneration !== generation) return
-    loadState.value = 'error'
+    data.value = null
+    loadState.value = isB649RecordsWithheld(error) ? 'withheld' : 'error'
     errorMessage.value =
       error instanceof Error ? error.message : 'B649 R2 data could not be loaded.'
   }
@@ -255,6 +257,15 @@ onBeforeUnmount(() => {
 
     <div v-if="loadState === 'loading'" class="records-state" role="status" aria-live="polite">
       Loading B649 R2 ranking projection…
+    </div>
+    <div
+      v-else-if="loadState === 'withheld'"
+      class="records-state"
+      role="status"
+      data-testid="b649-withheld-notice"
+    >
+      <strong>挑選期終點之後的成績不顯示</strong>
+      <p>{{ errorMessage }}</p>
     </div>
     <div v-else-if="loadState === 'error'" class="records-state records-state--error" role="alert">
       <strong>B649 R2 ranking projection could not be loaded</strong>

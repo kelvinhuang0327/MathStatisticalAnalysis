@@ -13,7 +13,7 @@ type LuckLineRow = RuleAwareRow & Pick<
 type FamilyCorrectionRow = Pick<
   OfficialRankingRow,
   'rank' | 'predictive_gain_p_value' | 'comparison_p_holm'
->
+> & Partial<Pick<OfficialRankingRow, 'ticket_sequence_fingerprint' | 'comparison_group_id'>>
 
 export type LayoutUpgrade =
   | { kind: 'already_best' }
@@ -320,9 +320,15 @@ export function calculateLuckLine(
 }
 
 export function withinGroupOnlyWarningRows<T extends FamilyCorrectionRow>(rows: readonly T[]): Set<T> {
-  const scored = rows
-    .map((row, index) => ({ row, index, p: row.predictive_gain_p_value }))
-    .filter((entry): entry is { row: T; index: number; p: number } =>
+  const entries = rows.map((row, index) => ({
+    row, index, p: row.predictive_gain_p_value,
+    key: row.ticket_sequence_fingerprint && row.comparison_group_id
+      ? JSON.stringify([row.comparison_group_id, row.ticket_sequence_fingerprint])
+      : `row:${index}`,
+  }))
+  const seen = new Set<string>()
+  const scored = entries
+    .filter((entry): entry is { row: T; index: number; p: number; key: string } =>
       entry.row.rank !== null &&
       entry.row.rank !== undefined &&
       typeof entry.p === 'number' &&
@@ -330,27 +336,32 @@ export function withinGroupOnlyWarningRows<T extends FamilyCorrectionRow>(rows: 
       entry.p >= 0 &&
       entry.p <= 1,
     )
+    .filter((entry) => {
+      if (seen.has(entry.key)) return false
+      seen.add(entry.key)
+      return true
+    })
     .sort((left, right) => left.p - right.p || left.index - right.index)
 
   let previousAdjusted = 0
-  const familyAdjusted = new Map<T, number>()
+  const familyAdjusted = new Map<string, number>()
   for (let index = 0; index < scored.length; index += 1) {
     const item = scored[index]
     if (item === undefined) continue
     previousAdjusted = Math.max(previousAdjusted, Math.min(1, (scored.length - index) * item.p))
-    familyAdjusted.set(item.row, previousAdjusted)
+    familyAdjusted.set(item.key, previousAdjusted)
   }
 
   return new Set(
-    rows.filter((row) => {
+    entries.filter(({ row, key }) => {
       const local = row.comparison_p_holm
-      const global = familyAdjusted.get(row)
+      const global = familyAdjusted.get(key)
       return (
         typeof local === 'number' &&
         local < FAMILY_ALPHA &&
         global !== undefined &&
         global >= FAMILY_ALPHA
       )
-    }),
+    }).map(({ row }) => row),
   )
 }

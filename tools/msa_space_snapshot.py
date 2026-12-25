@@ -52,6 +52,36 @@ _LOG2PHYS_HOLE_FLAG = 0x1
 _UF_COMPRESSED = getattr(stat, "UF_COMPRESSED", 0x20)
 
 
+class _AttrList(ctypes.Structure):
+    _fields_ = [
+        ("bitmapcount", ctypes.c_uint16),
+        ("reserved", ctypes.c_uint16),
+        ("commonattr", ctypes.c_uint32),
+        ("volattr", ctypes.c_uint32),
+        ("dirattr", ctypes.c_uint32),
+        ("fileattr", ctypes.c_uint32),
+        ("forkattr", ctypes.c_uint32),
+    ]
+
+
+def _load_getattrlist() -> Any | None:
+    if sys.platform != "darwin":
+        return None
+    getattrlist: Any = ctypes.CDLL(None, use_errno=True).getattrlist
+    getattrlist.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(_AttrList),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint,
+    ]
+    getattrlist.restype = ctypes.c_int
+    return getattrlist
+
+
+_GETATTRLIST = _load_getattrlist()
+
+
 class LowSpaceError(RuntimeError):
     """Raised when the data volume is below the configured safety threshold."""
 
@@ -100,30 +130,10 @@ def private_size_for_path(path: str | os.PathLike[str]) -> int:
     """Return the APFS private size using getattrlist's extended common attrs."""
     if sys.platform != "darwin":
         raise OSError("getattrlist private size is available only on macOS")
+    if _GETATTRLIST is None:
+        raise OSError("getattrlist is unavailable on this platform")
 
-    class AttrList(ctypes.Structure):
-        _fields_ = [
-            ("bitmapcount", ctypes.c_uint16),
-            ("reserved", ctypes.c_uint16),
-            ("commonattr", ctypes.c_uint32),
-            ("volattr", ctypes.c_uint32),
-            ("dirattr", ctypes.c_uint32),
-            ("fileattr", ctypes.c_uint32),
-            ("forkattr", ctypes.c_uint32),
-        ]
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    getattrlist = libc.getattrlist
-    getattrlist.argtypes = [
-        ctypes.c_char_p,
-        ctypes.POINTER(AttrList),
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_uint,
-    ]
-    getattrlist.restype = ctypes.c_int
-
-    attrs = AttrList(
+    attrs = _AttrList(
         _ATTR_BIT_MAP_COUNT,
         0,
         0,
@@ -134,7 +144,7 @@ def private_size_for_path(path: str | os.PathLike[str]) -> int:
     )
     buffer = ctypes.create_string_buffer(_BUFFER_SIZE)
     encoded_path = os.fsencode(path)
-    result = getattrlist(
+    result = _GETATTRLIST(
         encoded_path,
         ctypes.byref(attrs),
         buffer,

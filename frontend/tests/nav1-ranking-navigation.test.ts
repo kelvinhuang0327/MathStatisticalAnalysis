@@ -58,6 +58,10 @@ describe('NAV1 ranking entry and lazy page routes', () => {
     const historyGroup = groups[1]
     expect(drawDataGroup?.element.open).toBe(true)
     expect(historyGroup).toBeDefined()
+    const unconnectedGroup = groups.at(-1)
+    expect(unconnectedGroup?.find('summary').text()).toBe('資料未接上')
+    expect(unconnectedGroup?.element.open).toBe(false)
+    expect(unconnectedGroup?.find('a[href="#/historical-success-windows"]').exists()).toBe(true)
 
     historyGroup!.element.open = true
     historyGroup!.element.dispatchEvent(new Event('toggle'))

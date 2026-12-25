@@ -12,6 +12,7 @@ from typing import TextIO
 import pytest
 import tools.msa_merge as merge_module
 import tools.msa_merge_lineage_extend as extend_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_chain import record_latest_complete_chains
 from tools.msa_merge_lineage_extend import (
     plan_existing_chain_extensions,
@@ -38,6 +39,7 @@ COHORT = ("DAILY_539", "multi", "v1")
 
 @pytest.fixture(autouse=True)
 def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
     monkeypatch.setattr(
         promotion,
         "load_boundaries",

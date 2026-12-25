@@ -24,6 +24,9 @@ from lottolab.application.historical_replay_adapters import (
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.native_source_replay import NativeSourceReplay
+from lottolab.application.powerlotto_source_fft_layout import (
+    powerlotto_source_fft_layout_bindings,
+)
 from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
     SelectionLedgerReplay,
@@ -51,8 +54,15 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategySourceCount,
 )
 from lottolab.domain.strategies import ResponseShape, StrategyDescriptor
-from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_fft import (
+    POWERLOTTO_WAVE1_AND_SOURCE_FFT,
+)
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
@@ -299,7 +309,16 @@ def _production_binding(
         if not descriptor.executable:
             raise ValueError("catalog marks strategy as not executable")
         if lottery_type is LotteryType.POWER_LOTTO and descriptor.strategy_id not in {
-            spec.strategy_id for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)
+            spec.strategy_id
+            for spec in (
+                *POWERLOTTO_WAVE1_AND_SOURCE_FFT,
+                *WAVE2_STRATEGIES,
+                *WAVE3_STRATEGIES,
+                *WAVE4_STRATEGIES,
+                *WAVE5_STRATEGIES,
+                *WAVE6_STRATEGIES,
+                *GSV2_POWER_STRATEGIES,
+            )
         }:
             raise ValueError("no complete native second-zone replay source")
         adapter_class = registry.load_adapter(descriptor.strategy_id)
@@ -13111,17 +13130,8 @@ def load_replay_strategy_inventory(
             implementation_locator=implementation_locator,
         )
 
-    p638_adapter = PowerLottoReplayAdapter()
     p638_bindings = tuple(
-        ReplayStrategyBinding(
-            strategy=strategy,
-            implementation=spec,
-        )
-        for strategy, spec in zip(
-            p638_adapter.strategies,
-            WAVE1_STRATEGIES,
-            strict=True,
-        )
+        binding_from_p638_spec(spec) for spec in POWERLOTTO_WAVE1_AND_SOURCE_FFT
     )
     for binding in p638_bindings:
         implementation = binding.implementation
@@ -13137,8 +13147,37 @@ def load_replay_strategy_inventory(
             implementation_locator=implementation_locator,
         )
 
-    p638_wave2_bindings = tuple(binding_from_p638_spec(spec) for spec in WAVE2_STRATEGIES)
-    for binding in p638_wave2_bindings:
+    p638_wave_groups = (
+        (WAVE2_STRATEGIES, "powerlotto_wave2.py"),
+        (WAVE3_STRATEGIES, "powerlotto_wave3.py"),
+        (WAVE4_STRATEGIES, "powerlotto_wave4.py"),
+        (WAVE5_STRATEGIES, "powerlotto_wave5.py"),
+        (WAVE6_STRATEGIES, "powerlotto_wave6.py"),
+    )
+    p638_wave_bindings = tuple(
+        binding_from_p638_spec(spec)
+        for specs, _source_file in p638_wave_groups
+        for spec in specs
+    )
+    for specs, source_file in p638_wave_groups:
+        source_locator = f"src/lottolab/strategies/adapters/{source_file}"
+        for spec in specs:
+            binding = binding_from_p638_spec(spec)
+            implementation = binding.implementation
+            implementation_locator = (
+                f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+            )
+            _add_replay_binding_item(
+                items,
+                lottery_type=LotteryType.POWER_LOTTO,
+                binding=binding,
+                source_kind="P638_REPLAY_ADAPTER",
+                source_locator=source_locator,
+                implementation_locator=implementation_locator,
+            )
+
+    p638_source_fft_layouts = powerlotto_source_fft_layout_bindings()
+    for binding in p638_source_fft_layouts:
         implementation = binding.implementation
         implementation_locator = (
             f"{type(implementation).__module__}.{type(implementation).__qualname__}"
@@ -13148,7 +13187,27 @@ def load_replay_strategy_inventory(
             lottery_type=LotteryType.POWER_LOTTO,
             binding=binding,
             source_kind="P638_REPLAY_ADAPTER",
-            source_locator="src/lottolab/strategies/adapters/powerlotto_wave2.py",
+            source_locator=(
+                "src/lottolab/application/powerlotto_source_fft_layout.py"
+                "#powerlotto_source_fft_layout_bindings"
+            ),
+            implementation_locator=implementation_locator,
+        )
+
+    p638_gsv2_bindings = tuple(
+        binding_from_p638_spec(spec) for spec in GSV2_POWER_STRATEGIES
+    )
+    for binding in p638_gsv2_bindings:
+        implementation = binding.implementation
+        implementation_locator = (
+            f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+        )
+        _add_replay_binding_item(
+            items,
+            lottery_type=LotteryType.POWER_LOTTO,
+            binding=binding,
+            source_kind="P638_REPLAY_ADAPTER",
+            source_locator="src/lottolab/strategies/adapters/powerlotto_warmup_successors.py",
             implementation_locator=implementation_locator,
         )
 
@@ -13221,8 +13280,14 @@ def load_replay_strategy_inventory(
         ReplayStrategySourceCount("T539_REPLAY_ADAPTER", len(t539_bindings), len(t539_bindings)),
         ReplayStrategySourceCount(
             "P638_REPLAY_ADAPTER",
-            len(p638_bindings) + len(p638_wave2_bindings),
-            len(p638_bindings) + len(p638_wave2_bindings),
+            len(p638_bindings)
+            + len(p638_wave_bindings)
+            + len(p638_source_fft_layouts)
+            + len(p638_gsv2_bindings),
+            len(p638_bindings)
+            + len(p638_wave_bindings)
+            + len(p638_source_fft_layouts)
+            + len(p638_gsv2_bindings),
         ),
         ReplayStrategySourceCount(
             "STRATEGY_ADAPTER_CODE",

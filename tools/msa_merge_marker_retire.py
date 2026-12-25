@@ -46,6 +46,7 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     TABLES_WITH_LINEAGE,
     SQLiteBackfillStore,
 )
+from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 from tools.msa_space_snapshot import private_size_for_path
 
 PENDING = "MERGE_PENDING.json"
@@ -739,6 +740,11 @@ def report(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    version_status = check_official_tool_version(
+        "msa_merge_marker_retire", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--report-dir", type=Path, help="new report files in a scratch folder")
@@ -751,11 +757,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = canonical_project_root()
         scratch = root / ".task-data/_scratch"
-        if args.execute:
-            from tools.msa_main_freshness import check_main_freshness
-
-            if check_main_freshness("msa_delete", ["--execute"]):
-                return 2
+        if args.execute and check_main_freshness("msa_delete", ["--execute"]):
+            return 2
         if args.operation == "restore":
             ensure_idle()
             restore(scratch, args.proof, execute=args.execute)

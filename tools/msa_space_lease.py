@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -21,13 +22,16 @@ from pathlib import Path
 from typing import NotRequired, TextIO, TypedDict, cast
 
 if __package__:
-    from . import msa_run_guard  # pyright: ignore[reportPrivateUsage]
+    from . import msa_run_guard, msa_task_owner  # pyright: ignore[reportPrivateUsage]
+    from .msa_main_freshness import check_official_tool_version
     from .msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
     )
 else:
     import msa_run_guard  # type: ignore[no-redef]  # pyright: ignore[reportPrivateUsage]
+    import msa_task_owner  # type: ignore[no-redef]
+    from msa_main_freshness import check_official_tool_version
     from msa_space_snapshot import (  # pyright: ignore[reportPrivateUsage]
         _read_available_bytes,  # pyright: ignore[reportPrivateUsage]
         private_size_for_path,
@@ -52,6 +56,8 @@ TAIPEI = dt.timezone(dt.timedelta(hours=8))
 _MAX_LEASE_BYTES = sys.maxsize
 IDLE_TIMEOUT_MINUTES = 30
 MAX_HEAVY_LEASES = 2
+WAIT_POLL_SECONDS = 30
+WAIT_REPORT_SECONDS = 300
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -99,6 +105,9 @@ class LeaseParticipation:
     basis: str
     state: str
     evidence: Path | None = None
+    owner_code: str | None = None
+    match_method: str = "none"
+    match_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +115,7 @@ class GuardSnapshot:
     current_root: Path
     roots: tuple[Path, ...]
     continued_codes: frozenset[str] | None
+    registrations: msa_task_owner.RegistrationSnapshot
 
 
 class _AllocationSize(int):
@@ -409,7 +419,11 @@ def _read_lease(entry: Path, *, allow_invalid_pid: bool = False) -> Lease:
 
 
 def _read_leases(root: Path) -> list[Lease]:
-    return [_read_lease(entry) for entry in sorted(root.glob("*.json"))]
+    return [
+        _read_lease(entry)
+        for entry in sorted(root.glob("*.json"))
+        if not entry.name.startswith(".msa-wait-")
+    ]
 
 
 def _audit_pid(pid: object) -> str:
@@ -555,7 +569,9 @@ def _audit(root: Path, *, expired_only: bool, as_json: bool) -> int:
         root_info = root.stat()
         if not stat.S_ISDIR(root_info.st_mode):
             raise NotADirectoryError(root)
-        entries = sorted(root.glob("*.json"))
+        entries = sorted(
+            entry for entry in root.glob("*.json") if not entry.name.startswith(".msa-wait-")
+        )
     except FileNotFoundError:
         entries = []
     except OSError as exc:
@@ -700,38 +716,15 @@ def _state(lease: Lease, now: dt.datetime) -> str:
 
 def _guard_snapshot(now: dt.datetime) -> GuardSnapshot:
     scratch_root = DEFAULT_ROOT.parent
-    roots: list[Path] = []
-    for days_ago in range(7):
-        day = now.date() - dt.timedelta(days=days_ago)
-        roots.extend(
-            (
-                scratch_root / f"run-guard-{day:%Y%m%d}",
-                scratch_root / f"run-guard-{day:%Y-%m-%d}",
-            )
-        )
+    roots = msa_task_owner.registration_roots(scratch_root, now, days=7)
     current_root = scratch_root / f"run-guard-{now:%Y%m%d}"
-    try:
-        owner_paths, unknown_path = msa_run_guard._continuation_owner_paths(  # pyright: ignore[reportPrivateUsage]
-            roots
-        )
-        if unknown_path is not None:
-            return GuardSnapshot(current_root, tuple(roots), None)
-        continued_codes: set[str] = set()
-        for owner_path in owner_paths:
-            if msa_run_guard._entry_is_released(  # pyright: ignore[reportPrivateUsage]
-                owner_path, roots
-            ):
-                continue
-            owner = msa_run_guard._read_owner(owner_path)  # pyright: ignore[reportPrivateUsage]
-            code = owner.get("continued_from")
-            if code is None:
-                continue
-            if not isinstance(code, str) or not code:
-                return GuardSnapshot(current_root, tuple(roots), None)
-            continued_codes.add(code)
-    except (OSError, RuntimeError, ValueError, OverflowError):
-        return GuardSnapshot(current_root, tuple(roots), None)
-    return GuardSnapshot(current_root, tuple(roots), frozenset(continued_codes))
+    registrations = msa_task_owner.load_registration_snapshot(roots)
+    return GuardSnapshot(
+        current_root,
+        roots,
+        registrations.continued_codes,
+        registrations,
+    )
 
 
 def _read_check_activity(root: Path, code: str) -> tuple[dt.datetime | None, bool]:
@@ -788,6 +781,258 @@ def _write_check_activity(root: Path, code: str, now: dt.datetime) -> None:
     finally:
         with suppress(FileNotFoundError):
             temporary_path.unlink()
+
+
+def _wait_record_path(root: Path, code: str) -> Path:
+    return root / f".msa-wait-{code}-{os.getpid()}-{time.monotonic_ns()}.json"
+
+
+def _lease_roster_signature(root: Path) -> tuple[tuple[str, int, int, int, int], ...]:
+    signature: list[tuple[str, int, int, int, int]] = []
+    for entry in sorted(root.glob("*.json")):
+        if entry.name.startswith(".msa-wait-"):
+            continue
+        info = entry.stat()
+        signature.append((entry.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    return tuple(signature)
+
+
+def _lease_snapshot(
+    root: Path,
+) -> tuple[list[Lease], tuple[tuple[str, int, int, int, int], ...]] | None:
+    before = _lease_roster_signature(root)
+    leases = _read_leases(root)
+    after = _lease_roster_signature(root)
+    if before != after:
+        return None
+    return leases, after
+
+
+def _waiter_records(root: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for path in root.glob(".msa-wait-*.json"):
+        try:
+            data: object = json.loads(
+                path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid waiter record: {path.name}") from exc
+        if not isinstance(data, dict):
+            continue
+        record = cast(dict[str, object], data)
+        if not isinstance(record.get("created_at"), str) or not isinstance(record.get("code"), str):
+            continue
+        pid = record.get("pid")
+        if type(pid) is int and _audit_pid(pid) == "PID_GONE":
+            continue
+        if record.get("state") == "WAITING":
+            records.append(record)
+    records.sort(key=lambda item: (str(item["created_at"]), str(item["code"])))
+    return records
+
+
+def _atomic_write_json(path: Path, value: dict[str, object]) -> None:
+    payload = (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        with suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def _wait_command(root: Path, args: argparse.Namespace) -> int:
+    """Wait in FIFO order, yielding unused reservations while blocked."""
+    started = time.monotonic()
+    deadline = started + args.max_minutes * 60
+    waiter_path = _wait_record_path(root, args.code)
+    with _locked(root):
+        for existing_path in root.glob(f".msa-wait-{args.code}-*.json"):
+            try:
+                existing: object = json.loads(
+                    existing_path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_json_object,
+                )
+            except (OSError, ValueError, RecursionError):
+                print(f"ERROR invalid waiter record: {existing_path.name}", file=sys.stderr)
+                return 1
+            if isinstance(existing, dict):
+                existing_record = cast(dict[str, object], existing)
+                existing_pid = existing_record.get("pid")
+                if (
+                    existing_record.get("state") == "WAITING"
+                    and type(existing_pid) is int
+                    and _audit_pid(existing_pid) == "PID_GONE"
+                ):
+                    existing_record["state"] = "ABANDONED"
+                    _atomic_write_json(existing_path, existing_record)
+                elif existing_record.get("state") == "WAITING":
+                    print(f"DUPLICATE_WAIT {args.code}")
+                    return 3
+        leases = _read_leases(root)
+        current = next((lease for lease in leases if lease["code"] == args.code), None)
+        current_used_gib = (
+            _lease_used_gib(current) if current is not None and current.get("paths") else 0
+        )
+        if current is not None and current_used_gib > current["need_gib"]:
+            print(
+                f"OVERRUN code={args.code} used_gib={current_used_gib:.3f} "
+                f"need_gib={current['need_gib']:.3f}"
+            )
+            return 5
+        wait_need = current["need_gib"] if current else args.need_gib
+        if wait_need is None:
+            wait_need = 0.0
+        if current is None and args.path and args.need_gib is None:
+            print("ERROR --need-gib is required when --path is supplied", file=sys.stderr)
+            return 1
+        waiter: dict[str, object] = {
+            "code": args.code,
+            "state": "WAITING",
+            "created_at": _now_taipei().isoformat(),
+            "need_gib": wait_need,
+            "paths": current.get("paths", []) if current else args.path,
+            "pid": os.getpid(),
+            "had_lease": current is not None,
+            "expires_at": current.get("expires_at")
+            if current
+            else (_now_taipei() + dt.timedelta(hours=12)).isoformat(),
+        }
+        _atomic_write_json(waiter_path, waiter)
+        if current is not None:
+            (root / f"{args.code}.json").unlink()
+
+    consecutive = 0
+    next_report = started + WAIT_REPORT_SECONDS
+    try:
+        while True:
+            try:
+                snapshot = _lease_snapshot(root)
+                if snapshot is None:
+                    consecutive = 0
+                    continue
+                leases, roster_signature = snapshot
+                records = _waiter_records(root)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"ERROR {exc}", file=sys.stderr)
+                return 1
+            position = next(
+                (idx for idx, record in enumerate(records) if record.get("code") == args.code),
+                None,
+            )
+            if position is None:
+                print(f"ERROR waiter record disappeared: {args.code}", file=sys.stderr)
+                return 1
+            raw_need_gib = waiter.get("need_gib")
+            if not isinstance(raw_need_gib, (int, float)) or isinstance(raw_need_gib, bool):
+                print(f"ERROR invalid waiter size: {args.code}", file=sys.stderr)
+                return 1
+            need_gib = float(raw_need_gib)
+            now = _now_taipei()
+            wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
+            states = _lease_states(leases, now, root, wake_time)
+            usage_by_lease = {
+                id(lease): _lease_usage(lease) for lease, _ in states if lease.get("paths")
+            }
+            active = [lease for lease, state in states if state.counted]
+            available = _read_available_bytes()
+            floor_ok = available >= args.floor_gib * GIB
+            decision = _reservation_decision(
+                active, available, need_gib, MAX_HEAVY_LEASES, usage_by_lease
+            )
+            eligible = position == 0 and floor_ok and decision.allowed
+            consecutive = consecutive + 1 if eligible else 0
+            if consecutive >= 2:
+                with _locked(root):
+                    try:
+                        latest_signature = _lease_roster_signature(root)
+                        latest_records = _waiter_records(root)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        print(f"ERROR {exc}", file=sys.stderr)
+                        return 1
+                    latest_position = next(
+                        (
+                            idx
+                            for idx, record in enumerate(latest_records)
+                            if record.get("code") == args.code
+                        ),
+                        None,
+                    )
+                    latest_available = _read_available_bytes()
+                    latest_decision = _reservation_decision(
+                        active,
+                        latest_available,
+                        need_gib,
+                        MAX_HEAVY_LEASES,
+                        usage_by_lease,
+                    )
+                    if latest_signature != roster_signature or latest_position != 0:
+                        consecutive = 0
+                        continue
+                    if latest_available < args.floor_gib * GIB or not latest_decision.allowed:
+                        consecutive = 0
+                        continue
+                    raw_pid = waiter.get("pid")
+                    new_lease: Lease = {
+                        "code": args.code,
+                        "need_gib": need_gib,
+                        "pid": raw_pid if type(raw_pid) is int else None,
+                        "created_at": now.isoformat(),
+                        "expires_at": str(waiter["expires_at"]),
+                    }
+                    paths = waiter.get("paths", [])
+                    if (
+                        isinstance(paths, list)
+                        and all(isinstance(path, str) for path in cast(list[object], paths))
+                        and paths
+                    ):
+                        new_lease["paths"] = cast(list[str], paths)
+                    if dt.datetime.fromisoformat(new_lease["expires_at"]) <= now:
+                        waiter["state"] = "ABANDONED"
+                        _atomic_write_json(waiter_path, waiter)
+                        print(f"ERROR original lease expired while waiting: {args.code}")
+                        return 4
+                    if need_gib > 0:
+                        _atomic_write_json(
+                            root / f"{args.code}.json", cast(dict[str, object], new_lease)
+                        )
+                    waiter["state"] = "COMPLETE"
+                    _atomic_write_json(waiter_path, waiter)
+                    print(
+                        f"READY {args.code} waited_minutes={(time.monotonic() - started) / 60:.2f}"
+                    )
+                    return 0
+            elapsed = time.monotonic()
+            if elapsed >= deadline:
+                with _locked(root):
+                    waiter["state"] = "ABANDONED"
+                    _atomic_write_json(waiter_path, waiter)
+                print(f"WAIT_TIMEOUT {args.code} waited_minutes={(elapsed - started) / 60:.2f}")
+                return 4
+            if elapsed >= next_report:
+                reason = "CAPACITY" if not decision.allowed else "FIFO"
+                shortfall = max(0.0, need_gib - decision.remaining_gib)
+                print(
+                    f"WAITING {args.code} reason={reason} "
+                    f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
+                    f"ahead={position} waited_minutes={(elapsed - started) / 60:.1f}",
+                    flush=True,
+                )
+                next_report += WAIT_REPORT_SECONDS
+            time.sleep(min(WAIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+    except KeyboardInterrupt:
+        with _locked(root):
+            waiter["state"] = "ABANDONED"
+            _atomic_write_json(waiter_path, waiter)
+        print(f"WAIT_CANCELLED {args.code}")
+        return 4
 
 
 def _claim_activity_basis(
@@ -849,21 +1094,48 @@ def _lease_participation(
     wake_time: dt.datetime | None = None,
 ) -> LeaseParticipation:
     legacy_state = _state(lease, now)
-    if legacy_state == "EXPIRED":
-        return LeaseParticipation(False, "EXPIRED", legacy_state)
-
     code = lease["code"]
+    match = msa_task_owner.resolve_owner(
+        snapshot.registrations,
+        code,
+        lease.get("paths", []),
+    )
+    owner_code = match.task.code if match.task is not None else None
+
+    def result(
+        counted: bool,
+        basis: str,
+        state: str,
+        evidence: Path | None = None,
+    ) -> LeaseParticipation:
+        return LeaseParticipation(
+            counted,
+            basis,
+            state,
+            evidence,
+            owner_code,
+            match.method,
+            match.reason,
+        )
+
+    if legacy_state == "EXPIRED":
+        return result(False, "EXPIRED", legacy_state)
+
     if snapshot.continued_codes is None:
-        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
-    if code in snapshot.continued_codes:
-        return LeaseParticipation(False, "CONTINUED", "IGNORED")
+        return result(True, "GUARD_READ_FAILED", legacy_state)
+    if match.method in {"ambiguous", "unreadable"}:
+        basis = "OWNER_AMBIGUOUS" if match.method == "ambiguous" else "GUARD_READ_FAILED"
+        return result(True, basis, legacy_state)
+    matched_code = owner_code or code
+    if matched_code in snapshot.continued_codes:
+        return result(False, "CONTINUED", "IGNORED")
 
     try:
         claim_paths = msa_run_guard._active_identifier_paths(  # pyright: ignore[reportPrivateUsage]
-            code, list(snapshot.roots)
+            matched_code, list(snapshot.roots)
         )
     except (OSError, RuntimeError, ValueError, OverflowError):
-        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
+        return result(True, "GUARD_READ_FAILED", legacy_state)
     try:
         done_flags = [
             msa_run_guard._entry_is_done(  # pyright: ignore[reportPrivateUsage]
@@ -872,28 +1144,28 @@ def _lease_participation(
             for path in claim_paths
         ]
     except (OSError, RuntimeError, ValueError, OverflowError):
-        return LeaseParticipation(True, "GUARD_READ_FAILED", legacy_state)
+        return result(True, "GUARD_READ_FAILED", legacy_state)
     if any(done_flags):
         if all(done_flags):
-            return LeaseParticipation(False, "DONE", "IGNORED", claim_paths[0])
-        return LeaseParticipation(True, "GUARD_AMBIGUOUS", legacy_state)
+            return result(False, "DONE", "IGNORED", claim_paths[0])
+        return result(True, "GUARD_AMBIGUOUS", legacy_state)
 
     checked_at, check_error = _read_check_activity(root, code)
     if check_error:
-        return LeaseParticipation(True, "CHECK_RECORD_UNREADABLE", legacy_state)
+        return result(True, "CHECK_RECORD_UNREADABLE", legacy_state)
     if checked_at is not None:
         latest_check = max(
             checked_at.timestamp(),
             wake_time.timestamp() if wake_time is not None else checked_at.timestamp(),
         )
         if now.timestamp() - latest_check < IDLE_TIMEOUT_MINUTES * 60:
-            return LeaseParticipation(True, "RECENT_CHECK", "ACTIVE")
+            return result(True, "RECENT_CHECK", "ACTIVE")
     if lease["pid"] is not None and legacy_state == "ACTIVE":
-        return LeaseParticipation(True, "PID_ALIVE", "ACTIVE")
+        return result(True, "PID_ALIVE", "ACTIVE")
     if not claim_paths:
         if legacy_state == "PID_GONE":
-            return LeaseParticipation(False, "PID_GONE", legacy_state)
-        return LeaseParticipation(True, "CLAIM_NOT_FOUND", "ACTIVE")
+            return result(False, "PID_GONE", legacy_state)
+        return result(True, "CLAIM_NOT_FOUND", "ACTIVE")
 
     active_evidence: Path | None = None
     for claim_path in claim_paths:
@@ -901,14 +1173,14 @@ def _lease_participation(
             claim_path, snapshot.current_root, now, wake_time
         )
         if activity == "UNKNOWN":
-            return LeaseParticipation(True, "GUARD_ACTIVITY_UNKNOWN", "ACTIVE", evidence)
+            return result(True, "GUARD_ACTIVITY_UNKNOWN", "ACTIVE", evidence)
         if activity == "RECENT":
             active_evidence = claim_path
     if active_evidence is not None:
-        return LeaseParticipation(True, "RECENT_RUN_ACTIVITY", "ACTIVE", active_evidence)
+        return result(True, "RECENT_RUN_ACTIVITY", "ACTIVE", active_evidence)
     if legacy_state == "PID_GONE":
-        return LeaseParticipation(False, "PID_GONE", legacy_state)
-    return LeaseParticipation(False, "IDLE_TIMEOUT_30M", "IGNORED", claim_paths[0])
+        return result(False, "PID_GONE", legacy_state)
+    return result(False, "IDLE_TIMEOUT_30M", "IGNORED", claim_paths[0])
 
 
 def _lease_states(
@@ -916,13 +1188,28 @@ def _lease_states(
     now: dt.datetime,
     root: Path,
     wake_time: dt.datetime | None = None,
+    snapshot: GuardSnapshot | None = None,
 ) -> list[tuple[Lease, LeaseParticipation]]:
     if not leases:
         return []
-    snapshot = _guard_snapshot(now)
+    observed_snapshot = snapshot or _guard_snapshot(now)
     return [
-        (lease, _lease_participation(lease, now, root, snapshot, wake_time)) for lease in leases
+        (lease, _lease_participation(lease, now, root, observed_snapshot, wake_time))
+        for lease in leases
     ]
+
+
+def _warn_task_owner(
+    code: str,
+    paths: list[str],
+    snapshot: GuardSnapshot,
+    *,
+    stream: TextIO | None = None,
+) -> None:
+    match = msa_task_owner.resolve_owner(snapshot.registrations, code, paths)
+    warning = msa_task_owner.mismatch_warning(match, code, "--code")
+    if warning is not None:
+        print(warning, file=stream or sys.stderr)
 
 
 def _print_ignored(
@@ -959,6 +1246,12 @@ def _parser() -> argparse.ArgumentParser:
     check = commands.add_parser("check")
     check.add_argument("--code", required=True, type=_code)
     check.add_argument("--floor-gib", type=_positive_float, default=1.5)
+    wait = commands.add_parser("wait")
+    wait.add_argument("--code", required=True, type=_code)
+    wait.add_argument("--need-gib", type=_positive_float)
+    wait.add_argument("--path", action="append", type=_path_argument, default=[])
+    wait.add_argument("--floor-gib", type=_positive_float, default=4.0)
+    wait.add_argument("--max-minutes", type=_positive_float, default=90.0)
     commands.add_parser("status")
     audit = commands.add_parser("audit")
     audit.add_argument("--expired-only", action="store_true")
@@ -967,9 +1260,29 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    action_args = sys.argv[1:] if argv is None else argv
+    version_status = check_official_tool_version("msa_space_lease", action_args)
+    if version_status != 0:
+        return version_status
+    args = _parser().parse_args(action_args)
     root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(DEFAULT_ROOT)))
     try:
+        if args.command == "wait":
+            if args.need_gib is None:
+                with _locked(root):
+                    current = next(
+                        (lease for lease in _read_leases(root) if lease["code"] == args.code), None
+                    )
+                    if current is not None:
+                        args.need_gib = current["need_gib"]
+                        if not args.path:
+                            args.path = current.get("paths", [])
+                    elif args.path:
+                        print(
+                            "ERROR --need-gib is required when --path is supplied", file=sys.stderr
+                        )
+                        return 1
+            return _wait_command(root, args)
         if args.command == "audit":
             return _audit(root, expired_only=args.expired_only, as_json=args.json)
 
@@ -977,7 +1290,8 @@ def main(argv: list[str] | None = None) -> int:
             leases = _read_preview_snapshot(root)
             now = _now_taipei()
             wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
-            states = _lease_states(leases, now, root, wake_time)
+            snapshot = _guard_snapshot(now)
+            states = _lease_states(leases, now, root, wake_time, snapshot)
             duplicate = any(lease["code"] == args.code for lease in leases)
             active = [lease for lease, state in states if state.counted]
             usage_by_lease = {
@@ -1030,24 +1344,31 @@ def main(argv: list[str] | None = None) -> int:
             now = _now_taipei()
             wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
             if args.command == "status":
-                states = _lease_states(leases, now, root, wake_time)
+                snapshot = _guard_snapshot(now)
+                states = _lease_states(leases, now, root, wake_time, snapshot)
                 for lease, participation in states:
                     state = (
                         participation.state
                         if participation.counted or participation.basis in {"EXPIRED", "PID_GONE"}
                         else "IGNORED"
                     )
+                    match_detail = (
+                        f" owner_reason={participation.match_reason.replace(' ', '_')}"
+                        if participation.match_reason
+                        else ""
+                    )
                     print(
                         f"{state} {lease['code']} "
                         f"need_gib={lease['need_gib']} pid={lease['pid']} "
                         f"expires_at={lease['expires_at']}"
+                        f" owner={participation.owner_code or '-'}"
+                        f" owner_match={participation.match_method}"
+                        f"{match_detail}"
                         f"{_lease_usage_suffix(lease)}"
                     )
                     if not participation.counted:
                         evidence = (
-                            f" evidence={participation.evidence}"
-                            if participation.evidence
-                            else ""
+                            f" evidence={participation.evidence}" if participation.evidence else ""
                         )
                         print(f"IGNORED {lease['code']} basis={participation.basis}{evidence}")
                 return 0
@@ -1057,7 +1378,8 @@ def main(argv: list[str] | None = None) -> int:
                 if target is None:
                     print(f"NOT_FOUND {args.code}")
                     return 2
-                before_states = _lease_states(leases, now, root, wake_time)
+                snapshot = _guard_snapshot(now)
+                before_states = _lease_states(leases, now, root, wake_time, snapshot)
                 before_participation = next(
                     participation
                     for lease, participation in before_states
@@ -1065,17 +1387,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 terminal_stop = before_participation.basis in {"EXPIRED", "DONE", "CONTINUED"}
                 if terminal_stop:
-                    print(
-                        f"LEASE_NOT_COUNTED code={args.code} "
-                        f"basis={before_participation.basis}"
-                    )
+                    print(f"LEASE_NOT_COUNTED code={args.code} basis={before_participation.basis}")
                 heartbeat_error: OSError | None = None
                 if not terminal_stop:
                     try:
                         _write_check_activity(root, args.code, now)
                     except OSError as exc:
                         heartbeat_error = exc
-                states = _lease_states(leases, now, root, wake_time)
+                states = _lease_states(leases, now, root, wake_time, snapshot)
                 if heartbeat_error is not None:
                     states = [
                         (
@@ -1098,9 +1417,7 @@ def main(argv: list[str] | None = None) -> int:
                 low_space = available_gib < args.floor_gib
                 active = [lease for lease, participation in states if participation.counted]
                 capacity = _reservation_decision(active, available_bytes, 0, MAX_HEAVY_LEASES + 1)
-                active_heavy_count = sum(
-                    lease["need_gib"] >= HEAVY_MIN_GIB for lease in active
-                )
+                active_heavy_count = sum(lease["need_gib"] >= HEAVY_MIN_GIB for lease in active)
                 capacity_overrun = capacity.remaining_bytes is None or capacity.remaining_bytes < 0
                 too_many_heavy = active_heavy_count > MAX_HEAVY_LEASES
                 print(
@@ -1122,6 +1439,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"available_gib={available_gib:.3f} "
                         f"reserved_gib={capacity.reserved_gib:.3f} "
                         f"active_heavy={active_heavy_count} max_heavy={MAX_HEAVY_LEASES}"
+                    )
+                    print(
+                        f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
+                        f"--floor-gib {args.floor_gib:g} --max-minutes 90"
+                    )
+                    print(
+                        f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
+                        f"--floor-gib {args.floor_gib:g} --max-minutes 90"
                     )
                 for clone_path in clone_paths:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
@@ -1153,7 +1478,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
                 return _APFS_CLONE_EXIT
-            states = _lease_states(leases, now, root, wake_time)
+            snapshot = _guard_snapshot(now)
+            _warn_task_owner(args.code, args.path, snapshot)
+            states = _lease_states(leases, now, root, wake_time, snapshot)
             active = [lease for lease, state in states if state.counted]
             decision = _reservation_decision(
                 active, _read_available_bytes(), args.need_gib, args.max_heavy
@@ -1165,6 +1492,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"reserved_gib={decision.reserved_gib:.3f} "
                     f"reason={decision.reason} "
                     f"insufficient_gib={insufficient_gib:.3f}"
+                )
+                print(
+                    f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
+                    f"--need-gib {args.need_gib:g} --floor-gib 4 --max-minutes 90"
                 )
                 for lease in decision.active_leases:
                     print(

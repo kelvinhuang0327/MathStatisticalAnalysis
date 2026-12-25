@@ -19,14 +19,23 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import msa_run_guard
+from tools.msa_ledger_digest import build_digest, pr_lookup
+from tools.msa_ledger_resources import build_resources
+from tools.msa_reclaim_plan import LIST_CATEGORIES, WORKTREE_CATEGORIES
+
 TAIPEI = ZoneInfo("Asia/Taipei")
-RUN_GUARD = re.compile(r"^run-guard-(\d{8})$")
+RUN_GUARD = re.compile(r"^run-guard-(\d{8}|\d{4}-\d{2}-\d{2})$")
 INDEX_PREFIXES = ("branch-", "goal-", "output-root-", "continued-", "pr-")
 GIB = 1024**3
 LARGE_FILE_BYTES = 100 * 1024**2
@@ -34,6 +43,8 @@ FULL_SCAN_AGE = timedelta(hours=20)
 STALE_SCAN_AGE = timedelta(hours=36)
 ALERT_RESET_BYTES = 12 * GIB
 PAGE_LIMIT = 150
+INTERRUPTED_WINDOW = timedelta(days=3)
+ACTIVE_WINDOW = timedelta(minutes=60)
 CLEAR_CATEGORIES = frozenset(
     {"DELETE_NOW", "BACKUP_DELETE_NOW", "CLONE_DELETE_NOW", "SCRATCH_DELETE_NOW"}
 )
@@ -121,24 +132,28 @@ def _read_object(path: Path) -> tuple[JsonObject | None, str | None]:
     return cast(JsonObject, loaded), None
 
 
-def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list[str]]:
+def scan_run_guard(
+    scratch_root: Path,
+) -> tuple[list[JsonObject], int, int, int, list[str]]:
     """Read task codes once, including claims stored below helper indexes."""
     tasks: dict[str, JsonObject] = {}
     issues: list[str] = []
     if scratch_root.is_symlink() or not scratch_root.is_dir():
-        return [], 0, 0, ["scratch root is missing or unsafe"]
+        return [], 0, 0, 0, ["scratch root is missing or unsafe"]
 
     roots: list[tuple[Path, datetime]] = []
     try:
         candidates = list(scratch_root.iterdir())
     except OSError as exc:
-        return [], 0, 0, [f"scratch root cannot be listed: {exc}"]
+        return [], 0, 0, 0, [f"scratch root cannot be listed: {exc}"]
     for candidate in candidates:
         match = RUN_GUARD.fullmatch(candidate.name)
         if match is None or candidate.is_symlink() or not candidate.is_dir():
             continue
         try:
-            day = datetime.strptime(match.group(1), "%Y%m%d").replace(tzinfo=TAIPEI)
+            day_text = match.group(1)
+            day_format = "%Y%m%d" if len(day_text) == 8 else "%Y-%m-%d"
+            day = datetime.strptime(day_text, day_format).replace(tzinfo=TAIPEI)
         except ValueError:
             issues.append(f"invalid run-guard date: {candidate.name}")
             continue
@@ -171,9 +186,7 @@ def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list
                     issues.append(f"{child.name}: cannot list claims: {exc}")
                     continue
                 alias_paths.extend(
-                    claim
-                    for claim in claims
-                    if not claim.is_symlink() and claim.is_dir()
+                    claim for claim in claims if not claim.is_symlink() and claim.is_dir()
                 )
                 continue
             primary_paths.append(child)
@@ -184,10 +197,24 @@ def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list
             (path, True) for path in sorted(alias_paths)
         ]
         for child, is_alias in task_records:
-            owner, owner_error = _read_object(child / "owner.json")
+            owner_path = child / "owner.json"
+            try:
+                owner_path.lstat()
+            except FileNotFoundError:
+                owner_absent = True
+            except OSError:
+                owner_absent = False
+            else:
+                owner_absent = False
+            owner, owner_error = _read_object(owner_path)
+            legacy_missing_owner = (
+                owner_error == "missing or unsafe file"
+                and owner_absent
+                and root_day.date().isoformat() < "2026-12-13"
+            )
             code_value = owner.get("code") if owner is not None else None
             code = code_value if isinstance(code_value, str) and code_value else child.name
-            if owner_error is not None:
+            if owner_error is not None and not legacy_missing_owner:
                 issues.append(f"{code}: owner.json {owner_error}")
             if not is_alias and owner is not None and code != child.name:
                 issues.append(f"{child.name}: owner code does not match its directory")
@@ -205,12 +232,16 @@ def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list
 
             task: JsonObject = {
                 "code": code,
+                "task_path": str(child),
                 "owner": owner,
                 "done": done,
                 "released": (child / "RELEASED").is_file(),
                 "root_day": _stamp(root_day),
                 "legacy_before_done_format": root_day.date().isoformat() < "2026-12-21",
+                "legacy_missing_owner": legacy_missing_owner,
             }
+            if owner_error or (owner and owner.get("code") != code):
+                task["record_issue"] = "unverified owner"
             previous = tasks.get(code)
             if previous is None:
                 tasks[code] = task
@@ -247,6 +278,10 @@ def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list
                     previous.get("legacy_before_done_format") is True
                     or task["legacy_before_done_format"] is True
                 )
+                previous["legacy_missing_owner"] = (
+                    previous.get("legacy_missing_owner") is True
+                    or task["legacy_missing_owner"] is True
+                )
 
     records = list(tasks.values())
     chains = build_chains(records)
@@ -255,7 +290,8 @@ def scan_run_guard(scratch_root: Path) -> tuple[list[JsonObject], int, int, list
         for task in records
         if task.get("legacy_before_done_format") is True and task.get("done") is None
     )
-    return chains, len(tasks), legacy_count, issues
+    legacy_owner_count = sum(1 for task in records if task.get("legacy_missing_owner") is True)
+    return chains, len(tasks), legacy_count, legacy_owner_count, issues
 
 
 def _activity(task: JsonObject) -> datetime:
@@ -277,13 +313,533 @@ def _activity(task: JsonObject) -> datetime:
     return max(candidates) if candidates else datetime.min.replace(tzinfo=UTC)
 
 
+def system_boot_time() -> datetime | None:
+    """Return the kernel boot time when the platform exposes it."""
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["sysctl", "-n", "kern.boottime"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        match = re.search(r"\bsec\s*=\s*(\d+)", result.stdout) if result.returncode == 0 else None
+        return datetime.fromtimestamp(int(match.group(1)), UTC) if match is not None else None
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/stat").read_text(encoding="ascii").splitlines():
+                if line.startswith("btime "):
+                    return datetime.fromtimestamp(int(line.split()[1]), UTC)
+        except (OSError, UnicodeError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _safe_task_directory(value: object, scratch_root: Path) -> Path | None:
+    if not isinstance(value, str) or not value:
+        return None
+    raw = Path(value)
+    if not raw.is_absolute() or raw.is_symlink():
+        return None
+    resolved = raw.resolve(strict=False)
+    try:
+        resolved.relative_to(scratch_root.resolve())
+    except ValueError:
+        return None
+    return raw
+
+
+def _task_progress_line(task: JsonObject, scratch_root: Path) -> str:
+    owner = _as_object(task.get("owner")) or {}
+    candidates = [
+        _safe_task_directory(owner.get("output_root_path"), scratch_root),
+        _safe_task_directory(task.get("task_path"), scratch_root),
+    ]
+    for directory in candidates:
+        if directory is None:
+            continue
+        path = directory / "progress.md"
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return "查不到"
+        for line in reversed(lines):
+            if line.strip():
+                return _clean_text(line, limit=180)
+    return "查不到"
+
+
+def _quick_task_write(task: JsonObject, scratch_root: Path) -> tuple[datetime | None, bool]:
+    owner = _as_object(task.get("owner")) or {}
+    directories = [
+        _safe_task_directory(task.get("task_path"), scratch_root),
+        _safe_task_directory(owner.get("output_root_path"), scratch_root),
+    ]
+    latest: float | None = None
+    seen: set[Path] = set()
+    for directory in directories:
+        if directory is None or directory in seen:
+            continue
+        seen.add(directory)
+        for name in ("owner.json", "DONE", "progress.md"):
+            path = directory / name
+            try:
+                metadata = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None, True
+            if not path.is_symlink() and path.is_file():
+                latest = metadata.st_mtime if latest is None else max(latest, metadata.st_mtime)
+    if latest is None:
+        return None, False
+    try:
+        return datetime.fromtimestamp(latest, UTC), False
+    except (OverflowError, OSError, ValueError):
+        return None, True
+
+
+def read_task_activity(
+    task: JsonObject,
+    *,
+    scratch_root: Path,
+    now: datetime,
+    boot_time: datetime | None,
+    activity_reader: Callable[[Path], tuple[float | None, bool]],
+    worktree_reader: Callable[[str, float], float | None],
+) -> tuple[datetime | None, bool]:
+    quick_write, quick_unknown = _quick_task_write(task, scratch_root)
+    if quick_unknown:
+        return None, True
+    if (
+        quick_write is not None
+        and now.astimezone(UTC) - quick_write <= ACTIVE_WINDOW
+        and (boot_time is None or quick_write >= boot_time.astimezone(UTC))
+    ):
+        return quick_write, False
+    owner = _as_object(task.get("owner")) or {}
+    directories = [
+        _safe_task_directory(task.get("task_path"), scratch_root),
+        _safe_task_directory(owner.get("output_root_path"), scratch_root),
+    ]
+    latest: float | None = None
+    uncertain = False
+    seen: set[Path] = set()
+    for directory in directories:
+        if directory is None or directory in seen:
+            continue
+        seen.add(directory)
+        try:
+            modified, overflow = activity_reader(directory)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            uncertain = True
+            continue
+        uncertain = uncertain or overflow
+        if modified is not None:
+            latest = modified if latest is None else max(latest, modified)
+    branch = owner.get("branch")
+    if isinstance(branch, str) and branch:
+        try:
+            modified = worktree_reader(branch, now.timestamp())
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            uncertain = True
+        else:
+            if modified is not None:
+                latest = modified if latest is None else max(latest, modified)
+    if uncertain or latest is None:
+        return None, uncertain
+    try:
+        return datetime.fromtimestamp(latest, UTC), False
+    except (OverflowError, OSError, ValueError):
+        return None, True
+
+
+def _linked_pr(
+    task: JsonObject,
+    *,
+    prs: list[JsonObject] | None,
+    scratch_root: Path,
+) -> tuple[JsonObject | None, bool, bool]:
+    owner = _as_object(task.get("owner")) or {}
+    number = owner.get("pr")
+    branch = owner.get("branch")
+    if isinstance(number, int) and not isinstance(number, bool):
+        if prs is None:
+            return None, True, True
+        by_number, _by_branch = pr_lookup(prs)
+        return by_number.get(number), number not in by_number, True
+    if isinstance(branch, str) and branch:
+        if prs is None:
+            return None, True, True
+        _by_number, by_branch = pr_lookup(prs)
+        matches = [pr for pr in prs if pr.get("headRefName") == branch]
+        if len(matches) > 1:
+            return None, True, True
+        return by_branch.get(branch), False, True
+
+    task_pr, reference_unknown = _progress_pr_reference(task, scratch_root=scratch_root)
+    if reference_unknown:
+        return None, True, True
+    if task_pr is None:
+        return None, False, False
+    if prs is None:
+        return None, True, True
+    by_number, _by_branch = pr_lookup(prs)
+    return by_number.get(task_pr), task_pr not in by_number, True
+
+
+def _progress_pr_reference(
+    task: JsonObject, *, scratch_root: Path
+) -> tuple[int | None, bool]:
+    owner = _as_object(task.get("owner")) or {}
+    directories = [
+        _safe_task_directory(owner.get("output_root_path"), scratch_root),
+        _safe_task_directory(task.get("task_path"), scratch_root),
+    ]
+    seen: set[Path] = set()
+    numbers: set[int] = set()
+    for directory in directories:
+        if directory is None or directory in seen:
+            continue
+        seen.add(directory)
+        path = directory / "progress.md"
+        if path.is_symlink():
+            return None, True
+        try:
+            if not path.is_file():
+                continue
+            if path.stat().st_size > 4 * 1024 * 1024:
+                return None, True
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None, True
+        numbers.update(
+            int(match.group(1))
+            for match in re.finditer(r"(?i)\bPR\s+#([1-9][0-9]*)\b", content)
+        )
+        if len(numbers) > 1:
+            return None, True
+    return (next(iter(numbers)), False) if numbers else (None, False)
+
+
+def classify_task_status(
+    task: JsonObject,
+    *,
+    now: datetime,
+    boot_time: datetime | None,
+    last_write: datetime | None,
+    activity_unknown: bool,
+    has_followup: bool,
+    merged_pr: bool,
+    pr_unknown: bool,
+) -> str:
+    if task.get("record_issue"):
+        return "查不到"
+    if _as_object(task.get("done")) is not None:
+        return _status(task)
+    if task.get("released") is True:
+        return "已釋放"
+    if task.get("legacy_before_done_format") is True:
+        return "歷史未確認"
+    if merged_pr:
+        return "PR 已合併但沒結案"
+    if has_followup:
+        return "已由後續代號接手"
+    if pr_unknown or activity_unknown or last_write is None:
+        return "查不到"
+    current = now.astimezone(UTC)
+    if last_write > current + timedelta(minutes=1):
+        return "查不到"
+    if current - last_write > ACTIVE_WINDOW:
+        return "已停"
+    if boot_time is None:
+        return "查不到"
+    if last_write < boot_time.astimezone(UTC):
+        return "已停"
+    return "進行中"
+
+
+def guard_output_activity(path: Path) -> tuple[float | None, bool]:
+    return msa_run_guard._output_activity(path)  # pyright: ignore[reportPrivateUsage]
+
+
+def guard_worktree_activity(branch: str, now_epoch: float) -> float | None:
+    return msa_run_guard._worktree_activity(branch, now_epoch)  # pyright: ignore[reportPrivateUsage]
+
+
+def guard_worktree_activity_at_path(
+    branch: str, now_epoch: float, worktree_path: Path | None
+) -> float | None:
+    return msa_run_guard._worktree_activity(  # pyright: ignore[reportPrivateUsage]
+        branch,
+        now_epoch,
+        worktree_path=worktree_path,
+        path_resolved=True,
+    )
+
+
+def scan_worktree_paths(repo_root: Path) -> dict[str, Path] | None:
+    """Read the worktree list once so activity checks do not repeat that scan."""
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "worktree", "list", "--porcelain"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    paths: dict[str, Path] = {}
+    duplicate: set[str] = set()
+    worktree: Path | None = None
+    for line in (*result.stdout.splitlines(), ""):
+        if line.startswith("worktree "):
+            worktree = Path(line.removeprefix("worktree "))
+        elif line.startswith("branch ") and worktree is not None:
+            branch = line.removeprefix("branch refs/heads/")
+            if branch in paths:
+                duplicate.add(branch)
+            else:
+                paths[branch] = worktree
+        elif not line:
+            worktree = None
+    if duplicate:
+        return None
+    return paths
+
+
+def apply_live_statuses(
+    records: list[JsonObject],
+    *,
+    now: datetime,
+    boot_time: datetime | None,
+    scratch_root: Path,
+    prs: list[JsonObject] | None,
+    pr_stale: bool,
+    worktree_paths: dict[str, Path] | None = None,
+    activity_reader: Callable[[Path], tuple[float | None, bool]] = guard_output_activity,
+    worktree_reader: Callable[[str, float], float | None] = guard_worktree_activity,
+) -> list[JsonObject]:
+    """Attach observed filesystem state to visible and recent task chains."""
+    cutoff = now.astimezone(UTC) - INTERRUPTED_WINDOW
+    successors_by_code: dict[str, set[str]] = {}
+    for chain in records:
+        for member in _object_list(chain.get("members")):
+            owner = _as_object(member.get("owner")) or {}
+            prior = owner.get("continued_from")
+            child = member.get("code")
+            if isinstance(prior, str) and prior and isinstance(child, str) and child:
+                successors_by_code.setdefault(prior, set()).add(child)
+    successor_codes = set(successors_by_code)
+    for chain in records:
+        members = _object_list(chain.get("members"))
+        member_by_code = {
+            code: member
+            for member in members
+            if isinstance((code := member.get("code")), str)
+        }
+        handoffs: list[JsonObject] = []
+        for code, successors in successors_by_code.items():
+            member = member_by_code.get(code)
+            if member is None or _as_object(member.get("done")) is not None:
+                continue
+            owner = _as_object(member.get("owner")) or {}
+            created = _parse_time(owner.get("created_at")) or _parse_time(member.get("root_day"))
+            if created is None or not cutoff <= created <= now.astimezone(UTC):
+                continue
+            handoffs.append({"from": code, "to": sorted(successors)})
+        if handoffs:
+            chain["handed_off"] = handoffs
+
+    selected: list[JsonObject] = []
+    seen: set[str] = set()
+    for chain in records[:30]:
+        selected.append(chain)
+        seen.add(str(chain.get("code", "")))
+    for chain in records:
+        members = _object_list(chain.get("members"))
+        current_task = next(
+            (member for member in members if member.get("code") == chain.get("code")), None
+        )
+        if current_task is None:
+            continue
+        created = _parse_time((_as_object(current_task.get("owner")) or {}).get("created_at"))
+        if created is None:
+            created = _parse_time(current_task.get("root_day"))
+        code = str(chain.get("code", ""))
+        if created is not None and cutoff <= created <= now.astimezone(UTC) and code not in seen:
+            selected.append(chain)
+            seen.add(code)
+
+    branches: set[str] = set()
+    for chain in selected:
+        members = _object_list(chain.get("members"))
+        task = next(
+            (member for member in members if member.get("code") == chain.get("code")), None
+        )
+        if task is None or _as_object(task.get("done")) is not None:
+            continue
+        code = task.get("code")
+        owner = _as_object(task.get("owner")) or {}
+        branch = owner.get("branch")
+        pr, pr_ambiguous, linked = _linked_pr(
+            task, prs=prs, scratch_root=scratch_root
+        )
+        pr_unknown = pr_ambiguous or (pr_stale and linked)
+        merged_pr = (
+            not pr_unknown
+            and pr is not None
+            and (pr.get("state") == "MERGED" or bool(pr.get("mergedAt")))
+        )
+        quick_write, quick_unknown = _quick_task_write(task, scratch_root)
+        quick_active = (
+            not quick_unknown
+            and quick_write is not None
+            and now.astimezone(UTC) - quick_write <= ACTIVE_WINDOW
+            and (boot_time is None or quick_write >= boot_time.astimezone(UTC))
+        )
+        if (
+            isinstance(code, str)
+            and code not in successors_by_code
+            and isinstance(branch, str)
+            and branch
+            and task.get("released") is not True
+            and task.get("legacy_before_done_format") is not True
+            and not task.get("record_issue")
+            and not pr_unknown
+            and not merged_pr
+            and not quick_active
+        ):
+            branches.add(branch)
+
+    def worktree_activity_for(branch: str, now_epoch: float) -> float | None:
+        if worktree_paths is None:
+            return worktree_reader(branch, now_epoch)
+        return guard_worktree_activity_at_path(branch, now_epoch, worktree_paths.get(branch))
+
+    worktree_results: dict[str, float | None] = {}
+    worktree_errors: dict[str, Exception] = {}
+    if branches:
+        with ThreadPoolExecutor(max_workers=min(4, len(branches))) as executor:
+            futures = {
+                branch: executor.submit(worktree_activity_for, branch, now.timestamp())
+                for branch in sorted(branches)
+            }
+            for branch, future in futures.items():
+                try:
+                    worktree_results[branch] = future.result()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    worktree_errors[branch] = exc
+
+    def cached_worktree_activity(branch: str, _now_epoch: float) -> float | None:
+        if branch in worktree_errors:
+            raise worktree_errors[branch]
+        return worktree_results.get(branch)
+
+    for chain in selected:
+        code = str(chain.get("code", ""))
+        members = _object_list(chain.get("members"))
+        task = next((member for member in members if member.get("code") == code), None)
+        if task is None:
+            chain["live_status"] = "查不到"
+            continue
+        pr, pr_ambiguous, linked = _linked_pr(
+            task, prs=prs, scratch_root=scratch_root
+        )
+        owner = _as_object(task.get("owner")) or {}
+        pr_unknown = pr_ambiguous or (pr_stale and linked)
+        merged_pr = (
+            not pr_unknown
+            and pr is not None
+            and (pr.get("state") == "MERGED" or bool(pr.get("mergedAt")))
+        )
+        has_followup = code in successor_codes
+        last_write: datetime | None = None
+        activity_unknown = False
+        if (
+            _as_object(task.get("done")) is None
+            and task.get("released") is not True
+            and task.get("legacy_before_done_format") is not True
+            and not task.get("record_issue")
+            and not has_followup
+            and not merged_pr
+            and not pr_unknown
+        ):
+            last_write, activity_unknown = read_task_activity(
+                task,
+                scratch_root=scratch_root,
+                now=now,
+                boot_time=boot_time,
+                activity_reader=activity_reader,
+                worktree_reader=cached_worktree_activity,
+            )
+        live = classify_task_status(
+            task,
+            now=now,
+            boot_time=boot_time,
+            last_write=last_write,
+            activity_unknown=activity_unknown,
+            has_followup=has_followup,
+            merged_pr=merged_pr,
+            pr_unknown=pr_unknown,
+        )
+        chain["live_status"] = live
+        if merged_pr and pr is not None:
+            chain["merged_pr_number"] = pr.get("number")
+        chain["last_write"] = _stamp(last_write) if last_write is not None else None
+        chain["interrupted_unclaimed"] = False
+        created = _parse_time(owner.get("created_at")) or _parse_time(task.get("root_day"))
+        stale_write = last_write is not None and (
+            now.astimezone(UTC) - last_write > ACTIVE_WINDOW
+            or (boot_time is not None and last_write < boot_time.astimezone(UTC))
+        )
+        can_verify_pr = not pr_unknown
+        if (
+            created is not None
+            and cutoff <= created <= now.astimezone(UTC)
+            and _as_object(task.get("done")) is None
+            and task.get("released") is not True
+            and task.get("legacy_before_done_format") is not True
+            and not task.get("record_issue")
+            and not has_followup
+            and not merged_pr
+            and can_verify_pr
+            and not activity_unknown
+            and stale_write
+        ):
+            chain["interrupted_unclaimed"] = True
+            chain["progress_last_line"] = _task_progress_line(task, scratch_root)
+            branch = owner.get("branch")
+            handoff = f"新代號加 `--continue-of {code}`"
+            if isinstance(branch, str) and branch:
+                handoff += f"、`--branch {branch}`"
+            goal = owner.get("goal")
+            if isinstance(goal, str) and goal.strip():
+                handoff += f"、`--goal {goal.strip()}`"
+            chain["handoff_method"] = handoff
+    return records
+
+
 def _status(task: JsonObject) -> str:
+    if task.get("record_issue"):
+        return "查不到"
     done = _as_object(task.get("done"))
     if done is not None:
         outcome = done.get("outcome")
         return _clean_text(outcome, limit=32) if isinstance(outcome, str) else "已結案"
     if task.get("released") is True:
         return "已釋放"
+    if task.get("legacy_before_done_format"):
+        return "歷史未確認"
     return "進行中" if _as_object(task.get("owner")) is not None else "查不到"
 
 
@@ -369,6 +925,7 @@ def build_chains(records: list[JsonObject]) -> list[JsonObject]:
             if _activity(latest) != datetime.min.replace(tzinfo=UTC)
             else None,
             "chain_size": len(members),
+            "members": members,
             "collapsed_rows": len(members) - 1,
         }
         large_file_items = _large_file_clear_items(members)
@@ -648,10 +1205,84 @@ def summarize_reclaim_plan(
                 "observed_at": _stamp(observed_at),
                 "plan_path": str(plan_path),
                 "counts": _as_object(plan.get("counts")) or {},
+                "owner_list_status": _as_object(plan.get("owner_list_status")) or {},
+                "origin_main": plan.get("origin_main"),
                 "groups": summaries,
             }
         ),
     )
+
+
+def _visible_cleanup_summary(
+    cleanup: object,
+    items: list[JsonObject],
+    *,
+    statuses: dict[str, JsonObject],
+    omitted: dict[str, int],
+    main_lag: int | None,
+) -> object:
+    snapshot = _as_object(cleanup)
+    if snapshot is None:
+        return cleanup
+    observed = _parse_time(snapshot.get("observed_at"))
+    plan_path = snapshot.get("plan_path")
+    if observed is None or not isinstance(plan_path, str):
+        return cleanup
+    filtered_plan: JsonObject = {
+        "status": snapshot.get("status"),
+        "observed_at": snapshot.get("observed_at"),
+        "plan_path": plan_path,
+        "counts": snapshot.get("counts", {}),
+        "owner_list_status": statuses,
+        "origin_main": snapshot.get("origin_main"),
+        "items": items,
+    }
+    visible = summarize_reclaim_plan(
+        filtered_plan, observed_at=observed, plan_path=Path(plan_path)
+    )
+    visible["owner_list_status"] = statuses
+    visible["omitted_items"] = omitted
+    visible["main_lag"] = main_lag
+    return visible
+
+
+def scan_stale_previews(repo_root: Path) -> list[JsonObject]:
+    """Parse the official read-only preview so its project root stays authoritative."""
+    script = repo_root / "tools" / "msa_merge.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--clean-stale-previews"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "preview scan failed")
+    summary = re.search(
+        r"^Stale preview files: (\d+), (\d+) bytes$", result.stdout, flags=re.MULTILINE
+    )
+    if summary is None:
+        raise RuntimeError("official preview output has no stale-file summary")
+    rows: list[JsonObject] = []
+    stale_bytes = 0
+    for line in result.stdout.splitlines():
+        match = re.match(r"^STALE (.*) \((\d+) bytes\): (.*)$", line)
+        if match is not None:
+            size = int(match.group(2))
+            rows.append(
+                {
+                    "path": match.group(1),
+                    "size": size,
+                    "reason": match.group(3),
+                }
+            )
+            stale_bytes += size
+    if len(rows) != int(summary.group(1)) or stale_bytes != int(summary.group(2)):
+        raise RuntimeError("official preview output rows disagree with its stale-file summary")
+    return rows
 
 
 def cleanup_refresh_due(cleanup: object, now: datetime) -> bool:
@@ -726,19 +1357,6 @@ def evaluate_space_alerts(
     return {"active": sorted(active), "disk_samples": next_samples}, new_alerts
 
 
-def _pr_lookup(prs: list[JsonObject]) -> tuple[dict[int, JsonObject], dict[str, JsonObject]]:
-    by_number: dict[int, JsonObject] = {}
-    by_branch: dict[str, JsonObject] = {}
-    for pr in prs:
-        number = pr.get("number")
-        if isinstance(number, int) and not isinstance(number, bool):
-            by_number[number] = pr
-        branch = pr.get("headRefName")
-        if isinstance(branch, str) and branch:
-            by_branch[branch] = pr
-    return by_number, by_branch
-
-
 def _pr_text(
     task: JsonObject, by_number: dict[int, JsonObject], by_branch: dict[str, JsonObject]
 ) -> str:
@@ -747,7 +1365,7 @@ def _pr_text(
         by_number.get(number) if isinstance(number, int) and not isinstance(number, bool) else None
     )
     branch = task.get("branch")
-    if pr is None and isinstance(branch, str):
+    if number is None and isinstance(branch, str):
         pr = by_branch.get(branch)
     if pr is None:
         return "無 PR" if number is None and not branch else "查不到"
@@ -769,6 +1387,342 @@ def _command_for_item(item: JsonObject, repo_root: Path) -> str:
         return shlex.join([str(python), str(tool), "preview"])
     tool = repo_root / "tools" / "msa_delete.py"
     return shlex.join([str(python), str(tool), path])
+
+
+def _worktree_branches(repo_root: Path) -> dict[str, str]:
+    """Read Git's registered path/branch mapping without accessing individual worktrees."""
+    if not (repo_root / ".git").exists():
+        return {}
+    try:
+        raw = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "worktree",
+                "list",
+                "--porcelain",
+                "-z",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout.decode()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return {}
+    branches: dict[str, str] = {}
+    for record in raw.split("\0\0"):
+        fields = record.split("\0")
+        if not fields[0].startswith("worktree "):
+            continue
+        directory = fields[0].removeprefix("worktree ")
+        if directory == str(repo_root):
+            continue
+        for field in fields[1:]:
+            if field.startswith("branch refs/heads/"):
+                branches[directory] = field.removeprefix("branch refs/heads/")
+    return branches
+
+
+def _current_main(repo_root: Path) -> str | None:
+    try:
+        refs = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "rev-parse",
+                "refs/remotes/origin/main",
+            ],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return refs[0] if len(refs) == 1 else None
+
+
+def _main_lag(repo_root: Path, recorded: object) -> int | None:
+    if not isinstance(recorded, str) or re.fullmatch(r"[0-9a-fA-F]{40,64}", recorded) is None:
+        return None
+    current = _current_main(repo_root)
+    if current is None:
+        return None
+    if current == recorded:
+        return 0
+    try:
+        ancestor = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "merge-base",
+                "--is-ancestor",
+                recorded,
+                current,
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        if ancestor.returncode != 0:
+            return None
+        distance = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "rev-list",
+                "--count",
+                f"{recorded}..{current}",
+            ],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return int(distance) if distance.isdecimal() else None
+
+
+def _worktree_heads(repo_root: Path) -> dict[str, str] | None:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "--no-optional-locks",
+                "worktree",
+                "list",
+                "--porcelain",
+            ],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    heads: dict[str, str] = {}
+    for block in result.stdout.strip().split("\n\n"):
+        fields = block.splitlines()
+        if not fields or not fields[0].startswith("worktree "):
+            continue
+        path = os.path.normpath(fields[0].removeprefix("worktree "))
+        head = next(
+            (
+                field.removeprefix("HEAD ")
+                for field in fields[1:]
+                if field.startswith("HEAD ")
+            ),
+            None,
+        )
+        if isinstance(head, str) and re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
+            heads[path] = head
+    return heads
+
+
+def _item_path_kind(mode: int) -> str:
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    return "other"
+
+
+def _disabled_list_statuses(reason: str) -> dict[str, JsonObject]:
+    return {
+        name: {"status": "disabled", "reason": reason}
+        for name in LIST_CATEGORIES
+    }
+
+
+def _load_plan_inventory(
+    cleanup: object, repo_root: Path, scratch_root: Path, now: datetime
+) -> tuple[list[JsonObject], str, dict[str, JsonObject], dict[str, int], int | None]:
+    snapshot = _as_object(cleanup) or {}
+    snapshot_statuses = _as_object(snapshot.get("owner_list_status"))
+
+    def rejected(
+        reason: str,
+    ) -> tuple[list[JsonObject], str, dict[str, JsonObject], dict[str, int], int | None]:
+        return [], reason, _disabled_list_statuses(reason), {}, None
+
+    directory = snapshot.get("plan_path")
+    if not isinstance(directory, str) or not directory:
+        return rejected("缺盤點")
+    path = Path(directory) / "plan.json"
+    try:
+        if (
+            not path.is_absolute()
+            or not path.is_relative_to(scratch_root)
+            or path.resolve(strict=True) != path
+            or not path.is_file()
+            or path.stat().st_size > 32 * 1024**2
+        ):
+            return rejected("盤點來源未確認")
+    except (OSError, RuntimeError, ValueError):
+        return rejected("盤點無法讀取")
+    plan, _ = _read_object(path)
+    if not plan or plan.get("project_root") != str(repo_root):
+        return rejected("盤點專案不符")
+    raw = plan.get("items")
+    items = _object_list(raw)
+    if not isinstance(raw, list) or len(items) != len(cast(list[object], raw)):
+        return rejected("盤點格式不符")
+    status = plan.get("status")
+    failures = plan.get("failures")
+    expected_exit = 0 if status == "COMPLETE" else 2 if status == "PARTIAL" else None
+    if (
+        status not in {"COMPLETE", "PARTIAL"}
+        or plan.get("format_version") != 2
+        or snapshot.get("status") != status
+        or plan.get("exit_code") != expected_exit
+        or not isinstance(failures, list)
+        or (status == "COMPLETE" and failures)
+        or (status == "PARTIAL" and not failures)
+        or any(
+            not isinstance(failure, dict) for failure in cast(list[object], failures)
+        )
+        or plan.get("scratch_only") is not False
+    ):
+        return rejected("盤點格式不符")
+    observed = _parse_time(plan.get("observed_at"))
+    if (
+        observed is None
+        or observed > now
+        or cleanup_is_expired(plan, now)
+        or cleanup_is_expired(snapshot, now)
+        or _parse_time(snapshot.get("observed_at")) != observed
+    ):
+        return rejected("盤點已過期或時間不符")
+
+    raw_statuses = _as_object(plan.get("owner_list_status"))
+    if raw_statuses is None:
+        return rejected("清單狀態未記錄")
+    if snapshot_statuses is None or _json_roundtrip(snapshot_statuses) != _json_roundtrip(
+        raw_statuses
+    ):
+        return rejected("清單狀態與盤點不符")
+    statuses: dict[str, JsonObject] = {}
+    for name in LIST_CATEGORIES:
+        entry = _as_object(raw_statuses.get(name))
+        if entry is None or entry.get("status") not in {"available", "disabled"}:
+            statuses[name] = {"status": "disabled", "reason": "清單狀態無法確認"}
+        elif entry.get("status") == "disabled":
+            reason = entry.get("reason")
+            statuses[name] = {
+                "status": "disabled",
+                "reason": (
+                    reason
+                    if isinstance(reason, str) and reason.strip()
+                    else "來源失敗原因查不清"
+                ),
+            }
+        else:
+            statuses[name] = {"status": "available", "reason": None}
+
+    recorded_main = plan.get("origin_main")
+    main_lag = _main_lag(repo_root, recorded_main)
+    if main_lag is None:
+        return rejected("盤點主線版本無法對照")
+
+    category_lists = {
+        category: name for name, categories in LIST_CATEGORIES.items() for category in categories
+    }
+    candidates = [
+        item
+        for item in items
+        if category_lists.get(str(item.get("category"))) in statuses
+        and statuses[category_lists[str(item.get("category"))]].get("status") == "available"
+    ]
+    path_counts = Counter(
+        path for item in candidates if isinstance((path := item.get("path")), str)
+    )
+    duplicate_paths = {path for path, count in path_counts.items() if count > 1}
+    needs_heads = any(item.get("category") in WORKTREE_CATEGORIES for item in candidates)
+    current_heads = _worktree_heads(repo_root) if needs_heads else {}
+    omitted: Counter[str] = Counter()
+    visible: list[JsonObject] = []
+    observed_ns = int(observed.timestamp() * 1_000_000_000)
+    for item in candidates:
+        raw_path = item.get("path")
+        if isinstance(raw_path, str) and raw_path in duplicate_paths:
+            omitted["盤點路徑重複"] += 1
+            continue
+        raw_kind = item.get("path_kind")
+        raw_mtime = item.get("path_mtime_ns")
+        if (
+            not isinstance(raw_path, str)
+            or not Path(raw_path).is_absolute()
+            or ".." in Path(raw_path).parts
+            or raw_kind not in {"file", "directory", "symlink", "other"}
+            or not isinstance(raw_mtime, int)
+            or isinstance(raw_mtime, bool)
+        ):
+            omitted["盤點未保存路徑識別資料"] += 1
+            continue
+        try:
+            metadata = Path(raw_path).lstat()
+        except FileNotFoundError:
+            omitted["路徑已不存在"] += 1
+            continue
+        except OSError:
+            omitted["路徑查不清"] += 1
+            continue
+        if _item_path_kind(metadata.st_mode) != raw_kind:
+            omitted["路徑類型已改變"] += 1
+            continue
+        if raw_mtime > observed_ns or metadata.st_mtime_ns > observed_ns:
+            omitted["修改時間晚於盤點"] += 1
+            continue
+        if metadata.st_mtime_ns != raw_mtime:
+            omitted["路徑修改時間已改變"] += 1
+            continue
+        if item.get("category") in WORKTREE_CATEGORIES:
+            expected_head = item.get("head")
+            current_head = current_heads.get(os.path.normpath(raw_path)) if current_heads else None
+            if not isinstance(expected_head, str) or current_head is None:
+                omitted["工作樹 HEAD 查不清"] += 1
+                continue
+            if expected_head != current_head:
+                omitted["工作樹 HEAD 已改變"] += 1
+                continue
+        visible.append(item)
+
+    list_counts: Counter[str] = Counter(
+        category_lists.get(str(item.get("category")), "") for item in visible
+    )
+    for name in statuses:
+        statuses[name]["item_count"] = (
+            list_counts[name] if statuses[name].get("status") == "available" else None
+        )
+    return visible, "", statuses, dict(omitted), main_lag
+
+
+def load_plan_items(
+    cleanup: object, repo_root: Path, scratch_root: Path, now: datetime
+) -> tuple[list[JsonObject], str]:
+    """Rejoin the original inventory, never the cached top 40 or instructions."""
+    items, issue, _statuses, _omitted, _main_lag = _load_plan_inventory(
+        cleanup, repo_root, scratch_root, now
+    )
+    return items, issue
 
 
 def _result_display(value: object, *, repo_root: Path, ledger_dir: Path) -> str:
@@ -793,12 +1747,19 @@ def render_page(
     task_count: int,
     legacy_no_done_count: int,
     scan_issues: list[str],
+    legacy_no_owner_count: int = 0,
     prs: list[JsonObject] | None,
     pr_snapshot_at: object,
     pr_stale: bool,
     cleanup: object,
     repo_root: Path,
     ledger_dir: Path,
+    current_free_bytes: int | None = None,
+    resources: list[JsonObject] | None = None,
+    plan_issue: str = "盤點未核對",
+    weekly: object = None,
+    stale_previews: list[JsonObject] | None = None,
+    preview_scan_failed: bool = False,
 ) -> str:
     current_minute = _display_bucket(now)
     cleanup_obj = _as_object(cleanup)
@@ -822,19 +1783,59 @@ def render_page(
         (
             f"更新時間：{current_minute.strftime('%Y-%m-%d %H:%M %Z')}；"
             f"可用空間：{_human_bytes(free_bytes)}（5 分鐘內快照）；"
-            "更新時間超過 2 小時代表排程停了。"
+            "超過 2 小時未更新請查排程。"
         ),
         (
             f"資料來源：run-guard={'部分讀取' if scan_issues else '已讀'}（{task_count} 個代號）；"
             f"GitHub PR={pr_source}；回收盤點={cleanup_text}。"
         ),
         "",
-        "## 待你處理",
     ]
+
+    space_for_preview_trigger = current_free_bytes if current_free_bytes is not None else free_bytes
+    low_space = (
+        isinstance(space_for_preview_trigger, int)
+        and not isinstance(space_for_preview_trigger, bool)
+        and space_for_preview_trigger < 5 * GIB
+    )
+    if preview_scan_failed or (low_space and stale_previews is None) or stale_previews:
+        lines.extend(
+            ["", "## 現在就能清的空間", "只列工具判定為已死的匯入預覽；總表不會執行清理。"]
+        )
+        if preview_scan_failed or stale_previews is None:
+            lines.append("- 匯入預覽：查不到。")
+        elif not stale_previews:
+            lines.append("- 已死的匯入預覽：0 個。")
+        else:
+            total = 0
+            for item in stale_previews:
+                size = item.get("size")
+                if isinstance(size, int) and not isinstance(size, bool):
+                    total += size
+            lines.append(
+                f"- 已死的匯入預覽：{len(stale_previews)} 個，合計 {_human_bytes(total)}。"
+            )
+            for item in stale_previews:
+                lines.append(
+                    f"- STALE `{_md(item.get('path'), limit=240)}` · "
+                    f"{_human_bytes(item.get('size'))} · {_md(item.get('reason'), limit=140)}"
+                )
+            preview_command = (
+                f"cd {shlex.quote(str(repo_root))} && "
+                f"{shlex.quote(str(repo_root / '.venv' / 'bin' / 'python'))} "
+                "tools/msa_merge.py --clean-stale-previews"
+            )
+            lines.append(f"- 官方預覽指令：`{preview_command}`")
+            lines.append(
+                f"- Owner 確認清理指令：`{preview_command} --execute`"
+                "（工具會要求輸入 y；本頁不執行）。"
+            )
+
+    lines.append("## 待你處理")
 
     merged_prs = prs or []
     ready_prs = sorted(
-        (pr for pr in merged_prs if is_mergeable_pr(pr)),
+        (pr for pr in merged_prs if not pr_stale and is_mergeable_pr(pr)),
         key=lambda item: cast(int, item.get("number", 0)),
     )
     owner_actions = [
@@ -866,44 +1867,156 @@ def render_page(
                 lines.append(f"- #{number} {title}")
         if len(ready_prs) > 12:
             lines.append(f"- 另有 {len(ready_prs) - 12} 筆可合併 PR。")
+    elif pr_stale or prs is None:
+        lines.append("- 可合併 PR：未知，請等狀態更新。")
     else:
         lines.append("- 可合併 PR：0 筆；需 PR 可合併且所有已列檢查成功。")
 
-    clear_group = _as_object(cleanup_groups.get("clear")) if cleanup_groups is not None else None
-    plan_clear_list = _object_list(clear_group.get("items")) if clear_group is not None else []
-    large_file_items: dict[str, JsonObject] = {}
-    for row in records:
-        for item in _object_list(row.get("large_file_items")):
-            path = item.get("path")
-            if isinstance(path, str):
-                large_file_items[path] = item
-    large_clear_list = list(large_file_items.values())
-    clear_list = [*large_clear_list, *plan_clear_list]
-    plan_clear_count = clear_group.get("count") if clear_group is not None else None
-    clear_count = (
-        plan_clear_count + len(large_clear_list)
-        if isinstance(plan_clear_count, int) and not isinstance(plan_clear_count, bool)
-        else len(large_clear_list)
-        if large_clear_list
-        else plan_clear_count
+    # A rejected inventory must not leave cached delete candidates visible.  The
+    # caller may still hold a compact summary from the last successful scan.
+    clear_group = (
+        _as_object(cleanup_groups.get("clear"))
+        if cleanup_groups is not None and not plan_issue
+        else None
     )
-    clear_extra = max(0, clear_count - len(clear_list)) if isinstance(clear_count, int) else 0
+    plan_clear_list = _object_list(clear_group.get("items")) if clear_group is not None else []
+    clear_list = plan_clear_list
+    plan_clear_count = clear_group.get("count") if clear_group is not None else None
+    clear_count = plan_clear_count
+    clear_items_to_show = clear_list[:20]
+    if isinstance(clear_count, int) and not isinstance(clear_count, bool):
+        clear_items_to_show = clear_list[: max(0, min(clear_count, 20))]
+        clear_extra = max(0, clear_count - len(clear_items_to_show))
+    else:
+        clear_extra = 0
     lines.append("**可清理清單**（[msa_delete 預覽工具](../../../tools/msa_delete.py)）")
+    if plan_issue:
+        lines.append(f"- {plan_issue}，暫停列出候選與預覽指令。")
+    list_statuses = (
+        _disabled_list_statuses(plan_issue)
+        if plan_issue
+        else _as_object(cleanup_obj.get("owner_list_status"))
+        if cleanup_obj is not None
+        else None
+    )
+    list_titles = {
+        "stale_previews": "已死預覽",
+        "backups": "備份",
+        "clones": "複本",
+        "worktrees": "工作樹",
+        "scratch": "暫存資料夾",
+        "salvage": "工作樹保存",
+    }
+    for name, title in list_titles.items():
+        status = _as_object(list_statuses.get(name)) if list_statuses is not None else None
+        if status is None or status.get("status") != "available":
+            reason = status.get("reason") if status is not None else plan_issue or "清單狀態未記錄"
+            lines.append(f"- {title}清單停用：{_md(reason, limit=180)}。")
+        else:
+            count = status.get("item_count")
+            count_text = (
+                str(count)
+                if isinstance(count, int) and not isinstance(count, bool)
+                else "查不到"
+            )
+            lines.append(f"- {title}清單可列 {count_text} 項。")
     if isinstance(clear_count, int) and clear_count == 0:
         lines.append("- 0 筆。")
     elif isinstance(clear_count, int):
-        for item in clear_list[:5]:
-            path = _md(item.get("path"), limit=130)
+        for item in clear_items_to_show:
+            path = _md(item.get("path"), limit=1000)
             reason = _md(item.get("reason"), limit=100)
             lines.append(
                 f"- `{path}`；{_human_bytes(item.get('logical_bytes'))} 邏輯大小；"
                 f"{reason}；預覽：`{_command_for_item(item, repo_root)}`"
             )
         if clear_extra:
-            lines.append(f"- 另有 {clear_extra} 筆，詳見待清理摘要與完整盤點指令。")
+            lines.append(f"- 另有 {clear_extra} 筆，完整項目見原盤點與 Owner 指令。")
     else:
         lines.append("- 查不到；不判定可清。")
 
+    lines.append("**任務資源**（[完整清單與交接資料](state.json)）")
+    lines.append(
+        "結案自動登記輸出。`--finish` 可重複加 `--review-path` 指定程式相對檔名或暫存絕對路徑。"
+    )
+    labels = {
+        "PREVIEW_ONLY": "待預覽",
+        "CODE_REVIEW": "程式碼只走 PR",
+        "SAVE_FIRST": "先保存",
+        "HOLD": "保留",
+    }
+    rows = resources or []
+    counts = Counter(row.get("status") for row in rows)
+    lines.append("- " + "、".join(f"{label} {counts[key]}" for key, label in labels.items()))
+    for key, label in labels.items():
+        for row in [r for r in rows if r.get("status") == key][:3]:
+            lines.append(
+                f"- {label} · {_md(row.get('code'))} · `{_md(row.get('path'), limit=240)}`"
+                f" · {_md(row.get('reason'))}"
+            )
+
+    summary = _as_object(weekly)
+    if summary:
+        lines.append(
+            f"- 近七日有活動 {summary.get('chains')} 條交接鏈，"
+            f"完成 {summary.get('completed', '查不到')}，阻塞或失敗 {summary.get('blocked')}。"
+        )
+    lines.extend(["", "## 已由後續代號接手（近三日）"])
+    handed_off = [
+        (row.get("code"), handoff)
+        for row in records
+        for handoff in _object_list(row.get("handed_off"))
+    ]
+    if not handed_off:
+        lines.append("- 近三日符合條件：0 筆。")
+    else:
+        handoff_limit = 12
+        lines.append(f"- 近三日符合條件：{len(handed_off)} 筆；列出前 {handoff_limit} 筆。")
+        for chain_code, handoff in handed_off[:handoff_limit]:
+            successors = handoff.get("to")
+            target_codes = (
+                "、".join(_md(value, limit=72) for value in cast(list[object], successors))
+                if isinstance(successors, list)
+                else "查不到"
+            )
+            lines.append(
+                f"- `{_md(handoff.get('from'), limit=72)}` → `{target_codes}` "
+                f"（交接鏈 `{_md(chain_code, limit=72)}`）。"
+            )
+        if len(handed_off) > handoff_limit:
+            lines.append(
+                f"- 另有 {len(handed_off) - handoff_limit} 筆，完整清單見 state.json。"
+            )
+
+    merged_without_done = [
+        row for row in records if row.get("live_status") == "PR 已合併但沒結案"
+    ]
+    if merged_without_done:
+        lines.extend(["", "## PR 已合併但沒結案"])
+        for row in merged_without_done:
+            number = row.get("merged_pr_number")
+            if isinstance(number, int) and not isinstance(number, bool):
+                pr_text = f"#{number}"
+            else:
+                pr_text = "查不到"
+            lines.append(
+                f"- `{_md(row.get('code'), limit=72)}`；PR {pr_text} 已合併，"
+                "run-guard 尚未寫 DONE；若需接手，使用新代號加 "
+                f"`--continue-of {_md(row.get('code'), limit=72)}`。"
+            )
+
+    lines.extend(["", "## 中斷未接手"])
+    interrupted = [row for row in records if row.get("interrupted_unclaimed") is True]
+    if not interrupted:
+        lines.append("- 近三日符合條件：0 筆。")
+    else:
+        for row in interrupted:
+            lines.append(
+                f"- `{_md(row.get('code'), limit=72)}`；最後寫檔："
+                f"{_display_stamp(row.get('last_write'))}；progress.md："
+                f"{_md(row.get('progress_last_line'))}；接手："
+                f"{_md(row.get('handoff_method'), limit=180)}。"
+            )
     lines.extend(
         [
             "",
@@ -915,10 +2028,10 @@ def render_page(
     if not records:
         lines.append("| 查不到 | 查不到 | 查不到 | 查不到 | 查不到 | 查不到 |")
     else:
-        pr_numbers, pr_branches = _pr_lookup(merged_prs)
+        pr_numbers, pr_branches = pr_lookup(merged_prs)
         for row in records[:30]:
             target = _md(row.get("target") or row.get("code"), limit=72)
-            status = _md(row.get("status"), limit=32)
+            status = _md(row.get("live_status") or row.get("status"), limit=32)
             next_step = _md(row.get("next_step"), limit=84)
             pr_text = _pr_text(row, pr_numbers, pr_branches)
             result = _result_display(row.get("result"), repo_root=repo_root, ledger_dir=ledger_dir)
@@ -929,8 +2042,37 @@ def render_page(
 
     lines.extend(["", "## 待清理", "盤點資料僅供 Owner 審核；頁面不執行刪除。"])
     lines.append(f"盤點時間：{cleanup_text}。")
+    if cleanup_obj is not None:
+        recorded_main = cleanup_obj.get("origin_main")
+        main_lag = cleanup_obj.get("main_lag")
+        if isinstance(recorded_main, str):
+            lag_text = (
+                str(main_lag)
+                if isinstance(main_lag, int) and not isinstance(main_lag, bool)
+                else "查不清"
+            )
+            lines.append(
+                f"盤點用主線版本：`{_md(recorded_main, limit=64)}`；目前落後 {lag_text} 個提交。"
+            )
+        omitted = _as_object(cleanup_obj.get("omitted_items"))
+        if omitted:
+            total_omitted = sum(
+                value
+                for value in omitted.values()
+                if isinstance(value, int) and not isinstance(value, bool)
+            )
+            reason_text = "；".join(
+                f"{_md(reason, limit=100)} {count} 項"
+                for reason, count in omitted.items()
+                if isinstance(count, int) and not isinstance(count, bool)
+            )
+            lines.append(f"逐項核對後不列出 {total_omitted} 項：{reason_text}。")
     if cleanup_groups is not None:
-        for key, title in (("clear", "可清"), ("save_first", "要先保存"), ("retain", "保留")):
+        for key, title in (
+            ("clear", "原盤點候選（須重新預覽）"),
+            ("save_first", "要先保存"),
+            ("retain", "保留"),
+        ):
             group = _as_object(cleanup_groups.get(key))
             if group is None:
                 lines.append(f"- {title}：查不到。")
@@ -959,13 +2101,22 @@ def render_page(
     else:
         lines.append("- 可清、要先保存、保留：查不到，不判定為可清。")
     plan_path = cleanup_obj.get("plan_path") if cleanup_obj is not None else None
-    if isinstance(plan_path, str):
-        commands = Path(plan_path) / "owner_commands.md"
-        try:
-            link = os.path.relpath(commands, ledger_dir)
-        except ValueError:
-            link = str(commands)
-        lines.append(f"完整盤點與 Owner 指令：[owner_commands.md]({link})。")
+    if cleanup_obj is not None and isinstance(plan_path, str) and not plan_issue:
+        omitted = _as_object(cleanup_obj.get("omitted_items")) or {}
+        omitted_count = sum(
+            value
+            for value in omitted.values()
+            if isinstance(value, int) and not isinstance(value, bool)
+        )
+        if omitted_count:
+            lines.append(f"逐項核對已撤下 {omitted_count} 項；不連結含舊路徑的盤點指令。")
+        else:
+            commands = Path(plan_path) / "owner_commands.md"
+            try:
+                link = os.path.relpath(commands, ledger_dir)
+            except ValueError:
+                link = str(commands)
+            lines.append(f"原盤點與 Owner 指令：[owner_commands.md]({quote(link)})。")
 
     lines.extend(
         [
@@ -978,14 +2129,37 @@ def render_page(
             f"- 目前可用：{_human_bytes(free_bytes)}。",
             "",
             f"掃描完整性：{len(scan_issues)} 個 run-guard 資料問題；代號總數 {task_count}；",
+            f"舊格式紀錄 {legacy_no_owner_count} 個；",
             f"交接鏈 {len(records)} 條；合併列 {_collapsed_count(records)} 條。",
-            (
-                f"2026-12-21 前未有 DONE 的歷史紀錄：{legacy_no_done_count} 筆（只列總數；"
-                "本次以現存 run-guard 代號去重，與 15:20 查證的 718 筆相差 "
-                f"{abs(718 - legacy_no_done_count)} 筆，採本次讀取結果）。"
-            ),
+            f"2026-12-21 前未有 DONE 的歷史紀錄：{legacy_no_done_count} 筆，不能推定仍在執行。",
         ]
     )
+    large_file_examples: dict[str, JsonObject] = {}
+    for row in records:
+        for item in _object_list(row.get("large_file_items")):
+            path = item.get("path")
+            if isinstance(path, str):
+                large_file_examples[path] = item
+    if large_file_examples:
+        lines.extend(["", "## 大型檔案參考（操作前使用 msa_delete 預覽）"])
+        selected_examples = sorted(
+            large_file_examples.values(),
+            key=lambda item: (
+                item.get("logical_bytes")
+                if isinstance(item.get("logical_bytes"), int)
+                and not isinstance(item.get("logical_bytes"), bool)
+                else -1,
+                str(item.get("path", "")),
+            ),
+            reverse=True,
+        )[:20]
+        for item in selected_examples:
+            lines.append(
+                f"- `{_md(item.get('path'), limit=1000)}`；"
+                f"{_human_bytes(item.get('logical_bytes'))} 邏輯大小；"
+                f"{_md(item.get('reason'), limit=120)}；"
+                "實際釋放量以 msa_delete 預覽為準。"
+            )
     text = "\n".join(lines) + "\n"
     if len(text.splitlines()) > PAGE_LIMIT:
         # Retain section headings and counts, while making any omitted rows explicit.
@@ -1014,6 +2188,46 @@ def _collapsed_count(records: list[JsonObject]) -> int:
         if isinstance(value, int) and not isinstance(value, bool):
             total += max(0, value - 1)
     return total
+
+
+def live_status_snapshot(records: list[JsonObject]) -> JsonObject:
+    """Persist complete recent handoff and exceptional live-status rows."""
+    handoffs: list[JsonObject] = []
+    merged_prs: list[JsonObject] = []
+    interrupted: list[JsonObject] = []
+    for row in records:
+        chain_code = row.get("code")
+        for handoff in _object_list(row.get("handed_off")):
+            source = handoff.get("from")
+            targets = handoff.get("to")
+            if isinstance(source, str) and isinstance(targets, list):
+                handoffs.append(
+                    {
+                        "chain_code": chain_code,
+                        "from": source,
+                        "to": [
+                            value for value in cast(list[object], targets) if isinstance(value, str)
+                        ],
+                    }
+                )
+        if row.get("live_status") == "PR 已合併但沒結案":
+            merged_prs.append(
+                {"code": chain_code, "pr": row.get("merged_pr_number")}
+            )
+        if row.get("interrupted_unclaimed") is True:
+            interrupted.append(
+                {
+                    "code": chain_code,
+                    "last_write": row.get("last_write"),
+                    "progress_last_line": row.get("progress_last_line"),
+                    "handoff_method": row.get("handoff_method"),
+                }
+            )
+    return {
+        "handed_off": handoffs,
+        "merged_prs": merged_prs,
+        "interrupted_unclaimed": interrupted,
+    }
 
 
 def _display_bucket(now: datetime) -> datetime:
@@ -1073,18 +2287,31 @@ def update_page(
     free_bytes_reader: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free,
     cleanup_refresh: Callable[[datetime], JsonObject] | None = None,
     auto: bool = False,
+    output_root: Path | None = None,
+    boot_time_reader: Callable[[], datetime | None] = system_boot_time,
+    stale_preview_reader: Callable[[Path], list[JsonObject]] = scan_stale_previews,
 ) -> tuple[bool, list[str], float]:
     started = time.monotonic()
     effective_now = now or datetime.now(TAIPEI)
     resolved_scratch = scratch_root.resolve()
-    if ledger_dir.resolve(strict=False).parent != resolved_scratch:
-        raise ValueError("ledger directory must be the direct child _scratch/ledger")
-    if ledger_dir.is_symlink():
-        raise ValueError("ledger directory must not be a symlink")
+    if output_root is None:
+        if ledger_dir.resolve(strict=False).parent != resolved_scratch:
+            raise ValueError("ledger directory must be the direct child _scratch/ledger")
+        destination_dir = ledger_dir
+    else:
+        destination_dir = output_root
+        resolved_destination = output_root.resolve(strict=False)
+        if resolved_destination == resolved_scratch or not resolved_destination.is_relative_to(
+            resolved_scratch
+        ):
+            raise ValueError("output root must be beneath .task-data/_scratch")
+    if destination_dir.is_symlink():
+        raise ValueError("ledger output directory must not be a symlink")
     if scratch_root.is_symlink():
         raise ValueError("scratch root must not be a symlink")
-    ledger_dir.mkdir(parents=True, exist_ok=True)
-    state_path = ledger_dir / "state.json"
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    ledger_dir = destination_dir
+    state_path = destination_dir / "state.json"
     if state_path.is_symlink() or (state_path.exists() and not state_path.is_file()):
         raise ValueError("state.json must be a regular file, not a symlink")
     page_path = ledger_dir / "README.md"
@@ -1097,14 +2324,22 @@ def update_page(
             return False, [], time.monotonic() - started
         previous = _load_state(state_stream)
         cleanup: object = previous.get("cleanup")
+        refresh_failed = previous.get("refresh_failed") is True
         if auto and cleanup_refresh_due(cleanup, effective_now) and cleanup_refresh is not None:
             try:
                 refreshed = cleanup_refresh(effective_now)
                 cleanup = refreshed
+                refresh_failed = False
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-                pass
+                refresh_failed = True
 
-        scanned, task_count, legacy_no_done_count, scan_issues = scan_run_guard(scratch_root)
+        (
+            scanned,
+            task_count,
+            legacy_no_done_count,
+            legacy_no_owner_count,
+            scan_issues,
+        ) = scan_run_guard(scratch_root)
         fresh_prs, _gh_error = pr_fetcher(repo_root)
         if fresh_prs is None:
             old_prs_value = previous.get("pull_requests")
@@ -1128,6 +2363,17 @@ def update_page(
                 else _stamp(effective_now)
             )
             pr_stale = False
+        boot_time = boot_time_reader()
+        worktree_paths = scan_worktree_paths(repo_root)
+        chains = apply_live_statuses(
+            scanned,
+            now=effective_now,
+            boot_time=boot_time,
+            scratch_root=scratch_root,
+            prs=prs,
+            pr_stale=pr_stale,
+            worktree_paths=worktree_paths,
+        )
         try:
             free_bytes = free_bytes_reader(repo_root)
             if isinstance(free_bytes, bool) or free_bytes < 0:
@@ -1156,24 +2402,80 @@ def update_page(
             and not isinstance(prior_display_bytes, bool)
             else free_bytes
         )
-        chains = scanned
+        stale_previews: list[JsonObject] | None = None
+        preview_scan_failed = False
+        if free_bytes is not None and free_bytes < 5 * GIB:
+            try:
+                stale_previews = stale_preview_reader(repo_root)
+            except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                preview_scan_failed = True
+        items, plan_issue, list_statuses, omitted_items, main_lag = _load_plan_inventory(
+            cleanup, repo_root, scratch_root, effective_now
+        )
+        visible_cleanup = _visible_cleanup_summary(
+            cleanup,
+            items,
+            statuses=list_statuses,
+            omitted=omitted_items,
+            main_lag=main_lag,
+        )
+        resources = build_resources(
+            chains,
+            items,
+            scratch_root=scratch_root,
+            trusted=not plan_issue,
+            worktrees=_worktree_branches(repo_root) if items else {},
+        )
+        cleanup_preview_issue = plan_issue
+        if refresh_failed and not cleanup_preview_issue:
+            cleanup_preview_issue = "回收盤點更新失敗"
+        previous_digest = _as_object(previous.get("digest")) or {}
+        digest = build_digest(
+            chains,
+            prs,
+            resources,
+            now=effective_now,
+            previous=_as_object(previous_digest.get("state")) or {},
+            pr_stale=pr_stale,
+        )
+        if plan_issue and plan_issue != previous.get("plan_issue"):
+            new_alerts.append(plan_issue)
+        if pr_stale and previous.get("pr_stale") is not True:
+            new_alerts.append("GitHub 狀態未更新")
+        changes = [str(item) for item in digest["alerts"]]
+        new_alerts.extend(_clean_text(item, limit=140) for item in changes[:5])
+        if len(changes) > 5:
+            new_alerts.append(f"其餘 {len(changes) - 5} 項請看總表")
         page = render_page(
             now=effective_now,
             free_bytes=page_free_bytes,
             records=chains,
             task_count=task_count,
             legacy_no_done_count=legacy_no_done_count,
+            legacy_no_owner_count=legacy_no_owner_count,
             scan_issues=scan_issues,
             prs=prs,
             pr_snapshot_at=pr_snapshot_at,
             pr_stale=pr_stale,
-            cleanup=cleanup,
+            cleanup=visible_cleanup,
             repo_root=repo_root,
             ledger_dir=ledger_dir,
+            current_free_bytes=free_bytes,
+            resources=resources,
+            plan_issue=cleanup_preview_issue,
+            weekly=digest.get("handoff_7d"),
+            stale_previews=stale_previews,
+            preview_scan_failed=preview_scan_failed,
         )
         changed = _write_page(page_path, page)
         next_state: JsonObject = {
-            "version": 1,
+            "version": 2,
+            "digest": digest,
+            "live_status": live_status_snapshot(chains),
+            "plan_issue": plan_issue,
+            "refresh_failed": refresh_failed,
+            "pr_stale": pr_stale,
+            "scan_issues": scan_issues,
             "task_count": task_count,
             "chain_count": len(chains),
             "collapsed_rows": _collapsed_count(chains),
@@ -1226,7 +2528,11 @@ def _run_reclaim_refresh(
             f"reclaim inventory failed (exit={result.returncode}): "
             f"{error or result.stderr.strip() or result.stdout.strip()}"
         )
-    return summarize_reclaim_plan(plan, observed_at=now, plan_path=output_dir)
+    if result.returncode != 0 and plan.get("status") == "COMPLETE":
+        raise RuntimeError("reclaim exit status disagrees with plan")
+    return summarize_reclaim_plan(
+        plan, observed_at=_parse_time(plan.get("observed_at")) or now, plan_path=output_dir
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1243,6 +2549,11 @@ def _parser() -> argparse.ArgumentParser:
         "--repo-root",
         type=Path,
         help="project root override for read-only verification from a separate worktree",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        help="write the page and state beneath this scratch directory instead of the formal ledger",
     )
     return parser
 
@@ -1280,6 +2591,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=repo_root,
             scratch_root=scratch_root,
             ledger_dir=ledger_dir,
+            output_root=args.output_root,
             cleanup_refresh=cleanup_refresh,
             auto=args.auto,
         )

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
 from tools.msa_ranking_acceptance import ranking_items
 
@@ -54,6 +55,11 @@ from lottolab.interfaces.cli.replay_backfill import (
 from lottolab.strategies.adapters.base import CausalDrawRow
 
 pytestmark = pytest.mark.synthetic
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 FLAG = "--take-over-lineage"
 # Warm-ups of three and one draws, as the two Big Lotto K=10 candidates have 300 and 1.
@@ -111,6 +117,14 @@ class World:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _noop_rank_gate(_target: Path, _source: Path) -> None:
+    return None
+
+
+def _raise_rank_gate(_target: Path, _source: Path) -> None:
+    raise ValueError("rank gate refusal")
 
 
 def _empty_database(database: Path) -> None:
@@ -363,6 +377,9 @@ def test_takeover_accepts_multiple_disjoint_runs(
 def test_one_ineligible_strategy_in_one_run_refuses_the_whole_stage(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # This case pins the lineage planner's diagnostic; rank-loss behavior has
+    # dedicated tests in test_msa_takeover_rank_gate.py.
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
     alpha = _stage(world.root / "alpha-run", "exec-b", (ALPHA,))
     beta = _stage(
         world.root / "beta-run",
@@ -543,6 +560,9 @@ def test_takeover_refuses_and_writes_nothing(
     case: dict[str, Any],
     expected: str,
 ) -> None:
+    # Keep this suite focused on lineage validation; rank-loss refusal is tested
+    # independently against its read-only target contract.
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
     stage = _stage(world.root / "stage", "exec-b", **case)
     before = _sha256(world.target)
 
@@ -576,6 +596,19 @@ def test_takeover_refuses_a_year_end_hole_the_database_can_see(
         "1 draws the database holds inside the span are not targets, first 113000117"
         in capsys.readouterr().out
     )
+
+
+def test_takeover_plan_runs_rank_gate_before_any_target_write(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage = _stage(world.root / "stage", "exec-b")
+    before = _sha256(world.target)
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _raise_rank_gate)
+
+    with pytest.raises(ValueError, match="rank gate refusal"):
+        msa_merge._plan_takeover(world.target, stage, world.root / "evidence")
+
+    assert _sha256(world.target) == before
 
 
 def test_takeover_refuses_repeated_target_draws(
@@ -724,3 +757,37 @@ def test_takeover_flag_requires_a_source_merge(capsys: pytest.CaptureFixture[str
     with pytest.raises(SystemExit):
         msa_merge.main(["--install-lineage-schema", FLAG])
     assert f"{FLAG} applies only to --source merges" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("difference", ["one hold more", "one hold fewer"])
+def test_takeover_refuses_when_its_versions_differ_from_the_holds(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    difference: str,
+) -> None:
+    holds_of = msa_merge._activated_holds
+
+    def other_holds(target: Path, source: Path) -> tuple[tuple[str, str, str, str], ...]:
+        holds = holds_of(target, source)
+        if difference == "one hold fewer":
+            return holds[1:]
+        return (*holds, ("BIG_LOTTO", "unplanned", "v1", "exec-b"))
+
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    monkeypatch.setattr(msa_merge, "_activated_holds", other_holds)
+    stage = _stage(world.root / "stage", "exec-b")
+    before = _sha256(world.target)
+    expected = "lineage takeover refused: it does not match the versions the stage would hold"
+
+    assert msa_merge.main(["--source", str(stage), "--check", FLAG]) == 1
+    check = capsys.readouterr().out
+    assert f"FAIL lineage takeover: {expected}" in check
+    assert "Owner command" not in check
+
+    assert _merge(monkeypatch, "--source", str(stage), FLAG) == 1
+    captured = capsys.readouterr()
+    assert expected in captured.err
+    assert "Continue?" not in captured.out
+    assert _sha256(world.target) == before
+    assert not (world.database_dir / "backups").exists()

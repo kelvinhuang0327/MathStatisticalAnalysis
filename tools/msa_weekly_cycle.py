@@ -33,7 +33,9 @@ from lottolab.research.exact_coverage_baseline import exact_random_portfolio_cov
 from tools import (
     msa_forward_next,
     msa_forward_structural_log,
+    msa_main_freshness,
     msa_sync_draws,
+    msa_weekly_forward_sources,
     msa_weekly_purchase_plan,
 )
 
@@ -62,11 +64,13 @@ class CycleError(RuntimeError):
         command: Sequence[str] | None = None,
         *,
         stderr: str = "",
+        summary_path: Path | None = None,
     ) -> None:
         self.step = step
         self.reason = reason
         self.command = tuple(command or ())
         self.stderr = stderr
+        self.summary_path = summary_path
         super().__init__(reason)
 
 
@@ -500,6 +504,9 @@ def render_summary(
     unchecked_reason: str | None = None,
     check_date: date | None = None,
     recheck_lines: Sequence[str] = (),
+    next_registration_line: str | None = None,
+    forward_sections: str = "",
+    source_failures: Sequence[str] = (),
 ) -> str:
     report_rows_value = weekly_report.get("summary", [])
     all_report_rows = (
@@ -524,8 +531,20 @@ def render_summary(
             f"- **{NOT_CHECKED}**：{why}。結算與期號只依本機開獎庫；"
             f"本機到 {check_date} 為止沒有缺期。"
         )
-    lines = [
-        f"Owner 要做的事：{action}",
+    lines: list[str] = []
+    if source_failures:
+        lines.append(
+            "前瞻來源未算到："
+            + "；".join(source_failures)
+            + "；登記已完成，不用重登。"
+        )
+    else:
+        lines.append(f"Owner 要做的事：{action}")
+    if next_registration_line is not None:
+        lines.append(next_registration_line)
+    if source_failures:
+        lines.append(f"Owner 要做的事：{action}")
+    lines += [
         "",
         "# 每週前瞻一頁摘要",
         "",
@@ -585,6 +604,9 @@ def render_summary(
     else:
         lines.append("週報沒有可彙總的觀測。")
     lines.append("")
+    if forward_sections:
+        lines.extend(forward_sections.strip().splitlines())
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -604,6 +626,21 @@ def apply_private_official_stage(
             source_sha256=msa_sync_draws.hash_source_file_sha256(stage_database),
         )
     return count
+
+
+def _next_registration_deadline(records: bytes, plan_week: date) -> str:
+    registered_weeks: set[date] = set()
+    for record in _jsonl(records.decode("utf-8"), "records"):
+        value = record.get("week_start")
+        if type(value) is str:
+            try:
+                registered_weeks.add(date.fromisoformat(value))
+            except ValueError:
+                continue
+    next_week = plan_week
+    while next_week in registered_weeks:
+        next_week += timedelta(days=7)
+    return f"下一次最晚登記：{next_week.isoformat()}（週一 20:00，台北時間）"
 
 
 def run_cycle(
@@ -865,6 +902,58 @@ def run_cycle(
         if formal_after != formal_before:
             raise CycleError("read-only-check", "official draw database changed during the cycle")
 
+        records_after_registration = records_path.read_bytes() if records_path.exists() else b""
+        source_failures: list[str] = []
+        forward_sections = ""
+        try:
+            source_summary = msa_weekly_forward_sources.collect_forward_sources(
+                database=clone_database,
+                loop_root=main_root.parent
+                / ".task-data"
+                / "B649_OPERATIONAL_PREDICTION_LOOP_R1",
+                run_root=run_root,
+                worktree_root=worktree_root,
+                records_json=records_after_registration,
+                settled_records=settled_records,
+                as_of=as_of,
+                runner=runner,
+            )
+            forward_sections = source_summary.sections
+            source_failures = list(source_summary.failures)
+        except Exception as error:
+            source_failures.append(
+                f"前瞻來源彙整：執行錯誤（{type(error).__name__}）；診斷資料在 {run_root}"
+            )
+            forward_sections = "\n".join(
+                (
+                    "## 來源一：每週登記",
+                    "",
+                    "來源未算到；欄位無法提供。",
+                    "",
+                    "## 來源二：即時預測排程",
+                    "",
+                    "來源未算到；欄位無法提供。",
+                    "",
+                    "## 來源三：7 個凍結候選",
+                    "",
+                    "來源未算到；欄位無法提供。",
+                )
+            )
+        if not write and records_path.exists() and records_path.read_bytes() != records_before:
+            raise CycleError(
+                "read-only-check", "records.jsonl changed while collecting forward sources"
+            )
+        try:
+            formal_after_sources = _snapshot(database_path)
+        except OSError as error:
+            raise CycleError(
+                "read-only-check", f"cannot recheck official database: {error}"
+            ) from error
+        if formal_after_sources != formal_before:
+            raise CycleError(
+                "read-only-check", "official draw database changed while collecting sources"
+            )
+
         owner_command = _command_text(
             [python, str(worktree_root / "tools" / "msa_sync_draws.py"), "--official", "--execute"]
         )
@@ -884,6 +973,11 @@ def run_cycle(
             unchecked_reason=unchecked,
             check_date=check_date,
             recheck_lines=recheck_lines,
+            next_registration_line=_next_registration_deadline(
+                records_after_registration, week
+            ),
+            forward_sections=forward_sections,
+            source_failures=source_failures,
         )
         summary_path = run_root / "weekly-cycle.md"
         summary_path.write_text(summary, encoding="utf-8")
@@ -891,6 +985,12 @@ def run_cycle(
             json.dumps(weekly_report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
+        if source_failures:
+            raise CycleError(
+                "forward-sources",
+                "; ".join(source_failures),
+                summary_path=summary_path,
+            )
         return summary_path
     finally:
         release_command = [
@@ -952,6 +1052,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subprocess.run) -> int:
     invocation_args = list(sys.argv[1:] if argv is None else argv)
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_weekly_cycle", invocation_args, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     args = _parser().parse_args(argv)
     worktree_root = Path(__file__).resolve().parents[1]
     try:
@@ -985,6 +1090,12 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             local_through=args.local_through,
         )
     except CycleError as error:
+        if error.summary_path is not None:
+            print(error.summary_path.read_text(encoding="utf-8"), end="")
+            print(f"SUMMARY_PATH={error.summary_path}")
+            print(f"STOP at {error.step}: {error.reason}", file=sys.stderr)
+            print("登記已完成，不用重登。", file=sys.stderr)
+            return 2
         print(f"STOP at {error.step}: {error.reason}", file=sys.stderr)
         if error.command:
             print(f"Failed command: {_command_text(error.command)}", file=sys.stderr)

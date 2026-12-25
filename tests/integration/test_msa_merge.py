@@ -12,8 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator, Sequence
-from contextlib import closing
+from collections.abc import Callable, Generator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -21,7 +21,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from tools import msa_merge_safety
+from tests.msa_tool_version_support import stub_official_tool_version
+from tools import msa_merge_safety, msa_merge_space, msa_space_lease
 from tools.msa_repair_delta import (
     READ_SCOPE_TABLES,
     _big_lotto_selection_end,  # pyright: ignore[reportPrivateUsage]
@@ -62,6 +63,11 @@ merge = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(merge)
 SCRATCH = canonical_project_root() / ".task-data" / "_scratch" / "msa-g1-tests"
 pytestmark = pytest.mark.synthetic
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge)
 
 
 @dataclass(frozen=True)
@@ -576,7 +582,16 @@ def basic_rows(target: Path) -> dict[str, int]:
 def test_non_tty_rejected_before_any_database_access(case: MergeCase) -> None:
     before = case.target.read_bytes()
     completed = subprocess.run(
-        [sys.executable, str(TOOL), "--source", str(case.source)],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "from tools import msa_merge; "
+            "msa_merge.check_official_tool_version = lambda *args, **kwargs: 0; "
+            "raise SystemExit(msa_merge.main())",
+            "--source",
+            str(case.source),
+        ],
         input="y\n",
         text=True,
         capture_output=True,
@@ -1148,13 +1163,14 @@ def test_readback_failure_restores_exact_bytes(
         shutil.copyfile(source, destination)
 
     def force_clone(
-        target: Path, backup: Path, *, workload_bytes: int
+        target: Path, backup: Path, *, workload_bytes: int, integrity_evidence: Any = None
     ) -> msa_merge_safety.BackupArtifact:
         artifact = original_create_backup(
             target,
             backup,
             workload_bytes=workload_bytes,
             clonefile=copy_clone,
+            integrity_evidence=integrity_evidence,
         )
         backup_artifacts.append(artifact)
         return artifact
@@ -1178,7 +1194,17 @@ def test_readback_failure_restores_exact_bytes(
 
 def test_no_confirmation_bypass_flag(case: MergeCase) -> None:
     completed = subprocess.run(
-        [sys.executable, str(TOOL), "--source", str(case.source), "--yes"],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "from tools import msa_merge; "
+            "msa_merge.check_official_tool_version = lambda *args, **kwargs: 0; "
+            "raise SystemExit(msa_merge.main())",
+            "--source",
+            str(case.source),
+            "--yes",
+        ],
         input="y\n",
         text=True,
         capture_output=True,
@@ -1233,7 +1259,7 @@ def test_source_preflight_prints_quoted_owner_command_only_after_all_gates(
 
     monkeypatch.setattr(merge, "create_backup", unexpected_write)
     monkeypatch.setattr(merge, "_acquire_writer_lock", unexpected_write)
-    monkeypatch.setattr(merge, "import_stage_database", unexpected_write)
+    monkeypatch.setattr(merge, "_import_stage_from_snapshot", unexpected_write)
 
     assert merge.main(["--source", str(quoted_source), "--check"]) == 0
 
@@ -1327,6 +1353,79 @@ def test_source_preflight_reports_overlap_failure_without_writes(
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "backups").exists()
     assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
+
+
+def test_overlap_query_plan_scans_stage_before_target(case: MergeCase) -> None:
+    with closing(merge._readonly(case.target)) as connection:
+        connection.execute("ATTACH DATABASE ? AS stage", (case.source.as_uri() + "?mode=ro",))
+        predicates = " AND ".join(
+            f't."{key}" = s."{key}"' for key in merge._CELL_KEY_COLUMNS
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) "
+            "FROM stage.replay_backfill_cells s "
+            f"CROSS JOIN replay_backfill_cells t ON {predicates}"
+        ).fetchall()
+
+    details = [str(row[3]) for row in plan]
+    stage_scan = next(index for index, detail in enumerate(details) if "SCAN s" in detail)
+    target_search = next(index for index, detail in enumerate(details) if "SEARCH t" in detail)
+    assert stage_scan < target_search
+
+
+@pytest.mark.parametrize(
+    ("damage", "expected"),
+    [
+        (
+            "missing provenance",
+            "FAIL cell provenance: a stage cell is missing source history provenance",
+        ),
+        ("ticket count", "stage manifest table row counts do not match stage database"),
+        ("hash", "stage manifest database hash does not match stage bytes"),
+        ("date", "stage manifest provenance/counts do not match stage run"),
+        ("duplicate key", "FAIL six-column key overlap: stage overlaps target cell keys"),
+        ("strategy list", "stage manifest strategy records do not match stage runs"),
+    ],
+)
+def test_source_preflight_rejects_synthetic_stage_damage(
+    case: MergeCase,
+    damage: str,
+    expected: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if damage == "missing provenance":
+        with sqlite3.connect(case.source) as connection:
+            row = connection.execute(
+                "SELECT cell_identity,payload_json FROM replay_backfill_cells LIMIT 1"
+            ).fetchone()
+            assert row is not None
+            payload = json.loads(row[1])
+            payload.pop("source_history_provenance_status")
+            connection.execute(
+                "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+                (json.dumps(payload), row[0]),
+            )
+        case.manifest.unlink()
+        write_stage_merge_manifest(
+            case.source, case.manifest, task_id="G1_TEST", store_commit="a" * 40
+        )
+    elif damage == "duplicate key":
+        replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    else:
+        manifest = json.loads(case.manifest.read_text(encoding="utf-8"))
+        manifest = json.loads(json.dumps(manifest))
+        if damage == "ticket count":
+            manifest["table_rows"]["replay_backfill_tickets"] -= 1
+        elif damage == "hash":
+            manifest["db_sha256"] = "0" * 64
+        elif damage == "date":
+            manifest["runs"][0]["first_target_draw_date"] = "1900-01-01"
+        elif damage == "strategy list":
+            manifest["strategies"] = []
+        case.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+    assert expected in capsys.readouterr().out
 
 
 def test_writer_lock_is_held_during_backup_and_api_readback(
@@ -1603,3 +1702,197 @@ def test_source_preflight_overlap_rejects_missing_or_extra_child_rows(
     assert "Owner command" not in output
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
+
+
+@pytest.mark.parametrize("change", ["content", "same_size_same_mtime", "corrupt_page"])
+def test_target_tampered_around_confirmation_is_never_merged_into(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    original_prepare = merge._prepare_import_target
+    tampered: list[bytes] = []
+
+    def tamper(path: Path) -> None:
+        before = path.stat()
+        if change == "corrupt_page":
+            with path.open("r+b") as stream:
+                stream.seek(4096)
+                stream.write(bytes([0xAA]) * 4096)
+        else:
+            with sqlite3.connect(path) as connection:
+                connection.execute("PRAGMA user_version=7")
+        if change == "same_size_same_mtime":
+            assert path.stat().st_size == before.st_size
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        tampered.append(path.read_bytes())
+
+    def prepare(path: Path) -> Any:
+        if change == "corrupt_page":
+            tamper(path)
+            return original_prepare(path)
+        snapshot = original_prepare(path)
+        tamper(path)
+        return snapshot
+
+    monkeypatch.setattr(merge, "_prepare_import_target", prepare)
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    error = capsys.readouterr().err
+    if change != "corrupt_page":
+        assert "target changed after integrity check" in error
+    assert case.target.read_bytes() == tampered[0]
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
+def test_backup_hash_that_differs_from_the_evidence_under_lock_is_refused(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original_backup = merge._backup
+    tampered: list[bytes] = []
+
+    def tamper_then_backup(*args: Any, **kwargs: Any) -> msa_merge_safety.BackupArtifact:
+        with sqlite3.connect(case.target) as connection:
+            connection.execute("PRAGMA user_version=7")
+        tampered.append(case.target.read_bytes())
+        return original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(merge, "_backup", tamper_then_backup)
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    assert "target changed after integrity check" in capsys.readouterr().err
+    assert case.target.read_bytes() == tampered[0]
+    assert case.source.exists() and case.manifest.exists()
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
+def test_pre_confirmation_wait_is_announced_only_when_a_write_is_requested(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert merge.main(["--source", str(case.source), "--check"]) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+
+    assert run_interactive(monkeypatch, case, "n") == 1
+
+    captured = capsys.readouterr()
+    assert "正在檢查正式庫" in captured.err
+    assert "正在檢查正式庫" not in captured.out
+
+
+_SPACE_GIB = 1024**3
+
+
+def _space_world(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> Callable[[], None]:
+    """10 GiB free; the returned call adds another task's 9 GiB reservation."""
+    free = 10 * _SPACE_GIB
+
+    def disk_usage(_path: object) -> SimpleNamespace:
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(merge.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
+    root = case.root / ".task-data" / "_scratch" / "space-leases"
+
+    def reserve() -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "other-task.json").write_text(
+            json.dumps(
+                {
+                    "code": "other-task",
+                    "need_gib": 9,
+                    "pid": os.getpid(),
+                    "created_at": "2000-01-01T00:00:00+00:00",
+                    "expires_at": "2999-01-01T00:00:00+00:00",
+                }
+            )
+        )
+
+    return reserve
+
+
+def _assert_nothing_written(case: MergeCase, before: bytes) -> None:
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    leases = case.root / ".task-data" / "_scratch" / "space-leases"
+    assert not list(leases.glob("msa-merge-import-*.json"))
+
+
+def test_check_fails_space_when_another_task_reserved_it(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reserve = _space_world(monkeypatch, case)
+    assert merge.main(["--source", str(case.source), "--check"]) == 0
+    assert "PASS space:" in capsys.readouterr().out
+    reserve()
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+
+    output = capsys.readouterr().out
+    assert "FAIL space: insufficient space" in output
+    assert "RESERVED_BY other-task" in output
+
+
+@pytest.mark.parametrize("moment", ["before-prompt", "after-prompt", "after-lock"])
+def test_import_refuses_reserved_space_at_every_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    moment: str,
+) -> None:
+    reserve = _space_world(monkeypatch, case)
+    before = case.target.read_bytes()
+    prompts: list[str] = []
+    original_lock = merge._acquire_writer_lock
+
+    def answer(prompt: str = "") -> str:
+        prompts.append(prompt)
+        if moment == "after-prompt":
+            reserve()
+        return "y"
+
+    @contextmanager
+    def lock_then_reserve(target: Path) -> Generator[None]:
+        with original_lock(target):
+            if moment == "after-lock":
+                reserve()
+            yield
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(merge, "_acquire_writer_lock", lock_then_reserve)
+    if moment == "before-prompt":
+        reserve()
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    captured = capsys.readouterr()
+    assert "other-task" in captured.err
+    assert bool(prompts) is (moment != "before-prompt")
+    _assert_nothing_written(case, before)
+
+
+@pytest.mark.parametrize("fault", ["measured-requirement", "unreadable-counts"])
+def test_import_refuses_when_measured_requirement_does_not_fit_or_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    _space_world(monkeypatch, case)
+    before = case.target.read_bytes()
+    if fault == "measured-requirement":
+        monkeypatch.setattr(msa_merge_space, "MARGIN_BYTES", 100 * _SPACE_GIB)
+    else:
+
+        def unreadable(_source: Path) -> tuple[int, int]:
+            raise msa_merge_space.SpaceEstimateError("cannot read the stage counts")
+
+        monkeypatch.setattr(msa_merge_space, "read_stage_counts", unreadable)
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+    assert "FAIL space:" in capsys.readouterr().out
+    assert run_interactive(monkeypatch, case, "y") == 1
+    _assert_nothing_written(case, before)

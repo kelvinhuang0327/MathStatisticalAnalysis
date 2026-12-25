@@ -1,0 +1,86 @@
+name: focused-pytest
+run-name: focused-pytest-${{ inputs.request_id || format('run-{0}', github.run_id) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA to test; must match the selected branch checkout
+        required: true
+        type: string
+      target:
+        description: One or more pytest targets beneath tests/
+        required: true
+        type: string
+      options:
+        description: Optional run_focused_pytest.sh options
+        required: false
+        default: ""
+        type: string
+      request_id:
+        description: Random 32-character lowercase hexadecimal request id
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/focused-pytest.yml
+
+permissions:
+  contents: read
+
+jobs:
+  focused-pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python
+    steps:
+      - name: Start environment timer
+        run: echo "MSA_REMOTE_SETUP_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: ./.github/actions/backend-ci-setup
+        with:
+          run-test-contracts: "false"
+          run-provenance: "false"
+
+      - name: Run focused tests for workflow changes
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          MSA_REMOTE_INPUT_TARGET: tests/unit/test_msa_remote_pytest.py tests/unit/test_run_focused_pytest.py
+          MSA_REMOTE_INPUT_OPTIONS: -q
+        run: uv run --python 3.13.8 --no-sync python -B tools/msa_remote_pytest.py --workflow
+
+      - name: Verify failed-test output and exit code
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          MSA_REMOTE_INPUT_TARGET: tests/unit/test_msa_remote_pytest.py::test_remote_failure_probe
+          MSA_REMOTE_INPUT_OPTIONS: ""
+        run: |
+          set +e
+          uv run --python 3.13.8 --no-sync python -B tools/msa_remote_pytest.py --workflow > "$RUNNER_TEMP/remote-failure-probe.log" 2>&1
+          probe_rc=$?
+          set -e
+          cat "$RUNNER_TEMP/remote-failure-probe.log"
+          if [[ "$probe_rc" -ne 1 ]]; then
+            echo "::error::Expected the remote pytest failure probe to exit 1, got $probe_rc"
+            exit 1
+          fi
+          if ! grep -F "tests/unit/test_msa_remote_pytest.py::test_remote_failure_probe" "$RUNNER_TEMP/remote-failure-probe.log"; then
+            echo "::error::Remote failure output did not include the failing test name"
+            exit 1
+          fi
+          echo "Verified expected remote pytest exit code: $probe_rc"
+
+      - name: Run requested focused tests
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          MSA_REMOTE_INPUT_COMMIT: ${{ inputs.commit }}
+          MSA_REMOTE_INPUT_TARGET: ${{ inputs.target }}
+          MSA_REMOTE_INPUT_OPTIONS: ${{ inputs.options }}
+          MSA_REMOTE_INPUT_REQUEST_ID: ${{ inputs.request_id }}
+        run: uv run --python 3.13.8 --no-sync python -B tools/msa_remote_pytest.py --workflow

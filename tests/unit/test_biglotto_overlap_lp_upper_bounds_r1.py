@@ -15,6 +15,8 @@ from tools import msa_verify_biglotto_overlap_bounds as verifier
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
 from lottolab.application.layout_win_probability import layout_ceiling
 from lottolab.research import biglotto_overlap_lp_upper_bounds_r1 as overlap
+from lottolab.research import biglotto_overlap_lp_upper_bounds_r2 as overlap_r2
+from lottolab.research import biglotto_overlap_lp_upper_bounds_r3 as overlap_r3
 from lottolab.research.b649_chained_upper_bounds_r1 import chained_bounds
 from lottolab.research.b649_k11_upper_bound_r1 import BIG_LOTTO_ANY_PRIZE, Instance
 
@@ -63,15 +65,22 @@ def test_ceiling_sits_between_best_known_and_the_chained_bound(ticket_count: int
     ceiling, kind = layout_ceiling("BIG_LOTTO", ticket_count)
     assert ceiling is not None
     assert kind == "UPPER_BOUND"
-    assert ceiling == Fraction(overlap.CERTIFIED_BOUND_OUTCOMES[ticket_count], TOTAL)
+    tightest = min(
+        overlap.CERTIFIED_BOUND_OUTCOMES[ticket_count],
+        overlap_r3.CERTIFIED_BOUND_OUTCOMES.get(ticket_count, TOTAL),
+    )
+    assert ceiling == Fraction(tightest, TOTAL)
     previous = Fraction(chained_bounds(ticket_count)[-1].bound_outcomes, TOTAL)
     assert choice.probability <= ceiling < previous - Fraction(1, 1000)
 
 
 def test_other_ticket_counts_keep_the_chained_bound() -> None:
     for step in chained_bounds(34):
-        if step.ticket_count not in TIGHTENED:
+        if step.ticket_count not in TIGHTENED and not 21 <= step.ticket_count <= 34:
             expected = Fraction(step.bound_outcomes, TOTAL)
+            assert layout_ceiling("BIG_LOTTO", step.ticket_count)[0] == expected
+        elif 21 <= step.ticket_count <= 34:
+            expected = Fraction(overlap_r2.CERTIFIED_BOUND_OUTCOMES[step.ticket_count], TOTAL)
             assert layout_ceiling("BIG_LOTTO", step.ticket_count)[0] == expected
 
 

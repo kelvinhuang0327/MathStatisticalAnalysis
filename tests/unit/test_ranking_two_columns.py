@@ -36,6 +36,11 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
     gain_keys = ("exact_expectation", "structural_gain", "predictive_gain")
     assert (row["merged_into"], row["zero_predictive_gain"]) == (None, False)
     disposition_keys = ("merged_into", "zero_predictive_gain")
+    assert row["ticket_sequence_fingerprint"] == (
+        "ae91579e7af183f6989477b277d8f8cb351a79b12c757f4daf9b23f479dd3d6d"
+    )
+    assert row["same_tickets_as"] is None
+    row.pop("ticket_sequence_fingerprint")
     for key in (
         *gain_keys,
         *ranking.RELIABILITY_FIELDS,

@@ -77,6 +77,7 @@ def _enter_heavy_slot(dispatch_arguments: list[str]) -> bool:
         "run",
         "--label",
         f"focused-pytest-{os.getpid()}",
+        "--wait-forever",
         "--",
         sys.executable,
         "-B",
@@ -87,7 +88,8 @@ def _enter_heavy_slot(dispatch_arguments: list[str]) -> bool:
         os.execvpe(sys.executable, command, os.environ.copy())
     except OSError as exc:
         print(
-            f"WARNING: could not start heavy-slot wrapper: {exc}; running without a slot",
+            f"WARNING: could not start heavy-slot wrapper: {exc}; refusing to start pytest",
+            file=sys.stderr,
             flush=True,
         )
         return False
@@ -217,8 +219,8 @@ def main() -> int:
     validated_temp_root_argument = sys.argv[2]
     base = Path(basetemp_argument)
     selected_targets = _target_arguments(sys.argv[3:])
-    if _should_use_heavy_slot(selected_targets):
-        _enter_heavy_slot(sys.argv[1:])
+    if _should_use_heavy_slot(selected_targets) and not _enter_heavy_slot(sys.argv[1:]):
+        return 75
     options, groups = partition(sys.argv[3:])
     if not groups:
         _finish_basetemp(

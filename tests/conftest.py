@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,3 +15,26 @@ def isolate_lottolab_database_environment(
     else:
         monkeypatch.setenv("LOTTOLAB_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("LOTTOLAB_DATABASE_CONFIG", "")
+
+
+@pytest.fixture(autouse=True)
+def isolate_msa_merge_space_lease(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    """Keep msa_merge tests off this machine's disk figures and run-guard records.
+
+    Only patches a module the test already imported: importing the official tools
+    here would pollute the certificate source-closure checks.
+    """
+    lease = sys.modules.get("tools.msa_space_lease")
+    name = request.path.name
+    if lease is None or not name.startswith(("test_msa_merge", "test_msa_clone_merge")):
+        return
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 1 << 50)
+    # msa_space_lease refuses writes from a checkout that differs from origin/main.
+
+    def allow(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(lease, "check_official_tool_version", allow)
+    monkeypatch.setattr(lease, "DEFAULT_ROOT", tmp_path / "scratch" / "space-leases")

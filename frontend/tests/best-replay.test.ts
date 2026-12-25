@@ -8,6 +8,7 @@ import BestReplayMatrix from '../src/features/best-replay/BestReplayMatrix.vue'
 import BestReplayOneToFiveOverview from '../src/features/best-replay/BestReplayOneToFiveOverview.vue'
 import BestReplayPage from '../src/features/best-replay/BestReplayPage.vue'
 import { compareNullableNumbers } from '../src/features/best-replay/sorting'
+import { loadP638SourceEvidence, loadT539SourceEvidence } from '../src/features/best-replay/sourceEvidence'
 import {
   ALL_TICKET_COUNTS,
   B649_AVAILABLE_TICKET_COUNTS,
@@ -76,6 +77,8 @@ function mockB649Summary(recordsAvailable = true) {
     metrics_available_strategy_count: recordsAvailable ? 133 : null,
     metrics_unavailable_strategy_count: recordsAvailable ? 2 : null,
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -173,6 +176,8 @@ function mockB649RecordsPage(url: URL) {
     window,
     criterion: 'M3_PLUS',
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -217,7 +222,9 @@ function mockP638Rankings() {
         run_id: 'p638-canonical-run-1',
         strategy_id: 'p638_zonal_entropy_leader',
         strategy_version: p638StrategyVersion,
-        rank: 1,
+        rank: 2,
+        native_ticket_count: 1,
+        last_eligible_draw: '115000098',
         eligible_target_count: p638RankingEligibleTargetCount,
         winning_target_count: p638WinningTargetCount,
         winning_target_rate: p638WinningTargetRate,
@@ -233,7 +240,9 @@ function mockP638Rankings() {
         run_id: 'p638-canonical-run-1',
         strategy_id: 'p638_cyclical_shift_runner_up',
         strategy_version: 'p638-cyclic-v2',
-        rank: 2,
+        rank: 3,
+        native_ticket_count: 2,
+        last_eligible_draw: '115000098',
         eligible_target_count: 1000,
         winning_target_count: 162,
         winning_target_rate: 0.162,
@@ -244,6 +253,18 @@ function mockP638Rankings() {
           { prize_tier: 'fourth', count: 38 },
           { prize_tier: 'fifth', count: 114 },
         ],
+      },
+      {
+        run_id: 'p638-canonical-run-1',
+        strategy_id: 'p638_twenty_five_ticket_fixture',
+        strategy_version: 'p638-25-v1',
+        rank: 1,
+        native_ticket_count: 25,
+        eligible_target_count: 1000,
+        winning_target_count: 250,
+        winning_target_rate: 0.25,
+        last_eligible_draw: '115000098',
+        prize_tier_counts: [],
       },
     ],
   }
@@ -274,7 +295,9 @@ function mockT539Rankings() {
         run_id: 't539-canonical-run-1',
         strategy_id: 't539_wave1_cyclic_leader',
         strategy_version: t539StrategyVersion,
-        rank: 1,
+        rank: 2,
+        native_ticket_count: 1,
+        last_eligible_draw: '115000296',
         eligible_target_count: t539RankingEligibleTargetCount,
         winning_target_count: t539WinningTargetCount,
         winning_target_rate: t539WinningTargetRate,
@@ -291,7 +314,9 @@ function mockT539Rankings() {
         run_id: 't539-canonical-run-1',
         strategy_id: 't539_sidon_runner_up',
         strategy_version: 't539-sidon-v3',
-        rank: 2,
+        rank: 3,
+        native_ticket_count: 2,
+        last_eligible_draw: '115000296',
         eligible_target_count: 1000,
         winning_target_count: 198,
         winning_target_rate: 0.198,
@@ -304,6 +329,19 @@ function mockT539Rankings() {
           { prize_tier: 'fifth', count: 139 },
         ],
       },
+      {
+        run_id: 't539-canonical-run-1',
+        strategy_id: 't539_twenty_five_ticket_fixture',
+        strategy_version: 't539-25-v1',
+        rank: 1,
+        native_ticket_count: 25,
+        eligible_target_count: 1000,
+        winning_target_count: 250,
+        winning_target_rate: 0.25,
+        ticket_winning_rate: 0.25,
+        last_eligible_draw: '115000296',
+        prize_tier_counts: [],
+      },
     ],
   }
 }
@@ -311,12 +349,12 @@ function mockT539Rankings() {
 beforeEach(() => {
   p638CompleteTargetCount = 1000
   p638RankingEligibleTargetCount = 1000
-  p638WinningTargetCount = 180
+  p638WinningTargetCount = 185
   p638WinningTargetRate = 0.185
   p638StrategyVersion = 'p638-zonal-v2'
   t539EligibleTargetCount = 1000
   t539RankingEligibleTargetCount = 1000
-  t539WinningTargetCount = 211
+  t539WinningTargetCount = 215
   t539WinningTargetRate = 0.215
   t539StrategyVersion = 't539-wave1-v4'
 
@@ -348,18 +386,18 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Best Replay source-value regressions', () => {
-  it('preserves a source P638 complete-target count of zero', async () => {
+  it('uses the strategy eligible target count instead of the run complete-target count', async () => {
     p638CompleteTargetCount = 0
 
     const item = (await loadP638BestReplayData([1], 'FULL'))[0]
 
-    expect(item?.evaluatedTargets).toBe(0)
+    expect(item?.evaluatedTargets).toBe(1000)
   })
 
   it('uses the P638 winning-target numerator and strategy version from ranking evidence', async () => {
     const item = (await loadP638BestReplayData([1], 'FULL'))[0]
 
-    expect(item?.winningTargets).toBe(180)
+    expect(item?.winningTargets).toBe(185)
     expect(item?.hitRate).toBe(0.185)
     expect(item?.rank).toBe(1)
     expect(item?.strategyId).toBe('p638_zonal_entropy_leader')
@@ -403,7 +441,7 @@ describe('Best Replay source-value regressions', () => {
     expect(cells[6]?.text()).toBe('50')
     expect(cells[7]?.text()).toBe('20.00%')
     expect(wrapper.text()).toContain('Source run: t539-canonical-run-1')
-    expect(wrapper.text()).toContain('Source as of: 2026-08-01')
+    expect(wrapper.text()).toContain('Source last eligible draw: 115000296')
     expect(wrapper.text()).not.toContain('Source completed:')
 
     wrapper.unmount()
@@ -477,7 +515,7 @@ describe('Best Replay source-value regressions', () => {
     const item = (await loadP638BestReplayData([1], 'FULL'))[0]
 
     expect(item?.evaluatedTargets).toBe(1000)
-    expect(item?.hitRate).toBe(0.185)
+    expect(item?.hitRate).toBeNull()
     expect(item?.winningTargets).toBeNull()
   })
 
@@ -596,15 +634,15 @@ describe('Best Replay source-value regressions', () => {
     wrapper.unmount()
   })
 
-  it('keeps missing T539 sample and numerator values unknown', async () => {
+  it('uses T539 strategy eligible sample despite a missing run summary sample', async () => {
     t539EligibleTargetCount = null
     t539WinningTargetCount = null
 
     const item = (await loadT539BestReplayData([1], 'FULL'))[0]
 
-    expect(item?.evaluatedTargets).toBeNull()
+    expect(item?.evaluatedTargets).toBe(1000)
     expect(item?.winningTargets).toBeNull()
-    expect(item?.hitRate).toBe(0.215)
+    expect(item?.hitRate).toBeNull()
   })
 
   it('renders a source P638 sample count of zero as zero in the summary', async () => {
@@ -616,7 +654,7 @@ describe('Best Replay source-value regressions', () => {
     await wrapper.find('[data-testid="game-btn-p638"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="best-replay-metrics-grid"]').text()).toContain('0 Historical Draws')
+    expect(wrapper.find('[data-testid="best-replay-metrics-grid"]').text()).toContain('Sample count unknown')
     expect(wrapper.text()).not.toContain('0.00%')
 
     wrapper.unmount()
@@ -1093,7 +1131,7 @@ describe('BestReplayPage Workspace & Cross-Game Features', () => {
 
       expect(wrapper.text()).toContain('EVIDENCE UNAVAILABLE')
       expect(wrapper.text()).toContain('NO_CANONICAL_REPLAY_EVIDENCE')
-      expect(wrapper.text()).toContain('No canonical replay evidence is recorded for ticket count 2')
+      expect(wrapper.text()).toContain('P638 canonical evidence does not publish an exact RECENT_750 ranking window.')
       wrapper.unmount()
     })
 
@@ -1330,13 +1368,13 @@ describe('BestReplayHorizonComparison Component', () => {
 
     const fullCard = wrapper.find('[data-testid="horizon-card-full"]')
     expect(fullCard.text()).toContain('27.66%')
-    expect(fullCard.text()).toContain('Source Rank')
+    expect(fullCard.text()).toContain('Same-count Rank')
     expect(fullCard.text()).toContain('#1')
     expect(fullCard.text()).toContain('+0.67%')
     expect(fullCard.text()).toContain('DESCRIPTIVE LEADER')
     const recentCard = wrapper.find('[data-testid="horizon-card-recent-50"]')
     expect(recentCard.text()).toContain('20.00%')
-    expect(recentCard.text()).toContain('Source Rank')
+    expect(recentCard.text()).toContain('Same-count Rank')
     expect(recentCard.text()).toContain('#2')
     expect(wrapper.text()).toContain('Each period is a separate source scope')
     expect(wrapper.find('.mini-bar-track').exists()).toBe(false)
@@ -1392,7 +1430,7 @@ describe('Best Replay comparability guards', () => {
 
     await wrapper.findAll('button').find((button) => button.text().trim() === '5 Prefix')!.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="best-replay-metrics-grid"]').text()).toContain('Source Rank #1 · B649')
+    expect(wrapper.find('[data-testid="best-replay-metrics-grid"]').text()).toContain('Same-count Rank #1 · B649')
     expect(wrapper.findAll('tbody tr.data-row')[0]?.text()).toContain('#1')
 
     wrapper.unmount()
@@ -1419,15 +1457,15 @@ describe('Best Replay comparability guards', () => {
     await b649StrategyChip!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('Each period is a separate source scope')
-    expect(wrapper.text()).toContain('Source Rank')
+    expect(wrapper.text()).toContain('Same-count Rank')
     expect(wrapper.findAll('.comparison-scope-panel').length).toBeGreaterThan(1)
 
     const matrixTab = wrapper.findAll('button').find((button) => button.text().trim() === '1–20 Matrix')
     await matrixTab!.trigger('click')
     await flushPromises()
     const matrix = wrapper.find('[data-testid="best-replay-matrix"]')
-    expect(matrix.text()).toContain('Each game and ticket or prefix count is a separate source-defined scope')
-    expect(matrix.text()).toContain('Source #1')
+    expect(matrix.text()).toContain('Each game and ticket or prefix count is a separate scope')
+    expect(matrix.text()).toContain('Same-count #1')
     expect(matrix.text()).not.toContain('Heatmap Intensity')
 
     wrapper.unmount()
@@ -1501,7 +1539,7 @@ describe('Best Replay comparability guards', () => {
     expect(rankOneRow.text()).toContain('#1')
     expect(rankOneRow.text()).toContain('Rate unavailable')
     expect(rankOneRow.text()).toContain('Unavailable')
-    expect(rankOneOverview.text()).toContain('Source Rank #1')
+    expect(rankOneOverview.text()).toContain('Same-count Rank #1')
     expect(rankOneOverview.text()).toContain('Rate unavailable')
 
     wrapper.unmount()
@@ -1509,9 +1547,23 @@ describe('Best Replay comparability guards', () => {
 })
 
 describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => {
+  it('uses each row native count and eligible denominator, preserving 25-ticket records', async () => {
+    const items = await loadP638SourceEvidence('FULL')
+    expect(items.map((item) => item.ticketCount)).toEqual([1, 2, 25])
+    expect(items.map((item) => item.rank)).toEqual([1, 1, 1])
+    expect(items.map((item) => item.sourceRank)).toEqual([2, 3, 1])
+    expect(items[0]).toMatchObject({
+      evaluatedTargets: p638RankingEligibleTargetCount,
+      winningTargets: p638WinningTargetCount,
+      hitRate: (p638WinningTargetCount ?? 0) / (p638RankingEligibleTargetCount ?? 1),
+      sourceAsOfDate: '115000098',
+    })
+    expect(items[2]?.hitRate).toBe(0.25)
+  })
+
   it('loadP638BestReplayData returns available items only for FULL horizon', async () => {
     const fullItems = await loadP638BestReplayData([1], 'FULL')
-    expect(fullItems.length).toBe(2)
+    expect(fullItems.length).toBe(3)
 
     const leader = fullItems[0]
     expect(leader?.isAvailable).toBe(true)
@@ -1520,7 +1572,7 @@ describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => 
     expect(leader?.hitRate).toBe(0.185)
     expect(leader?.hitRateFormatted).toBe('18.50%')
     expect(leader?.evaluatedTargets).toBe(1000)
-    expect(leader?.winningTargets).toBe(180)
+    expect(leader?.winningTargets).toBe(185)
     expect(leader?.evidenceStatus).toBe('DESCRIPTIVE LEADER')
     expect(leader?.notes).toContain('Descriptive historical evidence only; does not infer future performance')
   })
@@ -1547,12 +1599,12 @@ describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => 
     }
   })
 
-  it('loadP638BestReplayData rejects ticket counts 2, 3, 4, and 5', async () => {
-    const multiTicketItems = await loadP638BestReplayData([2, 3, 4, 5], 'FULL')
-    expect(multiTicketItems).toEqual([])
+  it('retains P638 rows with each native ticket count, including 25 outside the selector', async () => {
+    const multiTicketItems = await loadP638BestReplayData([1], 'FULL')
+    expect(multiTicketItems.map((item) => item.ticketCount)).toEqual([1, 2, 25])
 
     const multiTicketRecentItems = await loadP638BestReplayData([2, 3, 4, 5], 'RECENT_50')
-    expect(multiTicketRecentItems).toEqual([])
+    expect(multiTicketRecentItems.every((item) => item.ticketCount === 1 || item.ticketCount === 2 || item.ticketCount === 25)).toBe(true)
   })
 
   it('proves no P638 horizon reuses identical latest ranking results under relabeled RECENT windows', async () => {
@@ -1604,7 +1656,7 @@ describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => 
     for (const count of [2, 3, 4, 5]) {
       const card = wrapper.find(`[data-testid="overview-card-${count}"]`)
       expect(card.classes()).toContain('overview-card--unavailable')
-      expect(card.text()).toContain('NO_CANONICAL_REPLAY_EVIDENCE')
+      expect(card.text()).toContain(count === 2 ? 'NO_CANONICAL_WINDOW_EVIDENCE' : 'NO_CANONICAL_REPLAY_EVIDENCE')
     }
 
     // Table rows must show Rank — and Hit Rate Unavailable
@@ -1669,9 +1721,23 @@ describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => 
 })
 
 describe('T539 Best Replay Horizon Authority Validation (Correction R1)', () => {
+  it('uses each row native count and eligible denominator, preserving 25-ticket records', async () => {
+    const items = await loadT539SourceEvidence('FULL')
+    expect(items.map((item) => item.ticketCount)).toEqual([1, 2, 25])
+    expect(items.map((item) => item.rank)).toEqual([1, 1, 1])
+    expect(items.map((item) => item.sourceRank)).toEqual([2, 3, 1])
+    expect(items[0]).toMatchObject({
+      evaluatedTargets: t539RankingEligibleTargetCount,
+      winningTargets: t539WinningTargetCount,
+      hitRate: (t539WinningTargetCount ?? 0) / (t539RankingEligibleTargetCount ?? 1),
+      sourceAsOfDate: '115000296',
+    })
+    expect(items[2]?.hitRate).toBe(0.25)
+  })
+
   it('loadT539BestReplayData returns available items only for FULL horizon', async () => {
     const fullItems = await loadT539BestReplayData([1], 'FULL')
-    expect(fullItems.length).toBe(2)
+    expect(fullItems.length).toBe(3)
 
     const leader = fullItems[0]
     expect(leader?.isAvailable).toBe(true)
@@ -1680,7 +1746,7 @@ describe('T539 Best Replay Horizon Authority Validation (Correction R1)', () => 
     expect(leader?.hitRate).toBe(0.215)
     expect(leader?.hitRateFormatted).toBe('21.50%')
     expect(leader?.evaluatedTargets).toBe(1000)
-    expect(leader?.winningTargets).toBe(211)
+    expect(leader?.winningTargets).toBe(215)
     expect(leader?.evidenceStatus).toBe('DESCRIPTIVE LEADER')
     expect(leader?.notes).toContain('Descriptive historical evidence only; does not infer future performance')
   })
@@ -1707,12 +1773,12 @@ describe('T539 Best Replay Horizon Authority Validation (Correction R1)', () => 
     }
   })
 
-  it('loadT539BestReplayData rejects ticket counts 2, 3, 4, and 5', async () => {
-    const multiTicketItems = await loadT539BestReplayData([2, 3, 4, 5], 'FULL')
-    expect(multiTicketItems).toEqual([])
+  it('retains T539 rows with each native ticket count, including 25 outside the selector', async () => {
+    const multiTicketItems = await loadT539BestReplayData([1], 'FULL')
+    expect(multiTicketItems.map((item) => item.ticketCount)).toEqual([1, 2, 25])
 
     const multiTicketRecentItems = await loadT539BestReplayData([2, 3, 4, 5], 'RECENT_50')
-    expect(multiTicketRecentItems).toEqual([])
+    expect(multiTicketRecentItems.every((item) => item.ticketCount === 1 || item.ticketCount === 2 || item.ticketCount === 25)).toBe(true)
   })
 
   it('proves no T539 horizon reuses identical latest ranking results under relabeled RECENT windows', async () => {
@@ -1764,7 +1830,7 @@ describe('T539 Best Replay Horizon Authority Validation (Correction R1)', () => 
     for (const count of [2, 3, 4, 5]) {
       const card = wrapper.find(`[data-testid="overview-card-${count}"]`)
       expect(card.classes()).toContain('overview-card--unavailable')
-      expect(card.text()).toContain('NO_CANONICAL_REPLAY_EVIDENCE')
+      expect(card.text()).toContain(count === 2 ? 'NO_CANONICAL_WINDOW_EVIDENCE' : 'NO_CANONICAL_REPLAY_EVIDENCE')
     }
 
     // Table rows must show Rank — and Hit Rate Unavailable

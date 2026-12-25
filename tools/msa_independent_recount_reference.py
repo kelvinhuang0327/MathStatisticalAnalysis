@@ -9,8 +9,11 @@ import sys
 from pathlib import Path
 from typing import Any, cast
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from lottolab.application.holdout.promotion import load_selection_ends
-from msa_stage_rank_preview import preview_database
+from tools import msa_main_freshness
+from tools.msa_stage_rank_preview import preview_database
 
 
 def reference_payload(
@@ -33,6 +36,11 @@ def reference_payload(
 
 
 def main(argv: list[str] | None = None) -> int:
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_independent_recount_reference", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path)
     parser.add_argument("--output-json", required=True, type=Path)

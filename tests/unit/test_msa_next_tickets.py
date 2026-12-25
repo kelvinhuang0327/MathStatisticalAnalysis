@@ -7,6 +7,7 @@ import random
 
 import pytest
 from tools import msa_next_tickets as tool
+from tools import msa_next_tickets_verify as verify
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
 from lottolab.application.other_lottery_layout_search import best_known_power
@@ -77,7 +78,18 @@ def test_rejects_unknown_counts_and_lotteries() -> None:
     with pytest.raises(ValueError, match="unknown lottery"):
         tool.next_tickets("LOTTO_X", 2, random.Random(0))
     with pytest.raises(ValueError, match="no known layout"):
-        tool.next_tickets("POWER_LOTTO", 21, random.Random(0))
+        tool.next_tickets("POWER_LOTTO", 26, random.Random(0))
+
+
+@pytest.mark.parametrize("lottery", ["DAILY_539", "POWER_LOTTO"])
+@pytest.mark.parametrize("ticket_count", range(21, 25))
+def test_new_layout_counts_can_be_generated_and_verified(lottery: str, ticket_count: int) -> None:
+    result = tool.next_tickets(lottery, ticket_count, random.Random(ticket_count))
+    assert len(result.tickets) == ticket_count
+    assert len(set(result.tickets)) == ticket_count
+    assert tool.exact_probability(lottery, result.tickets) == result.probability
+    assert verify.catalog_probability(lottery, ticket_count) == result.probability
+    assert verify.independent_win_probability(lottery, result.tickets) == result.probability
 
 
 def test_cli_json_and_list(capsys: pytest.CaptureFixture[str]) -> None:
@@ -91,8 +103,10 @@ def test_cli_json_and_list(capsys: pytest.CaptureFixture[str]) -> None:
     counts = json.loads(capsys.readouterr().out)["ticket_counts"]
     assert counts[:3] == [1, 2, 3]
 
-    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "21"]) == 2
-    assert "no known layout" in capsys.readouterr().err
+    assert tool.main(["--lottery", "POWER_LOTTO", "--k", "21", "--seed", "2", "--json"]) == 0
+    k21 = json.loads(capsys.readouterr().out)
+    assert k21["ticket_count"] == 21
+    assert len(k21["tickets"]) == 21
 
 
 def test_cli_text_names_the_win_chance(capsys: pytest.CaptureFixture[str]) -> None:

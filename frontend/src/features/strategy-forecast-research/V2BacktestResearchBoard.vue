@@ -14,7 +14,7 @@ import {
   type B649ResearchBacktestRankingsPage,
   type B649ResearchBacktestSummary,
   type B649ResearchBacktestWindow,
-  type B649ResearchBacktestsRequestError,
+  B649ResearchBacktestsRequestError,
   type B649ResearchBacktestRankingsQuery,
 } from '../../api/b649ResearchBacktests'
 
@@ -418,6 +418,12 @@ function ownerField(value: string): string {
 }
 
 function errorMessage(error: unknown): string {
+  if (
+    error instanceof B649ResearchBacktestsRequestError &&
+    error.errorCode?.toUpperCase().includes('NOT_CONFIGURED')
+  ) {
+    return '尚缺經核驗的 B649 研究榜來源；請設定 LOTTOLAB_B649_RESEARCH_BOARD_V2_ROOT。'
+  }
   if (error instanceof Error) return error.message
   return '未知查詢錯誤。'
 }

@@ -69,6 +69,7 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
     build_stage_merge_manifest,
     validate_stage_merge_manifest,
 )
+from lottolab.interfaces.cli.heavy_slot_dispatch import maybe_exec_under_slot
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     COHORT_COUNT,
     COHORT_DRAW_IDS_SHA256,
@@ -156,6 +157,7 @@ def execution_source_files() -> tuple[Path, ...]:
         package / "application/strategy_preserving_20_ticket.py",
         *(package / "strategies/data").glob("l8a1_selection_*.json"),
         *(package / "strategies/data").glob("l8a1_selection_*.json.gz"),
+        *(package / "strategies/data").glob("l8a10_selection_*.json.gz"),
         package / "application/use_cases/historical_replay_controller.py",
         package / "application/use_cases/replay_backfill.py",
         package / "infrastructure/persistence/replay_backfill_store.py",
@@ -1029,6 +1031,27 @@ def main(
     test_only_external_database_root: Path | None = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    is_replay_work = bool(arguments) and (
+        arguments[0] == "import-stage"
+        or (
+            arguments[0] != "export-stage-manifest"
+            and "--schema" not in arguments
+            and "--inventory" not in arguments
+        )
+    )
+    if argv is None and is_replay_work:
+        queued = maybe_exec_under_slot(
+            "replay-backfill",
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "lottolab.interfaces.cli.replay_backfill",
+                *arguments,
+            ],
+        )
+        if queued is not None:
+            return queued
     if arguments and arguments[0] == "export-stage-manifest":
         manifest_parser = argparse.ArgumentParser(
             prog="replay-backfill export-stage-manifest",

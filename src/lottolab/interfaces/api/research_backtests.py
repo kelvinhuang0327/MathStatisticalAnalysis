@@ -25,6 +25,8 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from lottolab.infrastructure.persistence.selection_bound import read_selection_end
+
 API_VERSION = "v1"
 DEFAULT_MANIFEST_PATH = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/.task-data/20261102/"
@@ -424,6 +426,60 @@ RETENTION_FIELDS = (
 )
 
 
+# Every pinned row is an aggregate over windows that end at the history source's
+# last draw. When that draw is after the selection end the statistics cannot be
+# recomputed from the CSVs, so only these identity and status fields are served.
+_UNBOUNDED_SAFE_FIELDS = frozenset(
+    {
+        "status_record_id",
+        "record_type",
+        "source_group",
+        "source_task_id",
+        "origin_task_id",
+        "strategy_id",
+        "strategy_version",
+        "policy_version",
+        "source_policy_versions",
+        "source_policy_version",
+        "algorithm_version",
+        "K",
+        "window",
+        "source_statuses",
+        "source_status",
+        "scoring_status",
+        "standard_comparability",
+        "causality_status",
+        "retention_status",
+        "retention_flags",
+        "advance_recommendation",
+        "retention_record_ids",
+        "source_locators",
+        "source_sha256s",
+        "source_identities",
+        "source_artifact_sha256s",
+        "source_locator",
+        "source_sha256",
+        "source_identity",
+        "source_artifact_sha256",
+        "variant_type",
+        "configured_seed",
+        "source_variant",
+        "counterfactual_status",
+        "formal_eligible",
+        "identity_key",
+        "manual_rank",
+        "owner_decision",
+        "owner_notes",
+    }
+)
+_UNBOUNDED_SAFE_REFERENCE_KEYS = (
+    "history_contract_id",
+    "historical_source_sha256",
+    "windows",
+    "h24_master_status",
+)
+
+
 class ReadModelError(RuntimeError):
     """Raised when a pinned source cannot be read without ambiguity."""
 
@@ -439,6 +495,7 @@ class ReadModel:
     method_status: tuple[Mapping[str, Any], ...]
     retained_methods: tuple[Mapping[str, Any], ...]
     score_indexes: Mapping[str, Mapping[Any, tuple[Mapping[str, Any], ...]]]
+    history_last_draw_id: str | None = None
 
     def scores_for(self, filters: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
         """Apply all supplied exact filters using read-only per-field indexes."""
@@ -805,7 +862,45 @@ def load_read_model(manifest_path: str | Path | None = None) -> ReadModel:
             sorted(sources["retained_methods"], key=lambda row: str(row["record_id"]))
         ),
         score_indexes=MappingProxyType(score_indexes),
+        history_last_draw_id=_history_last_draw_id(receipts["history_contract"]),
     )
+
+
+def _history_last_draw_id(history_receipt: Mapping[str, Any]) -> str | None:
+    last: Any = history_receipt.get("data_identity", {}).get("LAST_EVALUABLE_DRAW")
+    if not isinstance(last, dict):
+        return None
+    draw_id = cast(dict[str, Any], last).get("target_draw")
+    text = str(draw_id)
+    return text if text.isascii() and text.isdigit() else None
+
+
+@dataclass(frozen=True)
+class _Bound:
+    selection_end: int
+    blocked: bool
+    hidden_draw_count: int | None
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            "selection_end_draw_id": str(self.selection_end),
+            "hidden_draw_count": self.hidden_draw_count,
+        }
+
+
+def _bound_for(model: ReadModel) -> _Bound:
+    try:
+        selection_end = read_selection_end("BIG_LOTTO")
+    except (OSError, ValueError, KeyError) as exc:
+        raise ReadModelError("Selection-end boundary is unavailable") from exc
+    last = model.history_last_draw_id
+    if last is None:
+        return _Bound(selection_end, True, None)
+    if int(last) <= selection_end:
+        return _Bound(selection_end, False, 0)
+    # Draw numbers are ROC year * 1,000,000 + sequence, contiguous within a year.
+    same_year = int(last) // 1_000_000 == selection_end // 1_000_000
+    return _Bound(selection_end, True, int(last) - selection_end if same_year else None)
 
 
 def _validate_records(
@@ -916,8 +1011,11 @@ def _build_score_indexes(
     return result
 
 
-def _source_metadata(model: ReadModel) -> dict[str, Any]:
+def _source_metadata(model: ReadModel, bound: _Bound) -> dict[str, Any]:
     manifest = model.manifest
+    reference = dict(manifest["reference"])
+    if bound.blocked:
+        reference = {key: reference[key] for key in _UNBOUNDED_SAFE_REFERENCE_KEYS}
     return {
         "api_version": API_VERSION,
         "data_version": model.data_version,
@@ -936,7 +1034,8 @@ def _source_metadata(model: ReadModel) -> dict[str, Any]:
         "source_files": {
             key: dict(value) for key, value in sorted(manifest["source_files"].items())
         },
-        "source_reference": dict(manifest["reference"]),
+        "source_reference": reference,
+        **bound.fields(),
     }
 
 
@@ -944,8 +1043,13 @@ def _json_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return dict(row)
 
 
-def _project_row(row: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any]:
-    return {field: row.get(field) for field in fields}
+def _project_row(
+    row: Mapping[str, Any], fields: Iterable[str], *, blocked: bool
+) -> dict[str, Any]:
+    return {
+        field: None if blocked and field not in _UNBOUNDED_SAFE_FIELDS else row.get(field)
+        for field in fields
+    }
 
 
 def _query(environ: Mapping[str, Any], allowed: set[str]) -> dict[str, str]:
@@ -1003,22 +1107,25 @@ def _parse_pagination(query: Mapping[str, str]) -> tuple[int, int]:
     return offset, limit
 
 
-def _version_mismatch(model: ReadModel, query: Mapping[str, str]) -> dict[str, Any] | None:
+def _version_mismatch(
+    model: ReadModel, query: Mapping[str, str], bound: _Bound
+) -> dict[str, Any] | None:
     requested = query.get("data_version")
     if requested is None or requested == model.data_version:
         return None
     return {
-        **_source_metadata(model),
+        **_source_metadata(model, bound),
         "error": "source_version_mismatch",
         "message": "The requested data_version does not match the pinned D source.",
     }
 
 
 def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, dict[str, Any]]:
-    metadata = _source_metadata(model)
+    bound = _bound_for(model)
+    metadata = _source_metadata(model, bound)
     if path == "/v1/research/backtests/strategies":
         query = _query({"QUERY_STRING": query_string}, {"data_version"})
-        mismatch = _version_mismatch(model, query)
+        mismatch = _version_mismatch(model, query, bound)
         if mismatch is not None:
             return HTTPStatus.CONFLICT, mismatch
         coverage_count = sum(
@@ -1031,9 +1138,13 @@ def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, 
                 "retained_records": len(model.retained_methods),
                 "source_coverage_identities": coverage_count,
             },
-            "strategies": [_project_row(row, STRATEGY_FIELDS) for row in model.method_status],
+            "strategies": [
+                _project_row(row, STRATEGY_FIELDS, blocked=bound.blocked)
+                for row in model.method_status
+            ],
             "retention_evidence": [
-                _project_row(row, RETENTION_FIELDS) for row in model.retained_methods
+                _project_row(row, RETENTION_FIELDS, blocked=False)
+                for row in model.retained_methods
             ],
         }
 
@@ -1042,7 +1153,7 @@ def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, 
             {"QUERY_STRING": query_string},
             {"K", "window", "type", "offset", "limit", "data_version"},
         )
-        mismatch = _version_mismatch(model, query)
+        mismatch = _version_mismatch(model, query, bound)
         if mismatch is not None:
             return HTTPStatus.CONFLICT, mismatch
         k = _parse_k(_required(query, "K"))
@@ -1054,7 +1165,7 @@ def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, 
         offset, limit = _parse_pagination(query)
         matches = tuple(
             row
-            for row in model.rankings
+            for row in (() if bound.blocked else model.rankings)
             if row["K"] == k and row["window"] == window and row["rank_type"] == rank_type
         )
         page = matches[offset : offset + limit]
@@ -1098,7 +1209,7 @@ def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, 
                 "data_version",
             },
         )
-        mismatch = _version_mismatch(model, query)
+        mismatch = _version_mismatch(model, query, bound)
         if mismatch is not None:
             return HTTPStatus.CONFLICT, mismatch
         filters: dict[str, Any] = {}
@@ -1111,7 +1222,7 @@ def _response_for(model: ReadModel, path: str, query_string: str) -> tuple[int, 
             filters["K"] = _parse_k(query["K"])
         if "window" in query:
             filters["window"] = _parse_window(_required(query, "window"))
-        matches = model.scores_for(filters)
+        matches = () if bound.blocked else model.scores_for(filters)
         offset, limit = _parse_pagination(query)
         page = matches[offset : offset + limit]
         return HTTPStatus.OK, {

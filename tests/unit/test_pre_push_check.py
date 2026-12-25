@@ -4,14 +4,17 @@ import os
 import runpy
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHECK_SCRIPT = REPOSITORY_ROOT / "tools" / "pre_push_check.sh"
+IMPORT_ANALYZER = REPOSITORY_ROOT / "tools" / "msa_import_dependents.py"
 PRE_PUSH_HOOK = REPOSITORY_ROOT / ".githooks" / "pre-push"
 
 
@@ -69,6 +72,7 @@ def _prepare_tool_resolution_repo(root: Path, changed_path: str = "tools/helper.
     tools = repository / "tools"
     tools.mkdir()
     shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
+    shutil.copy2(IMPORT_ANALYZER, tools / "msa_import_dependents.py")
     _copy_local_path_scanner(repository)
     source_dir = repository / "src"
     source_dir.mkdir()
@@ -106,6 +110,9 @@ def _write_fake_tools(directory: Path, label: str) -> None:
             'if [ "$1" = "-" ]; then\n'
             f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
             "fi\n"
+            'if [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+            f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
+            "fi\n"
             "exit 0\n"
         ),
     }
@@ -139,7 +146,7 @@ def test_pre_push_check_uses_msa_venv_bin_before_other_locations(tmp_path: Path)
     assert "RUFF_FROM_msa_venv check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_msa_venv --pythonpath" in output
     assert f"{env_bin / 'python'} tools/helper.py" in output
-    assert "Pyright mode: changed files only." in output
+    assert "Pyright mode: affected files." in output
     assert "RUFF_FROM_path" not in output
     assert "Checking local-path rules in committed test file(s):" not in output
 
@@ -159,7 +166,7 @@ def test_pre_push_check_uses_git_common_dir_venv_before_path(tmp_path: Path) -> 
     assert "RUFF_FROM_project_venv check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_project_venv --pythonpath" in output
     assert f"{project_bin / 'python'} tools/helper.py" in output
-    assert "Pyright mode: changed files only." in output
+    assert "Pyright mode: affected files." in output
     assert "RUFF_FROM_path" not in output
 
 
@@ -176,20 +183,20 @@ def test_pre_push_check_uses_path_when_venv_locations_are_missing(tmp_path: Path
     assert "RUFF_FROM_path check --no-cache tools/helper.py" in output
     assert "PYRIGHT_FROM_path --pythonpath" in output
     assert f"{path_bin / 'python'} tools/helper.py" in output
-    assert "Pyright mode: changed files only." in output
+    assert "Pyright mode: affected files." in output
 
 
 @pytest.mark.parametrize(
-    "changed_path",
+    ("changed_path", "expected_mode"),
     [
-        "src/module.py",
-        "tests/test_module.py",
-        "pyproject.toml",
-        "pyrightconfig.json",
+        ("src/module.py", "affected files"),
+        ("tests/test_module.py", "affected files"),
+        ("pyproject.toml", "full project"),
+        ("pyrightconfig.json", "full project"),
     ],
 )
 def test_pre_push_check_runs_full_project_pyright_for_source_or_config_changes(
-    tmp_path: Path, changed_path: str
+    tmp_path: Path, changed_path: str, expected_mode: str
 ) -> None:
     repository = _prepare_tool_resolution_repo(tmp_path, changed_path=changed_path)
     env_bin = tmp_path / "fake-tools"
@@ -200,16 +207,19 @@ def test_pre_push_check_runs_full_project_pyright_for_source_or_config_changes(
     result = _run_script(repository, "tools/pre_push_check.sh", env=env)
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert "Pyright mode: full project." in output
+    assert f"Pyright mode: {expected_mode}." in output
     assert "PYRIGHT_FROM_full_project --pythonpath" in output
     pyright_invocation = next(
         line for line in output.splitlines() if line.startswith("PYRIGHT_FROM_full_project ")
     )
-    assert changed_path not in pyright_invocation
+    if expected_mode == "full project":
+        assert changed_path not in pyright_invocation
+    else:
+        assert changed_path in pyright_invocation
     timing_line = next(
         line for line in output.splitlines() if line.startswith("Pyright completed in ")
     )
-    assert timing_line.endswith(" seconds.")
+    assert "CPU " in timing_line and timing_line.endswith(" seconds).")
 
 
 def test_pre_push_check_blocks_push_when_full_project_pyright_fails(
@@ -233,16 +243,140 @@ def test_pre_push_check_blocks_push_when_full_project_pyright_fails(
     result = _run_script(repository, "tools/pre_push_check.sh", env=env)
     output = result.stdout + result.stderr
     assert result.returncode != 0
-    assert "Pyright mode: full project." in output
+    assert "Pyright mode: affected files." in output
     pyright_invocation = next(
         line
         for line in output.splitlines()
         if line.startswith("PYRIGHT_FROM_full_project_failure ")
     )
-    assert "tests/test_module.py" not in pyright_invocation
+    assert "tests/test_module.py" in pyright_invocation
     assert "simulated full-project type error" in output
     assert "Pyright failed with exit code 1." in output
     assert "push was blocked" in output
+
+
+@pytest.mark.parametrize("changed_path", ["src/types.pyi", "src/module.py"])
+def test_pre_push_check_runs_full_project_for_stub_changes_and_import_parse_errors(
+    tmp_path: Path, changed_path: str
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path=changed_path)
+    if changed_path.endswith("module.py"):
+        module = repository / changed_path
+        module.write_text("def broken(:\n", encoding="utf-8")
+        _commit(repository, "make changed module unparsable")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "full_fallback")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Pyright mode: full project." in output
+    if changed_path.endswith("module.py"):
+        assert "import-dependency analysis failed" in output
+
+
+def test_pre_push_check_runs_full_project_for_renamed_python_files(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="src/module.py")
+    _git(repository, "mv", "src/module.py", "src/renamed.py")
+    _commit(repository, "rename Python module")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "renamed_module")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Pyright mode: full project." in output
+
+
+def test_pre_push_check_runs_full_project_when_dependency_tool_fails(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="src/module.py")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "analysis_failure")
+    python = env_bin / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+        "    printf 'simulated dependency analyzer failure\\n' >&2\n"
+        "    exit 17\n"
+        "fi\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "simulated dependency analyzer failure" in output
+    assert "import-dependency analysis failed (exit code 17)" in output
+    assert "Pyright mode: full project." in output
+    assert "PYRIGHT_FROM_analysis_failure --pythonpath" in output
+
+
+def test_pre_push_check_limits_concurrent_pyright_and_releases_dead_holder(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "concurrent")
+    pyright = env_bin / "pyright"
+    pyright.write_text("#!/bin/sh\nsleep 0.3\n", encoding="utf-8")
+    pyright.chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    processes = [
+        subprocess.Popen(
+            [str(repository / "tools" / "pre_push_check.sh")],
+            cwd=repository,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for _ in range(3)
+    ]
+    outputs = [process.communicate(timeout=60)[0] for process in processes]
+    assert all(process.returncode == 0 for process in processes), outputs
+    assert sum("Waiting for an available Pyright slot" in output for output in outputs) == 1
+
+    marker = tmp_path / "pyright-started"
+    pyright.write_text(
+        "#!/bin/sh\n"
+        f"touch {shlex.quote(str(marker))}\n"
+        "sleep 15\n",
+        encoding="utf-8",
+    )
+    pyright.chmod(0o755)
+    holder = subprocess.Popen(
+        [str(repository / "tools" / "pre_push_check.sh")],
+        cwd=repository,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(400):
+        if marker.exists():
+            break
+        time.sleep(0.05)
+    assert marker.exists(), "the lock holder never started Pyright"
+    os.killpg(holder.pid, signal.SIGKILL)
+    holder.wait(timeout=10)
+
+    pyright.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    recovery = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    assert recovery.returncode == 0, recovery.stdout + recovery.stderr
+    assert "Waiting for an available Pyright slot" not in recovery.stdout
 
 
 def test_pre_push_check_reports_all_missing_tool_locations(tmp_path: Path) -> None:
@@ -357,6 +491,30 @@ def test_pre_push_check_ignores_uncommitted_unrelated_test_work(tmp_path: Path) 
     assert result.returncode == 0, output
     assert "Local-path architecture check passed for 1 committed test file(s)." in output
     assert "tests/unit/test_uncommitted_wip.py" not in output
+    assert "Reminder: uncommitted .py changes are not part of the push" in output
+    assert "Pyright mode: full project." in output
+
+
+def test_pre_push_check_runs_full_project_for_only_uncommitted_python_changes(
+    tmp_path: Path,
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path)
+    _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")
+    uncommitted = repository / "src" / "uncommitted.py"
+    uncommitted.write_text("VALUE = 1\n", encoding="utf-8")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "uncommitted_only")
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "Reminder: uncommitted .py changes are not part of the push" in output
+    assert "No committed file changes relative to origin/main." not in output
+    assert "Pyright mode: full project." in output
+    assert "PYRIGHT_FROM_uncommitted_only --pythonpath" in output
 
 
 def test_pre_push_check_keeps_architecture_frozen_file_allowlist_effective(
@@ -422,7 +580,7 @@ def test_pre_push_check_reports_changed_file_list_failure(tmp_path: Path) -> Non
         "seen_diff=0\n"
         "for argument in \"$@\"; do\n"
         "    if [ \"$argument\" = diff ]; then seen_diff=1; fi\n"
-        "    if [ \"$seen_diff\" -eq 1 ] && [ \"$argument\" = --name-only ]; then\n"
+        "    if [ \"$seen_diff\" -eq 1 ] && [ \"$argument\" = --name-status ]; then\n"
         "        printf 'simulated changed-file listing failure\\n' >&2\n"
         "        exit 7\n"
         "    fi\n"
@@ -515,6 +673,7 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     tools.mkdir()
     hooks.mkdir()
     shutil.copy2(CHECK_SCRIPT, tools / "pre_push_check.sh")
+    shutil.copy2(IMPORT_ANALYZER, tools / "msa_import_dependents.py")
     shutil.copy2(PRE_PUSH_HOOK, hooks / "pre-push")
     _copy_local_path_scanner(repository)
 
@@ -567,5 +726,5 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     deletion_only = _run_script(repository, "tools/pre_push_check.sh")
     assert deletion_only.returncode == 0, deletion_only.stdout + deletion_only.stderr
     assert "No committed file changes relative to origin/main." not in deletion_only.stdout
-    assert "No changed .py files relative to origin/main" in deletion_only.stdout
+    assert "Pyright mode: full project." in deletion_only.stdout
     assert "Checking " not in deletion_only.stdout

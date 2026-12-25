@@ -23164,10 +23164,10 @@
         "ticket_count": 20,
         "random_probability": "2182867581995283297921026246340981048986874288642371371283693931041927897015749531824572803655305712800/2376504446056473461502282594725188295816612234046415735649034503584342249979818425431086783780900273201",
         "random_value": 0.9185203022100348,
-        "best_known_probability": "10964293/11042724",
-        "best_known_value": 0.9928974952194767,
-        "best_known_source": "search-r3",
-        "structural_gain_value": 0.07437719300944186,
+        "best_known_probability": "3132727/3155064",
+        "best_known_value": 0.9929202703970506,
+        "best_known_source": "search-pws2",
+        "structural_gain_value": 0.0743999681870158,
         "ceiling_probability": null,
         "ceiling_value": null,
         "ceiling_kind": null,
@@ -23232,6 +23232,17 @@
             "main_numbers": [
               3,
               4,
+              5,
+              16,
+              18,
+              38
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              3,
+              4,
               10,
               20,
               32,
@@ -23242,46 +23253,24 @@
           {
             "main_numbers": [
               3,
-              10,
-              16,
-              17,
+              4,
               23,
-              30
+              29,
+              31,
+              37
             ],
             "special_number": 1
           },
           {
             "main_numbers": [
-              3,
-              14,
-              19,
-              20,
-              35,
-              36
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              4,
               5,
-              8,
-              15,
-              23,
-              34
-            ],
-            "special_number": 2
-          },
-          {
-            "main_numbers": [
-              4,
-              18,
-              26,
+              14,
+              20,
               27,
-              31,
+              32,
               36
             ],
-            "special_number": 7
+            "special_number": 1
           },
           {
             "main_numbers": [
@@ -23293,17 +23282,6 @@
               37
             ],
             "special_number": 3
-          },
-          {
-            "main_numbers": [
-              5,
-              20,
-              24,
-              32,
-              34,
-              37
-            ],
-            "special_number": 1
           },
           {
             "main_numbers": [
@@ -23320,19 +23298,74 @@
             "main_numbers": [
               8,
               14,
+              17,
+              18,
+              30,
+              31
+            ],
+            "special_number": 7
+          },
+          {
+            "main_numbers": [
+              8,
               15,
+              24,
               26,
-              29,
+              30,
               35
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              8,
+              17,
+              18,
+              26,
+              27,
+              29
+            ],
+            "special_number": 2
+          },
+          {
+            "main_numbers": [
+              9,
+              10,
+              17,
+              19,
+              32,
+              37
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              9,
+              14,
+              15,
+              31,
+              35,
+              38
+            ],
+            "special_number": 2
+          },
+          {
+            "main_numbers": [
+              9,
+              17,
+              18,
+              24,
+              30,
+              38
             ],
             "special_number": 1
           },
           {
             "main_numbers": [
-              8,
-              14,
-              17,
-              30,
+              9,
+              24,
+              27,
+              29,
               35,
               38
             ],
@@ -23340,56 +23373,23 @@
           },
           {
             "main_numbers": [
-              8,
-              17,
-              24,
-              26,
-              29,
-              31
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              9,
               10,
+              15,
               16,
               19,
-              29,
-              32
+              26,
+              34
             ],
             "special_number": 7
           },
           {
             "main_numbers": [
-              9,
-              14,
+              20,
+              23,
               24,
-              27,
-              31,
-              35
-            ],
-            "special_number": 2
-          },
-          {
-            "main_numbers": [
-              9,
-              15,
-              18,
-              27,
               30,
-              38
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              17,
-              18,
-              26,
-              29,
-              37,
-              38
+              34,
+              36
             ],
             "special_number": 2
           }

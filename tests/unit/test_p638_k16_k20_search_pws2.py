@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+from lottolab.application.other_lottery_layout_search import BestKnown, PowerTicket
+from lottolab.application.power_lotto_exact import exact_power_success
+from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
+from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 from lottolab.research import p638_fast_exact_eval as pwf
 from lottolab.research import p638_k16_k20_search_pws2 as pws2
-from lottolab.research.p638_k10_k20_anneal_search_r3 import exact_losing_outcomes
+from lottolab.research.p638_k10_k20_anneal_search_r3 import exact_losing_outcomes, layout_digest
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler (cc)")
 
@@ -42,3 +50,19 @@ def test_fast_tables_match_full_enumeration_k16_k20(tmp_path: Path) -> None:
 
 def test_recorded_results_check() -> None:
     assert pws2.check_results() == []
+
+
+def test_catalog_matches_improved_rows_and_stays_monotone() -> None:
+    data = cast(dict[str, Any], json.loads(pws2.RESULT_PATH.read_text(encoding="utf-8")))
+    improved = {int(r["K"]): r for r in data["results"] if r["status"] == "IMPROVED"}
+    assert set(POWER_LAYOUTS_R5) == set(improved) == set(data["improved_k"])
+    for k, (tickets, prob) in POWER_LAYOUTS_R5.items():
+        row = improved[k]
+        assert layout_digest(tickets) == row["layout_sha256"]
+        assert prob == Fraction(row["new_probability"]) == exact_power_success(tickets)
+        assert row["exact_counts"]["fast_tables"] == row["exact_counts"]["python_bitset"]
+        assert row["exact_counts"]["helper_direct"] == row["exact_counts"]["python_bitset"]
+        best = current_best_power(k)
+        assert best is not None and best.tickets == tickets and best.source == "search-pws2"
+    probs = [cast(BestKnown[PowerTicket], current_best_power(k)).probability for k in range(1, 21)]
+    assert all(a < b for a, b in pairwise(probs))

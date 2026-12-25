@@ -148,11 +148,15 @@ def _mmd_squared(left: Sequence[Vector3], right: Sequence[Vector3]) -> float:
     return max(value, 0.0)
 
 
-def _wasserstein_distance(states: Sequence[Vector3]) -> float:
+def _wasserstein_distance(states: Sequence[Success3]) -> float:
     reference = states[-100:-20]
     recent = states[-20:]
-    projected_reference = tuple((*row, sum(row) / 3.0) for row in reference)
-    projected_recent = tuple((*row, sum(row) / 3.0) for row in recent)
+    projected_reference = tuple(
+        (*tuple(float(value) for value in row), sum(row) / 3.0) for row in reference
+    )
+    projected_recent = tuple(
+        (*tuple(float(value) for value in row), sum(row) / 3.0) for row in recent
+    )
     axis_distances: list[float] = []
     for axis in range(4):
         left = sorted(row[axis] for row in projected_reference)
@@ -280,7 +284,10 @@ def _advance_state(
         ))
     eh12_distances = state.eh12_distances
     if method == "eh12" and target_index >= 100:
-        eh12_distances = (*eh12_distances, _wasserstein_distance(state.values[:target_index]))
+        eh12_distances = (
+            *eh12_distances,
+            _wasserstein_distance(state.successes[:target_index]),
+        )
 
     nvar_count = state.nvar_count
     nvar_sum_x = state.nvar_sum_x
@@ -487,7 +494,7 @@ def _mmd_donor(state: _GateState, target_index: int) -> int:
 def _wasserstein_donor(state: _GateState, target_index: int) -> int:
     if target_index < 100:
         return 0
-    distance = _wasserstein_distance(state.values[:target_index])
+    distance = _wasserstein_distance(state.successes[:target_index])
     calibration = state.eh12_distances[-100:]
     if len(calibration) < 40 or distance <= _nearest_rank_p90(calibration):
         return 0

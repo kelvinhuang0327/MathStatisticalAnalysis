@@ -9,6 +9,7 @@ import sqlite3
 from typing import cast
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.legacy_history_native_portfolios import LegacyHistoryDraw
 from lottolab.application.legacy_source_native_portfolios_wave17 import (
@@ -45,7 +46,6 @@ from lottolab.strategies.adapters.biglotto_smart_multi_bet import (
     _target_after_causal_cutoff,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__smart_multi_bet__613c62c1f192"

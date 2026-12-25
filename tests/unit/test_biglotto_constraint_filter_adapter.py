@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.legacy_history_native_portfolios import LegacyHistoryDraw
 from lottolab.application.legacy_history_native_portfolios_wave2 import (
@@ -37,7 +38,6 @@ from lottolab.strategies.adapters.biglotto_constraint_filter import (
     _target_after_causal_cutoff,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__constraint_filter_predictor__3a85b3995002"

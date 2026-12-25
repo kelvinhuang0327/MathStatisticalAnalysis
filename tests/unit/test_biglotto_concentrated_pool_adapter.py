@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.legacy_history_native_portfolios import LegacyHistoryDraw
 from lottolab.application.legacy_history_native_portfolios_wave2 import (
@@ -33,7 +34,6 @@ from lottolab.strategies.adapters.biglotto_concentrated_pool import (
     BigLottoConcentratedPoolPredictorAdapter,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__concentrated_pool_predictor__a03b90705749"

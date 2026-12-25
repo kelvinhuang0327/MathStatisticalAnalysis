@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Sequence
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 import lottolab.strategies.adapters.biglotto_quad_strike as quad_module
 from lottolab.application.use_cases.generate_bet import (
@@ -38,7 +39,6 @@ from lottolab.strategies.adapters.biglotto_quad_strike import (
     BigLottoQuadStrikeAdapter,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__predict_biglotto_quad_strike__e202e664208f"

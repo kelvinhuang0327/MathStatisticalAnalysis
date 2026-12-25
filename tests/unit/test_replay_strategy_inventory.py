@@ -34,8 +34,8 @@ from lottolab.application.other_lottery_layout_replay import (
     t539_layout_bindings,
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
-from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
 from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (

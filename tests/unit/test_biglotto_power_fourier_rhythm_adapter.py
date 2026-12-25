@@ -9,6 +9,7 @@ import math
 import random
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 import lottolab.strategies.adapters.biglotto_power_fourier_rhythm as fourier_module
 from lottolab.application.use_cases.generate_bet import (
@@ -32,7 +33,6 @@ from lottolab.strategies.adapters.biglotto_power_fourier_rhythm import (
     BigLottoPowerFourierRhythmAdapter,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__power_fourier_rhythm__cb75e72e4c94"

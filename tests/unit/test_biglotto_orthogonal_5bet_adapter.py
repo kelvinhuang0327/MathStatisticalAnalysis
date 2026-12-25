@@ -16,6 +16,7 @@ import cmath
 import math
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 import lottolab.strategies.adapters.biglotto_orthogonal_5bet as orthogonal_module
 from lottolab.application.legacy_source_grid_native_portfolios_wave46 import (
@@ -46,7 +47,6 @@ from lottolab.strategies.adapters.biglotto_orthogonal_5bet import (
     BigLottoOrthogonal5BetAdapter,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e"

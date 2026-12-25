@@ -311,7 +311,9 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
 <style scoped>
 label { display: inline-flex; gap: .4rem; margin: .5rem 1rem .5rem 0; }
 .table-wrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+table { border-collapse: collapse; width: 100%; min-width: 1800px; font-size: .85rem; }
 th, td { border-bottom: 1px solid #ccd3dd; padding: .5rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th:nth-child(2), td:nth-child(2) { min-width: 210px; }
+th:nth-child(7), td:nth-child(7) { min-width: 230px; }
 .luck-line-row td { background: #f4f7fb; color: #25324a; font-weight: 500; }
 </style>

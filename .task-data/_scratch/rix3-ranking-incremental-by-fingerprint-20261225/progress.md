@@ -9,3 +9,4 @@
 K5 在 d9ab35bd 後重驗仍為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003；W import 與 diff --check 通過。Power 基準尚在 FIFO。
 Power 唯讀基準排隊滿 30 分鐘，heavy_submit 仍回報 queued；同一 job 的 wait/status/logs 持續監看，沒有開始基準讀取。
 Power job 於 2026-12-25 13:59:40 UTC 取得 slot；目前跑 `POWER_LOTTO/FULL` 的無摘要正式庫 clone 快照，仍等待完成輸出。
+Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.73；精確期望快取 ACTIVE。heavy job 正建立 Power FULL 摘要。

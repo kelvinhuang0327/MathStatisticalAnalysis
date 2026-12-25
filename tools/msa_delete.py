@@ -2713,9 +2713,12 @@ def _merge_pending_guard(
         return digest
 
     stage_records: dict[Path, tuple[Path, str]] = {}
+    use_marker_cache = hash_cache is not None and (
+        audit_path.parent / "superseded_verified.json"
+    ).is_file()
     for marker in markers:
         stage_db, stage_sha256, marker_error = _load_merge_pending_stage(
-            marker, hash_file=cached_marker_hash if hash_cache is not None else None
+            marker, hash_file=cached_marker_hash if use_marker_cache else None
         )
         if marker_error or stage_db is None or stage_sha256 is None:
             return f"含待合併暫存庫：{marker}", None

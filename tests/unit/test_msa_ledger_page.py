@@ -1339,7 +1339,9 @@ def test_no_gh_uses_prior_pr_snapshot_and_page_updates_in_place(tmp_path: Path) 
     )
     assert changed
     page = (ledger_dir / "README.md").read_text(encoding="utf-8")
-    assert "最近刷新失敗；舊快照保留。待刷新（超過 20 小時）" in page  # noqa: RUF001
+    assert "GitHub PR=沿用快照" in page
+    assert "回收盤點=查不到（需要重新盤點）" in page  # noqa: RUF001
+    assert "最近刷新失敗；舊快照保留。" not in page  # noqa: RUF001
     assert "沿用快照" in page
     assert "#7" in page
     assert sorted(path.name for path in ledger_dir.iterdir()) == ["README.md", "state.json"]
@@ -1535,10 +1537,12 @@ def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(
     page = (ledger_dir / "README.md").read_text(encoding="utf-8")
     cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "最近刷新失敗；舊快照保留。待刷新（超過 20 小時）" in page  # noqa: RUF001
     assert "回收盤點更新失敗，暫停列出候選與預覽指令。" in cleanable_section  # noqa: RUF001
     assert "查不到；不判定可清。" in cleanable_section  # noqa: RUF001
     assert str(candidate) not in cleanable_section
     assert "--execute" not in cleanable_section
+    assert state["cleanup"] == cleanup
     assert state["refresh_failed"] is True
     assert state["plan_issue"] == ""
 

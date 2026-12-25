@@ -64,6 +64,7 @@ def test_big_lotto_api_returns_each_new_bound_without_changing_table_rows() -> N
     big_lotto = cast(
         dict[str, Any], api.get(table_path, params={"lottery": "BIG_LOTTO"}).json()
     )
+    # Big Lotto's decision table already includes extended counts through 54.
     assert [row["ticket_count"] for row in big_lotto["rows"]] == list(range(1, 55))
     for lottery in ("DAILY_539", "POWER_LOTTO"):
         other = cast(

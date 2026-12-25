@@ -11,8 +11,14 @@ from lottolab.application.historical_replay_adapters import (
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
+from lottolab.application.use_cases.historical_replay_controller import HistoricalReplayController
 from lottolab.domain.draws import LotteryType
-from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.domain.historical_replay import (
+    HistoricalReplayMode,
+    HistoricalReplayRequest,
+    ReplayDraw,
+    ReplaySourceSnapshot,
+)
 from lottolab.strategies.adapters.base import CausalDrawRow
 from lottolab.strategies.adapters.biglotto_v6_source_parity import (
     BigLottoDiversifiedEnsembleV6SourceParityAdapter,
@@ -71,6 +77,56 @@ def test_target_result_does_not_change_the_pre_draw_portfolio() -> None:
     assert adapter.generate(binding.strategy, history, first) == adapter.generate(
         binding.strategy, history, second
     )
+
+
+def test_changing_later_draws_does_not_change_an_earlier_replay() -> None:
+    history = tuple(
+        ReplayDraw(
+            LotteryType.BIG_LOTTO,
+            row.draw,
+            date.fromisoformat(row.date),
+            row.numbers,
+            49,
+        )
+        for row in _history()
+    )
+    next_date = history[-1].draw_date + timedelta(days=1)
+    original = tuple(
+        ReplayDraw(
+            LotteryType.BIG_LOTTO,
+            str(141 + index),
+            next_date + timedelta(days=index),
+            (1, 2, 3, 4, 5, 6),
+            7,
+        )
+        for index in range(3)
+    )
+    modified = tuple(
+        ReplayDraw(
+            LotteryType.BIG_LOTTO,
+            draw.draw_number,
+            draw.draw_date,
+            (40, 41, 42, 43, 44, 45),
+            46,
+        )
+        for draw in original
+    )
+    binding = binding_from_implementation(BigLottoDiversifiedEnsembleV6SourceParityAdapter())
+    controller = HistoricalReplayController(BigLottoReplayAdapter((binding,)))
+
+    def replay(draws: tuple[ReplayDraw, ...]) -> tuple[tuple[int, ...], ...]:
+        result = controller.execute(
+            HistoricalReplayRequest(
+                lottery_type=LotteryType.BIG_LOTTO,
+                mode=HistoricalReplayMode.INCREMENTAL_REFRESH,
+                source=ReplaySourceSnapshot(LotteryType.BIG_LOTTO, history, draws),
+                strategies=(binding.strategy,),
+            )
+        )
+        target = next(record for record in result.records if record.target.draw_number == "141")
+        return tuple(ticket.main_numbers for ticket in target.tickets)
+
+    assert replay(original) == replay(modified)
 
 
 def test_successor_has_replay_and_parameter_source_registration() -> None:

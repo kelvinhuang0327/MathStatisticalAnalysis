@@ -56,6 +56,8 @@
 {"fingerprint":"390d0f3908ac7bab2f8fc501a36dfa6c63b926764717bf8986eed6146c7f6ee2","lottery_type":"BIG_LOTTO","strategy_id":"biglotto_zone_split_3bet_bet2_layout","strategy_version":"v0.1+layout_v1"}
 {"fingerprint":"a2465c55fc2941ea220128f7ea4bb9328255ef0149bff39b7832fc6594135dc7","lottery_type":"BIG_LOTTO","strategy_id":"biglotto_zone_split_3bet_bet3","strategy_version":"v0.1"}
 {"fingerprint":"581760ff40967a8296752ad564e9bd15900d0167f094d108fa98b6a2135ac5bb","lottery_type":"BIG_LOTTO","strategy_id":"biglotto_zone_split_3bet_bet3_layout","strategy_version":"v0.1+layout_v1"}
+{"fingerprint":"9686d69070a96f8b17f91bb1770bb8120bffcf6222595f880f98786509ac6be8","lottery_type":"BIG_LOTTO","strategy_id":"cat2_k1_fake_probe","strategy_version":"v1.0"}
+{"fingerprint":"f37ea184559c6d93e474307b8d19513d42fcf203a7302f06886c9a88ce78a1c4","lottery_type":"BIG_LOTTO","strategy_id":"cat2_k1_fake_probe_layout","strategy_version":"v1.0+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"cold_complement_biglotto","strategy_version":null}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"coldpool15_biglotto","strategy_version":null}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"evolution_h12_k30_geometry_completion","strategy_version":"v0.1"}

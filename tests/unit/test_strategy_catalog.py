@@ -335,6 +335,7 @@ def test_catalog_preserves_approved_strategy_append_order() -> None:
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
         "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        "cat2_k1_fake_probe",
     ]
     online_ids = {
         descriptor.strategy_id

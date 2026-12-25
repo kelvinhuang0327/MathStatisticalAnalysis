@@ -4006,6 +4006,17 @@ _PRODUCTION_DESCRIPTORS = (
         minimum_native_ticket_count=6,
         maximum_native_ticket_count=8,
     ),
+    StrategyDescriptor(
+        strategy_id="cat2_k1_fake_probe",
+        strategy_name="CAT2 K1 fake probe",
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path="lottolab.strategies.adapters.cat2_k1_probe:Cat2K1ProbeAdapter",
+        min_history=1,
+        provenance=("temporary_CAT2_K1_probe",),
+    ),
 )
 
 

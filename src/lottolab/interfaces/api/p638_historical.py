@@ -176,10 +176,14 @@ class P638DrawPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: P638DrawPage) -> P638DrawPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[P638DrawView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -275,10 +279,14 @@ class P638StrategyPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: P638StrategyPage) -> P638StrategyPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[P638StrategyView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -399,10 +407,14 @@ class P638ReplayPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: P638ReplayPage) -> P638ReplayPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[P638ReplayView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -428,10 +440,14 @@ class P638MetricsResponse(BaseModel):
     first_draw_date: str | None
     last_draw_number: str | None
     last_draw_date: str | None
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_metrics(cls, value: P638StrategyMetrics) -> P638MetricsResponse:
         return cls(
+            selection_end_draw_id=value.selection_end_draw_id,
+            hidden_draw_count=value.hidden_draw_count,
             run_id=value.run_id,
             strategy_id=value.strategy_id,
             target_count=value.target_count,
@@ -520,10 +536,14 @@ class P638RankingPageResponse(BaseModel):
         "Historical winning rank describes past replay only and does not "
         "guarantee future winning."
     )
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: P638RankingPage) -> P638RankingPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[P638RankingView.from_record(item) for item in page.items],
         )
@@ -539,10 +559,14 @@ class P638CurrentRankingPageResponse(BaseModel):
         "Historical winning rank describes past replay only and does not "
         "guarantee future winning."
     )
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: P638CurrentRankingPage) -> P638CurrentRankingPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             strategy_set_fingerprint=page.strategy_set_fingerprint,
             items=[P638RankingView.from_record(item) for item in page.items],

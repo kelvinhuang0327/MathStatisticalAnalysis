@@ -407,12 +407,13 @@ def test_wait_rechecks_reservations_added_during_scan(
         now: dt.datetime,
         root: Path,
         wake_time: dt.datetime | None = None,
+        snapshot: lease.GuardSnapshot | None = None,
     ) -> list[tuple[lease.Lease, lease.LeaseParticipation]]:
         nonlocal scans
         scans += 1
         if scans == 2:
             write_lease(root, "arrived-during-scan", 1)
-        return original_states(leases, now, root, wake_time)
+        return original_states(leases, now, root, wake_time, snapshot)
 
     monkeypatch.setattr(lease, "_lease_states", add_lease_during_scan)
     monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0)
@@ -692,6 +693,7 @@ def test_two_waiters_racing_acquire_preserve_fifo_and_capacity(
         now: dt.datetime,
         root: Path,
         wake_time: dt.datetime | None = None,
+        snapshot: lease.GuardSnapshot | None = None,
     ) -> list[tuple[lease.Lease, lease.LeaseParticipation]]:
         nonlocal calls
         with calls_lock:
@@ -699,7 +701,7 @@ def test_two_waiters_racing_acquire_preserve_fifo_and_capacity(
             should_wait = calls <= 3
         if should_wait:
             barrier.wait(timeout=5)
-        return original_states(leases, now, root, wake_time)
+        return original_states(leases, now, root, wake_time, snapshot)
 
     monkeypatch.setattr(lease, "_lease_states", synchronized_states)
     results: dict[str, int] = {}

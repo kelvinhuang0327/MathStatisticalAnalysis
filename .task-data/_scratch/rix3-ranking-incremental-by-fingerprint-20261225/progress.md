@@ -10,3 +10,4 @@ K5 在 d9ab35bd 後重驗仍為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7db
 Power 唯讀基準排隊滿 30 分鐘，heavy_submit 仍回報 queued；同一 job 的 wait/status/logs 持續監看，沒有開始基準讀取。
 Power job 於 2026-12-25 13:59:40 UTC 取得 slot；目前跑 `POWER_LOTTO/FULL` 的無摘要正式庫 clone 快照，仍等待完成輸出。
 Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.73；精確期望快取 ACTIVE。heavy job 正建立 Power FULL 摘要。
+因初版完整指紋掃描已跑 18 分鐘仍未完成，於 2026-12-25 14:28:27 UTC 停止本任務自己的 summary job；Power FULL 無摘要基準保留一次結果，SHA-256 162598b20d50aded8ec7dcca71cd77db74edbd138b20cb4187498576a30c9e7c、5,024,366 bytes、wall 311.953s、CPU 59.703s。接著依 R 參考改 rowid/無序指紋再續跑。

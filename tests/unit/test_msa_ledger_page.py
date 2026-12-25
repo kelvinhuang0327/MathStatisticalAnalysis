@@ -377,6 +377,88 @@ def test_cleanable_list_uses_reclaim_plan_items_only(
     assert str(large_path) in page
 
 
+def test_cleanable_list_reports_candidates_omitted_after_twenty_items(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    statuses = {
+        name: {"status": "available", "reason": None, "item_count": 25}
+        for name in ledger.LIST_CATEGORIES
+    }
+    items = [
+        {
+            "path": f"/scratch/candidate-{index:02d}",
+            "reason": "fixture candidate",
+            "logical_bytes": 10,
+        }
+        for index in range(25)
+    ]
+    cleanup: dict[str, object] = {
+        "owner_list_status": statuses,
+        "groups": {"clear": {"count": 25, "items": items}},
+    }
+
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now.isoformat(),
+        pr_stale=False,
+        cleanup=cleanup,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / ".task-data/_scratch/ledger",
+        resources=[],
+        plan_issue="",
+    )
+
+    cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
+    assert "candidate-00" in cleanable_section
+    assert "candidate-19" in cleanable_section
+    assert "candidate-20" not in cleanable_section
+    assert "另有 5 筆" in cleanable_section
+
+
+def test_untrusted_plan_hides_cached_cleanable_items_and_preview_commands(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    candidate = tmp_path / ".task-data/_scratch/plan-candidate"
+    candidate.mkdir(parents=True)
+    os.utime(candidate, (now.timestamp() - 60, now.timestamp() - 60))
+    _scratch, _directory, _plan, cleanup = _write_inventory(
+        tmp_path, now, [_inventory_item(candidate, "SCRATCH_DELETE_NOW")]
+    )
+
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now.isoformat(),
+        pr_stale=False,
+        cleanup=cleanup,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / ".task-data/_scratch/ledger",
+        resources=[],
+        plan_issue="盤點已過期",
+    )
+
+    cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
+    assert "盤點已過期，暫停列出候選與預覽指令。" in cleanable_section  # noqa: RUF001
+    assert "查不到；不判定可清。" in cleanable_section  # noqa: RUF001
+    assert str(candidate) not in cleanable_section
+    assert "--execute" not in cleanable_section
+    assert "可列 1 項" not in cleanable_section
+    assert "0 筆。" not in cleanable_section
+
+
 def test_modified_path_and_changed_worktree_head_are_not_listed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1386,6 +1468,55 @@ def test_auto_refreshes_cleanup_after_twenty_hours_and_then_reuses_snapshot(
     assert calls == [now]
     run(now + timedelta(minutes=1))
     assert calls == [now]
+
+
+def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "project"
+    scratch = repo / ".task-data" / "_scratch"
+    repo.mkdir()
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    observed = now - timedelta(hours=21)
+    candidate = scratch / "old-candidate"
+    candidate.mkdir(parents=True)
+    os.utime(candidate, (observed.timestamp() - 60, observed.timestamp() - 60))
+    _scratch, _directory, _plan, cleanup = _write_inventory(
+        repo, observed, [_inventory_item(candidate, "SCRATCH_DELETE_NOW")]
+    )
+    ledger_dir = scratch / "ledger"
+    ledger_dir.mkdir()
+    state_path = ledger_dir / "state.json"
+    state_path.write_text(json.dumps({"cleanup": cleanup}), encoding="utf-8")
+    monkeypatch.setattr(ledger, "_main_lag", _zero_main_lag)
+
+    def failed_refresh(_at: datetime) -> dict[str, object]:
+        raise RuntimeError("synthetic refresh failure")
+
+    def empty_prs(_repo: Path) -> tuple[list[dict[str, object]], None]:
+        return [], None
+
+    ledger.update_page(
+        repo_root=repo,
+        scratch_root=scratch,
+        ledger_dir=ledger_dir,
+        now=now,
+        pr_fetcher=empty_prs,
+        free_bytes_reader=lambda _path: 20 * ledger.GIB,
+        cleanup_refresh=failed_refresh,
+        auto=True,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
+    )
+
+    page = (ledger_dir / "README.md").read_text(encoding="utf-8")
+    cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "回收盤點更新失敗，暫停列出候選與預覽指令。" in cleanable_section  # noqa: RUF001
+    assert "查不到；不判定可清。" in cleanable_section  # noqa: RUF001
+    assert str(candidate) not in cleanable_section
+    assert "--execute" not in cleanable_section
+    assert state["refresh_failed"] is True
+    assert state["plan_issue"] == ""
 
 
 def test_page_stays_under_line_limit_and_reports_omitted_chains(tmp_path: Path) -> None:

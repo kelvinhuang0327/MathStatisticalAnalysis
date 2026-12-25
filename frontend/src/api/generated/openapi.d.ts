@@ -2265,6 +2265,8 @@ export interface paths {
               "limit"?: number
               "cursor"?: string | null
               "run_id"?: string | null
+              "strategy_id"?: string | null
+              "strategy_version"?: string | null
             }
           }
           responses: {
@@ -4392,6 +4394,8 @@ export interface components {
           "fair_delta": number | null
           "observed_minus_fair": number | null
           "rows": Array<components['schemas']["K3ComparisonRowView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "K3ComparisonRowView": {
           "target_draw_number": string
@@ -4496,6 +4500,8 @@ export interface components {
           "strategy_set_fingerprint": string
           "status": string
           "draw_count": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
           "event": string
           "evidence_status": string
           "research_only": boolean
@@ -4560,12 +4566,20 @@ export interface components {
           "bh_significant": number
           "best": components['schemas']["OfficialRankingBestTested"] | null
         }
+    "OfficialRankingParameterSourceSummary": {
+          "items_total": number
+          "counts_by_category": Record<string, number>
+          "counts_by_lookahead_status": Record<string, number>
+          "registry_status": "READY" | "FALLBACK"
+          "failure_reason": string | null
+        }
     "OfficialRankingResponse": {
           "lottery_type": components['schemas']["LotteryType"]
           "window": "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
           "baseline_policy": string
           "items": Array<components['schemas']["OfficialRankingRow"]>
           "eligibility_summary": components['schemas']["OfficialRankingEligibilitySummary"]
+          "parameter_source_summary": components['schemas']["OfficialRankingParameterSourceSummary"]
           "excluded_items"?: Array<components['schemas']["OfficialRankingRow"]> | null
           "run_diagnostics"?: Array<components['schemas']["OfficialRankingRunDiagnostic"]>
           "family_verdict"?: components['schemas']["OfficialRankingFamilyVerdict"] | null
@@ -4575,6 +4589,11 @@ export interface components {
           "strategy_name": string
           "registered": boolean
           "strategy_version": string
+          "parameter_source_category": "RULES_OR_MATH" | "BACKTEST_SELECTED" | "PORTED_ONLY" | "SOURCE_UNKNOWN" | "PENDING_AUDIT"
+          "parameter_lookahead_status": "CONFIRMED_NO_FUTURE" | "CONFIRMED_FUTURE" | "UNDETERMINED" | "NOT_AUDITED"
+          "parameter_source_text": string
+          "parameter_source_reason": string | null
+          "parameter_source_group_id": string | null
           "execution_version": string
           "dataset_identity": string
           "run_id": string
@@ -4639,6 +4658,8 @@ export interface components {
           "strategy_set_fingerprint": string
           "items": Array<components['schemas']["P638RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638DrawPageResponse": {
           "run_id": string
@@ -4646,6 +4667,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638DrawView": {
           "draw_number": string
@@ -4672,6 +4695,8 @@ export interface components {
           "first_draw_date": string | null
           "last_draw_number": string | null
           "last_draw_date": string | null
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638PrizeTierCountView": {
           "prize_tier": string
@@ -4681,6 +4706,8 @@ export interface components {
           "run_id": string
           "items": Array<components['schemas']["P638RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638RankingView": {
           "run_id": string
@@ -4708,6 +4735,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638ReplayView": {
           "target_id": string
@@ -4773,6 +4802,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "P638StrategyView": {
           "strategy_snapshot_id": string
@@ -4850,6 +4881,8 @@ export interface components {
           "complete_coverage_percent": number
           "missing_strategy_ids": Array<string>
           "run_id": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillErrorResponse": {
           "error_code": string
@@ -4924,6 +4957,8 @@ export interface components {
           "total_count": number
           "items": Array<components['schemas']["ReplayBackfillPredictionItemView"]>
           "next_cursor": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayBackfillResearchPortfolioDuplicateGroupView": {
           "main_numbers": Array<number>
@@ -4950,6 +4985,16 @@ export interface components {
           "source_hash"?: string | null
           "artifact_only"?: boolean | null
         }
+    "ReplayBackfillStrategyHistoryCountsResponse": {
+          "run_id": string
+          "lottery_type": components['schemas']["LotteryType"]
+          "strategy_id": string
+          "strategy_version": string
+          "evaluated_target_count": number
+          "persisted_cell_count": number
+          "saved_ticket_count": number
+          "execution_status_counts": Record<string, number>
+        }
     "ReplayBackfillStrategyItemView": {
           "strategy_id": string
           "strategy_version": string | null
@@ -4959,7 +5004,7 @@ export interface components {
           "data_status": string
           "source_kind": string
           "executable": boolean
-          "available_target_count": number
+          "available_target_count"?: number | null
           "earliest_target_draw_number"?: string | null
           "latest_target_draw_number"?: string | null
           "native_ticket_count"?: number | null
@@ -4981,12 +5026,15 @@ export interface components {
           "history_scope"?: string | null
           "history_source_identity_status"?: string | null
           "history_counts"?: components['schemas']["ReplayBackfillHistoryCountsView"] | null
+          "default_run_id"?: string | null
+          "default_run_rule"?: string | null
         }
     "ReplayBackfillStrategyPageResponse": {
           "items": Array<components['schemas']["ReplayBackfillStrategyItemView"]>
           "total_count": number
           "history_scope"?: components['schemas']["ReplayBackfillHistoryScopeView"] | null
           "next_cursor": string | null
+          "strategy_history_counts"?: components['schemas']["ReplayBackfillStrategyHistoryCountsResponse"] | null
         }
     "ReplayBackfillStrategyRunItemResponse": {
           "run_id": string
@@ -5096,6 +5144,8 @@ export interface components {
           "metric_id": string
           "unrelated_cells": number
           "groups": Array<components['schemas']["ReplayMainThreeAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReplayOverallAggregateResponse": {
           "run_payload_sha256": string
@@ -5327,6 +5377,8 @@ export interface components {
           "strategy_id": string
           "metric_id": string
           "groups": Array<components['schemas']["ReplayUniformEightAggregateView"]>
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
         }
     "ReproductionStatus": "BACKTESTED" | "CLOSED_UNEXECUTABLE" | "DUPLICATE_ALIAS" | "OWNER_DECISION_REQUIRED"
     "RequestValidationIssueView": {
@@ -5497,6 +5549,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539DrawView": {
           "draw_id": string
@@ -5518,6 +5572,8 @@ export interface components {
           "prize_tier_counts": Array<components['schemas']["T539PrizeTierCountView"]>
           "first_target_draw_date": string | null
           "last_target_draw_date": string | null
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539PrizeTierCountView": {
           "prize_tier": string
@@ -5527,6 +5583,8 @@ export interface components {
           "run_id": string
           "items": Array<components['schemas']["T539RankingView"]>
           "disclaimer"?: string
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539RankingView": {
           "run_id": string
@@ -5553,6 +5611,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539ReplayView": {
           "target_id": string
@@ -5603,6 +5663,8 @@ export interface components {
           "total_count": number
           "limit": number
           "offset": number
+          "selection_end_draw_id": string
+          "hidden_draw_count": number
         }
     "T539StrategyView": {
           "run_id": string

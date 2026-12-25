@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lottolab.application.historical_success_random_baseline import (
@@ -15,6 +18,7 @@ from lottolab.application.historical_success_random_baseline import (
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowSource,
+    MultiWindowSuccessResultsUnavailableError,
     StrategySource,
     TargetOutcome,
     WindowKind,
@@ -22,6 +26,9 @@ from lottolab.application.multiwindow_success_windows import (
     analyze_multiwindow_success_windows,
     exact_binomial_upper_tail,
     source_with_default_null_contract,
+)
+from lottolab.infrastructure.persistence.multiwindow_success_windows_repositories import (
+    SQLiteMultiWindowSuccessSourceReader,
 )
 from lottolab.interfaces.api.app import create_app
 
@@ -61,7 +68,7 @@ def _source(
         min_history=0,
         observations=observations,
     )
-    return source_with_default_null_contract(
+    source = source_with_default_null_contract(
         lottery_type=lottery_type,
         run_id="TEST_RUN",
         schema_version="test-schema",
@@ -73,6 +80,8 @@ def _source(
         strategies=(strategy,),
         source_authority="TEST_READ_ONLY_SOURCE",
     )
+    selection_end = "115000102" if lottery_type == "DAILY_539" else "114000065"
+    return replace(source, selection_end_draw_id=selection_end)
 
 
 def test_null_oracles_match_exact_game_combinatorics() -> None:
@@ -182,3 +191,14 @@ def test_openapi_declares_both_success_window_paths_without_calling_factories() 
     paths = app.openapi()["paths"]
     assert "/api/v1/t539-historical/runs/{run_id}/success-windows" in paths
     assert "/api/v1/p638-historical/current-runs/{run_id}/success-windows" in paths
+
+
+def test_reader_fails_closed_when_selection_boundary_is_missing(tmp_path: Path) -> None:
+    reader = SQLiteMultiWindowSuccessSourceReader(
+        tmp_path / "unused.sqlite",
+        "DAILY_539",
+        selection_ends_path=tmp_path / "missing-boundaries.json",
+    )
+
+    with pytest.raises(MultiWindowSuccessResultsUnavailableError):
+        reader.load_source("TEST_RUN")

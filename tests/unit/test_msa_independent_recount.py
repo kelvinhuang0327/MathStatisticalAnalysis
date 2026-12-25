@@ -339,7 +339,7 @@ def test_post_boundary_database_cell_is_rejected_without_reading_draw_numbers(
     )
 
 
-def test_recount_module_imports_only_standard_library(tmp_path: Path) -> None:
+def test_recount_module_imports_only_version_guard_from_project(tmp_path: Path) -> None:
     source = Path(recount.__file__ or "")
     tree = ast.parse(source.read_text(encoding="utf-8"))
     top_level = {
@@ -353,7 +353,8 @@ def test_recount_module_imports_only_standard_library(tmp_path: Path) -> None:
         if isinstance(node, ast.ImportFrom) and node.module
     )
     assert "lottolab" not in top_level
-    assert top_level <= set(__import__("sys").stdlib_module_names)
+    non_standard = top_level - set(__import__("sys").stdlib_module_names)
+    assert non_standard <= {"tools"}
 
 
 def test_existing_formal_database_path_is_refused(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import tools.backend_test_durations as shard_durations
@@ -252,6 +253,50 @@ def test_duration_summary_aggregates_measured_phases_and_limits_files() -> None:
     assert top["missing_phase_count"] == 0
     assert summary["other_observed_total_seconds"] == 2.0
     assert summary["observed_total_seconds"] == 9.75
+    assert summary["observed_file_totals"] == [
+        ["tests/unit/test_a.py", 7.75],
+        ["tests/unit/test_b.py", 2.0],
+    ]
+
+
+def test_ci_duration_reader_accepts_new_complete_file_totals_and_old_records(
+    tmp_path: Path,
+) -> None:
+    path = "tests/unit/test_many.py"
+    old_path = "tests/unit/test_old_top_file.py"
+    runs = [tmp_path / f"run-{run_id}.jsonl" for run_id in (901, 902, 903)]
+    for index, destination in enumerate(runs):
+        lines: list[str] = []
+        for shard in SHARD_IDS:
+            record: dict[str, object] = {
+                "schema_version": 1,
+                "shard": shard,
+                "pytest_exit_code": 0,
+                "complete": True,
+                "files": [
+                    {
+                        "test_file": old_path,
+                        "observed_total_seconds": 1.0 + index,
+                        "complete": True,
+                    }
+                ] if shard == "shard-2" else [],
+            }
+            if shard == "shard-1":
+                record["observed_file_totals"] = [[path, 10.0 + index]]
+            lines.append(
+                json.dumps(
+                    {"run_id": 901 + index, "shard": shard, "record": record},
+                    separators=(",", ":"),
+                )
+            )
+        destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    observed, run_ids, record_count = shard_planner.read_ci_duration_records(runs)
+
+    assert run_ids == [901, 902, 903]
+    assert record_count == 15
+    assert observed[path] == [10.0, 11.0, 12.0]
+    assert observed[old_path] == [1.0, 2.0, 3.0]
 
 
 def test_duration_summary_marks_missing_invalid_and_unknown_reports_incomplete() -> None:
@@ -296,6 +341,23 @@ def test_duration_summary_empty_and_tied_rows_are_deterministic() -> None:
     assert tied["complete"] is False
     assert tied["files"][0]["test_file"] == "tests/unit/test_a.py"
     assert tied["other_observed_total_seconds"] == 1.0
+
+
+def test_duration_summary_full_file_totals_stay_below_ci_log_line_limit() -> None:
+    events = [
+        shard_durations.TimingEvent(f"tests/unit/subdir/test_{index:03d}.py::test_one", "call", 1.0)
+        for index in range(300)
+    ]
+
+    summary = shard_durations.build_summary(events, shard="shard-1", exit_code=0)
+    line = "MSA_BACKEND_TEST_DURATION_JSON=" + json.dumps(
+        summary, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    )
+
+    assert len(line.encode("ascii")) < 64 * 1024
+    file_totals = summary["observed_file_totals"]
+    assert isinstance(file_totals, list)
+    assert len(cast(list[object], file_totals)) == 300
 
 
 def test_run_shard_preserves_environment_and_pytest_exit_code(

@@ -11,13 +11,14 @@
 ## 快速開始
 
 ```bash
-uv sync                        # 安裝依賴（Python 版本鎖定見 .python-version）
-uv run pytest                  # unit / contract / architecture 測試
-uv run ruff check .            # lint
-uv run pyright                 # 型別檢查（strict）
-LOTTOLAB_B649_GOALC_HEALTH_PATH="${LOTTOLAB_B649_GOALC_HEALTH_PATH-$(cd .. && pwd -P)/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/scheduler/health.json}" uv run uvicorn --factory lottolab.interfaces.api.app:create_app --reload   # API :8000
-cd frontend && npm install && npm run dev                                  # 前端
+uv sync --frozen               # 安裝已鎖定的 Python 依賴
+cd frontend && npm ci && cd .. # 安裝已鎖定的前端依賴
+uv run --no-sync lottolab local start
 ```
+
+日常開發只用 `lottolab local start` 啟動；它同時啟動 API 與前端，並由 `local_app.py` 載入
+`data/databases/database-locations.json` 登記的唯讀資料庫路徑。不要用通用 `app:create_app` 直接啟動，
+那個組態不會載入專案資料庫登記。
 
 ## 本機 Runtime Controller
 

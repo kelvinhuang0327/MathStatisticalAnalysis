@@ -176,7 +176,7 @@ def test_src2_rows_cite_evidence_and_respect_selection_end() -> None:
     original = [entry for entry, src2 in audited if src2["rule"] != "FOLLOWS_RELABELLED_PARENT"]
 
     assert len(original) == 429
-    assert sum(entry["category"] != "SOURCE_UNKNOWN" for entry in original) == 54
+    assert sum(entry["category"] != "SOURCE_UNKNOWN" for entry in original) == 68
     for entry, src2 in audited:
         if entry["category"] == "SOURCE_UNKNOWN":
             assert str(src2["missing"]).startswith("Missing: "), _key(entry)

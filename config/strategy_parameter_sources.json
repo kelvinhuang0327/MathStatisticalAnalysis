@@ -24,29 +24,29 @@
     "d_keyword_document_blobs_checked": 75
   },
   "category_counts": {
-    "SOURCE_UNKNOWN": 535,
+    "SOURCE_UNKNOWN": 519,
     "PENDING_AUDIT": 0,
     "PORTED_ONLY": 15,
-    "BACKTEST_SELECTED": 54,
+    "BACKTEST_SELECTED": 70,
     "RULES_OR_MATH": 72
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
-      "SOURCE_UNKNOWN": 327,
+      "SOURCE_UNKNOWN": 319,
       "PORTED_ONLY": 8,
-      "BACKTEST_SELECTED": 46,
+      "BACKTEST_SELECTED": 54,
       "RULES_OR_MATH": 31
     },
     "DAILY_539": {
-      "SOURCE_UNKNOWN": 86,
+      "SOURCE_UNKNOWN": 80,
       "PORTED_ONLY": 5,
-      "BACKTEST_SELECTED": 5,
+      "BACKTEST_SELECTED": 11,
       "RULES_OR_MATH": 16
     },
     "POWER_LOTTO": {
-      "SOURCE_UNKNOWN": 122,
+      "SOURCE_UNKNOWN": 120,
       "PORTED_ONLY": 2,
-      "BACKTEST_SELECTED": 3,
+      "BACKTEST_SELECTED": 5,
       "RULES_OR_MATH": 25
     }
   },
@@ -93520,7 +93520,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:200 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:244 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:262 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:696 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:709 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93608,7 +93608,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:285 value 50"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93668,7 +93668,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:200 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:244 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:262 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:696 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:709 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93756,7 +93756,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:224 value 50"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93816,7 +93816,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:200 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:244 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:262 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:696 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:709 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93904,7 +93904,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:200 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:244 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:262 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:696 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:709 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -93992,7 +93992,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:200 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:244 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:262 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:696 value 100; src/lottolab/strategies/adapters/biglotto_wave2.py:709 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -94080,7 +94080,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:739 value 100"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -94200,7 +94200,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:363 value 50"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -94770,7 +94770,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:312 value 130; src/lottolab/strategies/adapters/biglotto_wave2.py:312 value 170; src/lottolab/strategies/adapters/biglotto_wave2.py:430 value 10; src/lottolab/strategies/adapters/biglotto_wave2.py:545 value 5; src/lottolab/strategies/adapters/biglotto_wave2.py:569 value 6; src/lottolab/strategies/adapters/biglotto_wave2.py:569 value 49 ..."
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -94849,7 +94849,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:312 value 130; src/lottolab/strategies/adapters/biglotto_wave2.py:312 value 170; src/lottolab/strategies/adapters/biglotto_wave2.py:430 value 10; src/lottolab/strategies/adapters/biglotto_wave2.py:545 value 5; src/lottolab/strategies/adapters/biglotto_wave2.py:569 value 6; src/lottolab/strategies/adapters/biglotto_wave2.py:569 value 49 ..."
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -94930,7 +94930,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:438 value -20; src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave4.py:311 value 0.3; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300; src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -95009,7 +95009,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:438 value -20; src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave4.py:311 value 0.3; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300; src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -95090,7 +95090,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01; src/lottolab/strategies/adapters/biglotto_wave6.py:167 value 0.03"
         }
       },
       "evidence": [
@@ -95770,7 +95770,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch16.py:77 value 500; src/lottolab/strategies/adapters/biglotto_batch16.py:82 value 300"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch16.py:82 value 300"
         }
       },
       "evidence": [
@@ -96200,10 +96200,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
       "strategy_version": "v0.1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Every parameter value was in the donor by 2026-01-08, on or before the 115000011 selection-end draw date 2026-02-06; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G203",
       "strategy_name": "大樂透 Must-Hit Top6（近50期最頻繁）",
       "audit": {
@@ -96218,11 +96218,10 @@
           }
         ],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave1.py:129 value -50"
+          "selection_end": "<= 2026-01-08"
         }
       },
       "evidence": [
@@ -96232,6 +96231,15 @@
           "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
           "line": 129,
           "quote": "freq = Counter(n for draw in history[-50:] for n in draw.numbers)"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "735e4d0fe23fead2df15a71b1afbe022a50e80fc",
+          "date": "2026-01-08",
+          "path": "tools/backtest_must_hit.py",
+          "line": 36,
+          "quote": "freq = Counter([n for d in history[-50:] for n in d['numbers']])",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -96239,10 +96247,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "legacy_biglotto__backtest_must_hit__909c91fd2fd0_layout",
       "strategy_version": "v0.1+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G203",
       "strategy_name": "大樂透 Must-Hit Top6（近50期最頻繁） — 結構版",
       "audit": {
@@ -96257,20 +96265,23 @@
           }
         ],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
+            "v0.1"
+          ],
+          "selection_end": null
         }
       },
       "evidence": [
         {
           "repository": "MathStatisticalAnalysis",
-          "commit": "a2fdfd4c057e6f8f2f55a7a377852fc394752cc9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 129,
-          "quote": "freq = Counter(n for draw in history[-50:] for n in draw.numbers)"
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/biglotto_structural_variants.py",
+          "line": 5,
+          "quote": "ticket wins). The structural variant keeps the strategy's preferred numbers and"
         }
       ],
       "layout_of": "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
@@ -96839,7 +96850,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -96953,7 +96964,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_2bet_hedging.py:28 value 30; src/lottolab/strategies/adapters/biglotto_2bet_hedging.py:29 value 50; src/lottolab/strategies/adapters/biglotto_2bet_hedging.py:30 value 3"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_2bet_hedging.py:28 value 30; src/lottolab/strategies/adapters/biglotto_2bet_hedging.py:29 value 50"
         }
       },
       "evidence": [
@@ -97038,7 +97049,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -97163,7 +97174,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018"
         }
       },
       "evidence": [
@@ -97295,7 +97306,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -97456,7 +97467,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave10.py:433 value 1.5; src/lottolab/strategies/adapters/biglotto_wave10.py:555 value -1000; src/lottolab/strategies/adapters/biglotto_wave10.py:555 value 1000; src/lottolab/strategies/adapters/biglotto_wave10.py:562 value 42; src/lottolab/strategies/adapters/biglotto_wave10.py:582 value 0.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave10.py:555 value -1000; src/lottolab/strategies/adapters/biglotto_wave10.py:555 value 1000; src/lottolab/strategies/adapters/biglotto_wave10.py:562 value 42; src/lottolab/strategies/adapters/biglotto_wave10.py:582 value 0.0"
         }
       },
       "evidence": [
@@ -97588,7 +97599,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -97789,7 +97800,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 50; src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 30; src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 10; src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 100"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 50; src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 30; src/lottolab/strategies/adapters/biglotto_concentrated_pool.py:13 value 100"
         }
       },
       "evidence": [
@@ -97856,7 +97867,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_constraint_filter.py:14 value 100; src/lottolab/strategies/adapters/biglotto_constraint_filter.py:245 value 120; src/lottolab/strategies/adapters/biglotto_constraint_filter.py:245 value 180"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_constraint_filter.py:14 value 100"
         }
       },
       "evidence": [
@@ -98015,7 +98026,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave2.py:104 value 3"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -98199,7 +98210,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch16.py:775 value 500"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -98232,7 +98243,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch16.py:775 value 500"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -98602,7 +98613,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave10.py:222 value 20; src/lottolab/strategies/adapters/biglotto_wave10.py:224 value 15; src/lottolab/strategies/adapters/biglotto_wave10.py:226 value 2; src/lottolab/strategies/adapters/biglotto_wave10.py:314 value -500; src/lottolab/strategies/adapters/biglotto_wave10.py:315 value -300"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave10.py:222 value 20; src/lottolab/strategies/adapters/biglotto_wave10.py:224 value 15; src/lottolab/strategies/adapters/biglotto_wave10.py:226 value 2; src/lottolab/strategies/adapters/biglotto_wave10.py:315 value -300"
         }
       },
       "evidence": [
@@ -100806,7 +100817,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave1.py:38 value -0.02; src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.0; src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.1; src/lottolab/strategies/adapters/biglotto_wave1.py:107 value 15"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.0"
         }
       },
       "evidence": [
@@ -101073,10 +101084,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
       "strategy_version": "v0.1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Every parameter value was in the donor by 2026-01-08, on or before the 115000011 selection-end draw date 2026-02-06; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G158",
       "strategy_name": "大樂透 Hot Co-occurrence Analyzer",
       "audit": {
@@ -101096,11 +101107,10 @@
           }
         ],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave1.py:221 value 0.3; src/lottolab/strategies/adapters/biglotto_wave1.py:253 value 50; src/lottolab/strategies/adapters/biglotto_wave1.py:255 value 100"
+          "selection_end": "<= 2026-01-08"
         }
       },
       "evidence": [
@@ -101112,6 +101122,15 @@
           "quote": "cooccurrence_weight: float = 0.3,"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "735e4d0fe23fead2df15a71b1afbe022a50e80fc",
+          "date": "2026-01-08",
+          "path": "tools/hot_cooccurrence_analyzer.py",
+          "line": 199,
+          "quote": "cooccurrence_weight: float = 0.3",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
@@ -101119,11 +101138,29 @@
           "quote": "hot_freq = _cooccurrence_hot_numbers(history, 50)"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "735e4d0fe23fead2df15a71b1afbe022a50e80fc",
+          "date": "2026-01-08",
+          "path": "tools/hot_cooccurrence_analyzer.py",
+          "line": 409,
+          "quote": "hot_freq = analyzer.get_hot_numbers(history, 50)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
           "line": 255,
           "quote": "co_matrix = _cooccurrence_matrix(history, 100)"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "735e4d0fe23fead2df15a71b1afbe022a50e80fc",
+          "date": "2026-01-08",
+          "path": "tools/hot_cooccurrence_analyzer.py",
+          "line": 414,
+          "quote": "co_matrix = analyzer.build_cooccurrence_matrix(history, 100)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -101131,10 +101168,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee_layout",
       "strategy_version": "v0.1+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G158",
       "strategy_name": "大樂透 Hot Co-occurrence Analyzer — 結構版",
       "audit": {
@@ -101154,27 +101191,23 @@
           }
         ],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
+            "v0.1"
+          ],
+          "selection_end": null
         }
       },
       "evidence": [
         {
           "repository": "MathStatisticalAnalysis",
-          "commit": "a2fdfd4c057e6f8f2f55a7a377852fc394752cc9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 253,
-          "quote": "hot_freq = _cooccurrence_hot_numbers(history, 50)"
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "a2fdfd4c057e6f8f2f55a7a377852fc394752cc9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 255,
-          "quote": "co_matrix = _cooccurrence_matrix(history, 100)"
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/biglotto_structural_variants.py",
+          "line": 5,
+          "quote": "ticket wins). The structural variant keeps the strategy's preferred numbers and"
         }
       ],
       "layout_of": "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
@@ -101211,7 +101244,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave14.py:224 value 3; src/lottolab/strategies/adapters/biglotto_wave14.py:382 value 15; src/lottolab/strategies/adapters/biglotto_wave14.py:416 value 3; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave14.py:382 value 15"
         }
       },
       "evidence": [
@@ -101849,7 +101882,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:349 value 1.2; src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 0.4; src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 40.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:349 value 1.2; src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 0.4"
         }
       },
       "evidence": [
@@ -101956,7 +101989,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.4; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.3; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.3; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:97 value 10; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:97 value 25"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.4; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.3; src/lottolab/strategies/adapters/biglotto_orthogonal_2bet.py:70 value 0.3"
         }
       },
       "evidence": [
@@ -102246,7 +102279,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -102660,7 +102693,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -103106,7 +103139,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_apriori.py:32 value 150; src/lottolab/strategies/adapters/biglotto_apriori.py:33 value 3"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -103153,7 +103186,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_apriori.py:32 value 150; src/lottolab/strategies/adapters/biglotto_apriori.py:33 value 3"
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -103376,7 +103409,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave1.py:503 value 12"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -104404,7 +104437,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; src/lottolab/strategies/adapters/biglotto_wave5.py:288 value 100"
         }
       },
       "evidence": [
@@ -104628,7 +104661,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_smart_multi_bet.py:100 value 15"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -104948,7 +104981,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -105080,7 +105113,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave13.py:177 value 11; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -105205,7 +105238,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -105526,7 +105559,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -105647,7 +105680,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -105732,7 +105765,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/application/legacy_frozen_unified_core.py:44 value 0.4; src/lottolab/application/legacy_frozen_unified_core.py:45 value 0.15; src/lottolab/application/legacy_frozen_unified_core.py:46 value 0.35; src/lottolab/application/legacy_frozen_unified_core.py:47 value 2; src/lottolab/application/legacy_frozen_unified_core.py:48 value 0.4; src/lottolab/application/legacy_frozen_unified_core.py:49 value 4 ..."
+          "missing": "Missing: src/lottolab/application/legacy_source_native_portfolios_wave26.py:437 value 10; src/lottolab/application/legacy_source_native_portfolios_wave26.py:437 value 30"
         }
       },
       "evidence": [
@@ -105839,7 +105872,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch15.py:825 value 50; src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_batch15.py:825 value 50"
         }
       },
       "evidence": [
@@ -105931,7 +105964,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave14.py:263 value 50; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave14.py:263 value 50; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -106063,7 +106096,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/application/legacy_source_native_portfolios_wave26.py:558 value 150; src/lottolab/application/legacy_source_native_portfolios_wave26.py:558 value 50; src/lottolab/application/legacy_source_native_portfolios_wave26.py:566 value 2; src/lottolab/application/legacy_source_native_portfolios_wave26.py:566 value 4; src/lottolab/application/legacy_source_native_portfolios_wave26.py:579 value 2.0; src/lottolab/application/legacy_source_native_portfolios_wave26.py:594 value -200"
+          "missing": "Missing: src/lottolab/application/legacy_source_native_portfolios_wave26.py:558 value 150; src/lottolab/application/legacy_source_native_portfolios_wave26.py:558 value 50; src/lottolab/application/legacy_source_native_portfolios_wave26.py:579 value 2.0; src/lottolab/application/legacy_source_native_portfolios_wave26.py:594 value -200"
         }
       },
       "evidence": [
@@ -106181,7 +106214,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/application/legacy_frozen_unified_core.py:44 value 0.4; src/lottolab/application/legacy_frozen_unified_core.py:45 value 0.15; src/lottolab/application/legacy_frozen_unified_core.py:46 value 0.35; src/lottolab/application/legacy_frozen_unified_core.py:47 value 2; src/lottolab/application/legacy_frozen_unified_core.py:48 value 0.4; src/lottolab/application/legacy_frozen_unified_core.py:49 value 4 ..."
+          "missing": "Missing: src/lottolab/application/legacy_source_native_portfolios_wave26.py:483 value 18"
         }
       },
       "evidence": [
@@ -106292,7 +106325,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0; src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -106491,7 +106524,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -106609,7 +106642,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -106770,7 +106803,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -107447,10 +107480,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "research_biglotto__quick_ml_corrected_successor_v2",
       "strategy_version": "v2",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2025-12-04 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Every parameter value was in the donor by 2025-12-04, on or before the 115000011 selection-end draw date 2026-02-06; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G173",
       "strategy_name": "BigLotto QuickML corrected successor v2 (2 tickets)",
       "audit": {
@@ -107459,11 +107492,10 @@
         "cau1_note": "沿用母策略 quick_ml 的寫死權重與加分，推導來源不明。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave12.py:598 value 0.5"
+          "selection_end": "<= 2025-12-04"
         }
       },
       "evidence": [
@@ -107475,6 +107507,24 @@
           "quote": "for weight, period in zip((0.4, 0.3, 0.2, 0.1), (10, 20, 30, 50), strict=True):"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 49,
+          "quote": "recent_weights = [0.4, 0.3, 0.2, 0.1]  # 最近幾期的權重",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 50,
+          "quote": "for weight_idx, (weight, period) in enumerate(zip(recent_weights, [10, 20, 30, 50])):",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_quickml_corrected_successor.py",
@@ -107482,11 +107532,29 @@
           "quote": "scores[number] += min(missing / 10, 2.5) * 12"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 70,
+          "quote": "scores[num] += min(missing / 10, 2.5) * 12",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave12.py",
           "line": 598,
           "quote": "hot_count = int(_PICK_COUNT * 0.5)"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 231,
+          "quote": "hot_count = int(pick_count * 0.5)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -107494,10 +107562,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "research_biglotto__quick_ml_corrected_successor_v2_layout",
       "strategy_version": "v2+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2025-12-04 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G173",
       "strategy_name": "BigLotto QuickML corrected successor v2 (2 tickets) — 結構版",
       "audit": {
@@ -107506,14 +107574,25 @@
         "cau1_note": "沿用母策略 quick_ml 的寫死權重與加分，推導來源不明。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "BIG_LOTTO",
+            "research_biglotto__quick_ml_corrected_successor_v2",
+            "v2"
+          ],
+          "selection_end": null
         }
       },
-      "evidence": [],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/biglotto_structural_variants.py",
+          "line": 5,
+          "quote": "ticket wins). The structural variant keeps the strategy's preferred numbers and"
+        }
+      ],
       "layout_of": "research_biglotto__quick_ml_corrected_successor_v2",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
@@ -107521,10 +107600,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "research_biglotto__quick_ml_pattern_bounds_v1",
       "strategy_version": "v0.1-research",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2025-12-04 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Every parameter value was in the donor by 2025-12-04, on or before the 115000011 selection-end draw date 2026-02-06; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G172",
       "strategy_name": "大樂透 Quick ML 模式邊界修正版（2注）",
       "audit": {
@@ -107533,11 +107612,10 @@
         "cau1_note": "沿用母策略 quick_ml 的寫死權重與加分，推導來源不明。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/biglotto_wave12.py:598 value 0.5"
+          "selection_end": "<= 2025-12-04"
         }
       },
       "evidence": [
@@ -107549,6 +107627,24 @@
           "quote": "for weight, period in zip((0.4, 0.3, 0.2, 0.1), (10, 20, 30, 50), strict=True):"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 49,
+          "quote": "recent_weights = [0.4, 0.3, 0.2, 0.1]  # 最近幾期的權重",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 50,
+          "quote": "for weight_idx, (weight, period) in enumerate(zip(recent_weights, [10, 20, 30, 50])):",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_quickml_corrected_successor.py",
@@ -107556,11 +107652,29 @@
           "quote": "scores[number] += min(missing / 10, 2.5) * 12"
         },
         {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 70,
+          "quote": "scores[num] += min(missing / 10, 2.5) * 12",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave12.py",
           "line": 598,
           "quote": "hot_count = int(_PICK_COUNT * 0.5)"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "de225cf6aae7b9d0d4ab0d2bfa91b3c9bf8c8dd4",
+          "date": "2025-12-04",
+          "path": "tools/quick_ml_predict.py",
+          "line": 231,
+          "quote": "hot_count = int(pick_count * 0.5)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -107568,10 +107682,10 @@
       "lottery_type": "BIG_LOTTO",
       "strategy_id": "research_biglotto__quick_ml_pattern_bounds_v1_layout",
       "strategy_version": "v0.1-research+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2025-12-04 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G172",
       "strategy_name": "大樂透 Quick ML 模式邊界修正版（2注） — 結構版",
       "audit": {
@@ -107580,14 +107694,25 @@
         "cau1_note": "沿用母策略 quick_ml 的寫死權重與加分，推導來源不明。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "BIG_LOTTO",
+            "research_biglotto__quick_ml_pattern_bounds_v1",
+            "v0.1-research"
+          ],
+          "selection_end": null
         }
       },
-      "evidence": [],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/biglotto_structural_variants.py",
+          "line": 5,
+          "quote": "ticket wins). The structural variant keeps the strategy's preferred numbers and"
+        }
+      ],
       "layout_of": "research_biglotto__quick_ml_pattern_bounds_v1",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
@@ -112072,7 +112197,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave13.py:177 value 11; BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_asm__d39a233a4c75: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -112221,7 +112346,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave3.py:438 value -20; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave4.py:311 value 0.3; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 100; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 200; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:49 value 300; BIG_LOTTO parent legacy_biglotto__auto_optimizer_alpha__7eaa9572e384: src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -112330,7 +112455,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01; BIG_LOTTO parent legacy_biglotto__backtest_10bet_biglotto__054e85b088be: src/lottolab/strategies/adapters/biglotto_wave6.py:167 value 0.03"
         }
       },
       "evidence": [
@@ -112439,7 +112564,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_cag__7ca5343dfedd: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -112579,10 +112704,10 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_core_satellite_12bet",
       "strategy_version": "v0.1-t539-cross-lottery-r2",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-02-24 已固定，早於挑選期終點 115000102；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Every parameter value was in the donor by 2026-02-24, on or before the 115000102 selection-end draw date 2026-04-25; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G048",
       "strategy_name": "今彩539 BigLotto Core Satellite 12注",
       "audit": {
@@ -112591,11 +112716,10 @@
         "cau1_note": "30 期視窗與錨號數寫死且程式／文件未寫推導資料。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__core_satellite__2e82891003b3: src/lottolab/strategies/adapters/biglotto_wave2.py:104 value 3"
+          "selection_end": "<= 2026-02-24"
         }
       },
       "evidence": [
@@ -112617,15 +112741,17 @@
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave2.py",
-          "line": 102,
-          "quote": "_CORE_SATELLITE_MODES = (\"mid_frequency\", \"hot\", \"cold\", \"balanced\")"
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave2.py",
           "line": 104,
           "quote": "_CORE_SATELLITE_NUM_ANCHORS = 3"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/engine/core_satellite.py",
+          "line": 337,
+          "quote": "parser.add_argument('-a', '--num-anchors', type=int, default=3,",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         },
         {
           "repository": "MathStatisticalAnalysis",
@@ -112633,6 +112759,15 @@
           "path": "src/lottolab/strategies/adapters/biglotto_wave2.py",
           "line": 105,
           "quote": "_CORE_SATELLITE_WINDOW = 30"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "tools/auto_discovery_biglotto.py",
+          "line": 479,
+          "quote": "def negative_consensus_remove(history, window=30, n_methods=5):",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -112640,10 +112775,10 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_core_satellite_12bet_layout",
       "strategy_version": "v0.1-t539-cross-lottery-r2+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-02-24 已固定，早於挑選期終點 115000102；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G048",
       "strategy_name": "今彩539 BigLotto Core Satellite 12注 — 結構版",
       "audit": {
@@ -112652,14 +112787,25 @@
         "cau1_note": "30 期視窗與錨號數寫死且程式／文件未寫推導資料。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "DAILY_539",
+            "t539_biglotto_core_satellite_12bet",
+            "v0.1-t539-cross-lottery-r2"
+          ],
+          "selection_end": null
         }
       },
-      "evidence": [],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/other_lottery_layout_replay.py",
+          "line": 3,
+          "quote": "The structural (\"_layout\") variant of a strategy keeps the numbers the parent"
+        }
+      ],
       "layout_of": "t539_biglotto_core_satellite_12bet",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
@@ -112764,7 +112910,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:433 value 1.5; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:555 value -1000; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:555 value 1000; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:562 value 42; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:582 value 0.0"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:555 value -1000; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:555 value 1000; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:562 value 42; BIG_LOTTO parent legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d: src/lottolab/strategies/adapters/biglotto_wave10.py:582 value 0.0"
         }
       },
       "evidence": [
@@ -112857,10 +113003,10 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_dm_dms_2bet",
       "strategy_version": "v0.1-t539-batch15",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-02-24 已固定，早於挑選期終點 115000102；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Every parameter value was in the donor by 2026-02-24, on or before the 115000102 selection-end draw date 2026-04-25; any data-driven choice could only use draws inside the selection period.",
       "group_id": "PRV1-G115",
       "strategy_name": "今彩539 BigLotto DM-DMS 2注",
       "audit": {
@@ -112869,11 +113015,10 @@
         "cau1_note": "每期依過去 15 期挑方法，但各方法的權重、參數、視窗寫死且未寫來源。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DONOR_FIXED_BEFORE_SELECTION_END",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__test_dm_dms_biglotto__bad71858012d: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "selection_end": "<= 2026-02-24"
         }
       },
       "evidence": [
@@ -112899,18 +113044,196 @@
           "quote": "_DM_DMS_AUDIT_WINDOW = 15"
         },
         {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
-          "line": 84,
-          "quote": "_DEVIATION_WEIGHTS = {"
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/hpsb_optimizer.py",
+          "line": 137,
+          "quote": "def predict_hpsb_dms(self, history: List[Dict], rules: Dict, audit_window: int = 15) -> Dict:",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         },
         {
           "repository": "MathStatisticalAnalysis",
           "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
-          "line": 91,
-          "quote": "_STATISTICAL_PARAMS = {"
+          "line": 85,
+          "quote": "\"frequency\": 0.30,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 585,
+          "quote": "scores = freq_scores * weights.get('frequency', 0.30)  # 權重30%",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 86,
+          "quote": "\"zone\": 0.25,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 619,
+          "quote": "scores[num] += score * weights.get('zone', 0.25) / len(zones[zone_id])",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 87,
+          "quote": "\"odd_even\": 0.20,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 635,
+          "quote": "scores[i] += weights.get('odd_even', 0.20) * (abs(odd_deviation) / expected_odd)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 88,
+          "quote": "\"high_low\": 0.15,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 652,
+          "quote": "scores[i] += weights.get('high_low', 0.15) * (abs(small_deviation) / expected_small)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 89,
+          "quote": "\"gap\": 0.10,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 667,
+          "quote": "scores[num] += gap_score * weights.get('gap', 0.10)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 92,
+          "quote": "\"sum_range_mult\": 0.4,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2751,
+          "quote": "min_spread = int(total_numbers * params.get('spread_mult', 0.4))",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 93,
+          "quote": "\"ac_min_mult\": 0.15,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2740,
+          "quote": "min_ac = max(pick_count - 1, int(total_numbers * params.get('ac_min_mult', 0.15)))",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 94,
+          "quote": "\"ac_max_mult\": 0.35,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2741,
+          "quote": "max_ac = min(pick_count * (pick_count - 1) / 2, int(total_numbers * params.get('ac_max_mult', 0.35)))",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 95,
+          "quote": "\"odd_tolerance\": 2,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2747,
+          "quote": "if abs(odd - ideal_odd) > params.get('odd_tolerance', 2): return False",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 96,
+          "quote": "\"spread_mult\": 0.4,"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 97,
+          "quote": "\"unique_last_digits_min\": 4,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2756,
+          "quote": "min_unique = params.get('unique_last_digits_min', 4)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave3.py",
+          "line": 98,
+          "quote": "\"weight_power\": 0.5,"
+        },
+        {
+          "repository": "number-pattern-research",
+          "commit": "e56ce9f196342e9d50edc9fd19c42f72c1fa2047",
+          "date": "2026-02-24",
+          "path": "lottery_api/models/unified_predictor.py",
+          "line": 2768,
+          "quote": "power = params.get('weight_power', 0.5)",
+          "recorded_in": "git blame at 49a25effa62fc24f40789c16be6f11bdfb41a4a9"
         }
       ]
     },
@@ -112918,10 +113241,10 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_dm_dms_2bet_layout",
       "strategy_version": "v0.1-t539-batch15+layout_v1",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-02-24 已固定，早於挑選期終點 115000102；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Layout variant reuses the parent's numbers on a draw-free best-known layout; parameters are the parent's.",
       "group_id": "PRV1-G115",
       "strategy_name": "今彩539 BigLotto DM-DMS 2注 — 結構版",
       "audit": {
@@ -112930,14 +113253,25 @@
         "cau1_note": "每期依過去 15 期挑方法，但各方法的權重、參數、視窗寫死且未寫來源。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "rule": "LAYOUT_OF_PARENT",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: parent still unknown"
+          "parent_key": [
+            "DAILY_539",
+            "t539_biglotto_dm_dms_2bet",
+            "v0.1-t539-batch15"
+          ],
+          "selection_end": null
         }
       },
-      "evidence": [],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/application/other_lottery_layout_replay.py",
+          "line": 3,
+          "quote": "The structural (\"_layout\") variant of a strategy keeps the numbers the parent"
+        }
+      ],
       "layout_of": "t539_biglotto_dm_dms_2bet",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
@@ -112961,7 +113295,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_batch15.py:825 value 50; BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_dms_biglotto__10e39919c3a1: src/lottolab/strategies/adapters/biglotto_batch15.py:825 value 50"
         }
       },
       "evidence": [
@@ -113029,7 +113363,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:44 value 0.4; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:45 value 0.15; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:46 value 0.35; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:47 value 2; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:48 value 0.4; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_frozen_unified_core.py:49 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_source_native_portfolios_wave26.py:437 value 10; BIG_LOTTO parent legacy_biglotto__test_dms__b63442289bd5: src/lottolab/application/legacy_source_native_portfolios_wave26.py:437 value 30"
         }
       },
       "evidence": [
@@ -113336,7 +113670,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:222 value 20; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:224 value 15; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:226 value 2; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:314 value -500; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:315 value -300"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:222 value 20; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:224 value 15; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:226 value 2; BIG_LOTTO parent legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01: src/lottolab/strategies/adapters/biglotto_wave10.py:315 value -300"
         }
       },
       "evidence": [
@@ -113519,7 +113853,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; BIG_LOTTO parent legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd: src/lottolab/strategies/adapters/biglotto_wave6.py:70 value -0.01"
         }
       },
       "evidence": [
@@ -113770,7 +114104,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -113865,7 +114199,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__graph_predictor__cd70713a5709: src/lottolab/strategies/adapters/biglotto_wave1.py:38 value -0.02; BIG_LOTTO parent legacy_biglotto__graph_predictor__cd70713a5709: src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.0; BIG_LOTTO parent legacy_biglotto__graph_predictor__cd70713a5709: src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.1; BIG_LOTTO parent legacy_biglotto__graph_predictor__cd70713a5709: src/lottolab/strategies/adapters/biglotto_wave1.py:107 value 15"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__graph_predictor__cd70713a5709: src/lottolab/strategies/adapters/biglotto_wave1.py:80 value 0.0"
         }
       },
       "evidence": [
@@ -114010,11 +114344,11 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_hot_cooccurrence_1bet",
       "strategy_version": "v0.1-t539-cross-lottery-r2",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
-      "group_id": "PRV1-G062",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Cross-lottery port of BIG_LOTTO legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee; parameter source follows that parent.",
+      "group_id": "PRV1-G158",
       "strategy_name": "今彩539 BigLotto Hot Co-occurrence 1注",
       "audit": {
         "cau1_class": "UNPROVEN",
@@ -114022,11 +114356,14 @@
         "cau1_note": "權重、視窗、候選池寫死且程式／文件未寫推導資料。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DAILY539_PORT_OF_BIG_LOTTO",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee: src/lottolab/strategies/adapters/biglotto_wave1.py:221 value 0.3; BIG_LOTTO parent legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee: src/lottolab/strategies/adapters/biglotto_wave1.py:253 value 50; BIG_LOTTO parent legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee: src/lottolab/strategies/adapters/biglotto_wave1.py:255 value 100"
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
+            "v0.1"
+          ],
+          "selection_end": null
         }
       },
       "evidence": [
@@ -114043,27 +114380,6 @@
           "path": "src/lottolab/strategies/adapters/daily539_biglotto_portable.py",
           "line": 217,
           "quote": "\"t539_biglotto_hot_cooccurrence_1bet\","
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 221,
-          "quote": "cooccurrence_weight: float = 0.3,"
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 253,
-          "quote": "hot_freq = _cooccurrence_hot_numbers(history, 50)"
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 255,
-          "quote": "co_matrix = _cooccurrence_matrix(history, 100)"
         }
       ]
     },
@@ -114087,7 +114403,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave14.py:224 value 3; BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave14.py:382 value 15; BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave14.py:416 value 3; BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__hpsb_optimizer__cf5cd7d971e8: src/lottolab/strategies/adapters/biglotto_wave14.py:382 value 15"
         }
       },
       "evidence": [
@@ -114207,11 +114523,11 @@
       "lottery_type": "DAILY_539",
       "strategy_id": "t539_biglotto_must_hit_top6_1bet",
       "strategy_version": "v0.1-t539-cross-lottery-r2",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
-      "group_id": "PRV1-G064",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
+      "reason": "Cross-lottery port of BIG_LOTTO legacy_biglotto__backtest_must_hit__909c91fd2fd0; parameter source follows that parent.",
+      "group_id": "PRV1-G203",
       "strategy_name": "今彩539 BigLotto Must-Hit Top6 1注",
       "audit": {
         "cau1_class": "UNPROVEN",
@@ -114219,11 +114535,14 @@
         "cau1_note": "50 期熱號，視窗寫死且程式／文件未寫推導資料。",
         "cau1_evidence": [],
         "src2": {
-          "rule": "STILL_UNKNOWN",
+          "rule": "DAILY539_PORT_OF_BIG_LOTTO",
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "parent_key": null,
-          "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__backtest_must_hit__909c91fd2fd0: src/lottolab/strategies/adapters/biglotto_wave1.py:129 value -50"
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
+            "v0.1"
+          ],
+          "selection_end": null
         }
       },
       "evidence": [
@@ -114240,13 +114559,6 @@
           "path": "src/lottolab/strategies/adapters/daily539_biglotto_portable.py",
           "line": 199,
           "quote": "\"t539_biglotto_must_hit_top6_1bet\","
-        },
-        {
-          "repository": "MathStatisticalAnalysis",
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "path": "src/lottolab/strategies/adapters/biglotto_wave1.py",
-          "line": 129,
-          "quote": "freq = Counter(n for draw in history[-50:] for n in draw.numbers)"
         }
       ]
     },
@@ -114270,7 +114582,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:44 value 0.4; BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:45 value 0.15; BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:46 value 0.35; BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:47 value 2; BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:48 value 0.4; BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_frozen_unified_core.py:49 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_mwsc__ba37643d6a3b: src/lottolab/application/legacy_source_native_portfolios_wave26.py:483 value 18"
         }
       },
       "evidence": [
@@ -114358,7 +114670,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__optimized_ensemble__e05e0fde22d7: src/lottolab/strategies/adapters/biglotto_wave4.py:349 value 1.2; BIG_LOTTO parent legacy_biglotto__optimized_ensemble__e05e0fde22d7: src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 0.4; BIG_LOTTO parent legacy_biglotto__optimized_ensemble__e05e0fde22d7: src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 40.0"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__optimized_ensemble__e05e0fde22d7: src/lottolab/strategies/adapters/biglotto_wave4.py:349 value 1.2; BIG_LOTTO parent legacy_biglotto__optimized_ensemble__e05e0fde22d7: src/lottolab/strategies/adapters/biglotto_wave4.py:397 value 0.4"
         }
       },
       "evidence": [
@@ -114822,7 +115134,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; BIG_LOTTO parent legacy_biglotto__test_tme__f3bb5106dfe3: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -114917,7 +115229,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; BIG_LOTTO parent legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -115019,7 +115331,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -115128,7 +115440,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_final__7eaedb330a07: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -115230,7 +115542,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:135 value -1.5; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50"
         }
       },
       "evidence": [
@@ -115332,7 +115644,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:92 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:96 value 0.4; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; BIG_LOTTO parent legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018"
         }
       },
       "evidence": [
@@ -115441,7 +115753,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50 ..."
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:347 value 50; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave3.py:483 value 0.018; BIG_LOTTO parent legacy_biglotto__research_variant_history__149648f9fffc: src/lottolab/strategies/adapters/biglotto_wave5.py:288 value 100"
         }
       },
       "evidence": [
@@ -115550,7 +115862,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave3.py:93 value 0.15; BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave3.py:94 value 0.35; BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave3.py:95 value 2; BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave3.py:97 value 4; BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave3.py:98 value 0.5; BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
+          "missing": "Missing: BIG_LOTTO parent legacy_biglotto__test_zdp__e80cc7e95453: src/lottolab/strategies/adapters/biglotto_wave4.py:142 value 2.0"
         }
       },
       "evidence": [
@@ -116268,7 +116580,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/powerlotto_wave2.py:262 value 0.1; src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -116724,7 +117036,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -116818,7 +117130,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/powerlotto_wave2.py:64 value 100; src/lottolab/strategies/adapters/powerlotto_wave2.py:197 value 3; src/lottolab/strategies/adapters/powerlotto_wave2.py:214 value 4; src/lottolab/strategies/adapters/powerlotto_wave2.py:225 value 2; src/lottolab/strategies/adapters/powerlotto_wave2.py:227 value 3; src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-06-02, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -118672,9 +118984,9 @@
       "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_hot_cooccurrence_1bet",
       "strategy_version": "v0.1-p638-wave3",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明（沿用大樂透原策略）",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
       "reason": "Cross-lottery port of BIG_LOTTO legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee with only pool/pick game constants switched; parameter source follows that parent.",
       "group_id": "PRV1-G158",
       "strategy_name": "P638 power_biglotto_hot_cooccurrence_1bet",
@@ -118683,6 +118995,16 @@
         "psa1": {
           "rule": "POWER_PORT_OF_BIG_LOTTO",
           "evidence_commit": "dca8b5b968cb31159f69c297f5c093386113f487",
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
+            "v0.1"
+          ],
+          "selection_end": null
+        },
+        "src2": {
+          "rule": "FOLLOWS_RELABELLED_PARENT",
+          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": [
             "BIG_LOTTO",
             "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
@@ -118813,9 +119135,9 @@
       "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_must_hit_top6_1bet",
       "strategy_version": "v0.1-p638-wave3",
-      "category": "SOURCE_UNKNOWN",
-      "lookahead_status": "UNDETERMINED",
-      "display_text": "參數：來源不明（沿用大樂透原策略）",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：最晚 2026-01-08 已固定，早於挑選期終點 115000011；推導未記錄，按回測挑選看待（沿用大樂透原策略）",
       "reason": "Cross-lottery port of BIG_LOTTO legacy_biglotto__backtest_must_hit__909c91fd2fd0 with only pool/pick game constants switched; parameter source follows that parent.",
       "group_id": "PRV1-G203",
       "strategy_name": "P638 power_biglotto_must_hit_top6_1bet",
@@ -118824,6 +119146,16 @@
         "psa1": {
           "rule": "POWER_PORT_OF_BIG_LOTTO",
           "evidence_commit": "dca8b5b968cb31159f69c297f5c093386113f487",
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
+            "v0.1"
+          ],
+          "selection_end": null
+        },
+        "src2": {
+          "rule": "FOLLOWS_RELABELLED_PARENT",
+          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": [
             "BIG_LOTTO",
             "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
@@ -120432,7 +120764,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120485,7 +120817,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120531,7 +120863,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120637,7 +120969,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/powerlotto_wave2.py:553 value 117.0; src/lottolab/strategies/adapters/powerlotto_wave2.py:553 value 25.0; src/lottolab/strategies/adapters/powerlotto_wave2.py:568 value 2; src/lottolab/strategies/adapters/powerlotto_wave2.py:568 value 2; src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-06-02, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120690,7 +121022,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/powerlotto_wave2.py:588 value 117.0; src/lottolab/strategies/adapters/powerlotto_wave2.py:588 value 14.0; src/lottolab/strategies/adapters/powerlotto_wave2.py:600 value 5; src/lottolab/strategies/adapters/powerlotto_wave2.py:600 value -5; src/lottolab/strategies/adapters/powerlotto_wave2.py:600 value 5; src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120764,7 +121096,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -120998,7 +121330,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-07-31, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [
@@ -121085,7 +121417,7 @@
           "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
           "parent_key": null,
           "selection_end": null,
-          "missing": "Missing: src/lottolab/strategies/adapters/powerlotto_wave2.py:325 value 0.1; src/lottolab/strategies/powerlotto_second_zone.py:43 value 100"
+          "missing": "Missing: donor values first recorded 2026-06-02, after 114000065 (2025-08-14); earlier donor history or derivation needed"
         }
       },
       "evidence": [

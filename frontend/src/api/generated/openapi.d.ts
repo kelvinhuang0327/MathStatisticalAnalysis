@@ -4562,12 +4562,20 @@ export interface components {
           "bh_significant": number
           "best": components['schemas']["OfficialRankingBestTested"] | null
         }
+    "OfficialRankingParameterSourceSummary": {
+          "items_total": number
+          "counts_by_category": Record<string, number>
+          "counts_by_lookahead_status": Record<string, number>
+          "registry_status": "READY" | "FALLBACK"
+          "failure_reason": string | null
+        }
     "OfficialRankingResponse": {
           "lottery_type": components['schemas']["LotteryType"]
           "window": "FULL" | "RECENT_750" | "RECENT_300" | "RECENT_50"
           "baseline_policy": string
           "items": Array<components['schemas']["OfficialRankingRow"]>
           "eligibility_summary": components['schemas']["OfficialRankingEligibilitySummary"]
+          "parameter_source_summary": components['schemas']["OfficialRankingParameterSourceSummary"]
           "excluded_items"?: Array<components['schemas']["OfficialRankingRow"]> | null
           "run_diagnostics"?: Array<components['schemas']["OfficialRankingRunDiagnostic"]>
           "family_verdict"?: components['schemas']["OfficialRankingFamilyVerdict"] | null
@@ -4577,6 +4585,11 @@ export interface components {
           "strategy_name": string
           "registered": boolean
           "strategy_version": string
+          "parameter_source_category": "RULES_OR_MATH" | "BACKTEST_SELECTED" | "PORTED_ONLY" | "SOURCE_UNKNOWN" | "PENDING_AUDIT"
+          "parameter_lookahead_status": "CONFIRMED_NO_FUTURE" | "CONFIRMED_FUTURE" | "UNDETERMINED" | "NOT_AUDITED"
+          "parameter_source_text": string
+          "parameter_source_reason": string | null
+          "parameter_source_group_id": string | null
           "execution_version": string
           "dataset_identity": string
           "run_id": string

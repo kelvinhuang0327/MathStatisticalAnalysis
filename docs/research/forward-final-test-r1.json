@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "registration_id": "FWT1_FORWARD_FINAL_TEST_R1",
+  "status": "METHOD_FROZEN_CANDIDATES_PENDING",
+  "owner_status": "Owner 尚未決定換新保留期，本登記只是方案 A 的準備",
+  "created": "2026-12-25",
+  "basis": {
+    "p5": "docs/holdout_final_test_preregistration.md",
+    "p5_sha256": "49001f4a12bb29400bfc3cb428533089289df386d4a301e98464327d8fcaa631",
+    "hr1": "docs/research/holdout-renewal-hr1.md",
+    "holdout_boundaries_sha256_unchanged": "ca6f14f5b9698b18b0e9e8f2739361e022a1d4d03b5952702b5e8acb273b3a7b"
+  },
+  "method": {
+    "hypothesis": "依 P5 事前規則選出的每彩種 1 個 K=10 結構版候選，在凍結之後才開出的 100 期內，實際成功次數是否顯著高於其凍結票組自身的精確期望（預測增益 > 0）。",
+    "candidate_rule": {
+      "source": "docs/holdout_final_test_preregistration.md 第 2 節（P5），不另改規則",
+      "eligibility": [
+        "結構版（strategy_id 以 _layout 結尾），已併入正式庫、已登記 replay_strategy_inventory、正式排行 FULL 有名次（rank 為整數且無 ranking_exclusion_reason）",
+        "選擇期回放完整：所有目標期號 ≤ 該彩種 selection_end，最後一期 = selection_end，目標期數等於該彩種 FULL 排行有名次列的最大目標期數；missing/unknown/failed/not_eligible 皆為 0",
+        "注數 K = 10",
+        "evolution_engine 依 Owner 2026-12-15 裁定排除",
+        "策略版本須與釘住 commit 的 repo 綁定一致且為 DETERMINISTIC（本輪 K=10 結構版中唯一 seeded 者為 evolution_engine，已排除）"
+      ],
+      "ordering": [
+        "結構增益由高至低",
+        "選擇期實際成功率（successes/evaluated）由高至低",
+        "strategy_id 字典序",
+        "P5 未涵蓋的同 ID 多列：strategy_version、run_id 字典序"
+      ],
+      "not_used_for_ordering": "預測增益（正是要檢定的量）",
+      "data_source": "Owner Mac：正式回放庫以 tools/msa_scratch_clone_guard.py 建唯讀複本，tools/msa_ranking_acceptance.py snapshot --strict --window FULL 產生 experiment 模式排行快照（只讀到 selection_end）",
+      "per_lottery_candidates": 1
+    },
+    "ticket_freeze_rule": "候選在 selection_end（含）以前的全部歷史上執行一次，目標期為 selection_end+1 的合成目標（不含任何開獎），得到 10 注；同一組 10 注用於起算期起的每一期。不讀保留期、空窗期或起算期之後的任何開獎，不做 walk-forward 更新。",
+    "start_draw_rule": "凍結時間（prepare 執行時刻，Asia/Taipei 日曆日 D）之後第一個例行開獎日的期號。推算：讀 Owner 現行開獎庫最新一期的期號與日期（不讀號碼），要求 D 之前所有例行開獎日都已入庫；若 D 本身為開獎日且尚未入庫，該期歸 D、不作起算期；期號依同年 +1、跨年改為新民國年 000001。例行開獎日：大樂透週二、五；威力彩週一、四；今彩 539 週一至六。停開或加開以 Owner 開獎庫確認為準（start_draw_confirmed_by_owner）。補登 amendment PR 須在起算期開獎日之前推送，以 GitHub 推送時間作獨立的事前凍結證據；若晚於起算期開獎，重跑 prepare 取得新起算期，舊結果不用。",
+    "periods": 100,
+    "forward_window_rule": "起算期起連續的 100 個期號（同年遞增、跨年由新年 000001 接續）；遇缺號即停在缺號前，等同步，不跳號、不補票。",
+    "success_definition": "任一注中任一官方獎（含普獎；大樂透含特別號；威力彩含第二區），與排行定義一致。",
+    "test": {
+      "statistic": "100 期成功次數 X",
+      "null": "公平獨立開獎下每期成功機率 = 凍結票組的精確期望 p0（每期同一組票，Poisson-binomial 退化為 Binomial(100, p0)）",
+      "alternative": "單尾，成功機率 > p0",
+      "exact_tail": "精確 P(X ≥ x | p0)，作為 p 值",
+      "alpha": "0.005",
+      "alpha_rationale": "沿用既有固定門檻 0.05/10，不因檢定力低而放寬；三彩種各 1 次，Bonferroni 家族誤判上界 0.015。",
+      "power_target": 0.8,
+      "power_reference": {
+        "BIG_LOTTO": {
+          "reference_layout_probability_fraction": "536005/1827672",
+          "random_baseline": 0.269779736506368,
+          "null_per_draw_probability": 0.29327198753386824,
+          "critical_successes": 42,
+          "actual_size": 0.004650199481588466,
+          "power_target": 0.8,
+          "mde_per_draw_probability": 0.45697750367014,
+          "mde_predictive_gain": 0.16370551613627177
+        },
+        "DAILY_539": {
+          "reference_layout_probability_fraction": "156697/191919",
+          "random_baseline": 0.7018275887263845,
+          "null_per_draw_probability": 0.8164746585799217,
+          "critical_successes": 92,
+          "actual_size": 0.002949674750737988,
+          "power_target": 0.8,
+          "mde_per_draw_probability": 0.9351922732601227,
+          "mde_predictive_gain": 0.11871761468020092
+        },
+        "POWER_LOTTO": {
+          "reference_layout_probability_fraction": "18738271/22085448",
+          "random_baseline": 0.7145535115122885,
+          "null_per_draw_probability": 0.8484442335061531,
+          "critical_successes": 94,
+          "actual_size": 0.0041884748022334144,
+          "power_target": 0.8,
+          "mde_per_draw_probability": 0.9523552222370988,
+          "mde_predictive_gain": 0.10391098873094573
+        }
+      },
+      "power_note": "power_reference 以 repo 現有 K=10 結構版版型的精確期望估算；prepare 依實際凍結票組重算並寫入各候選。"
+    },
+    "stopping_rule": "固定 100 期，一次判定。不設期中檢定，不因結果提早結束或延長；未滿 100 期時計分工具只輸出累積描述統計並標示「尚未達 100 期，不作結論」，不輸出 p 值。停開不縮短期數，等到 100 期全部開出。",
+    "interpretation": "通過只表示候選在前瞻 100 期未被推翻，不是策略有效的證明；未通過與「提升來自結構、預測增益≈0」的既有結論一致，也不代表已證明沒有訊號（MDE 見 power_reference）。三彩種分開報告，不合併 p 值，不挑選單一彩種宣傳。",
+    "relation_to_holdout": "本登記不讀、不改現行保留期；不寫 data/holdout_promotion.jsonl，與 tools/msa_promote.py 的 k 分開。若 Owner 之後採用方案 A，由 Owner 決定此終測如何計入。",
+    "deviations": "任何偏離（候選遞補、票組重產、工具修正、期別或門檻變更）須在起算期開獎前以 amendment PR 記錄；看見前瞻結果後提出者一律不接受。",
+    "secondary_hypotheses": {
+      "role": "次要假設，只作描述統計，不計入主判定",
+      "manifest": "docs/research/fwd1-near-significant-candidates-v1.json",
+      "manifest_id": "FWD1_NEAR_SIGNIFICANT_CANDIDATES_V1",
+      "manifest_content_sha256": "0309b4fd6b4917872f792a53544ab849bb74e8b6468f14f033c0e84f281fa6f9",
+      "candidate_count": 9,
+      "scorer": "tools/msa_frozen_candidates_forward.py（#1071，2026-12-24 起向前計分）"
+    },
+    "tools": {
+      "prepare": "tools/msa_forward_final_test.py prepare --snapshot <strict FULL 快照> --draw-db <Owner 開獎庫> --out <scratch 路徑>",
+      "score": "tools/msa_forward_final_test.py score --draw-db <開獎庫> [--registration <已補登檔>]",
+      "verify": "tools/msa_forward_final_test.py verify [--registration <檔>]"
+    }
+  },
+  "candidates": {
+    "BIG_LOTTO": {
+      "status": "PENDING",
+      "strategy_id": "待 Mac 唯讀執行後填入",
+      "strategy_version": "待 Mac 唯讀執行後填入",
+      "strategy_fingerprint": "待 Mac 唯讀執行後填入",
+      "ticket_count": 10,
+      "selection_evidence": "待 Mac 唯讀執行後填入",
+      "ticket_program": "待 Mac 唯讀執行後填入",
+      "frozen_tickets": "待 Mac 唯讀執行後填入",
+      "exact_success_probability": "待 Mac 唯讀執行後填入",
+      "start_draw_id": "待 Mac 唯讀執行後填入",
+      "start_draw_inference": "待 Mac 唯讀執行後填入",
+      "start_draw_confirmed_by_owner": false,
+      "periods": 100
+    },
+    "DAILY_539": {
+      "status": "PENDING",
+      "strategy_id": "待 Mac 唯讀執行後填入",
+      "strategy_version": "待 Mac 唯讀執行後填入",
+      "strategy_fingerprint": "待 Mac 唯讀執行後填入",
+      "ticket_count": 10,
+      "selection_evidence": "待 Mac 唯讀執行後填入",
+      "ticket_program": "待 Mac 唯讀執行後填入",
+      "frozen_tickets": "待 Mac 唯讀執行後填入",
+      "exact_success_probability": "待 Mac 唯讀執行後填入",
+      "start_draw_id": "待 Mac 唯讀執行後填入",
+      "start_draw_inference": "待 Mac 唯讀執行後填入",
+      "start_draw_confirmed_by_owner": false,
+      "periods": 100
+    },
+    "POWER_LOTTO": {
+      "status": "PENDING",
+      "strategy_id": "待 Mac 唯讀執行後填入",
+      "strategy_version": "待 Mac 唯讀執行後填入",
+      "strategy_fingerprint": "待 Mac 唯讀執行後填入",
+      "ticket_count": 10,
+      "selection_evidence": "待 Mac 唯讀執行後填入",
+      "ticket_program": "待 Mac 唯讀執行後填入",
+      "frozen_tickets": "待 Mac 唯讀執行後填入",
+      "exact_success_probability": "待 Mac 唯讀執行後填入",
+      "start_draw_id": "待 Mac 唯讀執行後填入",
+      "start_draw_inference": "待 Mac 唯讀執行後填入",
+      "start_draw_confirmed_by_owner": false,
+      "periods": 100
+    }
+  },
+  "frozen_at": "待 Mac 唯讀執行後填入",
+  "inputs": "待 Mac 唯讀執行後填入",
+  "method_sha256": "be0a8137908bcea985ff1130d3b69317278eceecd96fa346f00832d9aff85ba9",
+  "content_sha256": "0cf0c307ed2929ae3d0295ba6c449986dd30eb9960010926156c17567386e31e"
+}

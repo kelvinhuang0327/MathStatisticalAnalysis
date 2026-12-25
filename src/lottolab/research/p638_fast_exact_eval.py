@@ -78,6 +78,13 @@ def verify(binary: Path, layout: PowerLayout, directory: Path) -> int:
     return int(_run(binary, ["verify", str(len(layout)), str(path)]))
 
 
+def table_and_direct(binary: Path, layout: PowerLayout, directory: Path) -> tuple[int, int]:
+    """Losing outcomes from the incremental tables and from the helper's direct count."""
+    path = _with_layout(layout, directory)
+    line = cast(dict[str, Any], json.loads(_run(binary, ["local", str(len(layout)), str(path)])))
+    return int(line["loss"]), int(line["direct"])
+
+
 def selftest(
     binary: Path, layout: PowerLayout, n: int, seed: int, directory: Path
 ) -> dict[str, Any]:

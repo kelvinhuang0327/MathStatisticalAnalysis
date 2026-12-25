@@ -747,3 +747,18 @@ def test_combined_path_refuses_a_backup_that_differs_from_the_checked_hash(
     assert "backup does not match the approved target snapshot" in capsys.readouterr().err
     assert _sha256(target) == changed[0]
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_combined_path_announces_its_wait_only_with_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    arguments = ["--source", str(source), FLAG, "--clone-target", str(target)]
+    assert merge_module.main(arguments) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+
+    monkeypatch.setattr("sys.stdin", _Terminal("n\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    assert merge_module.main([*arguments, "--execute"]) == 1
+
+    assert "正在檢查正式庫" in capsys.readouterr().err

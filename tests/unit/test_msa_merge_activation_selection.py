@@ -327,3 +327,12 @@ def test_target_that_no_longer_matches_the_checked_hash_is_not_activated(
 
     assert "target changed after integrity check" in capsys.readouterr().err
     assert _decisions(clone) == {}
+
+
+def test_activation_announces_its_wait_only_with_execute(
+    clone: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _activate(clone) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+    assert _activate(clone, "--execute") == 0
+    assert "正在檢查正式庫" in capsys.readouterr().err

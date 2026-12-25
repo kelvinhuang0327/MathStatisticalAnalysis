@@ -1695,3 +1695,16 @@ def test_backup_hash_that_differs_from_the_evidence_under_lock_is_refused(
     assert case.target.read_bytes() == tampered[0]
     assert case.source.exists() and case.manifest.exists()
     assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
+def test_pre_confirmation_wait_is_announced_only_when_a_write_is_requested(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert merge.main(["--source", str(case.source), "--check"]) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+
+    assert run_interactive(monkeypatch, case, "n") == 1
+
+    captured = capsys.readouterr()
+    assert "正在檢查正式庫" in captured.err
+    assert "正在檢查正式庫" not in captured.out

@@ -1110,6 +1110,15 @@ class _ImportTargetSnapshot(NamedTuple):
     integrity: IntegrityEvidence
 
 
+def _announce_pre_confirmation_check() -> None:
+    """Explain the long silent wait before the prompt; stderr keeps stdout unchanged."""
+    print(
+        "正在檢查正式庫（約 7–8 分鐘），完成後才會請你輸入 y；這段時間還沒有寫入。",  # noqa: RUF001
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _prepare_import_target(target: Path) -> _ImportTargetSnapshot:
     """Run the backup's quick_check and count rows before the owner confirms a write."""
     if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
@@ -2009,6 +2018,7 @@ def _activate_single_version_cohorts(
             f"insufficient clone-backup space: available {available_space}, "
             f"required {required_space} bytes"
         )
+    _announce_pre_confirmation_check()
     with _timed_step("pre-confirmation quick_check"):
         integrity_evidence = verify_database_integrity(target)
     if not sys.stdin.isatty():
@@ -3317,6 +3327,8 @@ def _merge_and_activate_single_version_cohorts(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    if execute:
+        _announce_pre_confirmation_check()
     prepared_target_snapshot = _prepare_import_target(target) if execute else None
     if prepared_target_snapshot is None:
         with closing(_readonly(target)) as connection:
@@ -3979,6 +3991,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
                 "from the official ranking until their lineage chain covers the new versions"
             )
+        _announce_pre_confirmation_check()
         target_snapshot = _prepare_import_target(target)
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")

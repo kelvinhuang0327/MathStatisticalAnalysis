@@ -51,6 +51,8 @@ function mockB649RecordPage() {
     window: 'FULL',
     criterion: 'M3_PLUS',
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -76,6 +78,8 @@ function mockB649Summary(recordsAvailable = true) {
     projection_sha256: recordsAvailable ? 'b'.repeat(64) : null,
     source_report_count: recordsAvailable ? 17 : null,
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -339,6 +343,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -425,6 +431,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -479,6 +487,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -526,6 +536,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -592,6 +604,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -649,6 +663,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -701,6 +717,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }
@@ -746,6 +764,8 @@ describe('Shared Replay Explorer R2 Architecture', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: B649_RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
         )
       }

@@ -295,3 +295,44 @@ def test_selection_options_require_single_version_activation(tmp_path: Path) -> 
     with pytest.raises(SystemExit) as refusal:
         merge_module.main(["--recover-check", "--only-strategy", "alpha"])
     assert refusal.value.code == 2
+
+
+@pytest.mark.parametrize("moment", ["after_check", "under_lock"])
+def test_target_that_no_longer_matches_the_checked_hash_is_not_activated(
+    clone: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], moment: str
+) -> None:
+    def tamper() -> None:
+        with sqlite3.connect(clone) as connection:
+            connection.execute("PRAGMA user_version=7")
+
+    if moment == "after_check":
+        original_check = merge_module.verify_database_integrity
+
+        def check_then_tamper(target: Path) -> object:
+            evidence = original_check(target)
+            tamper()
+            return evidence
+
+        monkeypatch.setattr(merge_module, "verify_database_integrity", check_then_tamper)
+    else:
+        original_backup = merge_module._backup
+
+        def tamper_then_backup(*args: object, **kwargs: object) -> object:
+            tamper()
+            return original_backup(*args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(merge_module, "_backup", tamper_then_backup)
+
+    assert _activate(clone, "--execute") == 1
+
+    assert "target changed after integrity check" in capsys.readouterr().err
+    assert _decisions(clone) == {}
+
+
+def test_activation_announces_its_wait_only_with_execute(
+    clone: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _activate(clone) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+    assert _activate(clone, "--execute") == 0
+    assert "正在檢查正式庫" in capsys.readouterr().err

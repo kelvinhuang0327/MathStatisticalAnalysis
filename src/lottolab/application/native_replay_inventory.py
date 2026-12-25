@@ -8,7 +8,7 @@ import hashlib
 import inspect
 import random
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -63,6 +63,7 @@ from lottolab.application.historical_replay_adapters import (
 from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
+    power_layout_spec,
     t539_layout_bindings,
 )
 from lottolab.application.powerlotto_source_fft_layout import (
@@ -115,6 +116,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
@@ -271,6 +273,24 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
 # the new behavior-only digest (algorithm source plus strategy identity/parameters
 # and runtime dependencies), never a descriptor or registration source.  If any
 # behavior source or parameter changes, the digest misses and the new digest is used.
+# Additive successor classes share legacy adapter modules. Their parent identities
+# retain their pinned pre-successor fingerprints despite the module source hash changing.
+_PRESERVED_ADDITIVE_PARENT_FINGERPRINTS = {
+    "legacy_biglotto__covering_strategy_research__214ecc206fc9": (
+        "01462efe88f6c8f874466ef307f968016b6717610f66ad21ffd82fc66ab3b5fd"
+    ),
+    "legacy_biglotto__backtest_sum_constraint__acb3b118300d": (
+        "ed9464715f8b435fae18643985f6cd9862a70fa07f1ccf092201a17dfaee3ee5"
+    ),
+    "legacy_biglotto__covering_strategy_research__214ecc206fc9_layout": (
+        "852d1667bf9d52ab9cba007ef659fa737bcb105d967a5e7bd86a650409b0c0f9"
+    ),
+    "legacy_biglotto__backtest_sum_constraint__acb3b118300d_layout": (
+        "c671a251ed53efcdb5ea8148af3fd9635b907c7144cc5bd621af5bbb5f180318"
+    ),
+}
+
+
 _NATIVE_LEGACY_FINGERPRINT_ALIASES: dict[tuple[str, str, str], str] = {
     (
         "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e__disjoint_repair_v1",
@@ -643,6 +663,7 @@ def native_strategy_inventory(
             *WAVE5_STRATEGIES,
             *WAVE6_STRATEGIES,
             *SOURCE_FFT_STRATEGIES,
+            *GSV2_POWER_STRATEGIES,
         ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
@@ -652,6 +673,12 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
         for binding in powerlotto_source_fft_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in GSV2_POWER_STRATEGIES:
+            binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
@@ -810,6 +837,8 @@ def native_strategy_inventory(
                 fingerprint_payload.update(
                     {"seed_contract": seed_contract, "seed_wrapper_sha256": wrapper_sha}
                 )
+            fingerprint = identity(fingerprint_payload)
+            fingerprint = _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS.get(sid, fingerprint)
             strategy = ReplayStrategy(
                 sid,
                 descriptor.strategy_name,
@@ -817,7 +846,7 @@ def native_strategy_inventory(
                 behavior,
                 descriptor.native_ticket_count,
                 max(descriptor.min_history, implementation.min_history),
-                fingerprint=identity(fingerprint_payload),
+                fingerprint=fingerprint,
                 seed_contract=seed_contract,
             )
             bindings[sid] = ReplayStrategyBinding(strategy, implementation)
@@ -877,6 +906,13 @@ def native_strategy_inventory(
     # LGV1: fourteen listed parents only; runs after every parent above is bound.
     if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         add_ledger_layout_variants(bindings, accounts)
+    for strategy_id, fingerprint in _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS.items():
+        binding = bindings.get(strategy_id)
+        if binding is not None:
+            stable_strategy = replace(binding.strategy, fingerprint=fingerprint)
+            bindings[strategy_id] = ReplayStrategyBinding(stable_strategy, binding.implementation)
+            if strategy_id in accounts:
+                accounts[strategy_id]["fingerprint"] = fingerprint
     if lottery_type is LotteryType.BIG_LOTTO:
         _add_source_order_v1_variants(bindings, accounts)
         # Only parents that already have a layout variant get one for the sibling.

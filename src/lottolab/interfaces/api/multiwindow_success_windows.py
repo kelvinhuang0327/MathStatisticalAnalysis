@@ -4,7 +4,16 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import (
+    MAX_EMAX,
+    MAX_PREC,
+    MIN_EMIN,
+    Context,
+    Decimal,
+    Inexact,
+    localcontext,
+)
+from functools import cache
 from typing import Annotated
 
 from fastapi import APIRouter, Path
@@ -38,10 +47,27 @@ CanonicalPositiveInteger = Annotated[
 RunId = Annotated[str, Path(min_length=1, max_length=128)]
 
 
-def _integer_text(value: int | str) -> str:
-    """Exact p-values over long windows pass Python's 4,300-digit int-to-str limit."""
+def _integer_text(value: int) -> str:
+    """Write an exact integer of any length in decimal digits.
 
-    return str(Decimal(value))
+    Exact p-values over long windows pass Python's 4,300-digit int-to-str limit, and
+    ``Decimal(value)`` takes time quadratic in the length. Joining halves does not.
+    """
+
+    def join(part: int, bits: int) -> Decimal:
+        if bits <= 1_024:
+            return Decimal(part)
+        low_bits = bits // 2
+        high = join(part >> low_bits, bits - low_bits)
+        return high * power(low_bits) + join(part & ((1 << low_bits) - 1), low_bits)
+
+    @cache
+    def power(exponent: int) -> Decimal:
+        return Decimal(2) ** exponent
+
+    with localcontext(Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN, traps=[Inexact])):
+        digits = str(join(abs(value), value.bit_length()))
+    return f"-{digits}" if value < 0 else digits
 
 
 class ExactRationalView(BaseModel):
@@ -53,11 +79,10 @@ class ExactRationalView(BaseModel):
 
     @classmethod
     def from_value(cls, value: ExactRational) -> ExactRationalView:
-        canonical = value.canonical_dict()
         return cls(
-            numerator=_integer_text(canonical["numerator"]),
-            denominator=_integer_text(canonical["denominator"]),
-            decimal_18=str(canonical["decimal_18"]),
+            numerator=_integer_text(value.numerator),
+            denominator=_integer_text(value.denominator),
+            decimal_18=str(value.canonical_dict()["decimal_18"]),
         )
 
 

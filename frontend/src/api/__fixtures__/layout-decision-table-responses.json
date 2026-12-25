@@ -1556,10 +1556,10 @@
         "best_known_value": 0.4395367090868672,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04421755034286758,
-        "ceiling_probability": "1643003/3734808",
-        "ceiling_value": 0.4399163223383906,
+        "ceiling_probability": "4723151/10737573",
+        "ceiling_value": 0.4398713750304655,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.00037961325152341223,
+        "gap_value": 0.0003346659435982414,
         "tickets": [
           {
             "main_numbers": [
@@ -1747,10 +1747,10 @@
         "best_known_value": 0.4608426177870921,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04680751051832735,
-        "ceiling_probability": "4958600/10737573",
-        "ceiling_value": 0.4617989558720579,
+        "ceiling_probability": "4954256/10737573",
+        "ceiling_value": 0.46139439517663816,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.0009563380849657553,
+        "gap_value": 0.0005517773895460362,
         "tickets": [
           {
             "main_numbers": [
@@ -1949,10 +1949,10 @@
         "best_known_value": 0.48098053675630426,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04880877288883251,
-        "ceiling_probability": "225362/466851",
-        "ceiling_value": 0.48272789391047677,
+        "ceiling_probability": "120332/249711",
+        "ceiling_value": 0.4818850591283524,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.001747357154172549,
+        "gap_value": 0.0009045223720481341,
         "tickets": [
           {
             "main_numbers": [
@@ -2162,10 +2162,10 @@
         "best_known_value": 0.5010428217810486,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.051295763124527535,
-        "ceiling_probability": "5408299/10737573",
-        "ceiling_value": 0.5036798352849382,
+        "ceiling_probability": "10788383/21475146",
+        "ceiling_value": 0.5023659908994332,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.002637013503889566,
+        "gap_value": 0.0013231691183845735,
         "tickets": [
           {
             "main_numbers": [
@@ -2386,10 +2386,10 @@
         "best_known_value": 0.5209741530977251,
         "best_known_source": "sealed_geometry",
         "structural_gain_value": 0.054195786314434495,
-        "ceiling_probability": "45026683/85900584",
-        "ceiling_value": 0.5241720242553881,
+        "ceiling_probability": "681385/1301524",
+        "ceiling_value": 0.5235285711212394,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.0031978711576629093,
+        "gap_value": 0.0025544180235142523,
         "tickets": [
           {
             "main_numbers": [
@@ -17862,10 +17862,10 @@
         "best_known_value": 0.8489901121480069,
         "best_known_source": "stored",
         "structural_gain_value": 0.11317879104809335,
-        "ceiling_probability": "501379/575757",
-        "ceiling_value": 0.8708170287117656,
-        "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.02182691656375867,
+        "ceiling_probability": "488812/575757",
+        "ceiling_value": 0.8489901121480069,
+        "ceiling_kind": "PROVEN_OPTIMUM",
+        "gap_value": 0.0,
         "tickets": [
           {
             "main_numbers": [
@@ -23164,10 +23164,10 @@
         "ticket_count": 20,
         "random_probability": "2182867581995283297921026246340981048986874288642371371283693931041927897015749531824572803655305712800/2376504446056473461502282594725188295816612234046415735649034503584342249979818425431086783780900273201",
         "random_value": 0.9185203022100348,
-        "best_known_probability": "10964293/11042724",
-        "best_known_value": 0.9928974952194767,
-        "best_known_source": "search-r3",
-        "structural_gain_value": 0.07437719300944186,
+        "best_known_probability": "3132727/3155064",
+        "best_known_value": 0.9929202703970506,
+        "best_known_source": "search-pws2",
+        "structural_gain_value": 0.0743999681870158,
         "ceiling_probability": null,
         "ceiling_value": null,
         "ceiling_kind": null,
@@ -23232,6 +23232,17 @@
             "main_numbers": [
               3,
               4,
+              5,
+              16,
+              18,
+              38
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              3,
+              4,
               10,
               20,
               32,
@@ -23242,46 +23253,24 @@
           {
             "main_numbers": [
               3,
-              10,
-              16,
-              17,
+              4,
               23,
-              30
+              29,
+              31,
+              37
             ],
             "special_number": 1
           },
           {
             "main_numbers": [
-              3,
-              14,
-              19,
-              20,
-              35,
-              36
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              4,
               5,
-              8,
-              15,
-              23,
-              34
-            ],
-            "special_number": 2
-          },
-          {
-            "main_numbers": [
-              4,
-              18,
-              26,
+              14,
+              20,
               27,
-              31,
+              32,
               36
             ],
-            "special_number": 7
+            "special_number": 1
           },
           {
             "main_numbers": [
@@ -23293,17 +23282,6 @@
               37
             ],
             "special_number": 3
-          },
-          {
-            "main_numbers": [
-              5,
-              20,
-              24,
-              32,
-              34,
-              37
-            ],
-            "special_number": 1
           },
           {
             "main_numbers": [
@@ -23320,19 +23298,74 @@
             "main_numbers": [
               8,
               14,
+              17,
+              18,
+              30,
+              31
+            ],
+            "special_number": 7
+          },
+          {
+            "main_numbers": [
+              8,
               15,
+              24,
               26,
-              29,
+              30,
               35
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              8,
+              17,
+              18,
+              26,
+              27,
+              29
+            ],
+            "special_number": 2
+          },
+          {
+            "main_numbers": [
+              9,
+              10,
+              17,
+              19,
+              32,
+              37
+            ],
+            "special_number": 6
+          },
+          {
+            "main_numbers": [
+              9,
+              14,
+              15,
+              31,
+              35,
+              38
+            ],
+            "special_number": 2
+          },
+          {
+            "main_numbers": [
+              9,
+              17,
+              18,
+              24,
+              30,
+              38
             ],
             "special_number": 1
           },
           {
             "main_numbers": [
-              8,
-              14,
-              17,
-              30,
+              9,
+              24,
+              27,
+              29,
               35,
               38
             ],
@@ -23340,56 +23373,23 @@
           },
           {
             "main_numbers": [
-              8,
-              17,
-              24,
-              26,
-              29,
-              31
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              9,
               10,
+              15,
               16,
               19,
-              29,
-              32
+              26,
+              34
             ],
             "special_number": 7
           },
           {
             "main_numbers": [
-              9,
-              14,
+              20,
+              23,
               24,
-              27,
-              31,
-              35
-            ],
-            "special_number": 2
-          },
-          {
-            "main_numbers": [
-              9,
-              15,
-              18,
-              27,
               30,
-              38
-            ],
-            "special_number": 6
-          },
-          {
-            "main_numbers": [
-              17,
-              18,
-              26,
-              29,
-              37,
-              38
+              34,
+              36
             ],
             "special_number": 2
           }

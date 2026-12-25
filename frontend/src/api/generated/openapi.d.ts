@@ -353,6 +353,11 @@ export interface paths {
                                     "application/json": components['schemas']["B649MultiTicketSummaryResponse"]
                                   }
                         }
+                  503: {
+                          content: {
+                                    "application/json": components['schemas']["B649MultiTicketApiErrorResponse"]
+                                  }
+                        }
                 }
         }
     }
@@ -2971,6 +2976,8 @@ export interface components {
           "window": components['schemas']["B649HistoryWindow"]
           "criterion": string
           "research_disclaimer": string
+          "selection_end_draw_id": string
+          "hidden_record_count": number
         }
     "B649ExactNativeRecordView": {
           "strategy_id": string
@@ -3145,9 +3152,11 @@ export interface components {
           "window": components['schemas']["B649HistoryWindow"]
           "criterion": string
           "research_disclaimer": string
+          "selection_end_draw_id": string
+          "hidden_record_count": number
           "projection_sha256": string
-          "provenance": components['schemas']["B649K5Provenance"]
-          "window_boundary": components['schemas']["B649K5WindowBoundary"]
+          "provenance": components['schemas']["B649K5Provenance"] | null
+          "window_boundary": components['schemas']["B649K5WindowBoundary"] | null
           "ties": Array<components['schemas']["B649K5Tie"]>
         }
     "B649K5Tie": {
@@ -3174,6 +3183,8 @@ export interface components {
           "window": components['schemas']["B649HistoryWindow"]
           "criterion": components['schemas']["B649SuccessCriterion"]
           "research_disclaimer": string
+          "selection_end_draw_id": string
+          "hidden_record_count": number
         }
     "B649MultiTicketRecordView": {
           "strategy_id": string
@@ -3226,6 +3237,8 @@ export interface components {
           "metrics_unavailable_strategy_count": number | null
           "primary_ranking_criterion": string
           "research_disclaimer": string
+          "selection_end_draw_id": string | null
+          "hidden_record_count": number
         }
     "B649NativeForecastApiErrorResponse": {
           "error_code": string

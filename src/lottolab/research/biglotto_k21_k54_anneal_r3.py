@@ -1,4 +1,8 @@
-"""Run and verify the Big Lotto K21-K54 exact annealing search (R3).
+"""Run and verify the Big Lotto K16-K54 exact annealing search (R3).
+
+K16-K20 were added by BGX1; the engine and its defaults are unchanged for
+K21-K54. ``--exchange PERMILLE`` mixes in degree-preserving exchanges of one
+number between two tickets (off by default).
 
 This research tool reads only explicit ticket JSON supplied on the command
 line. It never opens draw data or a database. The C engine anneals on a seeded
@@ -49,6 +53,10 @@ def _parse_tickets(text: str, count: int) -> list[list[int]]:
     return tickets
 
 
+FIRST_TICKET_COUNT = 16
+LAST_TICKET_COUNT = 54
+
+
 def capture_search(command: list[str], count: int, checkpoint: Path | None) -> str:
     if checkpoint is not None:
         command = [*command, "--progress"]
@@ -93,9 +101,12 @@ def _run_c(
     seconds: float,
     seed: int,
     checkpoint: Path | None = None,
+    exchange_permille: int = 0,
 ) -> dict[str, Any]:
-    if not 21 <= len(tickets) <= 54:
-        raise ValueError("ticket count must be 21..54")
+    if not FIRST_TICKET_COUNT <= len(tickets) <= LAST_TICKET_COUNT:
+        raise ValueError(f"ticket count must be {FIRST_TICKET_COUNT}..{LAST_TICKET_COUNT}")
+    if not 0 <= exchange_permille <= 1000:
+        raise ValueError("exchange_permille must be 0..1000")
     if any(
         len(ticket) != 6 or len(set(ticket)) != 6 or min(ticket) < 1 or max(ticket) > 49
         for ticket in tickets
@@ -105,6 +116,8 @@ def _run_c(
         executable = Path(_build_worker().name) / "big_k21_k54"
     command = [str(executable), str(len(tickets)), str(seconds), str(seed), "0", "25", "2"]
     command.extend(str(number) for ticket in tickets for number in ticket)
+    if exchange_permille:
+        command.extend(["--exchange", str(exchange_permille)])
     line = capture_search(command, len(tickets), checkpoint)
     prefix, ticket_text = line.split(" tickets=", 1)
     fields: dict[str, Any] = {}
@@ -147,6 +160,7 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=300)
     parser.add_argument("--seed", type=int, default=20261224)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--exchange", type=int, default=0, help="exchange moves per 1000")
     args = parser.parse_args()
     if args.check is not None:
         return check_certificate(args.check)
@@ -156,7 +170,7 @@ def main() -> int:
     if isinstance(raw_tickets, dict):
         raw_tickets = cast(dict[str, Any], raw_tickets)["tickets"]
     tickets = tuple(tuple(ticket) for ticket in raw_tickets)
-    result = _run_c(tickets, args.seconds, args.seed, args.checkpoint)
+    result = _run_c(tickets, args.seconds, args.seed, args.checkpoint, args.exchange)
     print(json.dumps(result, separators=(",", ":")))
     return 0
 

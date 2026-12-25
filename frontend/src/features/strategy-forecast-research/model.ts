@@ -6,6 +6,7 @@ import {
   type RankingWindow,
 } from '../../api/rankingMatrix'
 import {
+  assertB649RecordsShown,
   fetchB649MultiTicketRecords,
   type B649MultiTicketRecord,
 } from '../../api/b649MultiTicketRecords'
@@ -159,6 +160,7 @@ export async function fetchStrategyResearchRows(
       { prefixCount: 15, window, criterion: 'M3_PLUS', limit, offset },
       signal,
     )
+    assertB649RecordsShown(page)
     if (page.prefix_count !== 15 || page.window !== window || page.criterion !== 'M3_PLUS') {
       throw new Error('B649 K15 source identity did not match the requested M3_PLUS window.')
     }

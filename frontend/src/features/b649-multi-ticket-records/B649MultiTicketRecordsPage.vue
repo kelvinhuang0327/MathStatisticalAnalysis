@@ -7,6 +7,7 @@ import {
   B649_REPRODUCTION_STATUSES,
   B649_SUCCESS_CRITERIA,
   B649RecordsRequestError,
+  b649WithheldNotice,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649HistoryWindow,
@@ -50,6 +51,9 @@ let recordsController: AbortController | null = null
 let recordsGeneration = 0
 
 const recordsAvailable = computed(() => summary.value?.records_available === true)
+const withheldNotice = computed(() =>
+  summary.value === null ? null : b649WithheldNotice(summary.value),
+)
 const canQuery = computed(
   () =>
     recordsAvailable.value &&
@@ -374,7 +378,8 @@ onBeforeUnmount(() => {
           </label>
         </div>
         <div class="records-query__actions">
-          <p v-if="!recordsAvailable" role="status">
+          <p v-if="withheldNotice">成績不顯示，查詢已停用。</p>
+          <p v-else-if="!recordsAvailable" role="status">
             Checksum-pinned aggregate projection is currently unavailable; query remains disabled.
           </p>
           <p v-else-if="!canQuery">Please select all three required query parameters.</p>
@@ -385,7 +390,16 @@ onBeforeUnmount(() => {
         </div>
       </form>
 
-      <div v-if="queryState === 'idle'" class="records-state" role="status">
+      <div
+        v-if="withheldNotice"
+        class="records-state records-state--warning"
+        role="status"
+        data-testid="b649-withheld-notice"
+      >
+        <strong>挑選期終點之後的成績不顯示</strong>
+        <p>{{ withheldNotice }}</p>
+      </div>
+      <div v-else-if="queryState === 'idle'" class="records-state" role="status">
         No query submitted yet. The page does not automatically select rankings, latest data, or top strategies.
       </div>
       <div v-else-if="queryState === 'loading'" class="records-state" role="status" aria-live="polite">

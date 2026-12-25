@@ -21,6 +21,8 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
     items, total: items.length, limit: 100, offset: 0, ticket_count: 5,
     window: window as B649K5RecordPage['window'], criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     projection_sha256: k5Projection.projection_sha256, provenance: k5Projection.provenance,
     window_boundary: k5Packaged.find((r) => r.window === window)!.window_boundary,
     ties: k5Projection.ties_by_window[window],
@@ -29,7 +31,7 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
 const k10Packaged = JSON.parse(readFileSync('../src/lottolab/strategies/data/biglotto_exact_native_k10_115000084_records_v1.json', 'utf8')).records as B649K10Record[]
 function k10Page(window: string, records = k10Packaged) {
   const items = records.filter((r) => r.window === window)
-  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。' }
+  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。', selection_end_draw_id: '115000084', hidden_record_count: 0 }
 }
 
 function multiTicketPageForQuery(
@@ -50,6 +52,8 @@ function multiTicketPageForQuery(
     window,
     criterion,
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     items: items.slice(offset, offset + limit).map((item) => ({
       ...item,
       prefix_count: prefixCount,
@@ -176,6 +180,8 @@ const mockB649Summary = {
   metrics_unavailable_strategy_count: 86,
   primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
 }
 
 const mockB649Records5_300 = {
@@ -186,6 +192,8 @@ const mockB649Records5_300 = {
   window: 'RECENT_300',
   criterion: 'M3_PLUS',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',
@@ -306,6 +314,8 @@ const mockB649Records20_50 = {
   window: 'RECENT_50',
   criterion: 'M3_PLUS',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',
@@ -390,6 +400,8 @@ const mockB649ExactNativeRecords2_300 = {
   window: 'RECENT_300',
   criterion: 'OFFICIAL_ANY_PRIZE',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',

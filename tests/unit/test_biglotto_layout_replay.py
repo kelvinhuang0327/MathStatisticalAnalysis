@@ -79,8 +79,9 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         (sid, b.strategy.strategy_version) for sid, b in by_id.items() if sid.endswith("_layout")
     } == expected_layout_identities
     source_order_parents = {sid for sid in selection_parents if sid.endswith("__source_order_v1")}
-    # 30 parents, less three outside the default inventory and two above 10 tickets.
-    assert len(source_order_parents) == 25
+    # 30 parents, less three outside the default inventory and two above 10 tickets,
+    # plus the catalog-registered backtest_sum_constraint source-order successor.
+    assert len(source_order_parents) == 26
     assert Counter(
         p.native_ticket_count
         for sid, p in selection_parents.items()
@@ -92,8 +93,8 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         4: 7,
         5: 22,
         6: 3,
-        7: 9,
-        8: 3,
+        7: 11,
+        8: 4,
         10: 3,
     }
     for sid, strategy in selection_parents.items():

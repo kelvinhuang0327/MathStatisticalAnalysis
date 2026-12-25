@@ -1,4 +1,5 @@
 import {
+  b649WithheldNotice,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649HistoryWindow,
@@ -232,6 +233,8 @@ export function transformB649Record(
   }
 }
 
+export const B649_WITHHELD_REASON_CODE = 'AFTER_SELECTION_END'
+
 export function createUnavailableItem(
   game: GameCode,
   strategyId: string,
@@ -278,11 +281,25 @@ export async function loadB649BestReplayData(
   signal?: AbortSignal,
 ): Promise<BestReplayItem[]> {
   const summary = await fetchB649MultiTicketSummary(signal)
-  if (!summary.records_available) return []
-
   const availableCountsToFetch = ticketCounts.filter((c) =>
     B649_AVAILABLE_TICKET_COUNTS.includes(c),
   ) as B649PrefixCount[]
+  const withheldNotice = b649WithheldNotice(summary)
+  if (withheldNotice !== null) {
+    return availableCountsToFetch.map((count) =>
+      createUnavailableItem(
+        'B649',
+        'b649_after_selection_end',
+        null,
+        'withheld_source',
+        count,
+        horizon,
+        B649_WITHHELD_REASON_CODE,
+        withheldNotice,
+      ),
+    )
+  }
+  if (!summary.records_available) return []
 
   const results: BestReplayItem[] = []
 

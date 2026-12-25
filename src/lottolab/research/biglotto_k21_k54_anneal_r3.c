@@ -1,6 +1,9 @@
 // BIG_LOTTO any-prize layout search. Event depends only on the 7-set D = main draw + special:
 // a ticket wins iff |T & D| >= 3. Anneals on a fixed random sample of 7-sets, then counts all C(49,7) exactly.
 // usage: big_k21 K cpu_seconds seed start(0=given,1=random) T_high T_low  n1 n2 ... (K*6 numbers, 1..49)
+//        [--progress] [--exchange PERMILLE]
+// K is 16..54. --exchange makes PERMILLE/1000 of the moves a degree-preserving exchange
+// (ticket k gives number a to ticket l and takes b back); without it the run is unchanged.
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -23,6 +26,15 @@ static void report_best(const u64 *layout, double cpu) {
     putchar('\n');
     fflush(stdout);
 }
+// Replace number a by b in ticket k; returns the change in sampled losing sets.
+static long replace_delta(int k,int a,int b){u64 bb=1ULL<<b,ab=1ULL<<a,base=T[k]&~ab;long d=0;
+ for(int j=0;j<Ln[a];j++){int i=L[a][j];if(cv[i]==1&&!(D[i]&bb)&&PC(base&D[i])==2)d++;}
+ for(int j=0;j<Ln[b];j++){int i=L[b][j];if(cv[i]==0&&!(D[i]&ab)&&PC(base&D[i])==2)d--;}
+ return d;}
+static void replace_apply(int k,int a,int b){u64 bb=1ULL<<b,ab=1ULL<<a,base=T[k]&~ab;
+ for(int j=0;j<Ln[a];j++){int i=L[a][j];if(!(D[i]&bb)&&PC(base&D[i])==2)cv[i]--;}
+ for(int j=0;j<Ln[b];j++){int i=L[b][j];if(!(D[i]&ab)&&PC(base&D[i])==2)cv[i]++;}
+ T[k]=base|bb;}
 static long exact(){long lose=0;int c[5];
  for(c[0]=0;c[0]<43;c[0]++)for(c[1]=c[0]+1;c[1]<44;c[1]++)for(c[2]=c[1]+1;c[2]<45;c[2]++){u64 m3=(1ULL<<c[0])|(1ULL<<c[1])|(1ULL<<c[2]);
   int h=0;for(int k=0;k<K;k++)if((T[k]&m3)==m3){h=1;break;} if(h)continue;
@@ -36,8 +48,10 @@ static long exact(){long lose=0;int c[5];
 int main(int ac,char**av){
  if(ac<7)return 2;
  K=atoi(av[1]);
- if(K<21 || K>54 || ac<7+6*K)return 2;
- int report=ac==8+6*K && strcmp(av[7+6*K],"--progress")==0;
+ if(K<16 || K>54 || ac<7+6*K)return 2;
+ int report=0,xpm=0;
+ for(int i=7+6*K;i<ac;i++){if(strcmp(av[i],"--progress")==0)report=1;
+  else if(strcmp(av[i],"--exchange")==0&&i+1<ac)xpm=atoi(av[++i]);else return 2;}
  double lim=atof(av[2]);u64 seed=atoll(av[3]);int rnd=atoi(av[4]);double Th=atof(av[5]),Tl=atof(av[6]);
  s[0]=seed*0x9E3779B97F4A7C15ULL+1;s[1]=seed^0xD1B54A32D192ED03ULL;for(int i=0;i<20;i++)rn();
  for(int k=0;k<K;k++){T[k]=0;for(int j=0;j<6;j++)T[k]|=1ULL<<(atoi(av[7+6*k+j])-1);}
@@ -48,7 +62,16 @@ int main(int ac,char**av){
  long cur=0;for(int i=0;i<N;i++){cv[i]=0;for(int k=0;k<K;k++)cv[i]+=PC(T[k]&D[i])>=3;cur+=!cv[i];}
  long best=cur,ev=0;u64 B[64];memcpy(B,T,sizeof B);double t0=now(),t;
  while((t=now()-t0)<lim){double temp=Th*pow(Tl/Th,t/lim);
-  for(int z=0;z<8;z++){int k=rn()%K,a,b;do a=rn()%49;while(!(T[k]>>a&1));do b=rn()%49;while(T[k]>>b&1);
+  for(int z=0;z<8;z++){
+   if(xpm&&(int)(rn()%1000)<xpm){int k=rn()%K,l=rn()%K,a,b;if(k==l)continue;
+    u64 ka=T[k]&~T[l],lb=T[l]&~T[k];if(!ka||!lb)continue;
+    do a=rn()%49;while(!(ka>>a&1));do b=rn()%49;while(!(lb>>b&1));ev++;
+    long d=replace_delta(k,a,b);replace_apply(k,a,b);d+=replace_delta(l,b,a);
+    if(d<=0||ru()<exp(-d/temp)){replace_apply(l,b,a);cur+=d;
+     if(cur<best){best=cur;memcpy(B,T,sizeof B);if(report)report_best(B,now()-t0);}}
+    else replace_apply(k,b,a);
+    continue;}
+   int k=rn()%K,a,b;do a=rn()%49;while(!(T[k]>>a&1));do b=rn()%49;while(T[k]>>b&1);
    u64 bb=1ULL<<b,ab=1ULL<<a,base=T[k]&~ab;long d=0;ev++;
    for(int j=0;j<Ln[a];j++){int i=L[a][j];if(cv[i]==1&&!(D[i]&bb)&&PC(base&D[i])==2)d++;}
    for(int j=0;j<Ln[b];j++){int i=L[b][j];if(cv[i]==0&&!(D[i]&ab)&&PC(base&D[i])==2)d--;}

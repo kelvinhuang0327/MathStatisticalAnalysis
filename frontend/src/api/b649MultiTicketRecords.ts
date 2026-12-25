@@ -106,6 +106,7 @@ export type B649RecordsErrorKind =
   | 'INVALID_REQUEST'
   | 'MALFORMED_RESPONSE'
   | 'NETWORK'
+  | 'WITHHELD'
 
 export class B649RecordsRequestError extends Error {
   readonly status: number
@@ -124,6 +125,27 @@ export class B649RecordsRequestError extends Error {
     this.kind = kind
     this.errorCode = errorCode
   }
+}
+
+type B649SelectionEndFields = Pick<
+  B649MultiTicketSummary,
+  'selection_end_draw_id' | 'hidden_record_count'
+>
+
+/** Explain why totals that reach past the selection end are not shown. */
+export function b649WithheldNotice(value: B649SelectionEndFields): string | null {
+  if (!(value.hidden_record_count > 0)) return null
+  return `大樂透成績只顯示到挑選期終點（第 ${value.selection_end_draw_id} 期）。這批紀錄只有整段加總，含有終點之後的期別，無法扣除，所以 ${value.hidden_record_count} 筆全部不顯示。`
+}
+
+/** Stop before an empty response is mistaken for "no strategies". */
+export function assertB649RecordsShown(value: B649SelectionEndFields): void {
+  const notice = b649WithheldNotice(value)
+  if (notice !== null) throw new B649RecordsRequestError(notice, 200, 'WITHHELD')
+}
+
+export function isB649RecordsWithheld(error: unknown): error is B649RecordsRequestError {
+  return error instanceof B649RecordsRequestError && error.kind === 'WITHHELD'
 }
 
 export async function fetchB649MultiTicketSummary(
@@ -226,6 +248,16 @@ async function requestJson<T>(
   return payload
 }
 
+function hasSelectionEnd(value: Record<string, unknown>): boolean {
+  return (
+    isInteger(value.hidden_record_count) &&
+    (value.selection_end_draw_id === null
+      ? value.hidden_record_count === 0
+      : typeof value.selection_end_draw_id === 'string' &&
+        /^\d{9}$/.test(value.selection_end_draw_id))
+  )
+}
+
 function isSummary(value: unknown): value is B649MultiTicketSummary {
   if (!isRecord(value) || !isRecord(value.progress)) return false
   const progress = value.progress
@@ -242,12 +274,14 @@ function isSummary(value: unknown): value is B649MultiTicketSummary {
     isExactStringArray(value.success_criteria, B649_SUCCESS_CRITERIA) &&
     value.primary_ranking_criterion === B649_PRIMARY_RANKING_CRITERION &&
     Array.isArray(value.method_families) &&
-    value.method_families.every(isString) &&
+    // The catalog really has a family named "unknown"; it is not a placeholder here.
+    value.method_families.every((family) => family === 'unknown' || isString(family)) &&
     isExactStringArray(value.reproduction_statuses, B649_REPRODUCTION_STATUSES) &&
     isSha256(value.catalog_sha256) &&
     typeof value.records_available === 'boolean' &&
     (value.projection_sha256 === null || isSha256(value.projection_sha256)) &&
     (value.source_report_count === null || isInteger(value.source_report_count)) &&
+    hasSelectionEnd(value) &&
     value.research_disclaimer === B649_RESEARCH_DISCLAIMER
   )
 }
@@ -284,6 +318,7 @@ function isRecordPage(
     value.window === query.window &&
     value.criterion === query.criterion &&
     validPageRange &&
+    hasSelectionEnd(value) &&
     value.research_disclaimer === B649_RESEARCH_DISCLAIMER
   )
 }
@@ -344,6 +379,7 @@ function isExactNativeRecordPage(value: unknown): value is B649ExactNativeRecord
     B649_EXACT_NATIVE_TICKET_COUNTS.includes(value.ticket_count as B649ExactNativeTicketCount) &&
     B649_HISTORY_WINDOWS.includes(value.window as B649HistoryWindow) &&
     isString(value.criterion) &&
+    hasSelectionEnd(value) &&
     value.research_disclaimer === B649_RESEARCH_DISCLAIMER
   )
 }
@@ -394,18 +430,25 @@ function isExactNativeRecord(value: unknown): value is B649ExactNativeRecord | B
   )
 }
 
+function isK5Authority(value: Record<string, unknown>): boolean {
+  return isRecord(value.provenance) &&
+    value.provenance.k === 5 && value.provenance.cutoff === '115000084' &&
+    isExactNumberArray(value.provenance.sealed_manifest_k_values, [2, 3, 5]) &&
+    isExactNumberArray(value.provenance.target_evidence_k_values, [2, 3, 5]) &&
+    isExactNumberArray(value.provenance.source_ranking_k_values, [2, 3, 5, 10]) &&
+    isRecord(value.window_boundary) && value.window_boundary.last_target === '115000084'
+}
+
 function isK5RecordPage(value: Record<string, unknown>): value is B649K5RecordPage {
   return value.ticket_count === 5 && value.criterion === 'OFFICIAL_ANY_PRIZE' &&
     B649_HISTORY_WINDOWS.includes(value.window as B649HistoryWindow) &&
     Array.isArray(value.items) && value.items.every((row: unknown) =>
       isRecord(row) && isK5Record(row) && row.window === value.window) &&
     isInteger(value.total) && isInteger(value.limit) && isInteger(value.offset) &&
-    isSha256(value.projection_sha256) && isRecord(value.provenance) &&
-    value.provenance.k === 5 && value.provenance.cutoff === '115000084' &&
-    isExactNumberArray(value.provenance.sealed_manifest_k_values, [2, 3, 5]) &&
-    isExactNumberArray(value.provenance.target_evidence_k_values, [2, 3, 5]) &&
-    isExactNumberArray(value.provenance.source_ranking_k_values, [2, 3, 5, 10]) &&
-    isRecord(value.window_boundary) && value.window_boundary.last_target === '115000084' &&
+    isSha256(value.projection_sha256) && hasSelectionEnd(value) &&
+    (value.provenance === null && value.window_boundary === null
+      ? value.items.length === 0
+      : isK5Authority(value)) &&
     Array.isArray(value.ties) && value.ties.every((tie: unknown) =>
       isRecord(tie) && isInteger(tie.rank) && isString(tie.strategy_id)) &&
     value.research_disclaimer === B649_RESEARCH_DISCLAIMER

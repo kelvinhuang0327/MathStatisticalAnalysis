@@ -6341,6 +6341,7 @@
           "replay-backfill"
         ],
         "summary": "Strategies",
+        "description": "List strategies, or count one exact version in one Run.\n\nWith strategy_id and strategy_version (plus run_id and lottery_type) the page holds\nonly strategy_history_counts, so no whole-Run aggregation is needed.",
         "operationId": "strategies_api_v1_replay_backfill_strategies_get",
         "parameters": [
           {
@@ -6450,6 +6451,42 @@
                 }
               ],
               "title": "Run Id"
+            }
+          },
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Strategy Id"
+            }
+          },
+          {
+            "name": "strategy_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Strategy Version"
             }
           }
         ],
@@ -18336,6 +18373,14 @@
             "type": "integer",
             "title": "Draw Count"
           },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
+          },
           "event": {
             "type": "string",
             "title": "Event"
@@ -18399,6 +18444,8 @@
           "strategy_set_fingerprint",
           "status",
           "draw_count",
+          "selection_end_draw_id",
+          "hidden_draw_count",
           "event",
           "evidence_status",
           "research_only",
@@ -18710,6 +18757,57 @@
         "title": "OfficialRankingFamilyVerdict",
         "description": "Does any ranked strategy beat random tickets? Display only; ranks are unchanged."
       },
+      "OfficialRankingParameterSourceSummary": {
+        "properties": {
+          "items_total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Items Total"
+          },
+          "counts_by_category": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts By Category"
+          },
+          "counts_by_lookahead_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts By Lookahead Status"
+          },
+          "registry_status": {
+            "type": "string",
+            "enum": [
+              "READY",
+              "FALLBACK"
+            ],
+            "title": "Registry Status"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items_total",
+          "counts_by_category",
+          "counts_by_lookahead_status",
+          "registry_status",
+          "failure_reason"
+        ],
+        "title": "OfficialRankingParameterSourceSummary"
+      },
       "OfficialRankingResponse": {
         "properties": {
           "lottery_type": {
@@ -18739,6 +18837,9 @@
           },
           "eligibility_summary": {
             "$ref": "#/components/schemas/OfficialRankingEligibilitySummary"
+          },
+          "parameter_source_summary": {
+            "$ref": "#/components/schemas/OfficialRankingParameterSourceSummary"
           },
           "excluded_items": {
             "anyOf": [
@@ -18778,7 +18879,8 @@
           "window",
           "baseline_policy",
           "items",
-          "eligibility_summary"
+          "eligibility_summary",
+          "parameter_source_summary"
         ],
         "title": "OfficialRankingResponse"
       },
@@ -18799,6 +18901,53 @@
           "strategy_version": {
             "type": "string",
             "title": "Strategy Version"
+          },
+          "parameter_source_category": {
+            "type": "string",
+            "enum": [
+              "RULES_OR_MATH",
+              "BACKTEST_SELECTED",
+              "PORTED_ONLY",
+              "SOURCE_UNKNOWN",
+              "PENDING_AUDIT"
+            ],
+            "title": "Parameter Source Category"
+          },
+          "parameter_lookahead_status": {
+            "type": "string",
+            "enum": [
+              "CONFIRMED_NO_FUTURE",
+              "CONFIRMED_FUTURE",
+              "UNDETERMINED",
+              "NOT_AUDITED"
+            ],
+            "title": "Parameter Lookahead Status"
+          },
+          "parameter_source_text": {
+            "type": "string",
+            "title": "Parameter Source Text"
+          },
+          "parameter_source_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Source Reason"
+          },
+          "parameter_source_group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameter Source Group Id"
           },
           "execution_version": {
             "type": "string",
@@ -19221,6 +19370,11 @@
           "strategy_name",
           "registered",
           "strategy_version",
+          "parameter_source_category",
+          "parameter_lookahead_status",
+          "parameter_source_text",
+          "parameter_source_reason",
+          "parameter_source_group_id",
           "execution_version",
           "dataset_identity",
           "run_id",
@@ -19335,13 +19489,23 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
           "strategy_set_fingerprint",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638CurrentRankingPageResponse"
       },
@@ -19369,6 +19533,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19377,7 +19549,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638DrawPageResponse"
       },
@@ -19528,6 +19702,14 @@
               }
             ],
             "title": "Last Draw Date"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19545,7 +19727,9 @@
           "first_draw_number",
           "first_draw_date",
           "last_draw_number",
-          "last_draw_date"
+          "last_draw_date",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638MetricsResponse"
       },
@@ -19584,12 +19768,22 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638RankingPageResponse"
       },
@@ -19739,6 +19933,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -19747,7 +19949,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638ReplayPageResponse"
       },
@@ -20138,6 +20342,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -20146,7 +20358,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "P638StrategyPageResponse"
       },
@@ -21516,6 +21730,62 @@
         "title": "ReplayBackfillRunSourceView",
         "description": "Source identity metadata for a run."
       },
+      "ReplayBackfillStrategyHistoryCountsResponse": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id"
+          },
+          "lottery_type": {
+            "$ref": "#/components/schemas/LotteryType"
+          },
+          "strategy_id": {
+            "type": "string",
+            "title": "Strategy Id"
+          },
+          "strategy_version": {
+            "type": "string",
+            "title": "Strategy Version"
+          },
+          "evaluated_target_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Evaluated Target Count"
+          },
+          "persisted_cell_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Persisted Cell Count"
+          },
+          "saved_ticket_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Saved Ticket Count"
+          },
+          "execution_status_counts": {
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "type": "object",
+            "title": "Execution Status Counts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "run_id",
+          "lottery_type",
+          "strategy_id",
+          "strategy_version",
+          "evaluated_target_count",
+          "persisted_cell_count",
+          "saved_ticket_count",
+          "execution_status_counts"
+        ],
+        "title": "ReplayBackfillStrategyHistoryCountsResponse",
+        "description": "Exact status counts for one strategy version in one Run."
+      },
       "ReplayBackfillStrategyItemView": {
         "properties": {
           "strategy_id": {
@@ -21557,8 +21827,15 @@
             "title": "Executable"
           },
           "available_target_count": {
-            "type": "integer",
-            "minimum": 0.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Available Target Count"
           },
           "earliest_target_draw_number": {
@@ -21775,6 +22052,28 @@
                 "type": "null"
               }
             ]
+          },
+          "default_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Run Id"
+          },
+          "default_run_rule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Run Rule"
           }
         },
         "additionalProperties": false,
@@ -21788,7 +22087,6 @@
           "data_status",
           "source_kind",
           "executable",
-          "available_target_count",
           "training_status"
         ],
         "title": "ReplayBackfillStrategyItemView",
@@ -21828,6 +22126,16 @@
               }
             ],
             "title": "Next Cursor"
+          },
+          "strategy_history_counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplayBackfillStrategyHistoryCountsResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -25046,6 +25354,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25054,7 +25370,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539DrawPageResponse"
       },
@@ -25170,6 +25488,14 @@
               }
             ],
             "title": "Last Target Draw Date"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25183,7 +25509,9 @@
           "hit_distribution",
           "prize_tier_counts",
           "first_target_draw_date",
-          "last_target_draw_date"
+          "last_target_draw_date",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539MetricsResponse"
       },
@@ -25222,12 +25550,22 @@
             "type": "string",
             "title": "Disclaimer",
             "default": "Historical winning rank describes past replay only and does not guarantee future winning. There is no universal cross-lottery hit threshold."
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
         "required": [
           "run_id",
-          "items"
+          "items",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539RankingPageResponse"
       },
@@ -25372,6 +25710,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25380,7 +25726,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539ReplayPageResponse"
       },
@@ -25700,6 +26048,14 @@
           "offset": {
             "type": "integer",
             "title": "Offset"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id"
+          },
+          "hidden_draw_count": {
+            "type": "integer",
+            "title": "Hidden Draw Count"
           }
         },
         "type": "object",
@@ -25708,7 +26064,9 @@
           "items",
           "total_count",
           "limit",
-          "offset"
+          "offset",
+          "selection_end_draw_id",
+          "hidden_draw_count"
         ],
         "title": "T539StrategyPageResponse"
       },

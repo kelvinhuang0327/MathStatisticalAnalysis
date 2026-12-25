@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 728,
+    "current_executable_versions": 727,
     "cau1_active_versions": 462,
-    "added_after_cau1": 267,
+    "added_after_cau1": 266,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -24,7 +24,7 @@
     "d_keyword_document_blobs_checked": 75
   },
   "category_counts": {
-    "SOURCE_UNKNOWN": 561,
+    "SOURCE_UNKNOWN": 560,
     "PENDING_AUDIT": 0,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
@@ -32,7 +32,7 @@
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
-      "SOURCE_UNKNOWN": 323,
+      "SOURCE_UNKNOWN": 322,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 54,
       "RULES_OR_MATH": 41
@@ -94440,39 +94440,6 @@
       "evidence": [],
       "layout_of": "biglotto_zone_split_3bet_bet3",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
-    },
-    {
-      "audit": {
-        "cau1_class": "UNPROVEN",
-        "cau1_evidence": [],
-        "cau1_first_commit_date": "2026-08-21",
-        "cau1_note": "和值帶與池大小查無推導來源。",
-        "src2": {
-          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "missing": "Missing: no parameter value recorded for the group",
-          "parent_key": null,
-          "rule": "STILL_UNKNOWN",
-          "selection_end": null
-        }
-      },
-      "category": "SOURCE_UNKNOWN",
-      "display_text": "參數：來源不明",
-      "evidence": [
-        {
-          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
-          "line": 260,
-          "path": "src/lottolab/strategies/adapters/biglotto_batch17.py",
-          "quote": "_SUMC_STRATEGY_ID = \"legacy_biglotto__backtest_sum_constraint__acb3b118300d\"",
-          "repository": "MathStatisticalAnalysis"
-        }
-      ],
-      "group_id": "PRV1-G107",
-      "lookahead_status": "UNDETERMINED",
-      "lottery_type": "BIG_LOTTO",
-      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
-      "strategy_id": "cat2_k1_fake_probe",
-      "strategy_name": "CAT2 K1 fake probe",
-      "strategy_version": "v1.0"
     },
     {
       "lottery_type": "BIG_LOTTO",

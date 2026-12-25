@@ -20,7 +20,7 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from functools import lru_cache
 from pathlib import Path
 from typing import NoReturn, cast
@@ -30,6 +30,29 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
 TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
 TEST_FREE_BYTES_OVERRIDE_ENV = "MSA_RUN_GUARD_FREE_BYTES"
+CODEX_SESSIONS_ROOT_ENV = "CODEX_SESSIONS_ROOT"
+CODEX_TAIL_STEPS = tuple(mib * 1024 * 1024 for mib in (1, 2, 4, 8))
+RESUME_TRIGGERS = frozenset(("resume_interrupted_task", "app_update_resume"))
+RESUME_GRACE_MINUTES = 30
+RESUME_BLOCKED_EXIT = 4
+OWNER_STOP_PATTERN = re.compile(
+    r"(?<!沒有)(?<!沒)(?<!未)(?:owner|擁有者|使用者)(?:明確)?"
+    r"(?:要求|指示|下令|叫)(?:我|本任務|本對話)?(?:先)?(?:停止|停下|中止|暫停|停)"
+    r"|owner(?:has)?(?:asked|requested|told|instructed)(?:me|us)?(?:to)?(?:stop|halt|pause)",
+    re.IGNORECASE,
+)
+# Steps only the Owner can take. Vague wording such as "needs Owner to look at the
+# result" or agent work such as "push" and "merge latest main" must not match.
+OWNER_ACTION_PATTERN = re.compile(
+    r"輸入\s*y\b|--execute|在終端機|(?:合併|merge)\s*(?:PR\b|#\d)|接上電源|清空垃圾桶|重開機|"
+    r"重新啟動\s*Mac|(?:換|切換)網路|登入|(?<!已)(?:授權|核准)|指定接手|決定是否|選擇|"
+    r"提供.{0,20}(?:密碼|金鑰|憑證|帳號)|"
+    r"(?:owner|請).{0,20}(?:釋出|騰出|清出).{0,20}(?:空間|GiB)|"
+    r"\b(?:(?:log|sign)\s+in|authorize|decide\s+whether|choose|type\s+y)\b|"
+    r"\bprovide\b.{0,30}(?:password|key|token|credential)|"
+    r"\bowner\s+frees?\s+(?:at\s+least\s+)?[\d.]+\s*GiB",
+    re.IGNORECASE,
+)
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
@@ -459,6 +482,94 @@ def _conversation_id() -> str | None:
     if claude_id:
         return f"claude:{claude_id}"
     return None
+
+
+def _last_turn_start(window: bytes, default_zone: tzinfo | None) -> tuple[datetime, str] | None:
+    """Return time and trigger of the newest complete task_started line in ``window``.
+
+    Only the event type, the trigger name and the timestamp are matched; message
+    content is never decoded. A line cut off at either edge is skipped.
+    """
+    end = len(window)
+    while (hit := window.rfind(b'"task_started"', 0, end)) >= 0:
+        begin = window.rfind(b"\n", 0, hit) + 1
+        stop = window.find(b"\n", hit)
+        line = window[begin : len(window) if stop < 0 else stop]
+        end = begin
+        if not line.rstrip().endswith(b"}") or not re.search(
+            rb'"type"\s*:\s*"event_msg"', line
+        ):
+            continue
+        if not re.search(rb'"type"\s*:\s*"task_started"', line):
+            continue
+        timestamp_match = re.search(rb'"timestamp"\s*:\s*"([^"\\]*)"', line)
+        trigger_match = re.search(rb'"turn_trigger"\s*:\s*"([^"\\]*)"', line)
+        if timestamp_match is None or trigger_match is None:
+            continue
+        try:
+            timestamp = timestamp_match.group(1).decode("ascii")
+            trigger = trigger_match.group(1).decode("ascii")
+            started_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=default_zone)
+        return started_at, trigger
+    return None
+
+
+def _recent_codex_resume(now: datetime) -> tuple[bool | None, str | None, float | None]:
+    """Read this Codex conversation log from its tail for a recent automatic resume.
+
+    The window grows up to 8 MiB until a turn start is visible. ``None`` means the
+    record cannot be classified; callers must fail open and warn.
+    """
+    conversation_id = os.environ.get("CODEX_THREAD_ID")
+    if not conversation_id or re.fullmatch(r"[A-Za-z0-9-]{1,128}", conversation_id) is None:
+        return None, None, None
+    latest: tuple[datetime, str] | None = None
+    try:
+        sessions_root = Path(
+            os.environ.get(CODEX_SESSIONS_ROOT_ENV) or Path.home() / ".codex" / "sessions"
+        )
+        # A log continued under the same conversation is named <id>_<segment id>.
+        # One directory walk: listing dominates the cost when the machine is busy.
+        own_log = re.compile(rf"-{conversation_id}(?:_[^.]*)?\.jsonl$")
+        candidates = [
+            path
+            for path in sessions_root.glob(f"*/*/*/rollout-*-{conversation_id}*.jsonl")
+            if own_log.search(path.name)
+        ]
+        if len(candidates) != 1:
+            return None, None, None
+        with candidates[0].open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            for limit in CODEX_TAIL_STEPS:
+                stream.seek(max(0, size - limit))
+                latest = _last_turn_start(stream.read(min(size, limit)), now.tzinfo)
+                if latest is not None or limit >= size:
+                    break
+    except (OSError, RuntimeError):
+        return None, None, None
+    if latest is None:
+        return None, None, None
+    elapsed = (now.astimezone(latest[0].tzinfo) - latest[0]).total_seconds() / 60
+    if elapsed < 0:
+        return None, latest[1], elapsed
+    return latest[1] in RESUME_TRIGGERS, latest[1], elapsed
+
+
+def _owner_incomplete_exit(reason: str | None, next_step: str | None, next_by: str) -> bool:
+    """Allow an early incomplete finish only for an Owner stop or an Owner-only step."""
+    if reason is None or not reason.strip():
+        return False
+    if OWNER_STOP_PATTERN.search(re.sub(r"\s+", "", reason)):
+        return True
+    return (
+        next_by == "owner"
+        and next_step is not None
+        and OWNER_ACTION_PATTERN.search(next_step) is not None
+    )
 
 
 def _print_duplicate(path: Path) -> None:
@@ -1832,6 +1943,32 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
 
     outcome = args.outcome or "COMPLETED"
     next_by = args.next_by or "agent"
+    resume_warning: str | None = None
+    if outcome != "COMPLETED" and registered_conversation is not None:
+        if registered_conversation.startswith("codex:"):
+            is_recent_resume, trigger, elapsed_minutes = _recent_codex_resume(now)
+            if is_recent_resume is None:
+                resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
+            elif (
+                is_recent_resume
+                and elapsed_minutes is not None
+                and elapsed_minutes < RESUME_GRACE_MINUTES
+                and not _owner_incomplete_exit(args.reason, args.next, next_by)
+            ):
+                output_root = _output_path_for_owner(owner, roots[0].parent) or path
+                print("INCOMPLETE_FINISH_BLOCKED=recent automatic Codex resume")
+                print(f"RESUME_TRIGGER={trigger}")
+                print(f"RESUMED_MINUTES_AGO={elapsed_minutes:.2f}")
+                print(f"PROGRESS_PATH={output_root / 'progress.md'}")
+                print("NEXT=接著做")
+                print(
+                    "EXIT=只有 Owner 要求停止(--reason 寫明)、或下一步只有 Owner 能做"
+                    "(--reason 加 --next-by owner、--next 寫出 Owner 動作)才可現在結案。"
+                )
+                print(f"ERROR_CODE={RESUME_BLOCKED_EXIT}")
+                return RESUME_BLOCKED_EXIT
+        else:
+            resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
     free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1861,6 +1998,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
         return 1
     print(f"FINISHED={path}")
+    if resume_warning is not None:
+        print(resume_warning)
     if previous_marker is not None:
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)
@@ -2336,6 +2475,8 @@ def _reason_for_result(
         if mode == "release":
             return "RELEASED", _find_display_path(output, "RELEASED=")
         return "FINISHED", _find_display_path(output, "FINISHED=")
+    if exit_code == RESUME_BLOCKED_EXIT:
+        return "RESUME_FINISH_BLOCKED", None
     if exit_code == 1:
         return "IO_ERROR", None
     if exit_code == 2:

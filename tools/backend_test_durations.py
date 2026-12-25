@@ -198,7 +198,7 @@ def build_summary(
     safe_limit = max(0, min(int(limit), _TOP_FILES))
     top = rows[:safe_limit]
     all_file_totals = [
-        [str(row["test_file"]), row["observed_total_seconds"]]
+        [str(row["test_file"]), round(cast(float, row["observed_total_seconds"]), 3)]
         for row in sorted(rows, key=lambda row: str(row["test_file"]))
         if row["observed_total_seconds"] is not None
     ]

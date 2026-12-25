@@ -1077,6 +1077,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/B649MultiTicketApiErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -8832,6 +8842,16 @@
           "research_disclaimer": {
             "type": "string",
             "title": "Research Disclaimer"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id",
+            "description": "Last BIG_LOTTO draw whose results may be shown. Aggregates that include any later draw are withheld as a whole."
+          },
+          "hidden_record_count": {
+            "type": "integer",
+            "title": "Hidden Record Count",
+            "description": "Number of matching records withheld because their totals include draws after selection_end_draw_id."
           }
         },
         "additionalProperties": false,
@@ -8844,7 +8864,9 @@
           "ticket_count",
           "window",
           "criterion",
-          "research_disclaimer"
+          "research_disclaimer",
+          "selection_end_draw_id",
+          "hidden_record_count"
         ],
         "title": "B649ExactNativeRecordPageResponse"
       },
@@ -10129,15 +10151,39 @@
             "type": "string",
             "title": "Research Disclaimer"
           },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id",
+            "description": "Last BIG_LOTTO draw whose results may be shown. Aggregates that include any later draw are withheld as a whole."
+          },
+          "hidden_record_count": {
+            "type": "integer",
+            "title": "Hidden Record Count",
+            "description": "Number of matching records withheld because their totals include draws after selection_end_draw_id."
+          },
           "projection_sha256": {
             "type": "string",
             "title": "Projection Sha256"
           },
           "provenance": {
-            "$ref": "#/components/schemas/B649K5Provenance"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/B649K5Provenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "window_boundary": {
-            "$ref": "#/components/schemas/B649K5WindowBoundary"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/B649K5WindowBoundary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "ties": {
             "items": {
@@ -10158,6 +10204,8 @@
           "window",
           "criterion",
           "research_disclaimer",
+          "selection_end_draw_id",
+          "hidden_record_count",
           "projection_sha256",
           "provenance",
           "window_boundary",
@@ -10269,6 +10317,16 @@
           "research_disclaimer": {
             "type": "string",
             "title": "Research Disclaimer"
+          },
+          "selection_end_draw_id": {
+            "type": "string",
+            "title": "Selection End Draw Id",
+            "description": "Last BIG_LOTTO draw whose results may be shown. Aggregates that include any later draw are withheld as a whole."
+          },
+          "hidden_record_count": {
+            "type": "integer",
+            "title": "Hidden Record Count",
+            "description": "Number of matching records withheld because their totals include draws after selection_end_draw_id."
           }
         },
         "additionalProperties": false,
@@ -10281,7 +10339,9 @@
           "prefix_count",
           "window",
           "criterion",
-          "research_disclaimer"
+          "research_disclaimer",
+          "selection_end_draw_id",
+          "hidden_record_count"
         ],
         "title": "B649MultiTicketRecordPageResponse"
       },
@@ -10744,6 +10804,23 @@
           "research_disclaimer": {
             "type": "string",
             "title": "Research Disclaimer"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id",
+            "description": "Last BIG_LOTTO draw whose results may be shown. Aggregates that include any later draw are withheld as a whole."
+          },
+          "hidden_record_count": {
+            "type": "integer",
+            "title": "Hidden Record Count",
+            "description": "Number of matching records withheld because their totals include draws after selection_end_draw_id."
           }
         },
         "additionalProperties": false,
@@ -10762,7 +10839,9 @@
           "metrics_available_strategy_count",
           "metrics_unavailable_strategy_count",
           "primary_ranking_criterion",
-          "research_disclaimer"
+          "research_disclaimer",
+          "selection_end_draw_id",
+          "hidden_record_count"
         ],
         "title": "B649MultiTicketSummaryResponse"
       },

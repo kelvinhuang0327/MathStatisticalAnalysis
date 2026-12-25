@@ -27,6 +27,7 @@ from lottolab.domain.biglotto_full_strategy_catalog import (
     ReproductionStatus,
     load_full_strategy_catalog,
 )
+from lottolab.infrastructure import b649_packaged_record_bound
 from lottolab.infrastructure.biglotto_multi_ticket_record_reader import (
     K5_PROJECTION_RESOURCE_NAME,
     K10_PROJECTION_RESOURCE_NAME,
@@ -45,6 +46,21 @@ DISCLAIMER = (
     "歷史成功率、排名與隨機基準差異僅供描述性研究，"  # noqa: RUF001
     "不構成未來預測、推薦、上線決策或中獎保證。"
 )
+PROJECTION_V1_SHA256 = "82f69939716e82d5896769b58886a300d890247c263f29f4df0c0eac534be2c4"
+
+
+@pytest.fixture(autouse=True)
+def selection_end_at_projection_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover the full packaged projections, which end at 115000084.
+
+    The real selection end is earlier, so the routes withhold the aggregates
+    (see tests/unit/test_b649_packaged_records_selection_end.py).
+    """
+
+    def projection_end(lottery: str) -> int:
+        return 115000084
+
+    monkeypatch.setattr(b649_packaged_record_bound, "read_selection_end", projection_end)
 
 
 class _Reader:
@@ -142,7 +158,7 @@ def _dataset() -> B649MultiTicketRecordDataset:
             ),
         ),
         catalog_sha256="c" * 64,
-        projection_sha256="d" * 64,
+        projection_sha256=PROJECTION_V1_SHA256,
         source_report_count=1,
         metrics_available_strategy_count=1,
         metrics_unavailable_strategy_count=0,
@@ -507,6 +523,8 @@ def test_k10_formal_app_preserves_every_packaged_field_and_source_order(
         "window",
         "criterion",
         "research_disclaimer",
+        "selection_end_draw_id",
+        "hidden_record_count",
     }
     assert [r["official_rank"] for r in payload["items"]] == [1, 2]
     assert [r["source_order"] for r in payload["items"]] == [1, 2]

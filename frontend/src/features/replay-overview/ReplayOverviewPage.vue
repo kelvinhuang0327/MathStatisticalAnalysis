@@ -53,6 +53,7 @@ const errorMessage = ref('')
 const rawItems = ref<ReplayOverviewStrategyItem[]>([])
 const matrixRows = ref<ReplayOverviewMatrixRow[]>([])
 const summary = ref<ReplayOverviewSummary | null>(null)
+const matrixUnavailableReason = ref<string | null>(null)
 let abortController: AbortController | undefined
 let fetchGeneration = 0
 
@@ -185,6 +186,7 @@ async function loadData(): Promise<void> {
       if (generation !== fetchGeneration) return
 
       matrixRows.value = matrixResult.rows
+      matrixUnavailableReason.value = matrixResult.unavailableReason
       if (!matrixResult.isDimensionAvailable) {
         state.value = 'unavailable'
       } else {
@@ -425,7 +427,7 @@ onBeforeUnmount(() => {
           Evidence Unavailable for {{ selectedGame }} ({{ selectedTicketCount }} Tickets)
         </h3>
         <p class="unavailable-card__reason">
-          {{ summary?.unavailableReason ?? `No canonical ${selectedTicketCount}-ticket backtest evidence is recorded in ${selectedGame} upstream authority.` }}
+          {{ (activeViewMode === 'matrix' ? matrixUnavailableReason : summary?.unavailableReason) ?? `No canonical ${selectedTicketCount}-ticket backtest evidence is recorded in ${selectedGame} upstream authority.` }}
         </p>
         <div class="unavailable-card__notes">
           <ul>

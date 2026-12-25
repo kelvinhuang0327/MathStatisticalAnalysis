@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import groupby, pairwise
+from operator import itemgetter
 from pathlib import Path
 from typing import cast
 
@@ -26,7 +28,10 @@ from lottolab.domain.prize_evaluation import (
 )
 from lottolab.infrastructure.persistence.t539_historical_repositories import (
     install_t539_extension_views,
+    t539_parallel_read,
     t539_run_draw_boundary,
+    t539_stored_identities,
+    t539_stored_run_ids,
 )
 
 BUSY_TIMEOUT_MS = 5_000
@@ -124,9 +129,13 @@ def _json_list(value: object, label: str) -> tuple[int, ...]:
         raise MultiWindowSuccessResultsUnavailableError(
             f"multi-window source has malformed {label}"
         ) from exc
-    if not isinstance(decoded, list):
+    return _integer_list(decoded, label)
+
+
+def _integer_list(value: object, label: str) -> tuple[int, ...]:
+    if not isinstance(value, list):
         raise MultiWindowSuccessResultsUnavailableError(f"multi-window source has invalid {label}")
-    items = cast(list[object], decoded)
+    items = cast(list[object], value)
     if any(type(item) is not int for item in items):
         raise MultiWindowSuccessResultsUnavailableError(f"multi-window source has invalid {label}")
     return tuple(cast(list[int], items))
@@ -163,6 +172,88 @@ class _TargetAccumulator:
     @property
     def ticket_count(self) -> int:
         return len(self.ticket_positions)
+
+
+def _t539_target_outcome(
+    target_id: str,
+    tickets: Iterable[list[object]],
+    meta: _StrategyMeta,
+    draws: Mapping[str, tuple[int, str]],
+) -> TargetOutcome:
+    """Re-evaluate every ticket of one target and total its official prizes."""
+    if target_id not in draws:
+        raise MultiWindowSuccessResultsUnavailableError("T539 replay target has no source draw")
+    target_order, target_date = draws[target_id]
+    cutoff_draw_id: str | None = None
+    cutoff_draw_date: str | None = None
+    cutoff_order: int | None = None
+    native_ticket_count = 0
+    positions: list[int] = []
+    tier_counts: dict[tuple[str, int], int] = {}
+    for row in tickets:
+        cutoff = draws.get(cast(str, row[1]))
+        if cutoff is not None and cutoff[0] >= target_order:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 replay violates causal cutoff ordering"
+            )
+        if not positions:
+            cutoff_draw_id = None if row[1] is None else _text(row[1], "T539 cutoff draw id")
+            cutoff_draw_date = None if row[2] is None else _text(row[2], "T539 cutoff draw date")
+            cutoff_order = None if cutoff is None else cutoff[0]
+            native_ticket_count = _integer(row[3], "T539 target native ticket count", minimum=1)
+        if _text(row[7], "T539 ticket execution status") != "SUCCESS":
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 normal evidence is not successful"
+            )
+        position = _integer(row[4], "T539 ticket position", minimum=1)
+        if position in positions:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 replay has duplicate ticket positions"
+            )
+        expected_hits = _integer(row[10], "T539 persisted hit count", minimum=0)
+        if row[6] is not None and _integer(
+            row[6], "T539 ticket hit count", minimum=0
+        ) != expected_hits:
+            raise MultiWindowSuccessResultsUnavailableError("T539 ticket score columns disagree")
+        if len(_integer_list(row[9], "T539 hit_numbers_json")) != expected_hits:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 hit-number count disagrees with score"
+            )
+        evaluation = evaluate_daily_539_ticket(
+            predicted_main_numbers=_integer_list(row[5], "T539 main_numbers_json"),
+            winning_main_numbers=_integer_list(row[8], "T539 actual_main_numbers_json"),
+        )
+        if evaluation.zone1_hits != expected_hits:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 persisted score disagrees with the official evaluator"
+            )
+        if evaluation.prize_tier is not None:
+            tier = (evaluation.prize_tier, evaluation.prize_tier_order or 0)
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
+        positions.append(position)
+    if sorted(positions) != list(range(1, meta.native_ticket_count + 1)):
+        raise MultiWindowSuccessResultsUnavailableError(
+            "T539 complete target does not contain its exact native ticket set"
+        )
+    if native_ticket_count != meta.native_ticket_count:
+        raise MultiWindowSuccessResultsUnavailableError(
+            "T539 target native ticket count conflicts with strategy coverage"
+        )
+    return TargetOutcome(
+        target_id=target_id,
+        target_date=target_date,
+        cutoff_draw_id=cutoff_draw_id,
+        cutoff_draw_date=cutoff_draw_date,
+        target_order=target_order,
+        cutoff_order=cutoff_order,
+        native_ticket_count=native_ticket_count,
+        ticket_count=len(positions),
+        winning_ticket_count=sum(tier_counts.values()),
+        tier_counts=tuple(
+            (tier_id, order, count)
+            for (tier_id, order), count in sorted(tier_counts.items(), key=lambda item: item[0][1])
+        ),
+    )
 
 
 class SQLiteMultiWindowSuccessSourceReader:
@@ -244,15 +335,30 @@ class SQLiteMultiWindowSuccessSourceReader:
             raise MultiWindowSuccessResultsUnavailableError(
                 "T539 strategy-set identity does not match its coverage ledger"
             )
-        failure_count = _count(
-            connection,
-            "SELECT COUNT(*) FROM failure_ledger WHERE run_id = ?",
-            run_id,
+        stored_run_ids = t539_stored_run_ids(connection, run_id)
+        failure_count = sum(
+            _count(
+                connection, "SELECT COUNT(*) FROM main.failure_ledger WHERE run_id = ?", stored
+            )
+            for stored in stored_run_ids
         )
-        failed_target_count = _count(
-            connection,
-            "SELECT COUNT(*) FROM target_completion WHERE run_id = ? AND status <> 'SUCCESS'",
-            run_id,
+        failed_target_count = sum(
+            t539_parallel_read(
+                lambda: _read_only_connection(self.database),
+                lambda reader, part: _count(
+                    reader,
+                    "SELECT COUNT(*) FROM main.target_completion WHERE run_id = ? "
+                    "AND strategy_id = ? AND strategy_version = ? AND status <> 'SUCCESS'",
+                    *part,
+                ),
+                [
+                    (stored, *identity)
+                    for stored in stored_run_ids
+                    for identity in t539_stored_identities(
+                        connection, (stored,), "target_completion"
+                    )
+                ],
+            )
         )
         if failure_count != 0 or failed_target_count != 0:
             raise MultiWindowSuccessResultsUnavailableError(
@@ -273,7 +379,7 @@ class SQLiteMultiWindowSuccessSourceReader:
             as_of_date,
             t539_run_draw_boundary(connection, run_id),
         )
-        observations = self._read_t539_observations(connection, run_id, strategy_metadata)
+        observations = self._read_t539_observations(connection, stored_run_ids, strategy_metadata)
         strategies = tuple(
             StrategySource(
                 strategy_id=meta.strategy_id,
@@ -350,186 +456,99 @@ class SQLiteMultiWindowSuccessSourceReader:
     def _read_t539_observations(
         self,
         connection: sqlite3.Connection,
-        run_id: str,
+        stored_run_ids: tuple[str, ...],
         strategy_metadata: tuple[_StrategyMeta, ...],
     ) -> dict[tuple[str, str], tuple[TargetOutcome, ...]]:
-        metadata_by_identity = {
-            (item.strategy_id, item.strategy_version): item for item in strategy_metadata
-        }
-        result: dict[tuple[str, str], list[TargetOutcome]] = {
-            key: [] for key in metadata_by_identity
-        }
-        current_identity: tuple[str, str] | None = None
-        current_target: _TargetAccumulator | None = None
-        last_target_order: dict[tuple[str, str], int] = {}
-
-        def finish_target() -> None:
-            nonlocal current_target
-            if current_target is None or current_identity is None:
-                return
-            meta = metadata_by_identity[current_identity]
-            positions = sorted(current_target.ticket_positions)
-            expected_positions = list(range(1, meta.native_ticket_count + 1))
-            if positions != expected_positions:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 complete target does not contain its exact native ticket set"
-                )
-            if current_target.native_ticket_count != meta.native_ticket_count:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 target native ticket count conflicts with strategy coverage"
-                )
-            result[current_identity].append(
-                TargetOutcome(
-                    target_id=current_target.target_id,
-                    target_date=current_target.target_date,
-                    cutoff_draw_id=current_target.cutoff_draw_id,
-                    cutoff_draw_date=current_target.cutoff_draw_date,
-                    target_order=current_target.target_order,
-                    cutoff_order=current_target.cutoff_order,
-                    native_ticket_count=current_target.native_ticket_count,
-                    ticket_count=current_target.ticket_count,
-                    winning_ticket_count=current_target.winning_ticket_count,
-                    tier_counts=tuple(
-                        (tier_id, order, count)
-                        for (tier_id, order), count in sorted(
-                            current_target.tier_counts.items(), key=lambda item: item[0][1]
-                        )
-                    ),
-                )
+        identities = [(item.strategy_id, item.strategy_version) for item in strategy_metadata]
+        if not set(identities).issuperset(
+            t539_stored_identities(connection, stored_run_ids, "prediction_tickets")
+        ):
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 replay row references an unknown strategy"
             )
-            current_target = None
-
-        rows = connection.execute(
-            """
-            SELECT pt.strategy_id, pt.strategy_version, pt.target_draw_id,
-                   pt.target_draw_date, pt.cutoff_draw_id, pt.cutoff_draw_date,
-                   pt.native_ticket_count, pt.ticket_position, pt.main_numbers_json,
-                   pt.hits, pt.execution_status, tc.status, tc.native_ticket_count,
-                   sd.draw_order, sd.draw_date, cd.draw_order, cd.draw_date,
-                   ps.actual_main_numbers_json, ps.hit_numbers_json, ps.hits
-            FROM prediction_tickets pt
-            JOIN target_completion tc
-              ON tc.run_id = pt.run_id
-             AND tc.strategy_id = pt.strategy_id
-             AND tc.strategy_version = pt.strategy_version
-             AND tc.target_draw_id = pt.target_draw_id
-            JOIN prediction_scores ps
-              ON ps.run_id = pt.run_id
-             AND ps.strategy_id = pt.strategy_id
-             AND ps.strategy_version = pt.strategy_version
-             AND ps.target_draw_id = pt.target_draw_id
-             AND ps.ticket_position = pt.ticket_position
-            JOIN source_draws sd ON sd.draw_id = pt.target_draw_id
-            LEFT JOIN source_draws cd ON cd.draw_id = pt.cutoff_draw_id
-            WHERE pt.run_id = ? AND tc.status = 'SUCCESS'
-              AND CAST(pt.target_draw_id AS INTEGER) <= ?
-            ORDER BY pt.strategy_id, pt.strategy_version, sd.draw_order, pt.ticket_position
-            """,
-            (run_id, self.selection_end),
+        # Order and date only: a cutoff past the selection end must still fail the causal check.
+        draws = {
+            _text(draw_id, "T539 draw_id"): (
+                _integer(draw_order, "T539 draw order", minimum=0),
+                _text(draw_date, "T539 draw date"),
+            )
+            for draw_id, draw_order, draw_date in connection.execute(
+                "SELECT draw_id, draw_order, draw_date FROM main.source_draws"
+            )
+        }
+        outcomes = t539_parallel_read(
+            lambda: _read_only_connection(self.database),
+            lambda reader, meta: self._read_t539_strategy(reader, stored_run_ids, meta, draws),
+            strategy_metadata,
         )
-        for row in rows:
-            identity = (_text(row[0], "T539 strategy_id"), _text(row[1], "T539 strategy_version"))
-            if identity not in metadata_by_identity:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 replay row references an unknown strategy"
-                )
-            target_id = _text(row[2], "T539 target_draw_id")
-            target_order = _integer(row[13], "T539 target draw order", minimum=0)
-            cutoff_order = (
-                None
-                if row[15] is None
-                else _integer(row[15], "T539 cutoff order", minimum=0)
-            )
-            if cutoff_order is not None and cutoff_order >= target_order:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 replay violates causal cutoff ordering"
-                )
-            if (
-                current_identity != identity
-                or current_target is None
-                or current_target.target_id != target_id
-            ):
-                finish_target()
-                previous_order = last_target_order.get(identity)
-                if previous_order is not None and target_order <= previous_order:
-                    raise MultiWindowSuccessResultsUnavailableError(
-                        "T539 replay targets are not strictly chronological"
+        return dict(zip(identities, outcomes, strict=True))
+
+    def _read_t539_strategy(
+        self,
+        connection: sqlite3.Connection,
+        stored_run_ids: tuple[str, ...],
+        meta: _StrategyMeta,
+        draws: Mapping[str, tuple[int, str]],
+    ) -> tuple[TargetOutcome, ...]:
+        """Validate one strategy's tickets target by target, in primary-key order.
+
+        SQLite hands the strategy over as one JSON text: fetching row by row makes
+        the parallel readers queue for the interpreter lock once per ticket.
+        """
+        outcomes: list[TargetOutcome] = []
+        expected = 0
+        for stored_run_id in stored_run_ids:
+            key = (stored_run_id, meta.strategy_id, meta.strategy_version, self.selection_end)
+            packed = connection.execute(
+                """
+                SELECT json_group_array(json_array(
+                       pt.target_draw_id, pt.cutoff_draw_id, pt.cutoff_draw_date,
+                       tc.native_ticket_count, pt.ticket_position, json(pt.main_numbers_json),
+                       pt.hits, pt.execution_status,
+                       json(ps.actual_main_numbers_json), json(ps.hit_numbers_json), ps.hits))
+                FROM main.target_completion tc
+                CROSS JOIN main.prediction_tickets pt
+                  ON pt.run_id = tc.run_id
+                 AND pt.strategy_id = tc.strategy_id
+                 AND pt.strategy_version = tc.strategy_version
+                 AND pt.target_draw_id = tc.target_draw_id
+                CROSS JOIN main.prediction_scores ps
+                  ON ps.run_id = pt.run_id
+                 AND ps.strategy_id = pt.strategy_id
+                 AND ps.strategy_version = pt.strategy_version
+                 AND ps.target_draw_id = pt.target_draw_id
+                 AND ps.ticket_position = pt.ticket_position
+                WHERE tc.run_id = ? AND tc.strategy_id = ? AND tc.strategy_version = ?
+                  AND CAST(tc.target_draw_id AS INTEGER) <= ? AND tc.status = 'SUCCESS'
+                """,
+                key,
+            ).fetchone()
+            rows = cast(list[list[object]], json.loads(_text(packed[0], "T539 ticket rows")))
+            for target_id, tickets in groupby(rows, key=itemgetter(0)):
+                outcomes.append(
+                    _t539_target_outcome(
+                        _text(target_id, "T539 target_draw_id"), tickets, meta, draws
                     )
-                last_target_order[identity] = target_order
-                current_identity = identity
-                current_target = _TargetAccumulator(
-                    target_id=target_id,
-                    target_date=_text(row[14], "T539 target date"),
-                    cutoff_draw_id=None if row[4] is None else _text(row[4], "T539 cutoff draw id"),
-                    cutoff_draw_date=(
-                        None if row[5] is None else _text(row[5], "T539 cutoff draw date")
-                    ),
-                    target_order=target_order,
-                    cutoff_order=cutoff_order,
-                    native_ticket_count=_integer(
-                        row[12], "T539 target native ticket count", minimum=1
-                    ),
-                    ticket_positions=[],
-                    winning_ticket_count=0,
-                    tier_counts={},
                 )
-            assert current_target is not None
-            if _text(row[10], "T539 ticket execution status") != "SUCCESS" or _text(
-                row[11], "T539 target status"
-            ) != "SUCCESS":
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 normal evidence is not successful"
-                )
-            position = _integer(row[7], "T539 ticket position", minimum=1)
-            if position in current_target.ticket_positions:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 replay has duplicate ticket positions"
-                )
-            expected_hits = _integer(row[19], "T539 persisted hit count", minimum=0)
-            if row[9] is not None and _integer(
-                row[9], "T539 ticket hit count", minimum=0
-            ) != expected_hits:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 ticket score columns disagree"
-                )
-            hit_numbers = _json_list(row[18], "T539 hit_numbers_json")
-            if len(hit_numbers) != expected_hits:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 hit-number count disagrees with score"
-                )
-            predicted = _json_list(row[8], "T539 main_numbers_json")
-            actual = _json_list(row[17], "T539 actual_main_numbers_json")
-            evaluation = evaluate_daily_539_ticket(
-                predicted_main_numbers=predicted,
-                winning_main_numbers=actual,
-            )
-            if evaluation.zone1_hits != expected_hits:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 persisted score disagrees with the official evaluator"
-                )
-            if evaluation.prize_tier is not None:
-                key = (evaluation.prize_tier, evaluation.prize_tier_order or 0)
-                current_target.tier_counts[key] = current_target.tier_counts.get(key, 0) + 1
-                current_target.winning_ticket_count += 1
-            current_target.ticket_positions.append(position)
-        finish_target()
-        for meta in strategy_metadata:
-            key = (meta.strategy_id, meta.strategy_version)
-            expected = _count(
+            expected += _count(
                 connection,
-                "SELECT COUNT(*) FROM target_completion WHERE run_id = ? "
-                "AND strategy_id = ? AND strategy_version = ? AND status = 'SUCCESS' "
-                "AND CAST(target_draw_id AS INTEGER) <= ?",
-                run_id,
-                meta.strategy_id,
-                meta.strategy_version,
-                self.selection_end,
+                "SELECT COUNT(*) FROM main.target_completion WHERE run_id = ? "
+                "AND strategy_id = ? AND strategy_version = ? "
+                "AND CAST(target_draw_id AS INTEGER) <= ? AND status = 'SUCCESS'",
+                *key,
             )
-            if len(result[key]) != expected:
-                raise MultiWindowSuccessResultsUnavailableError(
-                    "T539 replay target count disagrees with the coverage ledger"
-                )
-        return {key: tuple(value) for key, value in result.items()}
+        outcomes.sort(key=lambda outcome: outcome.target_order)
+        if any(
+            later.target_order <= earlier.target_order for earlier, later in pairwise(outcomes)
+        ):
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 replay targets are not strictly chronological"
+            )
+        if len(outcomes) != expected:
+            raise MultiWindowSuccessResultsUnavailableError(
+                "T539 replay target count disagrees with the coverage ledger"
+            )
+        return tuple(outcomes)
 
     def _read_p638(
         self, connection: sqlite3.Connection, run_id: str

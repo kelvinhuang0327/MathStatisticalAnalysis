@@ -92,8 +92,8 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         4: 7,
         5: 22,
         6: 3,
-        7: 9,
-        8: 3,
+        7: 11,
+        8: 4,
         10: 3,
     }
     for sid, strategy in selection_parents.items():

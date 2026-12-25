@@ -44,6 +44,8 @@ function makeSummary(recordsAvailable = true): B649MultiTicketSummary {
     metrics_available_strategy_count: recordsAvailable ? 10 : null,
     metrics_unavailable_strategy_count: 0,
     research_disclaimer: 'disclaimer',
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 

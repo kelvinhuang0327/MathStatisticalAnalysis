@@ -17862,10 +17862,10 @@
         "best_known_value": 0.8489901121480069,
         "best_known_source": "stored",
         "structural_gain_value": 0.11317879104809335,
-        "ceiling_probability": "501379/575757",
-        "ceiling_value": 0.8708170287117656,
-        "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.02182691656375867,
+        "ceiling_probability": "488812/575757",
+        "ceiling_value": 0.8489901121480069,
+        "ceiling_kind": "PROVEN_OPTIMUM",
+        "gap_value": 0.0,
         "tickets": [
           {
             "main_numbers": [

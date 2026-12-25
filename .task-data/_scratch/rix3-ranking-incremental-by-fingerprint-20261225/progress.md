@@ -19,3 +19,4 @@ Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.
 停止逐列 fingerprint 後，ticket 摘要改成固定 2,000,000-rowid 分片並以 fetchmany(5000) 取列、每方法每分片批次 BLAKE2；不同方法不共享 digest，並略過該方法不存在的分片，避免新版本使舊版本失效。baseline JSON 已移至 benchmark-output/ 以與 clone 分開；2 GiB space lease 已取得。Ruff/Pyright 0 errors；focused pytest 被 run_focused_pytest.sh 因 2.58 GiB < 3 GiB 拒絕，已請 Owner 釋出至少 1 GiB 或改用 Draft PR 後 remote pytest。
 每方法待雜湊緩衝上限降為 500 rows，避免多方法同一 rowid block 時的峰值記憶體；靜態驗證再跑通（Ruff 0、Pyright 0 errors）。等待 pytest 可用空間後驗證 K3 與 ticket 失效情境。
 K5 在分塊 ticket fingerprint 實作後重驗，execution_source_identity() 仍為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003。
+分塊版 benchmark 準備後檢查 lease，available=2.651 GiB；msa_scratch_clone_guard clone 因低於 3 GiB minimum 拒絕（shortfall 375,189,504 bytes，exit 2），沒有 clone 可供後續真實驗收。等待 Owner 釋出空間或明示改走 remote pytest/PR 順序。

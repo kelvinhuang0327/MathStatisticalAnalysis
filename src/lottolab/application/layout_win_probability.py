@@ -164,6 +164,9 @@ def layout_ceiling(
     lottery: LayoutLottery, ticket_count: int
 ) -> tuple[Fraction | None, LayoutCeilingKind | None]:
     """Proven optimum or certified upper bound; ``(None, None)`` when unknown."""
+    best_known, _ = _best_known(lottery, ticket_count)
+    if best_known == 1:
+        return Fraction(1), "PROVEN_OPTIMUM"
     if lottery == "BIG_LOTTO":
         if ticket_count <= BIG_LOTTO_PROVEN_MAX:
             return big_lotto_proven_optimum(ticket_count), "PROVEN_OPTIMUM"

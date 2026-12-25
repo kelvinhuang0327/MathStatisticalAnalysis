@@ -45,7 +45,7 @@ from lottolab.application.power_lotto_searched_layouts_r2 import current_best_po
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
-DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
+DECISION_TICKET_COUNTS: Final = tuple(range(1, 26))
 
 # Source and official winning outcomes for every Big Lotto row. Keeping these
 # values fixed avoids exact re-enumeration on the first table call; tests
@@ -192,7 +192,7 @@ def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ..
         raise ValueError(f"unsupported lottery: {lottery}")
     rows: list[LayoutDecisionRow] = []
     ticket_counts = (
-        (*DECISION_TICKET_COUNTS, *range(21, 55))
+        (*DECISION_TICKET_COUNTS, *range(26, 55))
         if lottery == "BIG_LOTTO"
         else DECISION_TICKET_COUNTS
     )

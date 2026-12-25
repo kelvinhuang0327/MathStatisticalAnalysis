@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
 import rankingFixtures from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
+import layoutFixtures from '../../../api/__fixtures__/layout-decision-table-responses.json'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
 import type { FamilyVerdict } from '../familyVerdictText'
 
@@ -433,6 +434,22 @@ it('shows exact expectation and both gains, using UNKNOWN for null values', asyn
   expect(rows[1]?.findAll('td').slice(16, 20).map(cell => cell.text())).toEqual(['UNKNOWN', '無法比較：最佳排法資料載入失敗', 'UNKNOWN', 'UNKNOWN'])
   expect(rows[1]?.findAll('td').slice(13, 16).map(cell => cell.text())).toEqual(['55.00%', '35.00%', '20.00 pp'])
   expect(wrapper.get('[data-testid="gain-fallback"]').text()).toBe('1 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。')
+})
+
+it('uses the real 54 row Big Lotto response in the best layout comparison', async () => {
+  vi.mocked(queryLayoutDecisionTable).mockResolvedValue(
+    layoutFixtures.BIG_LOTTO as LayoutDecisionTableResponse,
+  )
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => rankingFixtures['BIG_LOTTO|FULL'],
+  } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(queryLayoutDecisionTable).toHaveBeenCalledWith('BIG_LOTTO')
+  expect(wrapper.text()).not.toContain('無法比較：最佳排法資料載入失敗')
 })
 
 it('shows both gain columns for every Big Lotto row with #689 hand-checked values and no fallback note', async () => {

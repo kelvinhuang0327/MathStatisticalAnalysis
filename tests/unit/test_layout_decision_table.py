@@ -56,7 +56,7 @@ def _report(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize("lottery", LOTTERIES)
 def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
     rows = layout_decision_table(lottery)  # type: ignore[arg-type]
-    assert list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    assert list(DECISION_TICKET_COUNTS) == list(range(1, 26))
     expected_counts = range(1, 55) if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
     assert [row.ticket_count for row in rows] == list(expected_counts)
     size, highest, special_max = SHAPES[lottery]

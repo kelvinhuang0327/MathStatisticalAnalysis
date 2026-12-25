@@ -200,7 +200,17 @@ def _seed_undecided_ticket_versions(
         if status == "COMPLETE" and draw_id not in new_tickets:
             first = (index % 30) + 1
             new_tickets[draw_id] = (
-                (tuple(range(first, first + 6)), ((first + 6) % 38 + 1,)),
+                (
+                    (
+                        first,
+                        first + 1,
+                        first + 2,
+                        first + 3,
+                        first + 4,
+                        first + 5,
+                    ),
+                    ((first + 6) % 38 + 1,),
+                ),
             )
     if changed_new_ticket:
         new_tickets["115000002"] = (((2, 3, 4, 5, 6, 9), (8,)),)

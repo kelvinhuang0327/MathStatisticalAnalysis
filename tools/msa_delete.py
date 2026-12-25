@@ -43,12 +43,12 @@ from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
 if __package__:
-    from . import msa_scratch_clone_guard
+    from . import msa_scratch_clone_guard, msa_stage_superseded
     from .msa_main_freshness import check_main_freshness, check_official_tool_version
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_scratch_clone_guard
+    from tools import msa_scratch_clone_guard, msa_stage_superseded
     from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
     from tools.msa_space_snapshot import private_size_for_path
 
@@ -710,6 +710,8 @@ class DeleteManager:
         self._files_only_worktree_roots: tuple[Path, ...] | None = None
         self._files_only_worktree_error: str | None = None
         self._batch_cache_enabled = False
+        self._superseded_batch: list[Path] = []
+        self._superseded_hashes: dict[Path, tuple[tuple[int, ...], str]] = {}
         self._batch_protections: ProtectionSnapshot | None = None
         self._batch_snapshot_at = 0.0
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
@@ -1276,6 +1278,7 @@ class DeleteManager:
             self.prepare_recent_conversation_paths({target}, refresh=True)
 
         # Rebuild every protection source after confirmation, immediately before action.
+        self._superseded_hashes.clear()
         current = self.evaluate(target)
         if not current.allowed or current.action != decision.action:
             self._print_result(current, output_stream)
@@ -1398,13 +1401,17 @@ class DeleteManager:
         if changed_reason:
             return Decision(False, target, path, "none", size_bytes, changed_reason)
 
-        merge_pending_reason, merge_pending_error = _merge_pending_guard(
-            path,
-            scratch_root,
-            scratch_root / "merge_pending_audit" / "merged_verified.json",
-            runtime=self.runtime,
-            files_only_preview=files_only_preview,
-        )
+        if files_only_preview:
+            merge_pending_reason, merge_pending_error = _merge_pending_guard(
+                path, scratch_root, scratch_root / "merge_pending_audit" / "merged_verified.json",
+                runtime=self.runtime, files_only_preview=True,
+            )
+        else:
+            merge_pending_reason, merge_pending_error = _merge_pending_guard(
+                path, scratch_root, scratch_root / "merge_pending_audit" / "merged_verified.json",
+                runtime=self.runtime, batch=self._superseded_batch,
+                hash_cache=self._superseded_hashes,
+            )
         if merge_pending_reason:
             return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
         if merge_pending_error:
@@ -2645,6 +2652,8 @@ def _merge_pending_guard(
     *,
     runtime: Runtime | None = None,
     files_only_preview: bool = False,
+    batch: list[Path] | None = None,
+    hash_cache: dict[Path, tuple[tuple[int, ...], str]] | None = None,
 ) -> tuple[str | None, str | None]:
     if files_only_preview:
         return _merge_pending_guard_for_file(target, scratch_root, audit_path, runtime)
@@ -2699,6 +2708,26 @@ def _merge_pending_guard(
             if entries is not None and any(
                 _merge_pending_entry_matches(marker, stage_db, stage_sha256, entry)
                 for entry in entries
+            ):
+                continue
+            def cached_hash(p: Path) -> str:
+                snapshot = msa_stage_superseded._snapshot(p)  # pyright: ignore[reportPrivateUsage]
+                sidecars = msa_stage_superseded._sidecars(p)  # pyright: ignore[reportPrivateUsage]
+                if any(sidecar is not None and sidecar[2] > 0 for sidecar in sidecars):
+                    raise ValueError("SQLite sidecar exists")
+                cached = hash_cache.get(p) if hash_cache is not None else None
+                if cached is not None and cached[0] == snapshot:
+                    return cached[1]
+                digest = msa_stage_superseded.file_hash(p)
+                if hash_cache is not None:
+                    hash_cache[p] = (snapshot, digest)
+                return digest
+
+            if msa_stage_superseded.approved(
+                target, marker, stage_db, stage_sha256,
+                audit_path.parent / "superseded_verified.json",
+                main_checkout / "data/databases/replay-backfill.sqlite3",
+                batch or [target], cached_hash,
             ):
                 continue
             return f"含待合併暫存庫：{marker}", None
@@ -3882,6 +3911,7 @@ def _run_batch(
         )
     else:
         targets, list_snapshot = _read_target_list(list_path)
+        manager._superseded_batch = [Path(target) for target in targets]  # pyright: ignore[reportPrivateUsage]
     if not files_only_preview:
         manager.prepare_recent_conversation_paths(targets)
         recency_observed_ns = time.time_ns()
@@ -3954,6 +3984,7 @@ def _run_batch(
             return 2
         if allowed == 0 and blocked == 0:
             return 0
+        manager._superseded_hashes.clear()  # pyright: ignore[reportPrivateUsage]
         return _execute_batch(
             manager,
             list_path,

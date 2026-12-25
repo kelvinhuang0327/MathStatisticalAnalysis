@@ -1,0 +1,686 @@
+[
+  {
+    "strategy_id": "b649_new_horizon_minimax_disagreement_r1",
+    "strategy_version": "v0.2",
+    "execution_status": "COMPLETE",
+    "count": 1893
+  },
+  {
+    "strategy_id": "b649_new_horizon_minimax_disagreement_r1",
+    "strategy_version": "v0.2",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 200
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1593
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 500
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1935
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "strategy_version": "v0.1",
+    "execution_status": "FAILED",
+    "count": 108
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 50
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_strategy_1__41ed79a6de62",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_strategy_1__41ed79a6de62",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1943
+  },
+  {
+    "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 150
+  },
+  {
+    "strategy_id": "legacy_biglotto__big_lotto_exhaustive_audit__694d353b7ca2",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2043
+  },
+  {
+    "strategy_id": "legacy_biglotto__big_lotto_exhaustive_audit__694d353b7ca2",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 50
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_final__7eaedb330a07",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_final__7eaedb330a07",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_hedging__07a3aa455074",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_hedging__07a3aa455074",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2091
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "strategy_version": "v0.1",
+    "execution_status": "FAILED",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__concentrated_pool_predictor__a03b90705749",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__concentrated_pool_predictor__a03b90705749",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__constraint_filter_predictor__3a85b3995002",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__constraint_filter_predictor__3a85b3995002",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__core_satellite__611284461323",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__core_satellite__611284461323",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1993
+  },
+  {
+    "strategy_id": "legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 100
+  },
+  {
+    "strategy_id": "legacy_biglotto__minimal_dual_bet_strategy__3c9657df7ff4",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__minimal_dual_bet_strategy__3c9657df7ff4",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__orthogonal_2bet_optimizer__aa51b0e5e4a4",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__orthogonal_2bet_optimizer__aa51b0e5e4a4",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__power_fourier_rhythm__cb75e72e4c94",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1593
+  },
+  {
+    "strategy_id": "legacy_biglotto__power_fourier_rhythm__cb75e72e4c94",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 500
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_big_lotto_smart_2bet__7acdaab1bd0a",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_big_lotto_smart_2bet__7acdaab1bd0a",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_2bet__59c20b25b1fa",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_2bet__59c20b25b1fa",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_echo_phase2__51c44b5c13d4__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_triple_strike__dad1c50d1504",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1943
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_biglotto_triple_strike__dad1c50d1504",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 150
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1943
+  },
+  {
+    "strategy_id": "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 150
+  },
+  {
+    "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 4
+  },
+  {
+    "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+    "strategy_version": "v0.1",
+    "execution_status": "FAILED",
+    "count": 2088
+  },
+  {
+    "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_asm__d39a233a4c75",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_asm__d39a233a4c75",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_cag__7ca5343dfedd",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_cag__7ca5343dfedd",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_ces__78d17c530ab8",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_ces__78d17c530ab8",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1937
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "strategy_version": "v0.1",
+    "execution_status": "TYPED_CLOSURE",
+    "count": 155
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dcb__c3299c25ca59",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dcb__c3299c25ca59",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dm_dms_biglotto__bad71858012d",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dm_dms_biglotto__bad71858012d",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dms__b63442289bd5",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2073
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_dms__b63442289bd5",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 20
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2091
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "strategy_version": "v0.1",
+    "execution_status": "FAILED",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_greedy_optimizer__82df7f878ece",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_greedy_optimizer__82df7f878ece",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_mwsc__ba37643d6a3b",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_mwsc__ba37643d6a3b",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_pce__9c0cf22b4217",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_pce__9c0cf22b4217",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1",
+    "strategy_version": "v1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_tme__f3bb5106dfe3",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_tme__f3bb5106dfe3",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_zdp__e80cc7e95453",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__test_zdp__e80cc7e95453",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2043
+  },
+  {
+    "strategy_id": "legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 50
+  },
+  {
+    "strategy_id": "legacy_biglotto__zone_split__b6144f9d479f",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 2092
+  },
+  {
+    "strategy_id": "legacy_biglotto__zone_split__b6144f9d479f",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "legacy_composite__quick_predict_5bet_ts3_markov_freqort",
+    "strategy_version": "v0.1",
+    "execution_status": "COMPLETE",
+    "count": 1593
+  },
+  {
+    "strategy_id": "legacy_composite__quick_predict_5bet_ts3_markov_freqort",
+    "strategy_version": "v0.1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 500
+  },
+  {
+    "strategy_id": "research_biglotto__quick_ml_pattern_bounds_v1",
+    "strategy_version": "v0.1-research",
+    "execution_status": "COMPLETE",
+    "count": 2091
+  },
+  {
+    "strategy_id": "research_biglotto__quick_ml_pattern_bounds_v1",
+    "strategy_version": "v0.1-research",
+    "execution_status": "FAILED",
+    "count": 1
+  },
+  {
+    "strategy_id": "research_biglotto__quick_ml_pattern_bounds_v1",
+    "strategy_version": "v0.1-research",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 1
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k2",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k2",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k3",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k3",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k5",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_causal_renewal_hazard_k5",
+    "strategy_version": "FIXED_DISCRETE_RENEWAL_HAZARD_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k2",
+    "strategy_version": "EH02_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k2",
+    "strategy_version": "EH02_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k3",
+    "strategy_version": "EH02_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k3",
+    "strategy_version": "EH02_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k5",
+    "strategy_version": "EH02_V1",
+    "execution_status": "COMPLETE",
+    "count": 1343
+  },
+  {
+    "strategy_id": "research_conditional_transfer_entropy_k5",
+    "strategy_version": "EH02_V1",
+    "execution_status": "NOT_ELIGIBLE",
+    "count": 750
+  }
+]

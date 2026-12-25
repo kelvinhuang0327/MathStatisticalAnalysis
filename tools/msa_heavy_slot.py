@@ -17,6 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+# Import this checkout's modules, not those of the checkout the venv was installed from.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from lottolab.interfaces.cli.memory_status import (
+    MemoryStatus,
+    ProgramMemory,
+    read_memory_status,
+    read_top_programs,
+)
 from lottolab.interfaces.cli.power_status import (
     PowerStatus,
     read_power_status,
@@ -27,9 +36,18 @@ DEFAULT_CAPACITY = 3
 DEFAULT_WAIT_SECONDS = 30 * 60
 DEFAULT_REPORT_SECONDS = 30
 DEFAULT_POLL_SECONDS = 0.25
+DEFAULT_MEMORY_POLL_SECONDS = 5
+DEFAULT_MEMORY_REPORT_SECONDS = 5 * 60
+DEFAULT_MEMORY_LIMIT_SECONDS = 2 * 60 * 60
+MEMORY_EVENTS_NAME = "memory-events.jsonl"
+MEMORY_EVENTS_MAX_BYTES = 1024 * 1024
 DEFAULT_LOCK_DIRECTORY = Path("/tmp/msa-heavy-slots-v1")
 HELD_ENVIRONMENT_VARIABLE = "MSA_HEAVY_SLOT_HELD"
 ATTEMPTED_ENVIRONMENT_VARIABLE = "MSA_HEAVY_SLOT_ATTEMPTED"
+
+
+class MemoryWaitExceeded(Exception):
+    """Low memory held a waiter past its limit; the command must not run."""
 
 
 @dataclass
@@ -257,6 +275,61 @@ def _remove_waiter(directory: Path, path: Path, descriptor: int) -> None:
             os.close(guard)
 
 
+def _memory_poll_seconds() -> float:
+    if os.environ.get("MSA_HEAVY_SLOT_TESTING") == "1":
+        value = os.environ.get("MSA_HEAVY_SLOT_TEST_MEMORY_POLL_SECONDS")
+        if value is not None:
+            return float(value)
+    return DEFAULT_MEMORY_POLL_SECONDS
+
+
+def _busy_labels(busy: Sequence[str]) -> list[str]:
+    return [entry.split("label=", 1)[1].rsplit(" pid=", 1)[0] for entry in busy]
+
+
+def _describe_programs(programs: Sequence[ProgramMemory]) -> str:
+    return "; ".join(f"{item.name} {item.megabytes}MB" for item in programs) or "unavailable"
+
+
+def record_memory_event(
+    directory: Path,
+    *,
+    event: str,
+    percentage: int,
+    active: Sequence[str],
+    programs: Sequence[ProgramMemory],
+    emit: Callable[[str], None],
+) -> None:
+    """Append one JSON line, keeping the newer half once the file passes 1 MiB."""
+
+    record = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "event": event,
+        "available_percent": percentage,
+        "active": list(active),
+        "programs": [{"name": item.name, "mb": item.megabytes} for item in programs[:10]],
+    }
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        descriptor = _open_lock_file(directory / MEMORY_EVENTS_NAME)
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX)
+            os.lseek(descriptor, 0, os.SEEK_END)
+            os.write(descriptor, line)
+            size = os.fstat(descriptor).st_size
+            if size > MEMORY_EVENTS_MAX_BYTES:
+                os.lseek(descriptor, size // 2, os.SEEK_SET)
+                tail = os.read(descriptor, size)
+                tail = tail[tail.find(b"\n") + 1 :]
+                os.ftruncate(descriptor, 0)
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                os.write(descriptor, tail)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        emit(f"WARNING: could not record memory event: {exc}")
+
+
 def wait_for_slot(
     label: str,
     *,
@@ -268,11 +341,23 @@ def wait_for_slot(
     respect_power: bool = False,
     power_reader: Callable[[], PowerStatus] = read_power_status,
     power_poll_seconds: float = 60,
+    respect_memory: bool = False,
+    memory_reader: Callable[[], MemoryStatus] = read_memory_status,
+    program_reader: Callable[[], list[ProgramMemory]] = read_top_programs,
+    memory_poll_seconds: float = DEFAULT_MEMORY_POLL_SECONDS,
+    memory_report_seconds: float = DEFAULT_MEMORY_REPORT_SECONDS,
+    memory_limit_seconds: float | None = DEFAULT_MEMORY_LIMIT_SECONDS,
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = print,
 ) -> SlotLease | None:
-    """Wait FIFO for a slot, returning ``None`` after timeout or lock errors."""
+    """Wait FIFO for a slot, returning ``None`` after timeout or lock errors.
+
+    With ``respect_memory``, below 20% available memory a slot is granted only
+    when no other slot is busy, and below 10% none is granted. Low memory never
+    leads to an unslotted run through ``wait_seconds``; time held by it does not
+    count toward that timeout and is capped by ``memory_limit_seconds``.
+    """
 
     selected_directory = directory or _lock_directory()
     if capacity < 1:
@@ -299,6 +384,21 @@ def wait_for_slot(
         return None
 
     next_report = report_seconds
+    memory = MemoryStatus()
+    memory_read_at: float | None = None
+    memory_note_printed = False
+    previous_time = started
+    memory_waited = 0.0
+    next_memory_report: float | None = None
+
+    def read_memory() -> None:
+        nonlocal memory, memory_read_at, memory_note_printed
+        memory = memory_reader()
+        memory_read_at = clock()
+        if memory.reason is not None and not memory_note_printed:
+            emit(f"MEMORY_GATE unavailable: {memory.reason}; continuing without it")
+            memory_note_printed = True
+
     try:
         while True:
             if respect_power and clock() - last_power_check >= power_poll_seconds:
@@ -310,11 +410,20 @@ def wait_for_slot(
                     poll_seconds=power_poll_seconds,
                 )
                 last_power_check = clock()
+            if respect_memory and (
+                memory_read_at is None or clock() - memory_read_at >= memory_poll_seconds
+            ):
+                read_memory()
             guard = _locked_descriptor(selected_directory, "queue.guard")
             lease: SlotLease | None = None
+            others: list[str] = []
             try:
                 waiting = _active_waiters(selected_directory, waiter_path)
-                if waiting and waiting[0][0] == waiter_path:
+                # Read busy slots before taking one: probing our own slot would unlock it.
+                if memory.is_low:
+                    others = _busy_slots(selected_directory, capacity)
+                memory_blocked = memory.is_critical or (memory.is_low and bool(others))
+                if waiting and waiting[0][0] == waiter_path and not memory_blocked:
                     for slot_number in range(1, capacity + 1):
                         slot_descriptor = _open_lock_file(
                             selected_directory / f"slot-{slot_number}.lock"
@@ -342,10 +451,54 @@ def wait_for_slot(
 
             if lease is not None:
                 _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+                if memory.is_low and memory.percentage is not None:
+                    record_memory_event(
+                        selected_directory,
+                        event="granted",
+                        percentage=memory.percentage,
+                        active=_busy_labels(others),
+                        programs=program_reader(),
+                        emit=emit,
+                    )
                 return lease
 
-            elapsed = max(0.0, clock() - started)
-            if wait_seconds is not None and elapsed >= wait_seconds:
+            now = clock()
+            elapsed = max(0.0, now - started)
+            if memory_blocked and memory.percentage is not None:
+                memory_waited += max(0.0, now - previous_time)
+                expired = (
+                    memory_limit_seconds is not None and memory_waited >= memory_limit_seconds
+                )
+                due = next_memory_report is None or elapsed >= next_memory_report
+                if expired or due:
+                    programs = program_reader()
+                    record_memory_event(
+                        selected_directory,
+                        event="gave_up" if expired else "waiting",
+                        percentage=memory.percentage,
+                        active=_busy_labels(others),
+                        programs=programs,
+                        emit=emit,
+                    )
+                    emit(
+                        f"MEMORY_WAIT available={memory.percentage}% elapsed={elapsed:.0f}s; "
+                        f"not starting new heavy work; top=[{_describe_programs(programs[:5])}]"
+                    )
+                    next_memory_report = elapsed + memory_report_seconds
+                if expired:
+                    _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+                    emit(
+                        f"MEMORY_WAIT_EXCEEDED label={label}: available memory stayed too low "
+                        f"for {memory_waited:.0f}s; command not run"
+                    )
+                    raise MemoryWaitExceeded(label)
+            else:
+                next_memory_report = None
+            previous_time = now
+            timed_out = wait_seconds is not None and elapsed - memory_waited >= wait_seconds
+            if timed_out and respect_memory and not memory.is_low:
+                read_memory()  # confirm with a fresh value before running without a slot
+            if wait_seconds is not None and timed_out and not memory.is_low:
                 _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
                 emit(
                     f"WARNING: heavy-slot wait exceeded {wait_seconds:g}s; running without a slot"
@@ -356,8 +509,8 @@ def wait_for_slot(
                 emit(f"WAITING elapsed={elapsed:.0f}s active=[{current}]")
                 next_report += report_seconds
             sleep_for = poll_seconds
-            if wait_seconds is not None:
-                sleep_for = min(sleep_for, max(0.0, wait_seconds - elapsed))
+            if wait_seconds is not None and not memory.is_low:
+                sleep_for = min(sleep_for, max(0.0, wait_seconds - (elapsed - memory_waited)))
             sleeper(sleep_for)
     except OSError as exc:
         _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
@@ -562,6 +715,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return 127 if exc.errno == errno.ENOENT else 126
 
     if _ci_enabled(os.environ):
+        print("MEMORY_GATE unavailable: running in CI; continuing without it", file=sys.stderr)
+        sys.stderr.flush()
         try:
             _exec_command(command, slot_held=False)
         except OSError as exc:
@@ -588,8 +743,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             report_seconds=_report_interval(),
             poll_seconds=_poll_interval(),
             respect_power=True,
+            respect_memory=True,
+            memory_reader=read_memory_status,
+            memory_poll_seconds=_memory_poll_seconds(),
+            memory_limit_seconds=None if wait_forever else DEFAULT_MEMORY_LIMIT_SECONDS,
             emit=_print_line,
         )
+    except MemoryWaitExceeded:
+        return 75
     except OSError as exc:
         print(
             f"WARNING: heavy-slot lock unavailable at {_lock_directory()}: {exc}; "

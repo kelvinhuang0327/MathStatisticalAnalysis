@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Path
@@ -37,6 +38,12 @@ CanonicalPositiveInteger = Annotated[
 RunId = Annotated[str, Path(min_length=1, max_length=128)]
 
 
+def _integer_text(value: int | str) -> str:
+    """Exact p-values over long windows pass Python's 4,300-digit int-to-str limit."""
+
+    return str(Decimal(value))
+
+
 class ExactRationalView(BaseModel):
     model_config = _FROZEN_RESPONSE
 
@@ -48,8 +55,8 @@ class ExactRationalView(BaseModel):
     def from_value(cls, value: ExactRational) -> ExactRationalView:
         canonical = value.canonical_dict()
         return cls(
-            numerator=str(canonical["numerator"]),
-            denominator=str(canonical["denominator"]),
+            numerator=_integer_text(canonical["numerator"]),
+            denominator=_integer_text(canonical["denominator"]),
             decimal_18=str(canonical["decimal_18"]),
         )
 
@@ -227,6 +234,8 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     strategy_set_fingerprint: str
     status: str
     draw_count: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
     event: str
     evidence_status: str
     research_only: bool
@@ -240,7 +249,9 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     source_authority: str
 
     @classmethod
-    def from_value(cls, value: MultiWindowAnalysis) -> MultiWindowSuccessWindowsResponse:
+    def from_value(
+        cls, value: MultiWindowAnalysis, *, selection_end_draw_id: str, hidden_draw_count: int
+    ) -> MultiWindowSuccessWindowsResponse:
         return cls(
             lottery_type=value.lottery_type,
             run_id=value.run_id,
@@ -250,6 +261,8 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
             strategy_set_fingerprint=value.strategy_set_fingerprint,
             status=value.status,
             draw_count=value.draw_count,
+            selection_end_draw_id=selection_end_draw_id,
+            hidden_draw_count=hidden_draw_count,
             event=value.event,
             evidence_status=value.evidence_status,
             research_only=value.research_only,
@@ -333,8 +346,12 @@ def _query(
         source = source_reader_factory().load_source(run_id)
         if source is None:
             return _json_error(404, not_found_code, "The requested replay run was not found.")
+        if not source.selection_end_draw_id:
+            return _json_error(503, unavailable_code, unavailable_message)
         return MultiWindowSuccessWindowsResponse.from_value(
-            analyze_multiwindow_success_windows(source)
+            analyze_multiwindow_success_windows(source),
+            selection_end_draw_id=source.selection_end_draw_id,
+            hidden_draw_count=source.hidden_draw_count,
         )
     except (MultiWindowSuccessQueryError, ValueError):
         return _json_error(503, unavailable_code, unavailable_message)

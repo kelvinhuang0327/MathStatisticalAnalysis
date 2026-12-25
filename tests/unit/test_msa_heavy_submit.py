@@ -91,6 +91,8 @@ class Launchd:
         self.jobs = root / "jobs"
         self.locks = root / "locks"
         self.locks.mkdir()
+        self.memory = root / "memory-percent"
+        self.memory.write_text("80", encoding="utf-8")
         self.program = self.directory / "launchctl"
         self.program.write_text(f"#!{sys.executable}\n{FAKE_LAUNCHCTL}", encoding="utf-8")
         self.program.chmod(0o755)
@@ -101,6 +103,10 @@ class Launchd:
                     "MSA_HEAVY_SLOT_GUARD_ROOT": str(root / "guard"),
                     "MSA_HEAVY_SLOT_POLL_SECONDS": "0.02",
                     "PYTEST_CURRENT_TEST": "no power check",
+                    # Synthetic memory readings; ample unless the file says otherwise.
+                    "MSA_HEAVY_SLOT_TESTING": "1",
+                    "MSA_HEAVY_SLOT_TEST_MEMORY_FILE": str(root / "memory-percent"),
+                    "MSA_HEAVY_SLOT_TEST_MEMORY_POLL_SECONDS": "0.02",
                 }
             ),
             encoding="utf-8",
@@ -394,3 +400,19 @@ def test_job_definition_is_one_shot(launchd: Launchd) -> None:
     assert job["RunAtLoad"] is True
     assert "KeepAlive" not in job and "EnvironmentVariables" not in job
     assert "start" in launchd.output("shape").lower()
+
+
+def test_low_memory_keeps_the_job_queued_until_it_recovers(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    launchd.memory.write_text("5", encoding="utf-8")
+    marker = tmp_path / "ran"
+    launchd.submit("memory", *_python("import sys; open(sys.argv[1], 'w')", str(marker)))
+    _until(lambda: "MEMORY_WAIT available=5%" in launchd.output("memory"))
+    record = launchd.status("memory")
+    assert (record["state"], record["started_at"], record["exit_code"]) == ("queued", None, None)
+    assert not marker.exists()
+    launchd.memory.write_text("80", encoding="utf-8")
+    assert launchd.wait("memory").returncode == 0
+    assert marker.exists()
+    assert launchd.status("memory")["state"] == "succeeded"

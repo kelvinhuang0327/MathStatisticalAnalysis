@@ -192,6 +192,73 @@ def test_failure_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert failed is not None and failed.target_success is None
 
 
+def test_multiwindow_reader_caps_crossing_and_all_future_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    historical, source, output = _fixture(tmp_path, monkeypatch)
+    extension.extend(historical, source, output, runner, extension.VERIFIED_COMMIT)
+    with sqlite3.connect(output) as db:
+        run = db.execute("SELECT run_id FROM extension_lineage").fetchone()[0]
+
+    boundaries = tmp_path / "boundaries.json"
+    boundaries.write_text(
+        json.dumps(
+            {
+                "BIG_LOTTO": {"selection_end": "115000011"},
+                "DAILY_539": {"selection_end": "114000004"},
+                "POWER_LOTTO": {"selection_end": "114000065"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    crossing = SQLiteMultiWindowSuccessSourceReader(
+        output, "DAILY_539", selection_ends_path=boundaries
+    ).load_source(run)
+    assert crossing is not None
+    assert [item.target_id for item in crossing.strategies[0].observations] == [
+        "114000002",
+        "114000003",
+        "114000004",
+    ]
+
+    boundaries.write_text(
+        json.dumps(
+            {
+                "BIG_LOTTO": {"selection_end": "115000011"},
+                "DAILY_539": {"selection_end": "114000005"},
+                "POWER_LOTTO": {"selection_end": "114000065"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    entirely_before = SQLiteMultiWindowSuccessSourceReader(
+        output, "DAILY_539", selection_ends_path=boundaries
+    ).load_source(run)
+    assert entirely_before is not None
+    assert [item.target_id for item in entirely_before.strategies[0].observations] == [
+        "114000002",
+        "114000003",
+        "114000004",
+        "114000005",
+    ]
+
+    boundaries.write_text(
+        json.dumps(
+            {
+                "BIG_LOTTO": {"selection_end": "115000011"},
+                "DAILY_539": {"selection_end": "114000001"},
+                "POWER_LOTTO": {"selection_end": "114000065"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    entirely_future = SQLiteMultiWindowSuccessSourceReader(
+        output, "DAILY_539", selection_ends_path=boundaries
+    ).load_source(run)
+    assert entirely_future is not None
+    assert entirely_future.strategies[0].observations == ()
+
+
 def test_target_success_requires_a_winning_ticket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

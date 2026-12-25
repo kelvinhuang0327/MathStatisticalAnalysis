@@ -998,3 +998,46 @@ it('omits the family verdict when an older server sends none', async () => {
   await flushPromises()
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
 })
+
+it('shows all five parameter-source labels and filters to confirmed no-future rows', async () => {
+  const cases = [
+    ['rules', 'RULES_OR_MATH', 'CONFIRMED_NO_FUTURE', '參數：依遊戲規則或精確數學搜尋決定'],
+    ['backtest', 'BACKTEST_SELECTED', 'CONFIRMED_FUTURE', '參數：按回測勝率挑選；確認用到未來資料，期別未記錄'],
+    ['dynamic-window', 'BACKTEST_SELECTED', 'UNDETERMINED', '參數：用近 50 期命中挑視窗，成績偏樂觀'],
+    ['ported', 'PORTED_ONLY', 'UNDETERMINED', '參數：只找到照原程式移植的說明'],
+    ['unknown', 'SOURCE_UNKNOWN', 'UNDETERMINED', '參數：來源不明'],
+    ['pending', 'PENDING_AUDIT', 'NOT_AUDITED', '參數：尚未稽核'],
+  ] as const
+  const items = cases.map(([strategy_id, category, lookahead, text]) => comparisonRow(strategy_id, {
+    parameter_source_category: category,
+    parameter_lookahead_status: lookahead,
+    parameter_source_text: text,
+    parameter_source_reason: null,
+    parameter_source_group_id: null,
+  }))
+  const countsByCategory = {
+    RULES_OR_MATH: 1, BACKTEST_SELECTED: 2, PORTED_ONLY: 1, SOURCE_UNKNOWN: 1, PENDING_AUDIT: 1,
+  }
+  const countsByLookahead = {
+    CONFIRMED_NO_FUTURE: 1, CONFIRMED_FUTURE: 1, UNDETERMINED: 3, NOT_AUDITED: 1,
+  }
+  const wrapper = await mountRows(items, {
+    parameter_source_summary: {
+      items_total: items.length,
+      counts_by_category: countsByCategory,
+      counts_by_lookahead_status: countsByLookahead,
+      registry_status: 'READY',
+      failure_reason: null,
+    },
+  })
+
+  const labels = wrapper.findAll('[data-testid="parameter-source-text"]').map(node => node.text())
+  expect(labels).toHaveLength(cases.length)
+  expect(labels).toEqual(expect.arrayContaining(cases.map(([, , , text]) => text)))
+  expect(wrapper.get('[data-testid="parameter-source-summary"]').text()).toContain('回測挑選 2')
+  expect(rankingRows(wrapper)).toHaveLength(6)
+
+  await wrapper.get('[data-testid="parameter-source-filter"]').setValue('CONFIRMED_NO_FUTURE')
+  expect(rankingRows(wrapper)).toHaveLength(1)
+  expect(rankingRows(wrapper)[0]?.text()).toContain('rules')
+})

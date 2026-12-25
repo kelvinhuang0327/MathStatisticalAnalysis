@@ -377,6 +377,43 @@ def test_cleanable_list_uses_reclaim_plan_items_only(
     assert str(large_path) in page
 
 
+def test_untrusted_plan_hides_cached_cleanable_items_and_preview_commands(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    candidate = tmp_path / ".task-data/_scratch/plan-candidate"
+    candidate.mkdir(parents=True)
+    os.utime(candidate, (now.timestamp() - 60, now.timestamp() - 60))
+    _scratch, _directory, _plan, cleanup = _write_inventory(
+        tmp_path, now, [_inventory_item(candidate, "SCRATCH_DELETE_NOW")]
+    )
+
+    page = ledger.render_page(
+        now=now,
+        free_bytes=20 * ledger.GIB,
+        records=[],
+        task_count=0,
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=now.isoformat(),
+        pr_stale=False,
+        cleanup=cleanup,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / ".task-data/_scratch/ledger",
+        resources=[],
+        plan_issue="盤點已過期",
+    )
+
+    cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
+    assert "盤點已過期，暫停列出候選與預覽指令。" in cleanable_section  # noqa: RUF001
+    assert "查不到；不判定可清。" in cleanable_section  # noqa: RUF001
+    assert str(candidate) not in cleanable_section
+    assert "--execute" not in cleanable_section
+    assert "可列 1 項" not in cleanable_section
+    assert "0 筆。" not in cleanable_section
+
+
 def test_modified_path_and_changed_worktree_head_are_not_listed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

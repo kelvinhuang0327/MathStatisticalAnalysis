@@ -1872,15 +1872,27 @@ def render_page(
     else:
         lines.append("- 可合併 PR：0 筆；需 PR 可合併且所有已列檢查成功。")
 
-    clear_group = _as_object(cleanup_groups.get("clear")) if cleanup_groups is not None else None
+    # A rejected inventory must not leave cached delete candidates visible.  The
+    # caller may still hold a compact summary from the last successful scan.
+    clear_group = (
+        _as_object(cleanup_groups.get("clear"))
+        if cleanup_groups is not None and not plan_issue
+        else None
+    )
     plan_clear_list = _object_list(clear_group.get("items")) if clear_group is not None else []
     clear_list = plan_clear_list
     plan_clear_count = clear_group.get("count") if clear_group is not None else None
     clear_count = plan_clear_count
     clear_extra = max(0, clear_count - len(clear_list)) if isinstance(clear_count, int) else 0
     lines.append("**可清理清單**（[msa_delete 預覽工具](../../../tools/msa_delete.py)）")
+    if plan_issue:
+        lines.append(f"- {plan_issue}，暫停列出候選與預覽指令。")
     list_statuses = (
-        _as_object(cleanup_obj.get("owner_list_status")) if cleanup_obj is not None else None
+        _disabled_list_statuses(plan_issue)
+        if plan_issue
+        else _as_object(cleanup_obj.get("owner_list_status"))
+        if cleanup_obj is not None
+        else None
     )
     list_titles = {
         "stale_previews": "已死預覽",
@@ -1922,8 +1934,6 @@ def render_page(
     lines.append(
         "結案自動登記輸出。`--finish` 可重複加 `--review-path` 指定程式相對檔名或暫存絕對路徑。"
     )
-    if plan_issue:
-        lines.append(f"- {plan_issue}，暫停列出可預覽項目。")
     labels = {
         "PREVIEW_ONLY": "待預覽",
         "CODE_REVIEW": "程式碼只走 PR",

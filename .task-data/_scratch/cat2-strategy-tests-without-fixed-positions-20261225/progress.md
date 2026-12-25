@@ -8,3 +8,4 @@
 - 2026-12-25: merged `5f848d82` with a real merge commit; resolved the four overlaps to latest-main-plus-PR-1131 code, and kept ancestry for replay import validation.
 - 2026-12-25: ran the main-checkout `msa_regen_snapshots.py` against the task worktree; OpenAPI, replay identity snapshot, and generated frontend declaration are current (exit 0).
 - 2026-12-25: replaced six adapter-specific negative-position roster assertions with explicit unique-registration checks; centralized full roster ordering, changed production count checks to source-derived uniqueness/order checks, and added the three missing SPF1 parameter-source rows (two source-order strategies and the existing sum-constraint layout derivative). `git diff --check` passed before commit.
+- 2026-12-25: queued the focused regression run through `msa_heavy_submit` as job `focused-implementation`; it covers all modified test modules and PR 1131's source-order adapter test.

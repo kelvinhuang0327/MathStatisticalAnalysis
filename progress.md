@@ -1,1 +1,2 @@
 2026-12-25: `msa_start` precheck and registration passed; 2 GiB lease acquired; worktree created from origin/main 28c2a62d. Next: inspect merge activation flow, tests, and source-stage artifacts.
+2026-12-25: Confirmed terminal warmup support exists only below the CLI; preview, confirmation replan, and record calls omit it. Bounded reader verified source stage has 86,151 visible cells through the selection end and the mini DB contains both old/new runs; next implement scoped CLI selection and new-version parity gate.

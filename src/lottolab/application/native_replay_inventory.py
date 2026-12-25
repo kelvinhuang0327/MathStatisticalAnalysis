@@ -179,6 +179,11 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
         "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
     ),
+    "ehg4": (
+        "src/lottolab/application/biglotto_eh_k5_gates.py",
+        "src/lottolab/strategies/adapters/biglotto_wave7.py",
+        "src/lottolab/strategies/adapters/biglotto_wave1.py",
+    ),
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
     "marginal_coverage": (
@@ -375,6 +380,7 @@ def _native_implementation_fingerprint(
         "rank30_interleaved_tail",
         "layout",
         "bhy1",
+        "ehg4",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -402,7 +408,13 @@ def _native_implementation_fingerprint(
     runtime_dependencies = (
         {"numpy": distribution_version("numpy")}
         if algorithm
-        in {"conditional_te", "marginal_coverage", "marginal_coverage_wide", "single_exchange"}
+        in {
+            "conditional_te",
+            "marginal_coverage",
+            "marginal_coverage_wide",
+            "single_exchange",
+            "ehg4",
+        }
         else {}
     )
     strategy = {

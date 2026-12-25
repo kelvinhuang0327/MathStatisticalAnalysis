@@ -45,6 +45,7 @@ from lottolab.application.biglotto_swap_k5 import (
 )
 from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
+from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FixedLayoutReferenceImplementation,
     fixed_layout_reference_bindings,
@@ -77,6 +78,10 @@ from lottolab.application.selection_ledger_replay import (
     selection_ledger_bindings,
 )
 from lottolab.application.strategy_descriptors import strategy_descriptors
+from lottolab.application.t539_source_parity_registration import (
+    t539_source_parity_bindings,
+    t539_source_parity_layout_bindings,
+)
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -649,7 +654,11 @@ def native_strategy_inventory(
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding
-        for binding in t539_layout_bindings():
+        for binding in (
+            *t539_layout_bindings(),
+            *t539_source_parity_bindings(),
+            *t539_source_parity_layout_bindings(),
+        ):
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native DAILY_539 strategy id: {layout_id}")
@@ -689,6 +698,11 @@ def native_strategy_inventory(
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
         bindings[reference_id] = binding
     for binding in fixed_layout_flr2_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
+    for binding in fixed_layout_flr5_bindings(lottery_type):
         reference_id = binding.strategy.strategy_id
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")

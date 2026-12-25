@@ -453,12 +453,63 @@ def verify(
     return result
 
 
+def withdraw_proof(stage: Path, replacement: Path, *, audit: Path = AUDIT) -> None:
+    """Withdraw only the matching single-source proof; preserve every other entry."""
+    stage = stage.resolve(strict=True)
+    replacement = replacement.resolve(strict=True)
+    replacement_hash = file_hash(replacement)
+    stage_hash = file_hash(stage)
+    if audit.parent.is_symlink() or audit.is_symlink():
+        raise ValueError("audit path must not be a symlink")
+    lock_fd = os.open(audit.with_suffix(".lock"), os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(lock_fd, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        payload = _read_audit(audit)
+        raw_entries = cast(list[Any], payload["entries"])
+        if any(not isinstance(item, dict) for item in raw_entries):
+            raise ValueError("invalid proof entry")
+        entries = cast(list[dict[str, Any]], raw_entries)
+        _assert_acyclic(entries)
+        matches = [entry for entry in entries if entry.get("stage_db") == str(stage)]
+        if len(matches) != 1:
+            raise ValueError("no unique proof to withdraw")
+        expected = [{"path": str(replacement), "sha256": replacement_hash}]
+        if (
+            matches[0].get("stage_sha256") != stage_hash
+            or matches[0].get("replacements") != expected
+        ):
+            raise ValueError("proof does not match the expected stage and replacement")
+        payload["entries"] = [entry for entry in entries if entry is not matches[0]]
+        serialized = (
+            json.dumps(json.loads(json.dumps(payload)), ensure_ascii=False, indent=2) + "\n"
+        )
+        fd, temp_name = tempfile.mkstemp(prefix=".superseded-", dir=audit.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(serialized)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp_name, audit)
+        finally:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--withdraw", action="store_true", help="withdraw a matching single-source proof"
+    )
     parser.add_argument("stage", type=Path)
     parser.add_argument("replacement", type=Path, nargs="+")
     args = parser.parse_args()
     try:
+        if args.withdraw:
+            if len(args.replacement) != 1:
+                raise ValueError("withdrawal requires exactly one expected replacement")
+            withdraw_proof(args.stage, args.replacement[0])
+            print("proof withdrawn")
+            return 0
         result = verify(args.stage, args.replacement)
         print(json.dumps(result.__dict__, ensure_ascii=False, sort_keys=True))
         return 0 if result.total and result.total == result.covered else 1

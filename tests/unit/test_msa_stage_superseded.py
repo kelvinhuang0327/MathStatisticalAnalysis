@@ -346,3 +346,22 @@ def test_rechecks_proof_after_final_protection_scan(
     assert result == 1
     assert old.exists()
     assert "接替證明在執行前失效" in output.getvalue()
+
+
+def test_withdraw_matches_expected_proof_and_preserves_others(tmp_path: Path) -> None:
+    a_dir, b_dir, source_dir = (tmp_path / name for name in ("a", "b", "source"))
+    for directory in (a_dir, b_dir, source_dir):
+        directory.mkdir()
+    a, b, source = (directory / "stage.db" for directory in (a_dir, b_dir, source_dir))
+    for db in (a, b, source):
+        make_db(db)
+    make_marker(a)
+    make_marker(b)
+    audit = tmp_path / "audit" / "verified.json"
+    superseded.verify(a, [source], scratch=tmp_path, audit=audit)
+    superseded.verify(b, [source], scratch=tmp_path, audit=audit)
+    with pytest.raises(ValueError, match="does not match"):
+        superseded.withdraw_proof(a, b, audit=audit)
+    superseded.withdraw_proof(a, source, audit=audit)
+    entries = json.loads(audit.read_text())["entries"]
+    assert [entry["stage_db"] for entry in entries] == [str(b)]

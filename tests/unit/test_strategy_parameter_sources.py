@@ -162,11 +162,15 @@ def test_repository_registry_has_pending_ehg4_rows_and_current_counts() -> None:
 def test_psa1_rows_cite_evidence_and_match_their_parent() -> None:
     entries = _entries(_repository_registry())
     by_key = {_key(entry): entry for entry in entries}
-    audited = [
-        (entry, cast(dict[str, object], cast(dict[str, object], entry["audit"])["psa1"]))
-        for entry in entries
-        if "psa1" in cast(dict[str, object], entry["audit"])
-    ]
+    audited: list[tuple[dict[str, object], dict[str, object]]] = []
+    for entry in entries:
+        audit_value = entry.get("audit")
+        if not isinstance(audit_value, dict):
+            continue
+        audit = cast(dict[str, object], audit_value)
+        psa1_value = audit.get("psa1")
+        if isinstance(psa1_value, dict):
+            audited.append((entry, cast(dict[str, object], psa1_value)))
 
     assert len(audited) == 214
     for entry, psa1 in audited:
@@ -189,11 +193,15 @@ def test_src2_rows_cite_evidence_and_respect_selection_end() -> None:
 
     entries = _entries(_repository_registry())
     by_key = {_key(entry): entry for entry in entries}
-    audited = [
-        (entry, cast(dict[str, object], cast(dict[str, object], entry["audit"])["src2"]))
-        for entry in entries
-        if "src2" in cast(dict[str, object], entry["audit"])
-    ]
+    audited: list[tuple[dict[str, object], dict[str, object]]] = []
+    for entry in entries:
+        audit_value = entry.get("audit")
+        if not isinstance(audit_value, dict):
+            continue
+        audit = cast(dict[str, object], audit_value)
+        src2_value = audit.get("src2")
+        if isinstance(src2_value, dict):
+            audited.append((entry, cast(dict[str, object], src2_value)))
     original = [entry for entry, src2 in audited if src2["rule"] != "FOLLOWS_RELABELLED_PARENT"]
 
     assert len(original) == 429

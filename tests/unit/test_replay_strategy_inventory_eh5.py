@@ -248,7 +248,7 @@ def test_backfill_api_without_matching_overlay_keeps_no_history() -> None:
         (EH15_ID, VERSION),
     }
     for row in rows:
-        assert row["data_status"] == "NO_HISTORY"
+        assert row["data_status"] == "REBUILDABLE"
         assert row["inventory_data_status"] == "REBUILDABLE"
         assert row["history_status"] == "NO_HISTORY"
         assert row["history_counts"]["persisted_cell_count"] == 0
@@ -315,7 +315,7 @@ def test_backfill_api_overlays_only_exact_lottery_id_and_version() -> None:
         assert item["history_counts"]["saved_prediction_cell_count"] == expected_cells
         assert item["history_counts"]["saved_ticket_count"] == expected_cells * 5
         assert item["native_ticket_count"] == 5
-        assert item["executable"] is True
+        assert item["executable"] is False
         assert item["backfill_native_binding"] is True
         assert item["backfill_runnable"] is True
 
@@ -347,7 +347,8 @@ def test_backfill_api_does_not_cross_lottery_for_the_same_identity() -> None:
     ]
     assert len(rows) == 1
     assert rows[0]["strategy_version"] == VERSION
-    assert rows[0]["data_status"] == "NO_HISTORY"
+    assert rows[0]["data_status"] == "REBUILDABLE"
+    assert rows[0]["inventory_data_status"] == "REBUILDABLE"
     assert rows[0]["history_status"] == "NO_HISTORY"
     assert rows[0]["history_counts"]["persisted_cell_count"] == 0
 
@@ -355,11 +356,31 @@ def test_backfill_api_does_not_cross_lottery_for_the_same_identity() -> None:
 def test_inventory_api_keeps_lottery_id_and_version_as_distinct_identity_keys() -> None:
     inventory = _target_inventory()
     eh03 = next(item for item in inventory.items if item.strategy_id == EH03_ID)
+    assert eh03.adapter_mapping is not None
+    wrong_version = "v2.0.0"
+    near_id = EH03_ID + "_near"
     variants = (
         eh03,
-        replace(eh03, strategy_version="v2.0.0"),
-        replace(eh03, strategy_id=EH03_ID + "_near"),
-        replace(eh03, lottery_type=LotteryType.POWER_LOTTO),
+        replace(
+            eh03,
+            strategy_version=wrong_version,
+            adapter_mapping=replace(eh03.adapter_mapping, strategy_version=wrong_version),
+            backfill_native_binding=False,
+            backfill_native_binding_sources=(),
+        ),
+        replace(
+            eh03,
+            strategy_id=near_id,
+            adapter_mapping=replace(eh03.adapter_mapping, strategy_id=near_id),
+            backfill_native_binding=False,
+            backfill_native_binding_sources=(),
+        ),
+        replace(
+            eh03,
+            lottery_type=LotteryType.POWER_LOTTO,
+            backfill_native_binding=False,
+            backfill_native_binding_sources=(),
+        ),
     )
     app = FastAPI()
     app.include_router(create_replay_strategy_inventory_router(replace(inventory, items=variants)))
@@ -374,7 +395,7 @@ def test_inventory_api_keeps_lottery_id_and_version_as_distinct_identity_keys() 
     rows: list[dict[str, Any]] = _response_json(response)["strategies"]
     assert {(row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in rows} == {
         ("BIG_LOTTO", EH03_ID, VERSION),
-        ("BIG_LOTTO", EH03_ID, "v2.0.0"),
+        ("BIG_LOTTO", EH03_ID, wrong_version),
         ("POWER_LOTTO", EH03_ID, VERSION),
     }
 

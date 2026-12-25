@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 676,
+    "current_executable_versions": 706,
     "cau1_active_versions": 462,
-    "added_after_cau1": 215,
+    "added_after_cau1": 245,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -24,7 +24,7 @@
     "d_keyword_document_blobs_checked": 75
   },
   "category_counts": {
-    "SOURCE_UNKNOWN": 519,
+    "SOURCE_UNKNOWN": 549,
     "PENDING_AUDIT": 0,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
@@ -44,7 +44,7 @@
       "RULES_OR_MATH": 16
     },
     "POWER_LOTTO": {
-      "SOURCE_UNKNOWN": 120,
+      "SOURCE_UNKNOWN": 150,
       "PORTED_ONLY": 2,
       "BACKTEST_SELECTED": 5,
       "RULES_OR_MATH": 25
@@ -117268,6 +117268,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_asm_3bet__source_v1",
+      "strategy_version": "v1-source-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G110",
+      "strategy_name": "P638 power_biglotto_asm_3bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_asm_3bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 308,
+          "quote": "strategy_id=\"power_biglotto_asm_3bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_asm_3bet__source_v1_layout",
+      "strategy_version": "v1-source-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G110",
+      "strategy_name": "P638 power_biglotto_asm_3bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_asm_3bet__source_v1",
+            "v1-source-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 308,
+          "quote": "strategy_id=\"power_biglotto_asm_3bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_asm_3bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_asm_3bet_layout",
       "strategy_version": "v0.1-p638-wave5+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -117399,6 +117461,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet__source_v1",
+      "strategy_version": "v1-source-order-zones-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G189",
+      "strategy_name": "P638 power_biglotto_auto_optimizer_alpha_25bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_auto_optimizer_alpha_25bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 546,
+          "quote": "strategy_id=\"power_biglotto_auto_optimizer_alpha_25bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet__source_v1_layout",
+      "strategy_version": "v1-source-order-zones-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G189",
+      "strategy_name": "P638 power_biglotto_auto_optimizer_alpha_25bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_auto_optimizer_alpha_25bet__source_v1",
+            "v1-source-order-zones-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 546,
+          "quote": "strategy_id=\"power_biglotto_auto_optimizer_alpha_25bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_auto_optimizer_alpha_25bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -117573,6 +117697,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cag_3bet__source_v1",
+      "strategy_version": "v1-source-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G093",
+      "strategy_name": "P638 power_biglotto_cag_3bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_cag_3bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 375,
+          "quote": "strategy_id=\"power_biglotto_cag_3bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cag_3bet__source_v1_layout",
+      "strategy_version": "v1-source-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G093",
+      "strategy_name": "P638 power_biglotto_cag_3bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_cag_3bet__source_v1",
+            "v1-source-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 375,
+          "quote": "strategy_id=\"power_biglotto_cag_3bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_cag_3bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -117971,6 +118157,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dm_dms_2bet__source_v1",
+      "strategy_version": "v1-source-draw-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G035",
+      "strategy_name": "P638 power_biglotto_dm_dms_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_dm_dms_2bet",
+            "v0.1-p638-wave6"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 779,
+          "quote": "strategy_id=\"power_biglotto_dm_dms_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dm_dms_2bet__source_v1_layout",
+      "strategy_version": "v1-source-draw-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G035",
+      "strategy_name": "P638 power_biglotto_dm_dms_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_dm_dms_2bet__source_v1",
+            "v1-source-draw-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 779,
+          "quote": "strategy_id=\"power_biglotto_dm_dms_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_dm_dms_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_dm_dms_2bet_layout",
       "strategy_version": "v0.1-p638-wave6+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -118058,6 +118306,36 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_1bet__source_v1",
+      "strategy_version": "v1-source-draw-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G034",
+      "strategy_name": "P638 power_biglotto_dms_1bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_dms_1bet",
+            "v0.1-p638-wave6"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 793,
+          "quote": "strategy_id=\"power_biglotto_dms_1bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_dms_3bet",
       "strategy_version": "v0.1-p638-wave5",
       "category": "SOURCE_UNKNOWN",
@@ -118102,6 +118380,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_3bet__source_v1",
+      "strategy_version": "v1-source-order-zones-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G113",
+      "strategy_name": "P638 power_biglotto_dms_3bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_dms_3bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 434,
+          "quote": "strategy_id=\"power_biglotto_dms_3bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_3bet__source_v1_layout",
+      "strategy_version": "v1-source-order-zones-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G113",
+      "strategy_name": "P638 power_biglotto_dms_3bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_dms_3bet__source_v1",
+            "v1-source-order-zones-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 434,
+          "quote": "strategy_id=\"power_biglotto_dms_3bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_dms_3bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -118410,6 +118750,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_enhanced_dual_2bet__source_v1",
+      "strategy_version": "v1-source-order-zones-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G097",
+      "strategy_name": "P638 power_biglotto_enhanced_dual_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_enhanced_dual_2bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 258,
+          "quote": "strategy_id=\"power_biglotto_enhanced_dual_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_enhanced_dual_2bet__source_v1_layout",
+      "strategy_version": "v1-source-order-zones-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G097",
+      "strategy_name": "P638 power_biglotto_enhanced_dual_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_enhanced_dual_2bet__source_v1",
+            "v1-source-order-zones-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 258,
+          "quote": "strategy_id=\"power_biglotto_enhanced_dual_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_enhanced_dual_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -118808,6 +119210,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_v1_2bet__source_v1",
+      "strategy_version": "v1-source-causal-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G149",
+      "strategy_name": "P638 power_biglotto_gemini_v1_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_gemini_v1_2bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 680,
+          "quote": "strategy_id=\"power_biglotto_gemini_v1_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_v1_2bet__source_v1_layout",
+      "strategy_version": "v1-source-causal-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G149",
+      "strategy_name": "P638 power_biglotto_gemini_v1_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_gemini_v1_2bet__source_v1",
+            "v1-source-causal-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 680,
+          "quote": "strategy_id=\"power_biglotto_gemini_v1_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_gemini_v1_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_gemini_v1_2bet_layout",
       "strategy_version": "v0.1-p638-wave4+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -119081,6 +119545,36 @@
           "path": "src/lottolab/strategies/adapters/powerlotto_wave3.py",
           "line": 13,
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_hpsb_1bet__source_v1",
+      "strategy_version": "v1-source-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G114",
+      "strategy_name": "P638 power_biglotto_hpsb_1bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_hpsb_1bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 519,
+          "quote": "strategy_id=\"power_biglotto_hpsb_1bet__source_v1\","
         }
       ]
     },
@@ -119957,6 +120451,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_optimizer_4bet__source_v1",
+      "strategy_version": "v1-source-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G090",
+      "strategy_name": "P638 power_biglotto_tme_optimizer_4bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_tme_optimizer_4bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 118,
+          "quote": "strategy_id=\"power_biglotto_tme_optimizer_4bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_optimizer_4bet__source_v1_layout",
+      "strategy_version": "v1-source-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G090",
+      "strategy_name": "P638 power_biglotto_tme_optimizer_4bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_tme_optimizer_4bet__source_v1",
+            "v1-source-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 118,
+          "quote": "strategy_id=\"power_biglotto_tme_optimizer_4bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_tme_optimizer_4bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_tme_optimizer_4bet_layout",
       "strategy_version": "v0.1-p638-wave4+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -120041,6 +120597,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_elite_2bet__source_v1",
+      "strategy_version": "v1-source-order-engines-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G040",
+      "strategy_name": "P638 power_biglotto_two_bet_elite_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_elite_2bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 653,
+          "quote": "strategy_id=\"power_biglotto_two_bet_elite_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_elite_2bet__source_v1_layout",
+      "strategy_version": "v1-source-order-engines-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G040",
+      "strategy_name": "P638 power_biglotto_two_bet_elite_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_elite_2bet__source_v1",
+            "v1-source-order-engines-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 653,
+          "quote": "strategy_id=\"power_biglotto_two_bet_elite_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_two_bet_elite_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -120218,6 +120836,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet__source_v1",
+      "strategy_version": "v1-source-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G135",
+      "strategy_name": "P638 power_biglotto_two_bet_optimizer_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_optimizer_2bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 335,
+          "quote": "strategy_id=\"power_biglotto_two_bet_optimizer_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet__source_v1_layout",
+      "strategy_version": "v1-source-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G135",
+      "strategy_name": "P638 power_biglotto_two_bet_optimizer_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_optimizer_2bet__source_v1",
+            "v1-source-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 335,
+          "quote": "strategy_id=\"power_biglotto_two_bet_optimizer_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_two_bet_optimizer_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_two_bet_optimizer_2bet_layout",
       "strategy_version": "v0.1-p638-wave4+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -120302,6 +120982,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet__source_v1",
+      "strategy_version": "v1-source-order-frequency-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G083",
+      "strategy_name": "P638 power_biglotto_two_bet_optimizer_v2_2bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_optimizer_v2_2bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 618,
+          "quote": "strategy_id=\"power_biglotto_two_bet_optimizer_v2_2bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet__source_v1_layout",
+      "strategy_version": "v1-source-order-frequency-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G083",
+      "strategy_name": "P638 power_biglotto_two_bet_optimizer_v2_2bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_two_bet_optimizer_v2_2bet__source_v1",
+            "v1-source-order-frequency-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 618,
+          "quote": "strategy_id=\"power_biglotto_two_bet_optimizer_v2_2bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_two_bet_optimizer_v2_2bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",
@@ -120392,6 +121134,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_variant_history_11bet__source_v1",
+      "strategy_version": "v1-source-order-zones-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G001",
+      "strategy_name": "P638 power_biglotto_variant_history_11bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_variant_history_11bet",
+            "v0.1-p638-wave4"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 160,
+          "quote": "strategy_id=\"power_biglotto_variant_history_11bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_variant_history_11bet__source_v1_layout",
+      "strategy_version": "v1-source-order-zones-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G001",
+      "strategy_name": "P638 power_biglotto_variant_history_11bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_variant_history_11bet__source_v1",
+            "v1-source-order-zones-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 160,
+          "quote": "strategy_id=\"power_biglotto_variant_history_11bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_variant_history_11bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_variant_history_11bet_layout",
       "strategy_version": "v0.1-p638-wave4+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -120479,6 +121283,68 @@
     },
     {
       "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zdp_3bet__source_v1",
+      "strategy_version": "v1-source-markov-order-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G145",
+      "strategy_name": "P638 power_biglotto_zdp_3bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_zdp_3bet",
+            "v0.1-p638-wave5"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 725,
+          "quote": "strategy_id=\"power_biglotto_zdp_3bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zdp_3bet__source_v1_layout",
+      "strategy_version": "v1-source-markov-order-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G145",
+      "strategy_name": "P638 power_biglotto_zdp_3bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_zdp_3bet__source_v1",
+            "v1-source-markov-order-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 725,
+          "quote": "strategy_id=\"power_biglotto_zdp_3bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_zdp_3bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
       "strategy_id": "power_biglotto_zdp_3bet_layout",
       "strategy_version": "v0.1-p638-wave5+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -120563,6 +121429,68 @@
           "quote": "(``_POOL``/``_PICK``) switched from BIG_LOTTO's 1..49/6 to POWER_LOTTO's"
         }
       ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_balance_5bet__source_v1",
+      "strategy_version": "v1-source-order-zones-p638",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Source-order correction retains product parameters whose provenance is unknown.",
+      "group_id": "PRV1-G082",
+      "strategy_name": "P638 power_biglotto_zone_balance_5bet__source_v1",
+      "audit": {
+        "inventory_status": "added after CAU1; corrected source ordering",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_zone_balance_5bet",
+            "v0.1-p638-wave3"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 278,
+          "quote": "strategy_id=\"power_biglotto_zone_balance_5bet__source_v1\","
+        }
+      ]
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_balance_5bet__source_v1_layout",
+      "strategy_version": "v1-source-order-zones-p638+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "Layout remaps the corrected parent portfolio; parameter provenance remains unknown.",
+      "group_id": "PRV1-G082",
+      "strategy_name": "P638 power_biglotto_zone_balance_5bet__source_v1_layout",
+      "audit": {
+        "inventory_status": "added after CAU1; layout of corrected parent",
+        "pbv1": {
+          "parent_key": [
+            "POWER_LOTTO",
+            "power_biglotto_zone_balance_5bet__source_v1",
+            "v1-source-order-zones-p638"
+          ]
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "677930ad947f97bc5894da54cd4589a89003bc8c",
+          "path": "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+          "line": 278,
+          "quote": "strategy_id=\"power_biglotto_zone_balance_5bet__source_v1\","
+        }
+      ],
+      "layout_of": "power_biglotto_zone_balance_5bet__source_v1",
+      "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
     },
     {
       "lottery_type": "POWER_LOTTO",

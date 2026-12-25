@@ -838,6 +838,8 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
         "midfreq_fourier_2bet__source_fft_v1",
         "midfreq_fourier_mk_3bet__source_fft_v1",
         "fourier_rhythm_3bet__source_fft_v1",

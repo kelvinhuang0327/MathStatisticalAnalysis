@@ -16,6 +16,7 @@ from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
 from lottolab.application.power_lotto_searched_layouts_r4 import POWER_LAYOUTS_R4
+from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 from lottolab.research import p638_k10_k20_anneal_search_r3 as r3
 
 
@@ -61,7 +62,11 @@ def test_certificate_metadata_and_no_local_paths() -> None:
         else:
             assert k not in POWER_LAYOUTS_R3
         best = current_best_power(k)
-        assert best is not None and best.probability == prob
+        assert best is not None
+        if k in POWER_LAYOUTS_R5:  # superseded by the PWS2 search
+            assert best.probability == POWER_LAYOUTS_R5[k][1] > prob
+        else:
+            assert best.probability == prob
 
         search = cast(dict[str, Any], row["search"])
         assert search["draw_data_used_for_selection"] is False

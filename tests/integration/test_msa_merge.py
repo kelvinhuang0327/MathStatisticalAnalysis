@@ -1355,6 +1355,79 @@ def test_source_preflight_reports_overlap_failure_without_writes(
     assert not (case.database_dir / "locks" / f"{case.target.name}.lease.json").exists()
 
 
+def test_overlap_query_plan_scans_stage_before_target(case: MergeCase) -> None:
+    with closing(merge._readonly(case.target)) as connection:
+        connection.execute("ATTACH DATABASE ? AS stage", (case.source.as_uri() + "?mode=ro",))
+        predicates = " AND ".join(
+            f't."{key}" = s."{key}"' for key in merge._CELL_KEY_COLUMNS
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) "
+            "FROM stage.replay_backfill_cells s "
+            f"CROSS JOIN replay_backfill_cells t ON {predicates}"
+        ).fetchall()
+
+    details = [str(row[3]) for row in plan]
+    stage_scan = next(index for index, detail in enumerate(details) if "SCAN s" in detail)
+    target_search = next(index for index, detail in enumerate(details) if "SEARCH t" in detail)
+    assert stage_scan < target_search
+
+
+@pytest.mark.parametrize(
+    ("damage", "expected"),
+    [
+        (
+            "missing provenance",
+            "FAIL cell provenance: a stage cell is missing source history provenance",
+        ),
+        ("ticket count", "stage manifest table row counts do not match stage database"),
+        ("hash", "stage manifest database hash does not match stage bytes"),
+        ("date", "stage manifest provenance/counts do not match stage run"),
+        ("duplicate key", "FAIL six-column key overlap: stage overlaps target cell keys"),
+        ("strategy list", "stage manifest strategy records do not match stage runs"),
+    ],
+)
+def test_source_preflight_rejects_synthetic_stage_damage(
+    case: MergeCase,
+    damage: str,
+    expected: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if damage == "missing provenance":
+        with sqlite3.connect(case.source) as connection:
+            row = connection.execute(
+                "SELECT cell_identity,payload_json FROM replay_backfill_cells LIMIT 1"
+            ).fetchone()
+            assert row is not None
+            payload = json.loads(row[1])
+            payload.pop("source_history_provenance_status")
+            connection.execute(
+                "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+                (json.dumps(payload), row[0]),
+            )
+        case.manifest.unlink()
+        write_stage_merge_manifest(
+            case.source, case.manifest, task_id="G1_TEST", store_commit="a" * 40
+        )
+    elif damage == "duplicate key":
+        replay_cli.import_stage_database(case.source, case.target, manifest_path=case.manifest)
+    else:
+        manifest = json.loads(case.manifest.read_text(encoding="utf-8"))
+        manifest = json.loads(json.dumps(manifest))
+        if damage == "ticket count":
+            manifest["table_rows"]["replay_backfill_tickets"] -= 1
+        elif damage == "hash":
+            manifest["db_sha256"] = "0" * 64
+        elif damage == "date":
+            manifest["runs"][0]["first_target_draw_date"] = "1900-01-01"
+        elif damage == "strategy list":
+            manifest["strategies"] = []
+        case.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+    assert expected in capsys.readouterr().out
+
+
 def test_writer_lock_is_held_during_backup_and_api_readback(
     monkeypatch: pytest.MonkeyPatch, case: MergeCase
 ) -> None:

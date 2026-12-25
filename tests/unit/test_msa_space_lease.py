@@ -74,6 +74,7 @@ def write_lease(
     *,
     pid: int | None = None,
     expires_at: str = "2030-01-01T00:00:00+08:00",
+    created_at: str = "2025-01-01T00:00:00+08:00",
 ) -> Path:
     path = root / f"{code}.json"
     path.write_text(
@@ -82,7 +83,7 @@ def write_lease(
                 "code": code,
                 "need_gib": need_gib,
                 "pid": pid,
-                "created_at": "2025-01-01T00:00:00+08:00",
+                "created_at": created_at,
                 "expires_at": expires_at,
             }
         )
@@ -860,6 +861,7 @@ def test_preview_corrupt_input_fails_closed_without_changes(
     before = file_snapshot(tmp_path)
 
     assert preview("new", "1") == 1
+    assert check("new") == 1
 
     assert "ERROR" in capsys.readouterr().err
     assert file_snapshot(tmp_path) == before
@@ -1272,6 +1274,114 @@ def test_check_reports_overrun_with_exit_code_five(
     output = capsys.readouterr().out
     assert "USED_GIB=0.020" in output and "NEED_GIB=0.010" in output
     assert "OVERRUN" in output and "LOW_SPACE" not in output
+
+
+def test_check_capacity_overrun_selects_only_newest_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "early", 1, created_at="2025-01-01T00:00:00+08:00")
+    write_lease(tmp_path, "middle", 1, created_at="2025-01-02T00:00:00+08:00")
+    write_lease(tmp_path, "late", 1, created_at="2025-01-03T00:00:00+08:00")
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(2.6 * lease.GIB))
+
+    results = {code: check(code) for code in ("early", "middle", "late")}
+    output = capsys.readouterr().out
+
+    assert results == {"early": 0, "middle": 0, "late": 5}
+    assert output.count("CAPACITY_WARN") == 2
+    assert "yield_codes=late" in output
+    assert output.count("REACTIVATION_BLOCKED") == 1
+
+
+def test_check_yields_exact_minimum_number_when_capacity_shortfall_exceeds_newest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_lease(tmp_path, "oldest", 1, created_at="2025-01-01T00:00:00+08:00")
+    write_lease(tmp_path, "middle", 1, created_at="2025-01-02T00:00:00+08:00")
+    write_lease(tmp_path, "newest", 1, created_at="2025-01-03T00:00:00+08:00")
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(1.4 * lease.GIB))
+
+    results = {code: check(code) for code in ("oldest", "middle", "newest")}
+    output = capsys.readouterr().out
+
+    assert results == {"oldest": 0, "middle": 5, "newest": 5}
+    assert "yield_codes=newest,middle" in output
+    assert output.count("CAPACITY_WARN") == 1
+
+
+def test_equal_created_at_yield_order_is_stable_and_check_leaves_lease_bytes_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = [write_lease(tmp_path, code, 1) for code in ("zeta", "alpha", "middle")]
+    original = [path.read_bytes() for path in paths]
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(1.4 * lease.GIB))
+
+    leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    observed = [
+        tuple(lease._capacity_yield_codes(leases, int(1.4 * lease.GIB)))  # pyright: ignore[reportPrivateUsage]
+        for _ in range(100)
+    ]
+
+    assert set(observed) == {("alpha", "middle")}
+    assert [path.read_bytes() for path in paths] == original
+
+
+def test_two_process_checks_choose_same_yield_set_without_changing_lease_files(
+    tmp_path: Path,
+) -> None:
+    paths = [
+        write_lease(tmp_path, code, 1, created_at=f"2025-01-0{day}T00:00:00+08:00")
+        for day, code in enumerate(("early", "middle", "late"), start=1)
+    ]
+    original = [path.read_bytes() for path in paths]
+    child_code = (
+        "from tools import msa_space_lease as lease; "
+        "lease._read_available_bytes=lambda: int(2.6 * lease.GIB); "
+        "raise SystemExit(lease.main(['check','--code',CODE]))"
+    )
+    env = os.environ.copy()
+    env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", child_code.replace("CODE", repr(code))],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for code in ("early", "late")
+    ]
+    results = [(*child.communicate(timeout=10), child.returncode) for child in children]
+
+    assert [result[2] for result in results] == [0, 5]
+    assert all("yield_codes=late" in result[0] for result in results)
+    assert [path.read_bytes() for path in paths] == original
+
+
+@pytest.mark.parametrize("stop_reason", ["floor", "own-overrun", "heavy-limit"])
+def test_capacity_yield_does_not_weaken_other_hard_stops_for_any_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_reason: str,
+) -> None:
+    codes = ("one", "two", "three")
+    if stop_reason == "floor":
+        for code in codes:
+            write_lease(tmp_path, code, 0.4)
+        monkeypatch.setattr(lease, "_read_available_bytes", lambda: lease.GIB)
+    elif stop_reason == "own-overrun":
+        for code in codes:
+            folder = allowed_scratch(tmp_path) / code
+            folder.mkdir()
+            path = write_lease(tmp_path, code, 0.01)
+            attach_paths(path, [folder])
+        monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(20 * 1024**2))
+    else:
+        for code in codes:
+            write_lease(tmp_path, code, 3)
+        monkeypatch.setattr(lease, "_read_available_bytes", lambda: 20 * lease.GIB)
+
+    assert [check(code) for code in codes] == [5, 5, 5]
 
 
 def test_check_identifies_apfs_clone_as_an_overrun_source(

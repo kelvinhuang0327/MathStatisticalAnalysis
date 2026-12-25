@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Reserve a share of available data-volume space for heavy tasks."""
+"""Reserve data-volume space for heavy tasks and check lease safety.
+
+When active reservations exceed available capacity, ``check`` selects the
+newest reservations (then code order for equal timestamps) to yield until the
+remaining reservations fit. Floor, per-task overrun, and heavy-task limits
+remain hard stops for every task. A selected task is never stopped or
+released automatically; its owner must release its lease.
+"""
 
 from __future__ import annotations
 
@@ -196,6 +203,25 @@ def _reservation_decision(
         allowed=enough_space and has_slot,
         reason=reason,
     )
+
+
+def _capacity_yield_codes(active_leases: list[Lease], available_bytes: int) -> list[str]:
+    """Return the newest active reservations needed to fit available capacity."""
+    remaining = list(active_leases)
+    decision = _reservation_decision(remaining, available_bytes, 0, MAX_HEAVY_LEASES + 1)
+    if decision.remaining_bytes is not None and decision.remaining_bytes >= 0:
+        return []
+
+    ordered = sorted(active_leases, key=lambda lease: lease["code"])
+    ordered.sort(key=lambda lease: dt.datetime.fromisoformat(lease["created_at"]), reverse=True)
+    yielded: list[str] = []
+    for lease in ordered:
+        remaining.remove(lease)
+        yielded.append(lease["code"])
+        decision = _reservation_decision(remaining, available_bytes, 0, MAX_HEAVY_LEASES + 1)
+        if decision.remaining_bytes is not None and decision.remaining_bytes >= 0:
+            break
+    return yielded
 
 
 def _code(value: str) -> str:
@@ -1243,7 +1269,13 @@ def _parser() -> argparse.ArgumentParser:
     preview.add_argument("--path", action="append", type=_path_argument, default=[])
     release = commands.add_parser("release")
     release.add_argument("--code", required=True, type=_code)
-    check = commands.add_parser("check")
+    check = commands.add_parser(
+        "check",
+        help=(
+            "Check lease safety; when reservations exceed capacity, "
+            "only selected newest leases stop"
+        ),
+    )
     check.add_argument("--code", required=True, type=_code)
     check.add_argument("--floor-gib", type=_positive_float, default=1.5)
     wait = commands.add_parser("wait")
@@ -1419,6 +1451,9 @@ def main(argv: list[str] | None = None) -> int:
                 capacity = _reservation_decision(active, available_bytes, 0, MAX_HEAVY_LEASES + 1)
                 active_heavy_count = sum(lease["need_gib"] >= HEAVY_MIN_GIB for lease in active)
                 capacity_overrun = capacity.remaining_bytes is None or capacity.remaining_bytes < 0
+                yield_codes = (
+                    _capacity_yield_codes(active, available_bytes) if capacity_overrun else []
+                )
                 too_many_heavy = active_heavy_count > MAX_HEAVY_LEASES
                 print(
                     f"CHECK {args.code} USED_BYTES={used_bytes} USED_GIB={used_gib:.3f} "
@@ -1434,20 +1469,27 @@ def main(argv: list[str] | None = None) -> int:
                         if capacity_overrun
                         else "MAX_PARALLEL"
                     )
-                    print(
-                        f"REACTIVATION_BLOCKED code={args.code} reason={reason} "
-                        f"available_gib={available_gib:.3f} "
-                        f"reserved_gib={capacity.reserved_gib:.3f} "
-                        f"active_heavy={active_heavy_count} max_heavy={MAX_HEAVY_LEASES}"
-                    )
-                    print(
-                        f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
-                        f"--floor-gib {args.floor_gib:g} --max-minutes 90"
-                    )
-                    print(
-                        f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
-                        f"--floor-gib {args.floor_gib:g} --max-minutes 90"
-                    )
+                    if capacity_overrun and args.code not in yield_codes and not too_many_heavy:
+                        print(
+                            f"CAPACITY_WARN code={args.code} available_gib={available_gib:.3f} "
+                            f"reserved_gib={capacity.reserved_gib:.3f} "
+                            f"yield_codes={','.join(yield_codes)}"
+                        )
+                    else:
+                        print(
+                            f"REACTIVATION_BLOCKED code={args.code} reason={reason} "
+                            f"available_gib={available_gib:.3f} "
+                            f"reserved_gib={capacity.reserved_gib:.3f} "
+                            f"active_heavy={active_heavy_count} max_heavy={MAX_HEAVY_LEASES}"
+                        )
+                        print(
+                            f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
+                            f"--floor-gib {args.floor_gib:g} --max-minutes 90"
+                        )
+                        print(
+                            f"WAIT_COMMAND=tools/msa_space_lease.py wait --code {args.code} "
+                            f"--floor-gib {args.floor_gib:g} --max-minutes 90"
+                        )
                 for clone_path in clone_paths:
                     print(f"APFS_CLONE_IN_PATH clone={clone_path}")
                     print(_APFS_CLONE_PATH_GUIDANCE)
@@ -1462,7 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
                     5
                     if overrun
                     or low_space
-                    or capacity_overrun
+                    or (capacity_overrun and args.code in yield_codes)
                     or too_many_heavy
                     or terminal_stop
                     or heartbeat_error is not None

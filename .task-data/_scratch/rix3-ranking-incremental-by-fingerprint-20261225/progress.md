@@ -21,3 +21,4 @@ Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.
 K5 在分塊 ticket fingerprint 實作後重驗，execution_source_identity() 仍為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003。
 分塊版 benchmark 準備後檢查 lease，available=2.651 GiB；msa_scratch_clone_guard clone 因低於 3 GiB minimum 拒絕（shortfall 375,189,504 bytes，exit 2），沒有 clone 可供後續真實驗收。等待 Owner 釋出空間或明示改走 remote pytest/PR 順序。
 可用空間回升至 3.655 GiB 後，摘要聚焦測試 23/23 通過（BASE TEMP ihhktN）；clone guard 重新建立未改動正式庫的唯讀 APFS clone（source change counter 180、20,169,494,528 bytes，verification REUSED）。分塊版 Power job 可重新送入。
+已送出新唯一 job official-power-rowid-batch-fingerprints；它複用 baseline-power_lotto-full.json，先建分塊摘要，再依序驗證 Power FULL 與 RECENT_750。当前 heavy-slot queued。

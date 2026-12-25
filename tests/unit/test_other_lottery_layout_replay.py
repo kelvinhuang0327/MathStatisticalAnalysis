@@ -23,6 +23,7 @@ from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_best_layout import has_known_best_layout
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_source_parity_registration import t539_source_parity_bindings
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
@@ -80,6 +81,14 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
         and strategy.native_ticket_count >= 2
         and best_known_t539(strategy.native_ticket_count) is not None
     }
+    repairs = {
+        binding.strategy.strategy_id: binding.strategy
+        for binding in t539_source_parity_bindings()
+    }
+    assert len(repairs) == 19
+    assert not (parents.keys() & repairs.keys())
+    parents.update(repairs)
+    expected.update(strategy_id + "_layout" for strategy_id in repairs)
     bindings, accounts = native_strategy_inventory(LotteryType.DAILY_539)
     layouts = {
         b.strategy.strategy_id: b.strategy

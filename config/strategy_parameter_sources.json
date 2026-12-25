@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 676,
+    "current_executable_versions": 679,
     "cau1_active_versions": 462,
-    "added_after_cau1": 215,
+    "added_after_cau1": 218,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -24,7 +24,7 @@
     "d_keyword_document_blobs_checked": 75
   },
   "category_counts": {
-    "SOURCE_UNKNOWN": 519,
+    "SOURCE_UNKNOWN": 522,
     "PENDING_AUDIT": 0,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
@@ -32,7 +32,7 @@
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
-      "SOURCE_UNKNOWN": 319,
+      "SOURCE_UNKNOWN": 322,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 54,
       "RULES_OR_MATH": 31
@@ -39051,6 +39051,18 @@
           "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d_layout",
           "strategy_version": "v0.1+layout_v1",
           "layout_of": "legacy_biglotto__backtest_sum_constraint__acb3b118300d"
+        },
+        {
+          "lottery_type": "BIG_LOTTO",
+          "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+          "strategy_version": "v1.0",
+          "layout_of": null
+        },
+        {
+          "lottery_type": "BIG_LOTTO",
+          "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
+          "strategy_version": "v1.0+layout_v1",
+          "layout_of": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1"
         }
       ],
       "msa_positions": [
@@ -80847,6 +80859,12 @@
           "strategy_id": "legacy_biglotto__covering_strategy_research__214ecc206fc9_layout",
           "strategy_version": "v1",
           "layout_of": "legacy_biglotto__covering_strategy_research__214ecc206fc9"
+        },
+        {
+          "lottery_type": "BIG_LOTTO",
+          "strategy_id": "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+          "strategy_version": "v1.0",
+          "layout_of": null
         }
       ],
       "msa_positions": [
@@ -96690,6 +96708,66 @@
     },
     {
       "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+      "strategy_version": "v1.0",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "group_id": "PRV1-G107",
+      "strategy_name": "大樂透 總和回歸約束三注 (原始排序序)",
+      "audit": {
+        "cau1_class": "UNPROVEN",
+        "cau1_first_commit_date": "2026-08-21",
+        "cau1_note": "和值帶與池大小查無推導來源。",
+        "cau1_evidence": [],
+        "src2": {
+          "rule": "STILL_UNKNOWN",
+          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "parent_key": null,
+          "selection_end": null,
+          "missing": "Missing: no parameter value recorded for the group"
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_batch17.py",
+          "line": 260,
+          "quote": "_SUMC_STRATEGY_ID = \"legacy_biglotto__backtest_sum_constraint__acb3b118300d\""
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
+      "strategy_version": "v1.0+layout_v1",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "group_id": "PRV1-G107",
+      "strategy_name": "大樂透 總和回歸約束三注 (原始排序序) — 結構版",
+      "audit": {
+        "cau1_class": "UNPROVEN",
+        "cau1_first_commit_date": "2026-08-21",
+        "cau1_note": "和值帶與池大小查無推導來源。",
+        "cau1_evidence": [],
+        "src2": {
+          "rule": "LAYOUT_PARENT_UNKNOWN",
+          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "parent_key": null,
+          "selection_end": null,
+          "missing": "Missing: parent still unknown"
+        }
+      },
+      "evidence": [],
+      "layout_of": "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+      "layout_note": "結構版沿用來源策略的參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
       "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d_layout",
       "strategy_version": "v0.1+layout_v1",
       "category": "SOURCE_UNKNOWN",
@@ -98200,6 +98278,39 @@
       "reason": "211-group parameter-source audit found no explicit derivation evidence.",
       "group_id": "PRV1-G191",
       "strategy_name": "大樂透 覆蓋策略科學研究組合",
+      "audit": {
+        "cau1_class": "UNPROVEN",
+        "cau1_first_commit_date": "2026-08-18",
+        "cau1_note": "覆蓋設計的視窗與 anchor 數查無推導資料範圍。",
+        "cau1_evidence": [],
+        "src2": {
+          "rule": "STILL_UNKNOWN",
+          "evidence_commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "parent_key": null,
+          "selection_end": null,
+          "missing": "Missing: donor values first recorded 2026-02-24, after 115000011 (2026-02-06); earlier donor history or derivation needed"
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
+          "line": 775,
+          "quote": "history: tuple[CausalDrawRow, ...], *, window: int = 500"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+      "strategy_version": "v1.0",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "reason": "211-group parameter-source audit found no explicit derivation evidence.",
+      "group_id": "PRV1-G191",
+      "strategy_name": "大樂透 覆蓋策略科學研究組合 (原始亂數序)",
       "audit": {
         "cau1_class": "UNPROVEN",
         "cau1_first_commit_date": "2026-08-18",

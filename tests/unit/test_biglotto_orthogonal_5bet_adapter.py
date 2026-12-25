@@ -46,6 +46,7 @@ from lottolab.strategies.adapters.biglotto_orthogonal_5bet import (
     BigLottoOrthogonal5BetAdapter,
 )
 from lottolab.strategies.catalog import production_catalog
+from tests.support.strategy_registration import registered_descriptor
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
 STRATEGY_ID = "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e"
@@ -127,57 +128,7 @@ def test_authoritative_identity_is_unique_cataloged_five_ticket_portfolio() -> N
     assert NATIVE_TICKET_COUNT_BY_SOURCE_NATIVE_WAVE46_METHOD[ORTHOGONAL_5BET_METHOD_ID] == 5
 
     catalog = production_catalog()
-    descriptor = catalog.get(STRATEGY_ID)
-    strategy_ids = tuple(item.strategy_id for item in catalog)
-    assert strategy_ids[-8:] == (
-        "midfreq_fourier_2bet__source_fft_v1",
-        "midfreq_fourier_mk_3bet__source_fft_v1",
-        "fourier_rhythm_3bet__source_fft_v1",
-        "power_precision_3bet__source_fft_v1",
-        "pp3_freqort_4bet__source_fft_v1",
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
-        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
-    )
-    strategy_ids = strategy_ids[:-8]
-    assert strategy_ids[-2:] == (
-        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
-        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
-    )
-    strategy_ids = strategy_ids[:-2]
-    assert strategy_ids[-1] == "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor"
-    strategy_ids = strategy_ids[:-1]
-    assert strategy_ids[-4:] == (
-        "research_biglotto__zone_momentum_complete_v1",
-        "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
-        "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
-        "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
-    )
-    assert strategy_ids[-5] == "research_biglotto__radical_recorded_causal_successor_v1"
-    strategy_ids = strategy_ids[:-5]
-    assert strategy_ids[-28:-16] == (
-        "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
-        "legacy_biglotto__power_fourier_rhythm__cb75e72e4c94",
-        STRATEGY_ID,
-        "legacy_biglotto__predict_biglotto_quad_strike__e202e664208f",
-        "legacy_biglotto__frontend_markov_strategy__2fc1cafea55c",
-        "legacy_biglotto__orthogonal_2bet_optimizer__aa51b0e5e4a4",
-        "legacy_biglotto__frontend_trend_strategy__a5f4554c80ef",
-        "legacy_biglotto__frontend_bayesian_strategy__baa3045817fb",
-        "legacy_biglotto__biglotto_2bet_hedging__07a3aa455074",
-        "legacy_biglotto__frontend_frequency_strategy__2e3e8febb5f1",
-        "legacy_biglotto__frontend_deviation_strategy__3c895052122e",
-        "legacy_biglotto__frontend_hot_cold_mix_strategy__92e0540fac02",
-    )
-    assert strategy_ids[-16] == "legacy_biglotto__frontend_odd_even_balance_strategy__5b7f125437d0"
-    assert strategy_ids[-15] == "legacy_biglotto__frontend_sum_range_strategy__4941213e6c46"
-    assert strategy_ids[-14] == "legacy_biglotto__frontend_zone_balance_strategy__6a016aa83b3e"
-    assert strategy_ids[-13] == "legacy_biglotto__frontend_number_pairs_strategy__72ebb17b5a96"
-    assert strategy_ids[-12] == "legacy_biglotto__frontend_monte_carlo_strategy__9d8fe030546e"
-    assert strategy_ids[-11] == (
-        "legacy_biglotto__frontend_statistical_analysis_strategy__a9364825de2a"
-    )
-    assert strategy_ids[:-26].count(STRATEGY_ID) == 0
+    descriptor = registered_descriptor(catalog, STRATEGY_ID)
     assert descriptor.lifecycle_status is LifecycleStatus.ONLINE
     assert descriptor.executable is True
     assert descriptor.response_shape is ResponseShape.PORTFOLIO

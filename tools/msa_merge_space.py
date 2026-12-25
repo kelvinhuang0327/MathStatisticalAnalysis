@@ -26,13 +26,11 @@ from pathlib import Path
 from tools import msa_space_lease
 from tools.msa_merge_safety import GIB
 
-# Rewrite per 1,000 units, both measured 2026-12-24 (APFS private size, see
-# lane6-trials-20261224/import-space-measured.md). The larger of the two wins:
-# cells alone miss stages with many tickets per cell.
-# D127: 5.25 GiB / 265,811 cells = 0.0198; L8G5: 1.70 GiB / 83,720 = 0.0203.
-REWRITE_GIB_PER_1000_CELLS = 0.021
-# D127: 5.25 GiB / 861,452 tickets = 0.0061; L8G5: 1.70 GiB / 380,445 = 0.0045.
-REWRITE_GIB_PER_1000_TICKETS = 0.0061
+# Additive rewrite estimate per 1,000 units, fitted to the three measured
+# APFS private-size peaks from 2026-12-24. Slightly rounded-up coefficients
+# keep all three measured peaks covered: D127 5.25, L8G5 1.80, UNI5 4.65 GiB.
+REWRITE_GIB_PER_1000_CELLS = 0.0156
+REWRITE_GIB_PER_1000_TICKETS = 0.00130
 MARGIN_BYTES = GIB
 # The space lease also limits how many heavy tasks run at once. An import is
 # gated on space only, so that limit is set out of the way.
@@ -83,9 +81,9 @@ def estimate_space(
     if min(stage_bytes, cells, tickets, floor_bytes) < 0:
         raise SpaceEstimateError("space estimate inputs must not be negative")
     rewrite = math.ceil(
-        max(
-            cells * REWRITE_GIB_PER_1000_CELLS,
-            tickets * REWRITE_GIB_PER_1000_TICKETS,
+        (
+            cells * REWRITE_GIB_PER_1000_CELLS
+            + tickets * REWRITE_GIB_PER_1000_TICKETS
         )
         * GIB
         / 1000

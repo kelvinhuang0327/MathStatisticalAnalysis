@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import zlib
 from collections.abc import Generator, Iterator
@@ -378,6 +379,93 @@ def test_two_new_versions_recompute_only_the_new_version_fingerprints(
     assert json.loads(json.dumps(actual)) == json.loads(json.dumps(read_snapshot()))
     assert metrics.recomputed_versions == 2
     assert metrics.reused_versions == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "result_identity",
+        "execution_status",
+        "ticket_numbers",
+        "ticket_hits",
+        "run_membership",
+        "target_draw",
+        "inventory",
+        "run_manifest",
+        "execution_lineage",
+    ],
+)
+def test_source_fingerprint_changes_name_only_the_affected_method(
+    tmp_path: Path, change: str
+) -> None:
+    original_database = tmp_path / "ranking-original.sqlite3"
+    changed_database = tmp_path / "ranking-changed.sqlite3"
+    _make_ranking_source_database(original_database, ("strategy-a", "strategy-b"))
+    shutil.copyfile(original_database, changed_database)
+    original = summary.source_version_fingerprints(original_database, "BIG_LOTTO", None)
+    assert original is not None
+
+    with sqlite3.connect(changed_database) as connection:
+        if change == "result_identity":
+            connection.execute(
+                "UPDATE replay_backfill_cells SET result_identity='result-changed' "
+                "WHERE cell_identity='cell-strategy-a'"
+            )
+        elif change == "execution_status":
+            connection.execute(
+                "UPDATE replay_backfill_cells SET execution_status='FAILED' "
+                "WHERE cell_identity='cell-strategy-a'"
+            )
+        elif change == "ticket_numbers":
+            connection.execute(
+                "UPDATE replay_backfill_tickets SET main_numbers_json='[1]' "
+                "WHERE cell_identity='cell-strategy-a' AND ticket_position=1"
+            )
+        elif change == "ticket_hits":
+            connection.execute(
+                "UPDATE replay_backfill_tickets SET main_hit_count=5 "
+                "WHERE cell_identity='cell-strategy-a' AND ticket_position=1"
+            )
+        elif change == "run_membership":
+            connection.execute(
+                "DELETE FROM replay_backfill_run_cells WHERE run_id='run-strategy-a' "
+                "AND cell_identity='cell-strategy-a'"
+            )
+        elif change == "target_draw":
+            connection.execute(
+                "UPDATE replay_backfill_targets SET actual_main_numbers_json='[9,8,7,6,5,4]' "
+                "WHERE run_id='run-strategy-a'"
+            )
+        elif change == "inventory":
+            connection.execute(
+                "UPDATE replay_backfill_strategy_inventory SET display_name='changed' "
+                "WHERE run_id='run-strategy-a'"
+            )
+        elif change == "run_manifest":
+            connection.execute(
+                "UPDATE replay_backfill_runs SET manifest_json="
+                "json_set(manifest_json,'$.scorer_sha256','changed') "
+                "WHERE run_id='run-strategy-a'"
+            )
+        else:
+            connection.execute(
+                "INSERT INTO replay_backfill_execution_lineage VALUES "
+                "('decision-a','ACTIVATE','BIG_LOTTO','strategy-a','v1','e2',NULL,"
+                "'test','accepted','local','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',"
+                "'2020-01-01','2020-01-01')"
+            )
+
+    changed = summary.source_version_fingerprints(changed_database, "BIG_LOTTO", None)
+    assert changed is not None
+    changed_keys = {
+        key
+        for key in set(original) | set(changed)
+        if original.get(key) != changed.get(key)
+    }
+    expected_changes = {json.dumps(["strategy-a", "v1"], separators=(",", ":"))}
+    if change == "run_membership":
+        expected_changes.add("__unlinked__")
+    assert changed_keys == expected_changes
 
 
 def test_code_hash_selection_end_and_window_are_cache_keys(

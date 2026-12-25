@@ -213,6 +213,8 @@ class MultiWindowSource:
     strategies: tuple[StrategySource, ...]
     null_contract: NullContract
     source_authority: str
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

@@ -36,6 +36,7 @@ import {
 } from './types'
 import {
   createUnavailableItem,
+  B649_WITHHELD_REASON_CODE,
   loadB649BestReplayData,
 } from '../../api/bestReplay'
 import { loadP638SourceEvidence, loadT539SourceEvidence } from './sourceEvidence'
@@ -85,6 +86,12 @@ const availableFamilies = computed<string[]>(() => {
   }
   return ['ALL', ...Array.from(families).sort()]
 })
+
+const b649WithheldNotice = computed(
+  () =>
+    allLoadedItems.value.find((item) => item.unavailableReasonCode === B649_WITHHELD_REASON_CODE)
+      ?.notes ?? null,
+)
 
 const nativeCountsOutsideSelector = computed(() => {
   const selectedGames = selectedGame.value === 'ALL' ? ['P638', 'T539'] : [selectedGame.value]
@@ -953,6 +960,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </FilterBar>
+
+    <p v-if="b649WithheldNotice" role="status" data-testid="b649-withheld-notice">
+      {{ b649WithheldNotice }}
+    </p>
 
     <!-- Error State -->
     <ErrorState

@@ -266,6 +266,8 @@ beforeEach(() => {
           source_report_count: null,
           research_disclaimer:
             'Historical success rates, rankings, and random-baseline differences are descriptive research only.',
+          selection_end_draw_id: '115000084',
+          hidden_record_count: 0,
         }),
       )
     }

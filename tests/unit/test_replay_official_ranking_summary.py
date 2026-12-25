@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import zlib
 from collections.abc import Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
@@ -13,6 +16,12 @@ from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence import replay_official_ranking_summary as summary
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageResolution,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import (
+    SCHEMA_CHECKSUM,
+    SCHEMA_SQL,
+    SCHEMA_VERSION,
+    SQLiteBackfillStore,
 )
 
 type JsonObject = dict[str, Any]
@@ -30,6 +39,17 @@ def _loader(
     snapshot: Snapshot,
 ) -> Generator[tuple[list[JsonObject], Iterator[JsonObject], tuple[Any, ...] | None]]:
     targets, cells, lineage = snapshot
+    active_filter = summary.active_version_filter()
+    if active_filter is not None:
+        cells = [
+            cell
+            for cell in cells
+            if json.dumps(
+                [cell.get("strategy_id"), cell.get("strategy_version")],
+                separators=(",", ":"),
+            )
+            in active_filter
+        ]
     yield targets, iter(cells), lineage
 
 
@@ -42,6 +62,105 @@ def _make_database(path: Path) -> None:
 def _touch_database(path: Path, version: int) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute(f"PRAGMA user_version = {version}")
+
+
+def _make_ranking_source_database(path: Path, strategies: tuple[str, ...]) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema(version,checksum) VALUES (?,?)",
+            (SCHEMA_VERSION, SCHEMA_CHECKSUM),
+        )
+        connection.execute(
+            "CREATE TABLE replay_backfill_execution_lineage ("
+            "decision_id TEXT PRIMARY KEY, decision_type TEXT, lottery_type TEXT, "
+            "strategy_id TEXT, strategy_version TEXT, execution_version TEXT, "
+            "replacement_execution_version TEXT, decision_actor TEXT, decision_basis TEXT, "
+            "source_locator TEXT, source_sha256 TEXT, source_timestamp TEXT, recorded_at TEXT)"
+        )
+        for strategy_id in strategies:
+            run_id = f"run-{strategy_id}"
+            cell_identity = f"cell-{strategy_id}"
+            target = {
+                "draw_number": "100",
+                "draw_date": "2020-01-01",
+                "main_numbers": [1, 2, 3, 4, 5, 6],
+                "special_numbers": [7],
+                "source_identity": "draw-source",
+            }
+            manifest = {
+                "lottery_type": "BIG_LOTTO",
+                "target_draw_ids": ["100"],
+                "targets": [target],
+                "strategies": [{"strategy_id": strategy_id, "strategy_version": "v1"}],
+                "execution_version": "e1",
+                "dataset_identity": "dataset-1",
+                "expected_cells": 1,
+            }
+            connection.execute(
+                "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+                "VALUES (?,?,1,'2020-01-01')",
+                (run_id, json.dumps(manifest, sort_keys=True)),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_targets VALUES "
+                "(?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "BIG_LOTTO",
+                    "100",
+                    "2020-01-01",
+                    "[1,2,3,4,5,6]",
+                    "[7]",
+                    "draw-source",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "BIG_LOTTO",
+                    strategy_id,
+                    "v1",
+                    strategy_id,
+                    "ACTIVE",
+                    "AVAILABLE",
+                    "test",
+                    1,
+                    1,
+                    "NOT_REQUIRED",
+                    "inventory-source",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_cells("
+                "cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+                "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+                "payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    cell_identity,
+                    "BIG_LOTTO",
+                    strategy_id,
+                    "v1",
+                    "e1",
+                    "dataset-1",
+                    "100",
+                    "2020-01-01",
+                    "COMPLETE",
+                    f"result-{strategy_id}",
+                    "{}",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells VALUES (?,?)", (run_id, cell_identity)
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets("
+                "cell_identity,ticket_position,main_numbers_json,special_numbers_json,"
+                "main_hit_count,special_hit,prize_tier) VALUES (?,?,?,?,?,?,?)",
+                (cell_identity, 1, "[1,2,3,4,5,6]", "[7]", 6, 0, "TEST"),
+            )
 
 
 def _base_snapshot() -> Snapshot:
@@ -215,34 +334,48 @@ def test_changed_ranking_inputs_rebuild_and_match_uncached_output(
 
 
 def test_two_new_versions_recompute_only_the_new_version_fingerprints(
-    tmp_path: Path, summary_root: Path
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database = tmp_path / "ranking.sqlite3"
-    _make_database(database)
-    store = _SummaryStore(database)
-    original = _base_snapshot()
-    _materialize(store, original)
-    targets, cells, lineage = original
-    changed_targets = [*targets]
-    changed_cells = [*cells]
-    for suffix in ("b", "c"):
-        run_id = f"run-{suffix}"
-        changed_targets.append({"run_id": run_id, "target_draw_id": "10" + suffix, "main": [1]})
-        changed_cells.append(
+    _make_ranking_source_database(database, ("strategy-a",))
+    store = SQLiteBackfillStore(database, read_only=True)
+
+    def read_snapshot() -> tuple[list[JsonObject], list[JsonObject]]:
+        with store.official_ranking_data("BIG_LOTTO") as (targets, cells):
+            return targets, list(cells)
+
+    read_snapshot()
+    updated_database = tmp_path / "ranking-updated.sqlite3"
+    _make_ranking_source_database(
+        updated_database, ("strategy-a", "strategy-b", "strategy-c")
+    )
+    os.replace(updated_database, database)
+    from lottolab.infrastructure.persistence import replay_official_ranking_reads as reads
+
+    observed_filters: list[frozenset[str] | None] = []
+    reader_name = "_database_official_ranking_snapshot"
+    original_reader = getattr(reads, reader_name)
+
+    def record_version_filter(*args: Any, **kwargs: Any) -> Any:
+        observed_filters.append(kwargs.get("version_filter"))
+        return original_reader(*args, **kwargs)
+
+    monkeypatch.setattr(reads, reader_name, record_version_filter)
+    with summary.collect_summary_metrics() as scope:
+        actual = read_snapshot()
+    metrics = scope.reports[0]
+    assert observed_filters == [
+        frozenset(
             {
-                "run_id": run_id,
-                "strategy_id": f"strategy-{suffix}",
-                "strategy_version": "v1",
-                "execution_version": "e1",
-                "execution_status": "SUCCESS",
-                "result_identity": f"result-{suffix}",
-                "tickets": [],
+                json.dumps(["strategy-b", "v1"], separators=(",", ":")),
+                json.dumps(["strategy-c", "v1"], separators=(",", ":")),
             }
         )
-    changed: Snapshot = (changed_targets, changed_cells, lineage)
-    _touch_database(database, 2)
-    actual, metrics = _materialize(store, changed)
-    assert actual == changed
+    ]
+    monkeypatch.setenv(summary.SUMMARY_DISABLED_ENV, "1")
+    assert json.loads(json.dumps(actual)) == json.loads(json.dumps(read_snapshot()))
     assert metrics.recomputed_versions == 2
     assert metrics.reused_versions == 1
 
@@ -300,8 +433,10 @@ def test_partial_or_tampered_summary_falls_back_to_uncached_reader(
     if damage == "partial":
         paths[0].write_text('{"metadata":', encoding="utf-8")
     else:
-        changed_text = paths[0].read_text(encoding="utf-8").replace("result-a", "result-z")
-        paths[0].write_text(changed_text, encoding="utf-8")
+        changed_text = zlib.decompress(paths[0].read_bytes()).decode("utf-8").replace(
+            "result-a", "result-z"
+        )
+        paths[0].write_bytes(zlib.compress(changed_text.encode("utf-8"), level=3))
     actual, metrics = _materialize(store, original)
     assert actual == original
     assert not metrics.cache_hit

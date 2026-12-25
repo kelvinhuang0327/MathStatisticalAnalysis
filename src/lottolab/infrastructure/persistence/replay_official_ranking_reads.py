@@ -192,6 +192,7 @@ def _official_ranking_snapshot(
 ]:
     """Use a verified derived summary when the source snapshot is unchanged."""
     from lottolab.infrastructure.persistence.replay_official_ranking_summary import (
+        active_version_filter,
         cached_official_ranking_snapshot,
     )
 
@@ -208,6 +209,7 @@ def _official_ranking_snapshot(
             window,
             include_execution_lineage=include_execution_lineage,
             selection_projection=selection_projection,
+            version_filter=active_version_filter(),
         )
 
     with cached_official_ranking_snapshot(
@@ -231,6 +233,7 @@ def _database_official_ranking_snapshot(
     *,
     include_execution_lineage: bool,
     selection_projection: object | None = None,
+    version_filter: frozenset[str] | None = None,
 ) -> Generator[
     tuple[
         list[JsonObject],
@@ -757,24 +760,8 @@ def _database_official_ranking_snapshot(
                 # One pass over each covering index replaces a lookup per link:
                 # hash identities looked up one at a time read the index page
                 # by page. A run's members keep cell_identity order.
-                rowid_by_identity: dict[str, int] = dict(
-                    connection.execute("SELECT cell_identity,rowid FROM replay_backfill_cells")
-                )
                 members_by_run: defaultdict[str, array[int]] = defaultdict(lambda: array("q"))
-                linked_rowids: set[int] = set()
                 run_ids: set[str] = set()
-                for run_id, cell_id in connection.execute(
-                    "SELECT run_id,cell_identity FROM replay_backfill_run_cells "
-                    "ORDER BY run_id,cell_identity"
-                ):
-                    rowid = rowid_by_identity.get(cell_id)
-                    if rowid is not None:
-                        linked_rowids.add(rowid)
-                    if safe_run_ids is None or run_id in safe_run_ids:
-                        run_ids.add(run_id)
-                        if rowid is not None:
-                            members_by_run[run_id].append(rowid)
-                run_ids.update(manifest_ids)
                 cell_bound = (
                     " AND c.target_draw_id<>'' "
                     "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
@@ -785,21 +772,94 @@ def _database_official_ranking_snapshot(
                 cell_parameters = (
                     (lottery_type,) if upper_bound is None else (lottery_type, upper_bound)
                 )
-                # First stream unlinked cells, in table order.
-                unlinked_rowids = [
-                    rowid for rowid in rowid_by_identity.values() if rowid not in linked_rowids
-                ]
-                del rowid_by_identity, linked_rowids
-                unlinked_cell_ids = [
-                    str(row[0])
-                    for row in connection.execute(
-                        "SELECT c.cell_identity FROM replay_backfill_cells c NOT INDEXED "
-                        "WHERE c.rowid IN (SELECT value FROM json_each(?)) "
-                        "AND c.lottery_type=?" + cell_bound + " ORDER BY c.rowid",
-                        (json.dumps(unlinked_rowids), *cell_parameters),
+                unlinked_cell_ids: list[str]
+                if version_filter is None:
+                    rowid_by_identity: dict[str, int] = dict(
+                        connection.execute(
+                            "SELECT cell_identity,rowid FROM replay_backfill_cells"
+                        )
                     )
-                ]
-                del unlinked_rowids
+                    linked_rowids: set[int] = set()
+                    for run_id, cell_id in connection.execute(
+                        "SELECT run_id,cell_identity FROM replay_backfill_run_cells "
+                        "ORDER BY run_id,cell_identity"
+                    ):
+                        rowid = rowid_by_identity.get(cell_id)
+                        if rowid is not None:
+                            linked_rowids.add(rowid)
+                        if safe_run_ids is None or run_id in safe_run_ids:
+                            run_ids.add(run_id)
+                            if rowid is not None:
+                                members_by_run[run_id].append(rowid)
+                    run_ids.update(manifest_ids)
+                    unlinked_rowids = [
+                        rowid
+                        for rowid in rowid_by_identity.values()
+                        if rowid not in linked_rowids
+                    ]
+                    del rowid_by_identity, linked_rowids
+                    unlinked_cell_ids = [
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT c.cell_identity FROM replay_backfill_cells c NOT INDEXED "
+                            "WHERE c.rowid IN (SELECT value FROM json_each(?)) "
+                            "AND c.lottery_type=?" + cell_bound + " ORDER BY c.rowid",
+                            (json.dumps(unlinked_rowids), *cell_parameters),
+                        )
+                    ]
+                    del unlinked_rowids
+                else:
+                    method_pairs: list[tuple[str, str]] = []
+                    for raw_key in sorted(version_filter):
+                        key_value: object = json.loads(raw_key)
+                        key_parts_value = (
+                            cast(list[object], key_value) if isinstance(key_value, list) else []
+                        )
+                        if (
+                            len(key_parts_value) == 2
+                            and all(isinstance(part, str) for part in key_parts_value)
+                        ):
+                            key_parts = cast(list[str], key_parts_value)
+                            method_pairs.append((key_parts[0], key_parts[1]))
+                    if method_pairs:
+                        method_filter = " AND (" + " OR ".join(
+                            "(c.strategy_id=? AND c.strategy_version=?)"
+                            for _ in method_pairs
+                        ) + ")"
+                        method_parameters: tuple[object, ...] = tuple(
+                            part for method_pair in method_pairs for part in method_pair
+                        )
+                    else:
+                        method_filter = " AND 0"
+                        method_parameters = ()
+                    rowid_by_identity = dict(
+                        connection.execute(
+                            "SELECT c.cell_identity,c.rowid FROM replay_backfill_cells c "
+                            "WHERE c.lottery_type=?" + cell_bound + method_filter,
+                            (*cell_parameters, *method_parameters),
+                        )
+                    )
+                    for run_id, cell_id in connection.execute(
+                        "SELECT r.run_id,r.cell_identity FROM replay_backfill_run_cells r "
+                        "JOIN replay_backfill_cells c ON c.cell_identity=r.cell_identity "
+                        "WHERE c.lottery_type=?" + cell_bound + method_filter +
+                        " ORDER BY r.run_id,r.cell_identity",
+                        (*cell_parameters, *method_parameters),
+                    ):
+                        if safe_run_ids is not None and run_id not in safe_run_ids:
+                            continue
+                        rowid = rowid_by_identity.get(cell_id)
+                        if rowid is not None:
+                            run_ids.add(run_id)
+                            members_by_run[run_id].append(rowid)
+                    for run_id, expected in manifest_expected_identities.items():
+                        if any(
+                            json.dumps([strategy, version], separators=(",", ":"))
+                            in version_filter
+                            for strategy, version, _execution, _dataset in expected
+                        ):
+                            run_ids.add(run_id)
+                    unlinked_cell_ids = []
                 for start in range(0, len(unlinked_cell_ids), 400):
                     cell_id_chunk = unlinked_cell_ids[start : start + 400]
                     placeholders = ",".join("?" for _ in cell_id_chunk)
@@ -833,7 +893,17 @@ def _database_official_ranking_snapshot(
                 # period objects as soon as each run finishes.
                 cell_filter = " AND c.lottery_type=?" + cell_bound
                 for run_id in sorted(run_ids):
-                    expected_identities = manifest_expected_identities.get(run_id, set())
+                    all_expected_identities = manifest_expected_identities.get(run_id, set())
+                    expected_identities = (
+                        all_expected_identities
+                        if version_filter is None
+                        else {
+                            identity
+                            for identity in all_expected_identities
+                            if json.dumps([identity[0], identity[1]], separators=(",", ":"))
+                            in version_filter
+                        }
+                    )
                     matrix_errors = manifest_matrix_errors.get(run_id, [])
                     matrix_valid = not matrix_errors
                     matrix_reason = "; ".join(matrix_errors) or None
@@ -903,7 +973,7 @@ def _database_official_ranking_snapshot(
                             "manifest_expected_cells": run_expected_cells.get(run_id),
                             **manifest_scoring_metadata.get(run_id, {}),
                         }
-                    if not expected_identities and matrix_errors:
+                    if not all_expected_identities and matrix_errors:
                         yield {
                             "run_id": run_id,
                             "run_diagnostic": "INVALID_MANIFEST_NO_STRATEGY_IDENTITY",

@@ -15,9 +15,12 @@ import dataclasses
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import time
+import zlib
 from collections.abc import Generator, Iterator, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -64,6 +67,9 @@ class SummaryMetricsScope:
 _ACTIVE_METRICS: contextvars.ContextVar[SummaryMetricsScope | None] = contextvars.ContextVar(
     "official_ranking_summary_metrics", default=None
 )
+_ACTIVE_VERSION_FILTER: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "official_ranking_summary_version_filter", default=None
+)
 
 
 @contextlib.contextmanager
@@ -75,6 +81,11 @@ def collect_summary_metrics() -> Generator[SummaryMetricsScope]:
         yield scope
     finally:
         _ACTIVE_METRICS.reset(token)
+
+
+def active_version_filter() -> frozenset[str] | None:
+    """Return the per-version read plan active for the current cache rebuild."""
+    return _ACTIVE_VERSION_FILTER.get()
 
 
 def _json_roundtrip(value: object) -> object:
@@ -162,11 +173,19 @@ def database_file_token(database: Path) -> dict[str, object] | None:
 
 
 def _reader_digest() -> str:
-    reads_module = Path(__file__).with_name("replay_official_ranking_reads.py")
+    source_root = Path(__file__).parent
+    sources = (
+        source_root / "replay_official_ranking_reads.py",
+        source_root / "replay_official_ranking_summary.py",
+        source_root / "replay_backfill_store.py",
+        source_root / "replay_backfill_lineage.py",
+        source_root.parent.parent / "application" / "holdout" / "promotion.py",
+    )
     digest = hashlib.sha256()
-    digest.update(b"summary-reader-v1\x00")
-    digest.update(reads_module.read_bytes())
-    digest.update(Path(__file__).read_bytes())
+    digest.update(b"summary-reader-v2\x00")
+    for source in sources:
+        digest.update(str(source.name).encode("utf-8") + b"\x00")
+        digest.update(source.read_bytes())
     return digest.hexdigest()
 
 
@@ -335,8 +354,348 @@ def _version_fingerprints(
     return fingerprints
 
 
+def _update_fingerprint(
+    fingerprints: dict[str, Any], key: str, category: str, row: tuple[object, ...]
+) -> None:
+    digest = fingerprints.get(key)
+    if digest is None:
+        digest = hashlib.sha256()
+        fingerprints[key] = digest
+    normalized = _json_roundtrip(row)
+    encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest.update(category.encode("ascii") + b"\x00")
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
+
+
+def _open_fingerprint_database(database: str) -> sqlite3.Connection:
+    uri = Path(database).resolve(strict=True).as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.execute("PRAGMA query_only = ON")
+    return connection
+
+
+def _safe_manifest_query(
+    lottery_type: str, upper_bound: int | None
+) -> tuple[str, tuple[object, ...]]:
+    if upper_bound is None:
+        return (
+            "SELECT run_id,manifest_json,expected_cells,created_at "
+            "FROM replay_backfill_runs ORDER BY run_id",
+            (),
+        )
+    return (
+        "SELECT run_id,manifest_json,expected_cells,created_at FROM replay_backfill_runs "
+        "WHERE CASE WHEN json_valid(manifest_json) THEN "
+        "json_extract(manifest_json,'$.lottery_type')=? "
+        "AND json_type(manifest_json,'$.target_draw_ids')='array' "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,'$.target_draw_ids') "
+        "WHERE typeof(value)!='text' OR value='' OR value GLOB '*[^0-9]*' "
+        "OR CAST(value AS INTEGER)>?) "
+        "AND (json_type(manifest_json,'$.targets') IS NULL OR "
+        "json_type(manifest_json,'$.targets')='array') "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,'$.targets') "
+        "WHERE json_type(value,'$.draw_number') IS NOT 'text' "
+        "OR json_extract(value,'$.draw_number')='' "
+        "OR json_extract(value,'$.draw_number') GLOB '*[^0-9]*' "
+        "OR CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+        "AND (json_type(manifest_json,'$.source_targets') IS NULL OR "
+        "json_type(manifest_json,'$.source_targets')='array') "
+        "AND NOT EXISTS (SELECT 1 FROM json_each(manifest_json,'$.source_targets') "
+        "WHERE json_type(value,'$.draw_number') IS NOT 'text' "
+        "OR json_extract(value,'$.draw_number')='' "
+        "OR json_extract(value,'$.draw_number') GLOB '*[^0-9]*' "
+        "OR CAST(json_extract(value,'$.draw_number') AS INTEGER)>?) "
+        "ELSE 0 END ORDER BY run_id",
+        (lottery_type, upper_bound, upper_bound, upper_bound),
+    )
+
+
+def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[str, str]:
+    database, lottery_type, upper_bound, partition = arguments
+    connection = _open_fingerprint_database(database)
+    hashers: dict[str, Any] = {}
+    bound_clause = (
+        " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=?"
+        if upper_bound is not None
+        else ""
+    )
+    bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    try:
+        if partition == "cells-and-tickets":
+            for row in connection.execute(
+                "SELECT c.strategy_id,c.strategy_version,c.cell_identity,c.lottery_type,"
+                "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
+                "c.execution_status,c.result_identity,c.payload_json,c.attempts "
+                "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
+                " ORDER BY c.strategy_id,c.strategy_version,c.cell_identity",
+                (lottery_type, *bound_values),
+            ):
+                strategy_id, strategy_version, *cell_values = row
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                _update_fingerprint(hashers, key, "cell", tuple(cell_values))
+            for row in connection.execute(
+                "SELECT c.strategy_id,c.strategy_version,c.cell_identity,t.ticket_position,"
+                "t.main_numbers_json,t.special_numbers_json,t.main_hit_count,t.special_hit,"
+                "t.prize_tier "
+                "FROM replay_backfill_cells c JOIN replay_backfill_tickets t "
+                "ON t.cell_identity=c.cell_identity WHERE c.lottery_type=?" + bound_clause +
+                " ORDER BY c.strategy_id,c.strategy_version,c.cell_identity,t.ticket_position",
+                (lottery_type, *bound_values),
+            ):
+                strategy_id, strategy_version, *ticket_values = row
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                _update_fingerprint(hashers, key, "ticket", tuple(ticket_values))
+            # Unlinked rows are emitted before all run groups and have no method
+            # key. Keep them behind a sentinel so a change forces a full read.
+            for row in connection.execute(
+                "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
+                "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
+                "c.execution_status,c.result_identity,c.payload_json,c.attempts "
+                "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
+                " AND NOT EXISTS (SELECT 1 FROM replay_backfill_run_cells r "
+                "WHERE r.cell_identity=c.cell_identity) ORDER BY c.rowid",
+                (lottery_type, *bound_values),
+            ):
+                _update_fingerprint(hashers, "__unlinked__", "cell", tuple(row))
+            for row in connection.execute(
+                "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json,"
+                "t.special_numbers_json,t.main_hit_count,t.special_hit,t.prize_tier "
+                "FROM replay_backfill_cells c JOIN replay_backfill_tickets t "
+                "ON t.cell_identity=c.cell_identity WHERE c.lottery_type=?" + bound_clause +
+                " AND NOT EXISTS (SELECT 1 FROM replay_backfill_run_cells r "
+                "WHERE r.cell_identity=c.cell_identity) "
+                "ORDER BY c.rowid,t.ticket_position",
+                (lottery_type, *bound_values),
+            ):
+                _update_fingerprint(hashers, "__unlinked__", "ticket", tuple(row))
+        elif partition == "run-cells":
+            for row in connection.execute(
+                "SELECT c.strategy_id,c.strategy_version,r.run_id,r.cell_identity "
+                "FROM replay_backfill_run_cells r JOIN replay_backfill_cells c "
+                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause +
+                " ORDER BY c.strategy_id,c.strategy_version,r.run_id,r.cell_identity",
+                (lottery_type, *bound_values),
+            ):
+                strategy_id, strategy_version, *membership = row
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                _update_fingerprint(hashers, key, "run_cell", tuple(membership))
+        elif partition == "runs-targets-inventory":
+            run_methods: dict[str, set[str]] = {}
+            manifest_query, manifest_parameters = _safe_manifest_query(lottery_type, upper_bound)
+            safe_runs: set[str] = set()
+            run_rows: list[tuple[object, ...]] = []
+            for row in connection.execute(manifest_query, manifest_parameters):
+                run_id, raw_manifest, expected_cells, created_at = row
+                try:
+                    manifest_value: object = json.loads(raw_manifest)
+                except (TypeError, ValueError):
+                    manifest_value = None
+                if not isinstance(manifest_value, dict):
+                    _update_fingerprint(hashers, "__unkeyed__", "run", tuple(row))
+                    continue
+                manifest = cast(dict[str, object], manifest_value)
+                if manifest.get("lottery_type") != lottery_type:
+                    _update_fingerprint(hashers, "__unkeyed__", "run", tuple(row))
+                    continue
+                safe_runs.add(str(run_id))
+                strategies = manifest.get("strategies")
+                if isinstance(strategies, list):
+                    for strategy_value in cast(list[object], strategies):
+                        if not isinstance(strategy_value, dict):
+                            continue
+                        strategy = cast(dict[str, object], strategy_value)
+                        strategy_id = strategy.get("strategy_id")
+                        strategy_version = strategy.get("strategy_version")
+                        if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+                            key = json.dumps(
+                                [strategy_id, strategy_version], separators=(",", ":")
+                            )
+                            run_methods.setdefault(str(run_id), set()).add(key)
+                        else:
+                            _update_fingerprint(
+                                hashers,
+                                "__unkeyed__",
+                                "manifest_strategy",
+                                (cast(object, strategy_value),),
+                            )
+                run_rows.append((str(run_id), raw_manifest, expected_cells, created_at))
+            inventory_rows: dict[str, list[tuple[object, ...]]] = {}
+            for row in connection.execute(
+                "SELECT run_id,strategy_id,strategy_version,display_name,lifecycle_status,"
+                "data_status,source_kind,executable,available_target_count,training_status,"
+                "source_identity FROM replay_backfill_strategy_inventory WHERE lottery_type=? "
+                "ORDER BY run_id,strategy_id,strategy_version",
+                (lottery_type,),
+            ):
+                run_id, strategy_id, strategy_version, *inventory_values = row
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+                    run_methods.setdefault(str(run_id), set()).add(key)
+                    inventory_rows.setdefault(key, []).append((str(run_id), *inventory_values))
+                else:
+                    _update_fingerprint(
+                        hashers,
+                        "__unkeyed__",
+                        "inventory",
+                        (str(run_id), strategy_id, strategy_version, *inventory_values),
+                    )
+            membership_query = (
+                "SELECT r.run_id,c.strategy_id,c.strategy_version "
+                "FROM replay_backfill_run_cells r JOIN replay_backfill_cells c "
+                "ON c.cell_identity=r.cell_identity WHERE c.lottery_type=?" + bound_clause +
+                " ORDER BY r.run_id,c.strategy_id,c.strategy_version"
+            )
+            for run_id, strategy_id, strategy_version in connection.execute(
+                membership_query, (lottery_type, *bound_values)
+            ):
+                if str(run_id) not in safe_runs:
+                    continue
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                run_methods.setdefault(str(run_id), set()).add(key)
+            for key, rows in inventory_rows.items():
+                for row in rows:
+                    _update_fingerprint(hashers, key, "inventory", row)
+            for row in run_rows:
+                run_id = str(row[0])
+                method_keys = run_methods.get(run_id, set())
+                if not method_keys:
+                    _update_fingerprint(hashers, "__unkeyed__", "run", row)
+                for key in method_keys:
+                    _update_fingerprint(hashers, key, "run", row)
+            target_query = (
+                "SELECT run_id,lottery_type,target_draw_id,target_draw_date,"
+                "actual_main_numbers_json,actual_special_numbers_json,source_identity "
+                "FROM replay_backfill_targets WHERE lottery_type=?"
+            )
+            target_parameters: tuple[object, ...] = (lottery_type,)
+            if upper_bound is not None:
+                target_query += (
+                    " AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
+                    "AND CAST(target_draw_id AS INTEGER)<=?"
+                )
+                target_parameters += (upper_bound,)
+            target_query += " ORDER BY run_id,target_draw_id"
+            for row in connection.execute(target_query, target_parameters):
+                run_id, *target_values = row
+                if str(run_id) not in safe_runs:
+                    _update_fingerprint(hashers, "__unkeyed__", "target", tuple(row))
+                    continue
+                method_keys = run_methods.get(str(run_id), set())
+                if not method_keys:
+                    _update_fingerprint(hashers, "__unkeyed__", "target", tuple(row))
+                for key in method_keys:
+                    _update_fingerprint(hashers, key, "target", tuple(target_values))
+        elif partition == "lineage-schema":
+            schema_digest = hashlib.sha256()
+            for name, sql in connection.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ):
+                encoded = json.dumps((name, sql), ensure_ascii=False, separators=(",", ":"))
+                schema_digest.update(encoded.encode("utf-8"))
+            for table_name in (
+                "replay_backfill_schema",
+                "replay_backfill_lineage_schema",
+                "replay_backfill_execution_lineage_schema",
+            ):
+                exists = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table_name,),
+                ).fetchone()
+                if exists is None:
+                    continue
+                for schema_row in connection.execute(f"SELECT * FROM {table_name}"):
+                    schema_values = tuple(schema_row)
+                    schema_digest.update(
+                        json.dumps(
+                            schema_values, ensure_ascii=False, separators=(",", ":")
+                        ).encode("utf-8")
+                    )
+                    _update_fingerprint(
+                        hashers, "__unkeyed__", "schema_row", schema_values
+                    )
+            hashers["__schema__"] = schema_digest
+            _update_fingerprint(
+                hashers, "__schema__", "schema", (schema_digest.hexdigest(),)
+            )
+            lineage_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='replay_backfill_execution_lineage'"
+            ).fetchone()
+            if lineage_exists is not None:
+                for row in connection.execute(
+                    "SELECT lottery_type,strategy_id,strategy_version,decision_type,"
+                    "execution_version,replacement_execution_version,decision_actor,"
+                    "decision_basis,source_locator,source_sha256,source_timestamp,recorded_at "
+                    "FROM replay_backfill_execution_lineage WHERE lottery_type=? "
+                    "ORDER BY strategy_id,strategy_version,decision_type,execution_version",
+                    (lottery_type,),
+                ):
+                    _, strategy_id, strategy_version, *lineage_values = row
+                    if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+                        key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                    else:
+                        key = "__unkeyed__"
+                    _update_fingerprint(hashers, key, "execution_lineage", tuple(lineage_values))
+        else:
+            raise ValueError("unsupported ranking fingerprint partition")
+        return {
+            key: value.hexdigest()
+            for key, value in hashers.items()
+            if hasattr(value, "hexdigest")
+        }
+    finally:
+        connection.close()
+
+
+def source_version_fingerprints(
+    database: Path, lottery_type: str, upper_bound: int | None
+) -> dict[str, str] | None:
+    """Hash the bounded read-layer source tables independently by strategy version."""
+    partitions = (
+        "cells-and-tickets",
+        "run-cells",
+        "runs-targets-inventory",
+        "lineage-schema",
+    )
+    try:
+        resolved = str(database.expanduser().resolve(strict=True))
+        arguments = [(resolved, lottery_type, upper_bound, partition) for partition in partitions]
+        if Path(resolved).stat().st_size >= 512 * 1024 * 1024:
+            with ProcessPoolExecutor(max_workers=4) as workers:
+                outputs: list[dict[str, str]] = list(
+                    workers.map(_fingerprint_partition, arguments)
+                )
+        else:
+            outputs = [_fingerprint_partition(argument) for argument in arguments]
+    except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError):
+        return None
+    keys: set[str] = set()
+    schema_hash = ""
+    for output in outputs:
+        keys.update(output)
+        candidate = output.get("__schema__")
+        if candidate is not None:
+            schema_hash = candidate
+    fingerprints: dict[str, str] = {}
+    for key in sorted(keys - {"__schema__"}):
+        digest = hashlib.sha256()
+        digest.update(b"schema\x00" + schema_hash.encode("ascii") + b"\x00")
+        for partition, output in zip(partitions, outputs, strict=True):
+            digest.update(partition.encode("ascii") + b"\x00")
+            digest.update(output.get(key, "").encode("ascii") + b"\x00")
+        fingerprints[key] = digest.hexdigest()
+    return fingerprints
+
+
 def _unpack_payload(payload: object) -> tuple[
-    list[dict[str, object]], list[dict[str, object]], tuple[Any, ...] | None, dict[str, str]
+    list[dict[str, object]],
+    list[dict[str, object]],
+    tuple[Any, ...] | None,
+    dict[str, str],
+    dict[str, str],
 ]:
     if not isinstance(payload, dict):
         raise ValueError("invalid cached summary payload")
@@ -344,21 +703,28 @@ def _unpack_payload(payload: object) -> tuple[
     targets = data.get("targets")
     cells = data.get("cells")
     fingerprints = data.get("version_fingerprints")
+    source_fingerprints = data.get("source_fingerprints")
     if (
         not isinstance(targets, list)
         or not isinstance(cells, list)
         or not isinstance(fingerprints, dict)
+        or not isinstance(source_fingerprints, dict)
     ):
         raise ValueError("invalid cached summary rows")
     target_items = cast(list[object], targets)
     cell_items = cast(list[object], cells)
     fingerprint_items = cast(dict[object, object], fingerprints)
+    source_fingerprint_items = cast(dict[object, object], source_fingerprints)
     if (
         not all(isinstance(item, dict) for item in target_items)
         or not all(isinstance(item, dict) for item in cell_items)
         or not all(
             isinstance(key, str) and isinstance(value, str)
             for key, value in fingerprint_items.items()
+        )
+        or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in source_fingerprint_items.items()
         )
     ):
         raise ValueError("invalid cached summary rows")
@@ -368,12 +734,18 @@ def _unpack_payload(payload: object) -> tuple[
         cast(list[dict[str, object]], cell_items),
         lineage,
         cast(dict[str, str], fingerprints),
+        cast(dict[str, str], source_fingerprints),
     )
 
 
 def read_valid_summary(path: Path) -> tuple[dict[str, object], object] | None:
     try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        encoded = path.read_bytes()
+        try:
+            decoded = zlib.decompress(encoded)
+        except zlib.error:
+            decoded = encoded
+        raw: object = json.loads(decoded.decode("utf-8"))
         if not isinstance(raw, dict):
             return None
         envelope = cast(dict[str, object], raw)
@@ -401,7 +773,7 @@ def write_summary_atomically(
     path.parent.mkdir(parents=True, exist_ok=True)
     body = {"metadata": metadata, "payload": payload}
     envelope = {**body, "sha256": hashlib.sha256(_canonical_bytes(body)).hexdigest()}
-    encoded = _canonical_bytes(envelope)
+    encoded = zlib.compress(_canonical_bytes(envelope), level=3)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
@@ -476,24 +848,34 @@ def _cached_summary(
             return
 
         old_fingerprints: dict[str, str] = {}
+        old_source_fingerprints: dict[str, str] = {}
+        old_cached_cells: list[dict[str, object]] | None = None
+        version_filter: frozenset[str] | None = None
+        old_context_matches = False
         envelope = read_valid_summary(path)
         if envelope is not None:
             old_metadata, old_payload = envelope
             old_context = {
                 key: value for key, value in old_metadata.items() if key != "database_token"
             }
+            old_context_matches = old_context == context
             if old_context == context:
                 try:
-                    _, _, _, old_fingerprints = _unpack_payload(old_payload)
+                    _, old_cached_cells, _, old_fingerprints, old_source_fingerprints = (
+                        _unpack_payload(old_payload)
+                    )
                 except (TypeError, ValueError):
                     old_fingerprints = {}
+                    old_source_fingerprints = {}
             if old_metadata == {**context, "database_token": token_before}:
                 try:
-                    targets, cells, lineage, fingerprints = _unpack_payload(old_payload)
+                    targets, cells, lineage, fingerprints, source_fingerprints = _unpack_payload(
+                        old_payload
+                    )
                     token_after = database_file_token(Path(store.database))
                     if token_after == token_before:
                         metrics.cache_hit = True
-                        metrics.reused_versions = len(fingerprints)
+                        metrics.reused_versions = len(source_fingerprints or fingerprints)
                         metrics.cache_bytes = path.stat().st_size
                         metrics.total_seconds = time.perf_counter() - started
                         metrics.maximum_target_draw_id = _maximum_target_id(targets)
@@ -502,36 +884,119 @@ def _cached_summary(
                 except (OSError, TypeError, ValueError, RuntimeError):
                     pass
 
-        read_started = time.perf_counter()
-        with loader() as (targets, cells, lineage):
-            cell_list = list(cells)
-            metrics.read_seconds = time.perf_counter() - read_started
+        current_source_fingerprints: dict[str, str] | None = None
+        if envelope is not None and old_context_matches:
             fingerprint_started = time.perf_counter()
-            fingerprints = _version_fingerprints(targets, cell_list, lineage)
-            metrics.fingerprint_seconds = time.perf_counter() - fingerprint_started
-            metrics.recomputed_versions = sum(
-                1 for key, value in fingerprints.items() if old_fingerprints.get(key) != value
-            ) + len(set(old_fingerprints) - set(fingerprints))
-            metrics.reused_versions = sum(
-                1 for key, value in fingerprints.items() if old_fingerprints.get(key) == value
+            upper_bound_value = context.get("effective_upper_bound")
+            upper_bound = upper_bound_value if type(upper_bound_value) is int else None
+            current_source_fingerprints = source_version_fingerprints(
+                Path(store.database), lottery_type, upper_bound
             )
-            metrics.database_token_changed = envelope is not None
-            metadata = {**context, "database_token": token_before}
-            payload: dict[str, object] = {
-                "targets": targets,
-                "cells": cell_list,
-                "lineage": _lineage_to_json(lineage),
-                "version_fingerprints": fingerprints,
-            }
-            token_after = database_file_token(Path(store.database))
-            if token_after == token_before:
+            metrics.fingerprint_seconds = time.perf_counter() - fingerprint_started
+            token_after_scan = database_file_token(Path(store.database))
+            if token_after_scan != token_before:
+                current_source_fingerprints = None
+            if (
+                current_source_fingerprints is not None
+                and current_source_fingerprints == old_source_fingerprints
+            ):
                 try:
-                    metrics.cache_bytes = write_summary_atomically(path, metadata, payload)
-                except (OSError, TypeError, ValueError):
-                    metrics.cache_bytes = 0
-            metrics.maximum_target_draw_id = _maximum_target_id(targets)
-            metrics.total_seconds = time.perf_counter() - started
-            yield targets, iter(cell_list), lineage
+                    targets, cells, lineage, fingerprints, source_fingerprints = _unpack_payload(
+                        envelope[1]
+                    )
+                    updated_metadata = {**context, "database_token": token_before}
+                    metrics.cache_bytes = write_summary_atomically(
+                        path, updated_metadata, cast(dict[str, object], envelope[1])
+                    )
+                    metrics.cache_hit = True
+                    metrics.reused_versions = len(source_fingerprints or fingerprints)
+                    metrics.database_token_changed = True
+                    metrics.maximum_target_draw_id = _maximum_target_id(targets)
+                    metrics.total_seconds = time.perf_counter() - started
+                    yield targets, iter(cells), lineage
+                    return
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    current_source_fingerprints = None
+            if current_source_fingerprints is not None:
+                metrics.database_token_changed = True
+                changed_source_keys = {
+                    key
+                    for key in set(old_source_fingerprints) | set(current_source_fingerprints)
+                    if old_source_fingerprints.get(key) != current_source_fingerprints.get(key)
+                }
+                if not changed_source_keys.intersection({"__unlinked__", "__unkeyed__"}):
+                    method_keys = changed_source_keys - {"__schema__"}
+                    if all(_is_method_fingerprint_key(key) for key in method_keys):
+                        version_filter = frozenset(method_keys)
+
+        read_started = time.perf_counter()
+        version_filter_token = _ACTIVE_VERSION_FILTER.set(version_filter)
+        try:
+            with loader() as (targets, cells, lineage):
+                cell_list = list(cells)
+        finally:
+            _ACTIVE_VERSION_FILTER.reset(version_filter_token)
+        if (
+            version_filter is not None
+            and old_cached_cells is not None
+            and current_source_fingerprints is not None
+        ):
+            cell_list = _merge_cached_cells(
+                old_cached_cells,
+                cell_list,
+                targets,
+                old_source_fingerprints,
+                current_source_fingerprints,
+                version_filter,
+            )
+        metrics.read_seconds = time.perf_counter() - read_started
+        fingerprint_started = time.perf_counter()
+        fingerprints = _version_fingerprints(targets, cell_list, lineage)
+        output_fingerprint_seconds = time.perf_counter() - fingerprint_started
+        if current_source_fingerprints is None:
+            source_started = time.perf_counter()
+            upper_bound_value = context.get("effective_upper_bound")
+            upper_bound = upper_bound_value if type(upper_bound_value) is int else None
+            current_source_fingerprints = source_version_fingerprints(
+                Path(store.database), lottery_type, upper_bound
+            )
+            metrics.fingerprint_seconds += time.perf_counter() - source_started
+        report_fingerprints = current_source_fingerprints or fingerprints
+        previous_fingerprints = old_source_fingerprints or old_fingerprints
+        metric_keys = {
+            key
+            for key in set(previous_fingerprints) | set(report_fingerprints)
+            if _is_method_fingerprint_key(key)
+        }
+        metrics.recomputed_versions = sum(
+            1
+            for key in metric_keys
+            if previous_fingerprints.get(key) != report_fingerprints.get(key)
+        )
+        metrics.reused_versions = sum(
+            1
+            for key in metric_keys
+            if previous_fingerprints.get(key) == report_fingerprints.get(key)
+        )
+        if current_source_fingerprints is None:
+            metrics.fingerprint_seconds += output_fingerprint_seconds
+        metadata = {**context, "database_token": token_before}
+        payload: dict[str, object] = {
+            "targets": targets,
+            "cells": cell_list,
+            "lineage": _lineage_to_json(lineage),
+            "version_fingerprints": fingerprints,
+            "source_fingerprints": current_source_fingerprints or {},
+        }
+        token_after = database_file_token(Path(store.database))
+        if token_after == token_before:
+            try:
+                metrics.cache_bytes = write_summary_atomically(path, metadata, payload)
+            except (OSError, TypeError, ValueError):
+                metrics.cache_bytes = 0
+        metrics.maximum_target_draw_id = _maximum_target_id(targets)
+        metrics.total_seconds = time.perf_counter() - started
+        yield targets, iter(cell_list), lineage
 
     return run()
 
@@ -546,6 +1011,82 @@ def _maximum_target_id(targets: list[dict[str, object]]) -> str | None:
         if maximum is None or candidate[0] > maximum[0]:
             maximum = candidate
     return None if maximum is None else maximum[1]
+
+
+def _is_method_fingerprint_key(key: str) -> bool:
+    try:
+        value: object = json.loads(key)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(value, list):
+        return False
+    values = cast(list[object], value)
+    return len(values) == 2 and all(isinstance(part, str) for part in values)
+
+
+def _merge_cached_cells(
+    cached_cells: list[dict[str, object]],
+    changed_cells: list[dict[str, object]],
+    targets: list[dict[str, object]],
+    old_fingerprints: dict[str, str],
+    current_fingerprints: dict[str, str],
+    version_filter: frozenset[str],
+) -> list[dict[str, object]]:
+    def version_key(cell: dict[str, object]) -> str | None:
+        strategy_id = cell.get("strategy_id")
+        strategy_version = cell.get("strategy_version")
+        if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+            return json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+        return None
+
+    retained = [
+        cell
+        for cell in cached_cells
+        if (key := version_key(cell)) not in version_filter
+        and (key is None or old_fingerprints.get(key) == current_fingerprints.get(key))
+    ]
+    combined = [*retained, *changed_cells]
+    target_chunks: dict[str, dict[str, int]] = {}
+    next_target_index: dict[str, int] = {}
+    for target in targets:
+        run_id = target.get("run_id")
+        draw_id = target.get("target_draw_id")
+        if isinstance(run_id, str) and isinstance(draw_id, str):
+            index = next_target_index.get(run_id, 0)
+            target_chunks.setdefault(run_id, {})[draw_id] = index // 700
+            next_target_index[run_id] = index + 1
+
+    def sort_key(cell: dict[str, object]) -> tuple[object, ...]:
+        run_id_value = cell.get("run_id")
+        run_id = run_id_value if isinstance(run_id_value, str) else ""
+        cell_id_value = cell.get("cell_identity")
+        cell_id = cell_id_value if isinstance(cell_id_value, str) else ""
+        if run_id == "UNLINKED":
+            return (0, "", cell_id)
+        scope_status = cell.get("scope_status")
+        if scope_status in ("WINDOW_UNDETERMINED", "OUTSIDE_MANIFEST"):
+            return (1, run_id, 0, cell_id)
+        if cell.get("manifest_expected") is True or scope_status == "MANIFEST":
+            return (
+                1,
+                run_id,
+                1,
+                str(cell.get("strategy_id", "")),
+                str(cell.get("strategy_version", "")),
+                str(cell.get("execution_version", "")),
+                str(cell.get("dataset_identity", "")),
+            )
+        if "run_diagnostic" in cell:
+            return (1, run_id, 2, str(cell.get("run_diagnostic", "")))
+        draw_id_value = cell.get("target_draw_id")
+        draw_id = draw_id_value if isinstance(draw_id_value, str) else ""
+        chunk = target_chunks.get(run_id, {}).get(draw_id, 2**31)
+        return (1, run_id, 3, chunk, cell_id)
+
+    unlinked = [cell for cell in combined if cell.get("run_id") == "UNLINKED"]
+    linked = [cell for cell in combined if cell.get("run_id") != "UNLINKED"]
+    linked.sort(key=sort_key)
+    return [*unlinked, *linked]
 
 
 def cached_official_ranking_snapshot(

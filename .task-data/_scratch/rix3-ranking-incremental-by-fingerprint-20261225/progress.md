@@ -22,3 +22,4 @@ K5 在分塊 ticket fingerprint 實作後重驗，execution_source_identity() �
 分塊版 benchmark 準備後檢查 lease，available=2.651 GiB；msa_scratch_clone_guard clone 因低於 3 GiB minimum 拒絕（shortfall 375,189,504 bytes，exit 2），沒有 clone 可供後續真實驗收。等待 Owner 釋出空間或明示改走 remote pytest/PR 順序。
 可用空間回升至 3.655 GiB 後，摘要聚焦測試 23/23 通過（BASE TEMP ihhktN）；clone guard 重新建立未改動正式庫的唯讀 APFS clone（source change counter 180、20,169,494,528 bytes，verification REUSED）。分塊版 Power job 可重新送入。
 已送出新唯一 job official-power-rowid-batch-fingerprints；它複用 baseline-power_lotto-full.json，先建分塊摘要，再依序驗證 Power FULL 與 RECENT_750。当前 heavy-slot queued。
+official-power-rowid-batch-fingerprints 已於 2026-12-25 16:06:33 UTC 取得 slot；至此約 19 分鐘，summary worker 已啟動 4 個 rowid block processes 並持續滿載，仍在 build Power FULL summary。Space lease check 通過（available 3.70 GiB）。

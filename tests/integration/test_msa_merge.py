@@ -12,8 +12,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator, Sequence
-from contextlib import closing
+from collections.abc import Callable, Generator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
-from tools import msa_merge_safety
+from tools import msa_merge_safety, msa_merge_space, msa_space_lease
 from tools.msa_repair_delta import (
     READ_SCOPE_TABLES,
     _big_lotto_selection_end,  # pyright: ignore[reportPrivateUsage]
@@ -1628,3 +1628,118 @@ def test_source_preflight_overlap_rejects_missing_or_extra_child_rows(
     assert "Owner command" not in output
     assert case.target.read_bytes() == before
     assert not (case.database_dir / "backups").exists()
+
+
+_SPACE_GIB = 1024**3
+
+
+def _space_world(monkeypatch: pytest.MonkeyPatch, case: MergeCase) -> Callable[[], None]:
+    """10 GiB free; the returned call adds another task's 9 GiB reservation."""
+    free = 10 * _SPACE_GIB
+
+    def disk_usage(_path: object) -> SimpleNamespace:
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(merge.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
+    root = case.root / ".task-data" / "_scratch" / "space-leases"
+
+    def reserve() -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "other-task.json").write_text(
+            json.dumps(
+                {
+                    "code": "other-task",
+                    "need_gib": 9,
+                    "pid": os.getpid(),
+                    "created_at": "2000-01-01T00:00:00+00:00",
+                    "expires_at": "2999-01-01T00:00:00+00:00",
+                }
+            )
+        )
+
+    return reserve
+
+
+def _assert_nothing_written(case: MergeCase, before: bytes) -> None:
+    assert case.target.read_bytes() == before
+    assert not (case.database_dir / "backups").exists()
+    leases = case.root / ".task-data" / "_scratch" / "space-leases"
+    assert not list(leases.glob("msa-merge-import-*.json"))
+
+
+def test_check_fails_space_when_another_task_reserved_it(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reserve = _space_world(monkeypatch, case)
+    assert merge.main(["--source", str(case.source), "--check"]) == 0
+    assert "PASS space:" in capsys.readouterr().out
+    reserve()
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+
+    output = capsys.readouterr().out
+    assert "FAIL space: insufficient space" in output
+    assert "RESERVED_BY other-task" in output
+
+
+@pytest.mark.parametrize("moment", ["before-prompt", "after-prompt", "after-lock"])
+def test_import_refuses_reserved_space_at_every_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    moment: str,
+) -> None:
+    reserve = _space_world(monkeypatch, case)
+    before = case.target.read_bytes()
+    prompts: list[str] = []
+    original_lock = merge._acquire_writer_lock
+
+    def answer(prompt: str = "") -> str:
+        prompts.append(prompt)
+        if moment == "after-prompt":
+            reserve()
+        return "y"
+
+    @contextmanager
+    def lock_then_reserve(target: Path) -> Generator[None]:
+        with original_lock(target):
+            if moment == "after-lock":
+                reserve()
+            yield
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(merge, "_acquire_writer_lock", lock_then_reserve)
+    if moment == "before-prompt":
+        reserve()
+
+    assert run_interactive(monkeypatch, case, "y") == 1
+
+    captured = capsys.readouterr()
+    assert "other-task" in captured.err
+    assert bool(prompts) is (moment != "before-prompt")
+    _assert_nothing_written(case, before)
+
+
+@pytest.mark.parametrize("fault", ["measured-requirement", "unreadable-counts"])
+def test_import_refuses_when_measured_requirement_does_not_fit_or_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    case: MergeCase,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    _space_world(monkeypatch, case)
+    before = case.target.read_bytes()
+    if fault == "measured-requirement":
+        monkeypatch.setattr(msa_merge_space, "MARGIN_BYTES", 100 * _SPACE_GIB)
+    else:
+
+        def unreadable(_source: Path) -> tuple[int, int]:
+            raise msa_merge_space.SpaceEstimateError("cannot read the stage counts")
+
+        monkeypatch.setattr(msa_merge_space, "read_stage_counts", unreadable)
+
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+    assert "FAIL space:" in capsys.readouterr().out
+    assert run_interactive(monkeypatch, case, "y") == 1
+    _assert_nothing_written(case, before)

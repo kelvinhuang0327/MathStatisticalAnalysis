@@ -47,6 +47,8 @@ function makeMockSummary(recordsAvailable = true, totalCount = 12) {
     source_report_count: 100,
     primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -143,6 +145,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -193,6 +197,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -247,6 +253,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -307,6 +315,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
               window: 'FULL',
               criterion: 'M3_PLUS',
               research_disclaimer: RESEARCH_DISCLAIMER,
+              selection_end_draw_id: '115000084',
+              hidden_record_count: 0,
             }),
         } as Response)
       }
@@ -325,6 +335,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -374,6 +386,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -421,6 +435,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))
@@ -479,6 +495,8 @@ describe('Replay Overview pagination progress & integrity (AC02-AC07)', () => {
             window: 'FULL',
             criterion: 'M3_PLUS',
             research_disclaimer: RESEARCH_DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
           }),
       } as Response)
     }))

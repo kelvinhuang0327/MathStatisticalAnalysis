@@ -6,3 +6,4 @@
 提交 954d621d；K5 改前後 execution_source_identity 均為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003，且 lottolab.__file__ 指向 W。威力彩 FULL/RECENT_750 唯讀基準工作 official-power-final 已送入 heavy-slot FIFO，狀態 queued。
 依 R/fingerprint.py 契約把全格子指紋改成不讀 payload_json、改用 result_identity／狀態／attempts，票面與命中仍逐列指紋；摘要測試 14/14（BASE TEMP 7PLtc8），Ruff/Pyright 0 errors。威力彩 job 尚在 FIFO，未讀取基準資料。
 補上來源表指紋失效測試 9 組：result identity、狀態、票面、命中、run membership、targets、inventory、manifest、lineage；membership 轉成 UNLINKED 時驗證回退全讀。摘要測試 23/23（BASE TEMP nG5DcR），Ruff/Pyright 0 errors；Power job 仍 queued。
+K5 在 d9ab35bd 後重驗仍為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003；W import 與 diff --check 通過。Power 基準尚在 FIFO。

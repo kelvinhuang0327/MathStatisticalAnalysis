@@ -59,6 +59,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -143,6 +145,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -220,6 +224,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -304,6 +310,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -381,6 +389,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -465,6 +475,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -533,6 +545,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -617,6 +631,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -694,6 +710,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -778,6 +796,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -855,6 +875,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -939,6 +961,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -1016,6 +1040,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": 1,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -1100,6 +1126,8 @@
         "comparison_rank": null,
         "comparison_group_id": null,
         "comparison_group_size": null,
+        "ticket_sequence_fingerprint": null,
+        "same_tickets_as": null,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"

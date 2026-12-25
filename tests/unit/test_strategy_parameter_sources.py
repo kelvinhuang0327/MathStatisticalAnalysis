@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -105,3 +106,61 @@ def test_category_and_lookahead_counts_are_complete() -> None:
     assert sum(lookahead.values()) == len(rows)
     assert categories["BACKTEST_SELECTED"] == 1
     assert lookahead["NOT_AUDITED"] == 1
+
+
+
+def _repository_registry() -> dict[str, object]:
+    from lottolab.application.strategy_parameter_sources import DEFAULT_PARAMETER_SOURCE_PATH
+
+    return cast(
+        dict[str, object], json.loads(DEFAULT_PARAMETER_SOURCE_PATH.read_text(encoding="utf-8"))
+    )
+
+
+def _entries(document: dict[str, object]) -> list[dict[str, object]]:
+    return cast(list[dict[str, object]], document["entries"])
+
+
+def _key(entry: dict[str, object]) -> tuple[str, str, str]:
+    return (
+        str(entry["lottery_type"]),
+        str(entry["strategy_id"]),
+        str(entry["strategy_version"]),
+    )
+
+
+def test_repository_registry_has_no_pending_rows_and_current_counts() -> None:
+    document = _repository_registry()
+    entries = _entries(document)
+    names = ("SOURCE_UNKNOWN", "PENDING_AUDIT", "PORTED_ONLY", "BACKTEST_SELECTED", "RULES_OR_MATH")
+
+    assert load_strategy_parameter_sources().available
+    assert not [entry for entry in entries if entry["category"] == "PENDING_AUDIT"]
+    assert document["category_counts"] == {
+        name: sum(entry["category"] == name for entry in entries) for name in names
+    }
+
+
+def test_psa1_rows_cite_evidence_and_match_their_parent() -> None:
+    entries = _entries(_repository_registry())
+    by_key = {_key(entry): entry for entry in entries}
+    audited = [
+        (entry, cast(dict[str, object], cast(dict[str, object], entry["audit"])["psa1"]))
+        for entry in entries
+        if "psa1" in cast(dict[str, object], entry["audit"])
+    ]
+
+    assert len(audited) == 214
+    for entry, psa1 in audited:
+        evidence = cast(list[dict[str, object]], entry["evidence"])
+        assert evidence, _key(entry)
+        assert all(
+            item.get("commit") and (item.get("quote") or item.get("summary")) for item in evidence
+        )
+        parent_key = cast(list[str] | None, psa1["parent_key"])
+        if parent_key is not None:
+            parent = by_key[(parent_key[0], parent_key[1], parent_key[2])]
+            assert entry["category"] == parent["category"]
+            assert entry["lookahead_status"] == parent["lookahead_status"]
+        if entry["lookahead_status"] == "CONFIRMED_NO_FUTURE":
+            assert entry["category"] == "RULES_OR_MATH" or parent_key is not None

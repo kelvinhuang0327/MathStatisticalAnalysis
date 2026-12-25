@@ -1173,6 +1173,29 @@ def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
     assert ledger.cleanup_is_expired(cleanup, now)
 
 
+def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -> None:
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    def observed(hours: int, seconds: int = 0) -> dict[str, object]:
+        return {
+            "observed_at": (now - timedelta(hours=hours, seconds=seconds)).isoformat(),
+            "status": "COMPLETE",
+        }
+    assert ledger.cleanup_freshness_label(observed(20), now, refresh_failed=False) == "20 小時內"
+    assert "待刷新" in ledger.cleanup_freshness_label(
+        observed(20, 1), now, refresh_failed=False
+    )
+    assert "待刷新" in ledger.cleanup_freshness_label(observed(36), now, refresh_failed=False)
+    assert "過期" in ledger.cleanup_freshness_label(
+        observed(36, 1), now, refresh_failed=False
+    )
+    partial = observed(21)
+    partial["status"] = "PARTIAL"
+    label = ledger.cleanup_freshness_label(partial, now, refresh_failed=True)
+    assert "最近刷新失敗" in label
+    assert "盤點部分完成" in label
+    assert "待刷新" in label
+
+
 def test_space_alerts_latch_once_and_clear_at_twelve_gib() -> None:
     now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
     state, alerts = ledger.evaluate_space_alerts({}, now=now, free_bytes=9 * ledger.GIB)
@@ -1316,6 +1339,9 @@ def test_no_gh_uses_prior_pr_snapshot_and_page_updates_in_place(tmp_path: Path) 
     )
     assert changed
     page = (ledger_dir / "README.md").read_text(encoding="utf-8")
+    assert "GitHub PR=沿用快照" in page
+    assert "回收盤點=查不到（需要重新盤點）" in page  # noqa: RUF001
+    assert "最近刷新失敗；舊快照保留。" not in page  # noqa: RUF001
     assert "沿用快照" in page
     assert "#7" in page
     assert sorted(path.name for path in ledger_dir.iterdir()) == ["README.md", "state.json"]
@@ -1511,10 +1537,12 @@ def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(
     page = (ledger_dir / "README.md").read_text(encoding="utf-8")
     cleanable_section = page.split("**可清理清單**", 1)[1].split("**任務資源**", 1)[0]
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "最近刷新失敗；舊快照保留。待刷新（超過 20 小時）" in page  # noqa: RUF001
     assert "回收盤點更新失敗，暫停列出候選與預覽指令。" in cleanable_section  # noqa: RUF001
     assert "查不到；不判定可清。" in cleanable_section  # noqa: RUF001
     assert str(candidate) not in cleanable_section
     assert "--execute" not in cleanable_section
+    assert state["cleanup"] == cleanup
     assert state["refresh_failed"] is True
     assert state["plan_issue"] == ""
 

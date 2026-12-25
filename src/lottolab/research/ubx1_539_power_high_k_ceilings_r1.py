@@ -44,7 +44,7 @@ POWER: Final = "POWER_LOTTO"
 COUNTS: Final = {T539: tuple(range(21, 25)), POWER: tuple(range(16, 25))}
 OUTCOMES: Final = {T539: comb(39, 5), POWER: 8 * comb(38, 6)}
 CPU_BUDGET_SECONDS: Final = 1200
-UNFINISHED: Final = "(stopped at the CPU budget)"
+UNFINISHED: Final = "(stopped at the time limit)"
 K21_K24: Final = "docs/certificates/t539-power-k21-k24-layouts.json"
 SOURCES: Final = {
     T539: (K21_K24, "docs/research/t539-k21-k30-layout-search-r2.json"),
@@ -114,7 +114,7 @@ def method_floor(lottery: str, ticket_count: int) -> tuple[int, str]:
     """Losing outcomes the extended existing method proves, and its name."""
     if lottery == T539:
         floor, method = cdb2.losing_floor(ticket_count)
-        return floor, f"CDB2 {method}"
+        return floor, f"CDB2 {method if floor else 'density+recursion+blocks'}"
     return pwc1.lost_floor(pwc1.POWER, ticket_count)[0], "PWC1 zone"
 
 
@@ -150,7 +150,7 @@ def ceiling_status(floor: int, best: Fraction, method: str) -> str:
     if best == 1:
         return "optimum_attained"
     if method.endswith(UNFINISHED):
-        return "not_finished_cpu_budget"
+        return "not_finished_time_limit"
     return "not_finished_method_floor_zero"
 
 

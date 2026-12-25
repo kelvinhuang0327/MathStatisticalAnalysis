@@ -93,8 +93,8 @@ def check_row(row: dict[str, Any], draws: dict[str, Masks]) -> list[str]:
         status = "proven"
     elif lost == 0:
         status = "optimum_attained"
-    elif row["method"].endswith("(stopped at the CPU budget)"):
-        status = "not_finished_cpu_budget"
+    elif row["method"].endswith("(stopped at the time limit)"):
+        status = "not_finished_time_limit"
     else:
         status = "not_finished_method_floor_zero"
     expected = {

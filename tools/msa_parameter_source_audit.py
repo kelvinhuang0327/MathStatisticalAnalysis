@@ -1440,6 +1440,39 @@ def ranking_sha(database: Path, base: str, window: str) -> JsonObject:
         return ranking_digests(store, registries, window)
 
 
+def cli_path(value: Path) -> Path:
+    """Anchor a relative command-line path at the current directory.
+
+    No ``resolve()``: symlinks and ``..`` stay visible, so the store's own path
+    checks (absolute, no symlinks, project boundary) still see every part.
+    """
+
+    return value if value.is_absolute() else Path.cwd() / value
+
+
+def ranking_database(value: Path) -> Path:
+    """The ``--database`` file as an absolute path; ``ValueError`` explains a refusal."""
+
+    database = cli_path(value)
+    if not database.is_file():
+        raise ValueError(f"database file not found: {database}")
+    sys.path.insert(0, str(ROOT / "src"))
+    from lottolab.infrastructure.persistence.replay_backfill_store import (
+        validate_database_path,
+    )
+
+    validate_database_path(database)
+    return database
+
+
+def _input_path(parser: argparse.ArgumentParser, option: str, value: Path, *, folder: bool) -> Path:
+    path = cli_path(value)
+    if not (path.is_dir() if folder else path.is_file()):
+        kind = "directory" if folder else "file"
+        parser.error(f"{option} {kind} not found: {path} (from {value} in {Path.cwd()})")
+    return path
+
+
 def main() -> NoReturn:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1472,26 +1505,36 @@ def main() -> NoReturn:
     sha_parser.add_argument("--base", default="origin/main")
     sha_parser.add_argument("--window", default="FULL")
     args = parser.parse_args()
-    if args.command == "ranking-sha":
-        result = ranking_sha(
-            cast(Path, args.database), cast(str, args.base), cast(str, args.window)
+    if getattr(args, "donor_lines", None) is not None:
+        args.donor_lines = _input_path(
+            parser, "--donor-lines", cast(Path, args.donor_lines), folder=False
         )
+    if args.command == "ranking-sha":
+        try:
+            database = ranking_database(cast(Path, args.database))
+        except ValueError as error:
+            parser.error(f"--database {args.database}: {error}")
+        result = ranking_sha(database, cast(str, args.base), cast(str, args.window))
         identical = all(
             cast(JsonObject, value)["identical_without_labels"] for value in result.values()
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         raise SystemExit(0 if identical else 1)
     if args.command == "donor-lines":
+        repository = _input_path(parser, "--donor-repo", cast(Path, args.donor_repo), folder=True)
+        out = cli_path(cast(Path, args.out))
+        if not out.parent.is_dir():
+            parser.error(f"--out folder not found: {out.parent}")
         document = cast(JsonObject, json.loads(REGISTRY.read_text(encoding="utf-8")))
         lines = donor_lines(
             document,
             git_rev(cast(str, args.commit)),
-            cast(Path, args.donor_repo),
+            repository,
             cast(str, args.donor_commit),
         )
         rows = [{**line.evidence(), "repository": DONOR_REPOSITORY} for line in lines]
-        cast(Path, args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
-        print(json.dumps({"donor_lines": len(rows), "out": str(args.out)}))
+        out.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps({"donor_lines": len(rows), "out": str(out)}))
         raise SystemExit(0)
     if args.command == "apply":
         extra = load_donor_lines(cast(Path | None, args.donor_lines))

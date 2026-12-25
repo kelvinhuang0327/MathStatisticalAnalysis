@@ -130,9 +130,12 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
     database.write_bytes(b"official snapshot")
     records = main_root / ".task-data" / "forward-weekly-any-prize" / "records.jsonl"
     records.parent.mkdir(parents=True)
-    records.write_text("pre-draw record\n", encoding="utf-8")
+    records.write_text("{}\n", encoding="utf-8")
     original_database = database.read_bytes()
     original_records = records.read_bytes()
+    (main_root.parent / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
+        parents=True
+    )
 
     def fake_main_root(_root: Path) -> Path:
         return main_root
@@ -180,6 +183,26 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
                 '"observed_rate":0,"theoretical_rate":0.2,"table_p0":0.113973}]}',
                 "",
             )
+        elif tool_name == "msa_loop_forward_export.py":
+            export_root = Path(command[command.index("--output") + 1])
+            export_records = export_root / "records"
+            export_records.mkdir(parents=True)
+            (export_records / "forecasts.jsonl").write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, '{"streams":[],"missing":[]}', "")
+        elif tool_name == "msa_forward_scoreboard.py":
+            return subprocess.CompletedProcess(command, 0, '{"groups":[]}', "")
+        elif tool_name == "msa_frozen_candidates_forward.py":
+            return subprocess.CompletedProcess(command, 0, '{"candidates":[]}', "")
+        elif tool_name == "msa_loop_forward_export.py":
+            export_root = Path(command[command.index("--output") + 1])
+            export_records = export_root / "records"
+            export_records.mkdir(parents=True)
+            (export_records / "forecasts.jsonl").write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, '{"streams":[],"missing":[]}', "")
+        elif tool_name == "msa_forward_scoreboard.py":
+            return subprocess.CompletedProcess(command, 0, '{"groups":[]}', "")
+        elif tool_name == "msa_frozen_candidates_forward.py":
+            return subprocess.CompletedProcess(command, 0, '{"candidates":[]}', "")
         elif tool_name == "msa_weekly_purchase_plan.py":
             preview = {
                 "key": {
@@ -218,12 +241,19 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
         "msa_forward_settle.py",
         "msa_weekly_purchase_plan.py",
         "msa_forward_weekly_report.py",
+        "msa_loop_forward_export.py",
+        "msa_forward_scoreboard.py",
+        "msa_frozen_candidates_forward.py",
         "release",
     ]
     assert database.read_bytes() == original_database
     assert records.read_bytes() == original_records
     summary = summary_path.read_text(encoding="utf-8")
     assert summary.splitlines()[0].startswith("Owner 要做的事：")
+    assert "下一次最晚登記：2026-12-28（週一 20:00，台北時間）" in summary.splitlines()[1]
+    assert "## 來源一：每週登記" in summary
+    assert "## 來源二：即時預測排程" in summary
+    assert "## 來源三：7 個凍結候選" in summary
     assert "115000307" in summary and "115000314" in summary
     assert "0／1" in summary
     assert "20.0000% (1/5)" in summary
@@ -248,6 +278,36 @@ def test_summary_starts_with_full_owner_sync_instruction() -> None:
     assert owner_command in summary.splitlines()[0]
     assert "115000308" in summary
     assert "沒有顯著性" in summary
+
+
+def test_forward_additions_preserve_the_existing_summary_bytes() -> None:
+    legacy = msa_weekly_cycle.render_summary(
+        owner_command="/project/tools/msa_sync_draws.py --official --execute",
+        sync_preview="preview\n",
+        settled_records=[],
+        planned_records=[],
+        weekly_report={"summary": []},
+        plan_week=date(2026, 12, 28),
+        draw_source="private clone",
+        write_result="preview",
+    )
+    augmented = msa_weekly_cycle.render_summary(
+        owner_command="/project/tools/msa_sync_draws.py --official --execute",
+        sync_preview="preview\n",
+        settled_records=[],
+        planned_records=[],
+        weekly_report={"summary": []},
+        plan_week=date(2026, 12, 28),
+        draw_source="private clone",
+        write_result="preview",
+        next_registration_line="下一次最晚登記：2026-12-28（週一 20:00，台北時間）",
+        forward_sections="## 新增來源區塊",
+    )
+    first_newline = augmented.index("\n")
+    second_newline = augmented.index("\n", first_newline + 1)
+    without_deadline = augmented[: first_newline + 1] + augmented[second_newline + 1 :]
+
+    assert without_deadline.startswith(legacy)
 
 
 def test_summary_omits_report_cells_without_evaluated_or_missing_draws() -> None:
@@ -451,10 +511,12 @@ class _Tools:
         *,
         preview_error: BaseException | None = None,
         stage_error: BaseException | None = None,
+        forward_failure: str | None = None,
     ) -> None:
         self.calls: list[str] = []
         self.preview_error = preview_error
         self.stage_error = stage_error
+        self.forward_failure = forward_failure
         self.patch = monkeypatch
         self.root = root
 
@@ -488,6 +550,22 @@ class _Tools:
             output = json.dumps(_planned_record()) + "\n"
         elif name == "msa_forward_weekly_report.py":
             output = '{"summary":[]}'
+        elif name == "msa_loop_forward_export.py":
+            if self.forward_failure == "timeout":
+                raise subprocess.TimeoutExpired(command, 120)
+            export_root = Path(command[command.index("--output") + 1])
+            export_records = export_root / "records"
+            export_records.mkdir(parents=True)
+            (export_records / "forecasts.jsonl").write_text("", encoding="utf-8")
+            output = '{"streams":[],"missing":[]}'
+        elif name == "msa_forward_scoreboard.py":
+            output = '{"groups":[]}'
+        elif name == "msa_frozen_candidates_forward.py":
+            if self.forward_failure == "frozen-error":
+                return subprocess.CompletedProcess(
+                    command, 2, "", "candidate catalog unavailable"
+                )
+            output = '{"candidates":[]}'
         return subprocess.CompletedProcess(command, 0, output, "")
 
     def _run_sync(
@@ -545,6 +623,9 @@ def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
 
     monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
     monkeypatch.setattr(msa_weekly_cycle, "apply_private_official_stage", apply_nothing)
+    (main_root.parent / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1").mkdir(
+        parents=True
+    )
     return scratch_root / "weekly-cycle", records, database
 
 
@@ -648,7 +729,12 @@ def test_unreachable_site_settles_from_local_draws_and_says_so(
         if failing == "preview_error"
         else DrawProviderTLSVerificationError("TLS 憑證驗證失敗")
     )
-    tools = _Tools(monkeypatch, tmp_path, **{failing: error})
+    tools = _Tools(
+        monkeypatch,
+        tmp_path,
+        preview_error=error if failing == "preview_error" else None,
+        stage_error=error if failing == "stage_error" else None,
+    )
 
     summary = _run(paths, tools)
 
@@ -660,6 +746,9 @@ def test_unreachable_site_settles_from_local_draws_and_says_so(
         "msa_forward_settle.py",
         "msa_weekly_purchase_plan.py",
         "msa_forward_weekly_report.py",
+        "msa_loop_forward_export.py",
+        "msa_forward_scoreboard.py",
+        "msa_frozen_candidates_forward.py",
         "release",
     ]
     assert summary.splitlines()[0].startswith("Owner 要做的事：本次未核對官網")
@@ -674,6 +763,98 @@ def test_unreachable_site_settles_from_local_draws_and_says_so(
     assert report["official_check"] == "NOT_CHECKED"
     assert database.read_bytes() == b"official snapshot"
     assert records.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("failure", ["missing-loop", "frozen-error", "timeout"])
+def test_forward_source_failure_keeps_weekly_preview_and_writes_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    paths = _project(tmp_path, monkeypatch)
+    output_root, records, database = paths
+    records_before = records.read_bytes()
+    database_before = database.read_bytes()
+    loop_root = records.parents[3] / ".task-data" / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+    if failure == "missing-loop":
+        loop_root.rmdir()
+    tools = _Tools(
+        monkeypatch,
+        tmp_path,
+        forward_failure={
+            "missing-loop": None,
+            "frozen-error": "frozen-error",
+            "timeout": "timeout",
+        }[failure],
+    )
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        msa_weekly_cycle.run_cycle(
+            output_root=output_root,
+            records_path=records,
+            database_path=database,
+            week=date(2026, 12, 28),
+            budgets=(100,),
+            as_of=NOON.date(),
+            write=False,
+            runner=tools,
+            local_draws_if_unreachable=True,
+            draw_loader=_loader(),
+            now=NOON,
+        )
+
+    error = raised.value
+    assert error.step == "forward-sources"
+    assert error.summary_path is not None and error.summary_path.is_file()
+    summary = error.summary_path.read_text(encoding="utf-8")
+    first_two_lines = summary.splitlines()[:2]
+    assert "前瞻來源未算到" in first_two_lines[0]
+    assert "登記已完成，不用重登" in first_two_lines[0]
+    assert first_two_lines[1] == "下一次最晚登記：2026-12-28（週一 20:00，台北時間）"
+    assert "## 下週登記" in summary
+    assert "## 來源一：每週登記" in summary
+    assert "## 來源二：即時預測排程" in summary
+    assert "## 來源三：7 個凍結候選" in summary
+    if failure == "missing-loop":
+        assert "即時預測排程資料夾不存在" in summary
+    elif failure == "frozen-error":
+        assert "candidate catalog unavailable" in summary
+    else:
+        assert "超過 120 秒" in summary
+    assert records.read_bytes() == records_before
+    assert database.read_bytes() == database_before
+
+
+def test_forward_source_failure_after_write_does_not_repeat_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_root, records, database = _project(tmp_path, monkeypatch)
+    tools = _Tools(monkeypatch, tmp_path, forward_failure="frozen-error")
+
+    with pytest.raises(msa_weekly_cycle.CycleError) as raised:
+        msa_weekly_cycle.run_cycle(
+            output_root=output_root,
+            records_path=records,
+            database_path=database,
+            week=date(2026, 12, 28),
+            budgets=(100,),
+            as_of=NOON.date(),
+            write=True,
+            runner=tools,
+            local_draws_if_unreachable=True,
+            draw_loader=_loader(),
+            now=NOON,
+        )
+
+    assert raised.value.summary_path is not None
+    summary = raised.value.summary_path.read_text(encoding="utf-8")
+    assert "已追加 1 筆" in summary
+    assert "登記已完成，不用重登" in summary.splitlines()[0]
+    assert summary.splitlines()[1] == "下一次最晚登記：2027-01-04（週一 20:00，台北時間）"
+    registered_rows = [
+        json.loads(line)
+        for line in records.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(registered_rows) == 1
 
 
 @pytest.mark.parametrize(
@@ -705,7 +886,12 @@ def test_every_other_failure_still_stops_with_the_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, error: BaseException
 ) -> None:
     paths = _project(tmp_path, monkeypatch)
-    tools = _Tools(monkeypatch, tmp_path, **{kind: error})
+    tools = _Tools(
+        monkeypatch,
+        tmp_path,
+        preview_error=error if kind == "preview_error" else None,
+        stage_error=error if kind == "stage_error" else None,
+    )
 
     with pytest.raises(msa_weekly_cycle.CycleError) as raised:
         _run(paths, tools)

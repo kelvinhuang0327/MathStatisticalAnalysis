@@ -19,6 +19,7 @@ import tools.msa_merge as merge_module
 from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_chain import record_latest_complete_chains
 from tools.msa_merge_lineage_terminal import (
+    TerminalEvidencePlan,
     plan_terminal_evidence_chains,
     record_terminal_evidence_chains,
 )
@@ -1058,10 +1059,19 @@ def test_locked_plan_rejects_superseded_terminal_drift(
     _make_advanced_terminal_clone(target)
     actual_plan = merge_module.plan_terminal_evidence_chains
     identities: list[tuple[object, ...]] = []
+    plan_options: list[dict[str, object]] = []
     calls = 0
 
-    def plan_with_old_tip_drift(connection: sqlite3.Connection, evidence: Path):
+    def plan_with_old_tip_drift(
+        connection: sqlite3.Connection,
+        evidence: Path,
+        **options: object,
+    ) -> TerminalEvidencePlan:
         nonlocal calls
+        plan_options.append(options)
+        # Keep a synthetic candidate while the new gate's real ticket evidence is
+        # absent from this older clone fixture; the assertion below covers option
+        # consistency across preview and post-confirmation replanning.
         plan = actual_plan(connection, evidence)
         if calls == 0:
             identities.append(merge_module._terminal_plan_identity(plan))
@@ -1121,9 +1131,26 @@ def test_locked_plan_rejects_superseded_terminal_drift(
     monkeypatch.setattr(merge_module, "_backup", backup_must_not_run)
 
     with pytest.raises(ValueError, match="terminal-evidence plan changed after confirmation"):
-        merge_module._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+        merge_module._chain_terminal_evidence_cohorts(
+            execute=True,
+            clone_target=target,
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+        )
 
     assert calls == 2
+    assert plan_options == [
+        {
+            "allow_leading_warmup": True,
+            "only_strategy": ("multi",),
+            "verify_undecided_activation_compatibility": True,
+        },
+        {
+            "allow_leading_warmup": True,
+            "only_strategy": ("multi",),
+            "verify_undecided_activation_compatibility": True,
+        },
+    ]
     assert len(identities) == 2
     assert identities[0] != identities[1]
     assert not list(target.parent.glob("*.pre-lineage-terminal.sqlite3"))
